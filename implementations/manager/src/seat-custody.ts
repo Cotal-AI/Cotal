@@ -1,10 +1,10 @@
 import { resolve } from "node:path";
 import {
-  copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, identityFromCreds, inspectCredHealth, principalKey, rejectionText, SpawnRefused,
+  copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, ownedLaunchArtifactDirs, principalKey, rejectionText, SpawnRefused,
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSeat } from "@cotal-ai/workspace";
-import { isCustodialRuntime, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type Runtime } from "./runtime/index.js";
+import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type Runtime } from "./runtime/index.js";
 import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
 import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
@@ -131,11 +131,7 @@ export class SeatCustody {
     try {
       holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
     } catch (error) {
-      try {
-        discardLaunchArtifacts(spec.artifacts);
-      } catch (cleanupError) {
-        console.error(`! ${name}: could not remove unused launch artifacts: ${rejectionText(cleanupError)}`);
-      }
+      removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));
       throw new SpawnRefused(rejectionText(error));
     }
     let handle: AgentHandle;

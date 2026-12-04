@@ -238,7 +238,7 @@ const EXIT_POLL_MS = 5_000;
 
 /** Remove artifacts whose child is proved gone or never started. Ownership ends when the removal
  *  succeeds, not when it is tried: a failure keeps a timer retrying it. */
-function removeOwned(name: string, artifacts: readonly string[] | undefined): void {
+export function removeOwned(name: string, artifacts: readonly string[] | undefined): void {
   if (!artifacts?.length) return;
   let retry: ReturnType<typeof setInterval> | undefined;
   const attempt = () => {

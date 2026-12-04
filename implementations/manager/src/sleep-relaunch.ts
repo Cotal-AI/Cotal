@@ -8,12 +8,12 @@ import {
   SpawnRefused,
   DEV_OWNER,
   copyPersonaEndpoints,
-  discardLaunchArtifacts,
   ensureDirNoSymlink,
   identityFromCreds,
   inspectCredHealth,
   loadCotalConfig,
   modelPolicyEnv,
+  ownedLaunchArtifactDirs,
   parsePrincipalKey,
   principalKey,
   rejectionText,
@@ -45,6 +45,7 @@ import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagedAgent, Manager, ManagerResumeAgent } from "./manager.js";
 import { removeAsleepSeatRecord, writeAsleepSeatRecord, type AsleepSeatRecord } from "./resume.js";
 import type { TeardownTarget } from "./retirement.js";
+import { removeOwned } from "./runtime/index.js";
 
 type WakeRelaunchFailure = { ok: false; error: string } & (
   | { code: "DEPENDENCY_UNAVAILABLE"; outcome: "not-executed"; refusedWakeCustody?: RuntimeReference }
@@ -541,11 +542,7 @@ async function prepareWakeStart(
     deps.recordPlacement();
     return { ...built, joinedAfter, adoptedSeed, readinessTimeoutMs, seat, custody };
   } catch (error) {
-    try {
-      discardLaunchArtifacts(spec?.artifacts);
-    } catch (cleanupError) {
-      console.error(`! ${wakeEntry.name}: could not remove unused wake launch artifacts: ${rejectionText(cleanupError)}`);
-    }
+    removeOwned(wakeEntry.name, ownedLaunchArtifactDirs(spec?.artifacts));
     return refuseWakeWithCustody(deps.m, seat, custody, error);
   }
 }
