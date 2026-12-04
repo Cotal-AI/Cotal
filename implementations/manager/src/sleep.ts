@@ -152,6 +152,7 @@ export class ManagerSleep {
       const entry: AsleepSeatEntry = { name, record: record as AsleepSeatRecord };
       this.asleep.set(name, entry);
       if (entry.record.state === "waking" && !this.restoreInterruptedWake(entry)) continue;
+      await this.clearRetainedWakeCustody(entry).catch((error) => console.error(`! ${name}: could not clear refused wake reservation at boot: ${rejectionText(error)}`));
       await this.restoreBootKeeper(entry);
     }
   }
@@ -165,9 +166,10 @@ export class ManagerSleep {
     return true;
   }
 
-  private markAsleep(entry: AsleepSeatEntry): void {
+  private markAsleep(entry: AsleepSeatEntry, refusedWakeCustody?: AsleepSeatRecord["sleep"]["refusedWakeCustody"]): void {
     const { wakeProcess: _process, ...retained } = entry.record;
-    const record = { ...retained, state: "asleep" } as const;
+    const sleep = refusedWakeCustody ? { ...retained.sleep, refusedWakeCustody } : retained.sleep;
+    const record = { ...retained, sleep, state: "asleep" } as const;
     writeAsleepSeatRecord(this.config.workspaceRoot, record);
     entry.record = record;
   }
@@ -555,6 +557,11 @@ export class ManagerSleep {
     entry.record = preAuth.record;
 
     try {
+      await this.clearRetainedWakeCustody(entry);
+    } catch (error) {
+      return wakeDidNotStart(name, `could not clear ${name}'s refused wake reservation (${rejectionText(error)})`);
+    }
+    try {
       const fenced = await this.fenceEntryKeepers(entry, false);
       if (!fenced.ok) return wakeDidNotStart(name, `could not fence the presence keeper (${fenced.error})`);
     } catch (error) {
@@ -573,12 +580,14 @@ export class ManagerSleep {
     );
     if (!relaunched.ok) {
       if (!this.m["agents"].has(name) && relaunched.code !== "OPERATION_UNKNOWN") {
-        await this.restartKeeperAfterFailedWake(entry);
+        await this.restartKeeperAfterFailedWake(entry, relaunched.code === "DEPENDENCY_UNAVAILABLE" ? relaunched.refusedWakeCustody : undefined);
         if (entry.record.state !== "asleep") {
           return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as asleep after its failed wake; custody was kept` };
         }
       }
-      return relaunched;
+      if (relaunched.code !== "DEPENDENCY_UNAVAILABLE") return relaunched;
+      const { refusedWakeCustody: _reserved, ...reply } = relaunched;
+      return reply;
     }
     const managed = this.m["agents"].get(name)!;
     try {
@@ -634,9 +643,9 @@ export class ManagerSleep {
     return { ok: true };
   }
 
-  private async restartKeeperAfterFailedWake(entry: AsleepSeatEntry): Promise<void> {
+  private async restartKeeperAfterFailedWake(entry: AsleepSeatEntry, refusedWakeCustody?: AsleepSeatRecord["sleep"]["refusedWakeCustody"]): Promise<void> {
     try {
-      this.markAsleep(entry);
+      this.markAsleep(entry, refusedWakeCustody);
       const deps = this.keeperDeps(entry);
       const keeper = new PresenceKeeper(deps, buildKeeperTarget(this.state.managerInstanceId!, entry.record), entry.record.sleep.keepers ?? []);
       await keeper.prepare();
@@ -647,6 +656,17 @@ export class ManagerSleep {
     }
   }
 
+  private async clearRetainedWakeCustody(entry: AsleepSeatEntry): Promise<void> {
+    const { refusedWakeCustody: reserved, ...sleep } = entry.record.sleep;
+    if (!reserved || entry.record.state !== "asleep") return;
+    await this.m["seatCustody"].clearRefusedWakeCustody({
+      name: entry.name, id: seatIdOf(entry.record), lifecycleUid: entry.record.agent.identity.lifecycleUid,
+    }, reserved);
+    const record = { ...entry.record, sleep };
+    writeAsleepSeatRecord(this.config.workspaceRoot, record);
+    entry.record = record;
+  }
+
   /** Called after the named stop has joined the seat's sleep or wake transition. */
   async despawnAsleepAuthorized(entry: AsleepSeatEntry, graceful = true): Promise<ControlReply> {
     if (this.asleep.get(entry.name) !== entry) {
@@ -655,6 +675,11 @@ export class ManagerSleep {
     const live = this.m["agents"].get(entry.name);
     if (!this.settleInterruptedWake(entry, live)) {
       return { ok: false, code: "OPERATION_UNKNOWN", error: `${entry.name}'s wake process has not confirmed exit; custody was kept` };
+    }
+    try {
+      await this.clearRetainedWakeCustody(entry);
+    } catch (error) {
+      return { ok: false, code: "unavailable", error: `could not clear ${entry.name}'s refused wake reservation (${rejectionText(error)})` };
     }
     const fenced = await this.fenceEntryKeepers(entry, true);
     if (!fenced.ok) {

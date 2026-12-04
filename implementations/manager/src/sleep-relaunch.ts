@@ -47,7 +47,7 @@ import { removeAsleepSeatRecord, writeAsleepSeatRecord, type AsleepSeatRecord } 
 import type { TeardownTarget } from "./retirement.js";
 
 type WakeRelaunchFailure = { ok: false; error: string } & (
-  | { code: "DEPENDENCY_UNAVAILABLE"; outcome: "not-executed" }
+  | { code: "DEPENDENCY_UNAVAILABLE"; outcome: "not-executed"; refusedWakeCustody?: RuntimeReference }
   | { code: "OPERATION_FAILED" | "OPERATION_UNKNOWN"; outcome?: never }
 );
 
@@ -560,7 +560,12 @@ async function refuseWakeWithCustody(
     try {
       await manager["seatCustody"].clearRefusedWakeCustody(seat, reserved);
     } catch (error) {
-      return { ok: false, code: "OPERATION_UNKNOWN", error: `could not clear ${seat.name}'s refused wake reservation; custody was kept (${wakeFailureCause(error)})` };
+      const refusal = wakeDidNotStart(seat.name, cause);
+      return {
+        ...refusal,
+        refusedWakeCustody: reserved,
+        error: `${refusal.error}; could not clear ${seat.name}'s refused wake reservation (${wakeFailureCause(error)})`,
+      };
     }
   }
   return wakeDidNotStart(seat.name, cause);
