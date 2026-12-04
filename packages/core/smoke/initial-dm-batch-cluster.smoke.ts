@@ -71,10 +71,11 @@ try {
   endpoints.push(old, sender);
   await old.start().catch((cause) => { throw new Error("starting the old endpoint", { cause }); });
   await sender.start().catch((cause) => { throw new Error("starting the sender", { cause }); });
-  const held = Promise.withResolvers<Delivery>();
-  old.once("message", (_message, delivery) => held.resolve(delivery));
+  const held = new Promise<Delivery>((resolve) => {
+    old.once("message", (_message, delivery: Delivery) => resolve(delivery));
+  });
   await sender.unicastAttributed(old.ref().id, "held during sleep");
-  const heldDelivery = await withDeadline(held.promise, 5_000, "old endpoint receiving the held DM");
+  const heldDelivery = await withDeadline(held, 5_000, "old endpoint receiving the held DM");
   assert.ok(heldDelivery?.durable);
   await old.stop({ beforeClose: () => heldDelivery.nak() });
   await sender.unicastAttributed(old.ref().id, "first while asleep");
@@ -101,13 +102,14 @@ try {
     received.get("second while asleep")?.join() === "1", Object.fromEntries(received));
 
   if (refusal === undefined) {
-    const unreturned = Promise.withResolvers<boolean>();
     // The first listener acknowledges the initial batch only. Leave this later DM unacknowledged
     // to model a copy the old process couldn't hand back.
     waking.removeAllListeners("message");
-    waking.once("message", () => unreturned.resolve(true));
+    const unreturned = new Promise<boolean>((resolve) => {
+      waking.once("message", () => resolve(true));
+    });
     await sender.unicastAttributed(old.ref().id, "ack wait still running");
-    assert.ok(await withDeadline(unreturned.promise, 5_000, "old endpoint receiving the unreturned DM"));
+    assert.ok(await withDeadline(unreturned, 5_000, "old endpoint receiving the unreturned DM"));
     await waking.stop();
     await sender.unicastAttributed(old.ref().id, "ready despite the unreturned DM");
     const beforeExpiry = Date.now();
