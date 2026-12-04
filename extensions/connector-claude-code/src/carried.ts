@@ -34,8 +34,15 @@ function transcripts(env: NodeJS.ProcessEnv): string[] {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw e;
   }
-  return dirs.flatMap((dir) =>
-    readdirSync(dir, { withFileTypes: true }).filter((f) => f.isFile() && f.name.endsWith(".jsonl")).map((f) => join(dir, f.name)));
+  return dirs.flatMap((dir) => {
+    try {
+      return readdirSync(dir, { withFileTypes: true }).filter((f) => f.isFile() && f.name.endsWith(".jsonl")).map((f) => join(dir, f.name));
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === "EACCES" || code === "EPERM") return [];
+      throw e;
+    }
+  });
 }
 
 /** The session's name: the last title the operator gave it with `/rename`. Every line is parsed,

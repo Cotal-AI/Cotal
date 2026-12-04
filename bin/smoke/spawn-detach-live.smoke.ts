@@ -1027,6 +1027,9 @@ try {
     assertScratchHeld(callerRoot, "resume probe caller");
     mkdirSync(join(resumeRoot, "offline"));
     mkdirSync(join(transcriptRoot, "projects", "synthetic"), { recursive: true });
+    const unreadableProject = process.platform !== "win32" && process.getuid?.() !== 0
+      ? join(transcriptRoot, "projects", "unreadable") : undefined;
+    if (unreadableProject) mkdirSync(unreadableProject, { mode: 0o000 });
     const heldId = "11111111-2222-4333-8444-555555555555";
     const unheldId = "99999999-2222-4333-8444-555555555555";
     writeFileSync(join(transcriptRoot, "projects", "synthetic", `${heldId}.jsonl`), '{"type":"user","message":{"role":"user","content":"synthetic carry probe"}}\n');
@@ -1093,6 +1096,7 @@ try {
       removeMesh("resume-offline");
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve) => tarpit.close(() => resolve()));
+      if (unreadableProject) chmodSync(unreadableProject, 0o700);
       rmSync(resumeRoot, { recursive: true, force: true });
     }
   }

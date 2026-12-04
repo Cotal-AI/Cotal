@@ -408,6 +408,7 @@ Before carrying a session:
 Use the session ID, not its display name.
 A display name is refused with the matching local IDs, hashes, and modification times.
 The CLI searches this host's `~/.claude` or `CLAUDE_CONFIG_DIR` first.
+It skips individual Claude project folders it doesn't have permission to list.
 An ID absent here resolves against the manager host's Claude configuration.
 
 Check the launch result before retrying.
