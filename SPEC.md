@@ -760,9 +760,12 @@ channel owned by the authenticated principal, including earlier lifecycle rows, 
 live subscription. The delivery service's `listMemberships` request MAY include a concrete channel
 or channel family in `channel` to discover those rows with their `lifecycleUid` and `generation`.
 Without `channel`, discovery remains lifecycle-exact. Each tombstone retains its generation guard.
-For a post at sequence `s` in source stream incarnation `S`, the durable backstop is at-least-once
-within retention when `join[S] < s` and, if the interval is closed, `s ≤ leave[S]`. Both frontiers
-are from `S`: use CHAT for CHAT posts and the scoped event-post source for its posts (§15.23).
+For a post originally stored in source stream incarnation `S`, let `s` be the stream-wide
+sequence that `S` assigned to that original. The durable backstop is at-least-once within
+retention when `join[S] < s` and, if the interval is closed, `s ≤ leave[S]`. Both frontiers are
+last assigned stream-wide sequences of the same `S`: CHAT for CHAT posts, the scoped event-post
+source for its posts (§15.23). Neither a per-subject count, a consumer sequence nor a later
+copy's sequence participates in this comparison.
 A missing or unverified frontier cannot be substituted from another source or incarnation. Posts
 outside the interval are not redelivered as durable and are reachable only via an ACL-bounded
 history read (within `allowSubscribe`). A rejoin takes a new join cursor, so messages published during the gap are not durably
@@ -876,8 +879,11 @@ channel (its `allowSubscribe` covers it), so an authorized but offline target st
 agent holds **no content-bearing read** on this mixed store. A **trusted reader** (the server-side
 delivery daemon) pulls each pending entry, re-authorizes `(instance, channel, message)` against the
 member's **current read ACL** and, for `durable`-channel fan-out entries, its **membership interval**
-(the message's CHAT sequence is `> joinCursor` and `≤ leaveCursor`; §7), not a current-member boolean,
-so a pre-leave entry stays deliverable and a post-`leaveCursor` one does not,
+(§7). Verify the original post's source incarnation and its stream-wide sequence, and use only
+that incarnation's join and leave frontiers. CHAT supplies this sequence for an original CHAT
+post; it supplies neither position for a scoped event-post original. An unverified origin
+cannot release a copy. The interval preserves an eligible pre-leave post and excludes a
+post after leave. The reader completes this check before handoff
 and delivers each authorized copy to the member over an **at-least-once** handoff (its own
 `dlv_<owner>-<actor>-<uid>` DELIVER consumer when that lifecycle's `allowSubscribe` is nonempty,
 carrying the same ack semantics, not a fire-and-forget publish). A lifecycle with an empty
@@ -9791,8 +9797,10 @@ separate tool payload into a channel post.
 
 At the switch, keep publication on the new rail closed and order joins and leaves against the
 cut. For every concrete or family durable membership open at that cut, including an offline
-member's, establish `join[S]` at the last assigned sequence of the new event-post source
-incarnation `S` at the cut (zero for a verified fresh source with no assigned sequence).
+member's, establish `join[S]` at the last stream-wide sequence assigned by the new event-post
+source incarnation `S` at the cut. Use zero only with proof that `S` has never assigned a
+sequence. Settle or fence pre-cut writes, imports and replay before taking that head. Do not
+republish an old CHAT original as a new-rail original; its membership position stays in CHAT.
 Preserve the membership's lifecycle, generation and CHAT interval. The first new-rail post
 after the cut is in that open interval without a rejoin; normal read and delivery checks still
 apply. A membership closed before the cut gains no interval on `S`; a join after it takes its
