@@ -8544,8 +8544,13 @@ writes in open mode, in static credential mode, or while any credential that cou
 affected access cannot be revoked and its live connections verified evicted. In particular,
 waiting for a copied static credential to expire (§13.15) does not meet this requirement. If a
 space uses more than one credential mode, credentials outside §15 MUST NOT provide another way
-for a governed principal to exercise that access. A policy-enabled space MUST NOT switch to a
-mode that cannot enforce its stored policy.
+for a governed principal to exercise that access. Before enablement, and before admitting a
+new profile, overlapping credential or placement, verify that every affected native grant can
+be withdrawn under §15.5 without leaving it usable. Check the actual revocation and eviction
+scopes, including when a credential is reused on several connections. If a placement can only
+retire the lifecycle root and has no independent way to contain the path while preserving an
+otherwise admitted lifecycle, do not enable policy there or admit that placement. A policy-enabled
+space MUST NOT switch to a mode that cannot enforce its stored policy.
 
 A tag groups objects for discovery. It affects access only if an access rule matches it. Tags on an
 agent card (§6) are self-reported and MUST NOT enter the authority store or affect access.
@@ -8933,7 +8938,8 @@ A tag, rule, direct grant, or membership change MUST be evaluated on the server,
 an agent writer's permanent ID is retired or the writer otherwise loses authority. A parent
 change MUST reevaluate each dependent child and reissue each child whose compiled rows change
 separately. Replacing a parent's credential does not change a child's credential. A policy change
-MUST NOT reissue or reconnect a principal whose compiled access is unchanged (§15.10).
+MUST NOT reissue or reconnect a principal whose compiled access is unchanged, except to
+recover a credential interrupted by the containment step below (§15.10).
 
 Before committing the change, the authority MUST fence issuance and renewal under the previous
 policy for affected principals, including any issuance already in progress. The authority MUST
@@ -8943,13 +8949,30 @@ stored even if later enforcement cannot be confirmed. Trusted readers and operat
 MUST enforce its denials from commit, without widening the effective broker credential. Before
 releasing any credential for an affected principal under the new policy, the authority MUST
 revoke superseded credentials at commit, verify eviction of their live connections (§13.1, §13.9),
-and complete both of the following steps for affected reads. Policy withdrawal selects the
-superseded credential and every connection that can still use it. It does not retire the
-lifecycle root, its other profiles or an independent unchanged credential. Before committing,
-compare the actual scope of revocation, eviction and prevention of readmission with that set.
-If the available operation acts on the whole lifecycle, or a shared key would also disable an
-unchanged credential, refuse a selective change it cannot enforce. A future unissued profile
-needs an issuance fence where affected, but has no credential to revoke.
+and complete both of the following steps for affected reads. Normally withdraw the superseded
+credential and every connection that can still use it. Admission MUST preserve the ability to
+withdraw selectively: do not issue overlapping profiles that require independent withdrawal
+under one indivisible native credential. Check this before issuance, not when a member later
+withdraws access. A future unissued profile needs an issuance fence but no revocation.
+
+A withdrawal-only write MUST NOT be refused because another credential shares its eviction
+scope. If precise withdrawal is unavailable at an otherwise admissible withdrawal, a committed
+withdrawal or an unwritten loss, close admission and use the smallest authorized coarser scope
+that actually prevents use and readmission of the superseded authority. Apply the withdrawal
+and verify eviction, including collateral connections. If a kick alone permits reconnection,
+it is not containment. Keep the affected serving path closed until all of §15.5 is confirmed.
+Do not wait for token expiry or roll back the loss. If containment itself cannot be verified,
+report enforcement unconfirmed immediately, keep issuance and all controllable reads closed
+and require operator isolation of the affected native path. Do not claim existing native
+connections have stopped without evidence.
+
+Record the collateral interruption separately. Recover each otherwise admitted binding on its
+own lifecycle, against current policy and its own predecessor; never silently terminate a
+sibling lifecycle or copy one credential's rights to another. Restore affected online bindings
+automatically, and offline ones at the next authorized connect. Collateral recovery uses space
+batch capacity but costs the member no write-budget or outside-reach unit. Do not charge a
+member merely because its credentials shared the broker's eviction scope. Coarse containment
+is not an alternative to the admission checks above.
 
 1. On a narrowing of channel read access, fence every affected reader on every issued profile,
    including `chathist_`, observer and admin `hist_`, and plugin history readers. Delete affected
@@ -8960,8 +8983,9 @@ needs an issuance fence where affected, but has no credential to revoke.
    it. Either remove forbidden copies by stream sequence through a trusted server-side operation
    and verify completion, or remove direct fetch authority for that handoff from every credential
    for the principal and serve fetches through a trusted reader that rechecks each copy before
-   returning it. In both cases preserve authorized durable backlog and its acknowledgement state.
-   A lifecycle filter is not a channel filter.
+   returning it. Retaining a direct fetch after copy removal additionally requires the destination
+   check in §15.10. In both cases preserve authorized durable backlog and its acknowledgement
+   state. A lifecycle filter is not a channel filter.
 
 The authority MUST report success only after confirming the boundary. If it cannot confirm the
 boundary, it MUST withhold affected credentials, keep the issuance fence, and tell the writer
@@ -9165,13 +9189,21 @@ there. Include old credentials, consumers, pending pulls and watches. Confinemen
 both ends: every record is allowed for the viewer and no caller can redirect it to another
 recipient or to a subject where it would be accepted as a different kind of message.
 
+To retain a native read, identify the broker-enforced constraint that fixes or validates *each*
+response and delivery destination for that operation, the authenticated credential to which it
+is confined, and the subscription grants on that destination. Verify those constraints for the
+installed server version, grants, existing consumers and outstanding requests. A test of the
+normal client's chosen inbox is a positive control only. If any permitted form lets the reader
+choose an unchecked destination, that operation fails the check. The stock raw reads described
+in §9 have no destination guarantee from a durable name, a pinned filter or a per-key grant.
+
 | Read in the resulting space | What may remain |
 | --- | --- |
-| DM original, including `dm-reader` and elevated history | With DM mediation off, a lifecycle bind may remain only with proof for its records and destinations. With it on, §15.14 withdraws native recipient reads; only the checked handoff may reach the recipient. |
+| DM original, including `dm-reader` and elevated history | With DM mediation off, check each profile's own operation: neither an exact lifecycle bind nor elevated access exempts a fetch or history read from either check. Replace unconfined reads or refuse enablement. With mediation on, §15.14 withdraws native recipient reads; only the checked handoff may reach the recipient. |
 | TASK original | With role mediation off, a shared queue requires both universal holder eligibility (§15.15) and confined delivery. With it on, only the daemon reads originals. |
-| Mixed backstop and per-member DLV handoff | Only the daemon reads the mixed store. Reauthorization on copy creation does not confine a subsequent fetch. Apply §15.5 to the member's handoff, including admitted fetches. |
+| Mixed backstop and per-member DLV handoff | Only the daemon reads the mixed store. Keep a member's native DLV fetch only after the record and destination checks both pass, including old pulls. Removing forbidden copies under §15.5 establishes neither destination confinement nor recall of an admitted delivery. Otherwise withdraw and fence the native fetch and serve the preserved authorized backlog through a confined reader, or refuse enablement. |
 | History, replay and payload reads | Check each profile's create, bind, fetch and direct get on the actual source stream. A pinned filter confines records, not the reply or push destination. Keep a native read only if both are confined. |
-| KV gets, watches and metadata reads | Even when discovery stays unscoped, a public value does not make an arbitrary delivery destination safe. Scoped discovery additionally withdraws the raw reads in §§15.16–17. |
+| KV gets, watches and metadata reads | With discovery off, keep the existing visibility but not an unconfined delivery path: withdraw raw gets, watch creation, existing watches and metadata requests that fail the destination check. Use a confined reader for required operations or refuse enablement. With discovery on, also apply §§15.16–17 even to a destination-confined read. |
 
 Replace an unconfined operation with a trusted reader that selects the records and the final
 destination. Withdraw its raw grants and fence every old delivery under §15.5. An optional read
@@ -9189,20 +9221,34 @@ predecessor or proved first issuance. A server-local connection number needs the
 incarnation too. A successful mint, §13.15 accepted row, shared generation, client-chosen inbox
 name or disconnect event does not establish this fact. Second, the trusted reader must attribute
 this request to that binding by a trusted ingress or a broker-confined request route unique to
-the binding. A caller-supplied reference, including a copied one, does not suffice. A legacy
-request with no such attribution receives no scoped result.
+the binding. Also confine the reply to that accepted binding: an independent connection with
+the same generation must not be able to subscribe to it or redirect it. A caller-supplied
+reference, including a copied one, does not suffice. If either the request or the reply cannot
+be confined, do not release scoped bytes. This includes an unattributable legacy request.
 
-Only the authority may admit a successor against the still-current predecessor. Serialize that
-transition in its own connection lineage; another connection on the same generation has its own
-snapshot. Retirement closes admission of new work on the old binding. Before confirming it,
+For each independent admission the authority creates a lineage ID unique and never reused in
+the space and binds it to the principal, lifecycle and profile. Its durable head starts empty. Before releasing a mint, the
+authority records whether its authenticated admission is new or is a renewal or replacement of
+a named head. Only a genuinely new independent admission reserves an empty lineage. For a
+renewal or replacement, the holder must be bound to the issuer's designation of that lineage,
+its predecessor's acceptance ID and the new attempt. A policy reconnect uses the one-use claim
+below. Neither a client-supplied ID nor a lost response can turn a replacement into a first
+issuance. On positive broker admission, condition the head advance on that designation and the
+unchanged expected predecessor. Never admit a competing or late candidate to governed use;
+if it might already hold broker rights, fence and verify eviction before reopening admission.
+Two independent connections with the same generation have distinct heads and snapshots.
+Retirement closes admission of new work on the old binding. Before confirming it,
 settle or fence every admitted operation through its final delivery to the governed destination.
 Neither closing the socket nor observing a handler return proves that a queued reply cannot
 still be delivered. When acceptance, attribution, predecessor or final delivery cannot be
 verified, withhold the affected result or replacement and report enforcement unconfirmed. For
 example, if two sockets can lawfully publish on the same listing-generation route, seeing a
 request on that route does not distinguish the sockets. Do not select the newer entitlement
-or their union. A deployment lacking a provider of both facts cannot enable a read that needs
-them. This requirement gives readers no new broker or issuance-store grants.
+or their union. Without per-connection acceptance and request attribution, do not enable a read
+that needs those facts. Without an authenticated lineage, acceptance record and ordered head
+advance, do not enable held-row compilation, admit a dependent policy write or issue its
+replacement (§15.11). A historical issuance with no provable head cannot bootstrap itself into
+this mode. This requirement gives readers no new broker or issuance-store grants.
 
 Compute the whole effect before a write, including changes through tags, visibility, admission
 caps and launch inheritance. A change confined to mediated paths reissues nobody and MUST NOT be
@@ -9219,6 +9265,16 @@ which MUST be finite and separate from the client exchange rate limit (§10). Ke
 | Member's outside-reach rate (§15.12) | At the same commit, once per affected credential binding outside that member's reach. Two independent accepted bindings count separately even if their credential bytes or generation match. Several changed rows on one binding count once. |
 | Space batch budget | One unit per distinct replacement credential admitted to a batch, regardless of how many committed writes it fulfills. Reserve the unit before dispatch. Reconcile a retry of the same attempt against its reservation. |
 
+An offline principal with a superseded accepted credential still has a lineage head. Count
+that binding once even though it has no live socket. With proved absence of a prior binding,
+a future first issuance costs zero outside-reach reissue units; do not invent a binding or a
+reconnect. Revoke outstanding unaccepted credentials if necessary and fence their admission.
+They supply no held access. A principal that requires no replacement costs no member reissue
+unit. Census and check the new profile's fit in all cases. If the authority cannot enumerate
+all issued credentials, pending mints and accepted bindings for the affected profiles, refuse
+enablement or a dependent write before commit. Unknown binding state is not absence. After
+commit or for an unwritten loss, apply §15.5 containment rather than guessing the count.
+
 A member requests a retirement or end of lifecycle when one of that member's
 principals, or the member as a person, issues the command that ends it. Count those reissues
 against that member too. A process exit or crash is an unwritten loss nobody requested. The
@@ -9233,10 +9289,16 @@ principal has at most one queue entry. It carries the separate bindings and dead
 still need replacement. Recompute each against current policy at dispatch. A later change
 updates the entry; a renewal discharges only the work for the binding it replaces. Combining
 queue entries never pools ceilings, resets a deadline or cancels an earlier commit charge.
+Order the pending *bindings*, not entire principal entries. For each binding take the earliest
+still-outstanding owner-priority commit, if any, otherwise its earliest outstanding commit.
+Dispatch by priority class, then by that commit's sequence in the space's policy order, then by
+lineage ID in byte order. Remove fulfilled obligations before choosing the next binding; one
+binding never lends its priority to a sibling. Reserve capacity to meet the deadlines below.
+
 None of the counts blocks a withdrawal-only change, an unwritten loss or a change with no
-compiled effect. An optional refill in an already required replacement does not add another
-principal or binding charge. Do not schedule an extra replacement for a refill that would
-exceed the rate; keep it pending for the binding's renewal.
+compiled effect. An optional refill already eligible under §15.11 in a required replacement
+costs no second principal or binding charge. A row deferred under the rate is *ineligible*
+until the viewer's scheduled renewal, even if another replacement has room and adds no charge.
 Revocation and verified eviction (§15.5) never wait for a batch. Record the live binding's
 scheduled renewal deadline at issuance and retain it across eviction. Report that time to the
 writer as the end of any authority-imposed wait; for an asleep or offline principal report its
@@ -9250,8 +9312,10 @@ superseded access continue because the replacement failed.
 After verified policy eviction the authority may designate one reconnect for each evicted
 binding. Its one-use allowance spends no second member charge or ordinary §10 allowance.
 Bind the designation to the space, eviction, predecessor binding, lifecycle, profile, intended
-holder's proof-of-possession key, replacement attempt and a finite expiry no later than its
-authorizing grant expires. Deliver it only to that holder over an authenticated path. Claim it
+holder's proof-of-possession key and replacement attempt. The authority sets a finite expiry
+at designation, capped by the remaining lifetime of the authenticated holder's admission to
+that lifecycle and profile. Loss of that admission invalidates the designation immediately;
+the evicted credential itself cannot authorize a reconnect. Deliver it only to that holder over an authenticated path. Claim it
 atomically after verifying the holder and before admitting the exchange. Bind the resulting
 exchange proof to the same attempt and holder. At callout, verify both and consume the claim
 once for the authenticated broker connection attempt. Replays, an ordinary connect racing the
@@ -9305,10 +9369,16 @@ rule, an operator grant, an assignment, the baseline or a discovery setting. Cal
 repair does not exempt it. A mediated-only change needs no size
 switch. A loss of access that nobody wrote takes effect with or without the switch.
 
-Compile the smaller of an allow list and a wildcard with denies only when they preserve the same
-bounds. A wildcard requires a grant for every later target it would reach under current policy.
-An absent channel name that a rule already covers belongs in the decision now. A hide on a set
-that can be listed MUST be compiled by omission even where a deny is smaller (§15.18).
+Use one canonical spelling for both the full candidate that will be signed and the owners-only
+comparison (§15.12). For each candidate, discard any representation that changes coverage,
+including coverage of later targets. A wildcard requires a grant for every later target it
+would reach under current policy. An absent channel name that a rule already covers belongs
+in the decision now. A hide on a set that can be listed MUST be compiled by omission (§15.18).
+Remove duplicate rows and sort each permission array by unsigned lexicographic order of its
+RFC 8785 UTF-8 entry bytes. Between the permitted explicit-list and wildcard-with-denies
+representations choose the smaller canonical permission block in UTF-8 bytes; on a tie use the
+lexicographically smaller block. Apply this selection to every group candidate and to the final
+mint. Do not retain an older spelling merely because its coverage is equivalent.
 
 The precommit check MUST size the same credential the issuer would release. Held rows and pins
 come from the broker-confirmed predecessor of the credential being replaced, within the same
@@ -9321,15 +9391,26 @@ first issuance. Check all affected bindings
 before committing a write. An issuance record or an unaccepted release supplies no held rows.
 At each step, compile the complete candidate including prior reservations, sign it as for the
 real mint and test both its JWT size and the applicable §13.9 transport bound: the encoded
-CONNECT line or the entire sealed response. Use that binding's actual limits. A group that
-passes the JWT gate but fails transport does not fit. The whole group fits or none of it does.
-Never choose a subset by arrival order. Recheck the final candidate before recording issuance.
+CONNECT line or the entire sealed response. For an offline binding use the smallest verified
+transport limit across placements where it can next connect, including any client-specific
+lower bound those placements admit. Without a verified bound refuse a write requiring that
+replacement; after an unwritten loss contain the old access and withhold the replacement until
+a fit can be established. Always recheck at actual connection. A group that passes the JWT
+gate but fails transport does not fit. Step 1 and every required reservation
+form a mandatory floor. Only a group that its own step permits the issuer to omit may be left
+out for lack of room, and then only as a whole. Never drop a deny, expand coverage or select
+a subset by arrival order. Recheck the final candidate before recording issuance.
 
 1. Keep the effective coverage of held rows that remains allowed, including still-eligible
    acting pins. Equivalent row spellings may replace one another only if they grant identical
    access over all present and future subjects, with every deny and profile restriction applied.
    Exclude rows a loss nobody wrote narrowed and rows the current activation newly charges to
    others (§15.12).
+   If this floor does not fit, refuse a proposed write without storing it. For an unwritten
+   loss only, step 3 permits omitting the whole acting list if the kept pins cannot fit.
+   If the remaining mandatory floor still fails either bound, enforce the loss, issue nothing
+   and report replacement unavailable. Do not describe that outcome as a usable reduced
+   credential. Verified withdrawal and failure to issue are separate outcomes.
 2. Take together all exact replacements for held rows narrowed by losses nobody wrote since the
    last accepted issuance. If they do not all fit, omit the whole group. No target or name whose
    held row this group replaces enters any later group of this issuance, even on omission.
@@ -9362,8 +9443,10 @@ stored. The writer may narrow it or make room. The issuer MUST NOT drop other he
 
 An unwritten loss such as retirement or lapse has no write to refuse. Never leave lost access
 in force. Confirm revocation, eviction and consumer fences (§15.5) before issuing the safe
-reduced credential. Until confirmed, issue nothing. Once confirmed, record the principal as
-confirmed with reduced access, distinct from unconfirmed enforcement. Show the omitted access
+reduced credential. Until confirmed, issue nothing. Once withdrawal is confirmed, report it as
+such. If a replacement cannot fit the mandatory floor, report no replacement. Report usable
+reduced access only upon broker acceptance. Distinguish both from unconfirmed enforcement.
+Show the omitted access
 and the named rows still available to the subject's owner and the space owner, projected under
 §15.18, until room is available. Loss of a pattern need not remove all access to its names.
 
@@ -9393,10 +9476,9 @@ charge. A mediated-only change costs nothing. Apply both of the following bounds
 For the byte share, use the same binding, candidate targets, baseline and snapshot twice. For
 owner support, evaluate §15.7 using only the two owners' rule support, including its transitive
 requirements. Keep mandatory broker and profile restrictions. Do not recover extra targets from
-a later refill step or reuse a grant whose only authorization came from someone else. Compile
-this comparison with the same lossless compiler. For equivalent list and wildcard encodings,
-choose the shorter RFC 8785 permission block, then the lexicographically smaller bytes on a tie.
-Deduplicate and sort entries in each permission array by their RFC 8785 bytes before comparison.
+a later refill step or reuse a grant whose only authorization came from someone else. Apply
+the canonical representation rule of §15.11 independently to the full and owners-only results.
+Use the full result unchanged for attribution, pricing and issuance.
 
 Attribute each row of the **full candidate** once, in its own permission field and direction:
 
@@ -9408,7 +9490,10 @@ Attribute each row of the **full candidate** once, in its own permission field a
   are independently forbidden by them or covered by deny rows in their comparison encoding.
   Mere absence of an owner allow is not an owner forbid. A restriction imposed by the broker
   profile itself belongs to the owners. Joint support in either polarity counts as owner support.
-  Missing policy or incomplete coverage evidence makes the check unavailable.
+  Missing policy or incomplete coverage evidence makes the check unavailable. Do not assign a
+  zero charge. Refuse a proposed write that requires that check without storing or charging it;
+  omit an optional refill with unproved support. A committed or unwritten withdrawal is still
+  enforced under §15.5. Withhold an unsized mandatory replacement.
 
 Measure the UTF-8 length of the full candidate's RFC 8785 permission block. From **that same
 block**, delete the outside-attributed entries, leaving field names, arrays (even empty ones)
@@ -9453,9 +9538,11 @@ fence before activation. Do not remove other rows to make room. The launch goes 
 reduced access recorded for viewers whose rows were omitted.
 
 Always apply the withdrawal. Compute the rate before activating, including this change's
-mandatory withdrawals and proposed additions. If admitting its additions would exceed the rate,
-apply and charge only the withdrawals that change a binding; defer the additions until the
-viewer's own scheduled renewal, even if the share would also keep them out. When both halves
+mandatory withdrawals and all proposed additions as one set for the initiating member, before
+omitting additions for size or share. Count distinct affected bindings across both halves. If admitting that set would exceed the rate,
+apply and charge only the withdrawals that change a binding. Defer *all* additions for this
+activation until each viewer's own scheduled renewal. Do not select early viewers to spend the
+remaining units. The deferral applies even if the share would also keep an addition out. When both halves
 proceed on one binding they cost one rate unit, not two. A deferred addition alone costs no
 reissue at activation. Its later ordinary renewal does not charge the member again. A pending
 replacement after withdrawal, another issuance caused by the activation or an unrelated reissue
