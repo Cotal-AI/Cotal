@@ -2,7 +2,7 @@
  *  account's PATH finds it, and its maker's installer and sign-in. The webview names a connector and
  *  nothing else; every command comes from that connector's cached install declaration. */
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -360,6 +360,14 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
     emit?.(`Added ${dir} to PATH in ${pathAdded}`);
     path = await accountPath();
     if (unresolved().length) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install.title} is installed in ${dir} and Cotal added it to PATH in ${pathAdded}, but your login shell still does not find it`, { remedy: `add ${dir} to PATH in the startup file your login shell reads, then choose Check again` });
+  }
+  if (replace) {
+    const installed = win32.join(folder(installer.binDir), "codex.exe");
+    const selected = resolveOnPath("codex", { ...process.env, PATH: path });
+    let updatedIsOnPath = false;
+    try { updatedIsOnPath = !!selected && realpathSync.native(selected).toLowerCase() === realpathSync.native(installed).toLowerCase(); }
+    catch { throw codexReplacementFailure("Choose Check again because Cotal could not verify which Codex Windows will run.", ran.tail.join("\n")); }
+    if (!updatedIsOnPath) throw codexReplacementFailure("Put the updated standalone Codex first on your Windows PATH because Windows is finding a different copy.", ran.tail.join("\n"));
   }
   return { app: await row(app, path), ...(pathAdded ? { pathAdded } : {}) };
 }
