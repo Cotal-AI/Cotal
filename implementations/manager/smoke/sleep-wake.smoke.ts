@@ -67,6 +67,7 @@ import {
   registry,
   resolveService,
   setupSpaceStreams,
+  SpawnRefused,
   standaloneConnectOpts,
   staticSlotKey,
   type AgentHandle,
@@ -340,6 +341,7 @@ async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspac
       }
     }
     await checkCustodialWakeRefusal(manager, peer, workspace, space, holders);
+    await checkCustodialHandleFault(manager, peer, workspace, space, holders);
     for (const action of ["wake", "stop", "boot", "before-placement", "phase"] as const) {
       await checkFailedCustodyClear(manager, peer, workspace, space, holders, action);
     }
@@ -509,6 +511,65 @@ async function retireCustodyClearFixture(manager: Manager, name: string): Promis
   // The fixture counts every spawn; on the red baseline it can safely clean the stuck record.
   if (entry?.record.state === "waking") manager["sleepComponent"]["markAsleep"](entry);
   if (entry || manager["agents"].has(name)) await manager["opStop"]({ name }, "operator", true);
+}
+
+async function checkCustodialHandleFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string): Promise<void> {
+  const name = "custody-handle-fault";
+  const root = makeSeatRoot("wake-handle-");
+  const runtime = new CustodialPtyRuntime(root);
+  const runtimeFor = manager["runtimeFor"];
+  const spawn = runtime.spawn.bind(runtime);
+  const children: AgentHandle[] = [];
+  let fault = false;
+  let reads = 0;
+  runtime.spawn = (...args) => {
+    const handle = spawn(...args);
+    children.push(handle);
+    if (!fault) return handle;
+    return Object.defineProperty({ ...handle }, "reference", {
+      get() {
+        reads++;
+        throw new SpawnRefused("smoke: returned handle cannot report its reference");
+      },
+    });
+  };
+  try {
+    manager["runtimeFor"] = () => runtime;
+    writePersona(workspace, name);
+    const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+    assert.ok(started.ok, JSON.stringify(started));
+    assert.ok(await until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "idle")));
+    const slept = await manager.sleep(name);
+    assert.ok(slept.ok, JSON.stringify(slept));
+    assert.ok(await until(() => seatHolders(holders, name) === 0));
+    fault = true;
+    const reply = await manager.wake(name);
+    const child = children[1];
+    const state = readSeatRecord(workspace, space, name)?.state;
+    const slot = await manager["readStaticReconcileSlot"](name);
+    const holderCount = seatHolders(holders, name);
+    check("Cell 28: a typed fault reading a returned handle keeps custody of its running child",
+      !reply.ok && reply.code === "OPERATION_UNKNOWN" && reply.error?.includes("custody was kept") &&
+      state === "waking" && reads === 1 && children.length === 2 && child?.status() === "running" &&
+      slot?.runtime?.id === child.reference?.id && holderCount === 1 && !manager["agents"].has(name),
+      { reply, state, reads, children: children.length, childStatus: child?.status(), reference: child?.reference, runtime: slot?.runtime, holderCount });
+  } finally {
+    try {
+      for (const child of children) {
+        if (child.status() !== "exited") {
+          child.stop({ graceful: false });
+          await manager["awaitHandleExit"](child);
+        }
+        if (child.reference) await runtime.reap(child.reference);
+      }
+      const entry = manager["sleepComponent"].asleep.get(name);
+      if (entry?.record.state === "waking") manager["sleepComponent"]["markAsleep"](entry);
+      if (entry) await manager["opStop"]({ name }, "operator", true);
+    } finally {
+      manager["runtimeFor"] = runtimeFor;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
 }
 
 type WakeRefusalCase = {
@@ -1863,7 +1924,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
   shutdownErrors.map(String));
 
 // 55 baseline + 22a–22i + three checks each for holder, PTY confirmation, artifacts and custody (23–26) + shutdown.
-const EXPECTED_CHECKS = 87;
+const EXPECTED_CHECKS = 88;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
