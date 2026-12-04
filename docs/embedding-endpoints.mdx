@@ -217,6 +217,8 @@ Set `initialDmBatch` to a positive safe integer to receive up to that many waiti
 first connection before `start()` resolves. Register the `message` listener before calling
 `start()` to receive the batch. It can include copies the broker has available for redelivery.
 The broker can wait up to 1.5 seconds to fill the batch when some copies are still awaiting acknowledgement.
+If the fetch has not finished by the client's 2.5-second deadline, `start()` fails.
+If the Manager cannot confirm that a waking seat joined in time and confirms its process has stopped, the seat stays asleep and you can try waking it again.
 Streaming delivery continues through the same inbox after the batch. The option requires
 `consume: true` (the default) and is refused with `consume: false` or `dmOnly`.
 
