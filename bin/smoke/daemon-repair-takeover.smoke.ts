@@ -136,12 +136,6 @@ process.exit(0)
       assert.ok(i < 2400, "the daemon finished its native ownership check");
       await delay(25);
     }
-    if (mode === "declined") {
-      const status = await run(["daemon", "status", "--json"]);
-      assert.equal(status.code, 0, status.output);
-      assert.match(status.json.result.runtimeNotice, /dependencies outside the Cotal package.*restarts the service and its hosted Managers/);
-      assert.ok(!("hostedHandoff" in status.json.result));
-    }
     const before = files(home);
     const records = SEEDED.map(([path]) => path as string);
     assert.equal(records.filter(path => before.has(path)).length, 7, `seven seeded records survive the other daemon's startup: ${[...before.keys()].join(", ")}`);
@@ -216,6 +210,10 @@ process.exit(0)
       assert.ok(!existsSync(effects), "a takeover without consent runs no native command");
       assert.equal((await queryDaemon({ paths })).ok, true, "the other installation's service still answers");
       assert.equal(readFileSync(unitPath, "utf8"), source, "its unit is unchanged");
+      const status = await run(["daemon", "status", "--json"]);
+      assert.equal(status.code, 0, status.output);
+      assert.match(status.json.result.runtimeNotice, /dependencies outside the Cotal package.*restarts the service and its hosted Managers/);
+      assert.ok(!("hostedHandoff" in status.json.result));
       console.log("PASS takeover without consent changes nothing and stops nothing");
       continue;
     }
