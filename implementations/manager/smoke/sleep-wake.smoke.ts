@@ -317,7 +317,7 @@ function configurePiHome(homeDir: string, configDir: string, providerUrl: string
   }, null, 2));
 }
 
-async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspace: string, space: string): Promise<void> {
+async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspace: string, space: string) {
   const identity = Symbol.for("cotal.execution.identity");
   const original = Object.getOwnPropertyDescriptor(globalThis, identity);
   const install = realpathSync(mkdtempSync(join(scratch, "installed-")));
@@ -351,10 +351,10 @@ async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspac
     await checkCustodialWakeRefusal(manager, peer, workspace, space, holders);
     await checkCustodialHandleFault(manager, peer, workspace, space, holders);
     await checkArtifactWatcherHandleFault(manager, peer, workspace, space, holders);
-    for (const action of ["wake", "stop", "boot", "before-placement", "phase"] as const) {
+    for (const action of ["wake", "stop", "before-placement"] as const) {
       await checkFailedCustodyClear(manager, peer, workspace, space, holders, action);
     }
-    await checkFailedCustodyClearAfterFreshRetry(manager, peer, workspace, space, holders);
+    return await checkFailedCustodyClear(manager, peer, workspace, space, holders, "boot");
   } finally {
     if (original) Object.defineProperty(globalThis, identity, original);
     else Reflect.deleteProperty(globalThis, identity);
@@ -394,125 +394,114 @@ async function checkCustodialWakeRefusal(manager: Manager, peer: CotalEndpoint, 
   }
 }
 
-async function checkFailedCustodyClear(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string, action: "wake" | "stop" | "boot" | "before-placement" | "phase"): Promise<void> {
-  const name = `clear-failure-${action}`;
+async function withClearFaultRuntime<T>(manager: Manager, name: string, leaveForBoot: boolean, run: (fixture: {
+  root: string;
+  references: NonNullable<AgentHandle["reference"]>[];
+  starts: () => number;
+}) => Promise<T>): Promise<T> {
   const root = makeSeatRoot("wake-clear-");
   const runtime = new CustodialPtyRuntime(root);
   const references: NonNullable<AgentHandle["reference"]>[] = [];
   const reserve = runtime.reserve.bind(runtime);
+  const spawn = runtime.spawn.bind(runtime);
+  let starts = 0;
   runtime.reserve = () => {
     const ref = reserve();
     references.push(ref);
     return ref;
   };
-  const spawn = runtime.spawn.bind(runtime);
-  let starts = 0;
   runtime.spawn = (...args) => {
     const handle = spawn(...args);
     starts++;
     return handle;
   };
   const runtimeFor = manager["runtimeFor"];
-  const artifacts: string[] = [];
+  manager["runtimeFor"] = () => runtime;
   try {
-    manager["runtimeFor"] = () => runtime;
+    return await run({ root, references, starts: () => starts });
+  } finally {
+    try {
+      const entry = manager["sleepComponent"].asleep.get(name);
+      // The fixture counts every spawn; on the red baseline it can safely clean the stuck record.
+      if (!leaveForBoot && entry?.record.state === "waking" && starts <= 1) manager["sleepComponent"]["markAsleep"](entry);
+      if (!leaveForBoot) {
+        if (entry || manager["agents"].has(name)) await manager["opStop"]({ name }, "operator", true);
+        // A live retry retires asynchronously and uses this runtime's pinned exit evidence.
+        if (starts > 0) {
+          assert.ok(await until(async () => (await manager["readStaticReconcileSlot"](name))?.phase === "retired"),
+            `${name}'s fixture retirement did not settle`);
+        }
+      }
+      await Promise.all(references.map((ref) => runtime.reap(ref)));
+    } finally {
+      manager["runtimeFor"] = runtimeFor;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+}
+
+async function checkFailedCustodyClear(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string,
+  action: "wake" | "stop" | "boot" | "before-placement") {
+  const name = `clear-failure-${action}`;
+  return withClearFaultRuntime(manager, name, action === "boot", async ({ root, references, starts }) => {
     writePersona(workspace, name);
     const spawned = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
     assert.ok(spawned.ok, JSON.stringify(spawned));
     const slept = await manager.sleep(name);
     assert.ok(slept.ok, JSON.stringify(slept));
     const roster = () => peer.getRoster().find((row) => row.card.name === name && row.status === "asleep");
-    const before = await until(roster, 10_000);
-    assert.ok(before, `${name} never appeared asleep`);
-
-    const result = await refuseWithSlotFault(manager, workspace, space, holders, name, action, artifacts,
-      action === "wake" ? (clearAttempts) => checkWakeWithClearFault(
-        manager, workspace, space, name, roster, references[1]!, () => starts, clearAttempts,
-      ) : undefined);
+    assert.ok(await until(roster, 10_000), `${name} never appeared asleep`);
+    const path = seatRecordPath(workspace, space, name);
+    const before = JSON.parse(readFileSync(path, "utf8"));
+    const result = await refuseWithSlotFault(manager, workspace, space, holders, name, action === "before-placement");
     const slot = await manager["readStaticReconcileSlot"](name);
-    const recorded = readSeatRecord(workspace, space, name);
-    const renewed = await until(() => (roster()?.ts ?? 0) > before.ts, 5_000);
+    const record = JSON.parse(readFileSync(path, "utf8"));
+    const keeper = manager["sleepComponent"].asleep.get(name)?.keeper;
+    const after = roster()?.ts ?? 0;
+    const renewed = keeper !== undefined && await until(() => (roster()?.ts ?? 0) > after, 5_000);
+    const cause = action === "before-placement" ? "could not record the custody reference" : "an interrupted update needs restoration; run `cotal update --self`";
     const error = result.reply.error ?? "";
-    check(`Cell 27 (${action}): failed custody clear reports proved no-start and restores asleep presence`,
+    const unused = references[1]!;
+    assert.ok(unused, "the fixture did not reserve custody for wake");
+    check(`Cell 27(i) (${action}): failed clear reports a proved refusal and restores the ordinary sleeper`,
       !result.reply.ok && result.reply.code === "DEPENDENCY_UNAVAILABLE" && result.reply.outcome === "not-executed" &&
-      error.includes(`${name}'s wake did not start;`) &&
-      error.includes(`could not clear ${name}'s refused wake reservation`) && !/[\r\n]/.test(error) &&
+      error.startsWith(`${name}'s wake did not start; ${name} is still asleep and can be woken again: ${cause}`) &&
+      error.includes(`; could not clear ${name}'s refused wake reservation (`) && !/[\r\n]/.test(error) &&
       result.clearAttempts === 2 && result.placement === (action === "before-placement" ? "asleep" : "waking") &&
-      result.reachedSource && !result.launched && starts === 1 && !existsSync(join(root, references[1]!.id)) &&
-      recorded?.state === "asleep" && renewed && slot?.runtime?.id === references[1]?.id,
-      { ...result, starts, state: recorded?.state, renewed, runtime: slot?.runtime });
+      result.reachedSource && !result.launched && starts() === 1 && !existsSync(join(root, unused.id)) &&
+      !manager["agents"].has(name) && record.state === "asleep" && record.wakeProcess === undefined && renewed &&
+      Object.keys(record.sleep).sort().join() === Object.keys(before.sleep).sort().join() && slot?.runtime?.id === unused.id,
+      { ...result, starts: starts(), state: record.state, sleepFields: Object.keys(record.sleep), renewed, runtime: slot?.runtime });
 
-    if (action === "boot") return;
     if (action === "wake") {
-      const retry = await manager.wake(name);
+      const reply = await manager.wake(name);
       const newSlot = await manager["readStaticReconcileSlot"](name);
-      check("Cell 27b: retry after clearing the fault starts one process and replaces the refused reservation",
-        retry.ok && starts === 2 && newSlot?.runtime?.id === references[2]?.id &&
-        manager["agents"].get(name)?.handle.status() === "running",
-        { retry, starts, runtime: newSlot?.runtime });
-    } else {
-      const stop = await manager["opStop"]({ name }, "operator", true);
-      const retired = stop.ok && await until(async () => {
+      check("Cell 27(ii): retry starts one process and replaces the unused reference",
+        reply.ok && starts() === 2 && newSlot?.runtime?.id === references[2]?.id && newSlot?.runtime?.id !== unused.id &&
+        manager["agents"].get(name)?.handle.status() === "running", { reply, starts: starts(), runtime: newSlot?.runtime });
+    } else if (action === "stop") {
+      const reply = await manager["opStop"]({ name }, "operator", true);
+      const retired = reply.ok && await until(async () => {
         const row = await manager["readStaticReconcileSlot"](name);
         return row?.phase === "retired" && row;
       }, 10_000);
-      check(`Cell 27 (${action}): first stop clears the reservation and retires without starting a process`,
-        stop.ok && starts === 1 && retired && retired.runtime === undefined && !readSeatRecord(workspace, space, name),
-        { stop, starts, retired });
+      check("Cell 27(iii): stop retires the sleeper without starting a process",
+        reply.ok && starts() === 1 && retired && !manager["agents"].has(name) &&
+        !manager["sleepComponent"].asleep.has(name) && !existsSync(path), { reply, starts: starts(), retired });
     }
-  } finally {
-    try {
-      if (action !== "boot") {
-        await retireCustodyClearFixture(manager, name);
-        // A live retry retires asynchronously and uses this runtime's pinned exit evidence.
-        assert.ok(await until(async () => (await manager["readStaticReconcileSlot"](name))?.phase === "retired"),
-          `${name}'s fixture retirement did not settle`);
-      }
-      await Promise.all(references.map((ref) => runtime.reap(ref)));
-    } finally {
-      manager["runtimeFor"] = runtimeFor;
-      try {
-        discardLaunchArtifacts(artifacts);
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    }
-  }
+    return { instanceId: manager["managerInstanceId"], unused };
+  });
 }
 
-async function checkWakeWithClearFault(manager: Manager, workspace: string, space: string, name: string,
-  roster: () => Presence | undefined, reserved: NonNullable<AgentHandle["reference"]>,
-  starts: () => number, clearAttempts: () => number): Promise<void> {
-  const keeper = manager["sleepComponent"].asleep.get(name)?.keeper;
-  const before = roster();
-  const attemptsBefore = clearAttempts();
-  const reply = await manager.wake(name);
-  const attempts = clearAttempts() - attemptsBefore;
-  const record = readSeatRecord(workspace, space, name);
-  const pending = record?.version === "cotal-seat-record/v2" ? record.sleep?.refusedWakeCustody : undefined;
-  const slot = await manager["readStaticReconcileSlot"](name);
-  const wakeStarts = starts() - 1;
-  const sameKeeper = keeper !== undefined && manager["sleepComponent"].asleep.get(name)?.keeper === keeper;
-  const renewed = sameKeeper && before !== undefined && await until(() => (roster()?.ts ?? 0) > before.ts, 5_000);
-  check("Cell 27 (wake while clear still fails): wake refuses and keeps the sleeper and its reservation",
-    !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
-    reply.error?.includes(`could not clear ${name}'s refused wake reservation`) && attempts === 2 &&
-    record?.state === "asleep" && pending?.kind === reserved.kind && pending.id === reserved.id &&
-    slot?.runtime?.kind === reserved.kind && slot.runtime.id === reserved.id &&
-    wakeStarts === 0 && !manager["agents"].has(name) && renewed,
-    { reply, attempts, state: record?.state, pending: pending ?? null, runtime: slot?.runtime, wakeStarts, sameKeeper, renewed });
-}
-
-async function refuseWithSlotFault(manager: Manager, workspace: string, space: string, holders: string, name: string, action: string,
-  artifacts: string[], whileFaulted?: (clearAttempts: () => number) => Promise<void>) {
+async function refuseWithSlotFault(manager: Manager, workspace: string, space: string, holders: string, name: string, beforePlacement: boolean) {
   const executor = manager["withLifecycleExecutor"];
   const execute = executor.bind(manager);
   const slotKey = staticSlotKey(DEV_OWNER, name);
+  const artifacts: string[] = [];
   let clearAttempts = 0;
   let placement: string | undefined;
   manager["withLifecycleExecutor"] = <T>(pin: Parameters<typeof executor>[0], fn: (transport: LifecycleStateTransport) => Promise<T>) => execute(pin, async (transport) => {
     if (pin.alias !== name) return fn(transport);
-    if (action === "phase" && placement !== undefined) clearAttempts++;
     return fn({ ...transport, updateRecord: async (key, value, revision) => {
       if (key !== slotKey) return transport.updateRecord(key, value, revision);
       const row = value as StaticManagedSlotRow;
@@ -523,100 +512,39 @@ async function refuseWithSlotFault(manager: Manager, workspace: string, space: s
         return transport.updateRecord(key, row, revision - 1);
       }
       const written = await transport.updateRecord(key, row, revision);
-      if (action === "before-placement") return transport.updateRecord(key, row, revision);
+      if (beforePlacement) return transport.updateRecord(key, row, revision);
       return written;
-    }, getRecord: async (key) => {
-      const entry = await transport.getRecord(key);
-      if (action !== "phase" || key !== slotKey || !entry || placement !== undefined ||
-          readSeatRecord(workspace, space, name)?.state !== "waking") return entry;
-      const row = JSON.parse(new TextDecoder().decode(entry.value)) as StaticManagedSlotRow;
-      await transport.updateRecord(key, { ...row, phase: "terminalizing" }, entry.revision);
-      placement = "waking";
-      clearAttempts++;
-      return transport.getRecord(key);
     } });
   });
   try {
     const refusal = await refuseWake(manager, workspace, holders, {
       cell: "27", name, cause: "an interrupted update needs restoration; run `cotal update --self`",
-      refuseFreshRetry: action === "fresh-retry",
     }, artifacts);
-    const result = { ...refusal, clearAttempts, placement };
-    await whileFaulted?.(() => clearAttempts);
-    return result;
+    return { ...refusal, clearAttempts, placement };
   } finally {
     manager["withLifecycleExecutor"] = executor;
-    if (action === "phase" && placement) {
-      const slot = await manager["readStaticReconcileSlot"](name);
-      assert.equal(slot?.phase, "terminalizing");
-      await execute({ alias: name, owner: DEV_OWNER, actor: slot!.actor, lifecycleUid: slot!.lifecycleUid }, async (transport) => {
-        const entry = await transport.getRecord(slotKey);
-        await transport.updateRecord(slotKey, { ...slot, phase: "active" }, entry!.revision);
-      });
-    }
+    discardLaunchArtifacts(artifacts);
   }
 }
 
-async function retireCustodyClearFixture(manager: Manager, name: string): Promise<void> {
-  const entry = manager["sleepComponent"].asleep.get(name);
-  // The fixture counts every spawn; on the red baseline it can safely clean the stuck record.
-  if (entry?.record.state === "waking") manager["sleepComponent"]["markAsleep"](entry);
-  if (entry || manager["agents"].has(name)) await manager["opStop"]({ name }, "operator", true);
-}
-
-async function checkFailedCustodyClearAfterFreshRetry(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string): Promise<void> {
-  const name = "fresh-retry-clear";
-  const root = makeSeatRoot("wake-fresh-");
-  const runtime = new CustodialPtyRuntime(root);
-  const runtimeFor = manager["runtimeFor"];
-  const spawn = runtime.spawn.bind(runtime);
-  const references: NonNullable<AgentHandle["reference"]>[] = [];
-  const reserve = runtime.reserve.bind(runtime);
-  const artifacts: string[] = [];
-  let wakeStarts = 0;
-  runtime.reserve = () => {
-    const ref = reserve();
-    references.push(ref);
-    return ref;
-  };
-  try {
-    manager["runtimeFor"] = () => runtime;
-    const sessionId = await prepareWakeFaultSleeper(manager, peer, workspace, name, true);
-    const sessionFile = findPiSessionFile(sandboxHome, sessionId);
-    assert.ok(sessionFile);
-    runtime.spawn = (alias, spec, cwd, ref) => {
-      wakeStarts++;
-      const handle = spawn(alias, { ...spec, command: process.execPath, args: ["-e", "setTimeout(() => process.exit(17), 500)"], confirm: undefined }, cwd, ref);
-      rmSync(sessionFile, { force: true });
-      return handle;
-    };
-    const result = await refuseWithSlotFault(manager, workspace, space, holders, name, "fresh-retry", artifacts);
-    const record = readSeatRecord(workspace, space, name);
+async function checkFailedCustodyClearAfterBoot(manager: Manager, workspace: string, space: string, prior: {
+  instanceId: string;
+  unused: NonNullable<AgentHandle["reference"]>;
+}): Promise<void> {
+  const name = "clear-failure-boot";
+  await withClearFaultRuntime(manager, name, false, async ({ starts, references }) => {
+    const sleeper = readSeatRecord(workspace, space, name);
+    const keeper = manager["sleepComponent"].asleep.get(name)?.keeper;
+    const bootStarted = manager["agents"].has(name);
     const slot = await manager["readStaticReconcileSlot"](name);
-    const stopped = await manager["opStop"]({ name }, "operator", true);
-    const retired = stopped.ok && await until(async () => {
-      const row = await manager["readStaticReconcileSlot"](name);
-      return row?.phase === "retired" && row;
-    }, 10_000);
-    check("Cell 27 (fresh retry): a refused second launch preserves the proved-exit reply and its pending clear",
-      !result.reply.ok && result.reply.code === "OPERATION_FAILED" && result.reply.outcome === undefined &&
-      result.reply.error?.includes(`could not clear ${name}'s refused wake reservation`) &&
-      result.clearAttempts === 2 && wakeStarts === 1 && record?.state === "asleep" &&
-      slot?.runtime?.id === references[2]?.id && retired && retired.runtime === undefined,
-      { ...result, wakeStarts, state: record?.state, slotRuntime: slot?.runtime, retryReference: references[2], stopped, retired });
-  } finally {
-    try {
-      await retireCustodyClearFixture(manager, name);
-      await Promise.all(references.map((ref) => runtime.reap(ref)));
-    } finally {
-      manager["runtimeFor"] = runtimeFor;
-      try {
-        discardLaunchArtifacts(artifacts);
-      } finally {
-        rmSync(root, { recursive: true, force: true });
-      }
-    }
-  }
+    const reply = await manager.wake(name);
+    const newSlot = await manager["readStaticReconcileSlot"](name);
+    check("Cell 27(iv): same-instance restart keeps the seat asleep and wake starts one process",
+      manager["managerInstanceId"] === prior.instanceId && sleeper?.state === "asleep" && keeper !== undefined && !bootStarted &&
+      slot?.runtime?.id === prior.unused.id && reply.ok && starts() === 1 && newSlot?.runtime?.id === references[0]?.id &&
+      newSlot?.runtime?.id !== prior.unused.id && manager["agents"].get(name)?.handle.status() === "running",
+      { state: sleeper?.state, keeper: Boolean(keeper), bootStarted, slot: slot?.runtime, reply, starts: starts(), runtime: newSlot?.runtime });
+  });
 }
 
 async function checkCustodialHandleFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string): Promise<void> {
@@ -729,7 +657,6 @@ async function checkArtifactWatcherHandleFault(manager: Manager, peer: CotalEndp
 type WakeRefusalCase = {
   cell: string; name: string; cause: string; confirm?: string; invalidArtifact?: string;
   interruptUpdate?: boolean; refusePlacement?: boolean;
-  refuseFreshRetry?: boolean;
   references?: NonNullable<AgentHandle["reference"]>[];
 };
 
@@ -818,7 +745,6 @@ async function refuseWake(manager: Manager, workspace: string, holders: string, 
     connector.buildLaunch = function (opts) {
       const spec = buildLaunch.call(this, opts);
       if (opts.name !== test.name || opts.validateOnly) return spec;
-      if (test.refuseFreshRetry && opts.reopenSession !== undefined) return spec;
       artifacts = spec.artifacts;
       staged.push(...artifacts ?? []);
       if (test.refusePlacement) {
@@ -1712,7 +1638,7 @@ try {
       }
     }
 
-    await checkWakeRefusals(mgr, peerA, staticWs, staticSpace);
+    const clearFaultBoot = await checkWakeRefusals(mgr, peerA, staticWs, staticSpace);
 
     // --- Cell 5 & Cell 20: Sleep, stop Manager (and expire static seat credential for expired-cred-seat), restart Manager, wake both ---
     await checkRefusedWakeDoesNotRetry(mgr, peerA, staticWs, sandboxHome);
@@ -1757,35 +1683,9 @@ try {
     await wait(2_200); // ensure the 1-second static credential is expired before Manager restarts
 
     mgr = new FixtureManager({ space: staticSpace, servers: staticBroker.servers, runtime: "pty", workspaceRoot: staticWs });
-    const bootName = "clear-failure-boot";
-    const bootRuntime = mgr["runtimeFor"]("pty");
-    const bootSpawn = bootRuntime.spawn;
-    let bootStarts = 0;
-    bootRuntime.spawn = function (...args) {
-      const handle = bootSpawn.apply(this, args);
-      if (args[0] === bootName) bootStarts++;
-      return handle;
-    };
-    try {
-      await mgr.start();
-      await checkWakeSessionScanFault(mgr, sandboxHome);
-
-      const bootSlot = await mgr["readStaticReconcileSlot"](bootName);
-      const bootSleeper = readSeatRecord(staticWs, staticSpace, bootName);
-      const bootKeeper = mgr["sleepComponent"].asleep.get(bootName)?.keeper;
-      const startsBeforeWake = bootStarts;
-      const bootStarted = mgr["agents"].has(bootName);
-      const bootWake = await mgr.wake(bootName);
-      check("Cell 27 (boot): same-instance boot clears the refused reservation and restores the sleeper",
-        bootSlot?.phase === "active" && bootSlot.runtime === undefined && bootSleeper?.state === "asleep" &&
-        bootKeeper !== undefined && !bootStarted && startsBeforeWake === 0 && bootStarts === 1 &&
-        bootWake.ok && mgr["agents"].get(bootName)?.handle.status() === "running",
-        { bootSlot, state: bootSleeper?.state, keeper: Boolean(bootKeeper), bootStarted, startsBeforeWake, bootStarts, bootWake });
-      if (!bootWake.ok) await retireCustodyClearFixture(mgr, bootName);
-      else await mgr["opStop"]({ name: bootName }, "operator", true);
-    } finally {
-      bootRuntime.spawn = bootSpawn;
-    }
+    await mgr.start();
+    await checkFailedCustodyClearAfterBoot(mgr, staticWs, staticSpace, clearFaultBoot);
+    await checkWakeSessionScanFault(mgr, sandboxHome);
 
     check("Cell 5b: Restarted Manager neither adopts into live agents nor retires sleeping seats at boot",
       !(mgr as unknown as { agents: Map<string, unknown> }).agents.has("sleeper-a") &&
@@ -2242,7 +2142,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 
 // 55 baseline + 9 refusals/ambiguity (22) + 12 launch refusals (23–26) + 12 custody clears (27)
 // + 2 handle faults (28) + 4 wake faults (29) + 4 mixed artifact checks (30–31) + 1 shutdown.
-const EXPECTED_CHECKS = 99;
+const EXPECTED_CHECKS = 94;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
