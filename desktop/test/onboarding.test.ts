@@ -1443,6 +1443,41 @@ test("personal space is selected without a chooser and still requires consent", 
   } finally { a.dom.window.close(); }
 });
 
+test("Add to another space refreshes the catalog before claiming all spaces are connected", async () => {
+  const options = { installed: true, connected: true, count: 1 };
+  const a = await app(options);
+  try {
+    const select = a.node<HTMLSelectElement>("space");
+    assert.equal(select.querySelector('[value="other"]'), null);
+    options.count = 2; // The account gained a space since Desktop first read it.
+    const start = a.calls.length;
+    await a.click("another-space");
+    assert.equal(a.calls.slice(start).filter(r => r.op === "spaces" && r.refresh === true).length, 1);
+    assert.equal(select.querySelector<HTMLOptionElement>('[value="other"]')?.disabled, false);
+    assert.equal(select.querySelector<HTMLOptionElement>('[value="team"]')?.disabled, true);
+    assert.equal(select.value, "");
+    assert.equal(a.node("space-panel").hidden, false);
+    assert.equal(a.node("no-other-spaces").textContent, "");
+    assert.equal(a.calls.slice(start).some(r => r.op === "setup" || r.op === "service-disconnect"), false);
+  } finally { a.dom.window.close(); }
+});
+
+test("Add to another space offers a retry instead of an all-connected verdict after refresh fails", async () => {
+  const options = { installed: true, connected: true, ownProviderFailed: true, count: 1 };
+  const a = await app(options);
+  try {
+    await a.click("another-space");
+    assert.doesNotMatch(a.node("no-other-spaces").textContent!, /Every space/);
+    assert.equal(a.node("sync").closest("[hidden]"), null);
+    assert.match(a.node("no-other-spaces").textContent!, /could not.*refresh|could not.*check/i);
+    options.ownProviderFailed = false; options.count = 2;
+    await a.click("sync");
+    assert.equal(a.node<HTMLSelectElement>("space").querySelector<HTMLOptionElement>('[value="other"]')?.disabled, false);
+    assert.equal(a.node("no-other-spaces").textContent, "");
+    assert.equal(a.calls.some(r => r.op === "setup" || r.op === "service-disconnect"), false);
+  } finally { a.dom.window.close(); }
+});
+
 test("Ready removes a space and adds another only after confirmation", async () => {
   const a = await app({ installed: true, connected: true, count: 2 });
   try {

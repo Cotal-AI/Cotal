@@ -856,7 +856,7 @@ function showStage(next: Stage, focus = false): void {
   el("connected-spaces").hidden = signInCard;
   el("retry-login").hidden = addingSpace;
   el("choose-space").hidden = true;
-  el("sync").hidden = addingSpace;
+  el("sync").hidden = false;
   if (signInCard) {
     for (const id of ["retry-login", "sync", "another-space", "dashboard"]) el(id).hidden = true;
   }
@@ -1644,15 +1644,29 @@ el("choose-space").addEventListener("click", () => {
   if (!busy && selectedSpace()) { choosingSpace = false; notice(""); connection = undefined; showStage(addingSpace ? "finished" : "connect", true); void refresh(); }
 });
 el("change-space").addEventListener("click", () => { if (!busy) { addingSpace = false; choosingSpace = false; editing = false; showStage("finished", true); } });
-el("another-space").addEventListener("click", () => {
-  if (busy) return;
-  editing = true; addingSpace = true; choosingSpace = true;
+async function refreshAddSpacePicker(): Promise<void> {
   const select = el<HTMLSelectElement>("space");
-  for (const option of select.options) { option.hidden = false; option.disabled = connections.has(option.value); }
-  select.value = ""; connection = undefined;
-  text("no-other-spaces", [...select.options].some(option => option.value && !option.disabled) ? "" : "Every space in this account is already connected.");
-  notice(""); clearDetails(); progress = progressNames.map(() => "waiting"); showStage("finished", true); select.focus();
-});
+  notice(""); clearDetails(); select.value = ""; connection = undefined;
+  text("no-other-spaces", "Checking for spaces…");
+  showStage("finished");
+  try {
+    await spaces(true);
+    for (const option of select.options) option.disabled = connections.has(option.value);
+    text("no-other-spaces", [...select.options].some(option => option.value && !option.disabled) ? "" : "Every space in this account is already connected.");
+  } catch (error) {
+    select.replaceChildren(new Option("Choose a space", ""));
+    text("no-other-spaces", "Could not refresh the space list. Select Refresh spaces to try again.");
+    showRefusalDetail(error);
+  } finally {
+    // Discovery may pick a default during sign-in. Adding another space always needs a choice.
+    select.value = ""; choosingSpace = true;
+  }
+}
+el("another-space").addEventListener("click", () => void action(async () => {
+  editing = true; addingSpace = true; choosingSpace = true;
+  progress = progressNames.map(() => "waiting");
+  await refreshAddSpacePicker();
+}));
 el("retry-login").addEventListener("click", beginSignIn);
 el("sign-in-again").addEventListener("click", () => {
   if (busy) return;
@@ -1702,7 +1716,10 @@ el("disconnect").addEventListener("click", () => void action(async () => {
   applicationRefusals.delete(space); progress = progressNames.map(() => "waiting"); clearDetails();
   state(String(result.state), space); notice("");
 }));
-el("sync").addEventListener("click", () => void action(async () => { notice(""); await spaces(true); }));
+el("sync").addEventListener("click", () => void action(async () => {
+  if (addingSpace) return refreshAddSpacePicker();
+  notice(""); await spaces(true);
+}));
 el("refresh").addEventListener("click", () => void action(refresh));
 el("space").addEventListener("change", () => {
   signedInProvider = undefined; connection = undefined; selectionPending = true;
