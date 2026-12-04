@@ -44,7 +44,7 @@ try {
   }
   assert.equal(incumbent.result?.pid, daemon.pid, JSON.stringify(incumbent));
   assert.ok(incumbent.result?.startedAt);
-  native.running(daemon.pid!);
+  native.running(daemon.pid!, undefined, 0);
   const before = readFileSync(native.calls, "utf8").length;
   rmSync(home, { recursive: true });
   assert.equal(call("install", "--dry-run").result?.recovered, true);
@@ -67,7 +67,11 @@ try {
   const overridden = call("install");
   assert.equal(overridden.error?.cause?.code, "LIFETIME_RESTORE_UNAVAILABLE", JSON.stringify(overridden));
   assert.equal(existsSync(receipt), false);
-  native.running(process.pid);
+  native.running(daemon.pid!, undefined, process.pid);
+  const mismatchedExec = call("install");
+  assert.equal(mismatchedExec.error?.cause?.code, "LIFETIME_RESTORE_UNAVAILABLE", JSON.stringify(mismatchedExec));
+  assert.equal(existsSync(receipt), false);
+  native.running(process.pid, undefined, 0);
   const refused = call("install");
   assert.equal(refused.error?.code, "TARGET_UNAVAILABLE", JSON.stringify(refused));
   assert.equal(existsSync(receipt), false);

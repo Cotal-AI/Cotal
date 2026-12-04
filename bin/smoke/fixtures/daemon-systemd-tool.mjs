@@ -32,7 +32,7 @@ if (basename(process.argv[1]) === "loginctl") {
 } else if (basename(process.argv[1]) === "busctl" && context.mainPid && context.execStart) {
   if (args.slice(-3).join(" ") !== "ExecStartEx ExecStopEx ExecStopPostEx") process.exit(89);
   const property = data => JSON.stringify({ type: "a(sasasttttuii)", data });
-  console.log(property([[context.execStart[0], context.execStart, [], "0", "0", "0", "0", context.mainPid, 0, 0]]));
+  console.log(property([[context.execStart[0], context.execStart, [], "0", "0", "0", "0", context.execPid ?? context.mainPid, 0, 0]]));
   console.log(property([]));
   console.log(property([]));
   process.exit(0);

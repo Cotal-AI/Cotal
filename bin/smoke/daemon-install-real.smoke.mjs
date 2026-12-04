@@ -319,11 +319,17 @@ try {
     uninstallAttempted = false;
     ok("install");
     const incumbent = (await statusUntil(true)).body.result;
+    const invocation = spawnSync("systemctl", ["--user", "show", plan.unit, "--property=InvocationID", "--value"], { encoding: "utf8" });
+    const reload = spawnSync("systemctl", ["--user", "daemon-reload"], { encoding: "utf8" });
+    check("reload leaves the isolated service running", invocation.status === 0 && /^[a-f0-9]{32}$/.test(invocation.stdout.trim()) && reload.status === 0
+      && (await statusUntil(true)).body.result.pid === incumbent.pid);
     rmSync(home, { recursive: true });
     check("lost-home install preview verifies ownership without recreating state", ok("install", "--dry-run").recovered === true && !existsSync(home));
     check("install restores the receipt of an unchanged surviving Linux service", ok("install").recovered === true && existsSync(receipt));
     const restored = (await statusUntil(true)).body.result;
     check("lost-home recovery preserves the running daemon", restored.pid === incumbent.pid && restored.startedAt === incumbent.startedAt);
+    const after = spawnSync("systemctl", ["--user", "show", plan.unit, "--property=InvocationID", "--value"], { encoding: "utf8" });
+    check("post-reload recovery keeps the native invocation", after.status === 0 && after.stdout === invocation.stdout);
   }
   await checkDesktopControls();
   uninstallAttempted = true;

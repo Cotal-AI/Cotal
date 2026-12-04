@@ -21,10 +21,10 @@ export function lostHomeNativeFixture(root: string, home: string, accountHome: s
   return {
     calls,
     env: { XDG_CONFIG_HOME: config, PATH: filterDesktopApplicationPath(`${tools}:${process.env.PATH ?? "/usr/bin:/bin"}`, dirname(process.execPath)).path, DAEMON_UNIT_FIXTURE: context },
-    running(pid: number, workingDirectory = `!${userInfo().homedir}`) {
+    running(pid: number, workingDirectory = `!${userInfo().homedir}`, execPid = pid) {
       const argv = recordedSystemdArgv(readFileSync(unitPath, "utf8"));
       assert.equal(argv.at(-1), home);
-      write({ ...native, mainPid: pid, execStart: argv, workingDirectory });
+      write({ ...native, mainPid: pid, execPid, execStart: argv, workingDirectory });
     },
   };
 }
