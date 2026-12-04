@@ -65,7 +65,7 @@ export async function prepareDeadUpdater(context: Context) {
         e.sourceEntry = cli;
         e.sourceEntrySha256 = createHash("sha256").update(readFileSync(cli)).digest("hex");
         const manager = await managerViaDaemon({ paths }, { op: "manager-start", space: e.space });
-        assert.equal(manager.state, "answering");
+        assert.equal(manager.state, "answering", `initial Manager start returned ${manager.state}: ${JSON.stringify({ reason: manager.reason, lastRefusal: manager.lastRefusal, startupFailure: manager.startupFailure })}`);
         const daemon = await query("initial daemon");
         assert.equal(daemon.pid, report.daemonBefore.pid);
         assert.equal(daemon.version, report.source);

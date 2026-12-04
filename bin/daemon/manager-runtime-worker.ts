@@ -9,7 +9,7 @@ import { retainedManagerNode } from "./manager-runtime-node.js";
 
 /** Verify and retain the runtime off the serving thread. A Manager's lazy imports and the
  * bearer commands it gives seats must keep working even if the installed app disappears. */
-function retainAppRuntime(home: string, source: string): string {
+function retainAppRuntime(home: string, source: string, storeName = "app-manager-runtimes"): string {
   const inventory = (root: string, installedSource = false) => {
     if (!lstatSync(root).isDirectory()) throw new Error("the Cotal app runtime is not a real directory");
     return JSON.stringify(executionInventory(root, installedSource));
@@ -17,7 +17,7 @@ function retainAppRuntime(home: string, source: string): string {
   const expected = inventory(source, true);
   protectedExecutionEntry(process.execPath);
   const nodeHash = executionSha256(readFileSync(process.execPath));
-  const store = join(home, "daemon", process.platform === "win32" ? "mr" : "app-manager-runtimes");
+  const store = join(home, "daemon", process.platform === "win32" ? "mr" : storeName);
   checkDir(dirname(store));
   if (process.platform === "win32") {
     if (!existsSync(store)) mkSecretDir(store);
@@ -55,20 +55,20 @@ function retainAppRuntime(home: string, source: string): string {
   return retained;
 }
 
-function retainCliRuntime(home: string, source: string, logicalEntry: string): string {
-  const retained = retainAppRuntime(home, source);
+function retainCliRuntime(home: string, source: string, logicalEntry: string, daemonRuntimeNode?: string): string {
+  const retained = retainAppRuntime(home, source, daemonRuntimeNode ? "daemon-runtimes" : undefined);
   const loadedEntry = join(retained, "runtime", "dist", "cotal.js");
-  const launcher = `Object.defineProperty(globalThis, Symbol.for('cotal.execution.identity'), {value:Object.freeze(${JSON.stringify({ logicalEntry, launchEntry: logicalEntry, loadedEntry, hostedManagerHome: home })})});
+  const launcher = `Object.defineProperty(globalThis, Symbol.for('cotal.execution.identity'), {value:Object.freeze(${JSON.stringify({ logicalEntry, launchEntry: logicalEntry, loadedEntry, ...(daemonRuntimeNode ? { daemonRuntimeHome: home, daemonRuntimeNode } : { hostedManagerHome: home }) })})});
 Object.defineProperty(globalThis, Symbol.for('cotal.execution.started'), {value:true});
 process.argv[1] = ${JSON.stringify(loadedEntry)};
 await import('./runtime/dist/cotal-program.js');\n`;
   const key = executionSha256(launcher);
-  const file = join(retained, `manager-${process.platform === "win32" ? key.slice(0, 24) : key}.mjs`);
+  const file = join(retained, `${daemonRuntimeNode ? "daemon" : "manager"}-${process.platform === "win32" ? key.slice(0, 24) : key}.mjs`);
   if (!existsSync(file)) writeSecretFileAtomic(file, launcher);
   protectedExecutionEntry(file);
   if (!lstatSync(file).isFile() || readFileSync(file, "utf8") !== launcher) throw new Error("The retained Manager launcher does not match the installation identity");
   return file;
 }
 
-const { home, source, logicalEntry } = workerData as { home: string; source: string; logicalEntry?: string };
-parentPort!.postMessage(logicalEntry ? retainCliRuntime(home, source, logicalEntry) : retainAppRuntime(home, source));
+const { home, source, logicalEntry, daemonRuntimeNode } = workerData as { home: string; source: string; logicalEntry?: string; daemonRuntimeNode?: string };
+parentPort!.postMessage(logicalEntry ? retainCliRuntime(home, source, logicalEntry, daemonRuntimeNode) : retainAppRuntime(home, source));

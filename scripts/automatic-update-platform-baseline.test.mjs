@@ -21,6 +21,8 @@ test('historical source bootstrap cutoff is isolated from the upgrade environmen
 
 test('extension observations ask the driven CLI each time and read that root on disk', async () => {
   const config = mkdtempSync(join(tmpdir(), 'extension-root-'));
+  mkdirSync(join(config, 'extensions'));
+  writeFileSync(join(config, 'extensions', 'extensions.json'), JSON.stringify({ extensions: [{ version: 'legacy' }] }));
   const roots = ['old', 'selected', 'manual'].map(name => join(config, name));
   const entries = roots.map((root, index) => {
     mkdirSync(root);
@@ -34,7 +36,7 @@ test('extension observations ask the driven CLI each time and read that root on 
     return { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { kind: 'extensions', root: roots[calls++], items: [{ version: 'untrusted-display' }] } }) };
   };
   for (let i = 0; i < roots.length; i++) {
-    const observed = await baseline.observedExtensions({ config, run, platform: 'linux' });
+    const observed = await baseline.observedExtensions({ config, run });
     assert.equal(observed.root, roots[i]);
     assert.deepEqual(observed.extensions, [entries[i]]);
   }
@@ -45,13 +47,11 @@ test('extension root observation refuses missing or malformed public results wit
   const config = mkdtempSync(join(tmpdir(), 'extension-invalid-'));
   const valid = { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { kind: 'extensions', root: config } }) };
   for (const change of [{ exit: 1 }, { signal: 'SIGTERM' }, { timeout: true }, { stdout: 'not json' }, { stdout: '{}' }, { stdout: JSON.stringify({ result: { kind: 'extensions', root: 'relative' } }) }]) {
-    await assert.rejects(baseline.observedExtensions({ config, platform: 'linux', run: async () => ({ ...valid, ...change }) }));
+    await assert.rejects(baseline.observedExtensions({ config, run: async () => ({ ...valid, ...change }) }));
   }
-  for (const route of [{ platform: 'win32' }, { layout: 'checkout' }]) {
-    const observed = await baseline.observedExtensions({ config, ...route, run: async () => assert.fail('unsupported routes must remain canonical') });
-    assert.equal(observed.root, join(config, 'extensions'));
-    assert.deepEqual(observed.extensions, []);
-  }
+  const observed = await baseline.observedExtensions({ config, layout: 'checkout', run: async () => assert.fail('checkout must remain canonical') });
+  assert.equal(observed.root, join(config, 'extensions'));
+  assert.deepEqual(observed.extensions, []);
 });
 
 test('earlier extension inventory checks the original manifest and recorded package bytes', () => {

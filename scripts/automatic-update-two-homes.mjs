@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { createServer } from 'node:net';
 import { isMainEntry } from './main-entry.mjs';
 import { candidateRegistry } from './automatic-update-platform-baseline.mjs';
+import { isInstalledSelectionRoot } from './automatic-update-two-homes-evidence.mjs';
 
 /** Two homes share one installed CLI, but each must reconcile its own built-ins before launch. */
 export async function twoHomeUpgrade({ oldDirectory, targetDirectory, root, routes = ['up', 'launch', 'old-manager'] }) {
@@ -174,8 +175,8 @@ export function selectedConnectorRoot(canonical, entry, version, required = fals
   const file = lstatSync(path);
   assert(file.isFile() && !file.isSymbolicLink() && file.uid === process.getuid() && (file.mode & 0o077) === 0 && file.size <= 8192, 'selection record is not private');
   const record = JSON.parse(readFileSync(path, 'utf8'));
-  const root = join(path, '..', 'cotal');
-  assert(record.v === 1 && record.entry === entry && record.version === version && record.root === root, 'invalid installed selection');
+  const root = record?.root;
+  assert(record?.v === 1 && record.entry === entry && record.version === version && isInstalledSelectionRoot(path, root), 'invalid installed selection');
   for (let current = root; current !== canonical; current = resolve(current, '..')) {
     assert(current !== resolve(current, '..'), 'selection escaped config');
     const stat = lstatSync(current);

@@ -257,6 +257,8 @@ The check runs in the background. The entry screen and help requests neither che
 JSON, plain, CI and redirected output receive no notice.
 Version output reports the cached update state without waiting for the registry. If the recorded
 updater is still running, version output says to wait rather than asking you to restore the update.
+When a running Manager receives a spawn during an installation change, it waits before launching
+the seat and keeps answering other requests. If the lock wait expires, retry once the update finishes.
 
 Before replacing the global package, the updater verifies both the target and previous release
 archives and fetches the installed first-party extensions with their dependency closures in a
