@@ -122,7 +122,7 @@ export interface ClientCounters {
 }
 
 /** Send a bounded machine-control request after authenticating the daemon's live process. */
-export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "timeoutMs">, request: { op: "manager-start" | "manager-status" | "manager-repair-cleanup"; space: string } | { op: "managers-stop" | "managers-abort-restart" } | { op: "managers-prepare-restart"; checkWorkflowsOnly?: true; holdWorkflowsOnly?: true } | { op: "connectors-repair"; spaces?: readonly string[] }): Promise<HostedManager | DaemonStatus> {
+export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "timeoutMs">, request: { op: "manager-start" | "manager-status" | "manager-repair-cleanup"; space: string } | { op: "managers-stop" | "managers-abort-restart" } | { op: "managers-prepare-restart"; checkWorkflowsOnly?: true; holdWorkflowsOnly?: true; checkHostedHandoff?: true } | { op: "connectors-repair"; spaces?: readonly string[] }): Promise<HostedManager | DaemonStatus> {
   const sock = await openVerified(opts);
   try {
     const id = randomUUID().replaceAll("-", "");

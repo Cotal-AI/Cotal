@@ -2,6 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, managerStartBudgetMs, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild } from "./manager-unit.js";
+import { retainedManagerRuntime } from "./manager-runtime-node.js";
 import { attachHostedManagerUnit, attachHostedManagerUnits, verifyHostedHandoff } from "./manager-adoption.js";
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
 import { readSavedSpaces } from "./account-reconcile.js";
@@ -958,16 +959,12 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const identity = executionIdentity();
     const source = dirname(dirname(identity?.loadedEntry ?? argv.at(-1)!));
     const appRuntime = existsSync(join(source, "desktop-runtime.json"));
-    if (independentUnits && identity && !appRuntime) {
-      const launcher = await retainAppRuntime(source, identity.logicalEntry);
+    const retaining = retainedManagerRuntime(source, argv.at(-1)!, identity?.logicalEntry, !!independentUnits, appRuntime, retainAppRuntime);
+    if (retaining) {
+      const retained = await retaining;
       if (closed || generationPending || l.stopping) return l.view;
-      node = join(dirname(launcher), "cotal-node");
-      argv[argv.length - 1] = launcher;
-    } else if ((process.platform === "darwin" || process.platform === "linux") && appRuntime) {
-      const retained = await retainAppRuntime(source);
-      if (closed || generationPending || l.stopping) return l.view;
-      node = join(retained, "cotal-node");
-      argv[argv.length - 1] = join(retained, "runtime", "dist", "cotal.js");
+      node = retained.node;
+      argv[argv.length - 1] = retained.entry;
     }
     closeProbeSession(l);
     l.exchangeFailedUntil = undefined;

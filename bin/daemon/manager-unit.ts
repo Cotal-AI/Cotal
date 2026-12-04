@@ -1,16 +1,13 @@
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, lstatSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, rmSync } from "node:fs";
 import { writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { MAX_LINE_BYTES, type DaemonPaths } from "./endpoint.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import type { ManagerBinding, ManagerInvocation } from "./manager-withdrawal.js";
 import type { ManagerHost, ManagerIdentity as Identity, ManagerLocation, ManagerTicket as Ticket } from "./manager-host.js";
-import { linuxManagerHost } from "./manager-host-linux.js";
-import { darwinManagerHost } from "./manager-host-darwin.js";
-
-const platformManagerHost = process.platform === "darwin" ? darwinManagerHost : linuxManagerHost;
+import { platformManagerHost } from "./manager-host-platform.js";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 export const managerStartBudgetMs = 90_000;
@@ -111,6 +108,10 @@ export class ManagerUnit extends EventEmitter {
     if (!this.host.alive(this.id)) return;
     const invocation = await this.verifyNative();
     if (expectedInvocation && invocation !== expectedInvocation) throw new Error("The hosted Manager invocation changed before stop");
+    if (process.platform === "win32") {
+      try { await this.request({ kind: "stop" }); }
+      catch (error) { if (this.host.alive(this.id)) throw error; }
+    }
     await this.host.stop(this.where, this.id, invocation, this.ticket);
     if (this.host.alive(this.id)) throw new Error("The hosted Manager unit did not confirm exit");
   }
@@ -194,6 +195,11 @@ export async function launchManagerUnit(home: string, space: string, paths: Daem
       try { await child.verifyNative(); return child; }
       catch (error) { child.release(); throw error; }
     }
+    if (process.platform === "win32") {
+      const failure = `${where.file}.failure`;
+      const info = lstatSync(failure, { throwIfNoEntry: false });
+      if (info?.isFile() && info.size <= 4096) throw new Error(`Windows Manager task: ${readFileSync(failure, "utf8")}`);
+    }
     await pause(50);
   } while (Date.now() < deadline);
   throw new ManagerUnitIdentityTimeout();
@@ -225,7 +231,7 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
       const frame = request.frame as Frame;
       const owner = readLifetimeRecord(paths.lock);
       const daemon = peer.pid === owner?.pid && owner.start && (peer.birth === undefined || peer.birth === owner.start) && processBirth(peer.pid) === owner.start;
-      if (!daemon && frame.kind !== "machine-agents") return socket.destroy();
+      if (!daemon && frame.kind !== "machine-agents" && !(process.platform === "win32" && frame.kind === "stop")) return socket.destroy();
       if (daemon && owner?.start) {
         if (parent && (parent.pid !== owner.pid || parent.birth !== owner.start)) receive?.({ kind: "machine-supervisor-changed" });
         parent = { pid: owner.pid, birth: owner.start };

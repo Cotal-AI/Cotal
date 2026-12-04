@@ -450,6 +450,11 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       }
       if (req.op === "managers-prepare-restart" || req.op === "managers-abort-restart") {
         managerResult(async () => {
+          if (req.op === "managers-prepare-restart" && req.checkHostedHandoff) {
+            await resumed;
+            if (!await managers.prepareHandoff()) throw new Error("This service cannot retain all of its hosted Managers");
+            try { return status(); } finally { managers.abortHandoff(); }
+          }
           if (req.op === "managers-prepare-restart" && req.checkWorkflowsOnly) {
             await managers.generationSeats().catch(error => {
               if (error instanceof HostedWorkflowsActive) throw new HostedManagerRefusal("GENERATION_PENDING", error.message, error.message);
@@ -697,6 +702,8 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         if (spaces.length) log(`daemon: resumed ${spaces.length} recorded service connection(s)`);
       }, () => {}),
     ]);
+    if (process.platform === "win32" && opts.independentManagerUnits && managers.all().every(manager => !manager.hostingIntent || manager.state === "answering"))
+      (await import("./update-windows-result.js")).confirmWindowsActivation(opts.version);
   }));
   const stopDiskFullRecheck = diskFull.startRecheck();
 

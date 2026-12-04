@@ -8,9 +8,10 @@ import type { HostedAgents } from "./protocol.js";
 import { daemonManagerIntentFile, matchesManagerInvocation, readManagerWithdrawal, withdrawalFile, writeManagerWithdrawal, type ManagerInvocation } from "./manager-withdrawal.js";
 import { managerCleanupFile } from "./manager-cleanup.js";
 import { removeServiceRecords } from "./service-records.js";
+import { supportsIndependentManagers } from "./manager-host-platform.js";
 
 async function withUnits<T>(paths: DaemonPaths, daemonHome: string | undefined, use: (space: string, unit: NonNullable<Awaited<ReturnType<typeof findManagerUnit>>>) => Promise<T>, reap = false): Promise<T[]> {
-  if (process.platform !== "linux" && process.platform !== "darwin") return [];
+  if (!supportsIndependentManagers) return [];
   const home = daemonHome ?? homeCotalDir();
   const dir = join(home, "daemon");
   if (!lstatSync(dir, { throwIfNoEntry: false })) return [];
@@ -38,7 +39,7 @@ export function offlineManagerInventory(paths: DaemonPaths, home: string) {
 }
 
 export async function stopIndependentManagers(paths: DaemonPaths, home?: string): Promise<void> {
-  await withUnits(paths, home, async (_space, unit) => unit.stopUnit(), process.platform === "darwin");
+  await withUnits(paths, home, async (_space, unit) => unit.stopUnit(), process.platform !== "linux");
 }
 
 export async function stopIndependentManager(paths: DaemonPaths, home: string, space: string, local: boolean, expected: ManagerInvocation): Promise<void> {
