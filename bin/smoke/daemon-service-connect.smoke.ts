@@ -149,6 +149,7 @@ const retainedInterruptedUpdate = process.argv.includes("--retained-interrupted-
 // AGTEC-7275 qualification: the retained-Manager slice still restarts the daemon's serving sockets.
 const retainedServiceConnection = process.argv.includes("--retained-service-connection");
 const retainedAutoUpdate = process.argv.includes("--retained-auto-update");
+const retainedSlowUpdate = process.argv.includes("--retained-slow-update");
 const retainedOfflineStop = process.argv.includes("--retained-offline-stop");
 const retainedOfflineLogout = process.argv.includes("--retained-offline-logout");
 const retainedDamagedLocalLogout = process.argv.includes("--retained-damaged-local-logout");
@@ -5925,10 +5926,14 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
         if (retainHostedRepro || occupiedBridgeRepro) {
           const name = "retained_upgrade_seat";
           const pin = { instanceId: manager.instanceId };
-          const target = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
+          const resolveTarget = () => resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
+          const target = await resolveTarget();
+          const renewProbeAuth = retainedAutoUpdate && realManagerUnits;
           const control = { versionSkew: (text: string) => text, roster: async () => [] };
-          const call = (op: "start" | "stop" | "ps" | "managerStatus", args?: Record<string, unknown>) =>
-            askManager(control, ON, target.server, op, args, target.auth, "owner", 40_000, pin);
+          const call = async (op: "start" | "stop" | "ps" | "managerStatus", args?: Record<string, unknown>) => {
+            const { server, auth } = renewProbeAuth ? await resolveTarget() : target;
+            return askManager(control, ON, server, op, args, auth, "owner", 40_000, pin);
+          };
           const provisioner = new CotalEndpoint({ space: ON, servers: target.server, creds: await mintCreds(ctx[0]!.auth, newIdentity(), "provisioner"),
             channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
             card: { name: "retained-upgrade-provisioner", kind: "endpoint" } });
@@ -5936,14 +5941,18 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             await provisioner.start();
             await provisionAgentDurables(provisioner, { owner: fixture.owner, actor: "cli", lifecycleUid: cliLifecycle });
           } finally { await provisioner.stop(); }
-          const token = await fetch(`${idpUrl}/token`, { headers: { authorization: `Bearer ${SESSION}` } });
-          assert.ok(token.ok);
-          const { token: idpToken } = await token.json() as { token: string };
-          const exchange = await fetch(`${catalogTarget}/exchange`, {
-            method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, actor: "cli" }),
-          });
-          assert.ok(exchange.ok, `fixture messaging exchange returned ${exchange.status}`);
-          const { token: bearer } = await exchange.json() as { token: string };
+          const fetchBearer = async () => {
+            const token = await fetch(`${idpUrl}/token`, { headers: { authorization: `Bearer ${SESSION}` } });
+            assert.ok(token.ok);
+            const { token: idpToken } = await token.json() as { token: string };
+            const exchange = await fetch(`${catalogTarget}/exchange`, {
+              method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, actor: "cli" }),
+            });
+            assert.ok(exchange.ok, `fixture messaging exchange returned ${exchange.status}`);
+            return (await exchange.json() as { token: string }).token;
+          };
+          // Keep the probe usable without changing the Manager or seat being observed.
+          const bearer = renewProbeAuth ? fetchBearer : await fetchBearer();
           const caller = new CotalEndpoint({ space: ON, servers: target.server, sentinelCreds: fixture.sentinelCreds, bearer,
             lifecycleUid: cliLifecycle, channels: [], registerPresence: false, watchPresence: false, watchChannels: false,
             card: { name: "retained-upgrade-probe", kind: "endpoint", owner: fixture.owner, actor: "cli" } });
@@ -6243,6 +6252,10 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                 check("RH automatic scheduler admits a host with a live seat", true);
                 return;
               }
+              if (retainedSlowUpdate) {
+                console.log("RH holding the scheduled update probe past five minutes before checking the retained seat");
+                await sleep(310_000);
+              }
             } else if (retainedSelfUpdate) {
               const gate = join(root, "updater-before-completion");
               const preload = join(root, "updater-before-completion.cjs");
@@ -6327,7 +6340,10 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             assert.equal(processBirth(previous.pid), birth);
             assert.equal(await retainedSeatReply(caller, previous.id, "retain-hosted:after"), `${previous.pid}:retain-hosted:after`);
             assert.deepEqual(await lease(), leaseBefore);
-            assert.equal(readFileSync(join(root, "seat-processes.log"), "utf8"), `start ${previous.pid}\n`, "the seat must neither relaunch nor disconnect");
+            // The slow run outlives the seat's 300 s credential, and each renewal reconnects its transport.
+            const seatEvents = () => readFileSync(join(root, "seat-processes.log"), "utf8").trimEnd().split("\n")
+              .filter(line => !retainedSlowUpdate || line !== `disconnect ${previous.pid}`);
+            assert.deepEqual(seatEvents(), [`start ${previous.pid}`], "the seat must neither relaunch nor disconnect");
             check(retainedAutoUpdate
               ? "RH scheduled update activates B with the same Manager, seat and mesh lease"
               : "RH installed daemon activates B with the same answering Manager and seat", true);
@@ -6375,7 +6391,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             assert.deepEqual(await seat(), previous);
             assert.deepEqual(await lease(), leaseBefore);
             assert.equal(await retainedSeatReply(caller, previous.id, "retain-hosted:after-crash"), `${previous.pid}:retain-hosted:after-crash`);
-            assert.equal(readFileSync(join(root, "seat-processes.log"), "utf8"), `start ${previous.pid}\n`);
+            assert.deepEqual(seatEvents(), [`start ${previous.pid}`], "the seat must neither relaunch nor disconnect after the crash");
             check("RH daemon crash reattaches to the same Manager, lease and seat", true);
             const other = ctx[1]!;
             grantActor(other.stateDir, { owner: deriveOwnerForIdpSubject((await loadOwnerSecret(other.store, OFF))!, idpOrigin, "machine-owner"), actor: "cli", scope: ["supervise", "spawn"], allowSubscribe: [], allowPublish: [] });
