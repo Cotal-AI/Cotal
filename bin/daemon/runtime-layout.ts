@@ -3,7 +3,7 @@ import { dirname, isAbsolute, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { executionIdentity } from "@cotal-ai/workspace";
 
-export const linkedRuntimeNotice = "This installation resolves dependencies outside the CLI package. The background service runs without a rolling worker; activation restarts the service and its hosted Managers.";
+export const linkedRuntimeNotice = "This installation keeps its dependencies outside the Cotal package. The background service runs without the rolling worker, so an update restarts the service and its hosted Managers.";
 
 export function usesLinkedLinuxRuntime(): boolean {
   if (process.platform !== "linux") return false;
