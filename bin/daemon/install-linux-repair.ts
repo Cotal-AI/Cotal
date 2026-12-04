@@ -27,13 +27,16 @@ export async function restoreLinuxLifetime(paths: DaemonPaths, receipt: UnitRece
   try {
     const source = readLocalRecordSource(receipt.unitPath, 64 * 1024, true)?.toString("utf8");
     if (!source || sourceDigest(source) !== receipt.unitSha256) throw new Error("the unit source changed");
-    const observe = () => observeSystemdRepairUnit((file, args, env, timeout) => nativeRun(file, args, env ?? daemonUserServiceEnv(), timeout), receipt, source);
+    const observe = () => observeSystemdRepairUnit((file, args, env, timeout) => nativeRun(file, args, env ?? daemonUserServiceEnv(), timeout), receipt, source, undefined, "lifetime");
     const before = observe();
     const birth = before.pid > 0 ? processBirth(before.pid) : undefined;
     if (!birth) throw new Error("no live native daemon was verified");
-    await recoverServiceLifetime(paths, before.pid, birth);
-    const after = observe();
-    if (after.pid !== before.pid || after.invocation !== before.invocation || processBirth(after.pid) !== birth) throw new Error("the native daemon lifetime changed");
+    const verify = () => {
+      const current = observe();
+      if (current.pid !== before.pid || current.invocation !== before.invocation || processBirth(current.pid) !== birth) throw new Error("the native daemon lifetime changed");
+    };
+    await recoverServiceLifetime(paths, before.pid, birth, verify);
+    verify();
   } catch (cause) {
     throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "Cotal couldn't verify the running background service again. The service and its agents were left running.", { native: { code: "LIFETIME_RESTORE_UNAVAILABLE" }, cause });
   }
@@ -77,7 +80,7 @@ export function missingSystemdProgram(source: string): boolean {
 }
 
 /** Verify the loaded effective command separately from the fragment's on-disk digest. */
-export function observeSystemdRepairUnit(run: NativeRun, receipt: UnitReceipt, source: string, previousSource?: string): { pid: number; settled: boolean; enabled: boolean; invocation: string } {
+export function observeSystemdRepairUnit(run: NativeRun, receipt: UnitReceipt, source: string, previousSource?: string, purpose?: "lifetime"): { pid: number; settled: boolean; enabled: boolean; invocation: string } {
   const unavailable = () => new CommandFailure("refused", "TARGET_UNAVAILABLE", "the recorded systemd unit's loaded definition could not be verified; nothing was changed");
   const conflict = () => new CommandFailure("refused", "CONFLICT", "the loaded systemd unit does not prove the recorded source and command; nothing was changed");
   const fields = ["Id", "LoadState", "FragmentPath", "DropInPaths", "NeedDaemonReload", "Transient", "MainPID", "ControlPID", "ActiveState", "SubState", "UnitFileState", "InvocationID", "WorkingDirectory", "Job"];
@@ -122,7 +125,9 @@ export function observeSystemdRepairUnit(run: NativeRun, receipt: UnitReceipt, s
   const matches = (expected: string[]) => program === expected[0] && JSON.stringify(args) === JSON.stringify(expected.map((part, i) => i ? part.replaceAll("$", "$$$$") : part));
   if (JSON.stringify(flags) !== "[]" || (!matches(argv) && !(previousSource && settled && matches(recordedSystemdArgv(previousSource))))) throw conflict();
   // Reload can replace ExecStart while retaining MainPID from an earlier command.
-  if (pid > 0 && value.data[0][7] !== pid) throw conflict();
+  // A zero PID is usable only by lifetime recovery, which also verifies the socket peer and rechecks the invocation.
+  const execPid = value.data[0][7];
+  if (pid > 0 && execPid !== pid && !(execPid === 0 && purpose === "lifetime")) throw conflict();
   if (needsReload !== "no" && !settled) throw conflict();
   return { pid, settled, enabled: enabled === "enabled", invocation };
 }

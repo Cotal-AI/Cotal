@@ -296,11 +296,12 @@ export async function openVerified(opts: Pick<QueryOptions, "paths" | "peerUid" 
 }
 
 /** Recovery can ask only the kernel-verified systemd MainPID to restore its own missing lock. */
-export async function recoverServiceLifetime(paths: DaemonPaths, pid: number, birth: string): Promise<void> {
+export async function recoverServiceLifetime(paths: DaemonPaths, pid: number, birth: string, verifyNativeLifetime: () => void): Promise<void> {
   if (process.platform !== "linux") throw new Error("unsupported lifetime recovery");
   if (lstatSync(paths.lock, { throwIfNoEntry: false })) throw new Error("the lifetime lock path is already occupied");
   const socket = await openUnixPeer({ paths }, { pid, birth });
   try {
+    verifyNativeLifetime();
     const id = randomUUID();
     socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "restore-lifetime" }));
     const reply = JSON.parse(await readLine(socket, 5000)) as DaemonResponse;
