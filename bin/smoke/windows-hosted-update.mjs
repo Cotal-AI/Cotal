@@ -35,8 +35,11 @@ const prefix = join(scratch, 'p');
 const runtime = join(prefix, 'node_modules', 'cotal-ai');
 const node = process.execPath;
 const cli = join(runtime, 'dist', 'cotal.js');
-const env = { ...process.env, PATH: `${prefix}${delimiter}${process.env.PATH}`, npm_config_prefix: prefix,
+const cleanEnv = { ...process.env };
+for (const key of Object.keys(cleanEnv)) if (key.toUpperCase().startsWith('COTAL_')) delete cleanEnv[key];
+const env = { ...cleanEnv, PATH: `${prefix}${delimiter}${process.env.PATH}`, npm_config_prefix: prefix,
   npm_config_cache: join(scratch, 'cache'), npm_config_fetch_retries: '0', DO_NOT_TRACK: '1' };
+if (process.env.COTAL_TELEMETRY !== undefined) env.COTAL_TELEMETRY = process.env.COTAL_TELEMETRY;
 const report = { head: process.env.GITHUB_SHA, verdict, published };
 const note = (key, value) => {
   report[key] = value;
