@@ -5,9 +5,8 @@ import { defaultComputerName, readComputerName, saveComputerName } from "./compu
 import { codeSpan, findMesh } from "@cotal-ai/workspace";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { daemonCommandCopy } from "./guidance.js";
-import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, writeAccountSpaceIntent, type AccountCloud, type AccountCloudReason } from "./account-retry.js";
+import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, writeAccountSpaceIntent, type AccountCloudReason, type AccountPollContext } from "./account-retry.js";
 import { IdpSessionRejectedError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, signedInMachineAccounts, withIdpSessionDir } from "@cotal-ai/auth";
-import type { SpaceCatalogSnapshot } from "@cotal-ai/cli";
 import { accountComputerId, accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
@@ -15,7 +14,7 @@ import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import type { AccountScope, CloudRepair } from "./cloud-repair.js";
 
 const ACCOUNT_POLL_MS = 5_000;
-type AccountContext = { state: AccountComputerStatus; etag?: string; lastHeartbeat: number; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud };
+type AccountContext = AccountPollContext & { work?: Promise<void>; pollAt?: number; logged?: string };
 
 function readSignedOutIdp(home: string): string | undefined {
   const file = join(home, "daemon", "signed-out-account.json");
@@ -204,7 +203,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       if (context.work || context.state.mode === "per-space" || context.state.mode === "sign-in-required") return;
       const now = Date.now();
       if (context.retryAt > now || (scheduled && !context.retryAt && (context.pollAt ?? 0) > now)) return;
-      const hooks = { beginRetry, finishRetry, requireSignIn };
+      const hooks = { beginRetry, finishRetry, requireSignIn, log };
       context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { reconciler.accountHealth(account.ownerKey, !polled.transient && context.state.mode !== "sign-in-required"); }).catch((error: unknown) => {
         if (context.abort.signal.aborted || abort.signal.aborted) return;
         if (error instanceof IdpSessionRejectedError) { requireSignIn(context); reconciler.accountHealth(account.ownerKey, false); return; }

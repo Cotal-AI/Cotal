@@ -10,7 +10,7 @@ import { createServer } from "node:http";
 import { saveIdpSession, requestAccountMachine, signedInMachineAccounts } from "@cotal-ai/auth";
 import { remoteManagerClient, type ComputerVitals } from "@cotal-ai/manager";
 import { createAccountReconciler } from "../daemon/account-reconcile.js";
-import { pollAccountComputer } from "../daemon/account-retry.js";
+import { pollAccountComputer, type AccountPollContext } from "../daemon/account-retry.js";
 import { ACK_MAX_BYTES, createCloudRepair, type RepairAck } from "../daemon/cloud-repair.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
@@ -191,26 +191,28 @@ async function checkOversizedRepairPoll(vitals: ComputerVitals) {
     refresh: neverCalled, start: neverCalled, disconnect: neverCalled,
   });
   const repair = createCloudRepair({ plan: neverCalled, apply: neverCalled, busy: neverCalled }, { scope: neverCalled });
-  const context = {
-    state: { mode: "account" as const, hostSupport: "unknown" as const, spaces: [] },
+  const context: AccountPollContext = {
+    state: { mode: "account", hostSupport: "unknown", spaces: [] },
     lastHeartbeat: 0, abort: new AbortController(), failures: 0, retryAt: 0,
     snapshot: { v: 1 as const, account, spaces },
   };
   const before = { puts, gets };
+  const logs: string[] = [];
+  const hooks = { beginRetry: neverCalled, finishRetry: () => {}, requireSignIn: neverCalled, log: (line: string) => { logs.push(line); } };
+  const poll = (name: string) => pollAccountComputer(machineHome, account, machineId, name, "test", vitals, undefined,
+    reconciler, context, context.abort.signal, hooks, repair);
   try {
     const metadata = { name: "repair-capacity", platform: process.platform, daemonVersion: "test", managers, vitals, capabilities: ["repair-v1"] };
     assert.ok(Buffer.byteLength(JSON.stringify(metadata)) < 16384);
     assert.ok(Buffer.byteLength(JSON.stringify({ ...metadata, repair: ack })) > 16384);
-    await pollAccountComputer(machineHome, account, machineId, "repair-capacity", "test", vitals, undefined,
-      reconciler, context, context.abort.signal,
-      { beginRetry: neverCalled, finishRetry: () => {}, requireSignIn: neverCalled }, repair);
+    await poll(metadata.name);
     assert.equal(puts, before.puts + 1);
     assert.equal(gets, before.gets + 1, "the large heartbeat does not stop the desired-spaces GET");
     assert.deepEqual(registration?.managers, managers);
     assert.deepEqual(registration?.vitals, vitals);
     assert.deepEqual(registration?.capabilities, ["repair-v1"]);
     assert.equal(registration?.managerStartFailures, undefined);
-    const wireAck = registration?.repair as (RepairAck & { trimmed?: true }) | undefined;
+    const wireAck = registration?.repair as RepairAck | undefined;
     assert.ok(wireAck?.steps?.length && wireAck.steps.length < ack.steps!.length);
     const compactSteps = ack.steps!.map(({ change: _change, ...step }) => step);
     assert.deepEqual(wireAck, {
@@ -218,20 +220,26 @@ async function checkOversizedRepairPoll(vitals: ComputerVitals) {
     });
     const next = { ...registration, repair: { ...wireAck, steps: compactSteps.slice(0, wireAck.steps.length + 1) } };
     assert.ok(Buffer.byteLength(JSON.stringify(next)) > 16384, "every step that fits was sent");
-    assert.equal(readFileSync(file, "utf8"), saved);
+    assert.deepEqual(logs, ["cloud repair: revision 7 ack was trimmed to fit the heartbeat"]);
     console.log("ok near-limit heartbeat trims the saved repair ack and still polls desired spaces");
-  } finally { await repair.close(); await services.close(); }
-}
 
-async function checkRepairBudget(identity: string, legacy: NonNullable<Parameters<typeof requestAccountMachine>[0]["metadata"]>) {
-  const full = { ...legacy, name: "", capabilities: ["repair-v1"] };
-  full.name = "x".repeat(16384 - Buffer.byteLength(JSON.stringify(full)));
-  assert.equal(Buffer.byteLength(JSON.stringify(full)), 16384);
-  await requestAccountMachine({ dir: machineHome, idpUrl, machineId: identity, method: "PUT", metadata: {
-    ...full, repair: { revision: 7, state: "planned", completedAt: "2026-12-04T00:00:00.000Z" },
-  } });
-  assert.deepEqual(registration, full, "when the ack cannot fit, all required metadata still goes out");
-  console.log("ok the ack is omitted when required metadata fills the entire budget");
+    const full = { ...metadata, name: "" };
+    full.name = "x".repeat(16384 - Buffer.byteLength(JSON.stringify(full)));
+    context.snapshot = { v: 1, account, spaces };
+    context.lastHeartbeat = 0;
+    await poll(full.name);
+    assert.deepEqual({ ...registration }, full, "when the ack cannot fit, all required metadata still goes out");
+    assert.equal(gets, before.gets + 2, "omitting the ack still allows the desired-spaces GET");
+    assert.equal(logs.at(-1), "cloud repair: revision 7 ack did not fit in the heartbeat; will retry on the next heartbeat");
+    assert.equal(context.repairHeartbeat?.delivery, "omitted");
+    await poll(full.name);
+    assert.equal(puts, before.puts + 3, "the hosting change triggers one new heartbeat");
+    assert.deepEqual(registration?.repair, ack, "the next heartbeat sends the intact saved answer when room opens");
+    assert.equal(context.repairHeartbeat?.delivery, "full");
+    assert.equal(logs.length, 2);
+    assert.equal(readFileSync(file, "utf8"), saved);
+    console.log("ok omission is logged and a later heartbeat with room resends the intact repair ack");
+  } finally { await repair.close(); await services.close(); }
 }
 
 try {
@@ -434,7 +442,6 @@ try {
   assert.ok(refreshed.ok && refreshed.result.account?.mode === "signed-out");
   assert.notEqual(refreshed.result.vitals?.sampledAt, firstSample);
   holdGet = false;
-  await checkRepairBudget(identity, legacy);
   await checkOversizedRepairPoll(sized);
   console.log(`account computers smoke passed; retained private fixture ${root}`);
 } finally { await daemon.close(); fixture.closeAllConnections(); await new Promise<void>(resolve => fixture.close(() => resolve())); }

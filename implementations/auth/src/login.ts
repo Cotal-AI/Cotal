@@ -790,6 +790,8 @@ export function signedInMachineAccounts(dir: string): AuthSpaceCatalogAccount[] 
 export async function requestAccountMachine(opts: {
   dir: string; idpUrl: string; machineId: string; method: "PUT" | "GET";
   metadata?: ComputerRegistrationMetadata;
+  /** Called after shedding the Manager start report, with the remaining UTF-8 bytes for the repair value. Undefined omits it. */
+  fitRepair?: (bytesAvailable: number) => object | undefined;
   etag?: string; signal?: AbortSignal;
   intent?: { spaceId: string; enabled: boolean; expectedRevision: number };
 }): Promise<{ status: number; etag?: string; body?: unknown; retryAfterMs?: number }> {
@@ -805,7 +807,7 @@ export async function requestAccountMachine(opts: {
   if (opts.method === "PUT") headers["content-type"] = "application/json";
   const body = opts.method !== "PUT" ? undefined : opts.intent
     ? JSON.stringify({ enabled: opts.intent.enabled, expectedRevision: opts.intent.expectedRevision })
-    : computerRegistrationBody(opts.metadata);
+    : computerRegistrationBody(opts.metadata, opts.fitRepair);
   const response = await idpFetch(url, { method: opts.method, headers, redirect: "manual", ...(opts.method === "PUT" ? { body } : {}) }, opts.signal);
   const etag = response.headers.get("etag");
   // A refusal can name a removed computer. Other error bodies stay unread.
