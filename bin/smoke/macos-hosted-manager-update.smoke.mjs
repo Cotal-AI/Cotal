@@ -79,8 +79,8 @@ async function qualifyLaunchd(use) {
   const label = `ai.cotal.test.manager.${randomBytes(16).toString('hex')}`;
   const domain = `gui/${process.getuid()}`;
   const source = join(root, `${label}.plist`);
-  const ready = join(root, 'launchd-probe.json');
-  const script = join(root, 'launchd-probe.mjs');
+  const ready = join(root, `${label}.json`);
+  const script = join(root, `${label}.mjs`);
   const str = text => `<string>${text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')}</string>`;
   const argv = [process.execPath, script, project, ready];
   writeFileSync(script, `import {writeFileSync} from 'node:fs';
@@ -100,8 +100,9 @@ setInterval(()=>{},1000);`, { mode: 0o600 });
     const dictionary = darwinLaunchdJob(label);
     const list = ok(await run('/bin/launchctl', ['list'])).split('\n').filter(line => line.endsWith(`\t${label}`));
     const nativeIdentity = identity(observed.pid);
-    report.launchdProbe = { label, dictionary, list, process: observed, birth: nativeIdentity.start };
-    console.log('LAUNCHD MANAGER DEFINITION PROBE', JSON.stringify(report.launchdProbe));
+    const probe = { label, dictionary, list, process: observed, birth: nativeIdentity.start };
+    (report.launchdProbes ??= []).push(probe);
+    console.log('LAUNCHD MANAGER DEFINITION PROBE', JSON.stringify(probe));
     assert.deepEqual(observed.argv, argv);
     assert.equal(observed.cwd, project);
     assert.equal(observed.parent, 1);
@@ -119,6 +120,7 @@ setInterval(()=>{},1000);`, { mode: 0o600 });
     }
   }
   assert.equal(darwinLaunchdJob(label).state, 'absent');
+  console.log('LAUNCHD PROBE ABSENCE CONFIRMED', label);
 }
 
 async function registry() {
