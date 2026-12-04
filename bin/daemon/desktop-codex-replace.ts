@@ -1,34 +1,43 @@
+import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { win32 } from "node:path";
-import { normalizeConfirmText } from "@cotal-ai/seat";
+import { stripVTControlCharacters } from "node:util";
 import { CommandFailure } from "@cotal-ai/workspace";
 
 export const codexWindowsInstaller = "https://chatgpt.com/codex/install.ps1";
 export const codexReplaceBlocked = "Cannot replace older standalone install without confirmation:";
 const replacePrompt = "Replace it with the current Codex setup now? [y/N]:";
-const launchPrompt = normalizeConfirmText("Start Codex now? [y/N]:");
+const launchPrompt = "Start Codex now? [y/N]:";
 const installedLine = /Codex CLI \S+ installed successfully\./;
+const olderInstallLine = /^==> We found an older Codex install at (.+)$/;
+const stopTimeoutMs = 10_000;
 
 type Emit = (line: string) => void;
 
 /** Approve the replacement only; an unexpected question stops the installer. */
-export function codexReplacementConsole(write: Emit, progress: Emit) {
-  const replace = normalizeConfirmText(replacePrompt);
+export function codexReplacementConsole(dir: string, write: Emit, progress: Emit) {
   let output = "";
   let confirmed = false;
+  let answeredLine = "";
   return {
     get confirmed() { return confirmed; },
     push(chunk: string) {
       output = (output + chunk).slice(-4096);
-      const raw = output.split(/[\r\n]/).filter(line => normalizeConfirmText(line)).at(-1) ?? "";
-      const line = normalizeConfirmText(raw);
-      if (!confirmed && line === replace) {
+      const clean = stripVTControlCharacters(output);
+      const lines = clean.split(/[\r\n]+/).map(line => line.trim()).filter(Boolean);
+      const line = lines.at(-1) ?? "";
+      const promptSnapshot = lines.join("\n");
+      const target = lines.map(line => olderInstallLine.exec(line)?.[1]).findLast(Boolean);
+      if (!confirmed && line === replacePrompt && target && target.toLowerCase() === dir.toLowerCase()) {
         confirmed = true;
+        answeredLine = promptSnapshot;
         write("y\r");
         progress("Replacing the older Codex installation…");
-      } else if (line.endsWith("[y/N]:") && !(confirmed && line === replace)) {
-        return { question: raw, installed: confirmed && line === launchPrompt && installedLine.test(output) };
+      } else if (promptSnapshot !== answeredLine && /\?\s*(?:\[[^\]]+\])?\s*:?$|\[(?:y(?:es)?\s*[/|]\s*n(?:o)?|n(?:o)?\s*[/|]\s*y(?:es)?)\]\s*:?$/i.test(line)) {
+        // Read-Host can split its question and answer hint across writes.
+        if ([replacePrompt, launchPrompt].some(prompt => prompt.startsWith(line) && prompt !== line)) return;
+        return { question: line, installed: confirmed && line === launchPrompt && installedLine.test(clean) };
       }
     },
   };
@@ -38,27 +47,28 @@ export function codexReplacementFailure(reason: string, detail = ""): CommandFai
   return new CommandFailure("failed", "OPERATION_FAILED", reason, { native: { code: "CODEX_REPLACE_FAILED", detail } });
 }
 
-export async function replaceStandaloneCodex(powershell: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string) {
+export async function replaceStandaloneCodex(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string) {
   try {
     const folder = lstatSync(dir, { throwIfNoEntry: false });
     if (!folder?.isDirectory() || folder.isSymbolicLink() || !["codex.exe", "rg.exe"].every(name => lstatSync(win32.join(dir, name), { throwIfNoEntry: false })?.isFile())) {
-      throw codexReplacementFailure("Choose Check again because the older Codex installation is no longer at the expected location.");
+      throw codexReplacementFailure("The older Codex installation is no longer at the expected location.");
     }
   } catch (error) {
     if (error instanceof CommandFailure) throw error;
     throw codexReplacementFailure("Check that your Windows account can access the older Codex installation, then try again.");
   }
-  const result = await runReplacementConsole(powershell, command, env, timeoutMs, progress, clean).catch(error => {
-    throw codexReplacementFailure("Open PowerShell and run OpenAI’s Codex installer because Cotal couldn’t start its installer console.", clean(String(error)));
+  const result = await runReplacementConsole(powershell, taskkill, command, dir, env, timeoutMs, progress, clean).catch(error => {
+    throw codexReplacementFailure("Cotal couldn’t start OpenAI’s Codex installer.", clean(String(error)));
   });
   const detail = result.tail.join("\n");
-  if (result.unexpectedPrompt) throw codexReplacementFailure(`Open PowerShell and answer this question from OpenAI’s installer: ${result.unexpectedPrompt}`, detail);
+  if (result.stopUnconfirmed) throw codexReplacementFailure("Cotal couldn’t confirm that OpenAI’s installer stopped; wait for it to close before trying again.", detail);
+  if (result.unexpectedPrompt) throw codexReplacementFailure("Cotal stopped because OpenAI’s installer asked a question it could not approve.", detail);
   if (detail.includes("Could not download OpenAI’s Codex installer")) throw codexReplacementFailure("Check your internet connection because Cotal couldn’t download OpenAI’s Codex installer.", detail);
-  if (result.timedOut) throw codexReplacementFailure("Open PowerShell and run OpenAI’s Codex installer because the update did not finish in Cotal.", detail);
+  if (result.timedOut) throw codexReplacementFailure("OpenAI’s installer took too long and was stopped.", detail);
   if (detail.includes("Refusing to replace non-empty directory")) throw codexReplacementFailure("Check for unrelated files in the older Codex installation folder before updating it.", detail);
   if (/being used by another process|sharing violation/i.test(detail)) throw codexReplacementFailure("Close any running Codex processes before updating the older installation.", detail);
-  if (detail.includes(codexReplaceBlocked)) throw codexReplacementFailure("Open PowerShell and approve the replacement in OpenAI’s Codex installer because Cotal couldn’t confirm it.", detail);
-  if (result.code !== 0 && !result.installed) throw codexReplacementFailure("Open PowerShell and run OpenAI’s Codex installer to see why it stopped.", detail);
+  if (detail.includes(codexReplaceBlocked)) throw codexReplacementFailure("OpenAI’s installer did not accept the replacement confirmation.", detail);
+  if (result.code !== 0 && !result.installed) throw codexReplacementFailure("OpenAI’s installer stopped before completing the Codex update.", detail);
   let replaced = false;
   try { replaced = result.confirmed && lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true; }
   catch { throw codexReplacementFailure("Choose Check again because Cotal could not read the Codex installation after the update.", detail); }
@@ -66,18 +76,35 @@ export async function replaceStandaloneCodex(powershell: string, command: string
   return { code: 0, timedOut: false, tail: result.tail };
 }
 
-async function runReplacementConsole(powershell: string, command: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string) {
+async function runReplacementConsole(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string) {
   const { spawn } = await import("@lydell/node-pty");
   const args = ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64")];
   const proc = spawn(powershell, args, { cwd: homedir(), env, cols: 512, rows: 24, useConptyDll: true });
-  const prompts = codexReplacementConsole(input => proc.write(input), progress);
-  return new Promise<{ code: number; timedOut: boolean; confirmed: boolean; installed: boolean; tail: string[]; unexpectedPrompt?: string }>(resolve => {
+  const prompts = codexReplacementConsole(dir, input => proc.write(input), progress);
+  return new Promise<{ code: number; timedOut: boolean; confirmed: boolean; installed: boolean; tail: string[]; unexpectedPrompt?: string; stopUnconfirmed: boolean }>(resolve => {
     let output = "", timedOut = false, stopping = false, installed = false;
     let unexpectedPrompt: string | undefined;
+    let stopTimer: ReturnType<typeof setTimeout> | undefined;
+    let exitCode: number | undefined;
+    let treeStopped = false;
+    const finish = (code: number, stopUnconfirmed: boolean) => {
+      clearTimeout(timer);
+      clearTimeout(stopTimer);
+      clearInterval(watch);
+      resolve({ code, stopUnconfirmed, timedOut, confirmed: prompts.confirmed, installed, unexpectedPrompt, tail: output.split(/[\r\n]+/).map(clean).filter(Boolean).slice(-40) });
+    };
     const stop = () => {
       if (stopping) return;
       stopping = true;
-      try { proc.kill(); } catch { /* The installer may have already exited. */ }
+      clearTimeout(timer);
+      stopTimer = setTimeout(() => {
+        try { proc.kill(); } catch { /* The console may have already exited. */ }
+        finish(-1, true);
+      }, stopTimeoutMs);
+      execFile(taskkill, ["/T", "/F", "/PID", String(proc.pid)], { windowsHide: true, timeout: stopTimeoutMs }, error => {
+        treeStopped = !error;
+        if (exitCode !== undefined) finish(exitCode, !treeStopped);
+      });
     };
     proc.onData(chunk => {
       output = (output + chunk).slice(-16_384);
@@ -92,10 +119,9 @@ async function runReplacementConsole(powershell: string, command: string, env: N
     const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
     const caller = process.ppid;
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") stop(); } }, 2_000);
-    proc.onExit(({ exitCode }) => {
-      clearTimeout(timer);
-      clearInterval(watch);
-      resolve({ code: exitCode, timedOut, confirmed: prompts.confirmed, installed, unexpectedPrompt, tail: output.split(/[\r\n]+/).map(clean).filter(Boolean).slice(-40) });
+    proc.onExit(event => {
+      exitCode = event.exitCode;
+      if (!stopping || treeStopped) finish(exitCode, false);
     });
   });
 }

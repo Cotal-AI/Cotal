@@ -155,7 +155,7 @@ export class AgentApps {
         this.apps = orderedApps(result.apps ?? []); this.error = undefined;
         if (refresh) {
           const codex = this.activity.get("codex");
-          if (codex?.kind === "updated" || codex?.kind === "update-failed") this.activity.delete("codex");
+          if (codex?.kind === "updated" || codex?.kind === "update-failed" || codex?.kind === "replace-required") this.activity.delete("codex");
         }
         this.management = result.management;
         this.serviceOwner = result.serviceOwner;
@@ -273,7 +273,8 @@ export class AgentApps {
 
   private act(app: AgentApp, kind: NonNullable<RowView["action"]>["kind"]): void {
     if (kind === "open-page") { const activity = this.activity.get(app.name); if (activity && "url" in activity && activity.url) this.host.openUrl(activity.url); return; }
-    if (kind === "update") void this.install(app.name, true);
+    if (kind === "retry-update") void this.install(app.name);
+    else if (kind === "update") void this.install(app.name, true);
     else void (kind === "install" ? this.install(app.name) : this.signIn(app.name));
   }
 

@@ -522,8 +522,16 @@ const appsScenarios = [
       await page.evaluate(() => window.__codexFinish());
       await row.getByText(outcome === "done" ? "Codex is installed" : "Check for unrelated files in the older Codex installation folder before updating it.", { exact: true }).waitFor();
       assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests), [{ op: "agent-app-install", name: "codex" }, { op: "agent-app-install", name: "codex", replace: true }]);
-      assert.deepEqual(await row.getByRole("button").allTextContents(), outcome === "done" ? ["Sign in"] : []);
+      assert.deepEqual(await row.getByRole("button").allTextContents(), outcome === "done" ? ["Sign in"] : ["Try again"]);
       assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:codex", "agent-app-install:codex"]);
+      if (outcome === "refused") {
+        await row.getByRole("button", { name: "Try again: Codex" }).click();
+        await update.waitFor();
+        assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests.at(-1)), { op: "agent-app-install", name: "codex" });
+        await page.locator("#apps-panel").getByRole("button", { name: "Check again" }).click();
+        await row.getByRole("button", { name: "Install: Codex", exact: true }).waitFor();
+        assert.equal(await update.count(), 0);
+      }
     },
   })),
   { name: "agent-apps-before-setup", state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local" }, act: async page => {

@@ -253,7 +253,7 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
     const command = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { ${fetch} } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
     if (replacement) {
       const replaceEnv = { ...windowsEnv, CODEX_NON_INTERACTIVE: "0", CODEX_INSTALL_DIR: dir, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" };
-      return await replaceStandaloneCodex(powershell, command, dir, replaceEnv, timeoutMs, replacement, shownLine);
+      return await replaceStandaloneCodex(powershell, win32.join(root, "System32", "taskkill.exe"), command, dir, replaceEnv, timeoutMs, replacement, shownLine);
     }
     return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: windowsEnv, timeoutMs, ...(emit ? { emit } : {}) });
   }
@@ -290,7 +290,7 @@ function shellStartupFiles(): { files: string[]; line: (dir: string) => string }
 
 /** Put `dir` on this account's PATH the way the makers' instructions do: the user PATH on Windows,
  *  the login shell's startup files elsewhere. Returns where it wrote. */
-async function addToAccountPath(dir: string): Promise<string> {
+async function addToAccountPath(dir: string, first = false): Promise<string> {
   if (process.platform === "win32") {
     const root = systemRoot();
     if (!root) throw new CommandFailure("refused", "UNSUPPORTED", "the Windows system directory is unavailable; PATH was not changed");
@@ -302,13 +302,19 @@ async function addToAccountPath(dir: string): Promise<string> {
     const script = [
       "$ErrorActionPreference = 'Stop'",
       "$d = $env:COTAL_ADD_PATH",
+      "$first = $env:COTAL_ADD_PATH_FIRST -eq '1'",
       "$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
       "try {",
       "  $p = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
       "  $kind = if ($key.GetValueNames() -contains 'Path') { $key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }",
       "  $have = @($p -split ';' | Where-Object { $_ } | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') })",
       "  $added = -not ($have -contains $d.TrimEnd('\\'))",
-      "  if ($added) { $key.SetValue('Path', $(if ($p) { $p.TrimEnd(';') + ';' + $d } else { $d }), $kind) }",
+      "  if ($first) {",
+      "    $rest = @($p -split ';' | Where-Object { $_ -and [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') -ine $d.TrimEnd('\\') })",
+      "    $next = (@($d) + $rest) -join ';'",
+      "    $added = $next -cne $p",
+      "    if ($added) { $key.SetValue('Path', $next, $kind) }",
+      "  } elseif ($added) { $key.SetValue('Path', $(if ($p) { $p.TrimEnd(';') + ';' + $d } else { $d }), $kind) }",
       "} finally { $key.Close() }",
       "if ($added) {",
       "  Add-Type -Namespace Cotal -Name UserEnvironment -MemberDefinition '[DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);'",
@@ -316,7 +322,7 @@ async function addToAccountPath(dir: string): Promise<string> {
       "  [void][Cotal.UserEnvironment]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 1000, [ref]$result)",
       "}",
     ].join("\n");
-    const ran = await run(win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { env: { ...process.env, COTAL_ADD_PATH: dir }, timeoutMs: 30_000 });
+    const ran = await run(win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { env: { ...process.env, COTAL_ADD_PATH: dir, COTAL_ADD_PATH_FIRST: first ? "1" : "0" }, timeoutMs: 30_000 });
     if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `the user PATH could not be changed: ${ran.tail.at(-1) ?? `exit ${ran.code}`}`);
     return "your user PATH";
   }
@@ -338,7 +344,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
   if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no installer for this operating system`);
   const canReplace = system === "win32" && name === "codex" && app.pkg === OFFICIAL_CONNECTORS.codex
     && installer.script === codexWindowsInstaller && installer.binDir === "%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin";
-  if (replace && !canReplace) throw codexReplacementFailure("Use OpenAI’s Codex installer; this installation of Cotal cannot replace the older Codex.");
+  if (replace && !canReplace) throw codexReplacementFailure("This installation of Cotal cannot replace the older Codex.");
   const before = await accountPath();
   const missingNeeds = installer.needs?.filter(command => !resolveOnPath(command, { ...process.env, PATH: before })) ?? [];
   if (missingNeeds.length) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the ${app.install.title} installer needs ${missingNeeds.join(" and ")} on PATH`, { native: { code: "INSTALLER_NEEDS", detail: missingNeeds.join(",") } });
@@ -355,14 +361,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
   }
   if (replace) {
     download("Checking that Windows can find Codex…");
-    const path = await accountPath();
-    const installed = win32.join(folder(installer.binDir), "codex.exe");
-    const selected = resolveOnPath("codex", { ...process.env, PATH: path });
-    let updatedIsOnPath = false;
-    try { updatedIsOnPath = !!selected && realpathSync.native(selected).toLowerCase() === realpathSync.native(installed).toLowerCase(); }
-    catch { throw codexReplacementFailure("Choose Check again because Cotal could not verify which Codex Windows will run.", ran.tail.join("\n")); }
-    if (!updatedIsOnPath) throw codexReplacementFailure("Put the updated standalone Codex first on your Windows PATH so Windows can find it.", ran.tail.join("\n"));
-    return { app: await row(app, path) };
+    return await finishCodexReplacement(app, folder(installer.binDir), ran.tail.join("\n"));
   }
   let path = await accountPath();
   let pathAdded: string | undefined;
@@ -377,6 +376,26 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
     if (unresolved().length) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install.title} is installed in ${dir} and Cotal added it to PATH in ${pathAdded}, but your login shell still does not find it`, { remedy: `add ${dir} to PATH in the startup file your login shell reads, then choose Check again` });
   }
   return { app: await row(app, path), ...(pathAdded ? { pathAdded } : {}) };
+}
+
+async function finishCodexReplacement(app: Declared, dir: string, detail: string) {
+  try {
+    let path = await accountPath();
+    const installed = realpathSync.native(win32.join(dir, "codex.exe")).toLowerCase();
+    const findsUpdatedCodex = () => {
+      const selected = resolveOnPath("codex", { ...process.env, PATH: path });
+      return !!selected && realpathSync.native(selected).toLowerCase() === installed;
+    };
+    let pathAdded: string | undefined;
+    if (!findsUpdatedCodex()) {
+      pathAdded = await addToAccountPath(dir, true);
+      path = await accountPath();
+    }
+    if (findsUpdatedCodex()) return { app: await row(app, path), ...(pathAdded ? { pathAdded } : {}) };
+  } catch (error) {
+    throw codexReplacementFailure("Codex was replaced, but Cotal couldn’t verify that Windows can find it.", `${detail}\n${shownLine(String(error))}`);
+  }
+  throw codexReplacementFailure("Codex was replaced, but Windows still finds a different copy first.", detail);
 }
 
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. */

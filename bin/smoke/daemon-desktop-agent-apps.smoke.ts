@@ -380,20 +380,25 @@ try {
 
 async function standardCells() {
   const replies: string[] = [], stages: string[] = [];
-  const replacement = codexReplacementConsole(value => replies.push(value), value => stages.push(value));
+  const dir = "C:\\Users\\Test User\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin";
+  const replacement = codexReplacementConsole(dir, value => replies.push(value), value => stages.push(value));
   replacement.push("Diagnostic: Replace it with the current Codex setup now? [y/N]: \r\n");
   const uninstall = replacement.push("Uninstall the existing npm-managed Codex now? [y/N]: ");
   check(uninstall?.question.trim() === "Uninstall the existing npm-managed Codex now? [y/N]:" && !uninstall.installed && !replies.length, "the installer stops at the unrelated uninstall prompt without replying");
-  replacement.push("\r\n");
+  replacement.push(`\r\n==> We found an older Codex install at ${dir}\r\n`);
   replacement.push("Replace it with the current Codex");
   check(!replacement.confirmed && !replies.length, "replacement waits for the full prompt");
   replacement.push(" setup now? \x1b[0m[y/N]: ");
-  replacement.push("\r\nReplace it with the current Codex setup now? [y/N]: ");
+  const repeated = replacement.push("\r\nReplace it with the current Codex setup now? [y/N]: ");
+  check(repeated?.installed === false, "a repeated replacement question stops the installer");
   const launch = replacement.push("\r\nCodex CLI 0.174.0 installed successfully.\r\nStart Codex now? [y/N]: ");
   check(launch?.installed, "the completed installer stops at its optional launch offer");
   assert.deepEqual(replies, ["y\r"]); checks++;
   assert.deepEqual(stages, ["Replacing the older Codex installation…"]); checks++;
   check(replacement.confirmed, "only the exact Codex replacement prompt is approved once");
+  const guarded = codexReplacementConsole(dir, () => assert.fail("unexpected confirmation"), () => {});
+  check(guarded.push("Continue with another installation?")?.question === "Continue with another installation?", "an unexpected question stops without a yes/no hint");
+  check(guarded.push("\r\n==> We found an older Codex install at C:\\Other\\Codex\\bin\r\nReplace it with the current Codex setup now? [y/N]: ")?.installed === false, "a replacement question for a different directory is refused");
   const approval = new URL("https://auth.openai.com/oauth/authorize");
   approval.search = new URLSearchParams({ client_id: "fixture", response_type: "code", redirect_uri: "http://localhost:1455/auth/callback", code_challenge_method: "S256", code_challenge: "a".repeat(43), state: "b".repeat(64) }).toString();
   check(approval.href.length > 200 && daemonAppApproval("codex", `Visit ${approval.href}`) === approval.href, "the full approved URL survives the service hop");

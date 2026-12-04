@@ -41,7 +41,7 @@ export interface RowView {
   tone: "ready" | "warn" | "missing" | "busy" | "failed" | "off";
   status: string;
   line?: string;
-  action?: { kind: "install" | "update" | "sign-in" | "open-page"; label: string; primary?: boolean };
+  action?: { kind: "install" | "update" | "retry-update" | "sign-in" | "open-page"; label: string; primary?: boolean };
   detail?: string;
 }
 
@@ -51,7 +51,7 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
   if (activity?.kind === "updating") return { tone: "busy", status: "Updating Codex…", line: activity.line ?? "Starting OpenAI’s installer…" };
   if (activity?.kind === "signing-in") return { tone: "busy", status: "Finish signing in in your browser", ...(activity.line ? { line: activity.line } : {}), ...(activity.url ? { action: { kind: "open-page", label: "Open sign-in page" } } : {}) };
   if (activity?.kind === "replace-required") return { tone: "warn", status: "Update Codex lets OpenAI’s installer replace your older standalone Codex installation.", action: { kind: "update", label: "Update Codex" }, detail: activity.detail };
-  if (activity?.kind === "update-failed") return { tone: "failed", status: activity.message, detail: activity.detail };
+  if (activity?.kind === "update-failed") return { tone: "failed", status: activity.message, action: { kind: "retry-update", label: "Try again" }, detail: activity.detail };
   const version = app.version ? ` · version ${app.version}` : "";
   if (activity?.kind === "updated") return { tone: isReady(app) ? "ready" : "warn", status: "Codex is installed", ...(app.state === "signed-out" ? { action: { kind: "sign-in", label: "Sign in" } } : {}) };
   if (activity?.kind === "failed") return { tone: "failed", status: `${activity.action === "install" ? "Couldn’t install" : "Couldn’t sign in"}: ${activity.message}`, action: { kind: activity.action, label: "Try again" }, ...(activity.detail ? { detail: activity.detail } : {}) };
