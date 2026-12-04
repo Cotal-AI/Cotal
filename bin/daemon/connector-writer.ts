@@ -19,8 +19,8 @@ export class ConnectorRepairRefusal extends Error {
 export interface ConnectorWriter {
   /** Reconcile before launching the agent host of `space`. */
   reconcile(space: string): Promise<void>;
-  /** The repair the person runs on this computer. */
-  repair(): Promise<void>;
+  /** Local repair. If supplied, check `needed` while taking the writer slot. */
+  repair(needed?: () => boolean): Promise<void>;
   /** The repair one account asked for. `updating` reads whether an update is in progress, which refuses it, and
    *  nothing runs. */
   repairFor(spaces: readonly string[], updating: () => boolean): Promise<void>;
@@ -39,19 +39,19 @@ export function connectorWriter(run: { readonly reconcile: () => Promise<void>; 
     if (spaces) account = { spaces, done: next };
     return next;
   };
-  const idle = async () => { while (task) await task.catch(() => undefined); };
   return {
     async reconcile(space) {
       while (account && !account.spaces.has(space)) await account.done.catch(() => undefined);
       return task ?? hold(run.reconcile);
     },
-    async repair() {
-      await idle();
+    async repair(needed) {
+      while (task) await task.catch(() => undefined);
+      if (needed && !needed()) return;
       return hold(run.repair);
     },
     async repairFor(spaces, updating) {
       const own = new Set(spaces);
-      await idle();
+      while (task) await task.catch(() => undefined);
       // From here to `hold`, nothing awaits: no launch can start or end between the check and the hold.
       if (updating()) throw new ConnectorRepairRefusal("GENERATION_PENDING", "an update is in progress, so the connectors were not set up");
       return hold(run.repair, own);

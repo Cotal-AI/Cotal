@@ -289,7 +289,7 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
     if (${process.argv.includes("--cold-reconcile-quota")}) assert.ok(elapsedMs > 120000, 'cold reconciliation must cross the former deadline');
     console.log('cold hosted reconciliation passed', elapsedMs, 'ms, seven current built-ins');
   `], { ...env, HOME: home, COTAL_HOME: join(home, ".cotal"), XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), npm_config_cache: join(home, "npm"), COTAL_SKIP_CONNECTOR_SEED: "1" }, args.includes("--cold-reconcile-quota") ? "15%" : undefined);
-} else if (args.includes("--retired-app-runtime")) {
+} else if (args.includes("--retired-app-runtime") || args.includes("--hosted-repair-refusal")) {
   const app = join(root, "Cotal.app", "Contents");
   const runtime = join(app, "Resources", "runtime");
   mkdirSync(dirname(runtime), { recursive: true });
@@ -297,7 +297,10 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
   renameSync(join(fixture, "hoisted-fix2-0.151.2"), runtime);
   copyFileSync(process.execPath, join(app, "MacOS", "cotal-node"));
   writeFileSync(join(runtime, "desktop-runtime.json"), "{}\n");
-  await run([join(repo, "node_modules/tsx/dist/cli.mjs"), join(repo, "bin/smoke/daemon-service-connect.smoke.ts"), "--hosting-only"], { ...env, COTAL_DAEMON_RETIRED_APP_RUNTIME: runtime });
+  const command = [join(repo, "node_modules/tsx/dist/cli.mjs"), join(repo, "bin/smoke/daemon-service-connect.smoke.ts"), "--hosting-only"];
+  const appEnv = { ...env, COTAL_DAEMON_RETIRED_APP_RUNTIME: runtime };
+  if (!args.includes("--hosted-repair-refusal")) await run(command, appEnv);
+  await run([...command, "--hosted-repair-refusal"], appEnv);
   console.log("daemon-generation-live: retired app runtime acceptance passed");
   process.exit(0);
 } else {
