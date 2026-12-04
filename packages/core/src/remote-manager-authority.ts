@@ -201,6 +201,8 @@ export interface RemoteRetainedAgentValidationRequest {
   target: { owner: string; actor: string; lifecycleUid: string };
   actorToken: string;
   sentinelCreds: string;
+  /** Include the current root's epoch-ms expiry when available; omit for v1 continuity callers. */
+  includeRootExpiresAt?: boolean;
 }
 
 /** Exact non-secret answer to one retained-agent validation request. */

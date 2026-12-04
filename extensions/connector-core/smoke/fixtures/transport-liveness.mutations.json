@@ -108,8 +108,8 @@
     {
       "name": "clean stop destroys the last connection issue",
       "file": "extensions/connector-core/src/agent.ts",
-      "find": "    await this.ep.stop();\n    await departure;",
-      "replace": "    this.lastConnectionError = undefined;\n    await this.ep.stop();\n    await departure;",
+      "find": "    await this.ep.stop(stopOptions);\n    await departure;",
+      "replace": "    this.lastConnectionError = undefined;\n    await this.ep.stop(stopOptions);\n    await departure;",
       "expectRed": "stop preserves the last connection issue for post-mortem diagnosis",
       "cell": "stop preserves the last connection issue for post-mortem diagnosis",
       "afterRestore": "pnpm --filter @cotal-ai/core build"

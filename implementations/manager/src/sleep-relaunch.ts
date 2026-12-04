@@ -461,7 +461,7 @@ async function resolveWakeLaunchSpec(
     cwd: wakeEntry.launch.cwd,
   };
   const spec = connector.buildLaunch(launchOpts);
-  spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(config, launchOpts.role), COTAL_HOST: hostname() };
+  spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(config, launchOpts.role), COTAL_HOST: hostname(), COTAL_WAKE_BACKLOG: "1" };
   return { ok: true as const, connector, runtime, launchOpts, spec, retainedSession };
 }
 
