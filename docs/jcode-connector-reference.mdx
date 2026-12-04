@@ -99,6 +99,14 @@ configured retention during a list. A row can appear idle on a different connect
 attached, and its metadata cannot bind the fork to the transcript the owner selected. Explicit
 `cotal spawn --resume <id>` still works as described above.
 
+On Linux, the picker can fork a running managed Jcode seat's current session into a new agent. The
+seat exports the session from its own home with its journal applied, 2 MiB at most, using the
+same reader. It refuses while it runs a turn or while an operator TUI is attached, because a turn
+started in the TUI is not visible to the seat. It reads the session twice and compares. The new
+agent checks the export and writes its fork the same way as above, before its first turn. Its
+record names an opaque reference rather than the source session id, and a relaunch under the same
+name continues that fork. The source session is not changed and keeps running.
+
 Connector diagnostics are written both to the spawning terminal and to an owner-only
 `<private-home>/logs/connector-<timestamp>-<pid>.log`, so a failed launch remains inspectable after
 the manager's launch error scrolls away. Public startup failures stay scrubbed to allow-listed

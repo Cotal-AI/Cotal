@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { JcodeClient, launchInstance, type ApiEvent } from "@1jehuang/jcode-sdk";
-import { loadAgentFile, type PresenceCondition } from "@cotal-ai/core";
+import { loadAgentFile, processRuntime, type PresenceCondition } from "@cotal-ai/core";
 import { mirrorJcodeCredentials, removeJcodeCredentials, shortSocketHome, type ShortSocketHome } from "./private-state.js";
 import { captureProcessIdentity, launchIdentityEnv, recordLaunch, recordOnceLaunch, stopOrphanedTree, stopPrivateTree, type ProcessIdentity } from "./private-lifecycle.js";
 import { connectSteerClient } from "./steer-replies.js";
 import { chooseSessionToResume, type ResumeCandidate } from "./session-resume.js";
+import { jcodeForkSource } from "./fork-source.js";
 import { forkJcodeSession, markJcodeForkBriefed, type JcodeFork } from "./session-fork.js";
 import { activeModelRoute, describeRoute, effectiveProvider } from "./route-identity.js";
 import { checkJcodeLaunchModel } from "./model-catalog.js";
@@ -124,7 +125,15 @@ export async function runJcodeHost(): Promise<void> {
   try {
     mirrorJcodeCredentials(home);
     // `cotal spawn --resume`: the fork is on disk before the seat's instance first reads its sessions.
-    if (resumeSource) {
+    // A live fork's export rides a private launch file; the seat records the launch's opaque reference.
+    const snapshotPath = process.env.COTAL_JCODE_RESUME_SNAPSHOT?.trim();
+    const snapshotSession = process.env.COTAL_JCODE_RESUME_SESSION?.trim();
+    delete process.env.COTAL_JCODE_RESUME_SNAPSHOT;
+    delete process.env.COTAL_JCODE_RESUME_SESSION;
+    if (resumeSource && snapshotPath) {
+      if (!snapshotSession) throw new Error("COTAL_JCODE_RESUME_SESSION is not set — a live fork must name the session its export holds");
+      fork = forkJcodeSession({ snapshot: { bytes: readFileSync(snapshotPath), sessionId: snapshotSession }, sessionId: resumeSource, seatHome: home, cwd });
+    } else if (resumeSource) {
       const sourceHome = process.env.COTAL_JCODE_RESUME_HOME?.trim();
       if (!sourceHome) throw new Error("COTAL_JCODE_RESUME_HOME is not set — the launch must name the home it validated the source in");
       fork = forkJcodeSession({ sourceHome, sessionId: resumeSource, seatHome: home, cwd });
@@ -754,9 +763,21 @@ export async function runJcodeHost(): Promise<void> {
     startControl?.close();
     await shutdown();
   };
+  // The Manager's live fork reads the session through the seat's own home (src/fork-source.ts).
+  const onForkSource = process.platform === "linux" ? jcodeForkSource({
+    directory: realpathSync(cwd),
+    home,
+    state: () => ({
+      busy: hostState.stopping || hostState.reconnecting || !hostState.initialized || hostState.driving || hostState.turnActive,
+      viewer: hostState.tui !== undefined,
+      sessionId: hostState.sessionId,
+    }),
+    runtimeId: () => processRuntime(config.lifecycleUid).id,
+  }) : undefined;
   startControl = startControlServer(agent, control, async () => ({ ok: false, error: "jcode has no lifecycle hook relay" }), {
     fatalBind: true,
     onShutdown: () => void shutdownControl(),
+    ...(onForkSource && { onForkSource }),
   });
 
   process.on("SIGINT", () => void shutdown(0, "SIGINT"));
