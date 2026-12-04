@@ -3,9 +3,8 @@ $ErrorActionPreference = 'Stop'
 
 function Invoke-Cell([string]$File, [string[]]$Arguments, [int]$Expected = 0) {
     $ErrorActionPreference = 'Continue'
-    $lines = @(& $File @Arguments 2>&1 | ForEach-Object { "$_" })
+    $lines = @(& $File @Arguments 2>&1 | ForEach-Object { Write-Host "$_"; "$_" })
     $code = $LASTEXITCODE
-    $lines | ForEach-Object { Write-Host $_ }
     Write-Host "Cell exit=$code, expected=$Expected"
     if ($code -ne $Expected) { throw "Unexpected cell exit: $code (expected $Expected)" }
     return ,$lines
@@ -78,8 +77,10 @@ if (gap) throw new Error(JSON.stringify(gap));
     $env:COTAL_CONNECTOR_COPY_TIMING = '1'
     Set-Location $Repo
     $tsx = Join-Path $Repo 'node_modules\tsx\dist\cli.mjs'
+    Write-Host "$([DateTime]::UtcNow.ToString('o')) START long-path ACL"
     $longAcl = Invoke-Cell $Node @($tsx, 'bin/smoke/windows-retention-long-acl.smoke.ts')
     if (-not ($longAcl -match '^COTAL_SMOKE_SENTINEL cells=4 passed=4 failed=0$')) { throw 'Missing long connector ACL evidence' }
+    Write-Host "$([DateTime]::UtcNow.ToString('o')) START retention"
     $retention = Invoke-Cell $Node @($tsx, 'packages/workspace/smoke/connector-retention-win32.smoke.ts')
     if (-not ($retention -match '^COTAL_SMOKE_SENTINEL cells=20 passed=20 failed=0$') -or
         -not ($retention -match '^PASS W7 native fresh-Manager')) { throw 'Missing native retention evidence' }
@@ -88,6 +89,7 @@ if (gap) throw new Error(JSON.stringify(gap));
     $deferred = Invoke-Cell $Node @($tsx, 'bin/smoke/windows-deferred-manager.smoke.ts')
     if (-not ($deferred -match '^COTAL_SMOKE_SENTINEL cells=5 passed=5 failed=0$')) { throw 'Missing hosted Manager evidence' }
     $fixture = Join-Path $privateRoot 'fixture'
+    Write-Host "$([DateTime]::UtcNow.ToString('o')) START fixture build"
     $null = Invoke-Cell $Node @('bin/smoke/build-daemon-upgrade-fixture.mjs', $fixture, '--workspace-source')
     $live = Invoke-Cell $Node @('bin/smoke/connector-copy-live.mjs', '--upgrade-fixture', $fixture) 1
     if (-not ($live -contains 'Repair: PASS 7/7') -or
@@ -141,11 +143,18 @@ try {
     $start.EnvironmentVariables['COTAL_TELEMETRY'] = 'off'
     $child = [Diagnostics.Process]::Start($start)
     try {
-        $out = $child.StandardOutput.ReadToEndAsync()
-        $err = $child.StandardError.ReadToEndAsync()
+        $readers = @($child.StandardOutput, $child.StandardError)
+        $reads = @($readers[0].ReadLineAsync(), $readers[1].ReadLineAsync())
+        while ($reads[0] -or $reads[1]) {
+            for ($i = 0; $i -lt $reads.Length; $i++) {
+                if (-not $reads[$i] -or -not $reads[$i].IsCompleted) { continue }
+                $line = $reads[$i].GetAwaiter().GetResult()
+                if ($null -eq $line) { $reads[$i] = $null }
+                else { Write-Host $line; $reads[$i] = $readers[$i].ReadLineAsync() }
+            }
+            Start-Sleep -Milliseconds 20
+        }
         $child.WaitForExit()
-        Write-Host ($out.GetAwaiter().GetResult())
-        Write-Host ($err.GetAwaiter().GetResult())
         Write-Host "Ordinary-account wrapper exit=$($child.ExitCode)"
         if ($child.ExitCode) { throw 'Ordinary-account smoke failed' }
     } finally { $child.Dispose() }
