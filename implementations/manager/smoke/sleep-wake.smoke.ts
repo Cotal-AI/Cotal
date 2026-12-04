@@ -75,6 +75,7 @@ import {
   type LaunchSpec,
   type LifecycleStateTransport,
   type Presence,
+  type RuntimeProvider,
   type StaticManagedSlotRow,
 } from "@cotal-ai/core";
 import "../../../extensions/pi/dist/index.js";
@@ -99,6 +100,8 @@ import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { Manager, type ManagerOptions } from "../dist/index.js";
 import { readSeatRecord, seatRecordPath } from "../src/resume.js";
 import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
+import { createRuntime } from "../src/runtime/index.js";
+import { LegacyPtyRuntime } from "../src/runtime/pty.js";
 
 const repoRoot = resolve(import.meta.dirname, "../../..");
 const piBinDir = process.env.COTAL_SMOKE_PI_BIN_DIR ?? join(repoRoot, "extensions", "pi", "node_modules", ".bin");
@@ -343,6 +346,7 @@ async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspac
     }
     await checkCustodialWakeRefusal(manager, peer, workspace, space, holders);
     await checkCustodialHandleFault(manager, peer, workspace, space, holders);
+    await checkArtifactWatcherHandleFault(manager, peer, workspace, space);
     for (const action of ["wake", "stop", "boot", "before-placement", "phase"] as const) {
       await checkFailedCustodyClear(manager, peer, workspace, space, holders, action);
     }
@@ -570,6 +574,48 @@ async function checkCustodialHandleFault(manager: Manager, peer: CotalEndpoint, 
       manager["runtimeFor"] = runtimeFor;
       rmSync(root, { recursive: true, force: true });
     }
+  }
+}
+
+async function checkArtifactWatcherHandleFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string): Promise<void> {
+  const name = "wake-artifact-watcher";
+  const runtime = new LegacyPtyRuntime();
+  const spawn = runtime.spawn.bind(runtime);
+  const children: AgentHandle[] = [];
+  const runtimeFor = manager["runtimeFor"];
+  let reads = 0;
+  runtime.spawn = (...args) => {
+    const handle = spawn(...args);
+    children.push(handle);
+    return Object.defineProperty(Object.create(handle), "waitForExit", {
+      get() {
+        reads++;
+        throw new SpawnRefused("smoke: returned handle cannot report its exit waiter");
+      },
+    });
+  };
+  const provider: RuntimeProvider = { kind: "runtime", name, available: () => true, create: () => runtime };
+  registry.register(provider);
+  try {
+    await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
+    const wrapped = createRuntime(name, "sleep-wake-smoke");
+    manager["runtimeFor"] = () => wrapped;
+    const reply = await manager.wake(name);
+    const state = readSeatRecord(workspace, space, name)?.state;
+    check("Cell 28b: a typed fault registering artifact cleanup after spawn stays unknown",
+      !reply.ok && reply.code === "OPERATION_UNKNOWN" && reply.error?.includes("custody was kept") &&
+      state === "waking" && reads === 1 && children.length === 1 && children[0]?.status() === "running" &&
+      !manager["agents"].has(name), { reply, state, reads, children: children.length, status: children[0]?.status() });
+  } finally {
+    manager["runtimeFor"] = runtimeFor;
+    registry.unregister("runtime", name);
+    for (const child of children) {
+      child.stop({ graceful: false });
+      await manager["awaitHandleExit"](child);
+    }
+    const entry = manager["sleepComponent"].asleep.get(name);
+    if (entry?.record.state === "waking") manager["sleepComponent"]["markAsleep"](entry);
+    if (entry) await manager["opStop"]({ name }, "operator", true);
   }
 }
 
@@ -880,7 +926,6 @@ try {
   // 0. Runtime contract & LegacyPtyRuntime sleepPolicy check
   // ---------------------------------------------------------------------------
   {
-    const { LegacyPtyRuntime } = await import("../src/runtime/pty.js");
     const pty = new LegacyPtyRuntime();
     check("0a: LegacyPtyRuntime declares sleepPolicy = 'stop'", (pty as { sleepPolicy?: unknown }).sleepPolicy === "stop", (pty as { sleepPolicy?: unknown }).sleepPolicy);
   }
@@ -2056,7 +2101,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
   shutdownErrors.map(String));
 
 // 55 baseline + 22a–22i + three checks each for holder, PTY confirmation, artifacts and custody (23–26) + shutdown.
-const EXPECTED_CHECKS = 92;
+const EXPECTED_CHECKS = 93;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
