@@ -349,7 +349,7 @@ function configurePiHome(homeDir: string, configDir: string, providerUrl: string
         api: "openai-completions",
         apiKey: "mock-key",
         compat: { supportsDeveloperRole: false },
-        models: [{ id: "gpt-6.2-sol", reasoning: true, input: ["text"] }],
+        models: ["gpt-6.2-sol", "quiesce-dm-probe"].map((id) => ({ id, reasoning: true, input: ["text"] })),
       },
     },
   }, null, 2));
@@ -388,9 +388,10 @@ async function checkDmHeldDuringSleep(
   manager: Manager, sender: CotalEndpoint, nc: NatsConnection, space: string, provider: LocalPiProvider,
 ): Promise<void> {
   const name = "quiesce-dm-seat";
+  const model = "quiesce-dm-probe";
   const firstDm = "DM_DURING_QUIESCE";
   const secondDm = "DM_AFTER_SLEEP";
-  const spawn = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+  const spawn = await manager.startAgent({ name, agent: "pi", model: `mock/${model}`, events: false });
   assert.ok(spawn.ok, JSON.stringify(spawn));
   assert.ok(await until(() => sender.getRoster().find((p) => p.card.name === name && p.status === "idle")));
   const { handle, id, lifecycleUid } = manager["agents"].get(name)!;
@@ -417,15 +418,14 @@ async function checkDmHeldDuringSleep(
     assert.ok(delivery, JSON.stringify(sleep));
     await delivery;
     assert.ok(sleep.ok && handle.status() === "exited", JSON.stringify(sleep));
-    assert.ok(!provider.turns.some((turn) => turn.lastUserText.includes(firstDm)), "old Pi must not handle the quiesced DM");
+    assert.ok(!provider.turns.some((turn) => turn.model === model), "old Pi must not handle the quiesced DM");
     await sender.unicastAttributed(principalKey(DEV_OWNER, id).key, secondDm);
     assert.ok(await until(async () => (await info()).num_pending >= 1, 5_000), "second DM must be pending before wake");
     const { config, num_ack_pending, num_pending } = await info();
     assert.ok(config.ack_wait, "DM consumer must report its ack wait");
-    const before = provider.turns.length;
     const wake = await manager.wake(name);
     assert.ok(wake.ok, JSON.stringify(wake));
-    const first = await until(() => provider.turns[before], 15_000);
+    const first = await until(() => provider.turns.find((turn) => turn.model === model), 15_000);
     assert.ok(first && (first.at - sentAt) * 1_000_000 < config.ack_wait, "first wake request must arrive within the original ack wait");
     const dms = first.lastUserText.match(/DM_DURING_QUIESCE|DM_AFTER_SLEEP/g) ?? [];
     check("held DM and asleep DM each appear once in the first wake model request",
