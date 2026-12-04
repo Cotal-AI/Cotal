@@ -216,6 +216,7 @@ connection's `limit`. The subjects, rows and refusals are in
 Set `initialDmBatch` to a positive safe integer to receive up to that many waiting DMs on the
 first connection before `start()` resolves. Register the `message` listener before calling
 `start()` to receive the batch. It can include copies the broker has available for redelivery.
+The broker can wait up to 1.5 seconds to fill the batch when some copies are still awaiting acknowledgement.
 Streaming delivery continues through the same inbox after the batch. The option requires
 `consume: true` (the default) and is refused with `consume: false` or `dmOnly`.
 

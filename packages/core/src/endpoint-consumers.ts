@@ -19,7 +19,9 @@ import { dmDurable, dmStream, taskStream, taskDurable, type ParsedSubject, parse
 import type { MessageMeta, CotalMessage, Delivery } from "./types.js";
 import { type JetStreamManager, type ConsumerMessages, jetstreamManager, type Consumer, type JsMsg, JetStreamApiCodes, type ConsumerInfo } from "@nats-io/jetstream";
 import { PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
-import { pullReadyDmBatch } from "./endpoint-dm-batch.js";
+
+const INITIAL_DM_FETCH_MS = 1_500;
+const INITIAL_DM_FETCH_DEADLINE_MS = 2_500;
 
 /** What the consumers component reads from its endpoint. State is read when it is used, never copied, a
  *  field it reassigns is written back through its setter, and every method is looked up on the endpoint
@@ -153,7 +155,7 @@ export class EndpointConsumers {
       : await this.bindTaskConsumer(stream, durable);
     const ackWaitMs = await ackWaitOf(consumer);
     const initialBatch = opts.inbox && this.firstConnect ? this.identity.initialDmBatch : undefined;
-    if (initialBatch) await this.bufferReadyDms(nc, stream, durable, initialBatch, ackWaitMs);
+    if (initialBatch) await this.bufferReadyDms(nc, consumer, initialBatch, ackWaitMs);
     if (this.conn.nc !== nc || this.lifecycle.stopped) return;
     const msgs = await consumer.consume();
     this.delivery.streamMsgs.push(msgs);
@@ -168,17 +170,32 @@ export class EndpointConsumers {
     });
   }
 
-  private async bufferReadyDms(nc: NatsConnection, stream: string, durable: string, batch: number, ackWaitMs: number): Promise<void> {
-    for await (const { message, delivery, term } of pullReadyDmBatch(nc, `_INBOX_${this.identity.connId}`, stream, durable, batch, ackWaitMs)) {
-      if (this.conn.nc !== nc || this.lifecycle.stopped) return;
-      const { subject, headers } = message;
-      const authed = this.authenticateStreamMsg({ subject, headers, json: () => message.json(), term });
-      if (!authed) continue;
-      if (authed.parsed.kind !== "inst") {
-        term();
-        continue;
+  private async bufferReadyDms(nc: NatsConnection, consumer: Consumer, limit: number, ackWaitMs: number): Promise<void> {
+    const { num_pending, num_ack_pending } = await consumer.info(true);
+    // NAKed copies still count as ack-pending. That count can also include copies whose
+    // ack wait has not elapsed, so put a short expiry on the broker request.
+    const max_messages = Math.min(limit, num_pending + num_ack_pending);
+    if (max_messages === 0 || this.conn.nc !== nc || this.lifecycle.stopped) return;
+    const batch = await consumer.fetch({ max_messages, expires: INITIAL_DM_FETCH_MS });
+    // A disconnected client pauses heartbeat tracking, so the broker expiry alone cannot bound startup.
+    const deadline = setTimeout(() => batch.stop(new Error("initial DM fetch did not finish")), INITIAL_DM_FETCH_DEADLINE_MS);
+    try {
+      for await (const message of batch) {
+        if (this.conn.nc !== nc || this.lifecycle.stopped) {
+          message.nak();
+          continue;
+        }
+        const authed = this.authenticateStreamMsg(message);
+        if (!authed) continue;
+        if (authed.parsed.kind !== "inst") {
+          message.term();
+          continue;
+        }
+        this.emit("message", authenticatedMessage(authed.msg, authed.parsed), durableDelivery(message, ackWaitMs),
+          { historical: false, kind: "dm" } satisfies MessageMeta);
       }
-      this.emit("message", authenticatedMessage(authed.msg, authed.parsed), delivery, { historical: false, kind: "dm" } satisfies MessageMeta);
+    } finally {
+      clearTimeout(deadline);
     }
   }
 
