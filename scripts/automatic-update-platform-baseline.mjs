@@ -185,9 +185,9 @@ export function extensionVersionChecks({extensions, before, target, fixture, ins
 }
 
 /** Ask the same public CLI the cell drives, then verify its manifest and packages on disk. */
-export async function observedExtensions({ config, run, platform = process.platform, layout = 'npm' }) {
+export async function observedExtensions({ config, run, layout = 'npm' }) {
   let root = join(config, 'extensions');
-  if (platform !== 'win32' && layout !== 'checkout') {
+  if (layout !== 'checkout') {
     const reply = await run(['ext', '--json']);
     assert(reply.exit === 0 && reply.signal === null && reply.timeout === false, 'extension root observation failed');
     const result = JSON.parse(reply.stdout).result;
