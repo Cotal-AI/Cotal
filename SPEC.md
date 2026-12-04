@@ -10101,15 +10101,30 @@ turning it on. Once on, the setting stays on. No reverse migration is defined.
 
 > **Pending owner decision 7.** The recommendation enables hiding in all governed spaces through a safe first hide or a space-owner switch with advance notice of session interruptions.
 
-**Entry is unavailable in this revision.** No space can enter scoped discovery until a later
-revision assigns the separate managed event-post rail (§15.22). Refuse creation of a space in
-scoped mode and every off-to-on transition, whether requested by the space owner or as part of
-a first hide. This applies even to an empty space with no publishers, events or memberships.
-It is not a restart rule, does not switch an existing space off, and does not refuse an
-otherwise supported withdrawal in its existing mode. Do not silently start unscoped.
+**Entry is unavailable in this revision.** Here a governed space is a user-auth space with
+§15 policy writes enabled. Policy writes and scoped discovery are separate settings. Creating
+an otherwise supported space without requesting scoped discovery starts it unscoped, including
+when creation requests policy writes. Each other requested setting must pass its own requirements.
+Do not treat installation or a create request as permission to enable policy writes.
 
-The following requirements govern entry once that binding exists. A new governed space then
-starts scoped and cannot admit a client that lacks the declaration. An existing space switches
+Refuse scoped creation and every off-to-on transition, even in an empty space. A restore,
+import or migration that would create a scoped space or turn discovery on is such an entry.
+A restart of the same space in its existing mode is not. Keep supported independent withdrawals
+available in the existing mode. For each refused entry, report the outcome to its caller:
+
+| Request | State and reply |
+| --- | --- |
+| Create in scoped mode | Create no space. Tell the caller scoped creation is unavailable and no space was created. Never substitute unscoped creation. |
+| Space owner requests the switch | Keep discovery off and prior admissions unchanged. Tell the owner scoped discovery is unavailable and neither the switch nor any inseparable rule was stored. |
+| Member requests a first hide | Keep discovery off. Tell the member hiding is unavailable, the hide was not stored and no request was sent to the space owner. Create no owner request or access-state entry for it. |
+
+None of these refusals queues a later switch, asks the owner to approve it or returns census
+counts. A separately submitted, supported unscoped operation keeps its own result.
+
+The following entry procedure applies only after the event-post binding (§15.22), listing
+schemas and trusted reader (§15.17), and session declaration encoding (§15.26) are specified,
+implemented and verified. Only then does a newly created governed space start scoped and
+refuse to admit a client that lacks the declaration. An existing space switches
 by an explicit act of the space owner or as part of a member's first hide. The size bound MUST already be on. Both switch paths require the §15.11 withdrawal
 reservation for the resulting scoped mode. The owner's choice to interrupt an incompatible
 client does not waive that check. For a member's hide, verify that no session would be stopped and that every admitted session still
