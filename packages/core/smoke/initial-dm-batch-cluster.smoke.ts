@@ -122,18 +122,15 @@ async function assertHeldCopies(jsm: JetStreamManager, stream: string, durable: 
   for (const { ack } of held) assert.equal((await jsm.streams.getMessage(stream, { seq: ack.seq }))?.seq, ack.seq);
 }
 
-async function assertBacklog(jsm: JetStreamManager, stream: string, durable: string, cell: BatchCase) {
+async function waitForPending(jsm: JetStreamManager, stream: string, durable: string, ready: number) {
   // The publish ack can beat the consumer leader's notification of the stream commit.
   const deadline = performance.now() + 1_000;
   let info = await jsm.consumers.info(stream, durable);
-  while (info.num_pending < cell.ready && performance.now() < deadline) {
+  while (info.num_pending < ready && performance.now() < deadline) {
     await delay(10);
     info = await jsm.consumers.info(stream, durable);
   }
-  assert.equal(info.config.num_replicas, 3);
-  assert.equal(info.cluster?.replicas?.length, 2);
-  assert.equal(info.num_pending, cell.ready);
-  assert.equal(info.num_ack_pending, cell.held);
+  return info;
 }
 
 async function probeWake(nc: NatsConnection, jsm: JetStreamManager, opts: EndpointOptions, sender: CotalEndpoint,
@@ -148,7 +145,11 @@ async function probeWake(nc: NatsConnection, jsm: JetStreamManager, opts: Endpoi
   try {
     const held = await leaveAckPending(nc, stream, durable, sender, waking.ref().id, cell.held);
     const ready = await postDms(sender, waking.ref().id, "ready", cell.ready);
-    await assertBacklog(jsm, stream, durable, cell);
+    const before = await waitForPending(jsm, stream, durable, cell.ready);
+    assert.equal(before.config.num_replicas, 3);
+    assert.equal(before.cluster?.replicas?.length, 2);
+    assert.equal(before.num_pending, cell.ready);
+    assert.equal(before.num_ack_pending, cell.held);
 
     const received: Array<[string, number | undefined]> = [];
     waking.on("message", (msg: CotalMessage, delivery: Delivery) => {
@@ -285,7 +286,7 @@ try {
   await old.stop({ beforeClose: () => heldDelivery.nak() });
   await sender.unicastAttributed(old.ref().id, "first while asleep");
   await sender.unicastAttributed(old.ref().id, "second while asleep");
-  const counts = await jsm.consumers.info(stream, durable);
+  const counts = await waitForPending(jsm, stream, durable, 2);
   check("wake begins with one ack-pending and two never-delivered DMs", counts.num_ack_pending === 1 && counts.num_pending === 2,
     { ackPending: counts.num_ack_pending, pending: counts.num_pending });
 
