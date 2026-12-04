@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, rmSync } from "node:fs";
+import { lstatSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli";
 import { darwinLaunchdJob } from "@cotal-ai/seat";
@@ -49,15 +49,6 @@ export function managerLaunchdReceipt(value: unknown, file: string, label: strin
   }
   checkDir(dirname(file));
   return row;
-}
-
-export function readManagerLaunchdRecord(file: string): unknown {
-  checkDir(dirname(file));
-  const stat = lstatSync(file);
-  if (!stat.isFile() || stat.uid !== process.geteuid!() || (stat.mode & 0o077) !== 0 || stat.size > 64 * 1024) {
-    throw new Error("Unsafe hosted Manager LaunchAgent record");
-  }
-  return JSON.parse(readFileSync(file, "utf8"));
 }
 
 export async function managerLaunchctl(args: string[], timeout = 8000): Promise<void> {
