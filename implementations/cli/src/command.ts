@@ -66,6 +66,7 @@ import {
   setInstalledExtensionsEnabled,
 } from "./ext-loader.js";
 import { recoverExtensionPromotion } from "./lib/extension-stage.js";
+import { acpLoadFailure } from "./lib/acp-refusal.js";
 import { offlineRemovalNeedsCache } from "./lib/extension-remove-cache.js";
 import { SeedChildFailure, deferredSeedRefusal, reconcileSeededConnectors, seedDowngradeRefusal } from "./seed/reconcile.js";
 import { readStamp } from "./seed/authority.js";
@@ -1269,8 +1270,12 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     try {
       cmd = await materializeExtensionCommand(cmd);
     } catch (e) {
-      stderrLine("✗ ", displayRemedy((e as Error).message), c.red);
-      process.exit(1);
+      const why = displayRemedy((e as Error).message);
+      stderrLine("✗ ", why, c.red);
+      const status = await acpLoadFailure((cmd as Command & { extension?: string }).extension, e, rest, why) ?? 1;
+      // The local text can name the extension folder, so the intake gets the class and a fixed line.
+      if (status !== 0) recordTelemetryFailure("refused", "DEPENDENCY_UNAVAILABLE", "the installed extension that provides this command could not be loaded");
+      process.exit(status);
     }
     parsed = parseOrExit(cmd, rest);
   }
