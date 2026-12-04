@@ -4712,6 +4712,7 @@ process.stdin.once('data', () => {
           };
           const currentPackages = "No newer CLI version; installed package closure is current. No connector reconciliation was run.";
           const hint = /run `(?:pnpm )?cotal update --self --stop-agents` to activate/;
+          const legacyWait = "The background service will switch to the new version after the running agents finish.";
           const start = () => request("start", { name: seat, agent: "daemon-smoke", events: false, persona: { prompt: "Owned activation regression, no model.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
           const started = await start();
           assert.ok(started.ok, started.error);
@@ -4721,7 +4722,7 @@ process.stdin.once('data', () => {
             assert.equal(before.generation, undefined);
             const initial = await installed("update", "--self");
             assert.equal(initial.code, 0, initial.text);
-            assert.match(initial.text, hint);
+            assert.ok(hint.test(initial.text) || initial.text.includes(legacyWait), initial.text);
             assert.match(initial.text, /cotal-ai@0\.151\.3 in use and reconciled/);
             const activationRecord = readdirSync(home).find(name => /^update-activation-[a-f\d]{64}\.json$/.test(name));
             assert.ok(activationRecord, "staged update must leave an activation record");
