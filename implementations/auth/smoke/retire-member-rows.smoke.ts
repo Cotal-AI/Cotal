@@ -9,6 +9,8 @@
  *      and its retirement completes.
  *   B. a managed agent enrolled and prepared for retirement through the plane, by a manager whose
  *      registration the real gate holds, leaves no membership row of its uid.
+ *   C. the scheduled sweep retires an expired chat session behind refused row files.
+ *   D. the scheduled sweep retires an expired holder while the session directory is unavailable.
  *
  * The evictor is the barrier's smoke override: the session never connects, so there is nothing to
  * evict, and eviction is not what this suite measures.
@@ -17,7 +19,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Kvm } from "@nats-io/kv";
@@ -31,8 +33,10 @@ import { deriveOwnerToken, newActorToken, openAuthAuthorityPlane, remoteManagerC
 import { openAuthorityClient } from "../src/authority-client.js";
 import { chatHolderHash } from "../src/chat-session-authority.js";
 import { CHAT_PARENT_ACTOR } from "../src/chat-parent-pin.js";
+import { readChatSessionRow } from "../src/chat-session-row.js";
+import { openChatAuthorityStore } from "../src/chat-session-store.js";
 import { grantActor } from "../src/ledger.js";
-import { openLifecycleRegistry } from "../src/lifecycle-registry.js";
+import { openLifecycleRegistry, registryStores } from "../src/lifecycle-registry.js";
 import { ensureRootCredential, ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
 import type { EvictPrincipal } from "../src/credential-ledger.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
@@ -86,7 +90,7 @@ try {
   closers.push(() => membership.close());
   const members = await new Kvm(membership).open(membersBucket(space));
 
-  const plane = await openAuthAuthorityPlane({ server: SERVERS, space, dir, identityRoot: dir, dataAccount, log: (l) => lines.push(l), probeEvictor: okEvictor });
+  const plane = await openAuthAuthorityPlane({ server: SERVERS, space, dir, identityRoot: dir, dataAccount, log: (l) => lines.push(l), probeEvictor: okEvictor, chatSweepMs: 150 });
   closers.push(() => plane.close());
 
   // ---- A. a chat session ----
@@ -95,7 +99,8 @@ try {
   const parentUid = mintLifecycleUid();
   // It is also the spawner B's managed agent is enrolled under.
   grantActor(dir, { owner: OWNER, actor: CHAT_PARENT_ACTOR, scope: ["spawn", "supervise"], allowSubscribe: READ, allowPublish: [], lifecycleUid: parentUid });
-  await ensureRootCredential(await openLifecycleRegistry(writer.nc, space), { owner: OWNER, actor: CHAT_PARENT_ACTOR, lifecycleUid: parentUid, managerInstance: "smoke" });
+  const registry = await openLifecycleRegistry(writer.nc, space);
+  await ensureRootCredential(registry, { owner: OWNER, actor: CHAT_PARENT_ACTOR, lifecycleUid: parentUid, managerInstance: "smoke" });
   const holderProof = randomUUID();
   const admitted = await plane.openChatSession({ owner: OWNER, holderHash: chatHolderHash(holderProof), read: READ, post: [], ttlSec: 600 });
   const chatPrincipal = principalKey(OWNER, admitted.actor).key;
@@ -142,6 +147,42 @@ try {
   check("the managed agent's retirement is prepared", prepared.kind === "manager-managed-agent-prepare-retirement" && prepared.target.lifecycleUid === workerUid, prepared);
   const workerLeft = await listLifecycleMemberChannels(members, workerPrincipal, workerUid);
   check("no membership row of the prepared agent's uid is left, of the 3 it held", workerLeft.length === 0, workerLeft);
+
+  // ---- C. malformed files in the scheduled chat sweep ----
+  console.log("\nC. the scheduled chat sweep keeps going after refusing individual files:");
+  const rows = join(dir, "chat-sessions");
+  const stray = "stray.json";
+  const badVersion = `u_${"2".repeat(26)}.chat_${"a".repeat(26)}.json`;
+  writeFileSync(join(rows, stray), "{}", { mode: 0o600 });
+  writeFileSync(join(rows, badVersion), JSON.stringify({ ver: { toString: null } }), { mode: 0o600 });
+  const expiring = await plane.openChatSession({ owner: OWNER, holderHash: chatHolderHash(randomUUID()), read: READ, post: [], ttlSec: 2 });
+  const state = () => readChatSessionRow(dir, OWNER, expiring.actor)?.row.state;
+  for (let i = 0; i < 100 && state() !== "retired"; i++) await wait(100);
+  for (const name of [stray, badVersion]) {
+    check(`the sweep logs the refused file ${name}`, lines.some((line) => line.includes("chat sweep skipped") && line.includes(name)), lines);
+  }
+  check("the scheduled sweep retired the expired session behind both refused files", state() === "retired", state());
+
+  // ---- D. the session directory is unavailable ----
+  console.log("\nD. the scheduled chat sweep keeps checking holder indexes while the session directory is unavailable:");
+  const { authKv, jsm } = registryStores(registry);
+  const chatStore = openChatAuthorityStore(authKv, jsm, space);
+  const holderHash = chatHolderHash(randomUUID());
+  const interrupted = await plane.openChatSession({ owner: OWNER, holderHash, read: READ, post: [], ttlSec: 2 });
+  const savedRows = join(dir, "chat-sessions-saved");
+  const quotaHeld = async () => (await chatStore.readQuota(OWNER))?.value.live.some((entry) => entry.holderHash === holderHash) === true;
+  const holderState = async () => (await chatStore.readHolder(OWNER, holderHash))?.value.state;
+  renameSync(rows, savedRows);
+  writeFileSync(rows, "not a directory", { mode: 0o600 });
+  for (let i = 0; i < 100 && await holderState() !== "retired"; i++) await wait(100);
+  check("the sweep reports the directory fault", lines.some((line) => line.includes("chat sweep could not scan chat-session files")), lines);
+  check("the holder index is retired with the row space offline", await holderState() === "retired");
+  check("the quota slot stays held until the row can be retired", await quotaHeld());
+  renameSync(rows, join(dir, "chat-sessions-obstruction"));
+  renameSync(savedRows, rows);
+  for (let i = 0; i < 100 && await quotaHeld(); i++) await wait(100);
+  check("after repair the sweep retires the row and releases the quota slot",
+    readChatSessionRow(dir, OWNER, interrupted.actor)?.row.state === "retired" && !await quotaHeld());
 } catch (e) {
   check(`the scenario ran without throwing: ${(e as Error).message}`, false, (e as Error).stack);
 } finally {
