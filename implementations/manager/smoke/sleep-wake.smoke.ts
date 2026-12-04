@@ -112,7 +112,10 @@ type CliResult = {
 };
 
 async function cotal(cwd: string, space: string, ...args: string[]): Promise<CliResult> {
-  const options = { cwd, encoding: "utf8" as const, timeout: 60_000, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" } };
+  const cleanEnv = { ...process.env };
+  for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
+  const env = { ...cleanEnv, COTAL_HOME: sandboxCotalHome, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_SKIP_ASSIST: "1", COTAL_NO_UPDATE_CHECK: "1" };
+  const options = { cwd, encoding: "utf8" as const, timeout: 60_000, env };
   const argv = args[0] === "__complete" ? args : [...args, "--space", space];
   const child = await runFile(process.execPath, [join(repoRoot, "bin", "dist", "cotal.js"), ...argv], options)
     .then(({ stdout, stderr }) => ({ status: 0, stdout, stderr }), (error: { code?: unknown; stdout: string; stderr: string }) => {
