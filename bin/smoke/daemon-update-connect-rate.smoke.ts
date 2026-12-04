@@ -139,6 +139,7 @@ const exchangeEvents: ExchangeEvent[] = [];
 let slowRestoreSpace: string | null = null;
 let slowRestoreMs = 0;
 let slowRestoreTriggered = false;
+let onSlowRestore: (() => void) | undefined;
 const forceRateLimitSpaces = new Set<string>();
 const forceUnavailableSpaces = new Set<string>();
 const shortTtlSpaces = new Set<string>();
@@ -155,6 +156,7 @@ async function createRelay(space: string, targetUrl: string): Promise<string> {
       const parsed = JSON.parse(rawBody.toString("utf8")) as { request?: { kind?: string } };
       if (parsed.request?.kind === "manager-goal-index-scan") {
         slowRestoreTriggered = true;
+        onSlowRestore?.();
         await sleep(slowRestoreMs);
       }
     }
@@ -479,6 +481,10 @@ try {
     env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
   });
+  let updateOutput = "";
+  for (const stream of [updater.stdout, updater.stderr]) stream.on("data", chunk => {
+    updateOutput = (updateOutput + String(chunk)).slice(-8192);
+  });
 
   // Observe status during the closing wait to verify ON never drops from `answering` once restored.
   let onReachedAnswering = false;
@@ -504,15 +510,23 @@ try {
     }
   })();
 
-  const killTimer = setTimeout(() => updater.kill("SIGTERM"), 45_000);
-  const updateExit = await new Promise<number | null>((r) => updater.once("exit", r));
+  let timeoutStage: string | undefined;
+  const stopUpdater = (stage: string) => { timeoutStage = stage; updater.kill("SIGTERM"); };
+  let killTimer = setTimeout(() => stopUpdater("the held goal scan never started"), 90_000);
+  onSlowRestore = () => {
+    clearTimeout(killTimer);
+    killTimer = setTimeout(() => stopUpdater("the updater did not finish after the held goal scan started"), slowRestoreMs + 30_000);
+  };
+  const updateExit = await new Promise<number | null>((r) => updater.once("close", r));
   clearTimeout(killTimer);
+  onSlowRestore = undefined;
   sampling = false;
   await sampler;
 
   const totalExchanges = exchangeEvents.length;
   const rateLimited = exchangeEvents.filter((e) => e.status === 429 && e.code === "RATE_LIMITED");
-  check("C1 manual update with a 25s slow hosted Manager restore exits 0", updateExit === 0, { updateExit });
+  check("C1 manual update with a 25s slow hosted Manager restore exits 0", slowRestoreTriggered && updateExit === 0, { updateExit, slowRestoreTriggered, timeoutStage });
+  if (updateExit !== 0 || !slowRestoreTriggered) console.log(updateOutput);
   check("C2 closing wait reuses the retained Manager control session (<= 16 exchanges across 25s wait)", totalExchanges <= 16, { totalExchanges });
   check("C3 closing wait triggers zero 429 RATE_LIMITED refusals", rateLimited.length === 0, { rateLimitedCount: rateLimited.length, first: rateLimited[0] });
   check("C4 already-answering hosted Manager is never rewritten to starting during the wait", onReachedAnswering && !onDroppedFromAnswering, { onReachedAnswering, onDroppedFromAnswering, onDropSample });
