@@ -435,8 +435,8 @@ function ownedDirectory(path: string): void {
   throw new Error(`connector retention directory is not private: ${path}`);
 }
 
-function assertWindowsRetentionPath(path: string): void {
-  const gap = localWriterGapWin32(path);
+function assertWindowsRetentionPath(path: string, requireEntryOwner = true): void {
+  const gap = localWriterGapWin32(path, requireEntryOwner);
   if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}`);
 }
 
@@ -451,7 +451,7 @@ function readRetentionRecord(path: string, limit: number): Buffer | undefined {
 }
 
 function resolveRetentionDirectory(path: string, what: string): string {
-  if (process.platform === "win32") assertWindowsRetentionPath(path);
+  if (process.platform === "win32") assertWindowsRetentionPath(path, path === resolve(globalConfigDir()));
   return protectedResolvedDirectory(path, what);
 }
 function ownedAncestors(path: string): void {

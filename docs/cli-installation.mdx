@@ -699,6 +699,18 @@ used. A missing or redirected global bin link, a conflicting `npm_config_prefix`
 root that disagrees with that prefix refuses before installation. Local/npx copies and source
 checkouts still install a separate global copy; Windows keeps npm's configured global root.
 
+On Windows, your account must own the connector retention directory. Other ordinary accounts
+must be unable to write it, delete its contents, or replace its parent directories. The path
+check refuses a drive root owned by Network Service. If connector reconciliation refuses, the
+npm updater attempts to restore the previous version.
+The CLI checks Windows extension staging and rollback scratch paths under the global config
+folder with the same drive-root ownership and access rules. The separate `COTAL_HOME` write
+check applies POSIX permissions only.
+
+If connector retention refuses because another account can delete a folder's contents, the npm
+self-update reports that folder in the CLI. Cotal Desktop's Updates settings run the desktop
+installer and cannot retry the npm update.
+
 From 0.167.1, self-update restores owner write permission on user-owned package, `dist`,
 `node_modules` and `lib` directories before checking release archives. It leaves file modes and
 other accounts' directories unchanged. If write access still fails, it names the user-owned

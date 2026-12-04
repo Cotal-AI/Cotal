@@ -1,5 +1,6 @@
 /** A replacement updater observes activation. The daemon remains the sole automatic restart owner. */
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
+import { join } from "node:path";
 import { CommandFailure, findMesh, homeCotalDir } from "@cotal-ai/workspace";
 import { BROKER_PROBE_MS, brokerUnavailable } from "./broker-reachability.js";
 import { openVerified, queryDaemon } from "./client.js";
@@ -73,6 +74,10 @@ export async function hostedContinuitySettled(managers: readonly HostedManager[]
 }
 
 export async function waitForInstalledDaemonGeneration(version: string, probe: GenerationWaitProbe = {}): Promise<void> {
+  // Resolving the Windows daemon pipe loads a native DLL. With no service receipt, there
+  // is nothing to wait for, and the updater may still need to replace that DLL on rollback.
+  if (process.platform === "win32" && !probe.installed &&
+      !lstatSync(unitReceiptFile({ state: join(homeCotalDir(), "daemon") }), { throwIfNoEntry: false })) return;
   let paths;
   try { paths = daemonPaths(); }
   catch (error) {
