@@ -1246,6 +1246,12 @@ new native fork before any model turn. If the source changed before copying, lis
 Manager recovery reopens that fork, including one that never took a turn. A missing or replaced
 copy is refused without forking the original again.
 
+On Linux, the picker can also fork a running managed Claude Code seat's current session into a new
+agent. The seat reads its transcript, 2 MiB at most, only between two answers from its command mod
+that agree no main turn is running and none started, and reads it twice. It needs the command mod,
+so Claude Code 2.1.330 or later with mods on. The new agent forks that copy the same way as a saved
+session, before any model turn. The source session is not changed and keeps running.
+
 - `cotal spawn --resume <id>` (foreground) is the primary surface: the transcript is on
   *your* machine, and errors are Claude's own stderr, inline.
 - `--detach --resume <id> --on <instance>` carries a session held on *your* machine to that

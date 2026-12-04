@@ -83,6 +83,9 @@ accepts("a usage answer with tokens and dollars", { id: ID, op: "usage", window:
 accepts("a usage answer with the window alone", { id: ID, op: "usage", window: 200000 });
 accepts("a model answer with an effort", { id: ID, op: "model", model: "opus", effort: "low" });
 accepts("a model answer with no effort and a 256-character id", { id: ID, op: "model", model: "m".repeat(256) });
+const SESSION = "0f8fad5b-d9cb-469f-a165-70867728950e";
+accepts("an idle state answer", { id: ID, op: "state", running: false, turns: 0, session: SESSION });
+accepts("a running state answer", { id: ID, op: "state", running: true, turns: 12, session: SESSION });
 accepts("a line of exactly 1 MiB", listOfBytes(MAX_LINE_BYTES));
 
 console.log("refused frames");
@@ -136,7 +139,11 @@ refuses("a model answer whose model has whitespace", { id: ID, op: "model", mode
 refuses("a model answer whose model is 257 characters", { id: ID, op: "model", model: "m".repeat(257) });
 refuses("a model answer whose effort is not a level word", { id: ID, op: "model", model: "opus", effort: "Low" });
 refuses("a model answer with an unknown field", { id: ID, op: "model", model: "opus", outcome: "switched" });
+refuses("a state answer whose running is not a boolean", { id: ID, op: "state", running: "no", turns: 0, session: SESSION });
+refuses("a state answer whose turns are negative", { id: ID, op: "state", running: false, turns: -1, session: SESSION });
+refuses("a state answer whose session is not a session id", { id: ID, op: "state", running: false, turns: 0, session: "sdk-session" });
+refuses("a state answer with an unknown field", { id: ID, op: "state", running: false, turns: 0, session: SESSION, path: "/x" });
 
-check("ran 25 accepted and 50 refused frames", accepted === 25 && refused === 50, { accepted, refused });
+check("ran 27 accepted and 54 refused frames", accepted === 27 && refused === 54, { accepted, refused });
 console.log(`command-frames.smoke: ${accepted} accepted, ${refused} refused`);
 finish();
