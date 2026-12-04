@@ -166,7 +166,7 @@ if (process.argv[2] === "--old-endpoint") {
     const safeRetry = (remedy: string | undefined) => remedy?.includes("the native service for that daemon") === true &&
       remedy.includes("retry the original uninstall command only if removal is still needed") && !remedy.includes("`cotal daemon uninstall");
     assert.ok(scoped(refusedError.remedy) && safeRetry(refusedError.remedy), "shutdown uncertainty inspects the selected daemon before retrying the original command");
-    assert.match(incompleteError.message, /Retry removal after resolving these spaces/);
+    assert.match(incompleteError.message, /Restore the required access and records before retrying removal/);
     console.log("  ✓ uninstall uncertainty advice preserves the selected daemon and original invocation");
     console.log("daemon-compat: passed (protocol fixture, not historical baseline proof)");
   } finally {

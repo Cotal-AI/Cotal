@@ -91,11 +91,17 @@ export function serviceFix(native: string | undefined): { label: string; fix: Se
 export function serviceSentence(error: unknown, fallback: string): string {
   if (error instanceof DaemonRefusal && error.native === "UNINSTALL_CLEANUP_INCOMPLETE" && error.detail) {
     const names = (value: unknown) => Array.isArray(value) ? value.filter(shownLabel).join(", ") : "";
-    const pending = names(error.detail.pending), local = names(error.detail.localFailures);
-    if (pending || local) return ["The background service stopped.",
-      pending && `Could not confirm disconnection from ${pending}. Check Computers in the dashboard for those spaces and remove this computer if it is still listed.`,
+    const { pending, restoreRegistration, signIn, restoreLocalRecords, managerUnconfirmed, localFailures } = error.detail;
+    const unconfirmed = names(pending), registrations = names(restoreRegistration), accounts = names(signIn);
+    const records = names(restoreLocalRecords), managers = names(managerUnconfirmed), local = names(localFailures);
+    if (unconfirmed || registrations || accounts || records || managers || local) return ["The background service stopped.",
+      unconfirmed && `Could not confirm disconnection from ${unconfirmed}. Check those spaces under Computers in the dashboard and remove this computer there if it is still listed. Restore access to the original space authority before retrying. If it is permanently unavailable, a retry cannot confirm its removal.`,
+      registrations && `Restore the original space registration for ${registrations} using its discovery URL or a backup. Changing Computers in the dashboard does not restore it. If you cannot restore it, uninstall cannot verify the disconnection.`,
+      accounts && `Sign in again with the original account for ${accounts} on this computer.`,
+      records && `Restore this computer's original local records for ${records}.`,
+      managers && `Manager registration removal is unconfirmed for ${managers}. Uninstall will not repeat it. Check Computers in the dashboard and contact the space operator to reconcile the registration.`,
       local && `Could not finish removing local service records for ${local}.`,
-      "Retry removal after resolving these spaces."].filter(Boolean).join(" ");
+      "The installation receipt was kept. Restore the required access and records before retrying removal."].filter(Boolean).join(" ");
   }
   return error instanceof DaemonRefusal && !forTerminal(error.message) ? error.message : fallback;
 }

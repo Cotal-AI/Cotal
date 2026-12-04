@@ -3,6 +3,7 @@
 import type { AuthSpaceCatalogAccount } from "@cotal-ai/core";
 import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, requestAccountMachine } from "@cotal-ai/auth";
 import { validateCatalogSnapshot, type SpaceCatalogSnapshot } from "@cotal-ai/cli";
+import { credentialFailure } from "@cotal-ai/workspace";
 import { accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
@@ -218,7 +219,8 @@ export async function writeAccountSpaceIntent(home: string, account: AuthSpaceCa
       throw new Error("Sign in again before changing this computer's spaces.");
     }
     if (!enabled && fresh.status === 404 && bodyOf(fresh.body)?.error === "machine-not-found") return;
-    if (fresh.status === 401 || fresh.status === 403) throw new Error("The account host could not read this computer's spaces. Try again.");
+    if (fresh.status === 401) throw credentialFailure("session-rejected", "The account host could not read this computer's spaces. Try again.");
+    if (fresh.status === 403) throw new Error("The account host could not read this computer's spaces. Try again.");
     const body = bodyOf(fresh.body);
     if (fresh.status !== 200 || !body || body.machineId !== machineId || !Number.isSafeInteger(body.revision) || Number(body.revision) < 0) throw new Error("The account host could not read this computer's spaces. Try again.");
     validateCatalogSnapshot(body, account);
@@ -234,7 +236,8 @@ export async function writeAccountSpaceIntent(home: string, account: AuthSpaceCa
       throw new Error("Sign in again or ask the space owner to allow this computer, then try again.");
     }
     if (!enabled && written.status === 404 && bodyOf(written.body)?.error === "machine-not-found") return;
-    if (written.status === 401 || written.status === 403) throw new Error("The account host refused this space change. Refresh your spaces and try again.");
+    if (written.status === 401) throw credentialFailure("session-rejected", "The account host refused this space change. Refresh your spaces and try again.");
+    if (written.status === 403) throw new Error("The account host refused this space change. Refresh your spaces and try again.");
     const result = bodyOf(written.body);
     if (written.status !== 200 || result?.v !== 1 || result.machineId !== machineId || !Number.isSafeInteger(result.revision)) throw new Error("The account host refused this space change. Refresh your spaces and try again.");
     return;

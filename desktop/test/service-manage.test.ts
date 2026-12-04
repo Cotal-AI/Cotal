@@ -103,5 +103,7 @@ test("a plain refusal is shown and a command or path is not", () => {
   assert.equal(serviceSentence(command, "The background service could not be removed."), "The background service could not be removed.");
   const incomplete = new DaemonRefusal("OPERATION_PARTIAL", "", "UNINSTALL_CLEANUP_INCOMPLETE", undefined, { pending: ["team-east"], localFailures: [] });
   assert.match(serviceSentence(incomplete, "fallback"), /team-east.*Computers in the dashboard/);
+  const missing = new DaemonRefusal("OPERATION_PARTIAL", "", "UNINSTALL_CLEANUP_INCOMPLETE", undefined, { restoreRegistration: ["team-west"], signIn: ["team-south"] });
+  assert.match(serviceSentence(missing, "fallback"), /Restore the original space registration for team-west.*Changing Computers in the dashboard does not restore it.*Sign in again with the original account for team-south/);
   assert.equal(serviceSentence(new Error("socket"), "The background service could not be read."), "The background service could not be read.");
 });

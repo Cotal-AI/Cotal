@@ -1375,8 +1375,12 @@ changed. `service-disconnect` stops that space's hosted Manager and removes its 
 `uninstall` stops hosted Managers and disconnects the computer from its spaces before erasing their
 local service records. A successful removal clears the space's resume intent, service credentials,
 registration request and identity. If it cannot confirm a disconnection, the command exits nonzero,
-names the affected spaces, and keeps their connection records and the installation receipt. Check
-**Computers** in the dashboard for those spaces, then retry removal. The lifetime lock file and unrelated records remain.
+names the affected spaces, and keeps their connection records and the installation receipt. Restore a
+missing local space registration from its original discovery URL or a backup. If the sign-in is
+missing or rejected, sign in with the original account on the same daemon home. Changes in
+**Computers** can remove the Cloud listing, but they do not restore a local registration or sign-in.
+If the original space is permanently unavailable, a retry cannot confirm its removal. The lifetime
+lock file and unrelated records remain.
 Pause and rename are not implemented.
 
 Before restoring the previous CLI after an interrupted update, the default Linux service saves

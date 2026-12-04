@@ -1492,6 +1492,49 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
         } finally { await offDelivery.close(); }
         const onDelivery = await startFixtureDelivery(ON, ctx[0]!.auth, join(root, "retirement-delivery-on"));
         try {
+          const entry = findMesh(ON)!;
+          removeMesh(ON);
+          try {
+            const missing = await desktop({ op: "remove-service", confirm: true, agents: [] });
+            assert.equal(missing.ok, false);
+            assert.deepEqual(missing.error?.native?.detail?.restoreRegistration, [ON]);
+            assert.match(missing.error.message, /Restore the original space registration/);
+            assert.ok(identityOf(ON) && existsSync(unitReceiptFile(paths)));
+          } finally { recordMesh(entry); }
+          deleteIdpSession(home, idpUrl);
+          try {
+            const signedOut = await cli(["uninstall", "--yes"]);
+            assert.equal(signedOut.status, 4, signedOut.out + signedOut.err);
+            assert.deepEqual(signedOut.doc?.error?.cause?.detail?.signIn, [ON]);
+            assert.match(signedOut.doc?.error?.message, /Sign in again with the original account/);
+            assert.ok(identityOf(ON) && existsSync(unitReceiptFile(paths)));
+          } finally { saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" }); }
+          const accountFile = join(daemonDir, "account-spaces.json");
+          const accountState = readFileSync(accountFile, "utf8");
+          writeFileSync(accountFile, JSON.stringify({ v: 1, spaces: { [ON]: { owner: account.ownerKey, id: ON, revision: 1 } } }), { mode: 0o600 });
+          try {
+            accountHttp = 401;
+            const rejected = await cli(["uninstall", "--yes"]);
+            assert.equal(rejected.status, 4, rejected.out + rejected.err);
+            assert.deepEqual(rejected.doc?.error?.cause?.detail?.signIn, [ON]);
+          } finally {
+            accountHttp = 200;
+            writeFileSync(accountFile, accountState, { mode: 0o600 });
+          }
+          const cleanup = managerCleanupFile(home, ON);
+          const storeIdentity = workspaceSecretStore(participant).identity;
+          assert.equal(storeIdentity.kind, "fs");
+          writeManagerCleanup(home, {
+            version: 1, space: ON, root: participant, provider: "cotal",
+            storeIdentity, instanceId: mintLifecycleUid(), phase: "unknown",
+          });
+          try {
+            const unknown = await desktop({ op: "remove-service", confirm: true, agents: [] });
+            assert.equal(unknown.ok, false);
+            assert.deepEqual(unknown.error?.native?.detail?.managerUnconfirmed, [ON]);
+            assert.match(unknown.error.message, /Uninstall will not repeat an unconfirmed Manager removal/);
+            assert.ok(existsSync(cleanup) && identityOf(ON) && existsSync(unitReceiptFile(paths)));
+          } finally { rmSync(cleanup, { force: true }); }
           const removed = await cli(["uninstall", "--yes"]);
           assert.equal(removed.status, 0, removed.out + removed.err);
           assert.ok(removed.doc?.result?.removedServiceRecords.includes(`${spaceSegment(ON)}/service-store`));
