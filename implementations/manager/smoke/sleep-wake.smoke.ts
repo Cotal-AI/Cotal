@@ -48,11 +48,14 @@ import { promisify } from "node:util";
 import { processStatFields, processStartToken } from "@cotal-ai/seat";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
+import { jetstreamManager } from "@nats-io/jetstream";
 import {
   CotalEndpoint,
   DEV_OWNER,
   createSpaceAuth,
   credRowKey,
+  dmDurable,
+  dmStream,
   epAuthBucket,
   issuedUserCaller,
   invokeCommand,
@@ -394,6 +397,7 @@ async function checkLifecycleReplacement(
       const stopped = await mgr["opStop"]({ name, graceful: true }, "operator", true);
       assert.equal(stopped.ok, true, JSON.stringify(stopped));
       assert.ok(await until(() => !mgr["retirement"].hasHold(name) && !mgr["agents"].has(name), 20_000));
+      assert.equal(mgr["sleepComponent"].hasAsleep(name), false);
       const spawned = await mgr.startAgent(launch);
       assert.equal(spawned.ok && (spawned.data as { name?: string })?.name, name, JSON.stringify(spawned));
       const successor = await assertRunning(name);
@@ -422,7 +426,8 @@ async function checkLifecycleReplacement(
     try {
       const reply = await invoke(verb, target);
       cell("review", `${verb} refuses a same-name successor after dispatch authorizes the old lifecycle`,
-        !reply.ok && reply.error.code === "expired" && reply.error.message.includes(`lifecycle ${target.lifecycleUid}) is not held`) &&
+        !reply.ok && reply.error.code === "expired" && reply.error.outcome === "not-executed" &&
+        reply.error.message.includes(`lifecycle ${target.lifecycleUid}) is not held`) &&
         unchanged === true && attempts.quiesce === 0 && attempts.pause === 0 && attempts.stop === 0, { reply, unchanged, attempts });
     } finally {
       mgr[verb] = operation;
@@ -700,6 +705,18 @@ try {
     await sendPeerDm(peerB, "sleeper-a", "DM_FROM_PEER_B_WHILE_ASLEEP");
 
     if (commandCells) {
+      const creds = await mintCreds(staticAuth, newIdentity(), "provisioner");
+      const nc = await connect({ servers: staticBroker.servers, ...standaloneConnectOpts({ creds, tls: false }) });
+      try {
+        const jsm = await jetstreamManager(nc);
+        const pending = await until(async () => {
+          const info = await jsm.consumers.info(dmStream(staticSpace), dmDurable(DEV_OWNER, sleeper.id, initialUid));
+          return info.num_pending === 2 && info.num_ack_pending === 0;
+        }, 10_000);
+        assert.ok(pending, "both DMs must be waiting on the same consumer before wake");
+      } finally {
+        await nc.close();
+      }
       // Wait past the bucket TTL so a one-shot keeper write cannot satisfy either peer.
       await wait(6_500);
       const stillAsleep = (peer: CotalEndpoint) => peer.getRoster().some((p) => p.lifecycleUid === initialUid && p.status === "asleep");
@@ -739,27 +756,30 @@ try {
       peerB.off("presence", watchSleeper);
       cell("cli", "built wake keeps the exact lifecycle and Pi session", cliWake?.status === 0 && cliWake.result?.lifecycleUid === initialUid &&
         cliWake.result?.sessionId === initialSessionId && cliWake.result?.conversation === "same", cliWake);
-      const first = provider.turns[turnsBeforeWake];
-      cell("cli", "the first turn after explicit wake contains both deferred DMs", cliWake?.status === 0 && first?.lastUserText.includes("DM_FROM_PEER_A_WHILE_ASLEEP") &&
-        first.lastUserText.includes("DM_FROM_PEER_B_WHILE_ASLEEP") && /You were asleep from .+ to .+\./.test(first.allText), first?.lastUserText);
       const wireWake = await ask("wake", { name: "sleeper-a" });
       cell("contract", "exact live target resolves through the wake route", wireWake.ok && (wireWake.data as typeof wake1Data)?.asleepForMs === 0, wireWake);
     }
 
-    await until(() =>
+    const wakeTurnSettled = await until(() =>
       provider.inFlightRequests === 0 &&
       (() => {
         const p = peerA!.getRoster().find((r) => r.card.name === "sleeper-a");
-        return p?.status === "idle" && (p.activeAt ?? 0) >= firstTurnAfterWake!.at;
+        return p?.status === "idle" && (p.activeAt ?? 0) >= (firstTurnAfterWake?.at ?? Infinity);
       })(),
     20_000);
 
     if (commandCells) {
+      const requests = provider.turns.slice(turnsBeforeWake);
+      const first = requests[0];
+      const dms = first?.lastUserText.match(/DM_FROM_PEER_[AB]_WHILE_ASLEEP/g) ?? [];
+      cell("cli", "one model request carries both deferred DMs exactly once in the first wake turn",
+        cliWake?.status === 0 && wakeTurnSettled && requests.length === 1 && dms.length === 2 && new Set(dms).size === 2 &&
+        !!first && /You were asleep from .+ to .+\./.test(first.allText), { requests: requests.length, dms });
       const nc = await connect({ servers: staticBroker.servers, ...standaloneConnectOpts({ creds: instrument.creds, tls: false }) });
       try {
         const service = await resolveService(nc, staticSpace, "manager", instrument.epCaller, { instanceId: staticInstance, commands: ["sleep", "wake"] });
         await checkLifecycleReplacement(mgr, staticWs, staticSpace, async (verb, target) =>
-          (await invokeCommand(nc, staticSpace, service, verb, {}, { target, deadlineMs: 90_000 })).reply);
+          (await invokeCommand(nc, staticSpace, service, verb, {}, { target, deadlineMs: 60_000 })).reply);
       } finally {
         await nc.close();
       }

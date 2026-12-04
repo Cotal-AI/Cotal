@@ -169,7 +169,7 @@
   "implementations/manager/smoke/session-cap.smoke.ts": 1,
   "implementations/manager/smoke/session-ledger-family.smoke.ts": 2,
   "implementations/manager/smoke/sibling-mint-fence.smoke.ts": 1,
-  "implementations/manager/smoke/sleep-wake.smoke.ts": 3,
+  "implementations/manager/smoke/sleep-wake.smoke.ts": 5,
   "implementations/manager/smoke/spawn-action-auth.smoke.ts": 5,
   "implementations/manager/smoke/spawn-auto-name.smoke.ts": 1,
   "implementations/manager/smoke/spawn-grant-door.smoke.ts": 3,
