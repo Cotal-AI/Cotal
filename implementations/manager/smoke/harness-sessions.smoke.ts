@@ -443,7 +443,7 @@ try {
   }).map(([name]) => name);
   const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
   cell("old clients: only the preservation input and status output change, and new commands are additive",
-    drifted.length === 0 && added.join(",") === "harness-sessions,set-limits", { drifted, added });
+    drifted.length === 0 && added.join(",") === "harness-sessions,set-limits,sleep,wake", { drifted, added });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
   cell("old clients: a plain resume still reaches the connector without handle provenance", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id" && launches.at(-1)?.resumeFromHandle === undefined && launches.at(-1)?.resumeSource === undefined, { legacy, last: launches.at(-1) });
   const legacySeat = await call(launcher, "inspect", { name: "plainer" });
