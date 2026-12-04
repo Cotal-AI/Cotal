@@ -63,6 +63,10 @@ try {
   assert.equal(repaired.result?.steps?.[0]?.changed, "The running background service's record was restored.", JSON.stringify(repaired));
   assert.equal(call("status").result?.pid, daemon.pid);
   rmSync(home, { recursive: true });
+  native.running(daemon.pid!, "!/unexpected-directory");
+  const overridden = call("install");
+  assert.equal(overridden.error?.cause?.code, "LIFETIME_RESTORE_UNAVAILABLE", JSON.stringify(overridden));
+  assert.equal(existsSync(receipt), false);
   native.running(process.pid);
   const refused = call("install");
   assert.equal(refused.error?.code, "TARGET_UNAVAILABLE", JSON.stringify(refused));

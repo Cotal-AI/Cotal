@@ -71,7 +71,7 @@ if (basename(process.argv[1]) === "loginctl") {
     OOMPolicy: context.oomPolicy ?? "stop",
     UnitFileState: context.unitFileState ?? (context.denyLinger ? "disabled" : "enabled"),
     ActiveState: context.slowRestart === true || (typeof context.activatingUntil === "number" && Date.now() < context.activatingUntil) ? "activating" : "active",
-    ...(context.mainPid ? { Transient: "no", MainPID: context.mainPid, ControlPID: "0", SubState: "running", InvocationID: "1".repeat(32), WorkingDirectory: "", Job: "0" } : {}),
+    ...(context.mainPid ? { Transient: "no", MainPID: context.mainPid, ControlPID: "0", SubState: "running", InvocationID: "1".repeat(32), WorkingDirectory: context.workingDirectory ?? "", Job: "0" } : {}),
   };
   const requested = args.filter((arg) => arg.startsWith("--property=")).map((arg) => arg.slice(11));
   if (args.includes("--value") && requested.length === 1 && requested[0] === "UnitFileState") operation = "autostart-read";

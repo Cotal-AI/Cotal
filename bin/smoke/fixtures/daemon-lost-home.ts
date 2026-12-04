@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { recordedSystemdArgv } from "../../daemon/install-identity.js";
 import { filterDesktopApplicationPath } from "../../daemon/desktop-path.js";
@@ -20,10 +21,10 @@ export function lostHomeNativeFixture(root: string, home: string, accountHome: s
   return {
     calls,
     env: { XDG_CONFIG_HOME: config, PATH: filterDesktopApplicationPath(`${tools}:${process.env.PATH ?? "/usr/bin:/bin"}`, dirname(process.execPath)).path, DAEMON_UNIT_FIXTURE: context },
-    running(pid: number) {
+    running(pid: number, workingDirectory = `!${userInfo().homedir}`) {
       const argv = recordedSystemdArgv(readFileSync(unitPath, "utf8"));
       assert.equal(argv.at(-1), home);
-      write({ ...native, mainPid: pid, execStart: argv });
+      write({ ...native, mainPid: pid, execStart: argv, workingDirectory });
     },
   };
 }

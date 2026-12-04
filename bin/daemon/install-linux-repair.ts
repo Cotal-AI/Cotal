@@ -1,5 +1,6 @@
 import { lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, normalize } from "node:path";
+import { userInfo } from "node:os";
 import { acquireLock, acquireLockAsync, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { assertSystemdSource, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "@cotal-ai/cli";
 import { codeSpan, CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace";
@@ -91,7 +92,13 @@ export function observeSystemdRepairUnit(run: NativeRun, receipt: UnitReceipt, s
   if (values.size !== fields.length) throw unavailable();
   const needsReload = values.get("NeedDaemonReload");
   if (values.get("Id") !== receipt.unit || values.get("LoadState") !== "loaded" || values.get("FragmentPath") !== receipt.unitPath || values.get("DropInPaths") !== "" || (needsReload !== "no" && !(previousSource && needsReload === "yes")) || values.get("Transient") !== "no") throw conflict();
-  if (values.get("WorkingDirectory") !== "") throw conflict();
+  // User systemd can expose its implicit optional account-home directory instead of an empty property.
+  const cwd = values.get("WorkingDirectory");
+  if (cwd !== "") {
+    const accountHome = userInfo().homedir;
+    const defaultHome = normalize(accountHome).replace(/\/$/, "") || "/";
+    if (!isAbsolute(accountHome) || cwd !== `!${defaultHome}` || /^\s*WorkingDirectory\s*=/m.test(source)) throw conflict();
+  }
   if (values.get("Job") !== "0" && values.get("Job") !== "") throw unavailable();
   const enabled = values.get("UnitFileState");
   const pid = Number(values.get("MainPID")), invocation = values.get("InvocationID")!;
