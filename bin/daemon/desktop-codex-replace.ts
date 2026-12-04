@@ -92,6 +92,7 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     let unexpectedPrompt: string | undefined;
     let stopTimer: ReturnType<typeof setTimeout> | undefined;
     let exitCode: number | undefined;
+    let exited = false;
     let treeStopped = false;
     const finish = (code: number, stopUnconfirmed: boolean) => {
       clearTimeout(timer);
@@ -127,7 +128,11 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     const caller = process.ppid;
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") stop(); } }, 2_000);
     proc.onExit(event => {
+      if (exited) return;
+      exited = true;
       exitCode = event.exitCode;
+      // The Windows PTY's exit event closes its output; dispose the input handle too.
+      try { proc.kill(); } catch { /* The native console may already be gone. */ }
       if (!stopping || treeStopped) finish(exitCode, false);
     });
   });
