@@ -1,15 +1,54 @@
 import { lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
-import { acquireLock, acquireLockAsync, writeSecretFileAtomic } from "@cotal-ai/core";
+import { dirname, isAbsolute, join, normalize } from "node:path";
+import { userInfo } from "node:os";
+import { acquireLock, acquireLockAsync, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { assertSystemdSource, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "@cotal-ai/cli";
 import { codeSpan, CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace";
-import { checkDir, daemonUserServiceEnv, type DaemonPaths } from "./endpoint.js";
+import { checkDir, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
+import { openVerified, recoverServiceLifetime } from "./client.js";
+import { processBirth } from "./lifetime.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
 import { nativeRun } from "./install-native-run.js";
-import { readReceipt, unitReceiptFile } from "./install-receipt.js";
+import { readReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
 import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, sourceDigest, type ServiceRepairIntent } from "./service-repair.js";
 import { daemonServeArgv, type NativeRun, type UnitReceipt } from "./install.js";
+
+/** Restore only the lifetime of the running process bound to the verified unit. */
+export async function restoreLinuxLifetime(paths: DaemonPaths, receipt: UnitReceipt): Promise<void> {
+  try {
+    const socket = await openVerified({ paths });
+    socket.destroy();
+    return;
+  } catch (error) {
+    if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return;
+    if (!(error instanceof EndpointRefusal && error.code === "PEER_NOT_LOCK_OWNER")) throw error;
+  }
+  try {
+    const source = readLocalRecordSource(receipt.unitPath, 64 * 1024, true)?.toString("utf8");
+    if (!source || sourceDigest(source) !== receipt.unitSha256) throw new Error("the unit source changed");
+    const observe = () => observeSystemdRepairUnit((file, args, env, timeout) => nativeRun(file, args, env ?? daemonUserServiceEnv(), timeout), receipt, source);
+    const before = observe();
+    const birth = before.pid > 0 ? processBirth(before.pid) : undefined;
+    if (!birth) throw new Error("no live native daemon was verified");
+    await recoverServiceLifetime(paths, before.pid, birth);
+    const after = observe();
+    if (after.pid !== before.pid || after.invocation !== before.invocation || processBirth(after.pid) !== birth) throw new Error("the native daemon lifetime changed");
+  } catch (cause) {
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "Cotal couldn't verify the running background service again. The service and its agents were left running.", { native: { code: "LIFETIME_RESTORE_UNAVAILABLE" }, cause });
+  }
+}
+
+export async function repairLinuxLifetime(paths: DaemonPaths, digest: string, inspect: () => Promise<UnitReceipt | undefined>): Promise<void> {
+  mkSecretDir(paths.state);
+  const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"));
+  try {
+    const receipt = await inspect();
+    if (!receipt || receipt.unitSha256 !== digest) throw new CommandFailure("refused", "CONFLICT", "The background service record changed. Nothing was stopped.");
+    await restoreLinuxLifetime(paths, receipt);
+    if (!readReceipt(paths)) writeReceipt(paths, receipt);
+  } finally { lock.release(); }
+}
 
 /** systemd unquotes a whole item, then expands specifiers and `ExecStart` variables. */
 export function unitValue(value: string, exec = false): string {
@@ -53,7 +92,13 @@ export function observeSystemdRepairUnit(run: NativeRun, receipt: UnitReceipt, s
   if (values.size !== fields.length) throw unavailable();
   const needsReload = values.get("NeedDaemonReload");
   if (values.get("Id") !== receipt.unit || values.get("LoadState") !== "loaded" || values.get("FragmentPath") !== receipt.unitPath || values.get("DropInPaths") !== "" || (needsReload !== "no" && !(previousSource && needsReload === "yes")) || values.get("Transient") !== "no") throw conflict();
-  if (values.get("WorkingDirectory") !== "") throw conflict();
+  // User systemd can expose its implicit optional account-home directory instead of an empty property.
+  const cwd = values.get("WorkingDirectory");
+  if (cwd !== "") {
+    const accountHome = userInfo().homedir;
+    const defaultHome = normalize(accountHome).replace(/\/$/, "") || "/";
+    if (!isAbsolute(accountHome) || cwd !== `!${defaultHome}` || /^\s*WorkingDirectory\s*=/m.test(source)) throw conflict();
+  }
   if (values.get("Job") !== "0" && values.get("Job") !== "") throw unavailable();
   const enabled = values.get("UnitFileState");
   const pid = Number(values.get("MainPID")), invocation = values.get("InvocationID")!;

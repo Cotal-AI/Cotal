@@ -8,7 +8,7 @@
  * process's identity before Node sees the connection. So a squatter under another user, a process
  * that is not this daemon, or a socket in a loosened directory never receives a request.
  */
-import { closeSync } from "node:fs";
+import { closeSync, lstatSync } from "node:fs";
 import { connect as netConnect, type Socket } from "node:net";
 import { validAccountComputerStatus } from "./account-state.js";
 import { randomUUID } from "node:crypto";
@@ -292,6 +292,23 @@ export async function queryDaemon(opts: QueryOptions): Promise<QueryReply> {
 export async function openVerified(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid" | "timeoutMs">): Promise<Socket> {
   assertSupportedPlatform();
   if (process.platform === "win32") return openPipe(opts.paths, opts.timeoutMs ?? 5000);
+  return openUnixPeer(opts);
+}
+
+/** Recovery can ask only the kernel-verified systemd MainPID to restore its own missing lock. */
+export async function recoverServiceLifetime(paths: DaemonPaths, pid: number, birth: string): Promise<void> {
+  if (process.platform !== "linux") throw new Error("unsupported lifetime recovery");
+  if (lstatSync(paths.lock, { throwIfNoEntry: false })) throw new Error("the lifetime lock path is already occupied");
+  const socket = await openUnixPeer({ paths }, { pid, birth });
+  try {
+    const id = randomUUID();
+    socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "restore-lifetime" }));
+    const reply = JSON.parse(await readLine(socket, 5000)) as DaemonResponse;
+    if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || !reply.ok || !("result" in reply) || !isLockOwner(paths.lock, pid, birth) || processBirth(pid) !== birth) throw new Error("the incumbent did not restore its lifetime lock");
+  } finally { socket.destroy(); }
+}
+
+async function openUnixPeer(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid" | "timeoutMs">, recovery?: { pid: number; birth: string }): Promise<Socket> {
   const uid = opts.uid ?? process.geteuid!();
   const { paths } = opts;
   try {
@@ -329,7 +346,7 @@ export async function openVerified(opts: Pick<QueryOptions, "paths" | "peerUid" 
     }
     pid = undefined;
   }
-  if (pid === undefined || !isLockOwner(paths.lock, pid, processBirth(pid))) {
+  if (pid === undefined || (recovery ? pid !== recovery.pid || processBirth(pid) !== recovery.birth : !isLockOwner(paths.lock, pid, processBirth(pid)))) {
     sock.destroy();
     throw new EndpointRefusal("PEER_NOT_LOCK_OWNER", `the process answering at ${paths.socket} is not the daemon holding ${paths.lock}; nothing was sent`);
   }

@@ -162,7 +162,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
     // second one that the lifetime lock refuses. Say so instead of leaving a unit that cannot run,
     // and do not quietly use the running daemon either, because it is not a persistent service.
     await refuseUnsupervisedDaemon(opts);
-    const installed = applyInstall(opts.paths, opts.daemonHome, opts.omittedRelativePathEntries);
+    const installed = await applyInstall(opts.paths, opts.daemonHome, opts.omittedRelativePathEntries);
     unit = installed.unit;
     outcome = "installed";
     detail = `${installed.unit} installed${installed.mechanism === "systemd-user" ? `, ${installed.lingerAlready ? "linger was already enabled" : "linger enabled"}` : ""}, restart ${installed.restart}, started by ${installed.wantedBy}`;

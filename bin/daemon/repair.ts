@@ -20,7 +20,8 @@ import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon } from "./client.js";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
-import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeSourceEdit, startInstalled } from "./install.js";
+import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeSourceEdit, startInstalled } from "./install.js";
+import { repairLinuxLifetime } from "./install-linux-repair.js";
 import { pendingServiceSourceEdit } from "./install-source-edit.js";
 import { InvalidServiceReceipt, unitReceiptFile } from "./install-receipt.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
@@ -101,6 +102,8 @@ export interface RepairProbe {
   readonly service:
     | { readonly kind: "none" }
     | { readonly kind: "this" }
+    | { readonly kind: "lifetime"; readonly digest: string }
+    | { readonly kind: "lifetime-unverified" }
     | { readonly kind: "record"; readonly digest: string }
     | { readonly kind: "source-edit"; readonly digest: string }
     /** `temporary`: the other copy is under App Translocation or on a read-only volume (`temporaryCopy`). */
@@ -111,13 +114,13 @@ export interface RepairProbe {
   readonly thisTemporary?: boolean;
 }
 
-async function readStatus(opts: RepairOptions): Promise<{ readonly status?: DaemonStatus; readonly unknown: boolean }> {
+async function readStatus(opts: RepairOptions): Promise<{ readonly status?: DaemonStatus; readonly unknown: boolean; readonly lifetimeLost?: boolean }> {
   try {
     const reply = await queryDaemon({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid });
     return reply.ok ? { status: reply.result, unknown: false } : { unknown: true };
   } catch (error) {
     if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return { unknown: false };
-    if (error instanceof EndpointRefusal && error.code === "PEER_NOT_LOCK_OWNER") return { unknown: true };
+    if (error instanceof EndpointRefusal && error.code === "PEER_NOT_LOCK_OWNER") return { unknown: true, lifetimeLost: process.platform === "linux" };
     throw error;
   }
 }
@@ -144,8 +147,12 @@ export async function probeRepair(opts: RepairOptions): Promise<RepairProbe> {
 }
 
 async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
-  const { status, unknown } = await readStatus(opts);
+  const { status, unknown, lifetimeLost } = await readStatus(opts);
   const here = thisCopyTemporary() ? { thisTemporary: true as const } : {};
+  if (lifetimeLost) {
+    const receipt = await readLifetimeRepairReceipt(opts).catch(() => undefined);
+    return { statusUnknown: true, status: undefined, ...here, service: receipt ? { kind: "lifetime", digest: receipt.unitSha256 } : { kind: "lifetime-unverified" } };
+  }
   const edit = pendingServiceSourceEdit(opts.paths);
   if (edit) return { status, statusUnknown: unknown, service: { kind: "source-edit", digest: edit }, ...here };
   try {
@@ -160,6 +167,12 @@ async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
   const identity = installedDaemonIdentity(opts.paths, opts.daemonHome);
   if (identity.same) return { status, statusUnknown: unknown, service: { kind: "this" }, ...here };
   return { status, statusUnknown: unknown, ...here, service: { kind: "other", installed: identity.installed, entry: identity.installedEntry, version: status?.version ?? packageVersion(identity.installedEntry), ...(existsSync(identity.installedEntry) ? {} : { missing: true }), ...(temporaryCopy(identity.installedEntry) ? { temporary: true } : {}) } };
+}
+
+async function readLifetimeRepairReceipt(opts: RepairOptions) {
+  if (existsSync(unitReceiptFile(opts.paths))) return lifetimeRepairReceipt(opts.paths, opts.daemonHome);
+  const { path } = await discoverDesktopApplicationPath();
+  return lifetimeRepairReceipt(opts.paths, opts.daemonHome, path);
 }
 
 /** Order two release versions; undefined when either is not one. A prerelease sorts before its release. */
@@ -200,6 +213,8 @@ const temporaryHere: RepairStep = { step: "service-owner", outcome: "cannot", ac
 /** The service step: is the background service installed by this installation? */
 function ownerStep(probe: RepairProbe, version: string): RepairStep {
   const { status, service } = probe;
+  if (service.kind === "lifetime") return { step: "service-owner", outcome: "fix", found: "The running background service lost its local record.", change: "Restore the record without stopping the background service or its agents." };
+  if (service.kind === "lifetime-unverified") return { step: "service-owner", outcome: "cannot", found: "Cotal couldn't verify the running background service. Repair will leave the service and its agents running." };
   if (service.kind === "source-edit") return { step: "service-owner", outcome: "fix", found: "A change to the background service did not finish.", change: "Finish the change without stopping the background service." };
   if (service.kind === "record") return { step: "service-owner", outcome: "fix", found: "Cotal couldn't read its background service record.", change: "Restore the record without stopping the background service." };
   if (service.kind === "unverified") return { step: "service-owner", outcome: "cannot", action: "reinstall", found: "Cotal can't confirm the background service on this computer is the one it set up, so Repair won't change it. Download Cotal and install it again to replace the service." };
@@ -340,7 +355,8 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
 export function planFrom(probe: RepairProbe, version: string): RepairPlan {
   const { status } = probe;
   const owner = ownerStep(probe, version);
-  if (probe.service.kind === "record" || probe.service.kind === "source-edit") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
+  if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
+  if (probe.service.kind === "lifetime-unverified") return { digest: digestOf([owner]), steps: [owner] };
   const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status), ...accountSteps(status)];
   return { digest: digestOf(steps), steps };
 }
@@ -358,6 +374,7 @@ export function failedCopy(error: unknown, step?: RepairStepName): string {
   if (code === "MOVE_UNCONFIRMED") return "Repair could not confirm the other copy's service stopped. Choose Repair again to check this computer.";
   if (code === "SPACE_NOT_STARTED") return "A space's agent host didn't start. Details shows what it said. If it names a permission, ask the space owner.";
   if (code === "CLEANUP_UNFINISHED") return (error as Error).message;
+  if (code === "LIFETIME_RESTORE_UNAVAILABLE") return "Cotal couldn't verify the running background service again. The service and its agents were left running.";
   // The daemon's own refusal of a connector repair carries its code; only a bare lifecycle block is another change.
   if (step === "connectors" && code !== undefined) return "Cotal couldn't set up the agent app connectors. Details shows what the background service said.";
   if ((error as { code?: unknown } | undefined)?.code === "LIFECYCLE_BLOCKED") return "Another change is running on this computer. Wait for it to finish, then choose Repair again.";
@@ -451,6 +468,10 @@ export function pickupOutcome(result: AgentAppResult): string {
 }
 
 async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["service"]): Promise<string> {
+  if (step.step === "service-owner" && service.kind === "lifetime") {
+    await repairLinuxLifetime(opts.paths, service.digest, () => readLifetimeRepairReceipt(opts));
+    return "The running background service's record was restored.";
+  }
   if (step.step === "service-owner" && service.kind === "source-edit") {
     await resumeSourceEdit(opts.paths, opts.daemonHome, service.digest);
     return "The background service record was checked after the interrupted change.";
@@ -468,7 +489,7 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
     return `This app now runs the background service. ${moved.spaces.length === 1 ? "1 space was" : `${moved.spaces.length} spaces were`} kept.`;
   }
   if (step.step === "service-owner") {
-    applyInstall(opts.paths, opts.daemonHome);
+    await applyInstall(opts.paths, opts.daemonHome);
     return "The background service was set up.";
   }
   if (step.step === "service-running") {

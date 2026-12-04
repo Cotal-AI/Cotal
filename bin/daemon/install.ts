@@ -50,7 +50,7 @@ import { darwinLaunchdJob, lockExclusiveNb, windowsUserSid } from "@cotal-ai/sea
 import { encode, type DaemonResponse } from "./protocol.js";
 import { launchAgentService, missingLaunchAgentProgram, publishLaunchAgentPath, renderLaunchAgent, xmlText } from "./install-darwin.js";
 import { refuseTemporaryEntry } from "./temporary-copy.js";
-import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRepairUnit, reconcileInstalledSystemdOomPolicy as reconcileSystemdOomPolicy, reloadRecoveredSystemdSource, unitValue } from "./install-linux-repair.js";
+import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRepairUnit, reconcileInstalledSystemdOomPolicy as reconcileSystemdOomPolicy, reloadRecoveredSystemdSource, restoreLinuxLifetime, unitValue } from "./install-linux-repair.js";
 import { scheduledTaskName, scheduledTaskService } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { recoverPausedTask } from "./restart-recovery.js";
@@ -393,18 +393,18 @@ interface InstallResult extends InstallPlan {
  * is the first change the operator would have to undo. So a failure anywhere after that still
  * leaves a unit `uninstall` can find and remove, never an enabled unit nothing records.
  */
-export function applyInstall(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[]): InstallResult {
+export async function applyInstall(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[]): Promise<InstallResult> {
   refuseTemporaryEntry();
   if (process.platform !== "darwin" && process.platform !== "linux" && process.platform !== "win32") return applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries);
   // First-time Linux setup must confirm the service manager before creating daemon state.
   if (process.platform === "linux" && !existsSync(paths.state)) planInstall(paths, daemonHome);
   mkSecretDir(paths.state);
   const lock = acquireLock(join(paths.state, "service-repair.lock"));
-  try { return applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries); }
+  try { return await applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries); }
   finally { lock.release(); }
 }
 
-function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[]): InstallResult {
+async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[]): Promise<InstallResult> {
   const omitted = omittedRelativePathEntries?.length ? { omittedRelativePathEntries } : {};
   const service = nativeService();
   if (service) {
@@ -422,6 +422,7 @@ function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined
   if (plan.recovered) {
     const receipt = recoveredLinuxUnit(daemonHome);
     if (!receipt || receipt.unitSha256 !== plan.sha256) throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source changed; no service record was restored");
+    await restoreLinuxLifetime(paths, receipt);
     writeReceipt(paths, { ...receipt, ...omitted });
     return { ...plan, lingerEnabled: plan.lingerAlready, ...omitted, state: "installed" };
   }
@@ -492,6 +493,13 @@ function recoveredLinuxUnit(daemonHome: string | undefined, applicationPath?: st
   try { assertSystemdSource(rendered.unitPath, rendered.sha256); }
   catch { throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source changed during inspection; no service record was restored"); }
   return { v: 1, mechanism: "systemd-user", unit: rendered.unit, unitPath: rendered.unitPath, unitSha256: rendered.sha256, installedAt: lstatSync(rendered.unitPath).birthtime.toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}) };
+}
+
+export function lifetimeRepairReceipt(paths: DaemonPaths, home: string | undefined, applicationPath?: string): UnitReceipt | undefined {
+  if (process.platform !== "linux") return undefined;
+  if (!existsSync(unitReceiptFile(paths))) return recoveredLinuxUnit(home, applicationPath);
+  const recorded = recordedUnit(paths, home);
+  return recordedDaemonIdentity(recorded).same ? recorded.receipt : undefined;
 }
 
 export function planServiceReceiptRecovery(paths: DaemonPaths, home: string | undefined, applicationPath?: string): UnitReceipt | undefined {
@@ -1411,7 +1419,7 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
     let unit: string;
     try {
       report?.("installing this installation's background service");
-      unit = applyInstallUnlocked(paths, daemonHome).unit;
+      unit = (await applyInstallUnlocked(paths, daemonHome)).unit;
       await answeringAt(paths, expected.version, 60_000);
     } catch (error) {
       report?.("this installation's service did not start; restoring the previous one");
