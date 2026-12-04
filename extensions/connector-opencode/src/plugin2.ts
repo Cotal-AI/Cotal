@@ -116,6 +116,7 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
   if (!hasIdentity()) return; // no COTAL_* env — a plain `opencode`, stay inert (same rule as 1.x)
   const previous = guard.__cotalOpencodeSetup;
   if (previous) return previous.complete ? undefined : previous.ready;
+  const seatServer = process.env.COTAL_OPENCODE_LINE === "2";
   const state: SetupState = {
     complete: false,
     // Install ownership before the host can call back into setup from a registration hook.
@@ -125,6 +126,12 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
       let stopping: Promise<void> | undefined;
       return () => stopping ??= teardown().then(() => {
         if (guard.__cotalOpencodeSetup === state) delete guard.__cotalOpencodeSetup;
+      }).finally(() => {
+        // The shim follows serve's exit. A disposed seat cannot receive a DM to boot it again.
+        if (seatServer) {
+          log("OpenCode unloaded the Cotal plugin; the seat is exiting");
+          process.exit(1);
+        }
       });
     }),
   };
