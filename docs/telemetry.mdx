@@ -144,6 +144,7 @@ If `update` cannot read the mesh registry while checking Manager continuity, the
 If the continuity connection refuses, the event keeps its error code and reports fixed text about the failed check. The target, connection details and stack stay local.
 If the local daemon refuses access during the Manager continuity check, `update` reports the classified refusal, such as `PERMISSION_DENIED` for unsafe runtime permissions. The runtime path, mode and stack stay local.
 If built-in connector and extension reconciliation fails without a typed reason, the `update` event reports `OPERATION_FAILED` and names the failed step. Package manager details and the stack stay local.
+When the connector reconciliation that runs before another command refuses, that command's event reports the refusal's own code, or `DEPENDENCY_UNAVAILABLE` when it has none, with or without `--json`.
 If refreshing connector integrations fails without a typed reason, `update` reports `OPERATION_FAILED` and names that step. Connector names, local paths and diagnostic details stay local.
 If `update` cannot reserve the extension update pass, the event reports `OPERATION_FAILED` with fixed text. Lock paths, owner details and the stack stay local.
 If client integration refreshes fail without a shared typed reason, `update` reports `OPERATION_FAILED` with fixed text. Client names, local settings details and stacks stay local.
