@@ -9133,9 +9133,15 @@ whole possible scope, consider every combination of unseen rules and hidden hold
 with the visible inputs and §15.18's permitted observations, including no matching rule or
 holder where possible. Do not use the actual unreadable rules to classify a write as a gain
 or a pure withdrawal. For every write, authenticate the caller and apply the §15.2 authority
-checks that govern that write before testing support for the class. A caller that lacks
-write authority gets the prescribed authorization refusal even if the class is unsupported.
-For a tag edit, check actual rules and return the §15.2 blocking-rule refusal when it applies.
+checks that govern that write before testing support for the class. For an authenticated
+caller proved to lack write authority, return `permission-denied`, `not-executed`,
+`write not authorized; nothing stored`, without details, even if the class is unsupported.
+Preserve §15.18's absent-ID treatment. For a tag edit, check actual rules and use §15.2's
+specific blocking-rule reply when a blocker is proved. If the authority cannot complete the
+check before any commit attempt, including enumeration of the required rules, return the
+unsupported-class refusal below. Do not claim to have found a blocker. If the placement
+cannot guarantee that check independently of the availability of unreadable records, it
+must give that refusal in every otherwise indistinguishable case.
 Passing authorization does not make unreadable rules visible inputs to classification. Use
 the withdrawal-only exception only if the write can add nothing in any compatible case.
 
@@ -9150,14 +9156,32 @@ for this caller, even when no such holder exists. A reservation from an earlier 
 still prove the bound at this write. This includes reserving enough byte share for mandatory
 replacement after withdrawal. That reservation is not the measured byte-share check below.
 
-Before testing any accounting limit, establish class support and a complete accounting view
-at the deciding revision. Prove coverage of the possible scope independently of which hidden
-holders match this request. If coverage is missing or lost before commit, refuse the class
-in all compatible cases, including no match. A known precommit refusal for missing accounting
-has the same response as any unsupported class: `failed-precondition`, `not-executed`,
-`write class unsupported for this caller; nothing stored`. Return no details or window end.
-Do not report a measured failure, even if a partial view shows one limit spent. This does not
-turn an unknown commit into a known refusal; reconcile an uncertain commit as specified below.
+Accounting coverage is a property of the placement, not a search for evidence about the
+holders this write happens to affect. Before offering the class, the authority must own a
+complete accounting ledger for its possible scope. It must keep that ledger complete through
+the deciding write: every issuance, pending mint, acceptance, retirement and charge relevant
+to the three checks must be ordered with its accounting facts. Keep enough authenticated
+inputs to compute the actual candidate's attributed bytes, the actual binding count and the
+member's balance at that revision. The measured checks read **that ledger**. They must not
+need to fetch or reconstruct a particular hidden holder's binding or mint history at write
+time. This grants no right to backfill missing history from a credential (§15.10).
+
+If the ledger can be incomplete for even one hidden holder, the placement does not support
+this class for the caller. Refuse it before lookup in **every** compatible case: no holder,
+a holder whose history is readable, and the same holder whose history is unavailable. Finding
+intact records for everyone today does not admit the class. The known precommit refusal is
+`failed-precondition`, `not-executed`, `write class unsupported for this caller; nothing stored`,
+with no details or window end. Use that same refusal for a known precommit loss of the
+whole accounting view independent of hidden state. Never report a partially measured failure.
+For an admitted class, making one holder's separate history unreadable changes neither the
+ledger facts nor the public answer, its timing, preview or retry. A placement must not turn a
+per-holder lookup failure into a supposedly common outage. If it cannot meet this condition,
+it must not offer the class even when the particular write would pass.
+
+Only uncertainty about whether an attempted authoritative commit won can produce the unknown
+outcome below. Determine that from the operation's own commit evidence, independently of
+hidden holders' records. Losing a holder's evidence before, during or after the write cannot
+select `unknown`, delay the reply or turn a known commit into a refusal.
 
 On a supported gain, apply the following three §15.18 accounting exceptions **in this order**
 to the same verified view. Skip an inapplicable check; stop on the first failure.
