@@ -1128,7 +1128,8 @@ it only when the change is complete.
 Agents that are already running keep the copy they started with until they exit. A change that
 fails leaves the current connectors selected and removes its copy. Cotal removes an earlier copy
 once no running process uses it. It keeps every copy while it cannot read which copy a running
-process uses. This doesn't apply on Windows, in a source checkout or in the desktop app, which
+process uses. It removes only copies that a connector change made or replaced, so a copy that an
+unreadable selection record named stays. This doesn't apply on Windows, in a source checkout or in the desktop app, which
 still change their single copy in place.
 
 After a successful seed, Cotal can remove older connector sets from this installation when it
