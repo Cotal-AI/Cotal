@@ -67,6 +67,7 @@ import {
   provisionAgent,
   recordsBucket,
   registry,
+  resolveAuthProvider,
   resolveService,
   setupSpaceStreams,
   standaloneConnectOpts,
@@ -111,7 +112,8 @@ type CliResult = {
 
 async function cotal(cwd: string, space: string, ...args: string[]): Promise<CliResult> {
   const options = { cwd, encoding: "utf8" as const, timeout: 60_000, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" } };
-  const child = await runFile(process.execPath, [join(repoRoot, "bin", "dist", "cotal.js"), ...args, "--space", space], options)
+  const argv = args[0] === "__complete" ? args : [...args, "--space", space];
+  const child = await runFile(process.execPath, [join(repoRoot, "bin", "dist", "cotal.js"), ...argv], options)
     .then(({ stdout, stderr }) => ({ status: 0, stdout, stderr }), (error: { code?: unknown; stdout: string; stderr: string }) => {
       assert.equal(typeof error.code, "number", `CLI did not exit normally: ${error.stderr}`);
       return { status: error.code as number, stdout: error.stdout, stderr: error.stderr };
@@ -545,6 +547,12 @@ try {
         const denied = await staticCli(verb, "--name=-agent", "--on=", "--json");
         cell("cli", `${verb} keeps a hyphen-leading name in its rerun`, denied.status === 1 && denied.error?.code === "USAGE_INVALID" &&
           denied.error.message.includes(`cotal ${verb} '--name=-agent' `), denied);
+        const completion = await staticCli("__complete", verb, "");
+        const help = await staticCli(verb, "--help");
+        cell("cli", `${verb} completes --name and shows both help examples`, completion.status === 0 &&
+          /^--name\t/m.test(completion.text) && /^:nofiles$/m.test(completion.text) && help.status === 0 &&
+          help.text.includes(`cotal ${verb} <name>`) && help.text.includes(`cotal ${verb} --name=<name> --on <instance>`),
+          { completion, help });
       }
     }
 
@@ -1396,6 +1404,7 @@ try {
       const validationRequests: RemoteRetainedAgentValidationRequest[] = [];
       let legacyValidations = 0;
       let legacyAuth = false;
+      let omitRemoteExpiry = false;
       const humanCall = async (request: any) => {
         if (request.kind === "manager-retained-agent-validation") {
           validationRequests.push(request);
@@ -1411,6 +1420,7 @@ try {
         });
         const body = await res.json() as any;
         if (!res.ok) throw new Error(`authority refused ${request.kind}: ${body.error}`);
+        if (omitRemoteExpiry && request.kind === "manager-retained-agent-validation") delete body.authority.rootExpiresAt;
         return body;
       };
       const controlCall = (request: any) =>
@@ -1467,27 +1477,6 @@ try {
           userMgr!.manager["ep"].getRoster().some((p: Presence) => p.card.name === name && p.status === "idle"), 30_000);
         assert.ok(joined, `user seat ${name} did not reach idle on the mesh`);
         return (userMgr!.manager as unknown as { agents: Map<string, { lifecycleUid: string }> }).agents.get(name)!.lifecycleUid;
-      };
-
-      // Keep the remote v1 assertion and exercise the real local provider's loopback read.
-      const baseValidateRetained = userMgr.remote.validateRetainedAgent;
-      let localExpiry = !commandCells;
-      let optedLocalReads = 0;
-      let localValidation: Parameters<typeof authPkg.cotalAuthProvider.validateRetainedAgent>[0] | undefined;
-      userMgr.remote.validateRetainedAgent = async (input) => {
-        if (!localExpiry) return baseValidateRetained(input);
-        if (input.includeRootExpiresAt === true) optedLocalReads++;
-        const { includeRootExpiresAt: _flag, ...wireV1 } = input;
-        const retained = await baseValidateRetained(wireV1);
-        assert.equal(retained.rootExpiresAt, undefined, "v1 request did not opt into an expiry field");
-        localValidation = {
-          ...input,
-          store: acc.store,
-          dir: acc.stateDir,
-          space: acc.space,
-          includeRootExpiry: true,
-        };
-        return authPkg.cotalAuthProvider.validateRetainedAgent(localValidation);
       };
 
       const setRootCredentialExp = async (actor: string, lifecycleUid: string, newExpMs: number) => {
@@ -1548,14 +1537,38 @@ try {
       });
       await new Promise<void>((r) => legacyService.listen(0, "127.0.0.1", r));
       const legacyUrl = `http://127.0.0.1:${(legacyService.address() as { port: number }).port}`;
+      const manager = userMgr.manager;
+      const localProvider = resolveAuthProvider();
+      const validateLocal = localProvider.validateRetainedAgent;
+      let optedLocalReads = 0;
+      let localValidation: Parameters<typeof validateLocal>[0] | undefined;
+      const sleepLocally = async (rewordFailure = false) => {
+        const remote = manager["config"].remoteAuthority;
+        const auth = manager["auth"];
+        Object.assign(manager["config"], { remoteAuthority: undefined });
+        manager["auth"] = acc.auth;
+        // Use the fixture's local auth state but leave the Manager's expiry opt-in untouched.
+        localProvider.validateRetainedAgent = async (input) => {
+          localValidation = { ...input, store: acc.store, dir: acc.stateDir };
+          if (input.includeRootExpiry === true) optedLocalReads++;
+          try {
+            return await validateLocal.call(localProvider, localValidation);
+          } catch (error) {
+            if (rewordFailure && error instanceof Error) error.message = "retained root expiry is unavailable";
+            throw error;
+          }
+        };
+        try {
+          return await manager.sleep("user_unknown_exp");
+        } finally {
+          localProvider.validateRetainedAgent = validateLocal;
+          manager["auth"] = auth;
+          Object.assign(manager["config"], { remoteAuthority: remote });
+        }
+      };
       try {
-        localExpiry = true;
         authPkg.saveAuthServiceInfo(acc.stateDir, { url: legacyUrl, cap: authService.cap, pid: process.pid });
-        const unknownSleep = await userMgr.manager.sleep("user_unknown_exp", {
-          caller: principalKey(owner, "launcher").key,
-          admin: false,
-          epCaller: { owner, actor: "launcher", uid: epCaller.uid },
-        });
+        const unknownSleep = await sleepLocally();
         check("Addendum 3: 0.192.0-shaped auth service refuses sleep with DEPENDENCY_UNAVAILABLE before quiesce/pause/stop",
           legacyExpiryReads === 1 && unknownSleep?.ok === false &&
           unknownSleep.code === "DEPENDENCY_UNAVAILABLE" &&
@@ -1577,13 +1590,14 @@ try {
           };
           assertLocalExpiryRefusal("HTTP 404", unknownSleep, 1);
           authPkg.clearAuthServiceInfo(acc.stateDir);
-          assertLocalExpiryRefusal("missing service info", await userMgr.manager.sleep("user_unknown_exp"), 2);
+          assertLocalExpiryRefusal("missing service info", await sleepLocally(), 2);
           assert.ok(localValidation);
           const providerRefusal = await authPkg.cotalAuthProvider.validateRetainedAgent(localValidation).then(
             () => undefined, (error: Error) => error.message,
           );
           cell("review", "an opted-in local provider call refuses without returning unopted authority",
             providerRefusal === "the auth service cannot provide the retained credential expiry", providerRefusal);
+          assertLocalExpiryRefusal("with a reworded provider error", await sleepLocally(true), 3);
           const dead = spawnProcess(process.execPath, ["-e", ""]);
           await new Promise<void>((done, reject) => {
             dead.once("error", reject);
@@ -1592,16 +1606,24 @@ try {
           assert.ok(dead.pid);
           assert.throws(() => process.kill(dead.pid!, 0), { code: "ESRCH" });
           authPkg.saveAuthServiceInfo(acc.stateDir, { url: legacyUrl, cap: authService.cap, pid: dead.pid });
-          assertLocalExpiryRefusal("dead service pid", await userMgr.manager.sleep("user_unknown_exp"), 3);
-          localExpiry = false;
+          assertLocalExpiryRefusal("dead service pid", await sleepLocally(), 4);
           legacyAuth = true;
           const denied = await userMgr.manager.sleep("user_unknown_exp");
           cell("mixed", "an older strict auth refuses opted sleep before any quiesce, pause or stop", legacyValidations === 1 && !denied.ok && denied.code === "DEPENDENCY_UNAVAILABLE" &&
             quiesceAttempts === 0 && pauseAttempts === 0 && stopAttempts === 0 && unknownManaged.handle.status() === "running", denied);
+          legacyAuth = false;
+          omitRemoteExpiry = true;
+          const beforeOmission = validationRequests.length;
+          const omitted = await userMgr.manager.sleep("user_unknown_exp");
+          cell("mixed", "a remote reply without root expiry refuses sleep before any quiesce, pause or stop",
+            validationRequests.length === beforeOmission + 1 && validationRequests[beforeOmission]?.includeRootExpiresAt === true &&
+            !omitted.ok && omitted.code === "DEPENDENCY_UNAVAILABLE" && omitted.outcome === "not-executed" &&
+            String(omitted.error).includes("cannot tell when user_unknown_exp's credential expires") &&
+            quiesceAttempts === 0 && pauseAttempts === 0 && stopAttempts === 0 && unknownManaged.handle.status() === "running", omitted);
         }
       } finally {
         legacyAuth = false;
-        localExpiry = !commandCells;
+        omitRemoteExpiry = false;
         authPkg.saveAuthServiceInfo(acc.stateDir, { url: authService.url, cap: authService.cap, pid: process.pid });
         await new Promise<void>((r) => legacyService.close(() => r()));
         unknownManaged.handle.stop = origHandleStop;
@@ -1765,12 +1787,12 @@ try {
 }
 
 if (commandCells) {
-  const expected = { contract: 6, cli: 22, optIn: 4, mixed: 2, review: 6 };
+  const expected = { contract: 6, cli: 24, optIn: 4, mixed: 3, review: 7 };
   const countsMatch = JSON.stringify(commandCounts) === JSON.stringify(expected);
   console.log(`sleep-wake command cells: ${JSON.stringify(commandCounts)} (expected ${JSON.stringify(expected)})`);
   if (!countsMatch) failed++;
 }
-const EXPECTED_CHECKS = commandCells ? 95 : 55;
+const EXPECTED_CHECKS = commandCells ? 99 : 55;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
