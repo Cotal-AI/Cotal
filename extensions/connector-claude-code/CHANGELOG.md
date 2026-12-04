@@ -1,5 +1,11 @@
 # @cotal-ai/connector-claude-code
 
+## 0.193.1
+
+### Patch Changes
+
+- e7e058f: Serve native Session instructions in a bound noninteractive Claude Code conversation without starting a command reader in an unconnected one-shot run.
+
 ## 0.193.0
 
 ### Minor Changes
