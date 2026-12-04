@@ -1,8 +1,8 @@
 /** CI acceptance for copied-install generation changes and guarded manual update admission. */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -24,6 +24,50 @@ async function run(args: string[], env = process.env, cpuQuota?: string): Promis
   if (code !== 0) throw new Error(`generation acceptance subprocess exited ${code}`);
 }
 const args = process.argv.slice(2);
+if (args.length === 0 || args.includes("--runtime-owner-only")) {
+  const cases = [
+    { name: "installed CLI", node: join(root, "installed", "bin", "node"), installedCli: true, accepts: true },
+    { name: "daemon-runtimes", node: join(root, "daemon-runtimes", "generation", "cotal-node"), installedCli: true, accepts: false },
+    { name: "app-manager-runtimes", node: join(root, "app-manager-runtimes", "generation", "cotal-node"), installedCli: true, accepts: false },
+    { name: "desktop runtime", node: join(root, "desktop", "bin", "node"), installedCli: false, accepts: false },
+  ];
+  const fixture = mkdtempSync(join(root, "node-owner-"));
+  const source = join(fixture, "source"), home = join(fixture, "home");
+  try {
+    mkdirSync(join(source, "dist"), { recursive: true });
+    mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });
+    const logicalEntry = join(source, "dist", "cotal.js");
+    writeFileSync(logicalEntry, "", { mode: 0o644 });
+    for (const { name, node, installedCli, accepts } of cases) {
+      // Simulate only the executable metadata. The worker still runs the real retention guard.
+      const preload = `
+        import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        const node = ${JSON.stringify(node)};
+        Object.defineProperty(process, 'execPath', { value: node });
+        const { statSync, lstatSync } = fs;
+        const foreign = () => Object.assign(statSync('/proc/self/exe'), {
+          uid: process.getuid() === 1 ? 2 : 1, mode: 0o100700,
+        });
+        fs.statSync = (path, ...args) => path === '/proc/self/exe' ? foreign() : statSync(path, ...args);
+        fs.lstatSync = (path, ...args) => path === node ? foreign() : lstatSync(path, ...args);
+        syncBuiltinESMExports();`;
+      const worker = new Worker(join(repo, "bin/dist/daemon/manager-runtime-worker.js"), {
+        execArgv: ["--import", `data:text/javascript,${encodeURIComponent(preload)}`],
+        workerData: { home, source, logicalEntry: installedCli ? logicalEntry : undefined },
+      });
+      const result = once(worker, "message");
+      if (accepts) {
+        const [launcher] = await result;
+        assert.equal(statSync(join(dirname(launcher), "cotal-node")).mode & 0o777, 0o700);
+      } else {
+        await assert.rejects(result, { message: `unprotected execution entry: ${node}` });
+      }
+      console.log(`daemon-generation-live: foreign Node owner (${name}) passed`);
+    }
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
+  if (args.includes("--runtime-owner-only")) process.exit(0);
+}
 if (args.includes("--published-watcher")) {
   const published = process.env.COTAL_PUBLISHED_WATCHER_PACKAGE;
   assert.ok(published, "point COTAL_PUBLISHED_WATCHER_PACKAGE to a private npm install of cotal-ai@0.192.0");
@@ -115,7 +159,16 @@ if (args.includes("--published-watcher")) {
   } finally { stop(); }
   process.exit(0);
 }
-if (args.length === 0 || args.includes("--retain-hosted-repro")) {
+if (args.length === 0 || args.includes("--runtime-copy-only")) {
+  const node = join(root, "node");
+  copyFileSync(process.execPath, node);
+  chmodSync(node, 0o777);
+  const child = spawnSync(node, [join(repo, "node_modules/tsx/dist/cli.mjs"), fileURLToPath(import.meta.url), "--runtime-copy-node"], { stdio: "inherit", timeout: 60_000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, "group- and other-writable Node must support private Manager runtime retention");
+  if (args.includes("--runtime-copy-only")) process.exit(0);
+}
+if (args.length === 0 || args.includes("--retain-hosted-repro") || args.includes("--runtime-copy-node")) {
   const home = join(root, "copy-home"), source = join(root, "copy-source");
   mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });
   mkdirSync(join(source, "dist"), { recursive: true, mode: 0o755 });
@@ -127,9 +180,12 @@ if (args.length === 0 || args.includes("--retain-hosted-repro")) {
     const worker = new Worker(join(repo, "bin/dist/daemon/manager-runtime-worker.js"), { execArgv: [], workerData: { home, source, logicalEntry } });
     const [launcher] = await once(worker, "message");
     assert.match(launcher, /manager-[a-f0-9]{64}\.mjs$/);
+    const node = join(dirname(launcher), "cotal-node");
+    assert.equal(statSync(node).mode & 0o777, 0o700);
+    assert.deepEqual(readFileSync(node), readFileSync(process.execPath));
     console.log("daemon-generation-live: protected Manager runtime copy under umask 0002 passed");
   } finally { process.umask(mask); }
-  if (args.includes("--runtime-copy-only")) process.exit(0);
+  if (args.includes("--runtime-copy-node")) process.exit(0);
 }
 await run([join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixture, "--workspace-source"],
   args.includes("--retained-incompatible-worker") ? { ...process.env, COTAL_SMOKE_INCOMPATIBLE_WORKER: "1" } : process.env);
