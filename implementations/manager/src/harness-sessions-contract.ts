@@ -1,7 +1,5 @@
-/** `harness-sessions` (Manager revision 59): the saved sessions a harness keeps for `cwd` on this
- *  manager's host, each named by an opaque `ncs1_` handle that only a `spawn`'s `resume` on this
- *  instance resolves, and the seat modes the connector's launch catalog offers. Owner-only: minted
- *  only into a person's interactive manager view. */
+/** `harness-sessions` lists the saved store or the live source pinned in revision 62. Opaque handles
+ *  resolve only on this instance's `spawn`. Minted only into a person's interactive Manager view. */
 export const HARNESS_SESSIONS_INPUT_SCHEMA = {
   type: "object", additionalProperties: false, required: ["agent", "cwd"],
   properties: {
@@ -9,6 +7,14 @@ export const HARNESS_SESSIONS_INPUT_SCHEMA = {
     cwd: { type: "string", minLength: 1, maxLength: 1024 },
     cursor: { type: "string", pattern: "^[A-Za-z0-9_-]{24,96}$" },
     limit: { type: "integer", minimum: 1, maximum: 32 },
+    source: {
+      type: "object", additionalProperties: false, required: ["actor", "uid", "runtimeId"],
+      properties: {
+        actor: { type: "string", pattern: "^[A-Za-z0-9_]{1,64}$" },
+        uid: { type: "string", pattern: "^[a-z0-9]{26,32}$" },
+        runtimeId: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" },
+      },
+    },
   },
 } as const;
 export const HARNESS_SESSIONS_OUTPUT_SCHEMA = {

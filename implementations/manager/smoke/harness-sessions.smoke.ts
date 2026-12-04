@@ -1,6 +1,6 @@
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";
-// Manager revision 61 through a real broker, the shipped auth service, the delivery daemon and two
+// Manager revision 62 through a real broker, the shipped auth service, the delivery daemon and two
 // registered Managers with the pty runtime. A fixture connector keeps two saved sessions in a store
 // under the suite's own directory and launches a real user-auth child for a fork.
 //
@@ -222,8 +222,15 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 61 under manager.sessions.read",
-    managerClusterDocument().revision === 61 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 62 under manager.sessions.read",
+    managerClusterDocument().revision === 62 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+
+  const livePin = { actor: "unmanaged", uid: mintLifecycleUid(), runtimeId: "fixture-process" };
+  const beforeLive = lists;
+  const wrongLive = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, source: livePin });
+  cell("owner read: a live pin never falls back to a connector's saved store", wrongLive.kind === "answered" && wrongLive.data.sessions.supported === false && lists === beforeLive, wrongLive);
+  const malformedLive = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, source: { ...livePin, owner } });
+  cell("owner read: the caller cannot put an owner override in a live source pin", malformedLive.kind !== "answered" && lists === beforeLive, malformedLive.kind);
 
   const listed = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project });
   const items = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];
@@ -237,6 +244,8 @@ try {
     listed.kind === "answered" && JSON.stringify(listed.data.modes) === JSON.stringify([{ id: "interactive", label: "Interactive" }, { id: "structured", label: "Structured" }]), listed);
   const paged = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, limit: 1 });
   const nextCursor = paged.kind === "answered" ? paged.data.nextCursor : undefined;
+  const mixed = nextCursor ? await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, cursor: nextCursor, source: livePin }) : undefined;
+  cell("owner read: a live source cannot consume a saved-store cursor", mixed?.kind === "manager-refused" && mixed.code === "bad-request", mixed);
   const rest = nextCursor ? await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, cursor: nextCursor }) : undefined;
   cell("owner read: a page of one carries a cursor, and the cursor returns the rest once",
     paged.kind === "answered" && paged.data.sessions.items.length === 1 && rest?.kind === "answered" && rest.data.sessions.items.length === 1 && rest.data.nextCursor === undefined, { paged, rest });

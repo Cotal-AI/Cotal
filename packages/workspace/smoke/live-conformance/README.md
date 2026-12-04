@@ -100,12 +100,12 @@ Codex runs its own cells 16 to 24 against its real app-server, from `codex-nativ
 20. The seat's own thread is the one current session, and its history pages back from the reply to the user's words. An unlisted session is `not-found`.
 21. Codex 0.172.0 and 0.173.0 both start with no conversation points, then list two private points over two pages after two turns. Reads make no model request and offer no actions. Other builds refuse the view.
 22. The account carries no identity, limits are a percent or refused without a login, hooks and the selected configured settings are read-only, `rules` is refused, and a locked option still refuses a wider value. Reading the settings starts no turn.
-23. The thread's tasks offer no Stop. On scripted Codex 0.172.0 and 0.173.0, an active direct subagent appears without its name or prompt. Another seat does not see it. When the native turn ends, the owning seat's presence counter advances before a new read, which then drops the row. Two private background processes page under one revision; after one exits, the old cursor is refused. The reads do not start a model request.
+23. The thread's tasks offer no Stop. On scripted Codex 0.172.0 and 0.173.0 with Goals disabled, an active direct subagent appears without its name or prompt. Another seat does not see it. When the native turn ends, the owning seat's presence counter advances before a new read, which then drops the row. Two private background processes page under one revision; after one exits, the old cursor is refused. The reads do not start a model request.
 24. A read pinned to another runtime is refused, a second owner connection reads the same view, and a finished turn makes the earlier view's revision and cursor stale, so a rename on it is refused. Only the seat's own session offers `session-rename`. A slash command or a URL as a title is refused with nothing written. Two owner connections racing one rename write exactly one line to that seat's `session_index.jsonl`, and the second connection reads the new title back.
 
 Jcode runs its own cells 16 to 24 against its real binary, from `jcode-native-cells.ts`:
 
-16. The catalog lists `extensions`, `sessions` (writable), `history`, `tasks` and `settings`. Jcode 0.99.0 and 1.3.2 also list `checkpoints`. A second owner connection reads the same catalog, and presence shows both native flags.
+16. The catalog lists `extensions`, `sessions` (writable), `history`, `tasks` and `settings`. Jcode 0.99.0 and 1.3.2 also list `checkpoints`. A second owner connection reads the same catalog, and presence shows both native flags. With the scripted provider, both owners see live bare model IDs without inferred effort levels, browsing starts no inference, and the next explicit turn reaches a model chosen from the list.
 17. A restricted static observer cannot read Jcode's native controls, and session rows carry no native session id or seat path.
 18. Jcode refuses native MCP reads.
 19. Jcode lists the project skill fixture as a project skill, with no path and no install or reload offer.
@@ -132,9 +132,10 @@ Hermes uses the same native cell numbers, on a managed profile:
 22. A seat launched with `askPermissions` reads its approval mode as `manual` and read-only. `/yolo`, `/YOLO@cotal`, `/approve always` and `/memory approval off` turns are refused, the mode is unchanged, and the next dangerous command still asks. Managed Hermes 0.19.0 reports automatic context compression after the first fixture turn and reflects a disabled setting only after the next turn applies it. Neither settings read starts a turn.
 23. Managed Hermes 0.19.0 reads an empty Tasks view without a model request. The scripted provider starts a real background delegation. The owner sees its running and completed state under the same opaque id, without its goal or actions. Other versions refuse Tasks.
 24. A stale runtime is refused. Archiving the current session is locked, and a slash title is refused. Two owner connections send one rename with one key: one applies, the other is refused, and the second owner reads the title back. The profile's `state.db`, read with sqlite, shows exactly that session renamed. Archive and unarchive land on that session alone.
+28. Managed Hermes 0.19.0 on Linux answers live model search from its custom endpoint. The signed result matches the gateway's model and effort list, and a second owner agrees. The observer is refused and browsing starts no inference.
 
 ```sh
-COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=hermes COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24 packages/workspace/smoke/live-conformance/run.sh
+COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=hermes COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24,28 packages/workspace/smoke/live-conformance/run.sh
 ```
 
 ## The scripted provider

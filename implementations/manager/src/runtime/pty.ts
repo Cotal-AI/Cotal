@@ -26,6 +26,7 @@ export class LegacyPtyRuntime implements Runtime {
   readonly kind = "pty" as const;
   readonly streamsTerminal = true;
   readonly reportsStartupOutcome = true;
+  readonly sleepPolicy = "stop" as const;
 
   spawn(name: string, spec: LaunchSpec, cwd: string): AgentHandle {
     if (spec.headless) return spawnHeadless(name, spec, cwd);

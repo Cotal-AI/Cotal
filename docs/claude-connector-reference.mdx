@@ -796,7 +796,7 @@ A seat and a plain Claude Code session run
 `hooks/commands.js`. The mod needs Claude Code 2.1.330 or later with mods on. The session's MCP
 server serves a command socket for its Claude Code process, in a private directory under the
 system temp directory. The mod starts a reader that connects to it and says hello with its
-connector version and Claude Code's version, and each answer goes back through a one-shot helper.
+connector version and Claude Code's version, and each answer goes back through a one-shot helper. Interactive sessions start the reader at startup. A noninteractive SDK conversation starts it when `cotal_connect` binds that native session. An unconnected one-shot run does not start it.
 
 The list is Claude Code's own `/` list, without the entries it hides and the commands that do not
 run remotely. Claude does not say which entries are skills, and it runs a skill the same way as a

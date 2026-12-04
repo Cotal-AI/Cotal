@@ -365,6 +365,26 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
 
 // ---- tasks, accounts, limits, hooks -------------------------------------------------------------
 {
+  const message = "goals feature is disabled";
+  const host = new FakeHost({ ...base(),
+    "thread/backgroundTerminals/list": () => ({ data: [{ processId: "fixture-terminal" }], nextCursor: null }),
+    "thread/goal/get": () => { throw new AppServerRpcError(-32600, message); },
+  });
+  const lane = laneFor(host);
+  const withoutGoals = await page(lane, "tasks");
+  check("tasks: a native Goals-disabled reply omits only the goal", valid(withoutGoals) && withoutGoals.items.length === 1 &&
+    withoutGoals.items[0]?.taskType === "terminal" && withoutGoals.items[0].actions.length === 0, withoutGoals.items);
+  for (const [label, error] of [
+    ["another invalid request", new AppServerRpcError(-32600, "thread not found")],
+    ["the same message with a different RPC code", new AppServerRpcError(-32601, message)],
+    ["a local failure with the same message", new Error(message)],
+  ] as const) {
+    host.answers["thread/goal/get"] = () => { throw error; };
+    const r = await read(lane, "tasks");
+    check(`tasks: ${label} is unavailable`, !r.ok && r.code === "unavailable", r);
+  }
+}
+{
   let state = "active", childParent = THREAD, nextCursor: string | null = null;
   const spawned = (id: string, status: string, parent = THREAD) => ({ id, parentThreadId: parent, status: { type: status },
     source: { subAgent: { thread_spawn: { parent_thread_id: parent } } }, preview: "private-worker-prompt" });

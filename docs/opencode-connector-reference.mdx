@@ -25,6 +25,10 @@ On OpenCode 2.0.20 and 2.4.3, an authenticated owner can read these kinds throug
 | `tasks` | On 2.4.3 only, the current session's goal, direct background subagents, and background commands. Foreground commands and jobs owned by other sessions are excluded. Rows omit objectives, prompts, commands, output, paths, descriptions and native IDs. |
 | `checkpoints` | Saved prompt boundaries in the current idle session, newest first. The same 1,024-record bound applies. A staged revert makes the view unavailable. Rows omit prompt text and native IDs, and do not offer file restore, revert or fork. |
 
+Session-backed reads require the native session to remain at its verified launch directory. If
+OpenCode moves it, those reads refuse until the session returns to that directory. The move does
+not change independent reads such as MCP server status.
+
 Extensions and skills shows OpenCode's reported skill names when they are short, plain labels.
 Otherwise it shows a safe skill ID or a generic label. The command catalog still uses the skill ID.
 The view labels the bundled OpenCode and Report skills **Built in** on both versions, and the bundled
@@ -513,19 +517,33 @@ on 1.x and 2.x, as one `REASONING_*` message with its text, ahead of the text th
 
 ## Session lifecycle
 
-- **No operator session resume.** `cotal spawn --resume <id>` throws on OpenCode, because
-  forking into an existing session needs session-creation plumbing, not an argv flag
-  ([issue #154](https://github.com/Cotal-AI/Cotal/issues/154)). Connectors that support
-  resume are listed in [the matrix](connect-apps.mdx).
+- **No operator session resume.** `cotal spawn --resume <id>` does not accept a raw OpenCode
+  session ID. Connectors that offer a saved-session picker are listed in [the matrix](connect-apps.mdx).
 - **Session continuation and delivery controls.** Both lines save a checkpoint at `<workspace>/.cotal/opencode-sessions/<name>-<lifecycleUid>.json`. On 1.x a `/new` cutover updates the checkpoint. Reopen and continuation require the recorded session to exist and never rerun the boot prompt. If the lookup cannot confirm the recorded session, startup exits with an error without creating a session. Before pausing delivery, the connector detaches the viewer and asks OpenCode to confirm the session is idle. If OpenCode cannot confirm, delivery stays active. Stopping and restarting the seat process require a manager with sleep and wake support. A clean shutdown records `quit`.
 - **No tool-sharing.** `connectors.opencode.mcpServers` is not implemented and throws if set.
   OpenCode agents currently inherit the operator's MCP servers wholesale through the config merge
   layer; narrowing that to a chosen subset is a separate feature.
 
-OpenCode 2.4.3 can export a session, import it into a separate store, and fork it there. The fork
-keeps its history when the imported source is removed. Cotal does not offer a saved-session picker.
-The standalone list and export can make the source database writable, and export reads the current
-transcript without checking the selected revision.
+OpenCode versions 2.0.20 and 2.4.3 can export a session from a running server, import it into a
+separate store, and fork it there. The fork keeps the exported history when the imported source is
+removed. In idle test sessions, authenticated list and export requests left the source database and
+its sidecars unchanged. Standalone list and export can make the source database writable.
+
+The native list filters by exact directory, but export reads the session by ID across directories
+in the same store. Export returns the current transcript and does not honor `If-Match` as a revision
+condition. An earlier export can still be forked without including later turns.
+
+On these two builds, a managed seat can prepare an export revision over its authenticated local
+control socket. The revision is a SHA-256 digest of the export bytes. A capture returns the bytes
+only when the digest still matches, the launch session is idle, and it remains in its original
+directory. Exports larger than 2 MiB are refused. This operation does not expose transcripts on the
+mesh.
+
+On Linux, the managed launcher can verify a private copy of that capture and fork it inside a fresh
+destination database. It removes the temporary import and adopts the new native session ID. An
+ordinary reopen uses that ID without the capture. Manager revision 62 can offer the exact running
+source in [the saved-session read](control-discovery.mdx#harness-sessions). It does not list closed
+OpenCode stores.
 
 A private SQLite backup can preserve the selected history for a fork, but it does not provide a
 read-only source path for every profile. When the closed source had no write-ahead log or shared

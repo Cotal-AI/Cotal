@@ -1,4 +1,4 @@
-import type { CommandEntry, FixedOptions, SetModelOutput } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, AGENT_MODEL_CHOICE_VARIANTS_MAX, type CommandEntry, type FixedOptions, type ModelChoice, type SetModelOutput } from "@cotal-ai/core";
 import { CommandRefused, OptionRefused, type AgentUsage, type OptionDispatcher, type OptionValue } from "@cotal-ai/connector-core";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { PERMISSION_MODE_ID, STRUCTURED_PERMISSION_MODES, type ClaudePermissionMode } from "./structured-launch.js";
@@ -82,13 +82,35 @@ export async function structuredUsage(ask: AskClaude): Promise<AgentUsage> {
   };
 }
 
+const modelIdAllowed = (model: string): boolean => !model.startsWith("-") && (!model.includes("/") || model.startsWith("arn:"));
+
+/** Project only selectable aliases and effort tokens from the running process's initialization. */
+export function structuredModelChoices(raw: unknown): ModelChoice[] | undefined {
+  if (!Array.isArray(raw) || raw.length > 256) return undefined;
+  const choices = new Map<string, ModelChoice>();
+  const selectable = AGENT_CONTRACTS["set-model"].input;
+  for (const native of raw) {
+    const row = record(native);
+    const model = row?.value;
+    if (typeof model !== "string" || !modelIdAllowed(model) || !selectable.validate({ model }) || choices.has(model)) return undefined;
+    const levels = row?.supportedEffortLevels;
+    const supportsEffort = row?.supportsEffort;
+    if ((supportsEffort !== undefined && typeof supportsEffort !== "boolean") ||
+      (levels !== undefined && (!Array.isArray(levels) || levels.length > AGENT_MODEL_CHOICE_VARIANTS_MAX || levels.some(level => typeof level !== "string")))) return undefined;
+    const variants = supportsEffort === false || !Array.isArray(levels) ? [] :
+      [...new Set<string>(levels.filter(level => CLAUDE_EFFORT_LEVELS.includes(level)))];
+    choices.set(model, { model, variants });
+  }
+  return [...choices.values()];
+}
+
 export async function setStructuredModel(ask: AskClaude, model: string | undefined, variant: string | undefined): Promise<SetModelOutput> {
-  if (model?.startsWith("-") || (model?.includes("/") && !model.startsWith("arn:"))) throw new CommandRefused("failed-precondition", "Claude Code does not accept that model id.");
+  if (model !== undefined && !modelIdAllowed(model)) throw new CommandRefused("failed-precondition", "Claude Code does not accept that model id.");
   if (variant !== undefined && !CLAUDE_EFFORT_LEVELS.includes(variant)) throw new CommandRefused("failed-precondition", "Claude Code does not accept that effort level.");
   let handed = false;
   try {
     if (model !== undefined) { await ask({ subtype: "set_model", model }); handed = true; }
-    if (variant !== undefined) await ask({ subtype: "apply_flag_settings", settings: { effort: variant } });
+    if (variant !== undefined) await ask({ subtype: "apply_flag_settings", settings: { effortLevel: variant } });
   } catch (error) {
     if (!handed && error instanceof ClaudeControlRefused) throw new CommandRefused("failed-precondition", "Claude Code refused that model or effort.");
     throw error;

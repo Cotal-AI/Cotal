@@ -145,7 +145,10 @@ mod configured {
         if matches!(crate::native_presence::update_needs_move(app), Ok(true)) {
             if let Ok(mut pending) = state.pending.lock() { pending.view.move_required = Some(true); }
         }
-        let saved = match receipt_path(app).and_then(|path| crate::update_receipt::take_session(&path)) {
+        // A window opened while setup still runs must not read the update result: setup has not written it
+        // yet, so it would be recorded as failed. The receipt stays for the app setup opens when it ends.
+        let saved = if crate::setup_state::running() { Ok(None) } else { receipt_path(app).and_then(|path| crate::update_receipt::take_session(&path)) };
+        let saved = match saved {
             Ok(Some(receipt)) => {
                 #[cfg(target_os = "windows")]
                 let receipt = {
@@ -319,6 +322,9 @@ mod configured {
         let saved = state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")?;
         let version = app.package_info().version.to_string();
         match saved.as_ref() {
+            // Setup stopped partway: the background service stays off until the update finishes, so the
+            // window always opens to say so and offer the fix, even after an automatic update.
+            Some(Ok(receipt)) if receipt.phase == "failed" && crate::update_receipt::stopped_partway(receipt) => Ok(Some(true)),
             Some(Ok(receipt)) if receipt.relaunch_pending && (receipt.target == version || (cfg!(target_os = "windows") && receipt.phase == "failed" && receipt.from == version)) => Ok(Some(receipt.reopen)),
             _ => Ok(None),
         }

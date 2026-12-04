@@ -327,6 +327,12 @@ export function unicastSubject(
   return `${spacePrefix(space)}.inst.${ownerToken(recipOwner)}.${ownerToken(recipActor)}.${ownerToken(sndOwner)}.${ownerToken(sndActor)}`;
 }
 
+/** Authority marker in the DM stream. Its two post-inst tokens cannot be a DM's four,
+ * and its first token cannot be a principal owner. No recipient's inbox filter matches it. */
+export function dmAddressFenceSubject(space: string, owner: string, actor: string, lifecycleUid: string): string {
+  return `${spacePrefix(space)}.inst.dm-fence.${lifecycleNameKey(owner, actor, lifecycleUid)}`;
+}
+
 /** The receive-side DM filter/grant for a recipient principal: `inst.<owner>.<actor>.>` — every DM
  *  addressed to me, from any sender. (The send side is the 4-token {@link unicastSubject}.) */
 export function unicastRecvFilter(space: string, owner: string, actor: string): string {

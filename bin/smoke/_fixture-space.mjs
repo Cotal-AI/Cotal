@@ -96,18 +96,25 @@ export async function createFixtureSpace({ root, machineHome, runtime, node, env
     const cli = join(runtime, 'dist', 'cotal.js');
     const call = args => new Promise((resolve, reject) => execFile(node, [cli, ...args], { env, cwd: participant, timeout: 120_000, windowsHide: true }, (error, stdout, stderr) => error ? reject(new Error(stderr || stdout || error.message)) : resolve(JSON.parse(stdout))));
     return { space, participant, close, async startManager() {
-      const { pathToFileURL } = await import('node:url');
-      const { openVerified, readLine } = await import(pathToFileURL(join(runtime, 'dist', 'daemon', 'client.js')).href);
-      const { daemonPaths } = await import(pathToFileURL(join(runtime, 'dist', 'daemon', 'endpoint.js')).href);
-      const socket = await openVerified({ paths: daemonPaths() });
-      try {
-        const id = 'fixture-manager-start';
-        const pending = readLine(socket, 110_000);
-        socket.write(`${JSON.stringify({ v: 1, id, op: 'manager-start', space })}\n`);
-        const reply = JSON.parse(await pending);
-        assert.ok(reply.ok && reply.result.state === 'answering', JSON.stringify(reply));
-        return reply.result;
-      } finally { socket.destroy(); }
+      // Ask the service to start the space's Manager from a short-lived child process on the installed Node,
+      // never by importing the installed runtime here. An import would load the runtime's native modules
+      // (the seat helper) into the caller's own process, which then holds those files for as long as the
+      // caller runs: a later setup could not replace them. The child exits as soon as it has the answer.
+      const script = `
+        import { pathToFileURL } from 'node:url';
+        import { join } from 'node:path';
+        const runtime = process.argv[1], space = process.argv[2];
+        const { openVerified, readLine } = await import(pathToFileURL(join(runtime, 'dist', 'daemon', 'client.js')).href);
+        const { daemonPaths } = await import(pathToFileURL(join(runtime, 'dist', 'daemon', 'endpoint.js')).href);
+        const socket = await openVerified({ paths: daemonPaths() });
+        try {
+          const pending = readLine(socket, 110_000);
+          socket.write(JSON.stringify({ v: 1, id: 'fixture-manager-start', op: 'manager-start', space }) + '\\n');
+          process.stdout.write(await pending);
+        } finally { socket.destroy(); }`;
+      const reply = await new Promise((resolve, reject) => execFile(node, ['--input-type=module', '-e', script, runtime, space], { env, cwd: participant, timeout: 120_000, windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => error ? reject(new Error(`manager-start failed: ${stderr || error.message}`)) : resolve(JSON.parse(stdout))));
+      assert.ok(reply.ok && reply.result.state === 'answering', JSON.stringify(reply));
+      return reply.result;
     }, call };
   } catch (error) { await close(); throw error; }
 }

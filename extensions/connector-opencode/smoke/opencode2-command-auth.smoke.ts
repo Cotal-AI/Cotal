@@ -67,6 +67,8 @@ import { opencodeConnector } from "../src/extension.js";
 import { openCodeHistoryRows } from "../src/native-history2.js";
 import { nativeHeaders } from "../src/native-rows2.js";
 import { opencodeNative2 } from "../src/native2.js";
+import { openCodeForkSource } from "../src/fork-source2.js";
+import { forkApprovedOpenCodeSession } from "../src/approved-fork2.js";
 import { nativeShellStop } from "../src/native-shell-stop2.js";
 import { compactOpenCode2, supportsCompact2 } from "../src/compact2.js";
 import { OpenCodeHttpError } from "../src/opencode2-http.js";
@@ -119,10 +121,11 @@ await checkReloadCustody();
 
 for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.3", true], ["opencode v2.4.2", false], ["opencode v2.4.3-rc.1", false]] as const) {
   let title: string | undefined = "Owner\n\u001b" + "🧭".repeat(123);
+  let directory: string | undefined = "/work/fixture";
   const { dispatcher, event } = opencodeNative2({
     api: async <T>(path: string): Promise<T> => {
       if (path !== "/api/session/ses_fixture") throw new Error("unexpected native read");
-      return { data: { id: "ses_fixture", title, time: {} } } as T;
+      return { data: { id: "ses_fixture", title, time: {}, location: { directory } } } as T;
     },
     version, signal: new AbortController().signal, profileOwned: false, localDirectory: () => "/work/fixture",
     session: () => "ses_fixture", sessionReady: async () => "ses_fixture", running: () => false,
@@ -177,6 +180,14 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
   const withoutTitle = await dispatcher.read(query);
   check(`${version}: a missing title keeps the same opaque row with a generic label`, withoutTitle.items[0]?.title === "Current session" &&
     withoutTitle.items[0]?.id === view.items[0]?.id && withoutTitle.snapshot !== view.snapshot);
+  for (const nativeDirectory of ["/work/moved", undefined]) {
+    directory = nativeDirectory;
+    const denied = await Promise.all((["sessions", "rules"] as const).map(kind =>
+      dispatcher.read({ kind, limit: 1 }).then(() => false, () => true)));
+    check(`${version}: ${directory ? "moved" : "missing"} location refuses the same native ID in Sessions and Rules`, denied.every(Boolean));
+  }
+  directory = "/work/fixture";
+  check(`${version}: restoring the launch location restores the opaque row`, (await dispatcher.read(query)).items[0]?.id === view.items[0]?.id);
 }
 
 for (const version of ["2.0.20", "2.4.3"]) {
@@ -327,7 +338,7 @@ async function checkNativeGoal(): Promise<void> {
     api: async <T>(path: string, init?: RequestInit): Promise<T> => {
       calls.push([path, init?.method, init?.body]);
       if (path.startsWith("/api/experimental/job?")) return { data: path.includes("&kind=shell&") ? shells : jobs } as T;
-      if (init?.method === "GET") return { data: { id: sessionId } } as T;
+      if (init?.method === "GET") return { data: { id: sessionId, location: { directory: "/work/fixture" } } } as T;
       if (changeSession) current = "ses_other";
       return { output } as T;
     },
@@ -476,19 +487,21 @@ await checkNativeStop();
 async function checkNativeCheckpoints(version: string): Promise<void> {
   const id = "ses_private_checkpoints";
   let staged = false, change = false, running = false, readCount = 0;
+  let directory = "/work/fixture", moveDuringRead = false;
   const { dispatcher } = opencodeNative2({
     api: async <T>(path: string): Promise<T> => {
       readCount++;
-      if (path === `/api/session/${id}`) return { data: { id, time: { updated: 5000 }, ...(staged && { revert: {} }) } } as T;
+      if (path === `/api/session/${id}`) return { data: { id, time: { updated: 5000 }, location: { directory }, ...(staged && { revert: {} }) } } as T;
       if (!path.startsWith(`/api/session/${id}/message?`)) throw new Error("unexpected checkpoint route");
       if (change) staged = true;
+      if (moveDuringRead) directory = "/work/moved";
       return { data: [
         { id: "msg_private_user", type: "user", text: "private prompt", time: { created: 3000 } },
         { id: "msg_private_assistant", type: "assistant", content: [{ type: "tool", input: "private input" }] },
         { id: "msg_private_compaction", type: "compaction", summary: "private summary" },
       ], cursor: {} } as T;
     },
-    version, signal: new AbortController().signal, profileOwned: false,
+    version, signal: new AbortController().signal, profileOwned: false, localDirectory: () => "/work/fixture",
     session: () => id, sessionReady: async () => id, running: () => running,
   });
   const query = { kind: "checkpoints", limit: 1 } as const;
@@ -507,8 +520,88 @@ async function checkNativeCheckpoints(version: string): Promise<void> {
   check(`${version}: refuses a staged revert rather than advertising hidden points`, await denied());
   staged = false; change = true;
   check(`${version}: refuses a revert staged while paging its checkpoint source`, await denied());
+  staged = false; change = false; moveDuringRead = true;
+  check(`${version}: refuses checkpoints if the current session moves during the read`, await denied());
 }
 for (const version of ["2.0.20", "2.4.3"]) await checkNativeCheckpoints(version);
+
+async function checkForkSource() {
+  const id = "ses_owned";
+  const directory = "/work/fixture";
+  let nativeDirectory = directory;
+  let connectorBusy = false, nativeBusy = false, staged = false, moveDuringExport = false;
+  let exports = 0;
+  const info = () => ({ id, location: { directory: nativeDirectory }, time: { updated: 100 }, ...(staged && { revert: {} }) });
+  const bytes = () => Buffer.from(JSON.stringify({ data: { info: info(), messages: [] } }));
+  const signal = new AbortController().signal;
+  const forkSource = openCodeForkSource({
+    api: async <T>(path: string) => {
+      if (path === "/api/session/active") return { data: nativeBusy ? { [id]: {} } : {} } as T;
+      if (path !== `/api/session/${id}`) throw new Error("unexpected fork source route");
+      return { data: info() } as T;
+    },
+    exportBytes: async (target, _signal, limit) => {
+      if (target !== id || limit !== 2 * 1024 * 1024) throw new Error("unexpected fork source scope");
+      exports++;
+      const captured = bytes();
+      if (moveDuringExport) nativeDirectory = "/work/moved";
+      return captured;
+    },
+    signal, root: () => ({ id, directory }), runtimeId: () => "fork-runtime", busy: () => connectorBusy,
+  });
+  const request = { op: "fork-source", directory };
+  const read = (options = {}) => forkSource({ ...request, ...options }, signal);
+  const prepared = await read();
+  check("fork source prepares only a digest and capture returns exactly its bytes", prepared.ok === true &&
+    typeof prepared.revision === "string" && prepared.snapshot === undefined && (await read({ revision: prepared.revision })).snapshot === bytes().toString("base64"));
+  const before = exports;
+  connectorBusy = true;
+  check("fork source does not export a busy connector session", (await read()).ok === false && exports === before);
+  connectorBusy = false; nativeBusy = true;
+  check("fork source does not export a natively running session", (await read()).ok === false && exports === before);
+  nativeBusy = false; staged = true;
+  check("fork source does not export while a revert is staged", (await read()).ok === false && exports === before);
+  staged = false;
+  check("fork source rejects directory and selector overrides without exporting", (await read({ directory: "/work/other" })).ok === false &&
+    (await read({ sessionId: "ses_other" })).ok === false && exports === before);
+  moveDuringExport = true;
+  check("fork source discards export if the root moves during the read", (await read({ revision: prepared.revision })).ok === false && exports === before + 1);
+}
+await checkForkSource();
+
+async function checkApprovedForkDestination() {
+  const id = "ses_source";
+  const directory = "/work/fixture";
+  const source = { id, directory, data: { info: { id }, messages: [] } };
+  let imported = false, failFork = false, movedFork = false;
+  let mutations: string[] = [];
+  const session = (sessionId: string, cwd = directory) => ({ data: { id: sessionId, location: { directory: cwd } } });
+  const fork = () => forkApprovedOpenCodeSession(async <T>(path: string, init?: RequestInit) => {
+    if (init?.method) mutations.push(`${init.method} ${path}`);
+    if (path === "/api/experimental/session/import") { imported = true; return session(id) as T; }
+    if (path === `/api/session/${id}/fork`) {
+      if (failFork) throw new Error("fixture fork refusal");
+      return session("ses_forked") as T;
+    }
+    if (path === `/api/session/${id}`) {
+      if (init?.method === "DELETE") { imported = false; return undefined as T; }
+      if (imported) return session(id) as T;
+      throw new OpenCodeHttpError(404, undefined, undefined, "fixture missing session");
+    }
+    if (path === "/api/session/ses_forked") return session("ses_forked", movedFork ? "/work/other" : directory) as T;
+    throw new Error("unexpected fork destination route");
+  }, source);
+  check("approved fork adopts the verified new native ID after deleting the import", (await fork()).id === "ses_forked" && !imported && mutations.length === 3);
+  const refused = () => fork().then(() => false, () => true);
+  mutations = []; imported = true;
+  check("approved fork refuses an existing source ID without writing to that store", await refused() && mutations.length === 0);
+  imported = false; failFork = true;
+  check("approved fork removes its temporary import on native fork refusal without creating a fallback session", await refused() && !imported && mutations.length === 3);
+  failFork = false; movedFork = true;
+  check("approved fork refuses a new ID at a different native location", await refused() && !imported);
+}
+await checkApprovedForkDestination();
+
 const historyPaths: string[] = [];
 const historyRows = await openCodeHistoryRows(async (path) => {
   historyPaths.push(path);

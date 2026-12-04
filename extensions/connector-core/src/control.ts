@@ -47,7 +47,8 @@ export type UnquiesceReply =
  *  it holds the key. Shutdown is an explicit op, NOT a disguised hook event. */
 type ControlFrame =
   | { event?: unknown; handoff?: unknown; op?: undefined }
-  | { op?: "shutdown" | "session" | "quiesce" | "unquiesce" };
+  | { op?: "shutdown" | "session" | "quiesce" | "unquiesce" }
+  | { op: "fork-source"; directory?: unknown; revision?: unknown };
 
 /** Longest receipt line read: the receipt is one 43-character MAC (`Mk` in the exchange). */
 const MAX_RECEIPT_BYTES = 64;
@@ -74,6 +75,8 @@ export interface ControlServerOpts {
    *  recovery to the exact Pi JSONL session, never to a newest-session heuristic. Undefined means
    *  the connector has not reached session_start yet. */
   onSession?: () => string | undefined;
+  /** Optional local-only read of this managed seat's fork source. */
+  onForkSource?: (request: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
   /** Cooperative sleep gate: invoked on an authenticated `{ op: "quiesce" }` frame. When absent,
    *  quiesce is refused as unsupported without latching the gate. */
   onQuiesce?: () => QuiesceReply | Promise<QuiesceReply>;
@@ -324,10 +327,11 @@ async function serveControlRequest(
     }
     return;
   }
+  const forkSource = op === "fork-source";
   const ev = ((frame as { event?: unknown }).event ?? {}) as HookEvent;
-  const awaitHandoff = (frame as { handoff?: unknown }).handoff === true;
+  const awaitHandoff = !forkSource && (frame as { handoff?: unknown }).handoff === true;
   if (agent.quiesced) {
-    await writeReply(sock, seal(JSON.stringify({})), awaitHandoff);
+    await writeReply(sock, seal(JSON.stringify(forkSource ? { ok: false } : {})), awaitHandoff);
     return;
   }
   const closed = new AbortController();
@@ -336,7 +340,8 @@ async function serveControlRequest(
   if (sock.destroyed) abort();
   let reply: Record<string, unknown>;
   try {
-    reply = await handle(agent, ev, { signal: closed.signal });
+    reply = forkSource ? await opts.onForkSource?.(frame, closed.signal) ?? { ok: false }
+      : await handle(agent, ev, { signal: closed.signal });
   } finally {
     sock.off("close", abort);
   }
@@ -345,7 +350,7 @@ async function serveControlRequest(
   // written at all for the callers that do not observe delivery (opencode, hermes, pi, codex).
   // Answering the client is the server's job; `onReply` only watches it.
   const delivered = await writeReply(sock, seal(JSON.stringify(reply)), awaitHandoff);
-  opts.onReply?.(ev, delivered, awaitHandoff);
+  if (!forkSource) opts.onReply?.(ev, delivered, awaitHandoff);
 }
 
 /** Start the authenticated control server. One proven request → one MAC'd reply per connection.

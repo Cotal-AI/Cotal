@@ -248,7 +248,10 @@ async function checkRestartLog(): Promise<void> {
 await checkRestartLog();
 
 const powerRefused = isolated("power-refused");
-assert.deepEqual((await request(powerRefused, "stop")).error, { code: "TARGET_NOT_FOUND" });
+const stopPreview = await request(powerRefused, "stop");
+assert.equal(stopPreview.ok, true);
+assert.deepEqual(stopPreview.result, { state: "needs-confirm", agents: [], lines: [] });
+assert.deepEqual((await request(powerRefused, { op: "stop", confirm: true, agents: [] })).error, { code: "TARGET_NOT_FOUND" });
 assert.deepEqual((await request(powerRefused, "start")).error, { code: "TARGET_NOT_FOUND" });
 const powerPaths = daemonPaths(powerRefused.env, powerRefused.env.COTAL_HOME);
 mkdirSync(powerPaths.dir!, { mode: 0o700 });

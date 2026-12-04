@@ -528,7 +528,12 @@ async function routingCells(target: Isolated) {
         for (let newline; (newline = buffer.indexOf("\n")) !== -1; buffer = buffer.slice(newline + 1)) {
           const wire = JSON.parse(buffer.slice(0, newline)) as { id: string; v: number; op: string; appVersion?: string };
           const { id, v, op } = wire;
+          if (op === "status") {
+            peer.write(`${JSON.stringify({ id, v, ok: true, result: { state: "ready", protocol: v, version: "0.183.1", pid: process.pid, managers: [] } })}\n`);
+            continue;
+          }
           ops.push(op);
+          assert.equal(wire.appVersion, "0.183.1", "agent app operations use the compatible service's version");
           if (dropMutation && op === "agent-app-sign-in") { peer.destroy(); return; }
           if (refusal) {
             assert.equal(Object.keys(wire)[2], "appVersion");

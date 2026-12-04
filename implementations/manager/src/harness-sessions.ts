@@ -1,19 +1,17 @@
 /**
- * The manager's `harness-sessions` read and the `ncs1_` handles it issues (Manager revision 59):
- * the saved sessions a harness keeps for one directory on this host, listed for the person who owns
- * this Manager before any seat exists, and the seat modes its launch catalog offers. A row never
- * carries the harness's session id. It carries an opaque handle that only this Manager instance
- * resolves, only for the same caller, connector, directory and listing, only within 120 seconds, and
- * only in a `spawn` whose `resume` names it, where it resolves to that id before anything is
- * provisioned. The connector still forks the session (`--resume <id> --fork-session` for Claude), so
- * the saved source is never written.
+ * `harness-sessions` lists saved sessions for one directory or the exact live source the owner
+ * selected. Rows expose only opaque `ncs1_` handles. A `spawn` can redeem one on the same Manager,
+ * from the same caller, connector and directory, within 120 seconds. Admission checks the saved
+ * record again or captures the approved bytes over authenticated local seat control. The connector
+ * forks a separate destination and does not write the source.
  */
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { EpEnvelopeError, loadCotalConfig, ProjectConfigTrustError, rejectionText, SEAT_MODE_OPTION, spawnEnvAllow, type Connector, type EpCaller, type SavedSessionInfo, type SavedSessionSource, type SeatModeInfo } from "@cotal-ai/core";
+import { EpEnvelopeError, loadCotalConfig, ProjectConfigTrustError, rejectionText, SEAT_MODE_OPTION, spawnEnvAllow, type Connector, type ControlEndpoint, type EpCaller, type SavedSessionInfo, type SavedSessionSource, type SeatModeInfo } from "@cotal-ai/core";
 import { isCommandFailure, isTrustedProject } from "@cotal-ai/workspace";
 import type { ManagerParts } from "./manager-parts.js";
 import type { Runtime } from "./runtime/index.js";
+import { readLocalForkSource, type LiveForkPin } from "./control-fork-source.js";
 
 /** The prefix every handle starts with. A legacy plain `resume` value never takes it. */
 export const SESSION_HANDLE_PREFIX = "ncs1_";
@@ -58,6 +56,7 @@ interface HandleBinding {
   revision: string;
   /** The session's `updatedAt` as listed, or empty when it gave none. */
   snapshot: string;
+  live?: LiveForkPin;
   expiresAt: number;
   /** The spawn request that took the handle, so a retry of that same request resolves it again and
    *  no other request does. It is set before the native record is read again, so two requests
@@ -72,6 +71,7 @@ interface Page {
   connector: string;
   cwd: string;
   store: string;
+  live?: LiveForkPin;
   rest: SavedSessionInfo[];
   limit: number;
   expiresAt: number;
@@ -152,6 +152,7 @@ export class HarnessSessions {
       owner: () => string | undefined;
       runtime: () => Pick<Runtime, "kind" | "spawnDelegated">;
       resolveSpawnCwd: (value: unknown) => { cwd: string };
+      liveControl: (pin: LiveForkPin, owner: string, agent: string, cwd: string) => ControlEndpoint | undefined;
       now?: () => number;
     },
   ) {}
@@ -194,7 +195,10 @@ export class HarnessSessions {
   async list(args: Record<string, unknown>, caller: EpCaller): Promise<HarnessSessionsOutput> {
     this.admit(caller);
     this.sweep();
-    if (args.cursor !== undefined) return this.nextPage(String(args.cursor), args, caller);
+    if (args.cursor !== undefined) {
+      if (args.source !== undefined) throw new EpEnvelopeError("bad-request", "a live source does not take a saved-session cursor", undefined, "not-executed");
+      return this.nextPage(String(args.cursor), args, caller);
+    }
     const cwd = this.cwdOf(String(args.agent), args.cwd);
     let connector: Connector;
     try {
@@ -208,6 +212,15 @@ export class HarnessSessions {
     if ("refusal" in harness) throw new EpEnvelopeError("failed-precondition", harness.refusal, undefined, "not-executed");
     const modes = this.launchModes(connector, harness.binaries);
     const limit = typeof args.limit === "number" ? args.limit : SESSION_LIST_DEFAULT;
+    if (args.source !== undefined) {
+      if (!connector.supportsSnapshotFork)
+        return { ...modes, sessions: { supported: false, reason: `${agent} does not offer a live fork source` } };
+      const live = args.source as LiveForkPin;
+      const prepared = await this.liveSource(live, caller.owner, agent, cwd);
+      if (!prepared) return { ...modes, sessions: { supported: false, reason: "the selected live session is not available for a fork" } };
+      const row = { id: prepared.sessionId, revision: prepared.revision, title: "Current session", state: "active" } as const;
+      return { ...modes, ...this.page({ caller, connector: agent, cwd, store: `live:${live.runtimeId}`, live, rest: [row], limit, expiresAt: 0 }) };
+    }
     if (!connector.sessions)
       return { ...modes, sessions: { supported: false, reason: `the ${agent} connector does not list saved sessions` } };
     if (!connector.supportsResume)
@@ -233,6 +246,13 @@ export class HarnessSessions {
       throw new EpEnvelopeError("internal", `${agent} listed saved sessions without naming the store it read, so no handle can be bound to it`, undefined, "not-executed");
     const rows = this.fit(agent, listed.sessions, { cwd, store: listed.store });
     return { ...modes, ...this.page({ caller, connector: agent, cwd, store: listed.store, rest: rows, limit, expiresAt: 0 }) };
+  }
+
+  private async liveSource(pin: LiveForkPin, owner: string, agent: string, cwd: string, revision?: string) {
+    const endpoint = this.host.liveControl(pin, owner, agent, cwd);
+    if (!endpoint) return undefined;
+    const reply = await readLocalForkSource(endpoint, cwd, pin.runtimeId, revision);
+    return this.host.liveControl(pin, owner, agent, cwd) === endpoint ? reply : undefined;
   }
 
   /** The seat modes this launch catalog offers, or nothing for a connector without a selector. A
@@ -275,7 +295,8 @@ export class HarnessSessions {
     const expiresAt = this.now() + SESSION_HANDLE_TTL_MS;
     const items = shown.map((s) => {
       const handle = `${SESSION_HANDLE_PREFIX}${token(24)}`;
-      this.handles.set(handle, { caller: listing.caller, connector: listing.connector, cwd: listing.cwd, store: listing.store, sessionId: s.id, revision: s.revision, snapshot: s.updatedAt ?? "", expiresAt });
+      this.handles.set(handle, { caller: listing.caller, connector: listing.connector, cwd: listing.cwd, store: listing.store, sessionId: s.id,
+        revision: s.revision, snapshot: s.updatedAt ?? "", ...(listing.live && { live: listing.live }), expiresAt });
       return { handle, title: s.title, state: s.state, ...(s.updatedAt ? { updatedAt: s.updatedAt } : {}) };
     });
     if (rest.length === 0) return { sessions: { supported: true, items } };
@@ -330,6 +351,18 @@ export class HarnessSessions {
     if (requestId === undefined || (bound.boundTo !== undefined && bound.boundTo !== requestId)) return { refusal: taken };
     const claimedNow = bound.boundTo === undefined;
     bound.boundTo = requestId;
+    if (bound.live) {
+      if (!opts.connector.supportsSnapshotFork) return { refusal: "resume: this connector no longer accepts a live fork source" };
+      const capture = await this.liveSource(bound.live, bound.caller.owner, bound.connector, bound.cwd, bound.revision);
+      if (this.handles.get(handle) !== bound || bound.expiresAt <= this.now()) return { refusal: stale };
+      if (bound.boundTo !== requestId) return { refusal: taken };
+      if (!capture?.snapshot || capture.sessionId !== bound.sessionId) {
+        this.handles.delete(handle);
+        return { refusal: "resume: the live source changed or is no longer available; list the session again (harness-sessions)" };
+      }
+      return { sessionId: bound.sessionId, source: Object.freeze({ cwd: bound.cwd, store: bound.store, revision: bound.revision, snapshot: capture.snapshot }) };
+    }
+    if (!opts.connector.sessions) return { refusal: "resume: this connector no longer lists saved sessions" };
     // Revalidate against the native record now, so a session removed or written since it was listed,
     // or a listing from another store, is refused rather than forked as it is today.
     let current;

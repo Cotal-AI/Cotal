@@ -135,7 +135,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       const live = host(), t = thread();
       const [terminals, goal, subagents] = await Promise.all([
         live.nativeRequest("thread/backgroundTerminals/list", { threadId: t, limit: 100 }),
-        live.nativeRequest("thread/goal/get", { threadId: t }),
+        readTaskGoal(live, t),
         activeSubagentRows(live, t, id => idOf("tasks:agent", id)),
       ]);
       if (host() !== live || live.thread !== t) throw new Error("the Codex thread changed during the tasks read");
@@ -282,6 +282,16 @@ function sessionNaming(host: () => NativeHost, threads: ReadonlyMap<string, stri
       for (const w of [...renames]) if (params?.threadId === w.threadId && params.threadName === w.title) w.applied();
     },
   };
+}
+
+/** The pinned app-servers use this exact refusal when their Goals feature is off. */
+async function readTaskGoal(host: NativeHost, threadId: string): Promise<unknown> {
+  try {
+    return await host.nativeRequest("thread/goal/get", { threadId });
+  } catch (error) {
+    if (error instanceof AppServerRpcError && error.code === -32600 && error.message === "goals feature is disabled") return undefined;
+    throw error;
+  }
 }
 
 /** One page of a list read whole: the position is an offset this module issued. */
