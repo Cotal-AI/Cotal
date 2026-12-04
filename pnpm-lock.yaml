@@ -176,11 +176,11 @@ importers:
         specifier: 1.29.0
         version: 1.29.0(zod@4.4.3)
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
@@ -354,8 +354,8 @@ importers:
         specifier: ^1.29.0
         version: 1.29.0(zod@4.4.3)
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       esbuild:
         specifier: ^0.28.0
         version: 0.28.0
@@ -381,8 +381,8 @@ importers:
         specifier: ^1.29.0
         version: 1.29.0(zod@4.4.3)
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@types/ws':
         specifier: ^8.18.1
         version: 8.18.1
@@ -424,11 +424,11 @@ importers:
         specifier: workspace:*
         version: link:../../packages/smoke-kit
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       jose:
         specifier: ^6.2.3
         version: 6.2.3
@@ -473,11 +473,11 @@ importers:
         specifier: workspace:*
         version: link:../../packages/smoke-kit
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       esbuild:
         specifier: ^0.28.0
         version: 0.28.1
@@ -503,11 +503,11 @@ importers:
         specifier: workspace:*
         version: link:../../packages/smoke-kit
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@opencode-ai/plugin':
         specifier: ^1.16.2
         version: 1.16.2(@opentui/core@0.8.0(typescript@5.9.3)(web-tree-sitter@0.25.10))(@opentui/keymap@0.8.0(@opentui/solid@0.8.0(solid-js@1.9.17)(typescript@5.9.3)(web-tree-sitter@0.25.10))(react@19.3.1)(solid-js@1.9.17)(typescript@5.9.3)(web-tree-sitter@0.25.10))(@opentui/solid@0.8.0(solid-js@1.9.17)(typescript@5.9.3)(web-tree-sitter@0.25.10))
@@ -563,11 +563,11 @@ importers:
         specifier: 0.79.10
         version: 0.79.10
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       esbuild:
         specifier: ^0.28.0
         version: 0.28.1
@@ -627,20 +627,20 @@ importers:
         specifier: workspace:*
         version: link:../../packages/workspace
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/jwt':
         specifier: 0.0.10-5
         version: 0.0.10-5
       '@nats-io/kv':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/nkeys':
         specifier: 2.0.3
         version: 2.0.3
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       jose:
         specifier: ^6.2.3
         version: 6.2.3
@@ -695,20 +695,20 @@ importers:
         specifier: workspace:*
         version: link:../../packages/workspace
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/jwt':
         specifier: 0.0.10-5
         version: 0.0.10-5
       '@nats-io/kv':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/obj':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       ink:
         specifier: ^6.0.0
         version: 6.8.0(@types/react@19.2.17)(react@19.2.7)
@@ -772,14 +772,14 @@ importers:
         specifier: workspace:*
         version: link:../../packages/workspace
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/kv':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
     devDependencies:
       '@cotal-ai/smoke-kit':
         specifier: workspace:*
@@ -791,11 +791,11 @@ importers:
         specifier: ^1.29.0
         version: 1.29.0(zod@4.4.3)
       '@nats-io/kv':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
     devDependencies:
       '@cotal-ai/auth':
         specifier: workspace:*
@@ -828,17 +828,17 @@ importers:
         specifier: 1.2.0-beta.12
         version: 1.2.0-beta.12
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/kv':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/nats-core':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@xterm/addon-attach':
         specifier: ^0.11.0
         version: 0.11.0(@xterm/xterm@5.5.0)
@@ -907,14 +907,14 @@ importers:
         specifier: workspace:*
         version: link:../../packages/core
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/kv':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
     devDependencies:
       '@cotal-ai/smoke-kit':
         specifier: workspace:*
@@ -932,14 +932,14 @@ importers:
         specifier: workspace:*
         version: link:../../packages/workspace
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/kv':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
     devDependencies:
       '@cotal-ai/smoke-kit':
         specifier: workspace:*
@@ -1093,26 +1093,26 @@ importers:
   packages/core:
     dependencies:
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/jwt':
         specifier: 0.0.10-5
         version: 0.0.10-5
       '@nats-io/kv':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/nats-core':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/nkeys':
         specifier: 2.0.3
         version: 2.0.3
       '@nats-io/obj':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       ajv:
         specifier: ^8.20.0
         version: 8.20.0
@@ -1192,11 +1192,11 @@ importers:
         specifier: workspace:*
         version: link:../owner-session
       '@nats-io/jetstream':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       ajv:
         specifier: ^8.20.0
         version: 8.20.0
@@ -2481,17 +2481,20 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@nats-io/jetstream@3.4.0':
-    resolution: {integrity: sha512-GzHQodNJ942+R5LRb8PuZ5ugVWVWMRiufxUYLLVWkXKfwDXYN+Owo0d7L/b9O7BPyrbYD7jQWAC6+ZVuXa9Gyw==}
+  '@nats-io/jetstream@3.5.0':
+    resolution: {integrity: sha512-+auzo9mYvcsqq+H1ZBdSslkiPF96W4zbqpAT9Ni6ComcaA+j9cLpGGYYWpDqJCRrArZ8AxVAYvd7IxukZ/9z7w==}
+    engines: {node: '>= 22'}
 
   '@nats-io/jwt@0.0.10-5':
     resolution: {integrity: sha512-DoBIEJIgWZJLtMRef+oFvk1lEgyTIVcAZbBXYGm91B7az1bCu7A3Npsn/VD7RH5waYAz+EPS8Ot7zyU6iKAuqg==}
 
-  '@nats-io/kv@3.4.0':
-    resolution: {integrity: sha512-168pcRJxWcIRHwdyczI3DaGk5r3CAj3CyKXuk4Nmx5KKj7N1znQOJPIxCoV0TPlAvoTidVb7eBv41J9imapMeQ==}
+  '@nats-io/kv@3.5.0':
+    resolution: {integrity: sha512-uxTiE79FxSYwvRZtW4B+rKc48ZR6VMyMkDCzhHQovQGL/6o6JJ10kQTxuenFwPmeTh6jC/kt75SjgPxuoX3Ftg==}
+    engines: {node: '>= 22'}
 
-  '@nats-io/nats-core@3.4.0':
-    resolution: {integrity: sha512-QMDM86EUNm+wudlKC67HLar/KHHQUvJGLfb4jbahje3pUk3K9afeck9fwsxBZF0eUFox6T/TA6m/t+lQqf+QsQ==}
+  '@nats-io/nats-core@3.5.0':
+    resolution: {integrity: sha512-iHsKhlzINdpL27pxvbHhBLRs4mnAKDfYrXMReBDNqvhKb/yVxz+Vz2rXujBAUiMsfOXFzixUK4Uu/qNnDRjZvA==}
+    engines: {node: '>= 22'}
 
   '@nats-io/nkeys@1.2.0-8':
     resolution: {integrity: sha512-o6nfNYySzVZL7mIJA+ejD3JdMFbLn9VWtptM2cnHh4jeF/FvhPhCkn8BH4jQE7asCV/SSialu6jGhsAFV1FKkQ==}
@@ -2501,16 +2504,21 @@ packages:
     resolution: {integrity: sha512-JVt56GuE6Z89KUkI4TXUbSI9fmIfAmk6PMPknijmuL72GcD+UgIomTcRWiNvvJKxA01sBbmIPStqJs5cMRBC3A==}
     engines: {node: '>=18.0.0'}
 
-  '@nats-io/nuid@3.0.0':
-    resolution: {integrity: sha512-QbXZDrxmYlrn5AD06gYcUTmEHwxn96HBQMIk7XTjDlEcx6FPzVBBPjp4AMRh1lEv6B4iJ6Xb/Uz61JugPXFRQg==}
-    engines: {node: '>= 22.x'}
+  '@nats-io/nkeys@2.1.0':
+    resolution: {integrity: sha512-vLMgwfPouG2Utp3hHUfdmMVEGEQ202tLES/pOAOfTJR5hwWGymm2mKuo3UMYv9kNw7awpcTBfEAljFqZcFm1lA==}
+    engines: {node: '>=18.0.0'}
 
-  '@nats-io/obj@3.4.0':
-    resolution: {integrity: sha512-zQRyrbxVtapKtqlxcA7qiMBN5aoo1aqSLNHyTZY9d6xBmBAYsw7sfYfSdHSguiR7GXtEjFgFnynTcv7Rw9MIrg==}
+  '@nats-io/nuid@3.1.0':
+    resolution: {integrity: sha512-NC+JksVZl0zwpwsO6aIvsivqcqzgI2db0gCris/bSdZx56CdyniphijTfcjieUpR4HwZEiiid67NEviQ16sveA==}
+    engines: {node: '>= 20'}
 
-  '@nats-io/transport-node@3.4.0':
-    resolution: {integrity: sha512-hH7u7ejIBTFEJIZ8rIcMrHJI6wl+HhpO5sVFs1+ppmXa8RuB2+Lh1+UwTzZ5xTNNm1TKcRkYy+2qCV56qp8RxA==}
-    engines: {node: '>= 18.0.0'}
+  '@nats-io/obj@3.5.0':
+    resolution: {integrity: sha512-fzlSGSa8oXJk07LEO8yJza9muF/3TqSrnOzCY8CmyCUScbIf5YhQuxU36oGFwSnHXKYieGmer9bj4CuSIPFsHQ==}
+    engines: {node: '>= 22'}
+
+  '@nats-io/transport-node@3.5.0':
+    resolution: {integrity: sha512-5Ebt62tnQsrrb3p+aHJt0+zRHAkxbUhhD+8HnHNBTYRgXJ2X2LgvOD19EiiAISdW7yR4IQSmsdvpfX+I5oG5ew==}
+    engines: {node: '>= 22'}
 
   '@noble/ciphers@2.2.0':
     resolution: {integrity: sha512-Z6pjIZ/8IJcCGzb2S/0Px5J81yij85xASuk1teLNeg75bfT07MV3a/O2Mtn1I2se43k3lkVEcFaR10N4cgQcZA==}
@@ -7823,23 +7831,23 @@ snapshots:
   '@msgpackr-extract/msgpackr-extract-win32-x64@3.0.4':
     optional: true
 
-  '@nats-io/jetstream@3.4.0':
+  '@nats-io/jetstream@3.5.0':
     dependencies:
-      '@nats-io/nats-core': 3.4.0
+      '@nats-io/nats-core': 3.5.0
 
   '@nats-io/jwt@0.0.10-5':
     dependencies:
       '@nats-io/nkeys': 1.2.0-8
 
-  '@nats-io/kv@3.4.0':
+  '@nats-io/kv@3.5.0':
     dependencies:
-      '@nats-io/jetstream': 3.4.0
-      '@nats-io/nats-core': 3.4.0
+      '@nats-io/jetstream': 3.5.0
+      '@nats-io/nats-core': 3.5.0
 
-  '@nats-io/nats-core@3.4.0':
+  '@nats-io/nats-core@3.5.0':
     dependencies:
-      '@nats-io/nkeys': 2.0.3
-      '@nats-io/nuid': 3.0.0
+      '@nats-io/nkeys': 2.1.0
+      '@nats-io/nuid': 3.1.0
 
   '@nats-io/nkeys@1.2.0-8':
     dependencies:
@@ -7849,19 +7857,23 @@ snapshots:
     dependencies:
       tweetnacl: 1.0.3
 
-  '@nats-io/nuid@3.0.0': {}
-
-  '@nats-io/obj@3.4.0':
+  '@nats-io/nkeys@2.1.0':
     dependencies:
-      '@nats-io/jetstream': 3.4.0
-      '@nats-io/nats-core': 3.4.0
+      tweetnacl: 1.0.3
+
+  '@nats-io/nuid@3.1.0': {}
+
+  '@nats-io/obj@3.5.0':
+    dependencies:
+      '@nats-io/jetstream': 3.5.0
+      '@nats-io/nats-core': 3.5.0
       js-sha256: 0.11.1
 
-  '@nats-io/transport-node@3.4.0':
+  '@nats-io/transport-node@3.5.0':
     dependencies:
-      '@nats-io/nats-core': 3.4.0
-      '@nats-io/nkeys': 2.0.3
-      '@nats-io/nuid': 3.0.0
+      '@nats-io/nats-core': 3.5.0
+      '@nats-io/nkeys': 2.1.0
+      '@nats-io/nuid': 3.1.0
 
   '@noble/ciphers@2.2.0': {}
 

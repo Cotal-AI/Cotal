@@ -23,6 +23,8 @@ Updating files does not replace the code a running process loaded.
 These values represent separate states.
 
 A short broker disconnect marks the transport down until nats.js reconnects.
+Each connection keeps its own transport on reconnect, so a process can use both
+WebSocket and TCP connections.
 The disconnect does not imply that the connector's full Cotal binding was removed
 and rebuilt. A clean connector stop clears both states locally.
 

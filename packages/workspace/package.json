@@ -64,8 +64,8 @@
   "dependencies": {
     "@cotal-ai/core": "workspace:*",
     "@cotal-ai/owner-session": "workspace:*",
-    "@nats-io/jetstream": "3.4.0",
-    "@nats-io/transport-node": "3.4.0",
+    "@nats-io/jetstream": "3.5.0",
+    "@nats-io/transport-node": "3.5.0",
     "ajv": "^8.20.0",
     "semver": "7.8.5",
     "string-width": "^8.2.1",

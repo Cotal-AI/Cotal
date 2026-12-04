@@ -397,9 +397,26 @@ await sleep(300);
     const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))) };
     delete env.NODE_EXTRA_CA_CERTS;
     if (trust) env.NODE_EXTRA_CA_CERTS = leaf.certFile;
-    const code = `import { dialerFor } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
-      try { const nc = await dialerFor("wss://${host}:${wsPort}")({ servers: "wss://${host}:${wsPort}", tls: {}, reconnect: false, timeout: 3000 }); await nc.close(); console.log("ACCEPTED"); }
-      catch { console.log("REFUSED"); process.exitCode = 2; }`;
+    const code = `import assert from "node:assert/strict";
+      import { dialerFor } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+      const wsServer = "wss://${host}:${wsPort}", tcpServer = "nats://127.0.0.1:${tcpPort}";
+      let ws;
+      try { ws = await dialerFor(wsServer)({ servers: wsServer, tls: {}, timeout: 3000, maxReconnectAttempts: 1 }); }
+      catch { console.log("REFUSED"); process.exit(2); }
+      try {
+        const tcp = await dialerFor(tcpServer)({ servers: tcpServer, reconnect: false, timeout: 3000 });
+        try {
+          const reconnected = (async () => {
+            for await (const status of ws.status()) if (status.type === "reconnect") return true;
+            return false;
+          })();
+          await ws.reconnect();
+          assert.equal(await reconnected, true, "the WSS connection redials after a later TCP dial");
+          await ws.flush();
+          await tcp.flush();
+        } finally { await tcp.close(); }
+      } finally { await ws.close(); }
+      console.log("ACCEPTED");`;
     const child = spawnSync(process.execPath, ["--dns-result-order=ipv4first", "--import", import.meta.resolve("tsx"), "--input-type=module", "-e", code], { env, encoding: "utf8", timeout: 10000 });
     assert.equal(child.status, accepted ? 0 : 2, `WSS ${host}, trusted=${trust}: ${child.stderr}`);
     assert.equal(child.stdout.trim(), accepted ? "ACCEPTED" : "REFUSED", "native WSS trust and hostname result");
