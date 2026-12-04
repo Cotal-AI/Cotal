@@ -149,6 +149,14 @@ function withSetPin<T>(id: { path: string }, body: () => T): T {
   try { return body(); } finally { lock.release(); }
 }
 
+/** Where a set records that a connector write made or replaced one of its copies. */
+const writtenRecord = (root: string) => join(dirname(root), ".connector-written", basename(root));
+
+function recordWritten(root: string): void {
+  mkdirSync(dirname(writtenRecord(root)), { mode: 0o700, recursive: true });
+  writeFileSync(writtenRecord(root), "", { mode: 0o600 });
+}
+
 /** Free earlier copies only if the set's pin lock is free now. A pin in progress keeps its copy, and the next start
  *  or write frees what is left, so a cleanup never waits on another process (one that may be waiting on this one). */
 function pruneIfPinFree(id: { entry: string; version: string; path: string }): void {
@@ -161,9 +169,11 @@ function pruneIfPinFree(id: { entry: string; version: string; path: string }): v
 /**
  * Remove earlier copies of this version's connectors that nothing still uses. A copy goes only when it isn't the
  * selected one, isn't the update rollback's, no live holder names it, and no holder in the set leaves its copy
- * unrecorded. Anything unreadable keeps every copy. Nothing goes while another process is writing this set: its
- * unpublished working copy is not selected and not yet held. The caller holds this set's pin lock, so no process
- * of any Cotal home is between reading the selection and writing the holder that names it.
+ * unrecorded. It also goes only when a connector write recorded that it made or replaced that copy: a copy no write
+ * accounts for, such as one a selection record named before it was set aside as unreadable, is never removed.
+ * Anything unreadable keeps every copy. Nothing goes while another process is writing this set: its unpublished
+ * working copy is not selected and not yet held. The caller holds this set's pin lock, so no process of any Cotal
+ * home is between reading the selection and writing the holder that names it.
  */
 function pruneRetiredCopies(id: { entry: string; version: string; path: string }): void {
   try {
@@ -180,9 +190,11 @@ function pruneRetiredCopies(id: { entry: string; version: string; path: string }
       const root = join(id.path, name);
       if (sameConfigPath(root, selected) || (rollback && sameConfigPath(root, rollback))) continue;
       if ([...live].some(held => held !== undefined && sameConfigPath(held, root))) continue;
+      if (!lstatSync(writtenRecord(root), { throwIfNoEntry: false })) continue;
       try {
         ownedDirectory(root);
         removeRetiredConnectorTree(root);
+        rmSync(writtenRecord(root), { force: true });
       } catch { console.error(`connector copy cleanup: could not remove ${name}; the newer copy stays selected`); }
     }
   } catch { /* Unreadable holder or selection state keeps every copy. */ }
@@ -860,7 +872,7 @@ export function beginConnectorWrite(): boolean {
     try {
       root = join(id.path, `cotal-${randomBytes(8).toString("hex")}`);
       // Created under the pin lock: a cleanup holding it either saw this write's lock or sees no such copy yet.
-      withSetPin(id, () => mkdirSync(root!, { mode: 0o700 }));
+      withSetPin(id, () => { mkdirSync(root!, { mode: 0o700 }); recordWritten(root!); });
       for (const name of ["seed", "extensions"]) {
         const source = join(from, name), stat = lstatSync(source, { throwIfNoEntry: false });
         if (!stat) continue;
@@ -874,7 +886,7 @@ export function beginConnectorWrite(): boolean {
       // write and leaves neither the copy nor the set lock behind.
       pinTo(id, root);
     } catch (error) {
-      if (root) try { removeRetiredConnectorTree(root); } catch { /* An unselected, unheld copy is removed by the next prune. */ }
+      if (root) try { removeRetiredConnectorTree(root); rmSync(writtenRecord(root), { force: true }); } catch { /* An unselected, unheld copy is removed by the next prune. */ }
       lock.release();
       throw error;
     }
@@ -970,6 +982,9 @@ export function publishConnectorWrite(): void {
     const record: Selection = { v: 1, entry: id.entry, version: id.version, root: write.root };
     writeSelection(join(dirname(id.path), "current.json"), record);
     writeSelection(join(id.path, "selection.json"), record);
+    // The copy this write replaced becomes one the cleanup may remove once nothing holds it.
+    try { if (sameConfigPath(dirname(write.from), id.path)) recordWritten(join(id.path, basename(write.from))); }
+    catch { console.error(`connector write: could not record that ${basename(write.from)} was replaced; that copy stays`); }
     endWrite();
     pruneIfPinFree(id);
   } finally { release(); }
@@ -983,7 +998,7 @@ export function abandonConnectorWrite(): void {
   // A holder that can't be moved back still names the working copy, so that copy stays; the write ends either way.
   try { if (id && id.path === write.set) pinTo(id, write.from); }
   finally { endWrite(); }
-  try { removeRetiredConnectorTree(write.root); }
+  try { removeRetiredConnectorTree(write.root); rmSync(writtenRecord(write.root), { force: true }); }
   catch { console.error(`connector write: could not remove the unpublished copy ${basename(write.root)}; it is removed later`); }
 }
 
