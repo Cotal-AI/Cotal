@@ -621,9 +621,9 @@ install an automatic update until it verifies ownership of the native service.
 Older daemons may omit the object, channel or notification preference.
 The closed local request `update-settings` reads the shared preferences and accepts optional
 Boolean `auto` and `notify` fields. It uses the same preferences as the update CLI.
-`update-check` takes no fields and returns daemon status after the existing registry check,
-including its daily success cache and hourly attempt limit. Neither request installs a version,
-stops agents or restarts a service.
+On the daemon's local socket, `update-check` takes no fields and returns daemon status after
+the registry check, including its daily success cache and hourly attempt limit. Neither request
+installs a version, stops agents or restarts a service.
 
 Refusals before replacement do not count as failed installations. A busy computer retries after
 60 seconds. Registry or extension-closure unavailability retries after one hour.

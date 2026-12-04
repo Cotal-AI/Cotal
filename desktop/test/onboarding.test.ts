@@ -78,9 +78,9 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
       const serviceControl = options.serviceControl?.(r);
       if (serviceControl) return ok(serviceControl);
       const send = (frame: Frame, index: number) => callbacks.get(args.onEvent!.id)!({ message: frame, index });
-      if (r.op === "update-policy") { if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; return ok({ auto: autoUpdates }); }
+      if (r.op === "update-policy") { if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; if (r.notify !== undefined) update = { ...update!, notify: r.notify }; return ok({ auto: autoUpdates, notify: update?.notify !== false }); }
       if (r.op === "update-settings") { update = { ...update!, ...(r.notify !== undefined ? { notify: r.notify } : {}), ...(r.auto !== undefined ? { automatic: r.auto } : {}) }; return ok({ update }); }
-      if (r.op === "update-check") return ok({ update });
+      if (r.op === "update-latest") return ok({ version: update?.latest ?? options.appVersion ?? "0.0.0", checkedAt: now });
       if (r.op === "update-release") return ok({ assets: [] });
       if (r.op === "command-line") return ok({ launchers: [] });
       if (r.op === "about") {
@@ -259,7 +259,7 @@ test("unconfigured notifications can be restored without changing shared auto", 
     assert.equal(a.node<HTMLInputElement>("update-preference").checked, false);
     a.node<HTMLInputElement>("update-preference").checked = true;
     a.node("update-preference").dispatchEvent(new a.dom.window.Event("change")); await settle();
-    assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "update-settings").at(-1))), { op: "update-settings", notify: true });
+    assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "update-policy").at(-1))), { op: "update-policy", notify: true });
     assert.ok(!a.calls.some(call => call.op === "update-policy" && call.auto !== undefined));
     await a.click("view-connection");
     assert.equal(a.node("update-banner").hidden, false);
@@ -296,7 +296,7 @@ for (const phase of ["current", "failed"] as const) {
       await a.click("check-updates");
       assert.equal(a.checkArgs.length, 2, "manual check must bypass the automatic timer");
       assert.equal(a.checkArgs[1]!.manual, true, "the manual request is unchanged");
-      assert.ok(!a.calls.some(call => call.op === "update-check"), "configured manifest checks do not depend on the registry request");
+      assert.ok(!a.calls.some(call => call.op === "update-latest"), "configured manifest checks do not use the installer release feed");
       await a.tick();
       assert.equal(a.checkArgs.length, 2, "manual checks do not trigger another immediate automatic check");
     } finally { a.dom.window.close(); }
@@ -930,7 +930,7 @@ test("finding 5: a newer copy of Cotal is not replaced; the one button checks fo
     const before = a.calls.length;
     await a.click("repair-apply");
     assert.equal(a.calls.slice(before).filter(call => call.op === "repair-apply").length, 0, "nothing is applied");
-    assert.ok(a.calls.slice(before).some(call => call.op === "update-check"), "the button checks for an update");
+    assert.ok(a.calls.slice(before).some(call => call.op === "update-latest"), "the button checks for an update");
   } finally { a.dom.window.close(); }
 });
 

@@ -335,7 +335,7 @@ mod configured {
 
     async fn automatic(app: &AppHandle) -> Result<bool, String> {
         let slots = app.state::<RequestSlots>();
-        let frame = crate::app::run_request(app, &slots, DesktopRequest::UpdatePolicy { auto: None }, None).await?;
+        let frame = crate::app::run_request(app, &slots, DesktopRequest::UpdatePolicy { auto: None, notify: None }, None).await?;
         if frame["ok"].as_bool() != Some(true) { return Err("The automatic update preference could not be read.".into()); }
         frame["result"]["auto"].as_bool().ok_or_else(|| "The automatic update preference is unavailable.".into())
     }
