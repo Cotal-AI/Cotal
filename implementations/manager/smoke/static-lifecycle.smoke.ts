@@ -101,7 +101,7 @@ let ran = 0;
  * when a `check` is deliberately added or removed, because completeness is something only this
  * suite knows, so it has to be the thing that says it.
  */
-const EXPECTED_CHECKS = 70;
+const EXPECTED_CHECKS = 72;
 function check(label: string, cond: boolean, extra?: unknown): void {
   console.log(`${cond ? "✓" : "✗"} ${label}${cond ? "" : ` — ${JSON.stringify(extra) ?? ""}`}`);
   ran++;
@@ -328,9 +328,11 @@ async function seatRecordCases(): Promise<void> {
     { alias: "seat-v1-damaged", fields: { version: "cotal-seat-record/v1", crashes: ["bad"] }, phase: "retired", invalid: "crashes.0:" },
     { alias: "seat-live", fields: { state: "live" }, phase: "retired", remove: true },
     { alias: "seat-asleep", fields: { state: "asleep", sleep }, phase: "active" },
+    { alias: "seat-waking", fields: { state: "waking", sleep }, phase: "active" },
+    { alias: "seat-waking-incomplete", fields: { state: "waking" }, phase: "active", invalid: "sleep:" },
     { alias: "seat-ended", fields: { state: "ended" }, phase: "retired" },
     { alias: "seat-version", fields: { version: "cotal-seat-record/v3", state: "asleep", sleep }, phase: "active", invalid: "unsupported version" },
-    { alias: "seat-state", fields: { state: "waking" }, phase: "active", invalid: "state:" },
+    { alias: "seat-state", fields: { state: "unknown" }, phase: "active", invalid: "state:" },
     { alias: "seat-contradiction", fields: { state: "live", sleep }, phase: "active", invalid: "sleep:" },
     { alias: "seat-nested", fields: { state: "live" }, phase: "active", invalid: "agent.identity:" },
     { alias: "seat-extra", fields: { state: "live", unexpected: true }, phase: "active", invalid: "unexpected" },

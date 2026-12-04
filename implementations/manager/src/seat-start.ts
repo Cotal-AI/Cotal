@@ -526,6 +526,8 @@ export class SeatStart {
     // outstanding. All the teardown ops are idempotent, and the rail request is single-flighted.
     if (this.staticLifecycle.isReconciling(identityName))
       return { ok: false, error: `the name "${identityName}" is still reconciling at manager startup; its prior lifecycle terminal owns this alias until it completes. Retry shortly.` };
+    if (this.namesCapacity.hasAsleep(identityName))
+      return { ok: false, code: "already-exists", error: `${identityName} is asleep on this Manager; wake it or stop it first` };
     const held = this.retirement.held(identityName);
     if (held !== undefined) {
       hooks?.onEffect?.();
