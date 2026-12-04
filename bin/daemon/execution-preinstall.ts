@@ -14,6 +14,7 @@ export interface ExecutionPreinstallRequest {
   readonly nonce: string;
   readonly installedEntry: string;
   readonly daemonArgv: readonly string[];
+  readonly retainHosted?: true;
   readonly flags: Record<string, unknown>;
 }
 
@@ -21,7 +22,7 @@ export interface ExecutionPreinstallRequest {
 export async function readExecutionPreinstall(request: ExecutionPreinstallRequest) {
   const daemon = await observeUpdateDaemon();
   let admission: UpdateAdmission;
-  const deferred = (reason: string): UpdateAdmission => ({ disposition: "deferred", occupied: null, hostedSpaces: [], reason: reason.slice(0, 2000) });
+  const deferred = (reason: string): Extract<UpdateAdmission, { disposition: "deferred" }> => ({ disposition: "deferred", occupied: null, hostedSpaces: [], reason: reason.slice(0, 2000) });
   try {
     const state = { state: join(homeCotalDir(), "daemon") };
     const recorded = await withStartupReceiptForUpdate(state, () => preflightInstalledDaemon(state, undefined, request.daemonArgv));
@@ -38,9 +39,17 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
       if (!Array.isArray(reply.result.managers)) throw new Error("hosted Manager inventory is unknown");
       const active = reply.result.managers.filter(manager => manager.pid !== undefined);
       const hostedSpaces = active.map(manager => manager.space);
-      if (process.platform === "linux" && reply.result.hostedHandoff === true) {
+      if (process.platform === "linux" && reply.result.hostedHandoff === true && request.retainHosted === true) {
         if (!sameUpdateDaemon(daemon, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target admission");
         return { daemon, hostedSpaces, occupied: 0, admission: { disposition: "retain-hosted", occupied: null, hostedSpaces } as const };
+      }
+      // Released watchers retry this prefix after publication. Other deferred reasons keep
+      // activation held until another command, and released parents reject new enum values.
+      const legacyLinuxWait = "The new Cotal version is waiting for the background service to activate it safely.";
+      if (process.platform === "linux" && reply.result.hostedHandoff === true) {
+        admission = { ...deferred(legacyLinuxWait), hostedSpaces };
+        if (!sameUpdateDaemon(daemon, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target admission");
+        return { daemon, hostedSpaces, occupied: 0, admission };
       }
       const workflow = active.length ? await pendingHostedWorkflow(daemonPaths()) : undefined;
       if (workflow) {
@@ -70,7 +79,9 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
           inventory.push({ space: manager.space, instanceId, agents: agents.map(({ name, id, lifecycleUid }) => ({ name, id, lifecycleUid })) });
         });
       }
-      admission = occupied === 0 ? { disposition: "restart-empty", occupied: 0, hostedSpaces } : { disposition: "consent-stop", occupied, hostedSpaces, inventory };
+      admission = occupied === 0 ? { disposition: "restart-empty", occupied: 0, hostedSpaces }
+        : process.platform === "linux" ? { ...deferred("The new Cotal version is waiting for the running agents to finish. The background service will switch automatically."), occupied, hostedSpaces }
+        : { disposition: "consent-stop", occupied, hostedSpaces, inventory };
     }
   } catch (error) {
     admission = deferred(`machine daemon custody could not be checked: ${error instanceof Error ? error.message : String(error)}`);

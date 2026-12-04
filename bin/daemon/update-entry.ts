@@ -410,6 +410,11 @@ const composed: Command = { ...command, async run(args) {
   };
   const consumeAdmission = async (flags: Record<string, unknown>): Promise<boolean | string> => {
     if (admission?.disposition !== "consent-stop") return false;
+    if (process.platform === "linux") {
+      const reason = "The new Cotal version is waiting for the running agents to finish. The background service will switch automatically.";
+      deferActivation(reason, admission.occupied);
+      return reason;
+    }
     const plan = admission;
     const workflow = await consentWorkflow();
     if (workflow) return workflow;
@@ -818,6 +823,7 @@ const composed: Command = { ...command, async run(args) {
     }
     if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
     if (blockedAgents.length) {
+      if (process.platform === "linux") return deferForWorkflow("The new Cotal version is waiting for the running agents to finish. The background service will switch automatically.", standaloneReconcile, deferActivation);
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
       const consent = await consentToStop(flags, () => summary);
       if (!consent) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `cannot preserve running agents on this computer during update (${summary}); restarting would end them`, { remedy: "save their work, then run `cotal update --self --stop-agents` to stop them and finish the update" });

@@ -421,6 +421,7 @@ async function removeUnconfirmed(paths: DaemonPaths, home: string | undefined): 
 /** Remove this installation's service after the window has shown what stops and what stays. */
 export async function removeDesktopService(req: Confirmed, paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "absent" | "kept" | "removed" | "needs-confirm"; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
   if (req.confirm !== true) return withAppMutation(paths, async () => {
+    if (process.platform !== "linux") return removeUnconfirmed(paths, home);
     const identity = claimedIdentity(paths, home);
     if (typeof identity !== "string" && identity.same) {
       const lines = await readAgentLines(paths, opts, home);

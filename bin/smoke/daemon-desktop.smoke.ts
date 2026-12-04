@@ -263,6 +263,10 @@ try {
   daemon.generationPending(version, "The old service cannot activate. Run `cotal daemon restart`.");
   const pending = await request({ op: "status" });
   check("desktop status does not expose a terminal instruction in generation state", !JSON.stringify(pending.result.generation).includes("cotal daemon restart"));
+  for (const op of ["name", "update-settings"] as const) {
+    const reply = await request({ op });
+    check(`${op} returns sanitized generation state`, reply.ok && !JSON.stringify(reply.result).includes("cotal daemon restart"));
+  }
   const beforeRegister = daemon.counters.framesDecoded;
   const skew = await request({ op: "register", space: "test" });
   check("compatible service decides whether to register", skew.ok === true || skew.error.code !== "VERSION_MISMATCH");

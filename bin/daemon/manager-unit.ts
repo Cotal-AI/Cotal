@@ -216,6 +216,7 @@ export async function findManagerUnit(home: string, space: string, paths: Daemon
 }
 
 export async function launchManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, node: string, args: string[], root: string, env: NodeJS.ProcessEnv): Promise<ManagerUnit> {
+  if (!processGroup(process.pid)) throw new Error("Independent hosted Managers require unified cgroup v2");
   await assertManagerUserService();
   const ticket: Ticket = { v: 1, nonce: randomBytes(32).toString("hex"), version };
   const where = locations(home, space, paths, ticket);
@@ -227,7 +228,11 @@ export async function launchManagerUnit(home: string, space: string, paths: Daem
     ...entries.map(([key]) => `--setenv=${key}`), "--", ...[node, ...args, "--supervised-linux-manager", where.unit].map(value => value.replaceAll("$", "$$$$"))], childEnv);
   const deadline = Date.now() + 20_000;
   do {
-    if (existsSync(where.identity)) return new ManagerUnit(where, ticket, readIdentity(where.identity, ticket));
+    if (existsSync(where.identity)) {
+      const child = new ManagerUnit(where, ticket, readIdentity(where.identity, ticket));
+      try { await child.verifyNative(); return child; }
+      catch (error) { child.release(); throw error; }
+    }
     await pause(50);
   } while (Date.now() < deadline);
   throw new Error("The hosted Manager unit did not publish its process identity");

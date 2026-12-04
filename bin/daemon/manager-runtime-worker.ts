@@ -9,11 +9,11 @@ import { checkDir, ensureDir } from "./endpoint.js";
 /** Verify and retain the runtime off the serving thread. A Manager's lazy imports and the
  * bearer commands it gives seats must keep working even if the installed app disappears. */
 function retainAppRuntime(home: string, source: string): string {
-  const inventory = (root: string) => {
+  const inventory = (root: string, installedSource = false) => {
     if (!lstatSync(root).isDirectory()) throw new Error("the Cotal app runtime is not a real directory");
-    return JSON.stringify(executionInventory(root));
+    return JSON.stringify(executionInventory(root, installedSource));
   };
-  const expected = inventory(source);
+  const expected = inventory(source, true);
   protectedExecutionEntry(process.execPath);
   const nodeHash = executionSha256(readFileSync(process.execPath));
   const store = join(home, "daemon", "app-manager-runtimes");
@@ -37,7 +37,7 @@ function retainAppRuntime(home: string, source: string): string {
       copyFileSync(process.execPath, node);
       chmodSync(node, 0o700);
       verify(staging);
-      if (inventory(source) !== expected) throw new Error("The installed Cotal runtime changed while it was being retained");
+      if (inventory(source, true) !== expected) throw new Error("The installed Cotal runtime changed while it was being retained");
       // A seat may still use this bearer command. Never replace a published copy.
       try { renameSync(staging, retained); }
       catch (error) {

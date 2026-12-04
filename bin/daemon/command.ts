@@ -179,11 +179,18 @@ function stoppedLinuxDaemonFailure(error: EndpointRefusal, paths: DaemonPaths, h
     : `Set up the background service with ${codeSpan(daemonCommandCopy("setup", home))}.`);
 }
 
-async function runningAgentNames(paths: DaemonPaths): Promise<string[] | undefined> {
+async function runningAgentNames(paths: DaemonPaths, home: string | undefined): Promise<string[] | undefined> {
   let reply;
   try { reply = await queryDaemon({ paths, peerUid, peerPid }); }
   catch (error) {
-    if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return [];
+    if (error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code)) {
+      try {
+        const { offlineHostedAgents } = await import("./manager-unit-offline.js");
+        const rows = await offlineHostedAgents(paths, home);
+        if (rows.some(row => row.state !== "read")) return undefined;
+        return rows.flatMap(row => row.state === "read" ? row.agents.filter(agent => agent.state === "running").map(agent => agent.name) : []);
+      } catch { return undefined; }
+    }
     return undefined;
   }
   if (!reply.ok) return undefined;
@@ -215,7 +222,7 @@ async function stop(args: ParsedArgs): Promise<void> {
     ] }));
     return;
   }
-  const shown = await runningAgentNames(paths);
+  const shown = await runningAgentNames(paths, home);
   if (shown === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped", { remedy: `run ${codeSpan(daemonCommandCopy("status", home))} and retry once it can be read` });
   if (values.yes !== true && (!process.stdout.isTTY || !process.stdin.isTTY)) {
     const listed = shown.length ? ` Stopping the background service also stops these: ${shown.join(", ")}.` : "";
@@ -234,10 +241,10 @@ async function stop(args: ParsedArgs): Promise<void> {
     }
   }
   if (values.yes === true && shown.length) process.stderr.write(`Stopping these: ${shown.join(", ")}.\n`);
-  const fresh = await runningAgentNames(paths);
+  const fresh = await runningAgentNames(paths, home);
   if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped", { remedy: `run ${codeSpan(daemonCommandCopy("status", home))} and retry once it can be read` });
   if (!sameNames(shown, fresh)) throw new CommandFailure("refused", "CONFLICT", `the running agents changed to: ${fresh.length ? fresh.join(", ") : "none"}. Nothing was stopped`, { remedy: "run the stop again so it names the current agents" });
-  const result = await stopInstalled(paths, home, fresh, () => runningAgentNames(paths));
+  const result = await stopInstalled(paths, home, fresh, () => runningAgentNames(paths, home));
   writeResult(presentation, { command: "daemon stop", target: { unit: result.unit }, result: { ...result, state: "stopped", agents: fresh } }, () => ({ sections: [
     { title: "Stopped", blocks: [
       { kind: "fields", rows: [["Service", result.unit]] },
@@ -699,6 +706,12 @@ async function prepareInstalledActivation(running: Awaited<ReturnType<typeof ser
   return false;
 }
 
+function notifySystemdReady(): boolean {
+  if (process.platform !== "linux" || process.env.COTAL_DAEMON_NATIVE_SERVICE !== "1" || !process.env.NOTIFY_SOCKET) return true;
+  const notified = spawnSync("/usr/bin/systemd-notify", ["--ready"], { timeout: 5000, stdio: "pipe" });
+  return !notified.error && notified.status === 0;
+}
+
 async function serve(args: ParsedArgs): Promise<void> {
   // The app's Background service log reads a private daemon.log; set it up before anything below can fail.
   if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.platform !== "win32") await privateServiceLog(args);
@@ -779,15 +792,10 @@ async function serve(args: ParsedArgs): Promise<void> {
     catch (error) { if (error instanceof HostedWorkflowsActive) return error.message; throw error; }
   };
   updates = automaticUpdates({ version: binVersion(), eligible: () => home === undefined && (owned || (ownershipPending ? "pending" : false)), prepare: async () => { if (running.status().hostedHandoff && !isWaitingRestore(readUpdateRecovery())) return; const seats = await running.generationSeats(); if (seats.some(row => row.seats > 0)) throw new Error("running agents remain"); }, workflowWait, abort: async () => {}, report: line => process.stderr.write(`${line}\n`) }, running.observeDiskFull);
-  if (process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.env.NOTIFY_SOCKET) {
-    // The helper stays in this unit's cgroup. NotifyAccess=all permits its readiness
-    // message, and the default notification barrier waits for systemd to consume it.
-    const notified = spawnSync("/usr/bin/systemd-notify", ["--ready"], { timeout: 5000, stdio: "pipe" });
-    if (notified.error || notified.status !== 0) {
-      await updates.close();
-      await running.close(true);
-      throw new Error("could not notify systemd that the daemon is ready");
-    }
+  if (!notifySystemdReady()) {
+    await updates.close();
+    await running.close(true);
+    throw new Error("could not notify systemd that the daemon is ready");
   }
   process.stdout.write(`daemon ready at ${running.paths.socket}\n`);
   const ownership = observe();
@@ -806,20 +814,25 @@ async function serve(args: ParsedArgs): Promise<void> {
         recoveryBusy = true;
         clearInterval(recoveryTimer);
         process.stderr.write("daemon: observed updater ended; checking guarded interrupted-update recovery\n");
-        void running.prepareGenerationRestart().then(() => recoverInterruptedUpdate(recoveryRuntime, true)).then(async restored => {
+        let retainManagers = false;
+        void running.prepareHostedHandoff().then(async retain => {
+          retainManagers = retain;
+          if (!retain) await running.prepareGenerationRestart();
+          return recoverInterruptedUpdate(recoveryRuntime, true);
+        }).then(async restored => {
           if (restored) {
             process.stderr.write("daemon: interrupted update restored the previous installation; restarting the recorded service\n");
             await updates?.close();
-            await running.close();
+            await running.close(retainManagers);
             resolve();
           } else if (readUpdateRecovery()) {
             process.stderr.write("daemon: interrupted update remains paused; read daemon status and run `cotal update --self`\n");
           } else process.stderr.write("daemon: updater completed; no interrupted-update recovery remains\n");
         }).catch((error: unknown) => {
           process.stderr.write(`daemon: guarded interrupted-update recovery refused: ${error instanceof Error ? error.message : String(error)}; run \`cotal update --self\`\n`);
-        }).finally(() => running.abortGenerationRestart().catch((error: unknown) => {
+        }).finally(() => { if (retainManagers) { running.abortHostedHandoff(); return; } return running.abortGenerationRestart().catch((error: unknown) => {
           process.stderr.write(`daemon: interrupted-update admission release refused: ${error instanceof Error ? error.message : String(error)}\n`);
-        }));
+        }); });
       }, 1000);
       recoveryTimer.unref();
     }

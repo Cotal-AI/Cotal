@@ -537,15 +537,20 @@ function desktopUnsupported() {
 
 const unsupportedDesktopRequest = (code?: string): boolean => process.platform === "linux" && code !== undefined && ["UNKNOWN_OP", "UNKNOWN_FIELD", "BAD_FIELD", "BAD_VERSION"].includes(code);
 
-function desktopReply(reply: DaemonResponse) {
+function desktopReply(reply: DaemonResponse, version: string) {
+  if (reply.ok && "result" in reply && "version" in reply.result && "protocol" in reply.result) return { ...reply, event: "result", result: desktopStatus(reply.result as import("./protocol.js").DaemonStatus, version) };
   return !reply.ok && unsupportedDesktopRequest(reply.error.code) ? desktopUnsupported() : { ...reply, event: "result" };
+}
+
+function desktopStatus(status: import("./protocol.js").DaemonStatus, version: string) {
+  return { ...status, ...desktopActivation(status, version) };
 }
 
 function desktopActivation(status: import("./protocol.js").DaemonStatus, version: string) {
   const generation = status.generation;
   if (process.platform !== "linux") return {};
-  const compatible = status.protocol === DAEMON_PROTOCOL_VERSION && status.version !== version;
-  const pending = generation?.installed === version && /^waiting for \d+ seat\(s\) on /.test(generation.waiting);
+  const compatible = status.version !== version && status.state === "ready" && typeof status.pid === "number" && typeof status.startedAt === "string";
+  const pending = generation?.installed === version && /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.)/.test(generation.waiting);
   return { ...(compatible ? { compatibleServiceVersion: true } : {}), ...(generation ? {
     generation: { installed: generation.installed, running: generation.running,
       waiting: pending ? "The background service will switch to the new version after the running agents finish." : "The background service is checking the installed version." },
@@ -814,7 +819,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       if (answering !== undefined) {
         if (!existing) throw new CommandFailure("refused", "CONFLICT", "an unowned daemon is already running; no service was installed");
         if (!answering.ok || answering.result.version !== opts.version) throw new CommandFailure("refused", "CONFLICT", "the installed daemon does not match this app; no service was started");
-        emit({ v: 1, event: "result", ok: true, result: { installed: true, status: answering.result, ...omittedResult } });
+        emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(answering.result, opts.version), ...omittedResult } });
         return;
       }
       startedAt = Date.now();
@@ -828,7 +833,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
           const status = await queryDaemon(client);
           if (!status.ok) throw new Error("daemon refused status");
           if (status.result.version !== expectedVersion) throw new Error("daemon version mismatch");
-          emit({ v: 1, event: "result", ok: true, result: { installed: true, status: status.result, ...omittedResult } });
+          emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(status.result, opts.version), ...omittedResult } });
           return;
         } catch (e) {
           if (!(e instanceof EndpointRefusal) || !["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(e.code)) throw e;
@@ -843,21 +848,21 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     if (!status.ok) { emit({ ...status, event: "result" }); return; }
     if (req.op === "status") { emit({ ...status, event: "result", result: { ...status.result, ...desktopActivation(status.result, opts.version), ...ownershipRecovery(paths, home) } }); return; }
     if (req.op === "spaces" && !req.refresh && status.result.protocol === DAEMON_PROTOCOL_VERSION) {
-      emit(desktopReply(await exchangeDesktopRequest(client, req))); return;
+      emit(desktopReply(await exchangeDesktopRequest(client, req), opts.version)); return;
     }
     if (!desktopProtocolMatches(status.result, opts.version)) {
       emit({ v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } });
       return;
     }
     if (req.op === "update-settings" || req.op === "update-check") {
-      emit({ v: 1, event: "result", ok: true, result: await updateViaDaemon(client, req) }); return;
+      emit({ v: 1, event: "result", ok: true, result: desktopStatus(await updateViaDaemon(client, req), opts.version) }); return;
     }
     if (req.op === "login") {
       const result = await loginViaDaemon({ ...client, idp: req.idp, onPrompt: (prompt) => emit({ v: 1, event: "login-prompt", prompt }) });
       emit(!result.ok && unsupportedDesktopRequest(result.code) ? desktopUnsupported() : { v: 1, event: "result", ...result });
       return;
     }
-    emit(desktopReply(await exchangeDesktopRequest(client, req)));
+    emit(desktopReply(await exchangeDesktopRequest(client, req), opts.version));
   } catch (e) {
     if (e instanceof CommandFailure && e.native && unsupportedDesktopRequest(e.native.code)) { emit(desktopUnsupported()); return; }
     // The app's Disk full screen. A service that is not running yet cannot report it in its status.

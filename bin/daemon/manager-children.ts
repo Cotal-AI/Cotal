@@ -144,6 +144,7 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
       if (space === undefined || !lstatSync(join(home, "daemon", entry)).isDirectory()) return [];
       const intent = join(home, "daemon", entry, "manager-host.json");
       const cleanup = managerCleanupFile(home, space);
+      if (refusals && existsSync(`${intent}.withdrawn`)) return [space];
       const path = existsSync(intent) ? intent : refusals && existsSync(cleanup) ? cleanup : refusals ? join(home, "daemon", entry, "manager-refusal.json") : intent;
       if (!existsSync(path)) return [];
       return [space];

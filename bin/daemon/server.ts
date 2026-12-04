@@ -136,6 +136,7 @@ export interface RunningDaemon {
   generationPending(installed: string | undefined, waiting?: string): void;
   prepareGenerationRestart(): Promise<void>;
   prepareHostedHandoff(): Promise<boolean>;
+  abortHostedHandoff(): void;
   abortGenerationRestart(): Promise<void>;
   close(retainManagers?: boolean): Promise<void>;
   readonly stopped: Promise<void>;
@@ -682,6 +683,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   return { paths, counters, dirOutcome, status, close, stopped, observeDiskFull,
     generationSeats: () => managers.generationSeats(),
     async prepareHostedHandoff() { await resumed; return managers.prepareHandoff(); },
+    abortHostedHandoff: managers.abortHandoff,
     generationPending(installed, waiting = "preparing activation") { generation = installed ? { installed, running: opts.version, waiting } : undefined; notifyStatusWatchers(); },
     async prepareGenerationRestart() { await resumed; await managers.prepareGenerationRestart(daemonRestartOwner); notifyStatusWatchers(); }, abortGenerationRestart: () => managers.abortGenerationRestart(daemonRestartOwner).finally(() => notifyStatusWatchers()) };
 }

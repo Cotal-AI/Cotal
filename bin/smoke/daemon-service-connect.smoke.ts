@@ -138,11 +138,15 @@ const retiredAppRuntime = process.env.COTAL_DAEMON_RETIRED_APP_RUNTIME;
 const upgrading = ["--upgrade-repro", "--update-repro", "--setup-upgrade-repro"].some((flag) => process.argv.includes(flag));
 const retainHostedRepro = process.argv.includes("--retain-hosted-repro");
 const retainedSelfUpdate = process.argv.includes("--retained-self-update");
+// AGTEC-7275 qualification: the retained-Manager slice still restarts the daemon's serving sockets.
+const retainedServiceConnection = process.argv.includes("--retained-service-connection");
 const retainedAutoUpdate = process.argv.includes("--retained-auto-update");
 const retainedOfflineStop = process.argv.includes("--retained-offline-stop");
 const retainedAdoptionRetry = process.argv.includes("--retained-adoption-retry");
+const retainedWithdrawal = process.argv.includes("--retained-withdrawal");
 const retainedReadOnlyInstall = process.argv.includes("--retained-readonly-install");
 const retainedNativeIdentity = process.argv.includes("--retained-native-identity");
+const retainedFreshIdentity = process.argv.includes("--retained-fresh-identity");
 const occupiedBridgeRepro = process.argv.includes("--occupied-bridge-repro");
 const realManagerUnits = process.argv.includes("--real-manager-units");
 const realUserBus = `unix:path=/run/user/${process.getuid!()}/bus`;
@@ -848,7 +852,7 @@ if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-e
 } else if (${retainedOfflineStop} && args.includes('--property=UnitFileState')) {
   console.log('disabled');
 } else if (${retainedOfflineStop} && args.includes('stop') && args.at(-1) === 'cotal-daemon.service') {
-} else if (${retainedOfflineStop} && args.includes('stop') && /^cotal-manager-[a-f0-9-]+\\.service$/.test(args.at(-1))) {
+} else if (${retainedOfflineStop || retainedWithdrawal} && args.includes('stop') && /^cotal-manager-[a-f0-9-]+\\.service$/.test(args.at(-1))) {
   const fs = require('node:fs');
   const pid = Number(fs.readFileSync(${JSON.stringify(native)} + '/' + args.at(-1), 'utf8'));
   process.kill(pid, 'SIGTERM');
@@ -2356,7 +2360,7 @@ ep.on('message', (message, delivery) => {
 });` : ""}
 await ep.start();`);
       // A self-update rebinds the extension's core peer to the generation importing it.
-       const registryImport = retainHostedRepro || deferredActivationRepro || manualAdmissionRace || managerUpdateRepro ? "@cotal-ai/core" : coreUrl;
+      const registryImport = retainHostedRepro || retainedSelfUpdate || deferredActivationRepro || manualAdmissionRace || managerUpdateRepro ? "@cotal-ai/core" : coreUrl;
       writeFileSync(join(pkg, "index.js"), `import {registry} from ${JSON.stringify(registryImport)}; registry.register({kind:"connector",name:"daemon-smoke",requires:["node"],${process.argv.includes("--dashboard-shape-repro") ? 'eventChannel: p=>"events."+p.owner+"."+p.actor,' : ""}buildLaunch:o=>({command:process.execPath,args:[${JSON.stringify(seatScript)}],env:{PATH:process.env.PATH,HOME:process.env.HOME,XDG_CONFIG_HOME:process.env.XDG_CONFIG_HOME,COTAL_HOME:process.env.COTAL_HOME,COTAL_SKIP_CONNECTOR_SEED:'1',COTAL_SPACE:o.space,COTAL_SERVERS:o.servers,COTAL_NAME:o.name,COTAL_OWNER:o.userAuth.owner,COTAL_ACTOR:o.userAuth.actor,COTAL_SENTINEL_CREDS:o.userAuth.sentinelCredsPath,COTAL_BEARER_CMD:JSON.stringify(o.userAuth.bearerCmd),COTAL_LIFECYCLE_UID:o.lifecycleUid}})});`);
       writeFileSync(join(prefix, "extensions.json"), JSON.stringify({ extensions: [{ pkg: "daemon-smoke-connector", version: "1.0.0", spec: "daemon-smoke-connector@1.0.0", provides: [{ kind: "connector", name: "daemon-smoke" }], commands: [], connectors: [{ name: "daemon-smoke", requires: ["node"], eventPlane: process.argv.includes("--dashboard-shape-repro") }] }] }));
       const hostedSeedRepro = process.argv.includes("--hosted-seed-repro");
@@ -2844,7 +2848,7 @@ process.stdin.once('data', () => {
         });
         await new Promise<void>((resolve) => upgradeControl!.listen(0, "127.0.0.1", resolve));
         const controlPort = (upgradeControl.address() as AddressInfo).port;
-        writeFileSync(join(recorder, "systemctl"), `#!${process.execPath}\n(async()=>{const args=process.argv.slice(2).join(' ');if(args==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});process.exit(0)}if(${deferredActivationEmpty}&&args==='--user --no-ask-password --no-pager show cotal-daemon.service --property=UnitFileState --value'){console.log('enabled');process.exit(0)}if(!['--user --no-ask-password --no-pager stop cotal-daemon.service','--user --no-ask-password --no-pager start cotal-daemon.service'].includes(args))process.exit(99);const op=args.includes(' stop ')?'stop':'start';const r=await fetch('http://127.0.0.1:${controlPort}/'+op);if(!r.ok)process.exit(99);})();\n`, { mode: 0o700 });
+        writeFileSync(join(recorder, "systemctl"), `#!${process.execPath}\n(async()=>{const argv=process.argv.slice(2);const args=argv.join(' ');if(${retainHostedRepro} && (argv.at(-1)?.startsWith('cotal-manager-') || argv.includes('show-environment'))){const r=require('node:child_process').spawnSync(${JSON.stringify(join(root, 'native/systemctl'))},argv,{stdio:'inherit'});process.exit(r.status??99)}if(args==='--user show-environment'){console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});process.exit(0)}if(${deferredActivationEmpty}&&args==='--user --no-ask-password --no-pager show cotal-daemon.service --property=UnitFileState --value'){console.log('enabled');process.exit(0)}if(!['--user --no-ask-password --no-pager stop cotal-daemon.service','--user --no-ask-password --no-pager start cotal-daemon.service'].includes(args))process.exit(99);const op=args.includes(' stop ')?'stop':'start';const r=await fetch('http://127.0.0.1:${controlPort}/'+op);if(!r.ok)process.exit(99);})();\n`, { mode: 0o700 });
         env.PATH = `${recorder}:${env.PATH}`;
       }
       if (pathRecording) {
@@ -4095,10 +4099,17 @@ process.stdin.once('data', () => {
           console.log("HOSTED_REFUSAL before setup", JSON.stringify(refused));
         }
         const stopStatusPoll = retiredAppRuntime && !explicitHome ? pollStartupStatus(paths.socket) : undefined;
+        if (retainedFreshIdentity) writeFileSync(join(root, "unit-identity-withheld"), "unknown");
         const setup = explicitHome
           ? { code: 0, doc: { result: { launchReady: true, manager: resultOf(await ask(paths.socket, { op: "manager-start", space: ON }, 100_000)) } } as Record<string, any>, err: "" }
           : await cli("setup", "--space", ON, "--idp", idpUrl).finally(() => stopStatusPoll?.());
         console.log("  H1 setup", JSON.stringify(setup));
+        if (retainedFreshIdentity) {
+          rmSync(join(root, "unit-identity-withheld"));
+          assert.notEqual(setup.doc.result?.manager?.state, "answering", "a fresh Manager must not answer until systemd confirms its MainPID and cgroup");
+          check("RH unverified fresh Manager refused", true);
+          return;
+        }
         if (pathRecovery) {
           check("P1 initial setup refuses without applications", setup.code === 2 && setup.doc.error?.cause?.code === "NO_AVAILABLE_CONNECTOR", setup);
           check("P1 remedy names applications in the setup terminal", setup.doc.error?.remedy?.includes("terminal") && !setup.doc.error?.remedy?.includes("daemon's PATH"), setup.doc.error);
@@ -5865,6 +5876,9 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             assert.equal(code, 0, err);
             return out.trim().split("\n").map(line => JSON.parse(line) as Frame);
           };
+          let watcher: Socket | undefined;
+          let watchClosed = false;
+          let watchedVersion: string | undefined;
           try {
             await caller.start();
             await leaseReader?.start();
@@ -5873,6 +5887,28 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             const before = resultOf(await ask(paths.socket, { op: "status" }));
             assert.equal(before.version, "0.151.2");
             const previous = await seat();
+            if (retainedServiceConnection) {
+              assert.equal((await approve(host, ON, fixture.owner)).decided.state, "approved");
+              const connected = await cli("service-connect", "--space", ON);
+              assert.equal(connected.doc.result?.state, "connected", JSON.stringify(connected.doc));
+              const socket = watcher = netConnect(paths.socket);
+              socket.setEncoding("utf8");
+              let pending = "";
+              socket.on("close", () => { watchClosed = true; });
+              socket.on("error", () => { watchClosed = true; });
+              socket.on("data", (text: string) => {
+                const lines = (pending + text).split("\n");
+                pending = lines.pop()!;
+                for (const line of lines) {
+                  const frame = JSON.parse(line);
+                  if (frame.ok && frame.event === "status") watchedVersion = frame.result.version;
+                }
+              });
+              socket.write(`${JSON.stringify({ v: 1, id: "retained-watch", op: "status-watch" })}\n`);
+              const deadline = Date.now() + 5000;
+              while (!watchedVersion && !watchClosed && Date.now() < deadline) await sleep(50);
+              assert.equal(watchedVersion, "0.151.2", "the authenticated status watch must receive A before the upgrade");
+            }
             const birth = processBirth(previous.pid), managerBirth = processBirth(manager.pid);
             assert.ok(birth && managerBirth);
             if (realManagerUnits) {
@@ -5894,7 +5930,7 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               do {
                 const status = await ask(paths.socket, { op: "status" }, 1000).catch(() => undefined);
                 if (status?.ok) observed = resultOf(status);
-                if (occupiedBridgeRepro && observed.generation?.waiting?.includes("1 seat(s)")) break;
+                if (occupiedBridgeRepro && /1 seat\(s\)|running agents to finish/.test(observed.generation?.waiting ?? "")) break;
                 if (observed.version === version && observed.pid !== previousPid && observed.managers?.some((row: any) => row.space === ON && row.state === "answering")) break;
                 await sleep(250);
               } while (Date.now() < deadline);
@@ -5908,6 +5944,9 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             if (retainedOfflineStop) {
               recordingRestart = false;
               await killAndAwaitExit(child, "SIGKILL");
+              const terminal = await cli("stop");
+              assert.notEqual(terminal.code, 0, "offline terminal Stop requires consent");
+              assert.match(`${terminal.err}\n${JSON.stringify(terminal.doc.error)}`, new RegExp(name), "offline terminal Stop must name the live seat");
               const reply = (await desktop({ op: "stop" })).at(-1);
               assert.equal(resultOf(reply!).state, "needs-confirm", `Stop must name the live agents even while the daemon is down: ${JSON.stringify(reply)}`);
               assert.ok(resultOf(reply!).agents.some((label: string) => label.startsWith(name)));
@@ -5935,13 +5974,15 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                 return;
               }
             } else if (retainedSelfUpdate) {
-              const updater = spawn(cliNode, [cliEntry, "update", "--self"], { cwd: root, env: { ...env, npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
+              const updater = spawn(cliNode, [cliEntry, "update", "--self", ...(occupiedBridgeRepro ? ["--stop-agents"] : [])], { cwd: root, env: { ...env, npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
               let output = "";
               updater.stdout.on("data", bytes => { output += String(bytes); });
               updater.stderr.on("data", bytes => { output += String(bytes); });
               const code = await new Promise<number | null>((resolve, reject) => { updater.once("error", reject); updater.once("close", resolve); });
+              console.log("RH self-update", JSON.stringify({ code, output }));
               assert.equal(code, 0, `occupied cotal update --self must succeed without stopping agents or asking for consent: ${output.trim()}`);
-              assert.doesNotMatch(output, /stop (?:these |the )?(?:running )?agents|activation deferred|waiting for (?:1|\d+) seat/i);
+              assert.doesNotMatch(output, /stop (?:these |the )?(?:running )?agents|waiting for (?:1|\d+) seat/i);
+              if (!occupiedBridgeRepro) assert.doesNotMatch(output, /activation deferred/i);
             } else await npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", join(upgradeFixture!, "cotal-ai-0.151.3.tgz")]);
             if (retainedNativeIdentity) {
               try {
@@ -5968,6 +6009,11 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             assert.equal(after.version, "0.151.3", `installed service must activate B while its seat is live; generation=${JSON.stringify(after.generation)}; desktop=${JSON.stringify(bridge?.error)}`);
             assert.notEqual(after.pid, before.pid, "the service must have switched daemon processes");
             assert.equal(bridge?.ok, true, JSON.stringify(frames));
+            if (retainedServiceConnection) {
+              assert.equal(watchClosed, false, "the authenticated status watch must stay open across activation with an established machine service");
+              assert.equal(watchedVersion, "0.151.3");
+              assert.equal((await cli("service-status", "--space", ON)).doc.result?.state, "connected");
+            }
             assert.ok(!frames.some(frame => frame.event === "login-prompt" || resultOf(frame).state === "needs-confirm"));
             const retained = after.managers?.find((row: any) => row.space === ON);
             assert.equal(retained?.pid, manager.pid, "the Manager PID must survive the daemon switch");
@@ -5984,11 +6030,32 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             assert.deepEqual(await lease(), leaseBefore);
             assert.equal(readFileSync(join(root, "seat-processes.log"), "utf8"), `start ${previous.pid}\n`, "the seat must neither relaunch nor disconnect");
             check("RH installed daemon activates B with the same answering Manager and seat", true);
+            if (retainedWithdrawal) {
+              const intent = join(home, "daemon", spaceSegment(ON), "manager-host.json");
+              writeFileSync(`${intent}.withdrawn`, JSON.stringify({ v: 1, space: ON }), { mode: 0o600 });
+              rmSync(intent);
+              await killAndAwaitExit(child, "SIGKILL");
+              const deadline = Date.now() + 30_000;
+              while (existsSync(`${intent}.withdrawn`) && Date.now() < deadline) await sleep(250);
+              assert.equal(existsSync(`${intent}.withdrawn`), false, "startup must finish the recorded withdrawal after the daemon crashes");
+              assert.equal(existsSync(intent), false, "withdrawal must not recreate hosting intent");
+              check("RH startup completes a durable Manager withdrawal", true);
+              return;
+            }
             if (retainedAdoptionRetry) process.kill(manager.pid, "SIGSTOP");
             if (realManagerUnits) process.kill(after.pid, "SIGKILL");
             else { assert.equal(child.pid, after.pid); await killAndAwaitExit(child, "SIGKILL"); }
             if (retainedAdoptionRetry) {
-              try { await sleep(16_000); }
+              try {
+                const deadline = Date.now() + 5000;
+                let startup: Frame | undefined;
+                while (!startup && Date.now() < deadline) {
+                  startup = await ask(paths.socket, { op: "status" }, 500).catch(() => undefined);
+                  if (!startup) await sleep(50);
+                }
+                if (startup?.ok) assert.ok(resultOf(startup).agents?.some((row: Frame) => row.space === ON), "a replacement must not report an empty inventory while adoption is unresolved");
+                await sleep(16_000);
+              }
               finally { process.kill(manager.pid, "SIGCONT"); }
             }
             if (retainedAdoptionRetry) {
@@ -6016,6 +6083,7 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             assert.notEqual(fresh?.pid, manager.pid);
             check("RH a Manager first started after activation runs B", true);
           } finally {
+            watcher?.destroy();
             await call("stop", { name }).catch(() => {});
             await leaseReader?.stop();
             await caller.stop();

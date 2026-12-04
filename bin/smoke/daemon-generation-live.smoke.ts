@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { copyFileSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +29,7 @@ if (args.length === 0 || args.includes("--retain-hosted-repro")) {
   mkdirSync(join(source, "dist"), { recursive: true, mode: 0o755 });
   const logicalEntry = join(source, "dist", "cotal.js");
   writeFileSync(logicalEntry, "", { mode: 0o644 });
+  if (args.includes("--runtime-copy-npm-mode")) chmodSync(source, 0o775);
   const mask = process.umask(0o002);
   try {
     const worker = new Worker(join(repo, "bin/dist/daemon/manager-runtime-worker.js"), { execArgv: [], workerData: { home, source, logicalEntry } });
