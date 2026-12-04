@@ -174,6 +174,10 @@ export class EndpointConsumers {
       const { subject, headers } = message;
       const authed = this.authenticateStreamMsg({ subject, headers, json: () => message.json(), term });
       if (!authed) continue;
+      if (authed.parsed.kind !== "inst") {
+        term();
+        continue;
+      }
       this.emit("message", authenticatedMessage(authed.msg, authed.parsed), delivery, { historical: false, kind: "dm" } satisfies MessageMeta);
     }
   }
