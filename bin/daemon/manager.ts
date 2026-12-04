@@ -489,6 +489,48 @@ function hostedRecordError(home: string, space: string, refusal: string): string
   }
 }
 
+async function observeAdoptedManager(l: Live, instanceId: string, probe: (l: Live, instanceId: string) => Promise<{ ok: boolean; data?: unknown }>, closed: () => boolean, refusalFile: (space: string) => string, observe: (l: Live) => void): Promise<void> {
+  const selected = l.child;
+  const reply = await probe(l, instanceId);
+  if (l.child !== selected || l.stopping || closed()) return;
+  if (reply.ok) {
+    rmSync(refusalFile(l.view.space), { force: true });
+    l.startupFailure = undefined;
+    l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
+  }
+  observe(l);
+}
+
+async function retainedManagerSpaces(login: { owner: string } | undefined, attachingUnits: Promise<void> | undefined, blockedUnits: ReadonlyMap<string, string>, live: ReadonlyMap<string, Live>): Promise<string[]> {
+  await attachingUnits;
+  if (blockedUnits.size) throw new Error("Cannot verify the retained Managers' sign-ins");
+  const spaces: string[] = [];
+  for (const [space, row] of live) {
+    if (!(row.child instanceof ManagerUnit)) continue;
+    const target = await row.child.withdrawalTarget();
+    if (!target || !login) throw new Error("Cannot verify the retained Managers' sign-ins");
+    if (target.binding.owner === login.owner) spaces.push(space);
+  }
+  return spaces;
+}
+
+async function prepareHostedHandoff(independentUnits: DaemonPaths | undefined, generationPending: () => boolean, begin: () => void, abort: () => void, live: Map<string, Live>, blockedUnits: Map<string, string>): Promise<boolean> {
+  if (!independentUnits || (await import("./runtime-layout.js")).usesLinkedLinuxRuntime()) return false;
+  if (generationPending()) throw new Error("another generation transition is in progress");
+  begin();
+  try {
+    if (await verifyHostedHandoff(live, blockedUnits)) return true;
+  } catch (error) { abort(); throw error; }
+  abort(); return false;
+}
+
+async function retryHostedManagerAdoption(space: string, initial: boolean, home: string, blockedUnits: Map<string, string>, attachUnit: (space: string) => Promise<boolean>, start: (space: string) => Promise<HostedManager>): Promise<boolean> {
+  const attached = await attachUnit(space);
+  blockedUnits.delete(space);
+  if (!attached && !initial && existsSync(daemonManagerIntentFile(space, home))) setImmediate(() => void start(space).catch(() => {}));
+  return attached;
+}
+
 export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver, independentUnits?: DaemonPaths, control?: ManagerControl) {
   const notify = () => { try { onChange?.(); } catch {} };
   const { generationCall, isRateLimited, closeProbeSession, stopChild, spaces } = hostedManagerChildren({ home, notify });
@@ -1112,17 +1154,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   async function attachUnit(space: string, existing?: Live): Promise<boolean> {
     return attachHostedManagerUnit({ home, version, paths: independentUnits!, control, live, intent: space => daemonManagerIntentFile(space, home),
       exited(l) { blockedUnits.delete(space); closeProbeSession(l); l.child = undefined; if (!closed && !l.stopping) schedule(l); },
-      async ready(l, instanceId) {
-        const selected = l.child;
-        const reply = await probe(l, instanceId);
-        if (l.child !== selected || l.stopping || closed) return;
-        if (reply.ok) {
-          rmSync(refusalFile(l.view.space), { force: true });
-          l.startupFailure = undefined;
-          l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
-        }
-        observe(l);
-      },
+      ready: (l, instanceId) => observeAdoptedManager(l, instanceId, probe, () => closed, refusalFile, observe),
     }, space, existing);
   }
   function scheduleAdoptionRetry() {
@@ -1131,41 +1163,19 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   }
   function retryAdoption(initial = false): Promise<void> {
     if (!independentUnits || closed) return Promise.resolve();
-    return attachingUnits ??= attachHostedManagerUnits(initial ? spaces(true) : [...blockedUnits.keys()], async space => {
-      const attached = await attachUnit(space);
-      blockedUnits.delete(space);
-      if (!attached && !initial && existsSync(daemonManagerIntentFile(space, home))) setImmediate(() => void start(space).catch(() => {}));
-      return attached;
-    }, blockedUnits).finally(() => {
+    return attachingUnits ??= attachHostedManagerUnits(initial ? spaces(true) : [...blockedUnits.keys()],
+      space => retryHostedManagerAdoption(space, initial, home, blockedUnits, attachUnit, start), blockedUnits).finally(() => {
       attachingUnits = undefined;
       scheduleAdoptionRetry();
     });
   }
   const api = {
-    async managerSpaces(login: { owner: string } | undefined): Promise<string[]> {
-      await attachingUnits;
-      if (blockedUnits.size) throw new Error("Cannot verify the retained Managers' sign-ins");
-      const spaces: string[] = [];
-      for (const [space, row] of live) {
-        if (!(row.child instanceof ManagerUnit)) continue;
-        const target = await row.child.withdrawalTarget();
-        if (!target || !login) throw new Error("Cannot verify the retained Managers' sign-ins");
-        if (target.binding.owner === login.owner) spaces.push(space);
-      }
-      return spaces;
-    },
+    managerSpaces: (login: { owner: string } | undefined) => retainedManagerSpaces(login, attachingUnits, blockedUnits, live),
     attachUnits() {
       return retryAdoption(true);
     },
-    async prepareHandoff(): Promise<boolean> {
-      if (!independentUnits || (await import("./runtime-layout.js")).usesLinkedLinuxRuntime()) return false;
-      if (generationPending) throw new Error("another generation transition is in progress");
-      handoffPending = generationPending = true;
-      try {
-        if (await verifyHostedHandoff(live, blockedUnits)) return true;
-      } catch (error) { handoffPending = false; resumeGenerationActivity(); throw error; }
-      handoffPending = false; resumeGenerationActivity(); return false;
-    },
+    prepareHandoff: () => prepareHostedHandoff(independentUnits, () => generationPending,
+      () => { handoffPending = generationPending = true; }, () => { handoffPending = false; resumeGenerationActivity(); }, live, blockedUnits),
     abortHandoff() { handoffPending = false; resumeGenerationActivity(); },
     start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && child.exitCode === null && child.signalCode === null; },
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
