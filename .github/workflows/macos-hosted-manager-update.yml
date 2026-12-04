@@ -1,11 +1,5 @@
 name: macOS hosted Manager update
 on:
-  push:
-    branches: [fix/agtec-7311-macos-live-update]
-    paths:
-      - '.github/workflows/macos-hosted-manager-update.yml'
-      - 'bin/smoke/macos-hosted-manager-update.smoke.mjs'
-      - 'bin/daemon/**'
   workflow_dispatch:
     inputs:
       coordinate:
