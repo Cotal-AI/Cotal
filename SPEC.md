@@ -699,7 +699,9 @@ hazard and its last-channel-leave refusal were artifacts of the multi-filter dur
 apply). On a `durable` channel, join additionally establishes durable membership, a separate
 **privileged** step: the instance requests durable membership from the server-side delivery daemon (a
 durable-join command on the `delivery` endpoint, §13, carrying the channel and its captured join
-cursor) and the daemon writes the membership record. This is decoupled from the live subscribe, so a self-serve live join never depends
+cursor) and the daemon writes the membership record. With scoped discovery on, the daemon binds
+the join to its own private membership frontier (§15.23); the caller's visible backfill cursor
+cannot establish or replace that frontier. This is decoupled from the live subscribe, so a self-serve live join never depends
 on it: a `durable` channel still delivers live with no privileged writer present, and only its
 durable backstop requires one. A locally created subscription that the
 broker later refuses (the permission violation is asynchronous in the NATS binding) is NOT a
@@ -709,8 +711,9 @@ membership (see membership below).
 
 Replay / catch-up on join:
 
-1. Record the channel join watermark (the CHAT frontier) before the subscription is active, so
-   live tail and backfill do not double-deliver.
+1. Record the channel join watermark before the subscription is active, so live tail and backfill
+   do not double-deliver. Without scoped discovery this is the CHAT frontier. With scoped discovery
+   the reader supplies §15.23's visible backfill positions for that cut.
 2. Subscribe to the channel subject (`sub.allow`-bounded; §8). The live copy now flows.
 3. If effective replay is on, read retained messages for that channel up to the watermark,
    through a single-channel history read bounded by the current read ACL (`allowSubscribe`, §8),
@@ -747,9 +750,11 @@ revoke the ACL: an instance may still re-subscribe live, or read ACL-bounded his
 `allowSubscribe`). Membership remains observability data for liveness/roster purposes and MUST NOT be
 used as a send authorization gate.
 
-On a `durable` channel, membership carries the member's **join cursor** (the CHAT frontier captured
-at join, the same watermark used to deconflict the live tail and the backfill) and, on leave, a
-**leave cursor/tombstone**. An explicit channel leave MUST retire all open memberships for that
+On a `durable` channel, membership carries the member's **join cursor** (the CHAT frontier at
+join) and, on leave, a **leave cursor/tombstone**. Without scoped discovery the join frontier
+also serves as the backfill watermark. With scoped discovery these membership frontiers stay
+private to the delivery authority, including on list and leave replies; the caller uses its
+separate visible cursor for backfill (§15.23). An explicit channel leave MUST retire all open memberships for that
 channel owned by the authenticated principal, including earlier lifecycle rows, before closing the
 live subscription. The delivery service's `listMemberships` request MAY include a concrete channel
 or channel family in `channel` to discover those rows with their `lifecycleUid` and `generation`.
@@ -9281,7 +9286,10 @@ uses a broker deduplication key, distinguish each full intake identity and recor
 originals with the same envelope ID must still settle independently. At ingress preserve any
 authenticated recipient-lifecycle pin, including a pin for an offline recipient, in the original's
 trusted evidence. Refuse a send path or migration that cannot carry it; never resolve the alias
-afresh in its place.
+afresh in its place. Before making a copy, compare that pin with the verified recipient lifecycle
+at the original intake position. A proved mismatch gets no copy and, for a valid sender, the
+same outcome as an absent recipient. If either binding cannot be verified, hold the original
+unresolved rather than treating it as a mismatch.
 
 Apply §8's age and count from original intake on the original sender-to-recipient subject.
 Every newer stored original on that subject counts, including one later refused without a copy.
@@ -9382,8 +9390,11 @@ item is first, withhold release. A bounded scan may resume past verified skips o
 ask, holder, policy, stream incarnation and prefix of queued and claimed work remain valid. Restart
 from the earliest affected position when they change. A scan limit is not an empty queue. A
 retired holder cannot receive a pending release. Never substitute a successor for a retired
-original sender; if its authority no longer permits release, skip that original. Verified loss of
-a queue entry ends its eligibility but does not prove completion. If loss or retirement races an
+original sender; if that sender may no longer message the holder, skip the original for this
+holder. Loss of permission to enter the role queue bars new entries. It does not remove a
+previously admitted original or skip it on that ground: release it in order if the original
+sender may still message this holder and the other claim conditions hold. Verified removal of
+the stored queue item ends its eligibility but does not prove completion. If loss or retirement races an
 admitted handoff, settle or fence it before any reassignment. This order does not guarantee
 delivery order across holders.
 
@@ -9491,8 +9502,12 @@ path (§15.13) or to an observation §15.18 states, and MUST NOT serve an unmapp
 scoped space. Conformance includes a census of those fields. Projection (§15.18) applies to
 every server answer, listed or not, and to the final answer as well as to its inputs. Inventory
 native broker reads and derived fields for every issued profile, including §14's run-operator
-records Direct Get. If such a read could return an unprojected governed record, withdraw and
-fence it, or enforce an equivalent projection before those bytes reach the viewer.
+records Direct Get. Map broker-derived fields and totals too, even if they name no record.
+If a hidden record alone can change a returned total, project it from visible inputs or withdraw
+and fence the native read. This includes the account storage total in `$JS.API.INFO`: shared
+resource contention (§15.18) does not entitle a viewer to the account's byte count. Apply the
+same confinement to any presenter of the total. No viewer may retain a native read that can
+return an unprojected governed record.
 
 | Read | Required scoped behavior |
 | --- | --- |
@@ -9714,6 +9729,13 @@ raw stream head. Use the same initial position for a source with no qualifying r
 of its hidden traffic. For §15.18 compare cursor bytes with the visible records and their native
 positions held fixed. The permitted observation of shared positions covers a change in a visible
 record's own sequence; it does not permit a hidden-only source, count or watermark in the reply.
+
+At a scoped durable join the authority takes the private §7 membership frontier and the
+reader's visible backfill positions at the same join cut. The private CHAT frontier bounds
+which later posts enter the durable backstop. Never substitute a public position for it or
+return its raw value to the viewer. For example, if the last visible CHAT record is 10 and
+hidden record 11 is the frontier at join, backfill reports 10 and durable inclusion starts
+after 11. If the common cut cannot be established, do not report the durable join as established.
 
 To serve a retained record, including a queued copy, the trusted reader MUST verify both:
 
@@ -9947,7 +9969,7 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
   reader consumers and re-authorizes each read. Live event progress is the caller's own core
   subscription to granted `P.epe.…` subtrees within `allowSubscribe` (bytes land only on its
   own subscription, never a caller-chosen subject)
-- `$JS.API.INFO`
+- `$JS.API.INFO` without scoped discovery. With scoped discovery on, withdraw this raw account read from the governed viewer (§15.17).
 - `$JS.API.STREAM.INFO.<CHAT|KV|CHKV|DLVKV>`: CHAT plus the world-readable presence/registry/lease KVs only; **not** DM/DLV/EPC (an agent reaches those by name — its own pre-created `dmD`/`dlvD`, or a subject-scoped `DIRECT.GET` on EPC — and `subjects_filter` is a request-body field, so INFO there would only leak inbox/delivery subject metadata). `TASK` rides the `role` gate below, not this row. With scoped discovery on, withdraw `STREAM.INFO.<CHAT>` as well as the raw presence and registry info rows. The caller obtains visible counts and join positions through `channels` (§15.17).
 - `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.*.*.<ch>>` for every `allowSubscribe` channel (history reads; the single filter the server pins to the body, the agent's only CHAT consumer create. The live tail is the core `sub.allow` subscription above, not a JetStream consumer)
 - from an `interactive` row (§13.21): `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.<owner>.*.events.<owner>.*>`, its one history read of the event channels of the agents under its owner
@@ -10027,7 +10049,7 @@ and 15.21–15.23 permit them. In scoped discovery, withdraw bulk presence, chan
 membership reads, including consumer and stream-info paths. Use the authorized viewer's scoped
 reads instead or refuse the profile. The stock `pub.allow` includes:
 
-- `$JS.API.INFO`
+- `$JS.API.INFO` without scoped discovery. With scoped discovery on, withdraw this raw account read from the governed viewer (§15.17).
 - `$JS.API.STREAM.INFO.<CHAT>`
 - `$JS.API.STREAM.INFO.<KV>`
 - `$JS.API.CONSUMER.CREATE.<CHAT>`
