@@ -680,6 +680,7 @@ try {
     { before: offRecovered, after: offAfterRateLimit },
   );
   }
+  }
 } finally {
   if (daemonChild) await killAndAwaitExit(daemonChild, "SIGTERM").catch(() => {});
   for (const d of deliveries) await d.close().catch(() => {});
