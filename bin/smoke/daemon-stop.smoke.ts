@@ -196,7 +196,11 @@ if (process.platform === "linux") {
     "  const loaded = next(url, context);",
     "  const source = Buffer.isBuffer(loaded.source) ? loaded.source.toString('utf8') : loaded.source;",
     "  if (String(url).endsWith('/daemon/desktop-path.js') && typeof source === 'string') {",
-    "    return { format: loaded.format, shortCircuit: true, source: source.replace('[\"-l\", \"-i\", \"-c\", print]', '[\"-c\", print]') };",
+    // A login shell would rebuild PATH and drop the fixture tools, so the probe runs the shell without -l and -i.
+    // The patch must match: an unpatched probe would reach the machine's own systemctl.
+    "    const loginArgs = '[\"-l\", ...(interactive ? [\"-i\"] : []), \"-c\", print]';",
+    "    if (!source.includes(loginArgs)) { process.stderr.write('the PATH probe arguments changed; update this fixture\\n'); process.exit(3); }",
+    "    return { format: loaded.format, shortCircuit: true, source: source.replace(loginArgs, '[\"-c\", print]') };",
     "  }",
     "  return loaded;",
     "}});",
@@ -204,8 +208,10 @@ if (process.platform === "linux") {
     "const { daemonPathsFor } = await import('./bin/dist/daemon/endpoint.js');",
     "const home = process.argv[1];",
     "const calls = JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTURE, 'utf8')).calls;",
+    // Earlier cells already recorded a start, so only a start recorded by this install ends the wait.
+    "const recorded = readFileSync(calls, 'utf8').length;",
     "const watch = setInterval(() => {",
-    "  if (readFileSync(calls, 'utf8').includes('\"start\"')) { clearInterval(watch); process.exit(0); }",
+    "  if (readFileSync(calls, 'utf8').slice(recorded).includes('\"start\"')) { clearInterval(watch); process.exit(0); }",
     "}, 100);",
     "const input = Readable.from(['{\"op\":\"install\"}\\n']);",
     "const output = new Writable({ write(chunk, _e, done) { process.stderr.write(chunk); done(); } });",
