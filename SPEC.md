@@ -9129,22 +9129,29 @@ credential or principal. None of those identifies which connection made or recei
 
 **Check what the write can reveal before touching affected paths.** In scoped discovery, check
 support before applying the withdrawal exception above. For a caller without visibility over the
-whole possible scope, consider every hidden match consistent with the same visible inputs and
-§15.18's permitted observations. Visible inputs exclude rules, holders and diagnostics the
-caller may not read. A permitted refusal does not make its underlying rule visible. Use the
-withdrawal-only exception only if the write can add nothing in any of those cases.
+whole possible scope, consider every combination of unseen rules and hidden holders consistent
+with the visible inputs and §15.18's permitted observations, including no matching rule or
+holder where possible. Do not use the actual unreadable rules to classify a write as a gain
+or a pure withdrawal. The separate §15.2 tag-edit authority check still examines actual rules
+and can refuse the edit as specified there. Its refusal does not make the rule visible.
+Use the withdrawal-only exception only if the write can add nothing in any compatible case.
 
 For a write that can add access, the gain requirements are all precommit checks for that write,
 including each affected credential's mode, §15.11 fit, §13.9 transport bounds, fences and
 reservations. The checks apply **at the deciding write**, not just when enabling the placement.
-Apart from the express §15.18 exceptions, the authority must be able to decide them from the
-same visible inputs and guarantees that remain valid through commit for every possible hidden
-match. If it would need the actual hidden holder's mode, size or health to choose between
-commit and refusal, this placement does not support that class for this caller. Refuse it
-unstored even when every actual holder is healthy or there is no match. A previous successful
-check or a reservation that does not prove the write-time bound is insufficient. A placement
-may admit a class using a uniform guarantee only if it can enforce that guarantee through the
-decision without such a hidden-dependent check. Apply the same rule to preview and retry.
+For credential mode, size, transport fit and readiness, the authority needs visible inputs or
+guarantees that remain valid through commit for every compatible hidden match. If the choice
+to commit would depend on an actual hidden holder's size, refuse the operation class unstored
+as unsupported for this caller, whether that credential fits, is too large or does not exist.
+The same rule applies to a hidden holder's mode or health. A previous check or reservation is
+insufficient unless it proves the bound at this write. Apply the same rule to preview and retry.
+
+Section 15.18 governs what a refusal may disclose. It does not create an additional ground
+for varying the stored result. A size refusal may explain a failed bound on a visible
+credential or a bound established for the whole class without inspecting a hidden holder.
+The §15.2 tag-edit check and the defined share, rate and reissue budget checks still decide
+under their own rules and may report only what §15.18 permits. None makes an individual
+hidden credential's size a condition for committing a visible mutation.
 Never commit a gain on missing proof or split a mixed write. Writes proved purely protective
 over the possible scope still commit.
 
@@ -9198,11 +9205,17 @@ existence of a loss already proved.
 
 **Order the last controlled handoff.** Each form names the receiving principal, the last
 component able to withhold the effect and the operation that makes release irreversible.
-That operation and withdrawal must have one order. A trusted release that wins before the cut
-must reach that boundary under the old decision; if the cut wins, the last component must
-withhold it or reauthorize under current policy. A check followed by an independently queued
-send is insufficient. Fence the sender right through release, or enforce that order at the
-receiving handoff. A trusted placement unable to do either cannot admit this form.
+For a written withdrawal the cut is the authoritative commit. For a loss with no writer it is
+the authenticated source transition that removes authority, or the expiry instant for a lapse.
+Learning of that loss and recording its §15.10 cause position can happen later. Neither moves
+the cut. A history page still in custody at the cut cannot leave under the lost grant, even if
+no observation has been recorded. Release it only on a current, independently sufficient grant
+within the receiving connection's entitlement. An irreversible handoff proved to precede the
+cut needs no recall. If the component cannot prove which came first, it must not release on
+the old grant or report a handoff already in doubt as settled. Fence the sender through
+release against the source transition, or enforce that order at the receiving handoff. A
+placement unable to order the two cannot admit this form. A prior check followed by an
+independently queued send is insufficient.
 
 For an effect exercised with a credential, current policy, the authenticated original binding
 and the ceiling of the particular accepted connection must all permit it. To issue a first
@@ -9243,8 +9256,11 @@ this tenant, space, and the entire possible enforcement and collateral scope. It
 content read. Space ownership, audit access, visibility, rule authorship and a dashboard admin
 credential do not imply it. Filter identities and fields under §15.18 even on that route;
 diagnostic access does not confer discovery. Without the separate operator binding,
-no detailed status route is available. A holder can learn the state of its own credential
-without being shown another holder's state.
+no detailed status route is available. A loss with no writer generates no writer receipt.
+A holder may learn the change to its own credential; that notice does not identify a hidden
+cause or another holder. Do not notify a space owner of a hidden loss, its progress or its
+completion time solely because they own the space. On an authorized diagnostic read, disclose
+the cause only to a viewer independently entitled to see it under §15.18.
 
 **Declare supported placements.** A binding specifies its admission owner, commit position,
 last controlled handoff, restart evidence and refusal when a prerequisite is missing. This
