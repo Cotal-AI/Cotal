@@ -33,8 +33,9 @@ export interface FakeBrowserUse {
   acceptThenFail: number;
   /** The next this many run starts are answered 429 and start nothing. */
   refuseStarts: number;
-  /** The next this many cancels answer without ending the run, as a run that takes its last step would. */
-  slowCancels: number;
+  /** Sessions whose run cancels answer without ending the run, as a run still taking its last step
+   *  would, until a check removes the session. */
+  readonly heldCancels: Set<string>;
   /** Run ids the run listing leaves out, as a lagging or partial index would. */
   readonly unlisted: Set<string>;
   /** The next this many stop calls answer 200 with the browser still active, and stop nothing. */
@@ -54,7 +55,7 @@ const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 export async function startFakeBrowserUse(key: string): Promise<FakeBrowserUse> {
   const fake = {
     runs: new Map<string, FakeRun>(), browsers: new Map<string, FakeBrowser>(), policies: new Map<string, string[]>(),
-    calls: [] as string[], runBodies: [] as Record<string, unknown>[], stops: [] as string[], cancels: [] as string[], deletedPolicies: [] as string[], badKey: 0, failStops: 0, stopDelayMs: 0, acceptThenFail: 0, refuseStarts: 0, slowCancels: 0, startDelayMs: 0, unlisted: new Set<string>(), stopsLeftActive: 0, onStartRun: null as (() => void) | null, misattribute: { list: 0, cancelRun: 0, cancelSession: 0, start: 0 },
+    calls: [] as string[], runBodies: [] as Record<string, unknown>[], stops: [] as string[], cancels: [] as string[], deletedPolicies: [] as string[], badKey: 0, failStops: 0, stopDelayMs: 0, acceptThenFail: 0, refuseStarts: 0, heldCancels: new Set<string>(), startDelayMs: 0, unlisted: new Set<string>(), stopsLeftActive: 0, onStartRun: null as (() => void) | null, misattribute: { list: 0, cancelRun: 0, cancelSession: 0, start: 0 },
   };
   const server = createServer((req, res) => void answer(fake, key, req, res));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -104,7 +105,7 @@ async function answer(fake: Omit<FakeBrowserUse, "local" | "close">, key: string
   }
   if (req.method === "POST" && run && segments[2] === "cancel") {
     fake.cancels.push(run.id);
-    if (fake.slowCancels > 0) { fake.slowCancels--; return send(200, summary(run)); }
+    if (fake.heldCancels.has(run.sessionId)) return send(200, summary(run));
     if (!TERMINAL.has(run.status)) run.status = "cancelled";
     if (fake.misattribute.cancelRun > 0) { fake.misattribute.cancelRun--; return send(200, { ...summary(run), id: randomUUID() }); }
     if (fake.misattribute.cancelSession > 0) { fake.misattribute.cancelSession--; return send(200, { ...summary(run), sessionId: randomUUID() }); }

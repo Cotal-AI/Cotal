@@ -338,10 +338,11 @@ async function unconfirmedCancelKeepsSession(): Promise<void> {
   const s = registry({ maxSessions: 1, leaseMs: 1000 });
   const opened = await s.run(alice, { task: "slow to end", allowedDomains: ["example.com"] });
   const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
-  fake.slowCancels = 1;
+  fake.heldCancels.add(opened.sessionId);
   const closed = await s.close(alice, opened.sessionId).then(() => undefined, (e: unknown) => (e as Error).message);
   check("a cancel Browser Use does not report as ended fails the close, yet the browser is stopped", closed?.includes("has not reported the end of run") === true && activeOf(opened.sessionId) === 0, closed);
   check("the policy stays and the slot stays held until the run is reported ended", fake.policies.has(policy) && (await refusal(s.run(bob, { task: "meanwhile" })))?.code === "resource-exhausted");
+  fake.heldCancels.delete(opened.sessionId);
   for (let i = 0; i < 40 && fake.policies.has(policy); i++) await wait(100);
   check("the next sweep sees the run cancelled, then deletes the policy and frees the slot", !fake.policies.has(policy) && (await refusal(s.run(bob, { task: "after" }).then((r) => s.close(bob, r.sessionId)))) === undefined);
   await s.shutdown();
@@ -438,22 +439,26 @@ async function oldTeardownCannotReleaseNewerStart(): Promise<void> {
   const opened = await s.run(alice, { task: "first turn", allowedDomains: ["example.com"] });
   const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
   await s.status(alice, opened.runId); await s.status(alice, opened.runId);
+  fake.heldCancels.add(opened.sessionId); // no cancel ends a run of this session until it is released below
   fake.startDelayMs = 300;
   const late = s.run(alice, { task: "second turn, answered after close began", sessionId: opened.sessionId }).catch((e: unknown) => e);
   await wait(30);
   fake.stopDelayMs = 600; // holds the close's teardown after it listed the session's runs
   const closing = s.close(alice, opened.sessionId).catch((e: unknown) => e);
-  await wait(120);
-  fake.slowCancels = 1; // the late run's cancel is not yet reported as ended
-  await wait(600);
-  const newer = [...fake.runs.values()].find((r) => r.sessionId === opened.sessionId && r.task.startsWith("second turn"));
-  check("while the late run is not reported ended, the old teardown keeps the policy and the record",
-    newer?.status === "running" && fake.policies.has(policy) && store.entries.some((e) => e.sessionId === opened.sessionId), { status: newer?.status, policy: fake.policies.has(policy), entries: store.entries.length });
+  const findNewer = () => [...fake.runs.values()].find((r) => r.sessionId === opened.sessionId && r.task.startsWith("second turn"));
+  const cancelsOf = (runId: string | undefined) => fake.cancels.filter((c) => c === runId).length;
+  // Two cancels of the late run: one teardown refused, then a sweep's retry refused too.
+  for (let i = 0; i < 60 && cancelsOf(findNewer()?.id) < 2; i++) await wait(100);
+  const newer = findNewer();
+  check("while the late run is not reported ended, the old teardown and its retry keep the policy and the record",
+    cancelsOf(newer?.id) >= 2 && newer?.status === "running" && fake.policies.has(policy) && store.entries.some((e) => e.sessionId === opened.sessionId),
+    { cancels: cancelsOf(newer?.id), status: newer?.status, policy: fake.policies.has(policy), entries: store.entries.length });
   fake.startDelayMs = 0; fake.stopDelayMs = 0;
   const other = await s.run(bob, { task: "uses the second slot while both teardowns run" }).catch((e: unknown) => e);
   check("the closing session holds one slot, not one per teardown attempt (--max-sessions 2 admits one more)", !(other instanceof Error), other);
   if (!(other instanceof Error)) await s.close(bob, (other as { sessionId: SessionId }).sessionId).catch(() => {});
   await Promise.all([late, closing]);
+  fake.heldCancels.delete(opened.sessionId);
   for (let i = 0; i < 60 && (fake.policies.has(policy) || store.entries.length); i++) await wait(100);
   check("once Browser Use reports the late run cancelled, a sweep deletes the policy and empties the record", newer?.status === "cancelled" && !fake.policies.has(policy) && store.entries.length === 0);
   const both = await Promise.all([s.run(alice, { task: "slot one" }), s.run(bob, { task: "slot two" })].map((p) => p.catch((e: unknown) => e)));
