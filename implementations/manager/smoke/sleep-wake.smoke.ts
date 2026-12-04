@@ -354,6 +354,7 @@ async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspac
     for (const action of ["wake", "stop", "boot", "before-placement", "phase"] as const) {
       await checkFailedCustodyClear(manager, peer, workspace, space, holders, action);
     }
+    await checkFailedCustodyClearAfterFreshRetry(manager, peer, workspace, space, holders);
   } finally {
     if (original) Object.defineProperty(globalThis, identity, original);
     else Reflect.deleteProperty(globalThis, identity);
@@ -511,6 +512,7 @@ async function refuseWithSlotFault(manager: Manager, workspace: string, space: s
   try {
     const refusal = await refuseWake(manager, workspace, holders, {
       cell: "27", name, cause: "an interrupted update needs restoration; run `cotal update --self`",
+      refuseFreshRetry: action === "fresh-retry",
     }, artifacts);
     return { ...refusal, clearAttempts, placement };
   } finally {
@@ -531,6 +533,58 @@ async function retireCustodyClearFixture(manager: Manager, name: string): Promis
   // The fixture counts every spawn; on the red baseline it can safely clean the stuck record.
   if (entry?.record.state === "waking") manager["sleepComponent"]["markAsleep"](entry);
   if (entry || manager["agents"].has(name)) await manager["opStop"]({ name }, "operator", true);
+}
+
+async function checkFailedCustodyClearAfterFreshRetry(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string): Promise<void> {
+  const name = "fresh-retry-clear";
+  const root = makeSeatRoot("wake-fresh-");
+  const runtime = new CustodialPtyRuntime(root);
+  const runtimeFor = manager["runtimeFor"];
+  const spawn = runtime.spawn.bind(runtime);
+  const references: NonNullable<AgentHandle["reference"]>[] = [];
+  const reserve = runtime.reserve.bind(runtime);
+  const artifacts: string[] = [];
+  let wakeStarts = 0;
+  runtime.reserve = () => {
+    const ref = reserve();
+    references.push(ref);
+    return ref;
+  };
+  try {
+    manager["runtimeFor"] = () => runtime;
+    const sessionId = await prepareWakeFaultSleeper(manager, peer, workspace, name, true);
+    const sessionFile = findPiSessionFile(sandboxHome, sessionId);
+    assert.ok(sessionFile);
+    runtime.spawn = (alias, spec, cwd, ref) => {
+      wakeStarts++;
+      const handle = spawn(alias, { ...spec, command: process.execPath, args: ["-e", "setTimeout(() => process.exit(17), 500)"], confirm: undefined }, cwd, ref);
+      rmSync(sessionFile, { force: true });
+      return handle;
+    };
+    const result = await refuseWithSlotFault(manager, workspace, space, holders, name, "fresh-retry", artifacts);
+    const record = readSeatRecord(workspace, space, name);
+    const slot = await manager["readStaticReconcileSlot"](name);
+    const stopped = await manager["opStop"]({ name }, "operator", true);
+    const retired = stopped.ok && await until(async () => {
+      const row = await manager["readStaticReconcileSlot"](name);
+      return row?.phase === "retired" && row;
+    }, 10_000);
+    check("Cell 27 (fresh retry): a refused second launch preserves the proved-exit reply and its pending clear",
+      !result.reply.ok && result.reply.code === "OPERATION_FAILED" && result.reply.outcome === undefined &&
+      result.reply.error?.includes(`could not clear ${name}'s refused wake reservation`) &&
+      result.clearAttempts === 2 && wakeStarts === 1 && record?.state === "asleep" &&
+      slot?.runtime?.id === references[2]?.id && retired && retired.runtime === undefined,
+      { ...result, wakeStarts, state: record?.state, slotRuntime: slot?.runtime, retryReference: references[2], stopped, retired });
+  } finally {
+    try {
+      await retireCustodyClearFixture(manager, name);
+      await Promise.all(references.map((ref) => runtime.reap(ref)));
+    } finally {
+      manager["runtimeFor"] = runtimeFor;
+      discardLaunchArtifacts(artifacts);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
 }
 
 async function checkCustodialHandleFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string): Promise<void> {
@@ -637,6 +691,7 @@ async function checkArtifactWatcherHandleFault(manager: Manager, peer: CotalEndp
 type WakeRefusalCase = {
   cell: string; name: string; cause: string; confirm?: string; invalidArtifact?: string;
   interruptUpdate?: boolean; refusePlacement?: boolean;
+  refuseFreshRetry?: boolean;
   references?: NonNullable<AgentHandle["reference"]>[];
 };
 
@@ -725,6 +780,7 @@ async function refuseWake(manager: Manager, workspace: string, holders: string, 
     connector.buildLaunch = function (opts) {
       const spec = buildLaunch.call(this, opts);
       if (opts.name !== test.name || opts.validateOnly) return spec;
+      if (test.refuseFreshRetry && opts.reopenSession !== undefined) return spec;
       artifacts = spec.artifacts;
       staged.push(...artifacts ?? []);
       if (test.refusePlacement) {
@@ -2133,9 +2189,9 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
   shutdownsChecked === EXPECTED_SHUTDOWNS && shutdownErrors.length === 0,
   { shutdownsChecked, expected: EXPECTED_SHUTDOWNS, errors: shutdownErrors.map(String) });
 
-// 55 baseline + 9 refusals/ambiguity (22) + 12 launch refusals (23–26) + 10 custody clears (27)
+// 55 baseline + 9 refusals/ambiguity (22) + 12 launch refusals (23–26) + 11 custody clears (27)
 // + 2 handle faults (28) + 4 wake faults (29) + 4 mixed artifact checks (30–31) + 1 shutdown.
-const EXPECTED_CHECKS = 97;
+const EXPECTED_CHECKS = 98;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
