@@ -883,83 +883,107 @@ try {
       const failSpawn = await mgr.startAgent({ name: "fail-start-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
       check("Cell 22a: fail-start-seat spawns on static mesh", failSpawn.ok, failSpawn);
       await until(() => peerA!.getRoster().find((p) => p.card.name === "fail-start-seat" && p.status === "idle"), 20_000);
+      const sleepingHandle = mgr["agents"].get("fail-start-seat")!.handle;
       const failSleep = await mgr.sleep("fail-start-seat");
       check("Cell 22b: fail-start-seat sleeps", failSleep?.ok === true, failSleep);
-      const realLoad = mgr["loadSeatRuntime"].bind(mgr);
-      const realSpawn = mgr["spawnCustodied"].bind(mgr);
-      let startAttempts = 0;
-      let failWakeLoads = false;
-      const PRE_SPAWN_CAUSE = "smoke: the runtime could not be loaded before the wake spawn";
+      const previousPresence = await until(() => peerA!.getRoster().find((p) => p.card.name === "fail-start-seat" && p.status === "asleep"), 10_000);
+      const realLoad = mgr["loadSeatRuntime"];
+      const realSpawn = mgr["spawnCustodied"];
+      let wakeStarts = 0;
+      let failWakeLoads = true;
+      const cause = "smoke: runtime could not be loaded";
       try {
-        // loadSeatRuntime runs inside the launch build, before spawnCustodied is called. Armed
-        // only for the one wake under test, so the seat's own earlier and later wakes still load.
-        mgr["loadSeatRuntime"] = async (kind) => {
-          if (failWakeLoads && kind === "pty") {
-            throw new Error(`${PRE_SPAWN_CAUSE}\nsecond line that must not reach the reply`);
-          }
-          return realLoad(kind);
+        // A runtime load can fail while building the launch, before calling spawnCustodied.
+        mgr["loadSeatRuntime"] = async function (kind) {
+          if (failWakeLoads && kind === "pty") throw new Error(`${cause}\nfor this wake`);
+          return realLoad.call(this, kind);
         };
-        failWakeLoads = true;
+        mgr["spawnCustodied"] = function (runtime, name, spec, cwd, custody) {
+          if (name === "fail-start-seat") wakeStarts++;
+          return realSpawn.call(this, runtime, name, spec, cwd, custody);
+        };
         const failedWake = await mgr.wake("fail-start-seat");
         const afterRecord = readSeatRecord(staticWs, staticSpace, "fail-start-seat");
-        const peerAsleep = await until(() => peerA!.getRoster().find((p) => p.card.name === "fail-start-seat" && p.status === "asleep"), 10_000);
-        const expected = "fail-start-seat's wake did not start: smoke: the runtime could not be loaded before the wake spawn second line that must not reach the reply. fail-start-seat is still asleep and can be woken again";
+        const peerAsleep = await until(() => previousPresence && peerA!.getRoster().find((p) =>
+          p.card.name === "fail-start-seat" && p.status === "asleep" && p.ts > previousPresence.ts), 10_000);
+        const expected = "fail-start-seat's wake did not start; fail-start-seat is still asleep and can be woken again: smoke: runtime could not be loaded for this wake";
         check("Cell 22c: a wake that fails before the spawn is invoked says so in one line, leaves the seat asleep, and starts no process",
           failedWake?.ok === false &&
           failedWake.code === "DEPENDENCY_UNAVAILABLE" &&
           failedWake.outcome === "not-executed" &&
           failedWake.error === expected &&
-          !failedWake.error.includes("\n") &&
           afterRecord?.state === "asleep" &&
-          Boolean(peerAsleep) &&
+          peerAsleep !== undefined &&
+          sleepingHandle.status() === "exited" &&
           !mgr["agents"].has("fail-start-seat") &&
-          startAttempts === 0,
-          { failedWake, state: afterRecord?.state, peer: peerAsleep?.status, startAttempts });
+          wakeStarts === 0,
+          { failedWake, state: afterRecord?.state, peer: peerAsleep?.status, wakeStarts });
         failWakeLoads = false;
         const retryWake = await mgr.wake("fail-start-seat");
         check("Cell 22d: a second wake succeeds after a failure proved to be before the spawn",
           retryWake?.ok === true &&
-          mgr["agents"].has("fail-start-seat") &&
-          readSeatRecord(staticWs, staticSpace, "fail-start-seat") === undefined,
+          mgr["agents"].get("fail-start-seat")?.handle.status() === "running" &&
+          readSeatRecord(staticWs, staticSpace, "fail-start-seat")?.state === "live" &&
+          wakeStarts === 1,
           { retryWake, record: readSeatRecord(staticWs, staticSpace, "fail-start-seat") });
-        const retryStop = await mgr.sleep("fail-start-seat");
+        const sleptAgain = await mgr.sleep("fail-start-seat");
+        failWakeLoads = true;
+        const beforeStop = await mgr.wake("fail-start-seat");
         const stopped = await mgr["opStop"]({ name: "fail-start-seat" }, "operator", true);
-        check("Cell 22e: stop succeeds on the seat that woke after the proved pre-spawn failure",
-          retryStop?.ok === true && stopped?.ok === true && !mgr["agents"].has("fail-start-seat") &&
+        check("Cell 22e: stop succeeds directly after a proved pre-spawn failure",
+          sleptAgain?.ok === true && beforeStop?.outcome === "not-executed" && wakeStarts === 1 &&
+          stopped?.ok === true && !mgr["agents"].has("fail-start-seat") &&
           readSeatRecord(staticWs, staticSpace, "fail-start-seat") === undefined,
-          { retryStop, stopped });
+          { sleptAgain, beforeStop, stopped, wakeStarts });
+      } finally {
+        mgr["loadSeatRuntime"] = realLoad;
+        mgr["spawnCustodied"] = realSpawn;
+      }
+    }
 
-        const again = await mgr.startAgent({ name: "ambiguous-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
-        check("Cell 22f: ambiguous-seat spawns for the start that may have a child", again.ok, again);
-        await until(() => peerA!.getRoster().find((p) => p.card.name === "ambiguous-seat" && p.status === "idle"), 20_000);
-        const againSleep = await mgr.sleep("ambiguous-seat");
-        check("Cell 22g: ambiguous-seat sleeps", againSleep?.ok === true, againSleep);
-        mgr["spawnCustodied"] = (runtime, name, spec, cwd, custody) => {
+    {
+      const spawned = await mgr.startAgent({ name: "ambiguous-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+      check("Cell 22f: ambiguous-seat spawns for the start that may have a child", spawned.ok, spawned);
+      await until(() => peerA!.getRoster().find((p) => p.card.name === "ambiguous-seat" && p.status === "idle"), 20_000);
+      const slept = await mgr.sleep("ambiguous-seat");
+      check("Cell 22g: ambiguous-seat sleeps", slept?.ok === true, slept);
+      const realSpawn = mgr["spawnCustodied"];
+      let wakeStarts = 0;
+      const hidden: AgentHandle[] = [];
+      try {
+        mgr["spawnCustodied"] = async function (runtime, name, spec, cwd, custody) {
           if (name === "ambiguous-seat") {
-            startAttempts++;
-            throw new Error("smoke: the start call threw and may have a child");
+            // Lose the first handle from the Manager's perspective; keep it only for cleanup.
+            if (++wakeStarts === 1) hidden.push(await realSpawn.call(this, runtime, name, spec, cwd, custody));
+            throw new Error("smoke: the start call lost the handle");
           }
-          return realSpawn(runtime, name, spec, cwd, custody);
+          return realSpawn.call(this, runtime, name, spec, cwd, custody);
         };
         const ambiguous = await mgr.wake("ambiguous-seat");
         const held = readSeatRecord(staticWs, staticSpace, "ambiguous-seat");
         check("Cell 22h: an ordinary error from the start call stays OPERATION_UNKNOWN and does not move the seat to asleep",
           ambiguous?.ok === false &&
           ambiguous.code === "OPERATION_UNKNOWN" &&
-          startAttempts === 1 &&
+          wakeStarts === 1 &&
+          hidden[0]?.status() === "running" &&
           held?.state === "waking" &&
           !mgr["agents"].has("ambiguous-seat"),
-          { ambiguous, state: held?.state, startAttempts });
+          { ambiguous, state: held?.state, wakeStarts, hiddenStatus: hidden[0]?.status() });
         const second = await mgr.wake("ambiguous-seat");
-        check("Cell 22i: a second wake after an ambiguous start does not start a second process",
+        const stop = await mgr["opStop"]({ name: "ambiguous-seat" }, "operator", true);
+        check("Cell 22i: wake and stop refuse after an ambiguous start and do not attempt a second process",
           second?.ok === false &&
           second.code === "OPERATION_UNKNOWN" &&
-          startAttempts === 1 &&
+          stop?.ok === false && stop.code === "OPERATION_UNKNOWN" &&
+          wakeStarts === 1 &&
           readSeatRecord(staticWs, staticSpace, "ambiguous-seat")?.state === "waking",
-          { second, startAttempts, state: readSeatRecord(staticWs, staticSpace, "ambiguous-seat")?.state });
+          { second, stop, wakeStarts, state: readSeatRecord(staticWs, staticSpace, "ambiguous-seat")?.state });
       } finally {
-        mgr["loadSeatRuntime"] = realLoad;
         mgr["spawnCustodied"] = realSpawn;
+        for (const handle of hidden) {
+          handle.stop({ graceful: false });
+          await handle.waitForExit!();
+        }
       }
     }
 
