@@ -2461,7 +2461,7 @@ const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.CO
 ${retainHostedRepro ? `const evidence = ${JSON.stringify(join(root, "seat-processes.log"))};
 if (process.env.COTAL_NAME === 'retained_upgrade_seat') {
   appendFileSync(evidence, 'start ' + process.pid + '\\n');
-  ep.on('transport', state => { if (!state.connected) appendFileSync(evidence, 'disconnect ' + process.pid + '\\n'); });
+  ep.on('transport', state => { if (!state.connected) appendFileSync(evidence, 'disconnect ' + process.pid + '\\n' + 'at ' + Date.now() + '\\n'); });
 }
 ep.on('message', (message, delivery) => {
   const text = partsToText(message.parts);
@@ -6576,7 +6576,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
                assert.equal(after.pid, before.pid, "the connection owner must keep its PID");
                const workerAfter = (await fixtureWorkers()).find(row => row.unit !== workerBefore!.unit);
                assert.ok(workerAfter && workerAfter.pid !== workerBefore!.pid, "B must be a new systemd worker process");
-               console.log("RH worker activation", JSON.stringify({ before: { ...workerBefore, version: before.version }, after: { ...workerAfter, version: after.version }, owner: after.pid }));
+                console.log("RH worker activation", JSON.stringify({ before: { ...workerBefore, version: before.version }, after: { ...workerAfter, version: after.version }, owner: after.pid, observedAt: Date.now() }));
              }
              else assert.notEqual(after.pid, before.pid, "the service must have switched daemon processes");
             assert.equal(bridge?.ok, true, JSON.stringify(frames));
