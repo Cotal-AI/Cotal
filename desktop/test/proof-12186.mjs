@@ -57,6 +57,8 @@ try {
       assert.ok(result.millis >= 125_000);
     } else {
       assert.equal(result.held, 0);
+      assert.equal(result.view.phase, 'download-failed');
+      assert.equal(result.view.reason, mode === 'tampered' ? 'The downloaded update could not be verified.' : 'The download was interrupted.');
       if (mode === 'stall') assert.ok(result.millis >= 29_000 && result.millis < 34_000);
     }
   }

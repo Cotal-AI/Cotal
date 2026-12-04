@@ -33,7 +33,7 @@ jobs:
           cp /usr/bin/true "desktop/src-tauri/binaries/cotal-node-$(rustc -vV | sed -n 's/^host: //p')"
           cargo build --locked --manifest-path desktop/src-tauri/Cargo.toml --features updater-e2e
       - name: Run loopback proof
-        run: node desktop/test/proof-12186.mjs
+        run: node desktop/test/proof-12186.mjs green
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
