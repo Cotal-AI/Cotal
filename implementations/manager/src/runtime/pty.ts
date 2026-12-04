@@ -1,7 +1,7 @@
 import * as pty from "@lydell/node-pty";
 import Headless from "@xterm/headless";
 import { SerializeAddon } from "@xterm/addon-serialize";
-import { SpawnRefused, type AgentHandle, type AttachSession, type LaunchSpec, type Runtime, type RuntimeReference } from "@cotal-ai/core";
+import { rejectionText, SpawnRefused, type AgentHandle, type AttachSession, type LaunchSpec, type Runtime, type RuntimeReference } from "@cotal-ai/core";
 import {
   ConnectorDiagnosticReader,
   DEFAULT_COLS,
@@ -34,18 +34,19 @@ export class LegacyPtyRuntime implements Runtime {
     // adapt — a `.cmd`/`.bat` shim runs through cmd.exe with a pre-escaped command line. Resolve
     // against `spec.env` (the env we actually launch with), not the manager's, so executable
     // selection stays inside the launch env's isolation.
-    const { command, args } = preparePtyLaunch(spec.command, spec.args, spec.env ?? {});
     // Honor LaunchSpec.confirm literally: match the connector-owned text in normalized early output,
     // press Enter exactly once when it appears, and fail loud if the declared gate never materializes.
     // Built before the child exists, so a prompt that cannot match is a refusal.
     let confirmGate: StartupConfirmGate | undefined;
+    let launch: ReturnType<typeof preparePtyLaunch>;
     try {
+      launch = preparePtyLaunch(spec.command, spec.args, spec.env ?? {});
       if ((spec.confirmBefore?.length || spec.confirmReady?.length || spec.confirmBlockers?.length) && spec.confirm === undefined) throw new Error("startup choices require a final confirmation prompt");
       confirmGate = spec.confirm === undefined ? undefined : new StartupConfirmGate(spec.confirm, spec.confirmBefore, spec.confirmReady, spec.confirmBlockers, spec.confirmNotice);
     } catch (err) {
-      throw new SpawnRefused((err as Error).message);
+      throw new SpawnRefused(rejectionText(err));
     }
-    const proc = pty.spawn(command, args, {
+    const proc = pty.spawn(launch.command, launch.args, {
       name: "xterm-256color",
       cols: DEFAULT_COLS,
       rows: DEFAULT_ROWS,

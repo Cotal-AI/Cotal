@@ -323,7 +323,7 @@ export async function relaunchSleepingSeat(
   record: AsleepSeatRecord,
   sessionFile: string | undefined,
   wokeAt: number,
-): Promise<{ ok: true; sessionId: string; conversation: "same" | "fresh"; lifecycleUid: string } | { ok: false; error: string; code?: string }> {
+): Promise<{ ok: true; sessionId: string; conversation: "same" | "fresh"; lifecycleUid: string } | { ok: false; error: string; code?: string; outcome?: ControlReply["outcome"] }> {
   const sleepInfo = record.sleep;
   const origSource = record.agent.launch.source;
   let conversation: "same" | "fresh" = "same";
@@ -370,7 +370,7 @@ export async function relaunchSleepingSeat(
       if (reply.code !== "OPERATION_UNKNOWN" && conversation === "same" && persisted && disappeared && !deps.m["agents"].has(record.agent.name)) {
         return relaunchSleepingSeat(deps, record, sessionFile, wokeAt);
       }
-      return { ok: false, code: reply.code, error: reply.error ?? `could not wake ${record.agent.name}` };
+      return { ok: false, code: reply.code, outcome: reply.outcome, error: reply.error ?? `could not wake ${record.agent.name}` };
     }
     const managed = deps.m["agents"].get(record.agent.name)!;
     managed.launch.source = structuredClone(origSource);
@@ -495,7 +495,7 @@ async function spawnWokenProcess(
     handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody);
   } catch (error) {
     if (error instanceof SpawnRefused) return { ok: false, error: error.message };
-    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${wakeEntry.name}'s wake process did not start: ${rejectionText(error)}` };
+    return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: `could not confirm ${wakeEntry.name}'s wake process did not start: ${rejectionText(error)}; custody was kept and asleep presence was not published` };
   }
   const idObj = record.agent.identity;
   const managed: ManagedAgent = {
@@ -584,6 +584,6 @@ async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, deta
     deps.m["agents"].delete(managed.name);
     return { ok: false, code: "OPERATION_FAILED", error: `${detail}; it was stopped and stays asleep` };
   } catch (error) {
-    return { ok: false, code: "OPERATION_UNKNOWN", error: `${detail}; custody was kept because exit was not confirmed (${rejectionText(error)})` };
+    return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: `${detail}; custody was kept because exit was not confirmed (${rejectionText(error)})` };
   }
 }

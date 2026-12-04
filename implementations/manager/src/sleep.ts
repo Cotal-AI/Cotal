@@ -638,7 +638,7 @@ export class ManagerSleep {
     if (!relaunched.ok) {
       const code = relaunched.code ?? "DEPENDENCY_UNAVAILABLE";
       if (!this.m["agents"].has(name) && code !== "OPERATION_UNKNOWN") return this.refuseWakeWithKeeper(entry, code, relaunched.error);
-      return { ok: false, code, error: relaunched.error };
+      return { ok: false, code, outcome: relaunched.outcome, error: relaunched.error };
     }
     const managed = this.m["agents"].get(name)!;
     try {
@@ -675,8 +675,9 @@ export class ManagerSleep {
     const result = entry.keeper
       ? await entry.keeper.closeAndFence({ deleteKey })
       : await fencePresenceKeepers(deps, entry.record.sleep.keepers ?? []);
-    entry.keeper = undefined;
+    // The closed keeper still owns any minted entries whose record write failed.
     deps.persistKeepers(result.ok ? [] : result.remaining);
+    entry.keeper = undefined;
     return result;
   }
 

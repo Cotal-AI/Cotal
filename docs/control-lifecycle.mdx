@@ -368,5 +368,8 @@ retiring, or handing off the alias, the Manager and authority need expiry eviden
 revocation and eviction for the keeper credentials that could still write the key.
 If the fence cannot be verified during wake, the Manager leaves the seat asleep and restores
 its presence without launching a process. It reports separately if presence cannot be restored.
+If the runtime proves a launch refusal occurred before starting a process, the Manager also
+restores asleep presence. If a launch might have started a process, the Manager keeps custody
+and reports an unknown outcome without publishing an asleep heartbeat.
 An aborted sleep reports an unknown outcome if the Manager cannot confirm that delivery resumed
 or that the staged keeper was fenced. The Manager retains the seat record in that case.

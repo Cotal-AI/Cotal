@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import {
-  copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, principalKey, rejectionText,
+  copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, identityFromCreds, inspectCredHealth, principalKey, rejectionText, SpawnRefused,
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSeat } from "@cotal-ai/workspace";
@@ -108,8 +108,22 @@ export class SeatCustody {
    *  own id instead would leave every durable record addressing a seat that does not exist, so the
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
   async spawnCustodied(runtime: Runtime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false): Promise<AgentHandle> {
-    const holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
-    const handle = runtime.spawn(name, spec, cwd, reserved);
+    let holder: Awaited<ReturnType<typeof retainConnectorSeat>>;
+    try {
+      holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
+    } catch (error) {
+      try { discardLaunchArtifacts(spec.artifacts); } catch (cleanupError) {
+        console.error(`! ${name}: could not remove refused launch files: ${rejectionText(cleanupError)}`);
+      }
+      throw new SpawnRefused(rejectionText(error));
+    }
+    let handle: AgentHandle;
+    try {
+      handle = runtime.spawn(name, spec, cwd, reserved);
+    } catch (error) {
+      if (error instanceof SpawnRefused) holder.ended();
+      throw error;
+    }
     this.deps.watchConnectorHolder(handle, holder);
     if (reserved === undefined) return handle;
     const got = handle.reference;

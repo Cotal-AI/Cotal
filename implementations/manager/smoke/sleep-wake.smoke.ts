@@ -39,7 +39,7 @@ import assert from "node:assert/strict";
 import { spawn as spawnProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { createRequire } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -382,6 +382,55 @@ async function checkPrepareRollback(
   }
 }
 
+async function checkKeeperRecordWriteFailure(
+  mgr: Manager, peer: CotalEndpoint, provider: LocalPiProvider, workspaceRoot: string, space: string,
+  setEviction: (allowed: boolean) => void,
+): Promise<void> {
+  const name = "keeper-record-seat";
+  writePersona(workspaceRoot, name);
+  assert.ok((await mgr.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false })).ok);
+  const original = mgr["agents"].get(name)!;
+  const recordPath = seatRecordPath(workspaceRoot, space, name);
+  const ready = await until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "idle"));
+  assert.ok(ready);
+  const message = "DM_AFTER_FAILED_KEEPER_RECORD_WRITE";
+  await sendPeerDm(peer, name, "Warm up the rollback fixture");
+  assert.ok(await until(() => provider.turns.some((turn) => turn.lastUserText.includes("Warm up the rollback fixture"))));
+  assert.ok(await until(() => provider.inFlightRequests === 0 && peer.getRoster().some((row) => row.card.name === name && row.status === "idle")));
+
+  const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+  const rename = fs.renameSync;
+  let writeFailed = false;
+  fs.renameSync = (src, dest) => {
+    if (dest === recordPath && JSON.parse(readFileSync(src, "utf8")).sleep?.keepers?.length) {
+      writeFailed = true;
+      throw new Error("simulated keeper record write failure");
+    }
+    rename(src, dest);
+  };
+  syncBuiltinESMExports();
+  setEviction(false);
+  try {
+    const result = await mgr.sleep(name);
+    await peer.unicastAttributed(ready.card.id, message);
+    const delivered = await until(() => provider.turns.some((turn) => turn.lastUserText.includes(message)), 12_000);
+    const heldRecord = readSeatRecord(workspaceRoot, space, name);
+    check("A keeper-record write and eviction failure retains custody even when the process resumes delivery",
+      writeFailed && !result.ok && result.outcome === "unknown" && result.error?.includes("simulated keeper record write failure") &&
+        delivered && mgr["agents"].get(name) === original && heldRecord?.state === "waking", { result, delivered: Boolean(delivered) });
+    const retry = await mgr.wake(name);
+    check("Wake retries fencing an unfenced keeper even when its record write failed",
+      !retry.ok && retry.outcome === "unknown" && retry.error?.includes("simulated keeper record write failure"), retry);
+  } finally {
+    setEviction(true);
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+  }
+  const recovered = await mgr.wake(name);
+  check("After keeper-record writes and eviction recover, wake clears the hold on the original process",
+    recovered.ok && mgr["agents"].get(name) === original && !mgr["sleepComponent"].hasAsleep(name), recovered);
+}
+
 async function wakeCrashHost(): Promise<void> {
   const [workspaceRoot, space, servers, custodyRoot] = process.argv.slice(2);
   const manager = new Manager({ workspaceRoot: workspaceRoot!, space: space!, servers, runtime: "pty" });
@@ -636,6 +685,20 @@ try {
       afterRefusal.every((row) => row?.status === "asleep" && row.lifecycleUid === initialUid),
       afterRefusal.map((row) => row?.status ?? "absent"));
     allowEviction = true;
+
+    const spawnWoken = mgr["spawnCustodied"].bind(mgr);
+    mgr["spawnCustodied"] = (runtime, name, spec, cwd, custody) =>
+      spawnWoken(runtime, name, { ...spec, confirm: undefined, confirmBefore: [{ prompt: "must not launch", key: "Enter" }] }, cwd, custody);
+    try {
+      const refused = await mgr.wake("sleeper-a");
+      await wait(8_000);
+      const row = peerA.getRoster().find((peer) => peer.card.name === "sleeper-a");
+      check("A proved pre-launch refusal restores the sleeper's heartbeat after fencing",
+        !refused.ok && refused.error?.includes("startup choices require a final confirmation prompt") &&
+          row?.status === "asleep" && row.lifecycleUid === initialUid && !mgr["agents"].has("sleeper-a"), refused);
+    } finally {
+      mgr["spawnCustodied"] = spawnWoken;
+    }
 
     const turnsBeforeWake = provider.turns.length;
     const wake1 = await mgr.wake("sleeper-a");
@@ -970,6 +1033,7 @@ try {
       { sleepThenDespawn, keptUntilExit, terminalReply, despawnRetired, stopCalls });
 
     await checkPrepareRollback(mgr, peerA, provider, staticWs, staticSpace, join(scratch, "rollback.sock"), (allowed) => { allowEviction = allowed; });
+    await checkKeeperRecordWriteFailure(mgr, peerA, provider, staticWs, staticSpace, (allowed) => { allowEviction = allowed; });
 
     // --- Cell 5 & Cell 20: Sleep, stop Manager (and expire static seat credential for expired-cred-seat), restart Manager, wake both ---
     const expSpawn = await mgr.startAgent({ name: "expired-cred-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
@@ -1075,7 +1139,7 @@ try {
       const sameLifecycle = rebootRecord?.agent.identity.lifecycleUid === (crashSpawn.data as { lifecycleUid?: string })?.lifecycleUid;
       const retry = await mgr.wake("crash-seat");
       const despawn = await mgr["opStop"]({ name: "crash-seat" }, "operator", true);
-      check("Blocker P0: crash after placement before proof, reboot preserves single-writer custody",
+    check("Blocker P0: crash after placement before proof, reboot preserves single-writer custody",
         transitionRecorded && sameLifecycle && !liveSlot && keeperCount === 0 && originalProcess === 1 &&
           !retry.ok && retry.code === "OPERATION_UNKNOWN" && !despawn.ok && despawn.code === "OPERATION_UNKNOWN",
         { transitionRecorded, sameLifecycle, liveSlot, keeperCount, originalProcess, retry, despawn });
@@ -1086,6 +1150,46 @@ try {
       rmSync(crashCustodyRoot, { recursive: true, force: true });
     }
     await mgr["opStop"]({ name: "crash-seat" }, "operator", true);
+
+    const ambiguousName = "ambiguous-wake-seat";
+    writePersona(staticWs, ambiguousName);
+    const spawned = await mgr.startAgent({ name: ambiguousName, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+    assert.ok(spawned.ok, JSON.stringify(spawned));
+    const slept = await mgr.sleep(ambiguousName);
+    assert.ok(slept.ok, JSON.stringify(slept));
+    const spawnWokenAfterCrash = mgr["spawnCustodied"].bind(mgr);
+    let unconfirmedHandle: AgentHandle | undefined;
+    const awaitReadiness = mgr["awaitReadiness"].bind(mgr);
+    mgr["awaitReadiness"] = async (agent, ...args) => {
+      if (agent.name !== ambiguousName) return awaitReadiness(agent, ...args);
+      throw new Error("simulated unclassified wake launch failure");
+    };
+    const awaitHandleExit = mgr["awaitHandleExit"].bind(mgr);
+    mgr["awaitHandleExit"] = async (handle) => {
+      if (handle !== unconfirmedHandle) return awaitHandleExit(handle);
+      throw new Error("simulated missing exit proof");
+    };
+    mgr["spawnCustodied"] = async (...args) => {
+      const handle = await spawnWokenAfterCrash(...args);
+      if (args[1] === ambiguousName) unconfirmedHandle = handle;
+      return handle;
+    };
+    try {
+      const unknown = await mgr.wake(ambiguousName);
+      const retry = await mgr.wake(ambiguousName);
+      const record = readSeatRecord(staticWs, staticSpace, ambiguousName);
+      const entry = mgr["sleepComponent"].asleepEntry(ambiguousName);
+      check("A failed wake without exit proof keeps custody without starting a competing presence keeper",
+        !unknown.ok && unknown.code === "OPERATION_UNKNOWN" && unknown.outcome === "unknown" &&
+          unknown.error?.includes("simulated unclassified wake launch failure") && !retry.ok && retry.code === "OPERATION_UNKNOWN" &&
+          record?.state === "waking" && entry !== undefined && entry.keeper === undefined,
+        { unknown, retry, state: record?.state });
+    } finally {
+      mgr["spawnCustodied"] = spawnWokenAfterCrash;
+      mgr["awaitReadiness"] = awaitReadiness;
+      mgr["awaitHandleExit"] = awaitHandleExit;
+      if (unconfirmedHandle) await awaitHandleExit(unconfirmedHandle);
+    }
   } finally {
     await provEp?.stop().catch(() => {});
     await peerA?.stop().catch(() => {});
@@ -1459,7 +1563,7 @@ try {
   if (prevCotalHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevCotalHome;
 }
 
-const EXPECTED_CHECKS = 59;
+const EXPECTED_CHECKS = 64;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
