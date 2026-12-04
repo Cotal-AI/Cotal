@@ -4693,26 +4693,21 @@ process.stdin.once('data', () => {
           const seat = "deferred_activation_seat";
           const request = (command: "start" | "stop" | "managerStatus", body?: Record<string, unknown>) =>
             askManager(caller, ON, target.server, command, body, target.auth, "owner", 40_000, { instanceId: manager.instanceId });
-          const runInstalled = async (extraEnv: NodeJS.ProcessEnv, args: string[], onStdout?: (text: string) => void) => {
-            const proc = spawn(join(globalPrefix, "bin", "cotal"), args, { cwd: root, env: { ...env, ...extraEnv, npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 360_000, killSignal: "SIGKILL" });
+          const installed = async (...args: string[]) => {
+            const proc = spawn(join(globalPrefix, "bin", "cotal"), args, { cwd: root, env: { ...env, npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 360_000, killSignal: "SIGKILL" });
             let text = "";
-            let stdout = "";
-            proc.stdout.on("data", b => { const chunk = String(b); text += chunk; stdout += chunk; onStdout?.(stdout); });
+            proc.stdout.on("data", b => { text += String(b); });
             proc.stderr.on("data", b => { text += String(b); });
             const code = await new Promise<number | null>((resolve, reject) => { proc.once("error", reject); proc.once("close", resolve); });
             console.log("DEFERRED_ACTIVATION command", JSON.stringify({ args, code, text }));
             return { code, text };
           };
-          const installedWithEnv = (extraEnv: NodeJS.ProcessEnv, ...args: string[]) => runInstalled(extraEnv, args);
-          const installed = (...args: string[]) => installedWithEnv({}, ...args);
           const daemon = async () => {
             const observed = await cli("status");
             assert.equal(observed.code, 0, observed.err);
             return observed.doc.result;
           };
-          const currentPackages = "No newer CLI version; installed package closure is current. No connector reconciliation was run.";
-          const hint = /run `(?:pnpm )?cotal update --self --stop-agents` to activate/;
-          const legacyWait = "The background service will switch to the new version after the running agents finish.";
+          const { waitForLegacySeats } = await import("../daemon/update-watcher-admission.js");
           const start = () => request("start", { name: seat, agent: "daemon-smoke", events: false, persona: { prompt: "Owned activation regression, no model.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
           const started = await start();
           assert.ok(started.ok, started.error);
@@ -4720,234 +4715,113 @@ process.stdin.once('data', () => {
             const before = await daemon();
             assert.equal(before.version, "0.151.2");
             assert.equal(before.generation, undefined);
-            const initial = await installed("update", "--self");
-            assert.equal(initial.code, 0, initial.text);
-            assert.ok(hint.test(initial.text) || initial.text.includes(legacyWait), initial.text);
-            assert.match(initial.text, /cotal-ai@0\.151\.3 in use and reconciled/);
-            const activationRecord = readdirSync(home).find(name => /^update-activation-[a-f\d]{64}\.json$/.test(name));
-            assert.ok(activationRecord, "staged update must leave an activation record");
-            const record = join(home, activationRecord);
-            const validRecord = readFileSync(record, "utf8");
-            if (workflowActivationRepro) {
-              const withoutRecord = process.argv.includes("--workflow-activation-without-record");
-              if (withoutRecord) {
-                const stopped = await request("stop", { name: seat });
-                assert.ok(stopped.ok, stopped.error);
-              }
-              const file = join(root, "activation.cotal.js");
-              writeFileSync(file, 'await checkpoint("release", "Continue the workflow?", { timeout: "3m" });');
-              const run = async (...args: string[]) => {
-                const reply = await installed("run", ...args, "--space", ON, "--json");
-                assert.equal(reply.code, 0, reply.text);
-                return JSON.parse(reply.text.split(/\r?\n/).find(line => line.startsWith("{"))!).result;
-              };
-              let runId: string;
-              if (!withoutRecord) {
-                const launcher = `'${join(globalPrefix, "bin", "cotal").replaceAll("'", "'\\''")}'`;
-                const terminal = spawn("script", ["-qefc", `${launcher} update --self`, "/dev/null"], { cwd: root, env: { ...env, TERM: "xterm", npm_config_prefix: globalPrefix }, stdio: ["pipe", "pipe", "pipe"], timeout: 90_000 });
-                const prompt = "Stop these agents and continue the update? [y/N]";
-                let text = "", prompted = false;
-                const closed = new Promise<number | null>((resolve, reject) => { terminal.once("error", reject); terminal.once("close", resolve); });
+            const record = join(home, `update-activation-${createHash("sha256").update(cliEntry).digest("hex")}.json`);
+            if (!workflowActivationRepro) {
+              const initial = await installed("update", "--self");
+              assert.equal(initial.code, 0, initial.text);
+              assert.ok(initial.text.includes(waitForLegacySeats), initial.text);
+              assert.match(initial.text, /cotal-ai@0\.151\.3 in use and reconciled/);
+              assert.ok(!existsSync(record), "the legacy occupancy deferral belongs to the service watcher");
+              const waiting = await daemon();
+              const occupied = await request("managerStatus");
+              assert.equal(waiting.pid, before.pid);
+              assert.equal(waiting.version, "0.151.2");
+              assert.ok(occupied.ok && (occupied.data as any).stopImpact?.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid));
+              check("Publication leaves the old service and the same occupied seat running", true);
+              if (deferredActivationEmpty) {
+                const held = await ask(paths.socket, { op: "managers-prepare-restart", holdWorkflowsOnly: true });
+                assert.equal(held.ok, true, JSON.stringify(held));
                 try {
-                  await Promise.race([closed.then(code => { throw new Error(`update exited ${code} before asking about the seat: ${text}`); }), new Promise<void>(resolve => {
-                    terminal.stdout.on("data", chunk => { text += String(chunk); if (!prompted && text.includes(prompt)) { prompted = true; resolve(); } });
-                    terminal.stderr.on("data", chunk => { text += String(chunk); });
-                  })]);
-                  ({ runId } = (await run("start", "--file", file)).result);
-                  terminal.stdin.write("y\n");
-                  assert.equal(await closed, 0, text);
-                  assert.ok(text.includes(`workflow run ${runId} in space ${ON}`), text);
-                } finally { terminal.stdin.end(); if (terminal.exitCode === null && terminal.signalCode === null) terminal.kill(); await closed.catch(() => {}); }
-                check("a workflow started at the consent prompt prevents the approved stop", (await daemon()).agents?.some((row: any) => row.space === ON && row.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid)) === true);
-              } else ({ runId } = (await run("start", "--file", file)).result);
-              const show = async (): Promise<RunStatusView> => (await run("show", runId)).view;
-              const awaitRun = async (reached: (view: RunStatusView) => boolean) => {
-                const deadline = Date.now() + 15_000;
-                for (;;) {
-                  const view = await show();
-                  if (reached(view)) return view;
-                  assert.ok(Date.now() < deadline, JSON.stringify(view));
-                  await sleep(200);
+                  assert.ok((await request("stop", { name: seat })).ok, "the workflow hold must not fence agent controls");
+                } finally {
+                  const released = await ask(paths.socket, { op: "managers-abort-restart" });
+                  assert.equal(released.ok, true, JSON.stringify(released));
                 }
-              };
-              const open = (view: RunStatusView) => view.journal.some(row => row.kind === "step" && row.state === "pending" && row.asks === "Continue the workflow?");
-              const active = await awaitRun(open);
-              assert.equal(active.status?.state, "running");
-              const during = await daemon();
-              const waitLine = (text: string) => text.split(/\r?\n/).map(line => line.trim()).find(line => line.startsWith("The new Cotal version is waiting for "));
-              let reason: string | undefined;
-              for (const flags of [["--self", "--stop-agents"], ["--self"], []]) {
-                const retry = await installed("update", ...flags);
-                const after = await daemon();
-                const observed = await show();
-                assert.equal(retry.code, 0, retry.text);
-                const line = waitLine(retry.text);
-                assert(line?.includes(`workflow run ${runId} in space ${ON}`) && line.includes("can take days"), retry.text);
-                reason ??= line;
-                assert.equal(line, reason);
-                assert.equal(after.pid, during.pid);
-                assert.equal(after.managers?.[0]?.pid, during.managers?.[0]?.pid);
-                assert.deepEqual(observed.journal, active.journal);
-                assert.equal(observed.status?.epoch, active.status?.epoch);
-                if (!withoutRecord) assert(after.agents?.some((row: any) => row.space === ON && row.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid)));
+                check("The workflow hold allows the last agent to stop", true);
+              } else {
+                assert.ok((await request("stop", { name: seat })).ok);
               }
-              check("updates return without changing the Manager, the workflow journal or any consented seat", true);
-              if (withoutRecord) rmSync(record);
-              else assert.equal(JSON.parse(readFileSync(record, "utf8")).reason, reason);
-              const deadline = Date.now() + 30_000;
-              for (;;) {
-                const watching = await daemon();
-                assert.equal(watching.pid, during.pid);
-                if (watching.generation?.waiting === reason) break;
-                assert.ok(Date.now() < deadline, JSON.stringify(watching.generation));
-                await sleep(250);
-              }
-              const status = await installed("status", "--space", ON, "--json");
-              assert.equal(status.code, 0, status.text);
-              const report = JSON.parse(status.text.split(/\r?\n/).find(line => line.startsWith("{"))!);
-              assert(report.result.hints.includes(reason));
-              check("the generation watcher and status carry the same live reason as update", true);
-              if (!withoutRecord) assert.ok((await request("stop", { name: seat })).ok);
-              await run("answer", runId, "/checkpoint:release#0");
-              const activationDeadline = Date.now() + 45_000;
+              const deadline = Date.now() + 60_000;
               for (;;) {
                 const ready = await daemon().catch(() => undefined);
-                if (ready?.version === "0.151.3" && ready.pid !== during.pid && !ready.generation && !existsSync(record) && ready.managers?.some((manager: any) => manager.space === ON && manager.state === "answering")) break;
-                assert.ok(Date.now() < activationDeadline, JSON.stringify(ready));
+                if (ready?.version === "0.151.3" && ready.pid !== before.pid && !ready.generation && !existsSync(record)) break;
+                assert.ok(Date.now() < deadline, JSON.stringify(ready));
                 await sleep(250);
               }
-              const completed = await awaitRun(view => view.status?.state === "completed");
-              assert.equal(completed.status?.epoch, active.status?.epoch);
-              check("the service activates the release and clears the reason without another update command", true);
+              check("The watcher activates the published version after the last seat stops", true);
               return;
             }
-            if (deferredActivationEmpty) {
-              const quotedEntry = `'${join(globalPrefix, "bin", "cotal").replaceAll("'", "'\\''")}'`;
-              const terminal = spawn("script", ["-qefc", `${quotedEntry} update --self`, "/dev/null"], { cwd: root, env: { ...env, TERM: "xterm", npm_config_prefix: globalPrefix }, stdio: ["pipe", "pipe", "pipe"], timeout: 90_000 });
-              const prompt = "Stop these agents and continue the update? [y/N]";
-              let terminalText = "", answered = false;
-              terminal.stdout.on("data", chunk => {
-                terminalText += String(chunk);
-                if (!answered && terminalText.includes(prompt)) { answered = true; terminal.stdin.write("n\n"); }
-              });
-              terminal.stderr.on("data", chunk => { terminalText += String(chunk); });
-              const terminalCode = await new Promise<number | null>((resolve, reject) => { terminal.once("error", reject); terminal.once("close", resolve); });
-              const afterDecline = await daemon();
-              check("A terminal retry asks once and preserves the same seat when declined", terminalCode === 0 && answered && terminalText.split(prompt).length === 2 && terminalText.includes(seat) && hint.test(terminalText) && afterDecline.pid === before.pid && afterDecline.agents?.some((row: any) => row.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid)), { terminalCode, terminalText, afterDecline });
-              writeFileSync(record, "{");
-              try {
-                const damaged = await installed("update", "--self", "--stop-agents");
-                const same = await daemon();
-                check("Unreadable activation record preserves the running daemon and seat", damaged.code === 0 && damaged.text.includes("the deferred activation record could not be read") && readFileSync(record, "utf8") === "{" && same.pid === before.pid && same.agents?.some((row: any) => row.agents?.some((agent: any) => agent.name === seat)), { damaged, same });
-              } finally { writeFileSync(record, validRecord); }
-              const receipt = unitReceiptFile(paths);
-              renameSync(receipt, `${receipt}.saved`);
-              try {
-                const unrecorded = await installed("update", "--self", "--stop-agents");
-                const same = await daemon();
-                check("Pending activation leaves a daemon without a recorded service running", unrecorded.code === 0 && unrecorded.text.includes("has no recorded service") && readFileSync(record, "utf8") === validRecord && same.pid === before.pid && same.agents?.some((row: any) => row.agents?.some((agent: any) => agent.name === seat)), { unrecorded, same });
-              } finally { renameSync(`${receipt}.saved`, receipt); }
-            }
-            const lockWaitLine = "Waiting for another updater to release npm's global root";
-            let sawHeldWaitLine = false;
-            const retry = await (async () => {
-              if (!deferredActivationEmpty) return installed("update", "--self");
-              const release = claimGlobalNpmUpdateLock(join(globalPrefix, "lib", "node_modules"));
-              let notify!: () => void;
-              const announced = new Promise<void>(resolve => { notify = resolve; });
-              const running = runInstalled({}, ["update", "--self"], text => {
-                if (text.split(/\r?\n/).includes(lockWaitLine)) notify();
-              });
-              let timer: ReturnType<typeof setTimeout> | undefined;
-              try {
-                sawHeldWaitLine = await Promise.race([
-                  announced.then(() => true), running.then(() => false),
-                  new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 20_000); }),
-                ]);
-              } finally { clearTimeout(timer); release(); }
-              return running;
-            })();
-            if (deferredActivationEmpty) check("A contended activation retry prints one npm lock wait line before release and still exits successfully", sawHeldWaitLine && retry.code === 0 && retry.text.split(/\r?\n/).filter(line => line === lockWaitLine).length === 1, { sawHeldWaitLine, retry });
-            const pending = await daemon();
-            const occupied = await request("managerStatus");
-            check("Current self-update without consent keeps activation pending and preserves the same seat", retry.code === 0 && retry.text.includes(currentPackages) && retry.text.includes("activation is still waiting") && hint.test(retry.text) && pending.pid === before.pid && pending.version === "0.151.2" && pending.generation?.installed === "0.151.3" && pending.generation?.running === "0.151.2" && hint.test(pending.generation.waiting) && occupied.ok && (occupied.data as any).stopImpact?.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid), { retry, pending, occupied });
-            if (deferredActivationEmpty) {
-              const file = join(root, "consent-hold.cotal.js");
-              writeFileSync(file, 'log("not during a workflow admission hold");');
-              const held = await ask(paths.socket, { op: "managers-prepare-restart", holdWorkflowsOnly: true });
-              assert.equal(held.ok, true, JSON.stringify(held));
-              try {
-                const launch = await installed("run", "start", "--file", file, "--space", ON, "--json");
-                assert.notEqual(launch.code, 0, launch.text);
-                assert.match(launch.text, /Manager is preserving its generation/);
-                assert.ok((await request("stop", { name: seat })).ok, "the workflow hold must not fence agent controls");
-              } finally {
-                const released = await ask(paths.socket, { op: "managers-abort-restart" });
-                assert.equal(released.ok, true, JSON.stringify(released));
+            const withoutRecord = process.argv.includes("--workflow-activation-without-record");
+            const file = join(root, "activation.cotal.js");
+            writeFileSync(file, 'await checkpoint("release", "Continue the workflow?", { timeout: "3m" });');
+            const run = async (...args: string[]) => {
+              const reply = await installed("run", ...args, "--space", ON, "--json");
+              assert.equal(reply.code, 0, reply.text);
+              return JSON.parse(reply.text.split(/\r?\n/).find(line => line.startsWith("{"))!).result;
+            };
+            const { runId } = (await run("start", "--file", file)).result;
+            const show = async (): Promise<RunStatusView> => (await run("show", runId)).view;
+            const awaitRun = async (reached: (view: RunStatusView) => boolean) => {
+              const deadline = Date.now() + 15_000;
+              for (;;) {
+                const view = await show();
+                if (reached(view)) return view;
+                assert.ok(Date.now() < deadline, JSON.stringify(view));
+                await sleep(200);
               }
-              const launch = await installed("run", "start", "--file", file, "--space", ON, "--json");
-              assert.equal(launch.code, 0, launch.text);
-              const runId = JSON.parse(launch.text.split(/\r?\n/).find(line => line.startsWith("{"))!).result.result.runId;
-              const show = await installed("run", "show", runId, "--space", ON, "--json");
-              assert.equal(show.code, 0, show.text);
-              check("the consent hold allows an agent stop and releases workflow admission on abort", true);
-              const gate = join(root, "deferred-fence-gate.cjs"), entered = join(root, "deferred-fence-entered"), proceed = join(root, "deferred-fence-proceed");
-              writeFileSync(gate, `const fs = require('node:fs'); const net = require('node:net'); const write = net.Socket.prototype.write;
-if (process.argv.includes('update')) net.Socket.prototype.write = function(chunk, ...args) {
-  if (String(chunk).includes('managers-prepare-restart')) {
-    fs.writeFileSync(${JSON.stringify(entered)}, 'ready'); const deadline = Date.now() + 60000;
-    while (!fs.existsSync(${JSON.stringify(proceed)})) {
-      if (Date.now() > deadline) throw Error('deferred fence gate timed out');
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-    }
-  }
-  return write.call(this, chunk, ...args);
-};`);
-              const racing = installedWithEnv({ NODE_OPTIONS: `--require=${gate}` }, "update", "--self");
-              try {
-                const deadline = Date.now() + 60_000;
-                while (!existsSync(entered)) {
-                  if (Date.now() > deadline) throw new Error("deferred retry did not reach its restart fence");
-                  await sleep(20);
-                }
-                const raced = await start();
-                assert.ok(raced.ok, raced.error);
-              } finally { writeFileSync(proceed, "ready"); await racing; }
-              const racedRetry = await racing;
-              const stillRunning = await daemon();
-              check("A hosted launch between admission and the fence completes without activating", racedRetry.code === 0 && hint.test(racedRetry.text) && stillRunning.pid === before.pid && stillRunning.agents?.some((row: any) => row.agents?.some((agent: any) => agent.name === seat)), { racedRetry, stillRunning });
-              const stoppedRace = await request("stop", { name: seat });
-              assert.ok(stoppedRace.ok, stoppedRace.error);
+            };
+            const open = (view: RunStatusView) => view.journal.some(row => row.kind === "step" && row.state === "pending" && row.asks === "Continue the workflow?");
+            await awaitRun(open);
+            const initial = await installed("update", "--self");
+            assert.equal(initial.code, 0, initial.text);
+            assert.match(initial.text, /cotal-ai@0\.151\.3 in use and reconciled/);
+            const reason = JSON.parse(readFileSync(record, "utf8")).reason;
+            assert.ok(typeof reason === "string" && reason.includes(`workflow run ${runId} in space ${ON}`), initial.text);
+            if (withoutRecord) rmSync(record);
+            const active = await show();
+            assert.equal(active.status?.state, "running");
+            if (withoutRecord) assert.ok((await request("stop", { name: seat })).ok);
+            const during = await daemon();
+            for (const flags of withoutRecord ? [] : [["--self", "--stop-agents"], ["--self"], []]) {
+              const retry = await installed("update", ...flags);
+              const after = await daemon();
+              const observed = await show();
+              assert.equal(retry.code, 0, retry.text);
+              assert.ok(retry.text.includes(reason), retry.text);
+              assert.equal(after.pid, during.pid);
+              assert.equal(after.managers?.[0]?.pid, during.managers?.[0]?.pid);
+              assert.deepEqual(observed.journal, active.journal);
+              assert.equal(observed.status?.epoch, active.status?.epoch);
+              if (!withoutRecord) assert(after.agents?.some((row: any) => row.space === ON && row.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid)));
             }
-            const activation = await installed("update", "--self", ...(deferredActivationEmpty ? [] : ["--stop-agents"]));
-            const ready = await daemon();
-            check(deferredActivationEmpty ? "Current self-update activates after the seat exits without a flag" : "Current self-update with consent stops the seat and activates the installed daemon", activation.code === 0 && activation.text.includes(currentPackages) && activation.text.includes("activated installed Cotal 0.151.3") && ready.pid !== before.pid && ready.version === "0.151.3" && ready.generation === undefined && ready.managers?.some((row: any) => row.space === ON && row.state === "answering") && ready.agents?.some((row: any) => row.space === ON && row.state === "read" && row.agents.length === 0), { activation, ready });
-            const current = await installed("update", "--self", "--stop-agents");
-            const after = await daemon();
-            check("Current self-update without deferred activation keeps the existing fast path", current.code === 0 && current.text.includes(currentPackages) && !current.text.includes(lockWaitLine) && !/activation is still waiting|activated installed Cotal|Built-in connectors/.test(current.text) && after.pid === ready.pid && after.version === ready.version && after.generation === undefined, { current, after });
-            if (deferredActivationEmpty) {
-              const stopWithPendingRecord = async () => {
-                writeFileSync(record, validRecord, { mode: 0o600 });
-                const stopped = await fetch(`http://127.0.0.1:${(upgradeControl!.address() as AddressInfo).port}/stop`);
-                assert.ok(stopped.ok, "fixture service must be stopped before retry");
-                await stopped.text();
-              };
-              await stopWithPendingRecord();
-              const cold = await installed("update", "--self");
-              const running = await daemon();
-              check("Pending activation starts the stopped enabled service through the guarded path", cold.code === 0 && cold.text.includes(currentPackages) && !cold.text.includes("activation is still waiting") && running.pid !== ready.pid && running.version === "0.151.3" && running.managers?.some((row: any) => row.space === ON && row.state === "answering"), { cold, running });
-              await stopWithPendingRecord();
-              const vanish = join(root, "deferred-record-vanish.cjs");
-              writeFileSync(vanish, `const fs = require('node:fs'); const read = fs.readFileSync; let reads = 0;
-fs.readFileSync = function(path, ...args) {
-  if (path === ${JSON.stringify(record)} && ++reads === 2) fs.unlinkSync(path);
-  return read.call(this, path, ...args);
-};
-require('node:module').syncBuiltinESMExports();`);
-              const vanished = await installedWithEnv({ NODE_OPTIONS: `--require=${vanish}` }, "update", "--self");
-              const startedAfterRemoval = await daemon();
-              check("An activation record removed during retry falls through to guarded startup", vanished.code === 0 && vanished.text.includes(currentPackages) && !/activation is still waiting|activated installed Cotal/.test(vanished.text) && !existsSync(record) && startedAfterRemoval.pid !== running.pid && startedAfterRemoval.version === "0.151.3" && startedAfterRemoval.managers?.some((row: any) => row.space === ON && row.state === "answering"), { vanished, startedAfterRemoval });
+            check("The workflow gate preserves the Manager and workflow journal", true);
+            if (withoutRecord) assert.ok(!existsSync(record));
+            else assert.equal(JSON.parse(readFileSync(record, "utf8")).reason, reason);
+            const deadline = Date.now() + 30_000;
+            for (;;) {
+              const watching = await daemon();
+              assert.equal(watching.pid, during.pid);
+              if (watching.generation?.waiting === reason) break;
+              assert.ok(Date.now() < deadline, JSON.stringify(watching.generation));
+              await sleep(250);
             }
+            const status = await installed("status", "--space", ON, "--json");
+            assert.equal(status.code, 0, status.text);
+            const report = JSON.parse(status.text.split(/\r?\n/).find(line => line.startsWith("{"))!);
+            assert(report.result.hints.includes(reason));
+            check("the generation watcher and status carry the same live reason as update", true);
+            if (!withoutRecord) assert.ok((await request("stop", { name: seat })).ok);
+            await run("answer", runId, "/checkpoint:release#0");
+            const activationDeadline = Date.now() + 45_000;
+            for (;;) {
+              const ready = await daemon().catch(() => undefined);
+              if (ready?.version === "0.151.3" && ready.pid !== during.pid && !ready.generation && !existsSync(record) && ready.managers?.some((manager: any) => manager.space === ON && manager.state === "answering")) break;
+              assert.ok(Date.now() < activationDeadline, JSON.stringify(ready));
+              await sleep(250);
+            }
+            const completed = await awaitRun(view => view.status?.state === "completed");
+            assert.equal(completed.status?.epoch, active.status?.epoch);
+            check("the service activates the release and clears the reason without another update command", true);
           } finally { await request("stop", { name: seat }).catch(() => {}); }
           return;
         }
