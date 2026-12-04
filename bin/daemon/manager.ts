@@ -35,7 +35,7 @@ import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type Stal
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { plainManagerReason } from "./manager-reason.js";
 import { hostedManagerChildren, HostedWorkflowsActive } from "./manager-children.js";
-import { managerExitReason, managerLogLines, managerStderrTail, safeDiagnostic } from "./manager-unit-log.js";
+import { managerExitReason, managerLogLines, managerStartupLine, managerStderrTail, safeDiagnostic } from "./manager-unit-log.js";
 import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import {
   observeGenerationWork,
@@ -924,9 +924,11 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     l.view = { ...l.view, pid: child.pid, retained: undefined, managerVersion: child instanceof ManagerUnit ? child.version : undefined };
     let instanceId: string | undefined;
     let ready = false;
+    let lastStartupLine: string | undefined;
     const report = (message: unknown) => {
       if (!message || typeof message !== "object") return;
-      const frame = message as { kind?: unknown; instanceId?: unknown; reason?: unknown; terminal?: unknown; status?: unknown; code?: unknown };
+      const frame = message as { kind?: unknown; instanceId?: unknown; reason?: unknown; terminal?: unknown; status?: unknown; code?: unknown; line?: unknown };
+      if (frame.kind === "manager-startup-line" && typeof frame.line === "string") lastStartupLine = managerStartupLine(frame.line) ?? lastStartupLine;
       if ((frame.kind === "manager-refusal" || frame.kind === "manager-start-failure") && isManagerStartFailureCode(frame.code)) nativeCode = frame.code;
       if (frame.kind === "manager-refusal" && typeof frame.reason === "string") {
         nativeReason = safeDiagnostic(frame.reason).slice(0, 1500);
@@ -977,6 +979,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const stderrLine = managerLogLines((line) => {
       logged(line);
       stderr.add(line);
+      lastStartupLine = managerStartupLine(line) ?? lastStartupLine;
       if (!authorityTerminal && /✗|remote supervision.*refused|the manager did not start/.test(line)) nativeReason = line.slice(0, 1500);
     });
     child.stdout?.setEncoding("utf8");
@@ -1020,7 +1023,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     }
     if (closed && child instanceof ManagerUnit) return l.view;
     const expired = !ended && !closed && !l.stopping && Date.now() >= deadline;
-    const deadlineReason = await stopChild(l, expired ? managerStartBudgetMs : undefined);
+    const deadlineReason = await stopChild(l, expired ? { ms: managerStartBudgetMs, lastLine: lastStartupLine, log: logged } : undefined);
     if (deadlineReason && !authorityTerminal) nativeReason = deadlineReason;
     if (closed || l.stopping) return l.view;
     const reason = plainManagerReason(safeDiagnostic(nativeReason ?? (last instanceof Error ? last.message : typeof last === "string" ? last : "the Manager exited before answering status")), "the Manager exited before answering status").slice(0, 1500);

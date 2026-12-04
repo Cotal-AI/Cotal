@@ -22,11 +22,12 @@ export class HostedWorkflowsActive extends Error {
 }
 
 export type HostedGenerationWork = { seats: number; workflowsActive: boolean; runId?: string };
+type StartupDeadline = { ms: number; lastLine?: string; log: (reason: string) => void };
 export interface HostedManagerChildren {
   generationCall: (child: ManagerChild, attemptId: string, op: "inspect" | "hold-workflows" | "hold-service" | "prepare" | "abort") => Promise<HostedGenerationWork | undefined>;
   isRateLimited: (error: unknown) => boolean;
   closeProbeSession: (l: Live, expected?: ProbeSession) => void;
-  stopChild: (l: Live, deadlineMs?: number) => Promise<string | undefined>;
+  stopChild: (l: Live, deadline?: StartupDeadline) => Promise<string | undefined>;
   spaces: (refusals?: boolean) => string[];
 }
 
@@ -70,10 +71,10 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     l.probeSession = undefined;
     void drainAndClose(current.nc, 2000).catch(() => {});
   };
-  function stopChild(l: Live, deadlineMs?: number): Promise<string | undefined> {
-    return l.stopTask ??= stopChildOnce(l, deadlineMs).finally(() => { l.stopTask = undefined; });
+  function stopChild(l: Live, deadline?: StartupDeadline): Promise<string | undefined> {
+    return l.stopTask ??= stopChildOnce(l, deadline).finally(() => { l.stopTask = undefined; });
   }
-  async function stopChildOnce(l: Live, deadlineMs?: number): Promise<string | undefined> {
+  async function stopChildOnce(l: Live, deadline?: StartupDeadline): Promise<string | undefined> {
     closeProbeSession(l);
     const child = l.child;
     if (!child) return;
@@ -111,9 +112,13 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     }
     l.child = undefined;
     l.agents = undefined;
-    const deadlineReason = requested && deadlineMs !== undefined
-      ? `The background service stopped the Manager after its ${deadlineMs / 1000}-second startup deadline` : undefined;
-    if (deadlineReason) l.view = { ...l.view, lastExit: deadlineReason };
+    const deadlineReason = requested && deadline
+      ? `The background service stopped the Manager after its ${deadline.ms / 1000}-second startup deadline` : undefined;
+    if (deadline && deadlineReason) {
+      const detail = deadline.lastLine ? `${deadlineReason}. Last startup line: ${deadline.lastLine}` : deadlineReason;
+      l.view = { ...l.view, lastExit: detail };
+      deadline.log(`${detail}\n`);
+    }
     notify();
     return deadlineReason;
   }

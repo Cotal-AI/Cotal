@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { daemonPaths } from "../daemon/endpoint.js";
@@ -22,12 +22,19 @@ const script = `
     process.stderr.write('last diagnostic');
     process.exit(23);
   });
-  process.on('SIGTERM', () => process.exit(0));
+  process.on('SIGTERM', () => {
+    if (process.argv[2] === 'deadline') console.error('shutting down');
+    process.exit(0);
+  });
   setInterval(() => {}, 1000);
   const control = await serveManagerUnit(${JSON.stringify(root)}, process.argv[2], ${JSON.stringify(paths)}, ${JSON.stringify(version)}, process.argv.at(-1));
   control.receive(frame => {
     if (frame.kind === 'machine-generation') control.send({ ...frame, kind: 'machine-generation-result', ok: true, seats: 0 });
   });
+  if (process.argv[2] === 'deadline') {
+    console.error('manager startup: binding the service endpoint');
+    console.error('manager startup: reconciling predecessor goals');
+  }
 `;
 
 mkdirSync(paths.state, { recursive: true, mode: 0o700 });
@@ -56,9 +63,17 @@ try {
         const live: Live = { child: manager, stopping: false, failures: 0, exited: exited.then(() => {}),
           view: { space, state: "starting", restarts: 0 } };
         const reason = "The background service stopped the Manager after its 90-second startup deadline";
+        const lastLine = "manager startup: reconciling predecessor goals";
+        const frame = (await manager.observations()).find(frame => frame.kind === "manager-startup-line");
+        assert.equal(frame?.line, lastLine);
         const retirement = hostedManagerChildren({ home: root, notify: () => {} });
-        assert.equal(await retirement.stopChild(live, managerStartBudgetMs), reason);
-        assert.equal(live.view.lastExit, reason);
+        const log = join(root, "manager.log");
+        assert.equal(await retirement.stopChild(live, { ms: managerStartBudgetMs, lastLine,
+          log: line => appendFileSync(log, line) }), reason);
+        const detail = `${reason}. Last startup line: ${lastLine}`;
+        assert.equal(live.view.lastExit, detail);
+        assert.ok(readFileSync(log, "utf8").endsWith(`${detail}\n`));
+        console.log(`deadline status and log: ${detail}`);
         assert.equal(live.view.lastStop, "graceful");
       }
       const observed = await exited;

@@ -1,6 +1,8 @@
 import { appendFileSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 export const safeDiagnostic = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>");
+const redactConsoleLinks = (line: string) => line.replace(/(https?:\/\/[^\s]+\/#t=)\S+/g, "$1<redacted>");
+const statusLine = (line: string) => redactConsoleLinks(safeDiagnostic(line)).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim().slice(0, 300);
 
 // Each pipe has its own line boundary. Discard oversized lines in full so a split credential cannot be reconstructed.
 export function managerLogLines(accept: (line: string) => void) {
@@ -27,10 +29,9 @@ export function managerStderrTail() {
   const lines: string[] = [];
   return {
     add(line: string) {
-      const text = safeDiagnostic(line).replace(/(https?:\/\/[^\s]+\/#t=)\S+/g, "$1<redacted>")
-        .replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim();
+      const text = statusLine(line);
       if (!text) return;
-      lines.push(text.slice(0, 300));
+      lines.push(text);
       if (lines.length > 3) lines.shift();
     },
     read: () => lines.join("\n"),
@@ -43,11 +44,15 @@ export function managerExitReason(code: number | null, signal: NodeJS.Signals | 
   return code === null ? "Manager disappeared (no exit status available)" : `Manager exited (code ${code})`;
 }
 
-export function logManagerUnit(root: string): () => string {
+export function managerStartupLine(line: string): string | undefined {
+  return /^manager (?:startup|registration):/.test(line) ? statusLine(line) : undefined;
+}
+
+export function logManagerUnit(root: string, startup: (line: string) => void): () => string {
   const file = join(root, "manager.log");
   const stderr = managerStderrTail();
   const append = (line: string) => {
-    const text = line.replace(/(https?:\/\/[^\s]+\/#t=)\S+/g, "$1<redacted>");
+    const text = redactConsoleLinks(line);
     try {
       const size = statSync(file, { throwIfNoEntry: false })?.size ?? 0;
       if (size + Buffer.byteLength(text) > 1024 * 1024) renameSync(file, `${file}.1`);
@@ -55,7 +60,12 @@ export function logManagerUnit(root: string): () => string {
     } catch { /* Diagnostics cannot stop the independent Manager. */ }
   };
   const stdoutLine = managerLogLines(append);
-  const stderrLine = managerLogLines(line => { stderr.add(line); append(line); });
+  const stderrLine = managerLogLines(line => {
+    const stage = managerStartupLine(line);
+    if (stage) startup(stage);
+    stderr.add(line);
+    append(line);
+  });
   for (const [stream, receive] of [[process.stdout, stdoutLine], [process.stderr, stderrLine]] as const) {
     stream.write = ((chunk: string | Uint8Array, encoding?: BufferEncoding | (() => void), callback?: () => void) => {
       receive(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));

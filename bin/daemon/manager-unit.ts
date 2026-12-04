@@ -279,7 +279,7 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
   });
   const identity = { ...native, pid: process.pid, birth, launch: launchId(ticket) };
   writeSecretFileCreateOnly(where.identity, JSON.stringify(identity));
-  const flushLog = logManagerUnit(process.cwd());
+  const flushLog = logManagerUnit(process.cwd(), line => observations.set("manager-startup-line", { kind: "manager-startup-line", line }));
   process.once("exit", (code) => {
     try { writeSecretFileCreateOnly(exitFile(where), JSON.stringify({ pid: identity.pid, birth, launch: identity.launch, code, stderr: flushLog() })); }
     catch { /* Exit diagnostics cannot affect the Manager's exit. */ }
