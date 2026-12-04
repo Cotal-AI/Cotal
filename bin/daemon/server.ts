@@ -193,7 +193,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       version: s.version,
       pid: s.pid,
       startedAt: s.startedAt,
-      managers: s.managers?.map(({ observedAt: _o, ...m }) => m),
+      managers: s.managers?.map(({ observedAt: _o, startup, ...m }) => ({ ...m, startup: startup && { progress: startup.progress, lastLine: startup.lastLine } })),
       account: normAccount(s.account),
       agents: s.agents?.map(({ observedAt: _o, ...a }) => a),
       update: s.update,

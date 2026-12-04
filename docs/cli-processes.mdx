@@ -1356,7 +1356,9 @@ terminated or killed shutdowns.
 A successful pinned Manager status probe clears a superseded `lastRefusal` from current status.
 `lastExit` distinguishes a stop by the background service at the startup deadline, a clean exit,
 a failure with an observed code or signal and recent stderr, and disappearance without an exit status.
-For a deadline stop, status and `manager.log` include the last reported startup line when available.
+During startup, status includes elapsed seconds and the last startup line. The background service
+waits while startup work progresses. After 90 seconds without progress it stops the Manager and
+records the reason and last evidence in status and `manager.log`.
 A Manager's `reason` never holds a command or a web address:
 the step to take is in `next`, which the app does not show.
 A stopped row keeps its instance and last observation, clears the PID, and names setup as its next

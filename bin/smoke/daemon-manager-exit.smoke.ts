@@ -7,7 +7,7 @@ import { daemonPaths } from "../daemon/endpoint.js";
 import { holdLifetime } from "../daemon/lifetime.js";
 import { hostedManagerChildren } from "../daemon/manager-children.js";
 import { linuxManagerHost } from "../daemon/manager-host-linux.js";
-import { findManagerUnit, launchManagerUnit, managerStartBudgetMs } from "../daemon/manager-unit.js";
+import { findManagerUnit, launchManagerUnit } from "../daemon/manager-unit.js";
 import type { Live } from "../daemon/manager.js";
 
 const root = mkdtempSync(join(tmpdir(), "mgr-exit-"));
@@ -62,13 +62,13 @@ try {
       else {
         const live: Live = { child: manager, stopping: false, failures: 0, exited: exited.then(() => {}),
           view: { space, state: "starting", restarts: 0 } };
-        const reason = "The background service stopped the Manager after its 90-second startup deadline";
+        const reason = "The background service stopped the Manager after no startup progress for 90 seconds";
         const lastLine = "manager startup: reconciling predecessor goals";
         const frame = (await manager.observations()).find(frame => frame.kind === "manager-startup-line");
         assert.equal(frame?.line, lastLine);
         const retirement = hostedManagerChildren({ home: root, notify: () => {} });
         const log = join(root, "manager.log");
-        assert.equal(await retirement.stopChild(live, { ms: managerStartBudgetMs, lastLine,
+        assert.equal(await retirement.stopChild(live, { reason, lastLine,
           log: line => appendFileSync(log, line) }), reason);
         const detail = `${reason}. Last startup line: ${lastLine}`;
         assert.equal(live.view.lastExit, detail);

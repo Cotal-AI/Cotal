@@ -30,6 +30,7 @@ on:
       - 'bin/daemon/**'
       - 'bin/smoke/daemon-install-*.smoke.*'
       - 'bin/smoke/daemon-manager-exit.smoke.ts'
+      - 'bin/smoke/daemon-manager-progress.smoke.ts'
       - 'packages/seat/**'
       - 'packages/workspace/native/**'
       - '.github/workflows/desktop.yml'
@@ -169,6 +170,9 @@ jobs:
       - name: Verify native hosted Manager exit evidence
         if: runner.os == 'Linux'
         run: pnpm exec tsx bin/smoke/daemon-manager-exit.smoke.ts
+      - name: Verify the hosted Manager startup silence limit
+        if: runner.os == 'Linux'
+        run: pnpm exec tsx bin/smoke/daemon-manager-progress.smoke.ts
       - name: Verify the real per-user daemon service
         if: inputs.real_service
         env:
