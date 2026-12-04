@@ -314,7 +314,7 @@ export interface WokenLaunchDeps {
   config: Readonly<ManagerConfig>;
   state: ManagerStartState;
   parts: ManagerParts;
-  recordPlacement: (process?: AsleepSeatRecord["wakeProcess"]) => void;
+  recordPlacement: (placement: Pick<AsleepSeatRecord, "wakeBeforeSpawn" | "wakeProcess">) => void;
 }
 
 /** Relaunch a sleeping `sleepPolicy === "stop"` seat with its wake notice injected into a transient persona snapshot. */
@@ -489,12 +489,17 @@ async function spawnWokenProcess(
   const resumeId = seatIdOf(record);
   const custody = isCustodialRuntime(runtime) ? runtime.reserve() : undefined;
   if (custody) await deps.m["recordSlotCustody"]({ name: wakeEntry.name, id: resumeId, lifecycleUid: wakeEntry.identity.lifecycleUid }, custody);
-  deps.recordPlacement();
+  deps.recordPlacement({ wakeBeforeSpawn: true });
+  let spawnDispatched = false;
   let handle;
   try {
-    handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody);
+    handle = await deps.m["seatCustody"].spawnCustodied(runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody, false, () => {
+      // Remove the proof before handing the command to a runtime that may start a process.
+      deps.recordPlacement({});
+      spawnDispatched = true;
+    });
   } catch (error) {
-    if (error instanceof SpawnRefused) return { ok: false, error: error.message };
+    if (!spawnDispatched || error instanceof SpawnRefused) return { ok: false, error: rejectionText(error) };
     return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${wakeEntry.name}'s wake process did not start: ${rejectionText(error)}` };
   }
   const idObj = record.agent.identity;
@@ -558,7 +563,7 @@ async function spawnWokenProcess(
     const pid = handle.pid;
     const boot = bootToken();
     const start = pid === undefined ? undefined : processStartToken(pid);
-    if (pid !== undefined && boot && start) deps.recordPlacement({ pid, boot, start });
+    if (pid !== undefined && boot && start) deps.recordPlacement({ wakeProcess: { pid, boot, start } });
     await deps.m["recordSlotRuntime"](managed);
     const readiness = await deps.m["awaitReadiness"](managed, readinessTimeoutMs, { joinedAfter, reapOnExit: false });
     if (!readiness.ok) throw new Error(readiness.detail);

@@ -151,8 +151,11 @@ export class ManagerSleep {
       }
       const entry: AsleepSeatEntry = { name, record: record as AsleepSeatRecord };
       this.asleep.set(name, entry);
-      if (entry.record.state === "waking" && !this.restoreInterruptedWake(entry)) continue;
-      await this.restoreBootKeeper(entry);
+      // Wake and stop must join the keeper restore for the entry they can now see.
+      await this.serializeSeat(name, async () => {
+        if (entry.record.state === "waking" && !this.restoreInterruptedWake(entry)) return;
+        await this.restoreBootKeeper(entry);
+      });
     }
   }
 
@@ -166,7 +169,7 @@ export class ManagerSleep {
   }
 
   private markAsleep(entry: AsleepSeatEntry): void {
-    const { wakeProcess: _process, ...retained } = entry.record;
+    const { wakeBeforeSpawn: _beforeSpawn, wakeProcess: _process, ...retained } = entry.record;
     const record = { ...retained, state: "asleep" } as const;
     writeAsleepSeatRecord(this.config.workspaceRoot, record);
     entry.record = record;
@@ -560,8 +563,8 @@ export class ManagerSleep {
     }
 
     const relaunched = await relaunchSleepingSeat(
-      { m: this.m, config: this.config, state: this.state, parts: this.parts, recordPlacement: (wakeProcess) => {
-        const record = { ...entry.record, state: "waking" as const, wakeProcess };
+      { m: this.m, config: this.config, state: this.state, parts: this.parts, recordPlacement: ({ wakeBeforeSpawn, wakeProcess }) => {
+        const record = { ...entry.record, state: "waking" as const, wakeBeforeSpawn, wakeProcess };
         writeAsleepSeatRecord(this.config.workspaceRoot, record);
         entry.record = record;
       } },
@@ -683,6 +686,7 @@ export class ManagerSleep {
 }
 
 function wakeProcessProvedGone(record: AsleepSeatRecord): boolean {
+  if (record.wakeBeforeSpawn === true) return true;
   const identity = record.wakeProcess;
   const boot = bootToken();
   if (!identity || !boot) return false;

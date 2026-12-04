@@ -305,8 +305,16 @@ async function wakeCrashHost(): Promise<void> {
   await manager.start();
   // Keep the real Pi writer and its PTY alive when the Manager dies.
   const custodian = new CustodialPtyRuntime(custodyRoot!);
-  const spawn = manager["spawnCustodied"].bind(manager);
-  manager["spawnCustodied"] = (_runtime, name, spec, cwd, custody) => spawn(custodian, name, spec, cwd, custody);
+  const runtimeFor = manager["runtimeFor"].bind(manager);
+  manager["runtimeFor"] = (kind) => kind === "pty" ? custodian : runtimeFor(kind);
+  const spawn = custodian.spawn.bind(custodian);
+  custodian.spawn = (name, spec, cwd, reserved) => {
+    const record = readSeatRecord(workspaceRoot!, space!, name);
+    assert.ok(record?.version === "cotal-seat-record/v2" && record.state === "waking");
+    assert.equal(record.wakeBeforeSpawn, undefined, "a dispatched wake cannot be recovered as never started");
+    assert.equal(record.wakeProcess, undefined, "the process identity cannot be known before spawn");
+    return spawn(name, spec, cwd, reserved);
+  };
   const awaitReadiness = manager["awaitReadiness"].bind(manager);
   manager["awaitReadiness"] = async (...args) => {
     const ready = await awaitReadiness(...args);
@@ -960,7 +968,7 @@ try {
       assert.ok(crashEvent?.start);
       assert.ok(crashEvent.reference);
       const record = JSON.parse(readFileSync(seatRecordPath(staticWs, staticSpace, "crash-seat"), "utf8"));
-      transitionRecorded = record.state === "waking";
+      transitionRecorded = record.state === "waking" && record.wakeBeforeSpawn === undefined && record.wakeProcess?.pid === crashEvent.pid;
     } finally {
       crashHost.kill("SIGKILL");
       await crashExit;

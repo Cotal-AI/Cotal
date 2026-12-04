@@ -259,11 +259,14 @@ const seatRecordV2 = seatRecordV1.extend({
   state: z.enum(["live", "asleep", "waking", "ended"]),
   agentUid,
   sleep: seatSleep.optional(),
+  wakeBeforeSpawn: z.literal(true).optional(),
   wakeProcess: z.strictObject({ boot: z.string().min(1), pid: z.number().int().positive(), start: z.string().regex(/^\d+$/) }).optional(),
 }).refine((record) => (record.state === "asleep" || record.state === "waking") === (record.sleep !== undefined), {
   path: ["sleep"], message: "required on an asleep or waking seat and forbidden otherwise",
 }).refine((record) => record.wakeProcess === undefined || record.state === "waking", {
   path: ["wakeProcess"], message: "allowed only during wake",
+}).refine((record) => record.wakeBeforeSpawn === undefined || (record.state === "waking" && record.wakeProcess === undefined), {
+  path: ["wakeBeforeSpawn"], message: "allowed only during wake before spawn",
 }).refine((record) => record.agent.identity.mode !== "static" || record.sleep?.wakeBy === record.sleep?.keptUntil, {
   path: ["sleep", "wakeBy"], message: "must equal keptUntil for a static-auth seat",
 });
