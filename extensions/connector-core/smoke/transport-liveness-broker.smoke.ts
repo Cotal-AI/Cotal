@@ -1162,7 +1162,7 @@ try {
   for (const release of releases) release();
 }
 
-const EXPECTED_CELLS = 54;
+const EXPECTED_CELLS = 57;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);
