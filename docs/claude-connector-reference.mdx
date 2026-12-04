@@ -509,6 +509,9 @@ delivers, the other only wakes:
   still waiting, which remain unacknowledged for another hook or `cotal_inbox`. A message
   too large for one hook is left for the inbox, which can return it in parts. The budget
   includes the orientation card, the session briefing, run turns, repeat labels and waiting notice.
+  A main-conversation `PreToolUse` hook can also deliver a pending `once` task as context alongside
+  the tool result. This lets a turn that starts without `UserPromptSubmit` pick up the task. The
+  task is claimed once and confirmed only on the handoff receipt for the hook that carries it.
   If a channel notice accompanies a batch the hook already delivered, an empty `cotal_inbox`
   reply identifies the most recent confirmed hook handoff by count and event. It does not return
   those bodies again or describe the receipt as a new message. A confirmed handoff means the
