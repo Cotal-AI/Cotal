@@ -315,6 +315,7 @@ async function offlineStop(mode, snapshot, idp) {
   assert.equal(processStartTime(snapshot.service.pid), snapshot.service.start);
   ok(await run('/bin/launchctl', ['bootout', target]));
   await until(() => darwinLaunchdJob(label), row => row.state === 'absent');
+  await until(() => processStartTime(snapshot.service.pid), birth => birth !== snapshot.service.start);
   assert.equal(processStartTime(snapshot.manager.pid), snapshot.manager.start);
   assert.equal(processStartTime(snapshot.seat.pid), snapshot.seat.start);
 
@@ -353,7 +354,8 @@ async function rejectStalePid(space, snapshot, other) {
     const restarted = await until(async () => {
       const row = await cli('daemon', 'status', '--json');
       return row.code === 0 ? JSON.parse(row.stdout).result : undefined;
-    }, row => row?.version === snapshot.service.version && row.pid !== snapshot.service.pid);
+    }, row => row?.version === snapshot.service.version && row.pid !== snapshot.service.pid &&
+      row.agents?.some(observation => observation.space === space && observation.state === 'unreadable'));
     assert(!restarted.managers.some(row => row.pid === other.pid || row.space === space && row.state === 'answering'));
     assert.equal(processStartTime(other.pid), other.start);
     assert.equal(processStartTime(snapshot.manager.pid), snapshot.manager.start);
