@@ -1,20 +1,10 @@
 /**
- * A BROKER RESTART UNDER RUNNING ENDPOINTS, THEN `cotal up`'S RECONCILE: THE ROSTER MUST RECOVER.
+ * A BROKER RESTART UNDER RUNNING OPEN ENDPOINTS: PRESENCE MUST RECOVER WITHOUT AN OPERATOR.
  *
  * The presence bucket is memory-backed, so a broker that restarts comes back without it while every
- * endpoint rides the restart out by reconnecting (AGENT-2889). Measured order on a real broker: the
- * transport reconnects with no new `connection` event, the observer's presence view goes stale, and
- * `stream not found` arrives. `cotal up` on the running mesh reconciles through `reconcileSpaceTtls`,
- * which re-creates the missing memory bucket. After that the observer that never restarted must see
- * a live roster again.
- *
- * Cells: the restart really drops the bucket (so the recovery below is not vacuous), the reconcile
- * reports the re-creation, and the observer's view is current again. The last two prove the watch is
- * live rather than frozen: a peer started after the recovery is seen, and the original peer, once
- * stopped, goes offline.
- *
- * WHAT THIS DOES NOT CLAIM. The CLI's rendering of that recovery is graded in
- * implementations/cli/smoke/topo-membership.smoke.ts section 6; the `up` wiring was checked live.
+ * endpoint rides the restart out by reconnecting. Test both a registering endpoint's on-demand
+ * scan and the watch on a second registering endpoint. A newly started peer must appear on the
+ * recovered watch and a stopped peer must go offline.
  */
 import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -23,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { CotalEndpoint, isReachable, presenceBucket, reconcileSpaceTtls, setupSpaceStreams } from "../src/index.js";
+import { CotalEndpoint, isReachable, presenceBucket, setupSpaceStreams } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 
@@ -71,18 +61,23 @@ try {
   await observer.start();
   const status = (name: string) => observer.getRoster().find((p) => p.card.name === name)?.status ?? "absent";
   check("before the restart the observer sees the peer live", await until(() => status("peer") !== "absent" && status("peer") !== "offline", 5_000), status("peer"));
+  await peer.readPresence();
 
   await killAndAwaitExit(broker, "SIGTERM");
+  const restartedAt = Date.now();
   releaseBroker();
   broker = startBroker();
   releaseBroker = teardownOnSignal(broker);
   if (!(await reachable())) throw new Error("the restarted broker never came up");
-  check("the restart dropped the memory presence bucket (the recovery below is not vacuous)", !(await presenceExists()));
-  check("the observer's view goes stale while the bucket is gone", await until(() => view === "stale", 10_000), view);
-
-  // `cotal up` on the running mesh: the reconcile re-creates the memory bucket.
-  const reconciled = await reconcileSpaceTtls({ servers: SERVERS, space });
-  check("the reconcile reports the presence bucket re-created", reconciled.some((r) => r.stream === `KV_${presenceBucket(space)}` && r.recreated === true), reconciled);
+  let firstScan: Awaited<ReturnType<CotalEndpoint["readPresence"]>> | undefined;
+  for (let i = 0; i < 50 && !firstScan; i++) {
+    try { firstScan = await peer.readPresence(); } catch { await wait(100); }
+  }
+  check("presence recovers without an operator reconcile or manual reconnect", await presenceExists());
+  check("the first successful roster scan after restart sees at least one live writer",
+    firstScan?.some((row) => row.status !== "offline") === true, firstScan);
+  check("the watch sees fresh records for both original writers", await until(() =>
+    ["peer", "observer"].every((name) => observer.getRoster().some((row) => row.card.name === name && row.status !== "offline" && row.ts >= restartedAt)), 5_000));
   check("the observer that never restarted is current again", await until(() => view === "current", 15_000), view);
 
   const late = mk("late", false);
