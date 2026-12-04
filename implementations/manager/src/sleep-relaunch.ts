@@ -582,7 +582,7 @@ async function spawnWokenProcess(
   } catch (error) {
     // A runtime can lose the handle after starting a child. Only SpawnRefused proves no handoff.
     if (error instanceof SpawnRefused) return refuseWakeWithCustody(deps.m, seat, custody, error);
-    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${wakeEntry.name}'s wake process did not start: ${wakeFailureCause(error)}` };
+    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${wakeEntry.name}'s wake process did not start; custody was kept (${wakeFailureCause(error)})` };
   }
   const idObj = record.agent.identity;
   const managed: ManagedAgent = {
