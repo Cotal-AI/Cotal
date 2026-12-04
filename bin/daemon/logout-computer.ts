@@ -34,7 +34,7 @@ import {
   type MeshEntry,
 } from "@cotal-ai/workspace";
 import { saveSignedOutIdp, type createAccountComputer } from "./account.js";
-import { createAccountReconciler } from "./account-reconcile.js";
+import { createAccountReconciler, holdOfflineAccountWithdrawal } from "./account-reconcile.js";
 import { openVerified } from "./client.js";
 import { EndpointRefusal, ensureStateDir, type DaemonPaths } from "./endpoint.js";
 import { installedGenerationVersion } from "./generation.js";
@@ -1365,7 +1365,10 @@ async function offlineLogoutManagers(paths: DaemonPaths, home: string, version: 
     agents: async () => inventory,
     async disconnect(space: string, options?: { account?: boolean; local?: boolean }) {
       const intent = daemonManagerIntentFile(space, home);
-      if (inventory.some(row => row.space === space)) recordManagerWithdrawal(intent, space, options?.local === true);
+      if (inventory.some(row => row.space === space) || withdrawalOptions(intent, space)) {
+        holdOfflineAccountWithdrawal(home, space);
+        recordManagerWithdrawal(intent, space, options?.local === true);
+      }
       await stopIndependentManager(paths, home, space);
       return managers.disconnect(space, { ...options, ...withdrawalOptions(intent, space) });
     },

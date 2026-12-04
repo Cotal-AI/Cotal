@@ -125,6 +125,17 @@ function saveAccountSpaces(file: string, saved: Saved, observe?: ObserveWrite): 
   observeWrite(observe, directory, () => { mkSecretDir(directory); writeSecretFileAtomic(file, JSON.stringify(saved)); });
 }
 
+/** Record local removal while the caller excludes daemon startup. Polling already honors
+ * removedAt for the same binding and permits explicit re-enable or a newer revision. */
+export function holdOfflineAccountWithdrawal(home: string, space: string): void {
+  const file = join(home, "daemon", "account-spaces.json");
+  const saved = readSavedSpaces(file);
+  const row = saved.spaces[space];
+  if (!row || row.removedAt === row.revision) return;
+  row.removedAt = row.revision;
+  saveAccountSpaces(file, saved);
+}
+
 function clearOwnerState(
   owner: string,
   saved: Saved,

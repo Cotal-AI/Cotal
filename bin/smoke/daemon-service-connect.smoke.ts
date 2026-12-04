@@ -145,6 +145,8 @@ const retainedAutoUpdate = process.argv.includes("--retained-auto-update");
 const retainedOfflineStop = process.argv.includes("--retained-offline-stop");
 const retainedOfflineLogout = process.argv.includes("--retained-offline-logout");
 const retainedInterruptedLogout = process.argv.includes("--retained-interrupted-logout");
+const retainedLocalLogoutRetry = process.argv.includes("--retained-local-logout-retry");
+const retainedDesiredLogout = process.argv.includes("--retained-desired-logout");
 const retainedAdoptionRetry = process.argv.includes("--retained-adoption-retry");
 const retainedWithdrawal = process.argv.includes("--retained-withdrawal");
 const retainedReadOnlyInstall = process.argv.includes("--retained-readonly-install");
@@ -512,7 +514,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     return void res.end(JSON.stringify({ access_token: SESSION, expires_in: 3600 }));
   }
   // Per-space fixtures do not implement account-computer routes.
-  if (!accountOnly && (req.url?.startsWith("/api/cli/machines/") || req.url?.startsWith("/api/machines/"))) {
+  if (!accountOnly && !(retainedDesiredLogout && accountDesired) && (req.url?.startsWith("/api/cli/machines/") || req.url?.startsWith("/api/machines/"))) {
     if (process.argv.includes("--exchange-retry-repro")) {
       if (req.headers.authorization !== `Bearer ${SESSION}`) { res.writeHead(401); res.end("{}"); return; }
       unsupportedComputerReads++;
@@ -531,7 +533,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (accountDesired !== intent.enabled) { accountDesired = intent.enabled; accountBindingRevision = ++accountRevision; }
     res.end(JSON.stringify({ v: 1, machineId: req.url.split("/")[3], revision: accountRevision })); return;
   }
-  if (accountOnly && req.url?.startsWith("/api/cli/machines/")) {
+  if ((accountOnly || retainedDesiredLogout) && req.url?.startsWith("/api/cli/machines/")) {
     if (process.argv.includes("--account-custody-repro") && req.headers.host === new URL(idpOrigin).host && custodyOldFails) {
       if (custodyStatus === 429) res.setHeader("retry-after", "1");
       res.writeHead(custodyStatus); res.end("{}"); return;
@@ -5952,12 +5954,36 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               assert.equal(errorOf(refused!).code, "AGENTS_RUNNING", JSON.stringify(refused));
               assert.equal(processBirth(previous.pid), birth);
               if (retainedInterruptedLogout) {
+                if (retainedDesiredLogout) {
+                  const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
+                  writeFileSync(join(daemonDir, "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [ON]: { owner, id: ON, revision: accountBindingRevision } } }), { mode: 0o600 });
+                }
                 await assert.rejects(desktop({ op: "logout", idp: idpUrl, stopAgents: true }));
                 const intent = join(home, "daemon", spaceSegment(ON), "manager-host.json");
                 assert.ok(existsSync(`${intent}.withdrawn`), "interrupted offline sign-out must leave a durable withdrawal before stopping the unit");
+                if (retainedLocalLogoutRetry) {
+                  const before = deregisterRequests;
+                  const retry = spawn(cliNode, [cliEntry, "logout", "--idp", idpUrl, "--local", "--stop-agents", "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+                  let output = "";
+                  retry.stdout.on("data", bytes => { output += String(bytes); });
+                  retry.stderr.on("data", bytes => { output += String(bytes); });
+                  const code = await new Promise<number | null>((resolve, reject) => { retry.once("error", reject); retry.once("close", resolve); });
+                  assert.equal(code, 0, output);
+                  assert.equal(deregisterRequests, before, "an explicit local retry must not deregister the retained Manager remotely");
+                  check("RH offline local retry narrows the pending withdrawal", true);
+                  return;
+                }
+                const pollsBefore = accountPolls;
+                if (retainedDesiredLogout) accountDesired = true;
                 child = await startDaemon();
-                const deadline = Date.now() + 15_000;
+                const deadline = Date.now() + (retainedDesiredLogout ? 45_000 : 15_000);
                 while (existsSync(`${intent}.withdrawn`) && Date.now() < deadline) await sleep(100);
+                if (retainedDesiredLogout) {
+                  while (accountPolls < pollsBefore + 3 && !existsSync(intent) && Date.now() < deadline) await sleep(100);
+                  assert.ok(existsSync(intent) || accountPolls >= pollsBefore + 3, "the restarted daemon must reconcile the still-desired account binding across multiple polls");
+                  const custody = JSON.parse(readFileSync(join(daemonDir, "account-spaces.json"), "utf8")).spaces[ON];
+                  assert.equal(custody.removedAt, accountBindingRevision, "the completed withdrawal must fence rehosting at the current desired binding revision");
+                }
                 assert.equal(existsSync(intent), false, "startup must finish the withdrawal without relaunching the Manager");
                 check("RH interrupted offline sign-out leaves no Manager to relaunch", true);
                 return;

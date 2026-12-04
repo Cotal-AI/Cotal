@@ -8,7 +8,8 @@ import { assertManagerUserService, findManagerUnit, ManagerUnit } from "./manage
 export const withdrawalFile = (intent: string) => `${intent}.withdrawn`;
 
 export function recordManagerWithdrawal(intent: string, space: string, local: boolean): void {
-  if (!existsSync(withdrawalFile(intent))) writeSecretFileAtomic(withdrawalFile(intent), JSON.stringify({ v: 1, space, local }));
+  const saved = withdrawalOptions(intent, space);
+  if (!saved || (local && !saved.local)) writeSecretFileAtomic(withdrawalFile(intent), JSON.stringify({ v: 1, space, local }));
 }
 
 export function withdrawalOptions(intent: string, space: string): { local?: boolean } | undefined {
