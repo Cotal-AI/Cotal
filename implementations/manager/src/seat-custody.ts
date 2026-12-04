@@ -3,7 +3,7 @@ import {
   copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, principalKey, rejectionText,
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSeatAsync } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSeat } from "@cotal-ai/workspace";
 import { isCustodialRuntime, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type Runtime } from "./runtime/index.js";
 import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
@@ -16,7 +16,7 @@ import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
 /** Keep launch provenance independent of status and runtime wire contracts. */
-export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<ReturnType<typeof retainConnectorSeatAsync>>): void {
+export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<ReturnType<typeof retainConnectorSeat>>): void {
   if (!holder.active) return;
   holder.launched(handle.pid);
   // A released handle may outlive its Manager. Only an authoritative exit removes
@@ -108,7 +108,7 @@ export class SeatCustody {
    *  own id instead would leave every durable record addressing a seat that does not exist, so the
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
   async spawnCustodied(runtime: Runtime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false): Promise<AgentHandle> {
-    const holder = await retainConnectorSeatAsync(this.managerInstanceId, name, localLaunch);
+    const holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
     const handle = runtime.spawn(name, spec, cwd, reserved);
     this.deps.watchConnectorHolder(handle, holder);
     if (reserved === undefined) return handle;

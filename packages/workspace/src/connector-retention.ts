@@ -6,7 +6,7 @@ import { executionIdentity } from "./execution-identity.js";
 import { acquireLock, acquireLockAsync, inspectLock } from "./advisory-lock.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 import { assertExtensionPrefixIdle, claimExtensionMutationLock } from "./extension-mutation.js";
-import { claimLocalLaunchClosure, claimUpdateClosureAccess, claimUpdateClosureAccessAsync, installationWriter, liveUpdateClosureOwner } from "./update-closure.js";
+import { claimUpdateClosureAccess, claimUpdateClosureAccessAsync, installationWriter, liveUpdateClosureOwner } from "./update-closure.js";
 import { readUpdateRecovery, type UpdateRecovery } from "./updates.js";
 import { comparePeerVersions } from "./import-diagnosis.js";
 import { connectorProcessHolds } from "./connector-process-holds.js";
@@ -47,21 +47,11 @@ function setHasHolders(path: string, unpublished = false): boolean {
 }
 
 /** Reserve before launch so even a Manager killed during spawn leaves a conservative holder. */
-export function retainConnectorSeat(manager: string, agent: string, localLaunch = false): SeatHolder {
-  const pinned = windowsPin();
-  const id = pinned ? undefined : identity();
-  if (!pinned && (!id || currentConfig(id) === undefined)) return inactiveSeatHolder;
-  const release = localLaunch ? claimLocalLaunchClosure() : claimUpdateClosureAccess();
-  try {
-    if (localLaunch && id && currentConfig(id) === undefined) return inactiveSeatHolder;
-    const set = pinned ? dirname(pinned.root) : id!.path;
-    return withSetPin({ path: set }, () => recordSeatHolder(set, pinned?.root ?? (id && (pinnedRoot(id) ?? currentConfig(id))), manager, agent));
-  } finally { release(); }
-}
-
-/** Use the same closure and set pin on a live event loop. */
-export async function retainConnectorSeatAsync(manager: string, agent: string, localLaunch = false): Promise<SeatHolder> {
-  if (!windowsPin() && !identity()) return inactiveSeatHolder;
+export async function retainConnectorSeat(manager: string, agent: string, localLaunch = false): Promise<SeatHolder> {
+  if (!windowsPin()) {
+    const id = identity();
+    if (!id || currentConfig(id) === undefined) return inactiveSeatHolder;
+  }
   const release = await claimUpdateClosureAccessAsync(localLaunch);
   try {
     const pinned = windowsPin();
