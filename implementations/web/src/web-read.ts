@@ -3,8 +3,16 @@
 import { existsSync, readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import {
+  assertValidChannel,
+  chatStream,
+  chatSubject,
+  credsClaims,
   eventChannel,
+  HISTORY_READERS,
+  historyReaderConsumer,
+  isConcreteChannel,
   isEventChannel,
+  subjectMatches,
   isPermissionDenied,
   type CotalMessage,
 } from "@cotal-ai/core";
@@ -82,9 +90,35 @@ export interface ActivitySource {
   listChannels(): Promise<{ channel: string; messages: number; config?: unknown }[]>;
   multiChannelHistory(
     channels: readonly string[],
-    opts: { limit: number; signal?: AbortSignal },
+    opts: { limit: number; signal?: AbortSignal; batch?: number },
   ): Promise<{ channel: string; msg: CotalMessage }[]>;
   dmHistory(opts: { limit: number; signal?: AbortSignal }): Promise<CotalMessage[]>;
+}
+
+/** Choose native query routes for one dashboard's fixed static credential. The decoded claims
+ * are hints, not authority. Each read stays on the same connection and the broker can refuse it.
+ * This does not project a shared backend's grants onto a browser or inspect a callout bearer. */
+export function fixedReaderActivity(ep: ActivitySource, space: string, claims: ReturnType<typeof credsClaims>): ActivitySource {
+  const pub = claims.nats?.pub, reader = claims.sub;
+  if (!reader || !pub?.allow?.length) return ep;
+  const stream = chatStream(space), create = `$JS.API.CONSUMER.CREATE.${stream}`;
+  const permits = (route: string) => pub.allow!.some(p => subjectMatches(p, route)) && !pub.deny?.some(p => subjectMatches(p, route));
+  if (permits(create)) return ep;
+  const slots = Array.from({ length: HISTORY_READERS }, (_, i) => `${create}.${historyReaderConsumer(reader,i)}.`);
+  return {
+    listChannels: () => ep.listChannels(), dmHistory: opts => ep.dmHistory(opts),
+    multiChannelHistory(channels, opts) {
+      const named = channels.filter(channel => {
+        if (!isConcreteChannel(channel)) throw new Error("a listed CHAT channel is not concrete");
+        const filter = chatSubject(space, "*", "*", assertValidChannel(channel));
+        const matches = slots.map(prefix => permits(prefix + filter));
+        if (matches.some(Boolean) && !matches.every(Boolean)) throw new Error("CHAT history reader slots have different grants");
+        return matches[0];
+      });
+      if (channels.length && !named.length) throw new Error("no listed CHAT channel has a usable history reader grant");
+      return ep.multiChannelHistory(named, { ...opts, batch: 1 });
+    },
+  };
 }
 
 /** The channels this dashboard LISTS and BACKFILLS: chat only.
