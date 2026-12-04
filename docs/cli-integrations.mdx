@@ -279,14 +279,21 @@ the service with both capabilities as its ceiling:
 cotal service-endpoint approve <proposalId> --caller-ceiling browser-use.drive,browser-use.watch --space <space>
 ```
 
+A session closes when its run ends: as soon as a `status` or `stop-run` answer shows the run ended,
+the server stops its browser. A `run` that sets `keepSession` keeps its session open for a follow-up
+`run` with its `sessionId`. A follow-up to a session whose latest run did not set `keepSession` is
+refused with `failed-precondition`. For one lease period after its run ended, the caller can still
+read the run with `status`.
+
 A session whose caller makes no call for `--lease` seconds (default 180) closes: its run is
 cancelled and its browser stopped. An agent must call `status` at least once per lease period while
 a run is going. A caller whose grant is removed can no longer call, so its sessions close the same
 way. A stop that fails is tried again until the browser stops. `--max-sessions` (default 2) limits
 sessions, and a closing session counts until Browser Use reports each of its runs ended and its
 browser stopped.
-`--max-run-cost` (default 1) is the USD budget Browser Use enforces on each run, and `--model` picks
-the Browser Use model. Ctrl-C or SIGTERM stops every browser the server opened.
+`--max-run-cost` (default 1) is the USD model and search budget sent with every run, which Browser
+Use applies to the whole session, and `--model` picks the Browser Use model. Ctrl-C or SIGTERM stops
+every browser the server opened.
 
 The server records every run start in a custody file in the space's protected state folder before
 it asks Browser Use, and holds a lock on that file while it runs, so a second server for the same
