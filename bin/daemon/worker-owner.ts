@@ -401,9 +401,16 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
       retire(from);
       log(`daemon: activated worker ${version} with machine connections retained`);
     } catch (error) {
-      if (next) retire(next);
-      if (paused && active === from) { writer = from; await from.calls.call("resume", [from.generation.token]); }
       state(version, `activation failed: ${error instanceof Error ? error.message : String(error)}`);
+      if (next) {
+        if (writer === next) {
+          writer = undefined;
+          generations.delete(next.generation.ticket.unit);
+          await linuxDaemonWorkerHost.stop(next.generation.ticket.unit);
+          next.channel.close();
+        } else retire(next);
+      }
+      if (paused && active === from) { writer = from; await from.calls.call("resume", [from.generation.token]); }
       throw error;
     } finally { switchingWriter = false; }
   };
