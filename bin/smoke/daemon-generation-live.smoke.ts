@@ -35,9 +35,28 @@ if (args.includes("--published-watcher")) {
   process.env.COTAL_HOME = join(root, "home");
   mkdirSync(process.env.COTAL_HOME, { mode: 0o700 });
   Object.defineProperty(globalThis, Symbol.for("cotal.execution.identity"), { value: Object.freeze({ logicalEntry: entry, loadedEntry: entry, launchEntry: entry }) });
-  const { recordUpdateActivation } = await import("@cotal-ai/workspace");
+  const { deferredUpdateActivation, recordUpdateActivation } = await import("@cotal-ai/workspace");
   const { watchDaemonGeneration } = await import(pathToFileURL(join(published, "dist/daemon/generation.js")).href) as typeof import("../daemon/generation.js");
-  recordUpdateActivation(entry, "0.192.1", waitForLegacySeats);
+  let reason = waitForLegacySeats as string;
+  if (args.includes("--published-seat-race")) {
+    const { assertHostedGenerationEmpty } = await import(pathToFileURL(join(published, "dist/daemon/manager.js")).href) as typeof import("../daemon/manager.js");
+    await assertHostedGenerationEmpty(0, "alpha", "", async () => []);
+    // A seat arrives after the census. The released client wraps the actual fence refusal.
+    await assert.rejects(assertHostedGenerationEmpty(1, "alpha", "", async () => []), (error: Error) => {
+      reason = `restart preparation was not confirmed: the daemon refused managers-prepare-restart: SEATS_ACTIVE ${error.message}`;
+      return true;
+    });
+  }
+  recordUpdateActivation(entry, "0.192.1", reason);
+  if (args.includes("--published-seat-race")) {
+    releaseWatcherActivation(entry, "0.192.2");
+    assert.equal(deferredUpdateActivation(entry, "0.192.1"), reason, "a different target cannot release the deferral");
+    const unrelated = "restart preparation was not confirmed: the daemon could not answer";
+    recordUpdateActivation(entry, "0.192.1", unrelated);
+    releaseWatcherActivation(entry, "0.192.1");
+    assert.equal(deferredUpdateActivation(entry, "0.192.1"), unrelated, "an unrelated refusal remains deferred");
+    recordUpdateActivation(entry, "0.192.1", reason);
+  }
   if (args.includes("--resume-published")) {
     process.env.XDG_CONFIG_HOME = join(root, "config");
     const snapshot = join(process.env.XDG_CONFIG_HOME, "cotal", ".update-snapshot-fixture");
@@ -52,7 +71,7 @@ if (args.includes("--published-watcher")) {
         finishDeferredActivation: version => releaseWatcherActivation(entry, version),
       }, { v: 1, previous: "0.192.0", target: "0.192.1", installed: "0.192.1", phase: "verified-ready",
         reason: "fixture updater ended after reconciliation", recordedAt: new Date().toISOString(), execution: join(root, "execution.json"), snapshot,
-        admission: { disposition: "deferred", occupied: 1, hostedSpaces: ["alpha"], reason: waitForLegacySeats },
+        admission: { disposition: "deferred", occupied: 1, hostedSpaces: ["alpha"], reason },
       }, []);
     } finally { release(); }
   } else releaseWatcherActivation(entry, "0.192.1");
