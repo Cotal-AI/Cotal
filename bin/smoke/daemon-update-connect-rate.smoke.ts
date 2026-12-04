@@ -498,6 +498,14 @@ try {
       while ((await readGoalStatus(action, refs[0]!))?.value.state !== "uncertain" && Date.now() < until) await sleep(100);
       assert.equal((await readGoalStatus(action, refs[0]!))?.value.state, "uncertain");
       assert.equal((await readGoalStatus(action, refs[1]!))?.value.state, "accepted");
+      let restored: HostedManager | undefined;
+      do {
+        const status = await queryDaemon({ paths });
+        restored = status.ok ? status.result.managers?.find(row => row.space === ON) : undefined;
+        if (restored?.state === "answering") break;
+        await sleep(100);
+      } while (Date.now() < until);
+      assert.equal(restored?.state, "answering");
       const log = readFileSync(join(daemonManagerRoot(ON, home), "manager.log"), "utf8");
       check("goal sweep reports completed examination after processing its own goal and a sibling turn", log.includes("manager startup: examined 2 of 2 predecessor goals"));
     } finally { await writer.close(); }
