@@ -2,12 +2,13 @@
 import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { skipSuite } from "@cotal-ai/smoke-kit";
+import { releaseWatcherActivation, waitForLegacySeats } from "../daemon/update-watcher-admission.js";
 
 if (process.platform !== "linux") skipSuite("daemon-generation-live: Linux only");
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -23,6 +24,43 @@ async function run(args: string[], env = process.env, cpuQuota?: string): Promis
   if (code !== 0) throw new Error(`generation acceptance subprocess exited ${code}`);
 }
 const args = process.argv.slice(2);
+if (args.includes("--published-watcher")) {
+  const published = process.env.COTAL_PUBLISHED_WATCHER_PACKAGE;
+  assert.ok(published, "point COTAL_PUBLISHED_WATCHER_PACKAGE to a private npm install of cotal-ai@0.192.0");
+  assert.equal(JSON.parse(readFileSync(join(published, "package.json"), "utf8")).version, "0.192.0");
+  const dist = join(root, "dist"), entry = join(dist, "cotal.js");
+  mkdirSync(dist, { mode: 0o700 });
+  writeFileSync(entry, 'console.log("cotal-ai 0.192.1");\n');
+  writeFileSync(join(root, "package.json"), JSON.stringify({ name: "cotal-ai", version: "0.192.1", bin: { cotal: "./dist/cotal.js" } }));
+  process.env.COTAL_HOME = join(root, "home");
+  mkdirSync(process.env.COTAL_HOME, { mode: 0o700 });
+  Object.defineProperty(globalThis, Symbol.for("cotal.execution.identity"), { value: Object.freeze({ logicalEntry: entry, loadedEntry: entry, launchEntry: entry }) });
+  const { recordUpdateActivation } = await import("@cotal-ai/workspace");
+  const { watchDaemonGeneration } = await import(pathToFileURL(join(published, "dist/daemon/generation.js")).href) as typeof import("../daemon/generation.js");
+  recordUpdateActivation(entry, "0.192.1", waitForLegacySeats);
+  releaseWatcherActivation(entry, "0.192.1");
+  let occupied = true;
+  let inspected = false;
+  let activated = false;
+  const stop = watchDaemonGeneration("0.192.0", async () => {
+    inspected = true;
+    if (occupied) throw new Error("waiting for 1 seat");
+    activated = true;
+  }, console.log);
+  const until = async (check: () => boolean) => {
+    const deadline = Date.now() + 15_000;
+    while (!check() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+    assert.ok(check(), "published watcher did not advance");
+  };
+  try {
+    await until(() => inspected);
+    assert.equal(activated, false);
+    occupied = false;
+    await until(() => activated);
+    console.log("daemon-generation-live: published 0.192.0 watcher activated after the last seat finished");
+  } finally { stop(); }
+  process.exit(0);
+}
 if (args.length === 0 || args.includes("--retain-hosted-repro")) {
   const home = join(root, "copy-home"), source = join(root, "copy-source");
   mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });

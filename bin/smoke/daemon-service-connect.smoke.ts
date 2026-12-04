@@ -138,10 +138,12 @@ const retiredAppRuntime = process.env.COTAL_DAEMON_RETIRED_APP_RUNTIME;
 const upgrading = ["--upgrade-repro", "--update-repro", "--setup-upgrade-repro"].some((flag) => process.argv.includes(flag));
 const retainHostedRepro = process.argv.includes("--retain-hosted-repro");
 const retainedSelfUpdate = process.argv.includes("--retained-self-update");
+const retainedInterruptedUpdate = process.argv.includes("--retained-interrupted-update");
 // AGTEC-7275 qualification: the retained-Manager slice still restarts the daemon's serving sockets.
 const retainedServiceConnection = process.argv.includes("--retained-service-connection");
 const retainedAutoUpdate = process.argv.includes("--retained-auto-update");
 const retainedOfflineStop = process.argv.includes("--retained-offline-stop");
+const retainedOfflineLogout = process.argv.includes("--retained-offline-logout");
 const retainedAdoptionRetry = process.argv.includes("--retained-adoption-retry");
 const retainedWithdrawal = process.argv.includes("--retained-withdrawal");
 const retainedReadOnlyInstall = process.argv.includes("--retained-readonly-install");
@@ -852,7 +854,7 @@ if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-e
 } else if (${retainedOfflineStop} && args.includes('--property=UnitFileState')) {
   console.log('disabled');
 } else if (${retainedOfflineStop} && args.includes('stop') && args.at(-1) === 'cotal-daemon.service') {
-} else if (${retainedOfflineStop || retainedWithdrawal} && args.includes('stop') && /^cotal-manager-[a-f0-9-]+\\.service$/.test(args.at(-1))) {
+} else if (${retainedOfflineStop || retainedOfflineLogout || retainedWithdrawal} && args.includes('stop') && /^cotal-manager-[a-f0-9-]+\\.service$/.test(args.at(-1))) {
   const fs = require('node:fs');
   const pid = Number(fs.readFileSync(${JSON.stringify(native)} + '/' + args.at(-1), 'utf8'));
   process.kill(pid, 'SIGTERM');
@@ -5941,6 +5943,18 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               check("RH a read-only global installation hosts an answering Manager and live seat", true);
               return;
             }
+            if (retainedOfflineLogout) {
+              recordingRestart = false;
+              await killAndAwaitExit(child, "SIGKILL");
+              const refused = (await desktop({ op: "logout", idp: idpUrl })).at(-1);
+              assert.equal(errorOf(refused!).code, "AGENTS_RUNNING", JSON.stringify(refused));
+              assert.equal(processBirth(previous.pid), birth);
+              const stopped = (await desktop({ op: "logout", idp: idpUrl, stopAgents: true })).at(-1);
+              assert.equal(stopped?.ok, true, JSON.stringify(stopped));
+              assert.ok(processBirth(manager.pid) !== managerBirth || /\) [ZX] /.test(readFileSync(`/proc/${manager.pid}/stat`, "utf8")));
+              check("RH offline sign-out requires consent and retires only the selected account's retained Manager", true);
+              return;
+            }
             if (retainedOfflineStop) {
               recordingRestart = false;
               await killAndAwaitExit(child, "SIGKILL");
@@ -5977,10 +5991,39 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                 return;
               }
             } else if (retainedSelfUpdate) {
-              const updater = spawn(cliNode, [cliEntry, "update", "--self", ...(occupiedBridgeRepro ? ["--stop-agents"] : [])], { cwd: root, env: { ...env, npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
+              const gate = join(root, "updater-before-completion");
+              const preload = join(root, "updater-before-completion.cjs");
+              if (retainedInterruptedUpdate) writeFileSync(preload, `const fs = require('node:fs');
+const write = process.stdout.write;
+if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...rest) {
+  if (String(chunk).includes('Removing completed update recovery snapshot')) {
+    fs.writeFileSync(${JSON.stringify(gate)}, 'ready');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120000);
+  }
+  return write.call(this, chunk, ...rest);
+};`);
+              const updater = spawn(cliNode, [cliEntry, "update", "--self", ...(occupiedBridgeRepro ? ["--stop-agents"] : [])], { cwd: root, env: { ...env, ...(retainedInterruptedUpdate ? { NODE_OPTIONS: `--require=${preload}` } : {}), npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
               let output = "";
               updater.stdout.on("data", bytes => { output += String(bytes); });
               updater.stderr.on("data", bytes => { output += String(bytes); });
+              if (retainedInterruptedUpdate) {
+                try {
+                  const deadline = Date.now() + 180_000;
+                  while (!existsSync(gate) && updater.exitCode === null && Date.now() < deadline) await sleep(100);
+                  assert.ok(existsSync(gate), output);
+                  const published = await readyAfter("0.151.3", before.pid);
+                  assert.equal(published.version, "0.151.3");
+                  assert.equal(readUpdateRecovery()?.phase, "verified-ready");
+                  await killAndAwaitExit(updater, "SIGKILL");
+                  const restored = await readyAfter("0.151.2", published.pid);
+                  assert.equal(restored.version, "0.151.2", "the daemon must finish rollback without waiting on its own reconcile child");
+                  assert.equal(processBirth(manager.pid), managerBirth);
+                  assert.deepEqual(await seat(), previous);
+                  assert.deepEqual(await lease(), leaseBefore);
+                  check("RH interrupted update restores A with the same Manager, seat and mesh lease", true);
+                } finally { if (updater.exitCode === null && updater.signalCode === null) await killAndAwaitExit(updater, "SIGKILL"); }
+                return;
+              }
               const code = await new Promise<number | null>((resolve, reject) => { updater.once("error", reject); updater.once("close", resolve); });
               console.log("RH self-update", JSON.stringify({ code, output }));
               assert.equal(code, 0, `occupied cotal update --self must succeed without stopping agents or asking for consent: ${output.trim()}`);
@@ -6037,13 +6080,15 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               : "RH installed daemon activates B with the same answering Manager and seat", true);
             if (retainedWithdrawal) {
               const intent = join(home, "daemon", spaceSegment(ON), "manager-host.json");
-              writeFileSync(`${intent}.withdrawn`, JSON.stringify({ v: 1, space: ON }), { mode: 0o600 });
+              writeFileSync(`${intent}.withdrawn`, JSON.stringify({ v: 1, space: ON, local: true }), { mode: 0o600 });
+              const remoteBefore = deregisterRequests;
               rmSync(intent);
               await killAndAwaitExit(child, "SIGKILL");
               const deadline = Date.now() + 30_000;
               while (existsSync(`${intent}.withdrawn`) && Date.now() < deadline) await sleep(250);
               assert.equal(existsSync(`${intent}.withdrawn`), false, "startup must finish the recorded withdrawal after the daemon crashes");
               assert.equal(existsSync(intent), false, "withdrawal must not recreate hosting intent");
+              assert.equal(deregisterRequests, remoteBefore, "a crash must not turn local withdrawal into remote deregistration");
               check("RH startup completes a durable Manager withdrawal", true);
               return;
             }

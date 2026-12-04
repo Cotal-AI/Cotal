@@ -1,10 +1,18 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import type { DaemonPaths } from "./endpoint.js";
 import { readManagerCleanup } from "./manager-cleanup.js";
 import type { Live } from "./manager.js";
 import { assertManagerUserService, findManagerUnit, ManagerUnit } from "./manager-unit.js";
 
 export const withdrawalFile = (intent: string) => `${intent}.withdrawn`;
+
+export function withdrawalOptions(intent: string, space: string): { local?: boolean } | undefined {
+  const file = withdrawalFile(intent);
+  if (!existsSync(file)) return;
+  const saved = JSON.parse(readFileSync(file, "utf8")) as { v?: unknown; space?: unknown; local?: unknown };
+  if (saved?.v !== 1 || saved.space !== space || (saved.local !== undefined && typeof saved.local !== "boolean")) throw new Error("Invalid hosted Manager withdrawal record");
+  return { local: saved.local === true };
+}
 
 type Adoption = {
   home: string;

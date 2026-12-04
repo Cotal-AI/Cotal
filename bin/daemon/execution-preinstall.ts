@@ -8,6 +8,7 @@ import { installedDaemonIdentity, preflightInstalledDaemon } from "./install.js"
 import { observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { processBirth } from "./lifetime.js";
 import { withStartupReceiptForUpdate } from "./startup-recovery.js";
+import { waitForHostedHandoff, waitForLegacySeats } from "./update-watcher-admission.js";
 
 export interface ExecutionPreinstallRequest {
   readonly v: 1;
@@ -43,11 +44,8 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
         if (!sameUpdateDaemon(daemon, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target admission");
         return { daemon, hostedSpaces, occupied: 0, admission: { disposition: "retain-hosted", occupied: null, hostedSpaces } as const };
       }
-      // Released watchers retry this prefix after publication. Other deferred reasons keep
-      // activation held until another command, and released parents reject new enum values.
-      const legacyLinuxWait = "The new Cotal version is waiting for the background service to activate it safely.";
       if (process.platform === "linux" && reply.result.hostedHandoff === true) {
-        admission = { ...deferred(legacyLinuxWait), hostedSpaces };
+        admission = { ...deferred(waitForHostedHandoff), hostedSpaces };
         if (!sameUpdateDaemon(daemon, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target admission");
         return { daemon, hostedSpaces, occupied: 0, admission };
       }
@@ -80,7 +78,7 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
         });
       }
       admission = occupied === 0 ? { disposition: "restart-empty", occupied: 0, hostedSpaces }
-        : process.platform === "linux" ? { ...deferred("The new Cotal version is waiting for the running agents to finish. The background service will switch automatically."), occupied, hostedSpaces }
+        : process.platform === "linux" ? { ...deferred(waitForLegacySeats), occupied, hostedSpaces }
         : { disposition: "consent-stop", occupied, hostedSpaces, inventory };
     }
   } catch (error) {

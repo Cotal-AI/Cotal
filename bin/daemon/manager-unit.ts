@@ -49,7 +49,7 @@ function readIdentity(file: string, ticket: Ticket): Identity {
 const launchId = (ticket: Ticket) => createHash("sha256").update(ticket.nonce).digest("hex");
 
 function processGroup(pid: number): string | undefined {
-  return /^0::(\/[^\r\n]*)$/m.exec(readFileSync(`/proc/${pid}/cgroup`, "utf8"))?.[1];
+  return /^0::(\/[^\r\n]*)\n?$/.exec(readFileSync(`/proc/${pid}/cgroup`, "utf8"))?.[1];
 }
 
 export async function assertManagerUserService(): Promise<void> {

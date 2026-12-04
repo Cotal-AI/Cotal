@@ -22,6 +22,7 @@ import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.j
 import { connectorConfigDir, findMesh, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath } from "@cotal-ai/workspace";
 import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
+import { releaseWatcherActivation, waitForLegacySeats } from "./update-watcher-admission.js";
 import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLifecycle } from "./update-generation-win32.js";
 import { assertUpdateDaemon, hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { reclaimInterruptedUpdateSnapshots } from "./update-snapshot-cleanup.js";
@@ -411,7 +412,7 @@ const composed: Command = { ...command, async run(args) {
   const consumeAdmission = async (flags: Record<string, unknown>): Promise<boolean | string> => {
     if (admission?.disposition !== "consent-stop") return false;
     if (process.platform === "linux") {
-      const reason = "The new Cotal version is waiting for the running agents to finish. The background service will switch automatically.";
+      const reason = waitForLegacySeats;
       deferActivation(reason, admission.occupied);
       return reason;
     }
@@ -657,9 +658,13 @@ const composed: Command = { ...command, async run(args) {
       }
     };
   }, waitForInstalledGeneration: async (version: string, verifyOnly = false) => {
+    // A daemon doing guarded recovery cannot exit for the restored generation until this child exits.
+    if (recoveryAdmission?.phase === "restoring" && admission?.disposition === "retain-hosted" && inheritedAdmission === admission && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") return;
     if (verifyOnly) return waitForInstalledDaemonGeneration(version, { installed: () => true, quiet: true });
     if (hasParkedNativeStartupRollback(version)) return;
     if (admission?.disposition === "deferred") {
+      const entry = logicalExecutionEntry();
+      if (process.platform === "linux" && entry && (!recoveryAdmission || recoveryAdmission.phase !== "restoring")) releaseWatcherActivation(entry, version);
       // The reconcile child must finish successfully. The publishing parent owns the final outcome.
       if (!systemdActivationDeferred() || !targetReceipt?.daemon) return;
       const pid = targetReceipt.daemon.pid;
@@ -823,7 +828,7 @@ const composed: Command = { ...command, async run(args) {
     }
     if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
     if (blockedAgents.length) {
-      if (process.platform === "linux") return deferForWorkflow("The new Cotal version is waiting for the running agents to finish. The background service will switch automatically.", standaloneReconcile, deferActivation);
+      if (process.platform === "linux") return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
       const consent = await consentToStop(flags, () => summary);
       if (!consent) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `cannot preserve running agents on this computer during update (${summary}); restarting would end them`, { remedy: "save their work, then run `cotal update --self --stop-agents` to stop them and finish the update" });

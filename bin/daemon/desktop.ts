@@ -550,7 +550,7 @@ function desktopActivation(status: import("./protocol.js").DaemonStatus, version
   const generation = status.generation;
   if (process.platform !== "linux") return {};
   const compatible = status.version !== version && status.state === "ready" && typeof status.pid === "number" && typeof status.startedAt === "string";
-  const pending = generation?.installed === version && /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.)/.test(generation.waiting);
+  const pending = generation?.installed === version && /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.|The background service will switch to the new version after the running agents finish\.)/.test(generation.waiting);
   return { ...(compatible ? { compatibleServiceVersion: true } : {}), ...(generation ? {
     generation: { installed: generation.installed, running: generation.running,
       waiting: pending ? "The background service will switch to the new version after the running agents finish." : "The background service is checking the installed version." },

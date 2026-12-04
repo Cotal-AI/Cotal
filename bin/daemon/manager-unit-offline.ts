@@ -29,3 +29,10 @@ export function offlineHostedAgents(paths: DaemonPaths, home?: string): Promise<
 export async function stopIndependentManagers(paths: DaemonPaths, home?: string): Promise<void> {
   await withUnits(paths, home, async (_space, unit) => unit.stopUnit());
 }
+
+export async function stopIndependentManager(paths: DaemonPaths, home: string, space: string): Promise<void> {
+  if (process.platform !== "linux") return;
+  const unit = await findManagerUnit(home, space, paths, false);
+  if (!unit) return;
+  try { await unit.stopUnit(); } finally { unit.release(); }
+}

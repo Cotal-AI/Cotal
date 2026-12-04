@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, type ManagerChild } from "./manager-unit.js";
-import { attachHostedManagerUnit, attachHostedManagerUnits, verifyHostedHandoff, withdrawalFile } from "./manager-adoption.js";
+import { attachHostedManagerUnit, attachHostedManagerUnits, verifyHostedHandoff, withdrawalFile, withdrawalOptions } from "./manager-adoption.js";
 import type { DaemonPaths } from "./endpoint.js";
 import { appendFileSync, chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -1142,7 +1142,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     return attachingUnits ??= attachHostedManagerUnits(initial ? spaces(true) : [...blockedUnits.keys()], async space => {
       const attached = await attachUnit(space);
       blockedUnits.delete(space);
-      if (!attached && !initial && withdrawing(space)) setImmediate(() => void api.disconnect(space).catch(() => {}));
+      if (!attached && !initial && withdrawing(space)) setImmediate(() => void Promise.resolve().then(() => api.disconnect(space, withdrawalOptions(daemonManagerIntentFile(space, home), space))).catch(() => {}));
       else if (!attached && !initial && existsSync(daemonManagerIntentFile(space, home))) setImmediate(() => void start(space).catch(() => {}));
       return attached;
     }, blockedUnits).finally(() => {
@@ -1293,9 +1293,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       if (blockedUnits.has(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "The retained Manager could not be verified; its registration and hosting intent were kept", "The background service kept the Manager registration.");
       // A crash during child shutdown must not restore a withdrawn hosting intent.
       const intent = daemonManagerIntentFile(space, home);
+      if (withdrawing(space)) options = { ...options, ...withdrawalOptions(intent, space) };
       const { file: cleanupFile, saveCleanup, remove } = observedCleanupWrites(home, space, writes?.failed);
       const hadIntent = existsSync(intent);
-      if (linuxUnits && hadIntent) writeSecretFileAtomic(withdrawalFile(intent), JSON.stringify({ v: 1, space }));
+      if (linuxUnits && hadIntent && !withdrawing(space)) writeSecretFileAtomic(withdrawalFile(intent), JSON.stringify({ v: 1, space, local: options?.local === true }));
       remove(intent);
       const l = live.get(space);
       if (l) {
@@ -1364,7 +1365,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       };
       const intended = spaces();
       await Promise.all(intended.map(async (space) => {
-        if (existsSync(withdrawalFile(daemonManagerIntentFile(space, home)))) { try { await this.disconnect(space); } catch (error) { recordRefusal(space, error); } return; }
+        if (withdrawing(space)) { try { await this.disconnect(space, withdrawalOptions(daemonManagerIntentFile(space, home), space)); } catch (error) { recordRefusal(space, error); } return; }
         if (blockedUnits.has(space)) { if (!live.get(space)?.child) recordRefusal(space, blockedUnits.get(space)); return; }
         if (live.get(space)?.child instanceof ManagerUnit) return;
         const invalid = recordError(space);
@@ -1380,7 +1381,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           // Their presence alone proves neither withdrawal nor a cleanup request. Keep them
           // for an explicit disconnect, without fencing a machine connection being restored.
           if (cleanup?.phase === "hosted" && !withdrawing(space)) continue;
-          await this.disconnect(space);
+          await this.disconnect(space, withdrawalOptions(daemonManagerIntentFile(space, home), space));
         } catch (error) {
           if (!(error instanceof HostedManagerRefusal)) recordRefusal(space, error);
         }

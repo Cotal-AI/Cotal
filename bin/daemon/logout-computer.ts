@@ -1355,9 +1355,24 @@ async function verifyStoppedDaemonQuiescence(paths: DaemonPaths, daemonHome: str
   return undefined;
 }
 
-async function executeStoppedLocalOnlyLogout(home: string, normalized: string, version: string, daemonHome: string | undefined): Promise<DaemonLogoutOutcome> {
-  const services = createServiceConnections(home);
+async function offlineLogoutManagers(paths: DaemonPaths, home: string, version: string, daemonHome: string | undefined) {
+  const { offlineHostedAgents, stopIndependentManager } = await import("./manager-unit-offline.js");
+  const inventory = await offlineHostedAgents(paths, home);
   const managers = createHostedManagers(home, version, daemonHome);
+  return { ...managers,
+    hasLiveChild: (space: string) => inventory.some(row => row.space === space) || managers.hasLiveChild(space),
+    agents: async () => inventory,
+    async disconnect(space: string, options?: { account?: boolean; local?: boolean }) {
+      await stopIndependentManager(paths, home, space);
+      return managers.disconnect(space, options);
+    },
+  };
+}
+
+async function executeStoppedLocalOnlyLogout(paths: DaemonPaths, home: string, normalized: string, version: string, daemonHome: string | undefined): Promise<DaemonLogoutOutcome> {
+  const services = createServiceConnections(home);
+  const managers = await offlineLogoutManagers(paths, home, version, daemonHome).catch(() => undefined);
+  if (!managers) return localOnlyFailure("Cotal couldn't verify the retained Managers, so it kept your saved sign-in.", []);
   let reconciler: ReturnType<typeof createAccountReconciler> | undefined;
   try {
     try { reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers)); }
@@ -1463,10 +1478,11 @@ export async function runStoppedDaemonLogout(opts: {
     }
     if (localOnly) {
       if (!exclusion) return stoppedLocalOnlyLockFailure(paths.lock);
-      return await executeStoppedLocalOnlyLogout(home, normalized, version, daemonHome);
+      return await executeStoppedLocalOnlyLogout(paths, home, normalized, version, daemonHome);
     }
     const services = createServiceConnections(home);
-    const managers = createHostedManagers(home, version, daemonHome);
+    const managers = await offlineLogoutManagers(paths, home, version, daemonHome).catch(() => undefined);
+    if (!managers) return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "Cotal couldn't verify the retained Managers, so it kept your saved sign-in." } };
     try {
       const reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers));
       const offlineAccount: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn"> = {

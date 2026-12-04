@@ -510,8 +510,9 @@ It verifies the replacement entry's reported version and its recorded native ser
 Managers launched in separate systemd user services keep their agents and mesh connections when
 the background service updates or recovers from a crash. Status marks these Managers as retained
 and reports the version they started with. Managers launched after activation use the new version.
-If the running Linux service predates this support, it switches automatically after its agents
-finish. During that first upgrade, the app continues to use the controls the running service supports.
+For a first upgrade from Linux Cotal 0.192.0, the installed service switches automatically after
+its agents finish. The updated app can use the controls the running service supports during that
+time. Updates initiated by older releases have not been qualified for this behavior.
 
 For Managers outside machine-daemon hosting, `update` reads the selected running manager before
 disk reconciliation. A machine with no recorded
