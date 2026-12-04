@@ -144,6 +144,7 @@ const retainedServiceConnection = process.argv.includes("--retained-service-conn
 const retainedAutoUpdate = process.argv.includes("--retained-auto-update");
 const retainedOfflineStop = process.argv.includes("--retained-offline-stop");
 const retainedOfflineLogout = process.argv.includes("--retained-offline-logout");
+const retainedInterruptedLogout = process.argv.includes("--retained-interrupted-logout");
 const retainedAdoptionRetry = process.argv.includes("--retained-adoption-retry");
 const retainedWithdrawal = process.argv.includes("--retained-withdrawal");
 const retainedReadOnlyInstall = process.argv.includes("--retained-readonly-install");
@@ -865,6 +866,7 @@ if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-e
     if (Date.now() >= until) process.exit(89);
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   }
+  if (${retainedInterruptedLogout}) process.kill(process.ppid, 'SIGKILL');
 } else process.exit(89);
 `, { mode: 0o700 });
     if (retainHostedRepro) writeFileSync(join(native, "systemd-run"), `#!${process.execPath}
@@ -5949,6 +5951,17 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               const refused = (await desktop({ op: "logout", idp: idpUrl })).at(-1);
               assert.equal(errorOf(refused!).code, "AGENTS_RUNNING", JSON.stringify(refused));
               assert.equal(processBirth(previous.pid), birth);
+              if (retainedInterruptedLogout) {
+                await assert.rejects(desktop({ op: "logout", idp: idpUrl, stopAgents: true }));
+                const intent = join(home, "daemon", spaceSegment(ON), "manager-host.json");
+                assert.ok(existsSync(`${intent}.withdrawn`), "interrupted offline sign-out must leave a durable withdrawal before stopping the unit");
+                child = await startDaemon();
+                const deadline = Date.now() + 15_000;
+                while (existsSync(`${intent}.withdrawn`) && Date.now() < deadline) await sleep(100);
+                assert.equal(existsSync(intent), false, "startup must finish the withdrawal without relaunching the Manager");
+                check("RH interrupted offline sign-out leaves no Manager to relaunch", true);
+                return;
+              }
               const stopped = (await desktop({ op: "logout", idp: idpUrl, stopAgents: true })).at(-1);
               assert.equal(stopped?.ok, true, JSON.stringify(stopped));
               assert.ok(processBirth(manager.pid) !== managerBirth || /\) [ZX] /.test(readFileSync(`/proc/${manager.pid}/stat`, "utf8")));

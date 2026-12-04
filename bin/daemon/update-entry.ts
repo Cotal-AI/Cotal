@@ -480,6 +480,10 @@ const composed: Command = { ...command, async run(args) {
     }
   }
   const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux", spawnGlobal: spawnWithWindowsDeferral,
+    finishDeferredActivation(version: string) {
+      const entry = logicalExecutionEntry();
+      if (process.platform === "linux" && entry) releaseWatcherActivation(entry, version);
+    },
     async collectCompletedConnectorSets(version: string) { connectorSetsCollected = true; await collectConnectorSets(args.values, version); },
     claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => {
       const ancestors = new Set<number>();

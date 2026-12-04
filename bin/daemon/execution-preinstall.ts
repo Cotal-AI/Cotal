@@ -70,7 +70,9 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
           const count = (status.data as { agentCount?: unknown }).agentCount;
           if (!Number.isSafeInteger(count) || (count as number) < 0) throw new Error(`Manager ${manager.space} work count is unknown`);
           occupied += count as number;
-          if (count === 0) return;
+          // Linux never asks for consent to stop. The watching daemon checks live occupancy
+          // again before restart, so an exact agent list cannot affect this admission.
+          if (count === 0 || process.platform === "linux") return;
           const rows = await askManager(client, manager.space, target.server, "ps", undefined, target.auth, "owner", 3000, { instanceId });
           const agents = rows.data as { name: string; id: string; lifecycleUid: string }[];
           if (!rows.ok || !Array.isArray(agents) || agents.length !== count || agents.some(agent => !agent || [agent.name, agent.id, agent.lifecycleUid].some(value => typeof value !== "string" || !value))) throw new Error(`Manager ${manager.space} exact work inventory is unavailable`);

@@ -171,6 +171,7 @@ export interface UpdateRuntime {
   prepareReconciliation?(target: Record<string, unknown>): Promise<void>;
   /** Wait for the replacement, or return why native daemon activation remains incomplete. */
   waitForInstalledGeneration?(version: string, verifyOnly?: boolean): Promise<string | void>;
+  finishDeferredActivation?(version: string): void;
   /** Explain whether the machine daemon can act on the saved automatic-update preference. */
   automaticUpdateAdvice(): Promise<string | undefined>;
   extensions(): readonly InstalledExtension[];

@@ -1,10 +1,15 @@
 import { existsSync, readFileSync } from "node:fs";
+import { writeSecretFileAtomic } from "@cotal-ai/core";
 import type { DaemonPaths } from "./endpoint.js";
 import { readManagerCleanup } from "./manager-cleanup.js";
 import type { Live } from "./manager.js";
 import { assertManagerUserService, findManagerUnit, ManagerUnit } from "./manager-unit.js";
 
 export const withdrawalFile = (intent: string) => `${intent}.withdrawn`;
+
+export function recordManagerWithdrawal(intent: string, space: string, local: boolean): void {
+  if (!existsSync(withdrawalFile(intent))) writeSecretFileAtomic(withdrawalFile(intent), JSON.stringify({ v: 1, space, local }));
+}
 
 export function withdrawalOptions(intent: string, space: string): { local?: boolean } | undefined {
   const file = withdrawalFile(intent);

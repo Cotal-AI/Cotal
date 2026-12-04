@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, type ManagerChild } from "./manager-unit.js";
-import { attachHostedManagerUnit, attachHostedManagerUnits, verifyHostedHandoff, withdrawalFile, withdrawalOptions } from "./manager-adoption.js";
+import { attachHostedManagerUnit, attachHostedManagerUnits, recordManagerWithdrawal, verifyHostedHandoff, withdrawalFile, withdrawalOptions } from "./manager-adoption.js";
 import type { DaemonPaths } from "./endpoint.js";
 import { appendFileSync, chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -1296,7 +1296,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       if (withdrawing(space)) options = { ...options, ...withdrawalOptions(intent, space) };
       const { file: cleanupFile, saveCleanup, remove } = observedCleanupWrites(home, space, writes?.failed);
       const hadIntent = existsSync(intent);
-      if (linuxUnits && hadIntent && !withdrawing(space)) writeSecretFileAtomic(withdrawalFile(intent), JSON.stringify({ v: 1, space, local: options?.local === true }));
+      if (linuxUnits && hadIntent) recordManagerWithdrawal(intent, space, options?.local === true);
       remove(intent);
       const l = live.get(space);
       if (l) {

@@ -41,7 +41,8 @@ import { installedGenerationVersion } from "./generation.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { installedDaemonActivity, preflightInstalledDaemon } from "./install.js";
 import { excludeLifetime } from "./lifetime.js";
-import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
+import { createHostedManagers, daemonManagerIntentFile, HostedManagerRefusal } from "./manager.js";
+import { recordManagerWithdrawal, withdrawalOptions } from "./manager-adoption.js";
 import { managerCleanupFile, readManagerCleanup } from "./manager-cleanup.js";
 import type { LogoutChange, LogoutResult, LogoutRunningAgent } from "./protocol.js";
 import { createServiceConnections } from "./service.js";
@@ -1363,8 +1364,10 @@ async function offlineLogoutManagers(paths: DaemonPaths, home: string, version: 
     hasLiveChild: (space: string) => inventory.some(row => row.space === space) || managers.hasLiveChild(space),
     agents: async () => inventory,
     async disconnect(space: string, options?: { account?: boolean; local?: boolean }) {
+      const intent = daemonManagerIntentFile(space, home);
+      if (inventory.some(row => row.space === space)) recordManagerWithdrawal(intent, space, options?.local === true);
       await stopIndependentManager(paths, home, space);
-      return managers.disconnect(space, options);
+      return managers.disconnect(space, { ...options, ...withdrawalOptions(intent, space) });
     },
   };
 }

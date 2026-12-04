@@ -38,7 +38,24 @@ if (args.includes("--published-watcher")) {
   const { recordUpdateActivation } = await import("@cotal-ai/workspace");
   const { watchDaemonGeneration } = await import(pathToFileURL(join(published, "dist/daemon/generation.js")).href) as typeof import("../daemon/generation.js");
   recordUpdateActivation(entry, "0.192.1", waitForLegacySeats);
-  releaseWatcherActivation(entry, "0.192.1");
+  if (args.includes("--resume-published")) {
+    process.env.XDG_CONFIG_HOME = join(root, "config");
+    const snapshot = join(process.env.XDG_CONFIG_HOME, "cotal", ".update-snapshot-fixture");
+    mkdirSync(snapshot, { recursive: true, mode: 0o700 });
+    const { claimUpdateClosureAccess } = await import("@cotal-ai/workspace");
+    const { updateRuntime } = await import("@cotal-ai/cli/update");
+    const { resumePublishedUpdate } = await import("../../implementations/cli/src/lib/update-recovery-state.js");
+    const release = claimUpdateClosureAccess();
+    try {
+      await resumePublishedUpdate({ ...updateRuntime, executionGlobalRoot: () => root, claimGlobalUpdate: () => () => {},
+        recoverExecution: journal => ({ entry, journal, verifyPublished: () => true, async preflight() {}, restore() {}, verify() {}, publish() {} }),
+        finishDeferredActivation: version => releaseWatcherActivation(entry, version),
+      }, { v: 1, previous: "0.192.0", target: "0.192.1", installed: "0.192.1", phase: "verified-ready",
+        reason: "fixture updater ended after reconciliation", recordedAt: new Date().toISOString(), execution: join(root, "execution.json"), snapshot,
+        admission: { disposition: "deferred", occupied: 1, hostedSpaces: ["alpha"], reason: waitForLegacySeats },
+      }, []);
+    } finally { release(); }
+  } else releaseWatcherActivation(entry, "0.192.1");
   let occupied = true;
   let inspected = false;
   let activated = false;
