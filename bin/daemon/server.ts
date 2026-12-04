@@ -164,7 +164,7 @@ export interface ServeOptions {
   readonly stopAllowed?: (peer?: DaemonPeerLifetime) => Promise<boolean | { state: "owned" | "not-owned" | "unknown" }>;
   /** Native startup admission, checked under the lifetime lock before publishing an endpoint. */
   readonly admit?: () => void;
-  readonly linuxManagerUnits?: boolean;
+  readonly independentManagerUnits?: boolean;
 }
 
 /** A published endpoint: closing it stops new connections and removes only what it published. */
@@ -224,7 +224,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   const counters: ServerCounters = { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0, connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0 };
   const machineHome = opts.sessionDir ?? homeCotalDir();
   const records = join(machineHome, "daemon");
-  const remoteWithdrawals = opts.linuxManagerUnits ? await resumeIndependentWithdrawals(paths, machineHome, log) : [];
+  const remoteWithdrawals = opts.independentManagerUnits ? await resumeIndependentWithdrawals(paths, machineHome, log) : [];
   const diskFull = createDiskFullState(() => notifyStatusWatchers());
   const observeDiskFull = diskFull.observe;
   const observeRequest = (error: unknown, space?: string) => {
@@ -245,7 +245,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   let notifyStatusWatchers = (): void => {};
   let restoreLifetime: (() => boolean) | undefined;
   const services = createServiceConnections(machineHome, observeDiskFull);
-  const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.linuxManagerUnits ? paths : undefined);
+  const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined);
   const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull);
   const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
   const serviceDeps = { home: machineHome, services, managers, account, reconciler, observeDiskFull };
@@ -255,7 +255,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
     diskFull: diskFull.full(), update: opts.updateStatus, version: opts.version, startedAt, generation,
     vitals: account.vitals(), vitalsError: account.vitalsError(), computer: account.name(), computerNameWarning: account.nameWarning(),
     managers: managers.all(), account: account.status(),
-  }), ...(opts.linuxManagerUnits ? { hostedHandoff: true as const } : {}) });
+  }), ...(opts.independentManagerUnits ? { hostedHandoff: true as const } : {}) });
   const statusWatchKey = (s: DaemonStatus): string => {
     const normAccount = (a: DaemonStatus["account"]) => a ? {
       ...a,
@@ -715,7 +715,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       // Every service connection, its endpoint and its renewal source close before the socket does.
       await servicesClosed;
       await resumed;
-      if (opts.linuxManagerUnits && explicitShutdown) await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, opts.sessionDir);
+      if (opts.independentManagerUnits && explicitShutdown) await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, opts.sessionDir);
       for (const s of sockets) s.destroy();
       await endpoint.close();
       // The lock is released only once this daemon's own endpoint is gone. If its socket is still

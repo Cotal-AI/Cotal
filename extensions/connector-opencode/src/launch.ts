@@ -30,7 +30,7 @@ import { acquireLock } from "@cotal-ai/core/advisory-lock";
 import { openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
 import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
-import { opencodeLine, qualifiedOpenCode2Version } from "./opencode-line.js";
+import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout } from "./opencode-line.js";
 import { FORK_FILE_ENV, FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { freePort } from "./private-serve.js";
 import { mintTuiEndpoint, startTuiControl, TUI_SOCKET_ENV, TUI_TOKEN_ENV } from "./tui-control.js";
@@ -150,6 +150,15 @@ type TuiArgv = (server: { url: string; session: string; line: 1 | 2 }) => [comma
  *  server still reads. */
 type ServeEnv = (agentHome: string) => NodeJS.ProcessEnv;
 
+function seatServerEnv(env: NodeJS.ProcessEnv, line: 1 | 2): NodeJS.ProcessEnv {
+  if (line === 1) return env;
+  // The seat needs the location's plugin to accept a mesh message while OpenCode is idle.
+  // Inline config overrides project/user files without changing them or sending keepalive turns.
+  const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { experimental?: Record<string, unknown> };
+  config.experimental = { ...config.experimental, location_idle_timeout: false };
+  return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify(config) };
+}
+
 export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<void> {
   const port = process.env.COTAL_OPENCODE_PORT?.trim() || String(await freePort());
   const url = `http://127.0.0.1:${port}`;
@@ -220,6 +229,8 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     process.exit(1);
   }
   const line = opencodeLine(versionRaw, BIN);
+  if (line === 2 && !supportsLocationIdleTimeout(versionRaw))
+    throw new Error(`Installed binary reports "${versionRaw}" and cannot keep an idle Cotal seat loaded; use OpenCode 2.1.2 or later in the 2.x line`);
 
   mkdirSync(agentHome, { recursive: true });
   if (process.env[FORK_FILE_ENV] !== undefined || process.env[FORK_REVISION_ENV] !== undefined) {
@@ -255,8 +266,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   const tuiControl = process.env.COTAL_SERVE_HEADLESS?.trim() === "1" ? undefined : mintTuiEndpoint();
   const serve = spawn(serveCommand, serveArgs, {
     env: {
-      ...process.env,
-      ...serveEnv?.(agentHome),
+      ...seatServerEnv({ ...process.env, ...serveEnv?.(agentHome) }, line),
       COTAL_OPENCODE_SERVER_URL: url,
       COTAL_OPENCODE_LINE: String(line),
       COTAL_OPENCODE_VERSION: versionRaw,

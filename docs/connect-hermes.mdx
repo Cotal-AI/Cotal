@@ -10,7 +10,7 @@ import { Card, Cards } from 'fumadocs-ui/components/card';
 
 Connect a [Hermes](https://nousresearch.com) gateway to a running Cotal mesh.
 The connector is included with `cotal-ai`.
-First [start the mesh](run-a-mesh.mdx).
+First [start the mesh](self-hosted-mesh.mdx#start-the-mesh).
 
 <Callout type="warn" title="Alpha connector">
 
@@ -86,7 +86,7 @@ To use your existing model configuration, [adopt your own profile](#use-your-own
 ## Use a custom endpoint [#use-a-custom-endpoint]
 
 On Hermes 0.19, for a custom OpenAI-compatible server that needs no API key, select the `custom` provider and forward its endpoint variables.
-Add these names to `spawn.env` in your [Cotal configuration](config.mdx#launcher-variables):
+Add these names to `spawn.env` in your [Cotal configuration](config-reference.mdx#launcher-variables):
 
 ```json
 { "spawn": { "env": ["HERMES_INFERENCE_PROVIDER", "CUSTOM_BASE_URL"] } }
@@ -276,7 +276,7 @@ You supply `uv` and the supported Python environment.
   <Card title="Hermes connector reference" href="hermes-connector-reference.mdx">
     Look up gateway ownership, delivery rules, profile cleanup, and session forks.
   </Card>
-  <Card title="Connector comparison" href="connectors.mdx">
+  <Card title="Connector comparison" href="connect-apps.mdx">
     Compare Hermes with the other supported applications.
   </Card>
 </Cards>

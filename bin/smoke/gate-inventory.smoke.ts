@@ -87,7 +87,7 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // 27 → 28 on 2026-11-30: the live conformance suite drives every installed harness CLI.
 // 28 → 24 on 2026-12-01: backup-usermode, backup-perms, backup-conservation and manager-singleton were
 // run alone in a private home, passed, and were gated through `ci-suites.d` fragments.
-const EXPECTED_EXEMPTIONS = 24;
+const EXPECTED_EXEMPTIONS = 25;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -105,6 +105,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:personal-codex-native:live": standing("needs an installed codex CLI with native plugins and thread queue APIs; uses an isolated home and a local scripted model"),
   "smoke:personal-codex-local:live": standing("needs an installed codex CLI with native plugins and thread queue APIs; uses an isolated home, local meshes and a local scripted model"),
   "smoke:jcode-live": standing("needs an installed, authenticated jcode CLI (COTAL_E2E_JCODE=1)"),
+  "smoke:opencode2-idle:live": standing("needs an installed OpenCode 2.4.3 CLI; uses a private mesh and loopback model"),
   "smoke:down-manifest-usermode:live": rerunOwed("boots a real claude connector child, so a claude CLI must be on PATH; the CI live job puts Claude Code 2.1.326, not signed in, on PATH for its smoke:claude-presence:live step only; this suite has not been run with one"),
   "smoke:claude-plugin-refresh:live": standing("drives the real claude CLI on PATH against a scratch Claude config"),
   "smoke:claude-registration-home:live": standing("drives the real claude CLI against isolated profiles and Cotal homes"),

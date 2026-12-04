@@ -3,20 +3,21 @@ import { setTimeout as delay } from "node:timers/promises";
 import { CommandRefused } from "@cotal-ai/connector-core";
 import type { CommandEntry } from "@cotal-ai/core";
 import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
+import { qualifiedOpenCode2Version } from "./opencode-line.js";
 import { ownerMessageId } from "./sent-runs.js";
 
 export const COMPACT2: CommandEntry = {
   target: "command", name: "compact", description: "Compact the conversation in OpenCode. No arguments.",
 };
 
-export const supportsCompact2 = (version: string | undefined): boolean => /^(?:opencode\s+)?v?(2\.0\.20|2\.4\.3)$/i.test(version?.trim() ?? "");
+export const supportsCompact2 = (version: string | undefined): boolean => qualifiedOpenCode2Version(version) !== undefined;
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const READ_MS = 8500;
 const TOTAL_MS = 90_000;
 type Envelope = { data?: { id?: unknown; sessionID?: unknown; type?: unknown; delivery?: unknown; reason?: unknown; status?: unknown } };
 
-/** A successful POST only queues work. The exact accepted ID names the durable outcome on both supported builds. */
+/** A successful POST only queues work. The accepted ID names the durable outcome. */
 export async function compactOpenCode2(
   api: OpenCodeApi, current: () => string | undefined, teardown: AbortSignal, args?: string,
 ): Promise<{ output: string }> {

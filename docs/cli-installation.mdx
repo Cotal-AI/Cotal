@@ -111,7 +111,7 @@ the space's `harness` preference, runs the application's setup actions, and reco
 skills. When you have no `harness` preference of your own, setup also records the application as
 yours, so a space you prepare later with `space create` uses it. A value you already set stays.
 A preferences folder another account could write is refused with `PERMISSION_DENIED`, exit 2, before
-anything is written (see [Preferences](config.mdx#preferences)).
+anything is written (see [Preferences](config-reference.mdx#preferences)).
 If application, client or runtime preparation is incomplete, the next step explains what to repair.
 When it asks you to repeat setup, run the original command from the same folder so relative paths still work.
 After successful preparation, the result names the next command: `cotal up` in the project for a local space, or
@@ -183,7 +183,7 @@ out.
 
 When T3 Code or Zed is on this computer, setup installs `@cotal-ai/acp` as `cotal ext add` does, at
 this cotal's version, and adds the space to each client it finds (see
-[Use an ACP client](acp-clients.mdx#add-to-a-client)). A client settings file setup cannot change
+[Use an ACP client](connect-more-apps.mdx)). A client settings file setup cannot change
 leaves the rest saved and the result `partial`. `cotal update` points those entries at the Cotal it
 installed, and `cotal status` shows one whose command is gone.
 
@@ -236,15 +236,16 @@ automatic attempt. Boot identity uses the OS-loader sequence, not the wall clock
 
 The desktop app's bundled runtime never runs npm updates. In a configured updater build,
 **Install updates automatically** uses the same saved preference as `cotal update --auto`.
-A build without an updater key keeps its release summary, installer link and **Notify me about updates**
-control. Settings explains that this build updates through the installer. Configured macOS and Windows builds
+A macOS or Windows build without an updater key checks GitHub Releases at launch and while the app
+runs, even when the background service is stopped. **Download update** opens the installer for this
+computer. Settings keeps **Notify me about updates** and **Check now**. Configured macOS and Windows builds
 request the manifest again on **Check now** rather than using the automatic daily cache.
 They download and replace the installation only before a window appears, with all windows hidden,
 or after **Restart to update**. Sign-in, setup and connection operations hold that work back.
 Turning off **Install updates automatically** does not remove **Restart to update**. If you
 opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
 The app relaunches after replacement, then waits for the target background service and ready
-inventories before reporting success. Linux deb/rpm builds still use the [package installer](installation.mdx#install-the-desktop-app-on-linux).
+inventories before reporting success. Linux deb/rpm builds still use the [package installer](computers.mdx).
 There is no automatic rollback.
 The app does not change a separately installed command line.
 
@@ -487,7 +488,7 @@ Managers answering. It does not ask to stop those agents or restart the daemon i
 When the update may change the package closure or restart the global installation, it checks all
 active hosted Managers before reconciliation, even with `--space`.
 It pins each status request for a Manager that cannot be retained to its instance and refuses
-unreadable custody or a non-answering Manager. On Linux, an installed service that supports
+unreadable custody or a non-answering Manager. On Linux and macOS, an installed service that supports
 retention can update with running agents, including through `cotal update --self` and automatic
 updates. An older hosted Manager with running agents blocks a restart because restarting it would
 end them. The refusal names agents from the Manager's status and gives `cotal stop <name>` and
@@ -506,13 +507,16 @@ preservation guard before restarting the recorded native service. A refused prep
 the occupied Managers running.
 
 A direct installed `npm i -g cotal-ai@<version>` replacement is detected by the running daemon.
-It verifies the replacement entry's reported version and its recorded native service. On Linux,
-Managers launched in separate systemd user services keep their agents and mesh connections when
+It verifies the replacement entry's reported version and its recorded native service.
+Managers launched in separate systemd user services or macOS LaunchAgents keep their agents and mesh connections when
 the background service updates or recovers from a crash. Status marks these Managers as retained
 and reports the version they started with. Managers launched after activation use the new version.
 For a first upgrade from Linux Cotal 0.192.0, the installed service switches automatically after
 its agents finish. The updated app can use the controls the running service supports during that
 time. Updates initiated by older releases have not been qualified for this behavior.
+On macOS, a first upgrade from 0.192.0 or 0.193.1 also waits for its agents to finish. A Manager
+started by one of those releases cannot survive its service restarting. Later upgrades can activate
+while Managers started in separate LaunchAgents are still hosting agents.
 
 For Managers outside machine-daemon hosting, `update` reads the selected running manager before
 disk reconciliation. A machine with no recorded
@@ -832,7 +836,7 @@ cotal join --link <url> | --token <t>
 An interactive presence: join a space under your own name and role, without launching an agent
 harness. Another participant whose name is only whitespace is shown as the id, in the roster,
 on an incoming line, and on a DM you send. A `--link` supplies the where and the auth in one value. See
-[Spaces](spaces.mdx) and [Identity and auth](identity-and-auth.mdx).
+[Spaces](spaces-and-teams.mdx) and [Identity and auth](identity-authority.mdx).
 
 `join` checks the channel before connecting. It accepts one optional leading `#` on `--channel`,
 then checks the rest of the name. A channel in a join link must omit `#`. To override a malformed
@@ -1204,7 +1208,7 @@ connector fails loud with the exact
 seed/refresh entirely (for a controlled or offline setup that manages connectors by hand); `cotal ext
 seed` still runs on request. `cotal agent-bearer` never takes the seed at all: it is exec'd by
 spawned seats on every bearer refresh, so it neither reconciles nor is refused by the store's
-generation (see [Plumbing](cli-auth.mdx#plumbing)).
+generation (see [Plumbing](cli-auth-reference.mdx#plumbing)).
 `cotal logout` skips the seed as well. Signing out does not install a connector, and a seed
 refusal must not leave the cached login in place.
 `cotal completion` skips the seed as well, so a shell profile that sources its stub never reconciles
@@ -1275,7 +1279,7 @@ cotal config unset <key> [--user | --space <name>] [--json | --plain]
 | `--json` / `-j` | off | One JSON document |
 | `--plain` | off | The same report without color |
 
-Your [preferences](config.mdx#preferences): `harness`, `persona`, `detach-key`, `color`, `editor` and `name`.
+Your [preferences](config-reference.mdx#preferences): `harness`, `persona`, `detach-key`, `color`, `editor` and `name`.
 Bare `config` lists every key with the value a command uses, where it came from (a variable, your
 value for the space, your own value, or the default) and the values it outranks. `get` shows one
 key. A read looks through `--space`, else the space a launch here uses, the space `spawn` resolves
@@ -1313,7 +1317,7 @@ with `USAGE_INVALID` and the valid choices, and a write that lost a race with an
 refused with `CONFLICT`. A preferences folder you cannot write is refused with `PERMISSION_DENIED`
 (exit 2), naming the folder, before anything is changed. So is a folder another account could write,
 with the `chmod` that fixes it, and a linked `preferences.json`, which `config set` never replaces
-(see [Preferences](config.mdx#preferences)).
+(see [Preferences](config-reference.mdx#preferences)).
 
 `result.settings` (or `result.setting` for `get`) holds each key's `value`, its `winner` and the
 `shadowed` layers below it. `winner` is `null` when no preference layer applies. Each winning or
@@ -1551,7 +1555,7 @@ cotal telemetry off|minimal|regular [--json|--plain]
 ```
 
 The CLI sends anonymous usage data: one small event per command as it exits, and at the default
-`regular` level one install summary per day. [Telemetry](telemetry.mdx) lists every field and what
+`regular` level one install summary per day. [Telemetry](watch-a-mesh.mdx) lists every field and what
 is never sent. The bare form prints the level in force, what set it (the settings file,
 `COTAL_TELEMETRY`, `DO_NOT_TRACK` or `COTAL_TELEMETRY_DISABLED`), the install id, the intake URL and
 the settings file. A level argument writes the file; `on` is an alias of `regular`, and writing the
@@ -1579,7 +1583,7 @@ folder that is already trusted is a `no-op`. A path that is not a folder refuses
 A folder whose `.cotal` another account owns refuses `PERMISSION_DENIED`.
 The refusal for an untrusted project prints a command you can copy into your shell. The command
 uses `--hex` when a path contains characters that a shell might interpret.
-[Trusted project folders](config.mdx#trusted-project-folders) describes the rule.
+[Trusted project folders](config-reference.mdx#trusted-project-folders) describes the rule.
 
 
 ### Preparation [#preparation]
@@ -1592,11 +1596,11 @@ See the [current command contract](cli-installation.mdx#setup) for this behavior
 
 ### Runtimes [#runtimes]
 
-See the [current command contract](cli-agents.mdx#runtimes) for this behavior.
+See the [current command contract](cli-agents-reference.mdx#runtimes) for this behavior.
 
 ### Setup outcomes [#setup-outcomes]
 
-See the [current command contract](cli-agents.mdx#runtimes) for this behavior.
+See the [current command contract](cli-agents-reference.mdx#runtimes) for this behavior.
 
 ### Reconciliation [#reconciliation]
 

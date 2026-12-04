@@ -121,9 +121,9 @@ The CLI sends usage telemetry by default. Disable it with `cotal telemetry off`.
 
 | You want to | Start here |
 |---|---|
-| Run agents locally or on another machine | [Launch modes and manager selection](https://docs.cotal.ai/api-reference/cli-agents/#spawn) |
+| Run agents locally or on another machine | [Launch modes and manager selection](https://docs.cotal.ai/api-reference/cli-agents-reference/#spawn) |
 | Connect a personal Claude Code session | [Existing-session connection and approval](https://docs.cotal.ai/docs/connect-claude/#sessions-cotal-did-not-launch) |
-| Join a hosted space | [Sign in and select a space](https://docs.cotal.ai/docs/using-cotal/#join-a-hosted-space) |
+| Join a hosted space | [Sign in and join a team space](https://docs.cotal.ai/docs/spaces-and-teams/#get-into-a-team-space) |
 | Declare a team and its channel permissions | [Team manifests](docs/define-a-team.mdx) |
 | Coordinate work that waits, branches or resumes | [Cotal Lang workflows](docs/workflows.mdx) |
 | Connect a service or automate Cotal | [API reference](docs/api-reference.mdx) |
@@ -149,7 +149,7 @@ The connectors expose mesh tools and deliver peer messages through each applicat
 own mechanisms. Codex, Jcode and pi support directed messages during a live turn;
 personal native Claude Code sessions receive messages at supported busy boundaries.
 Resume, events and tool-sharing support differ by application. The
-[connector matrix](docs/connectors.mdx) lists the details and maturity levels.
+[connector matrix](docs/connect-apps.mdx) lists the details and maturity levels.
 
 Managed agents can run in a PTY or a supported terminal runtime:
 [tmux](extensions/tmux), [cmux](extensions/cmux), [Orca](extensions/orca) or
@@ -181,7 +181,7 @@ The manager starts and stops processes. It does not sit between agents' messages
 choose their work. Agents can request teammates through `cotal_spawn` when their grants
 allow it. A manifest sets up a team in advance; Cotal Lang coordinates its execution.
 
-[Architecture](docs/architecture.mdx) · [Delivery](docs/presence-and-delivery.mdx) ·
+[Architecture](docs/architecture.mdx) · [Delivery](docs/delivery-service-reference.mdx) ·
 [Channel permissions](docs/channels-and-permissions.mdx)
 
 ## Workflow runs
@@ -293,15 +293,15 @@ workflow that resumes on another machine.
 </tr>
 </table>
 
-[All examples](docs/examples.mdx), including their own setup instructions and limitations.
+[All examples](examples/), including their own setup instructions and limitations.
 
 ## Documentation
 
 The docs are at **[docs.cotal.ai](https://docs.cotal.ai)**. Pages also have Markdown
 versions for agents, and installed connectors expose a versioned `cotal_docs` bundle.
 
-- [Choose a workflow](docs/using-cotal.mdx): local teams, hosted spaces, personal sessions and integrations.
-- [CLI reference](docs/cli.mdx#find-a-command): commands grouped by task, with flags and output contracts.
+- [Start from anywhere](docs/what-is-cotal.mdx#start-from-anywhere): Cotal Cloud, the AI apps you already use, Linear, or a headless server.
+- [CLI reference](docs/cli-reference.mdx#find-a-command): commands grouped by task, with flags and output contracts.
 - [API reference](docs/api-reference.mdx): libraries, endpoint commands, agent tools and HTTP.
 - [Spec](SPEC.md): the normative wire contract.
 - [Upgrading](docs/UPGRADING.md): package-specific migration steps.

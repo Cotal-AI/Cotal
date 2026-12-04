@@ -222,7 +222,7 @@ if (seeded.status !== 0) {
 // installs read it.
 const REPO = join(import.meta.dirname, "..", "..", "..");
 const installationDocs = readFileSync(join(REPO, "docs", "cli-installation.mdx"), "utf8");
-const setupDocs = readFileSync(join(REPO, "docs", "setup.mdx"), "utf8");
+const setupDocs = readFileSync(join(REPO, "docs", "self-hosted-mesh.mdx"), "utf8");
 check("the unattended Windows setup guide uses the cmd shim and accepts the npx install prompt",
   /^```powershell\nnpx\.cmd -y cotal-ai setup --destination local .* --no-input\nnpx\.cmd -y cotal-ai up .*\n```$/m.test(setupDocs));
 const VERSION = (JSON.parse(readFileSync(join(REPO, "bin", "package.json"), "utf8")) as { version: string }).version;

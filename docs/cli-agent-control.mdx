@@ -68,7 +68,7 @@ broker's `--max-payload` is at least 263168 bytes. If the running broker's limit
 bytes, the limit is fixed while the broker runs: `ps` directs you to stop and restart the stack, and
 bare `cotal up` refuses `USAGE_INVALID` without starting a manager. Stop the stack with
 `cotal down --yes` and restart it from the project root with a higher limit, such as
-`cotal up --max-payload 1048576`, as the [startup reference](cli-startup.mdx#up) describes. A `manager` preset
+`cotal up --max-payload 1048576`, as the [startup reference](cli-startup-reference.mdx#up) describes. A `manager` preset
 service started at the root answers instead, and `status` names it on its Manager row. Bare `up`
 then refuses `LIFECYCLE_BLOCKED`, exit 2, naming that service and the
 `cotal svc stop <name> --instance <id> --space <space> --yes` that stops it; once it is stopped,
@@ -362,9 +362,9 @@ exits 0. Without a terminal on stdin and stdout, with `--no-input`, with `--json
 `--no-input`, or with `COTAL_NO_PROMPT=1`, the command refuses as above. A `--json` caller passes
 `--on`, and the result's `target.managerInstanceId` names the manager that answered. A bare `spawn` asks where the agent runs
 before any of this, and a managed launch on a manager that is not known to run on this host then
-asks for its folder (see [spawn](cli-agents.mdx#spawn)).
+asks for its folder (see [spawn](cli-agents-reference.mdx#spawn)).
 
-A trusted hosted composition may opt into an [interactive local primary](embedding.mdx#interactive-manager-primary).
+A trusted hosted composition may opt into an [interactive local primary](embedding-reference.mdx#interactive-manager-primary).
 Under that policy, unpinned human control selects the genuine local Manager up front, even when your
 own remote Manager is live; an unavailable local Manager refuses without remote substitution. This
 affects all interactive Manager verbs, not only `ps`. Select your remote Manager explicitly for its
@@ -413,7 +413,7 @@ Since 0.167.1, `attach` does not install or repair local application connectors.
 previous connector seed failure does not block the native manager terminal route.
 
 `attach` streams and drives an agent's terminal on the `pty` runtime; detach with the escape key
-(Ctrl-] by default; see the [`detach-key` preference](config.mdx#preferences)). The key is recognised
+(Ctrl-] by default; see the [`detach-key` preference](config-reference.mdx#preferences)). The key is recognised
 as the legacy control byte and as the kitty keyboard protocol and xterm modifyOtherKeys encodings of
 the same press, so a terminal with either protocol enabled detaches too. It does so over a one-use, holder-bound
 mesh session ([SPEC](../SPEC.md) §13.6): the manager replies with a signed session grant (never a
@@ -421,7 +421,7 @@ mesh session ([SPEC](../SPEC.md) §13.6): the manager replies with a signed sess
 drives the same session. `stop` and `attach` need a running manager to talk to. On a static mesh
 they are cross-agent admin operations. On a user-auth mesh, your sign-in stops and attaches to your own agents (any agent under your
 owner) whatever your scope; another owner's agent needs `admin` on your ledger row
-([identity & auth](identity-and-auth.mdx)). Launch detached agents with [`spawn --detach`](cli-agents.mdx#spawn).
+([identity & auth](identity-authority.mdx)). Launch detached agents with [`spawn --detach`](cli-agents-reference.mdx#spawn).
 
 `pty` is the only runtime that streams a terminal. A seat started by the `tmux`, `cmux`, `orca` or
 `herdr` runtime runs in a surface the manager does not own, so there is no stream to give and

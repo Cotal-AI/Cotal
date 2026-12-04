@@ -1,0 +1,56 @@
+---
+title: "Headless CLI"
+description: "Install the standalone Cotal CLI and connect a server to Cotal Cloud without the Desktop app."
+kind: "Guide"
+audience: "everyone"
+---
+
+Use the Cotal CLI to connect a computer that will run agents without the Desktop app or a browser on that computer.
+
+## Connect a server to Cotal Cloud
+
+1. In a browser where you're signed in at [cotal.cloud](https://cotal.cloud), open **Computers > Add computer > Another computer or a server > Use a terminal**. Choose **Server** for a Linux server, or **Windows PC** for Windows. Use **Mac or Linux** if you want to approve in a browser on that computer.
+2. Choose **Copy** and run the command on the computer that will host your agents, as the user who will run them. The command installs the version offered by the dashboard and runs `cotal daemon setup` with the Cloud sign-in address. On Mac and Linux it needs Bash and curl, and uses the launcher in `~/.local/bin` without changing your shell's `PATH`. On Windows it uses PowerShell and requires Node.js 22.10 or later.
+3. If a browser tab opens, approve there. Otherwise, use **Type the code it prints** for **Server** or choose **No tab? Type the code** on the other options. Enter the **Device code**, choose **Check code**, review the request, and choose **Approve**. If the terminal reports that you're already signed in, skip approval and choose **Already signed in** in the dialog.
+4. Wait for the terminal to report **Connected to your account**. Under **Choose which spaces can use it**, find the computer by name, check a space, and choose **Use in 1 space**. Wait for **Online** in **Computers** for that space before [launching an agent](agents.mdx).
+
+## Install the CLI separately
+
+With Node.js **22.10 or later** and npm, install the standalone CLI and check the version. Run this as your normal user. If `cotal` isn't found, check that npm's global executable directory is on your `PATH`. For the shell installer, Windows details, installer options and removal, see [Install Cotal](installation.mdx).
+
+```bash
+npm install -g cotal-ai
+cotal --version
+```
+
+If the CLI is already installed and you don't want it to open a browser, run just the Cloud account setup:
+
+```bash
+cotal daemon setup --idp https://cotal.cloud/api/auth --no-browser
+```
+
+Open the printed approval link on a device with a browser, approve the code, and enable a space as above. Don't add `--space` to this command: this flow registers the computer first and lets you choose its spaces in Cloud. In Windows PowerShell, use `npm.cmd` and `cotal.cmd` if the execution policy blocks the PowerShell shims.
+
+## Check the connection
+
+```bash
+cotal status
+cotal daemon status
+```
+
+`cotal status` shows the spaces this computer knows and status for the selected space. Use `cotal daemon status` to check the local background service, and **Computers** in Cloud to check whether the selected space can reach it. If you used the dashboard's Mac or Linux installer command and `cotal` isn't on your `PATH`, run the same checks with `~/.local/bin/cotal`.
+
+## Disconnect
+
+- **One space:** In Cloud, select the computer in **Computers** and turn off the space under **Spaces**. Keep the service running until it applies the change, which stops that space's agents on this computer.
+- **Every space and the account:** Choose **Forget** under **Danger > Forget this computer** and confirm. This ends the sign-in and removes the computer from your account and every space.
+- **The local background service:** After disconnecting, run `cotal daemon uninstall` on the computer if you no longer need the service. This removes its automatic start and service registration. It isn't a substitute for forgetting the computer in Cloud.
+
+## Good to know
+
+- Approval signs the computer into your account. It doesn't give a space permission to use it. A team space's owner must approve the connection before you can launch there.
+- Install and sign in to a supported agent app on the server before launching. The CLI alone doesn't supply an app's model account.
+- On Linux, Cotal runs as a systemd user service. It can keep running after logout with linger enabled. If setup can't enable linger, follow its instructions and rerun setup as your own user.
+- On macOS, Cotal runs as a LaunchAgent and needs that user's logged-in desktop session even if you approve from a different computer.
+- On Windows, Cotal uses a scheduled task that runs under your user account and starts at sign-in.
+- To stop the service without removing the sign-in or space choices, use `cotal daemon stop`. Use `cotal daemon start` to start it again and restore automatic start.

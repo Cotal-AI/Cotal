@@ -12,7 +12,7 @@ The reference implementation calls this durable channel path Plane-3.
 
 The daemon provides the [at-least-once guarantee](../SPEC.md#4-delivery-modes) for current members
 within the space's chat history limit and the limit of its own streams, which
-[`cotal history limit`](cli-messaging.mdx#history) sets. Its storage layout and internal processes are implementation choices.
+[`cotal history limit`](cli-messaging-reference.mdx#history) sets. Its storage layout and internal processes are implementation choices.
 Other deployments can provide the same guarantee with a different backstop, subject to the
 [delivery and authorization contract](../SPEC.md#8-nats--jetstream-binding).
 
@@ -64,7 +64,7 @@ rejoin starts a new interval. [SPEC §8](../SPEC.md#8-nats--jetstream-binding) m
 explicit. Leaving does not revoke the read ACL, so the peer can still subscribe live or read
 authorized history, including posts from a gap between memberships.
 
-See [Identity and auth](identity-and-auth.mdx) for read ACLs and
+See [Credential authority](identity-authority.mdx) for read ACLs and
 [Message flow](presence-and-delivery.mdx#channel-delivery) for channel delivery classes.
 
 ## Where it runs
@@ -79,7 +79,7 @@ arms workflow pause schedules. A timer-writer fault does not stop message delive
 
 The [daemon lifecycle reference](embedding-daemons.mdx#delivery) describes its authority,
 readiness, transport checks, credential renewal, and timer writer. The CLI references cover
-[startup and recovery](cli-startup.mdx#delivery-readiness),
+[startup and recovery](cli-startup-reference.mdx#delivery-readiness),
 [logs and process records](cli-services.mdx#delivery-process-records), and
 [shutdown](cli-shutdown.mdx#delivery-shutdown).
 

@@ -31,9 +31,9 @@ pub enum DesktopRequest {
     UpdatePolicy {
         #[serde(skip_serializing_if = "Option::is_none")]
         auto: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        notify: Option<bool>,
     },
-    #[serde(rename = "update-check")]
-    UpdateCheck {},
     #[serde(rename = "update-release")]
     UpdateRelease { version: String },
     /// The newest released desktop version, read from the release feed without the background service.
@@ -167,6 +167,9 @@ impl DesktopRequest {
                     return Err("Invalid custody recovery.".into());
                 }
                 browser_url(holder)?;
+            }
+            Self::UpdatePolicy { auto: Some(_), notify: Some(_) } => {
+                return Err("Update one preference at a time.".into());
             }
             Self::UpdateRelease { version } => {
                 let parts: Vec<_> = version.split('.').collect();
@@ -410,11 +413,13 @@ mod tests {
         .is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-policy"}"#).is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-policy","auto":false}"#).is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-policy","notify":false}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-policy","auto":true,"notify":false}"#).unwrap().validate().is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-policy","auto":"off"}"#).is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-policy","path":"/foreign"}"#).is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-settings","auto":false,"notify":true}"#).is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-settings","notify":"on"}"#).is_err());
-        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-check","force":true}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-check"}"#).is_err());
         assert!(DesktopRequest::UpdateRelease { version: "0.160.5".into() }.validate().is_ok());
         assert!(DesktopRequest::UpdateRelease { version: "../latest".into() }.validate().is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"command-line"}"#).unwrap().validate().is_ok());

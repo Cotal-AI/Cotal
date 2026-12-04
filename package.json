@@ -488,6 +488,7 @@
     "smoke:opencode1-command:auth": "tsx extensions/connector-opencode/smoke/opencode1-command-auth.smoke.ts",
     "smoke:opencode1-stream": "tsx extensions/connector-opencode/smoke/stream1.smoke.ts",
     "smoke:opencode2-command:auth": "tsx extensions/connector-opencode/smoke/opencode2-command-auth.smoke.ts",
+    "smoke:opencode2-idle:live": "pnpm --filter @cotal-ai/connector-opencode build && tsx extensions/connector-opencode/smoke/opencode2-idle.smoke.ts",
     "smoke:opencode2-options": "tsx extensions/connector-opencode/smoke/opencode2-options.smoke.ts",
     "smoke:opencode2-stream": "tsx extensions/connector-opencode/smoke/stream2.smoke.ts",
     "smoke:opencode-setup-guard": "pnpm --filter @cotal-ai/connector-opencode build && tsx extensions/connector-opencode/smoke/setup-guard.smoke.ts",

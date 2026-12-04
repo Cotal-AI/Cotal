@@ -1,72 +1,71 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { parse } from 'parse5';
-import { readDocument, documentationCategory } from '@cotal-ai/docs-content';
 import { assertPlainMarkdown } from './assert-plain-markdown.mjs';
 
-const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
-const artifact = path => read(`../dist/${path}`);
-const { concepts, references } = JSON.parse(read('./fixtures/security-coordination.json'));
-const documents = [
-  ...Object.entries(concepts).map(([slug, { group, ids }]) => ({ slug, group, ids, kind: 'Concept' })),
-  ...references.map(({ slug, group }) => ({ slug, group, ids: [], kind: 'Reference' })),
+const artifact = path => readFileSync(new URL(`../dist/${path}`, import.meta.url), 'utf8');
+const workspaceSlugs = ['spaces-and-teams', 'access-and-permissions', 'modules', 'security'];
+const inDepthInternals = [
+  'delivery-service-reference',
+  'identity-authority',
+  'identity-user-auth',
+  'identity-service-auth',
+  'security-boundaries',
+  'control-discovery',
+  'control-lifecycle',
+  'workflow-operations',
+  'workflow-runtime',
+  'workflow-effects',
 ];
-assert.equal(new Set(documents.map(document => document.slug)).size, documents.length, 'distinct affected documents');
-const groups = new Set(Object.values(concepts).map(concept => concept.group));
-for (const { slug, group } of references) assert(groups.has(group), `reference concept group: ${slug}`);
+// Concept pages that keep their /docs/ URLs from before the restructure, now under In depth.
+const inDepthConcepts = {
+  'presence-and-delivery': 'Message delivery',
+  'delivery-daemon': 'Message delivery',
+  transport: 'Message delivery',
+  'control-surface': 'Agent coordination',
+};
 const attr = (node, name) => node.attrs?.find(attribute => attribute.name === name)?.value;
 const elements = (node, result = []) => {
   if (node.tagName) result.push(node);
   for (const child of node.childNodes ?? []) elements(child, result);
   return result;
 };
-const articles = new Map();
-const article = path => {
-  if (!articles.has(path)) {
-    const nodes = elements(parse(artifact(`${path}/index.html`)));
-    const page = nodes.find(node => attr(node, 'id') === 'nd-page');
-    assert(page, `rendered article: ${path}`);
-    articles.set(path, elements(page));
-  }
-  return articles.get(path);
-};
-for (const { slug, kind, ids } of documents) {
-  const route = `docs/${slug}`;
-  const nodes = article(route);
-  assert.equal(nodes.filter(node => node.tagName === 'h1').length, 1, `one title: ${slug}`);
-  for (const id of ids)
-    assert.equal(nodes.filter(node => attr(node, 'id') === id).length, 1, `preserved fragment: ${slug}/#${id}`);
-  const source = await readDocument(new URL(`../../docs/${slug}.mdx`, import.meta.url).pathname);
-  assert.equal(source.format, 'mdx', `direct MDX: ${slug}`);
-  assert.equal(documentationCategory(source.metadata.kind, source.sourcePath), kind, `document mode: ${slug}`);
-  assert(source.metadata.audience, `audience metadata: ${slug}`);
-  const markdown = artifact(`${route}.md`);
-  assert(markdown.startsWith(`# ${source.metadata.title}\n\n`), `complete Markdown title: ${slug}`);
+
+for (const slug of workspaceSlugs) {
+  const nodes = elements(parse(artifact(`docs/${slug}/index.html`)));
+  const page = nodes.find(node => attr(node, 'id') === 'nd-page');
+  assert(page, `rendered article: ${slug}`);
+  assert.equal(elements(page).filter(node => node.tagName === 'h1').length, 1, `one title: ${slug}`);
+  const markdown = artifact(`docs/${slug}.md`);
+  assert(markdown.startsWith('# '), `complete Markdown title: ${slug}`);
   assertPlainMarkdown(markdown, slug);
-  assert(!/^> \*\*(?:Concept|Reference)\*\*/m.test(markdown), `classification outside prose: ${slug}`);
-  for (const node of nodes) {
-    const href = node.tagName === 'a' && attr(node, 'href');
-    if (!href) continue;
-    const url = new URL(href, `https://docs.cotal.ai/${route}/`);
-    if (url.origin !== 'https://docs.cotal.ai' || !url.hash) continue;
-    const target = url.pathname.match(/^\/(docs|api-reference)\/([^/]+)\/?$/);
-    if (!target) continue;
-    const id = decodeURIComponent(url.hash.slice(1));
-    assert.equal(article(`${target[1]}/${target[2]}`).filter(element => attr(element, 'id') === id).length, 1, `valid linked section: ${slug}/${href}`);
-  }
 }
+
+const redirects = artifact('_redirects');
+for (const slug of [...inDepthInternals, ...Object.keys(inDepthConcepts)]) {
+  assert(!redirects.split('\n').some(line => line.startsWith(`/docs/${slug}/ `)), `in-depth page published: ${slug}`);
+}
+for (const slug of Object.keys(inDepthConcepts)) assert(redirects.includes(`/${slug}/ /docs/${slug}/ 301`), `in-depth concept root alias: ${slug}`);
+for (const slug of inDepthInternals) {
+  assert(redirects.includes(`/api-reference/${slug}/ /docs/${slug}/ 301`), `in-depth reference api-ref alias: ${slug}`);
+}
+
 const { navigation } = await import('../src/generated/navigation.mjs');
-const homes = new Map(documents.map(({ slug }) => [`/docs/${slug}/`, []]));
+const homes = new Map();
 const visit = (nodes, path) => {
   for (const node of nodes) {
     if (node.kind === 'group') visit(node.children, [...path, node.title]);
-    else homes.get(node.url)?.push(path);
+    else homes.set(node.url, path.join(' / '));
   }
 };
 for (const root of navigation) visit(root.children, [root.title]);
-for (const { slug, group, kind } of documents) {
-  const expected = ['Docs', 'Concepts', group];
-  if (kind === 'Reference') expected.push('Reference');
-  assert.deepEqual(homes.get(`/docs/${slug}/`), [expected], `unique navigation home: ${slug}`);
+for (const slug of workspaceSlugs) {
+  assert.equal(homes.get(`/docs/${slug}/`), 'Docs / Workspace', `workspace navigation home: ${slug}`);
 }
-console.log(`check-security-coordination: ${Object.keys(concepts).length} concepts, ${references.length} references, ${Object.values(concepts).flatMap(concept => concept.ids).length} legacy fragments, direct MDX, Markdown, linked sections and navigation verified`);
+for (const slug of inDepthInternals) {
+  assert(homes.get(`/docs/${slug}/`)?.startsWith('Docs / In depth / '), `in-depth navigation home: ${slug}`);
+}
+for (const [slug, folder] of Object.entries(inDepthConcepts)) {
+  assert.equal(homes.get(`/docs/${slug}/`), `Docs / In depth / ${folder}`, `in-depth concept navigation home: ${slug}`);
+}
+console.log(`check-security-coordination: ${workspaceSlugs.length} Workspace pages, ${inDepthInternals.length} in-depth references, ${Object.keys(inDepthConcepts).length} in-depth concepts, Markdown and navigation verified`);

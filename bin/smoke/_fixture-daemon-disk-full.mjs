@@ -179,27 +179,20 @@ async function settingsCell() {
 async function cachedUpdateCell() {
   const { acquireLock } = await import("@cotal-ai/core");
   const lock = join(home, "update-check.lock");
-  const desktopCheck = () => {
-    const result = spawnSync(process.execPath, [cli, "daemon", "desktop"], {
-      input: '{"op":"update-check"}\n', encoding: "utf8", timeout: 12_000, killSignal: "SIGKILL",
-    });
-    if (result.error) throw result.error;
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    const frames = result.stdout.trim().split("\n").map(line => JSON.parse(line));
-    assert.equal(frames.length, 1, result.stdout);
-    assert.equal(frames[0].event, "result");
-    assert.equal(frames[0].ok, true, result.stdout);
-    return frames[0].result;
+  const checkUpdate = async () => {
+    const reply = await frame("update-check");
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    return reply.result;
   };
   const cached = snapshot(cacheFile);
-  const before = desktopCheck();
+  const before = await checkUpdate();
   assert.equal(before.diskFull, undefined);
   assert.equal(before.update.latest, "0.0.1");
   assert.equal(before.update.lastCheck, new Date(checkedAt).toISOString());
   const fill = exhaust(disk);
   try {
     assert.throws(() => acquireLock(lock, { label: "update check", waitMs: 0 }), { code: "ENOSPC" });
-    const full = desktopCheck();
+    const full = await checkUpdate();
     assert.equal(full.pid, daemon.pid);
     assert.equal(full.diskFull, true);
     assert.deepEqual(full.update, before.update);
@@ -209,7 +202,7 @@ async function cachedUpdateCell() {
   } finally { rmSync(fill); }
   assert.equal((await status()).diskFull, undefined);
   assert.deepEqual(snapshot(cacheFile), cached);
-  console.log("  ✓ desktop manual update check exits 0 with the cached result on real lock ENOSPC and the same daemon shows the Disk row");
+  console.log("  ✓ daemon update check returns its cached result on real lock ENOSPC and the same daemon shows the Disk row");
 }
 
 async function managerCell() {

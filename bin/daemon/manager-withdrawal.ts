@@ -46,7 +46,7 @@ export function readManagerWithdrawal(home: string, space: string): Withdrawal |
         !timingSafeEqual(Buffer.from(mac, "hex"), createHmac("sha256", withdrawalKey(home, false)).update(body).digest())) throw new Error();
     const row = JSON.parse(body) as Withdrawal;
     if (row.v !== 2 || row.space !== space || typeof row.local !== "boolean" || typeof row.completed !== "boolean" ||
-        !/^cotal-manager-[a-f0-9-]+\.service$/.test(row.unit) || !/^[a-f0-9]{32}$/.test(row.invocation) ||
+        !/^(?:cotal-manager-[a-f0-9-]+\.service|ai\.cotal\.manager\.[a-f0-9]{64})$/.test(row.unit) || !/^[a-f0-9]{32}$/.test(row.invocation) ||
         !/^[a-f0-9]{64}$/.test(row.launch) || !/^[a-f0-9]{64}$/.test(row.binding?.owner) ||
         !/^[a-f0-9]{64}$/.test(row.binding?.session) || typeof row.binding.id !== "string" ||
         !Number.isSafeInteger(row.binding.revision) || row.binding.revision < 0) throw new Error();
