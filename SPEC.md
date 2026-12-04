@@ -9820,12 +9820,18 @@ each input or resize frame, and current visibility before releasing replay or li
 Bind both to the original holder, target lifecycle and serving epoch. On withdrawal, close
 admission and settle or fence in-flight callbacks before commit so no later terminal write or
 output release can use the old decision. Receipt of bytes on a session subject is not handoff
-to the terminal.
+to the terminal. When the bridge closes an open attachment for policy, the holder's confined
+control path gets the §13.6 `end` reason `closed`, not process exit or despawn. A still-pending
+redemption by its authenticated holder is refused before opening with `permission-denied`,
+`not-executed` and a fixed message `attachment unavailable`, without target or rule detail.
+Neither response carries replay or terminal output.
 
 The authority MUST NOT issue or retain a covering command or session grant unless it verifies
-that every Manager and bridge reachable through that grant enforces these checks. If it cannot,
-withdraw and fence those grants, outstanding offers and existing sessions, or refuse the enabling
-write. Neither broker admission on an owner row nor an optional handler check is sufficient.
+that every Manager and bridge reachable through that grant enforces these checks. At enablement,
+refuse the whole write if a required path cannot enforce them. The switch does not authorize
+stopping a holder to make it fit (§15.11). If an enforcing path later fails, contain the affected
+grants, outstanding offers and sessions under §15.5. Neither broker admission on an owner row
+nor an optional handler check is sufficient.
 Do not issue an actor pin on a mode with no actor token. A separate caller-side `call` forbid
 still requires §15.20 enforcement.
 
@@ -9835,15 +9841,21 @@ Check a turn to an existing agent for the run's actor and that target before sen
 and before handing over its brief. Recheck anything not yet released against current policy at
 release, even if the target pulls for it. Admission or storage of a first copy is not handoff
 or a correlated reply. If a forbid commits before handoff, withhold that copy; do not report
-it delivered. If a previous handoff is uncertain, apply §15.14 before reporting an outcome.
-A refused release MUST settle promptly through the
-existing outcome for the initiator (§15.14, pending owner decision 3), with a generic reason, no
-target or rule detail and no wake. Do not recall content already handed over.
+it delivered. If the brief was never handed off and no outstanding delivery can still hand it
+off, settle the run turn through its own durable goal decision under §14: fail the pending turn
+with a generic refusal and no target or rule detail. Replay a winning terminal decision without a second effect. If a brief
+may already have reached the harness, reconcile the original goal or report its handoff as
+uncertain. Do not reoffer the brief or commit a known refusal on that evidence. The once-task
+`turn-unconfirmed` command is not a run-turn report. Refuse an enabling write that depends
+on a run host unable to record this outcome. After enablement refuse a new unsupported
+admission; a later enforcement failure follows §15.5. No ordinary DM, reverse grant or further
+wake is part of this settlement. Do not recall content already handed over.
 
 On a reply path accept only a reply correlated to an open request by responder or holder,
 caller, nonce and request identity, or a trusted notice bound to the admitted work and the
-recipient lifecycle. The notices are the daemon's outcome and take notice, a status, and a
-run host's first or repeated notice for a checked turn (§14). Drop any other record on this
+recipient lifecycle. The notices are the daemon's outcome and take notice, a directed mention
+wake checked against the original post and target below, a status, and a run host's first or
+repeated notice for a checked turn (§14). Drop any other record on this
 path. A valid reply remains authorized under the original request's deadline and transport
 guarantees after a policy change. It does not require reverse `message` access. Reissue may
 still lose a reply in flight. A new direct message with `replyTo` requires a new decision.
@@ -10115,16 +10127,23 @@ available in the existing mode. For each refused entry, report the outcome to it
 | Request | State and reply |
 | --- | --- |
 | Create in scoped mode | Create no space. Tell the caller scoped creation is unavailable and no space was created. Never substitute unscoped creation. |
-| Space owner requests the switch | Keep discovery off and prior admissions unchanged. Tell the owner scoped discovery is unavailable and neither the switch nor any inseparable rule was stored. |
-| Member requests a first hide | Keep discovery off. Tell the member hiding is unavailable, the hide was not stored and no request was sent to the space owner. Create no owner request or access-state entry for it. |
+| Space owner requests the switch | Keep discovery off and prior admissions unchanged. Tell the owner scoped discovery is unavailable and nothing from the refused request was stored, including any rule submitted with it. |
+| Member requests a first hide | Keep discovery off. Tell the member hiding is unavailable, the hide was not stored and no request was sent to the space owner. Create no owner request or access-state entry for it. Give the same refusal whether the named target exists, is absent or is hidden from the member. |
+| Restore, import or migrate into scoped mode | Tell the caller scoped entry is unavailable and the operation was not applied. Create no new space; leave any existing destination unchanged. Do not retry in unscoped mode. |
 
 None of these refusals queues a later switch, asks the owner to approve it or returns census
 counts. A separately submitted, supported unscoped operation keeps its own result.
 
-The following entry procedure applies only after the event-post binding (§15.22), listing
+The entry procedure through the end of §15.16 applies only after the event-post binding (§15.22), listing
 schemas and trusted reader (§15.17), and session declaration encoding (§15.26) are specified,
-implemented and verified. Only then does a newly created governed space start scoped and
-refuse to admit a client that lacks the declaration. An existing space switches
+implemented and verified. Under that later procedure, a new governed space must verify the
+same scoped services, issuers, grants, client declarations and confined request and reply
+paths required on an existing space's switch. Each supported client must be able to obtain
+its own accepted listing generation and reach the scoped reads on authorized rows. A declaration,
+a retirement-only bootstrap or a raw store read cannot establish those paths. Refuse scoped
+creation or the whole switch if any required binding is unspecified or unimplemented. After
+those checks a newly created governed space starts scoped and cannot admit a client that lacks
+the declaration. An existing space switches
 by an explicit act of the space owner or as part of a member's first hide. The size bound MUST already be on. Both switch paths require the §15.11 withdrawal
 reservation for the resulting scoped mode. The owner's choice to interrupt an incompatible
 client does not waive that check. For a member's hide, verify that no session would be stopped and that every admitted session still
@@ -10149,8 +10168,11 @@ waiting for a batch (§15.5). Include the raw account-info grant and any listing
 bootstrap read that fails §15.10 destination confinement. A read of one's own accepted row
 is not an account-wide browse. Its key restriction does not by itself confine its reply.
 Before switching, provide a confined way for a supported client to obtain its own generation
-under §13.15, or refuse the switch. Fence outstanding reads and their old destinations. Reconnect every principal in batches under the reissue
-budget (§15.10). Remove every consumer those reads created,
+under §13.15, or refuse the switch. Fence outstanding reads and their old destinations. Census
+all issued and obtainable profiles. Reissue and reconnect only affected bindings, in batches
+under §15.10; withdrawing a native read or bootstrap row is a change. Leave genuinely unchanged
+bindings connected unless verified containment itself interrupted them (§15.5). An offline
+holder takes its authorized replacement on its next wake or renewal. Remove every consumer those reads created,
 including presence and registry watches, or verify it cannot deliver to any destination a client
 still holds. Fence the old event publishers and history consumers (§15.22, §15.23). Establish
 the §15.22 event-post frontier for memberships already open before admitting posts on the new
@@ -10192,7 +10214,10 @@ for a command too large to project. Apply §13.20's other-value and wildcard mar
 that authorized domain; neither grants access to a hidden target or instance. Nothing from a
 hidden instance or target may affect these fields. A listed form does not guarantee instance
 admission. Withdraw wildcard endpoint `describe`. Keep concrete `describe` only on a route where
-the caller may call the endpoint. Project the instance, clusters, commands, attributes, events,
+the caller has an authorized callable form on that route. An instance-only form gives neither
+class nor scatter `describe`. Bootstrapping the registry gives only the authentic contract
+closure of the listing command, not a general permission to describe it. Project the instance,
+clusters, commands, attributes, events,
 record keys, targets and schema references for that viewer before returning a descriptor, even
 one declared public. An inline document and the complete closure reachable from a returned
 digest must meet the same disclosure rule. Do not return an unfiltered cluster digest in place
@@ -10296,14 +10321,19 @@ by name. Three cases limit what the broker can hide:
    Use the same fixed refusal body for every hidden responder. It carries no instance, epoch,
    descriptor, contract reference or hidden-dependent reason. The reply-subject exception does
    not extend to caller-facing diagnostics, logs, retry hints or aggregate results. A visible
-   instance decides `describe` separately: forbidding one command does not close it while
-   another remains callable.
+   instance decides `describe` on the requested route: forbidding one command does not close
+   it while another remains callable on that route.
 
-For scoped scatter (§13.5), freeze the expected set from the caller's verified visible
-instances. A hidden responder contributes no entry, classification, count, completion condition
+For scoped scatter (§13.5), freeze the complete authorized set of `(instanceId,
+registrationRevision, epoch)` triples at send time. Obtain it from a confined scoped source
+under this caller's accepted entitlement and current decision. A partial page or raw registry
+read is not the expected set. A hidden responder contributes no entry, classification, count, completion condition
 or retry hint to a server-produced result, including as `unexpected` or `late`. A hidden-only
 set gives the same answer as no visible instances. At release, recheck visibility; if the
-snapshot is no longer valid, do not release its stale result. The routing observation above
+scoped authority for that set is stale or could not be established in full, return the same
+`failed-precondition` with `scatter unavailable`, no aggregate and no details. This is not a
+partial deadline result. Ordinary churn of a still-visible instance keeps its §13.5 meaning.
+The routing observation above
 does not authorize repeating the subject in another surface.
 
 > **Pending owner decision 2.** The recommendation permits a security-boundary claim for content and server records only after every scoped read enforces the decision and the remaining disclosures are stated.
@@ -10328,9 +10358,14 @@ allowed `grant` pin to its original lifecycle or omit it. No target-side check r
 omission.
 
 The wildcard and list examples here apply only to coverage admitted under §15.11. A person's
-`owner` row spans that person's agents and interactive sessions. The person always
-discovers their own agents and themselves. Only an acting command can require narrowing of
-that row. Evaluate a session target as `message` to the verified person. If every later target
+`owner` row spans eligible targets among that person's agents and interactive sessions. Prove
+the upstream person key, the owner's relation to that target, its current lifecycle and that
+it serves the command on that form. Equal owner strings are not a person binding. A session
+with no serve surface is not a callable target. Do not retain an owner wildcard if it can
+reach an unproved, invisible or otherwise ineligible target now or on a later launch. The person
+always discovers their own agents and themselves. That visibility alone does not establish a
+serve surface. For an otherwise eligible target, a `message` restriction narrows only acting
+commands. Evaluate an acting command to a session as `message` to the verified person. If every later target
 would be allowed, keep the wildcard and deny the actor of each forbidden target on each acting
 command across all its lifecycles. A restart needs no change to the deny. Remove it under the
 §15.5 fence that orders the alias's release.
@@ -10357,7 +10392,8 @@ other session. The authenticated space owner writes a subject-side forbid on tha
 `message` to agents under the person's owner except Blue (§15.2).
 The forbid covers future agents. With the stock baseline and no other restrictions, replace the
 acting wildcard with a pinned `owner` row for Blue and one for each allowed session, including
-the other session. Issue no `turn` row to Green. The read-only `describe` wildcard stays. If the
+the other session if it serves `turn`. Issue no `turn` row to Green. The `message` forbid does
+not change an independently eligible `describe` row. If the
 space owner later excepts Green too, the new acting pins for Green must pass the group check. Under a
 baseline that withheld `message`, the exception alone would not let the person act on Green.
 
@@ -10372,7 +10408,11 @@ only within the service owner's authority. Otherwise fence that registration unt
 evaluated for it.
 
 A class-wide grant on a single-label endpoint requires operator authority because it can reach
-several owners' instances. Refuse it otherwise. On a reverse-DNS endpoint the owner's claim
+several owners' instances. Namespace authority alone does not grant service-owner authority
+over those instances. Issue a class-wide form only when every present and future instance it
+can reach lies within independently proved authority for that grant. Otherwise use authorized
+instance rows where the existing form permits them, or refuse the new grant. No special
+Manager privilege follows from the endpoint name. On a reverse-DNS endpoint the owner's claim
 bounds the grant (§13.2). To cover every instance use existing class rows or one row per
 registered instance. No instance row has an open instance position. Compile a targeted command
 with each authorized mode and target. An untargeted row does not cover it.
@@ -10380,11 +10420,19 @@ with each authorized mode and target. An untargeted row does not cover it.
 Apply a `call` rule to every form the caller holds on both request rails (§13.2) and the
 journal submission rail (§13.2, §13.4). A journal submission has no instance position. Refuse an
 instance pin for a journaled command. Do not widen it to the class. The append stores a submission;
-it is not the first canonical acceptance. Order that decision against policy commit. For an
-undecided original require both authorized submission and current permission at acceptance. A
-forbid committed first precludes acceptance. An existing durable decision stands: replay it under
-§13.4, without admitting a second effect. A separately governed later handoff still needs its own
-check. If the deployment cannot fence undecided submissions, do not enable the affected path.
+it is not the first canonical acceptance. Order that decision against policy commit. For a
+previously undecided original, prove the original stream incarnation and position, the
+submitter's authenticated lifecycle and accepted request ceiling at append, and the executor
+placement eligible for that original. Check current permission and order the first canonical
+decision against the policy head. A generation or claimed instance in a submission is not this
+proof. Do not admit owner-specific execution on a shared class journal unless every eligible
+executor can enforce the same authority or placement confines it to an authorized executor.
+A switch that depends on a journal form requires a specified, implemented source and placement
+binding and a fence for undecided submissions; refuse the whole switch without them. After
+enablement refuse a new unsupported form without displacing a holder. A proven withdrawal
+in the existing mode still follows §15.5. A forbid committed first precludes acceptance. An
+existing durable decision stands: replay it under §13.4, without admitting a second effect. A
+separately governed later handoff still needs its own check.
 
 A changed ceiling requires a fresh listing generation and binding. Fence the superseded binding;
 do not overwrite §13.15's immutable accepted row or reuse its token for different rights. Use a
