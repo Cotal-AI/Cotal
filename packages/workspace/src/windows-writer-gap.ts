@@ -97,9 +97,10 @@ function untrustedRights(security: WindowsSecurity, self: string, rights: number
   return undefined;
 }
 
-/** Why another account could write or replace `path`, or undefined when it could not. `chain` is
+/** Why another account could write or replace the entry, or undefined when it could not. `chain` is
  *  the entry first and then every folder above it up to the root, each read with
- *  {@link WindowsSecurity}. `self` is this account's SID.
+ *  {@link WindowsSecurity}. `self` is this account's SID. `requireEntryOwner` also requires this
+ *  account to own the entry and checks delete-child rights on the entry itself.
  *
  *  What it covers: another local account, or a group such as Users or Everyone, holding a right that
  *  writes the entry (write, append, attributes, EA, DELETE, WRITE_DAC, WRITE_OWNER), or one that
@@ -123,13 +124,15 @@ export function windowsWriterGap(chain: readonly { path: string; security: Windo
   if (!chain.length) return { path: "", reason: "could not be read" };
   for (const [index, { path, security }] of chain.entries()) {
     const entry = index === 0;
+    const privateEntry = entry && requireEntryOwner;
     if (security.reparse) return { path, reason: "is a link, junction or other reparse point" };
     // A provisioned volume can belong to the built-in Network Service account. Trust its
     // ownership at the root only; the same ACL checks still apply to the root and every parent.
     const serviceVolume = !entry && index === chain.length - 1 && /^[A-Z]:\\$/i.test(path) && security.owner === NETWORK_SERVICE;
-    if (entry && requireEntryOwner ? security.owner !== self : !serviceVolume && !trusted(security.owner, self))
-      return { path, reason: "is owned by another account" };
-    const own = untrustedRights(security, self, entry ? ENTRY_RIGHTS : ANCESTOR_RIGHTS);
+    const ownerAllowed = privateEntry ? security.owner === self : serviceVolume || trusted(security.owner, self);
+    if (!ownerAllowed) return { path, reason: "is owned by another account" };
+    const entryRights = privateEntry && security.directory ? ENTRY_RIGHTS | FILE_DELETE_CHILD : ENTRY_RIGHTS;
+    const own = untrustedRights(security, self, entry ? entryRights : ANCESTOR_RIGHTS);
     if (own?.unknown) return { path, reason: "has an access entry this check does not understand" };
     if (own) return { path, reason: `lets another account ${names(own.mask)}` };
     // The folder above can let an account delete this entry and put another in its place.

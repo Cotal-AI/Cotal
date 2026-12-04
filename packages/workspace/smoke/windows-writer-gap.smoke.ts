@@ -140,6 +140,8 @@ check(windowsWriterGap(chain(file(OTHER, []), ...defaults()), SELF)?.reason === 
 const volume = { path: "D:\\", security: dir(NETWORK_SERVICE, [allow(USERS, READ_EXECUTE | ADD_SUBDIR)]) };
 const retention = { path: "D:\\retention", security: inherited() };
 check(windowsWriterGap([retention, volume], SELF, true) === undefined, "a Network Service volume permits creation without replacement");
+check(windowsWriterGap([{ ...retention, security: dir(SELF, [allow(USERS, DELETE_CHILD)]) }, volume], SELF, true)?.path === retention.path,
+  "ordinary users cannot delete contents of the retention directory");
 check(windowsWriterGap([retention, { ...volume, security: dir(NETWORK_SERVICE, [allow(USERS, DELETE_CHILD)]) }], SELF, true)?.path === volume.path,
   "a Network Service volume still refuses delete-child rights for ordinary users");
 check(windowsWriterGap([retention, { ...volume, path: "D:\\parent" }], SELF, true)?.reason === "is owned by another account",
