@@ -9,7 +9,7 @@
   "bin/smoke/run-cancel-live.smoke.ts": 2,
   "bin/smoke/run-host-live.smoke.ts": 18,
   "bin/smoke/run-ps-latency.smoke.ts": 2,
-  "bin/smoke/run-status-program-identity.smoke.ts": 2,
+  "bin/smoke/run-status-program-identity.smoke.ts": 4,
   "extensions/connector-core/smoke/agui-egress-acl-auth.smoke.ts": 1,
   "extensions/connector-core/smoke/event-payload-legacy.smoke.ts": 1,
   "extensions/connector-core/smoke/idle-seat-connects.smoke.ts": 3,
