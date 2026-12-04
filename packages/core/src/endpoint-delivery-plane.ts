@@ -164,6 +164,13 @@ export class EndpointDeliveryPlane {
   private routeChannel(channel: string): boolean {
     return isRoutedPluginChannel(true, channel);
   }
+
+  private legacyPluginRoute(): "chat" | "drop" | "defer" {
+    const wire = this.daemonRouteWire;
+    if (!wire) return this.conn.pluginChannelsEnabled ? "drop" : "chat";
+    if (this.daemonRouteUnknown || !wire.boundRoute) return "defer";
+    return wire.boundRoute.enabled ? "drop" : "chat";
+  }
   /** When set, this endpoint hosts the Plane-3 fan-out writer + trusted reader (the server-side delivery
    *  daemon). `aclFor` maps an owner id to its current read ACL (`allowSubscribe`) for the reader's
    *  re-authorization — read FRESH per entry from the durable ACL registry KV, hence async. */
@@ -321,7 +328,7 @@ export class EndpointDeliveryPlane {
         }
       }
     }
-    if (wire.retry || !wire.armed || this.daemonRouteWire !== wire || !this.plane3MayAct()) return;
+    if (wire.retry || !wire.armed || this.lifecycle.stopped || this.daemonRouteWire !== wire || !this.plane3MayAct()) return;
     const delay = wire.retryDelay ?? DAEMON_ROUTE_RETRY_MIN_MS;
     wire.retryDelay = Math.min(2 * delay, DAEMON_ROUTE_RETRY_MAX_MS);
     wire.retry = setTimeout(() => {
@@ -1106,7 +1113,13 @@ export class EndpointDeliveryPlane {
     const parsed = parseSubject(m.subject);
     if (!parsed || parsed.kind !== kind || !channelSubjectInSpace(this.identity.space, m.subject) || hasStoredOrigin(m.headers)) { m.ack(); return; }
     const channel = parsed.rest;
-    if (kind !== "chat" || this.routeChannel(channel)) {
+    if (kind === "chat" && this.routeChannel(channel)) {
+      const route = this.legacyPluginRoute();
+      if (route === "drop") { m.ack(); return; }
+      if (route === "defer") { m.nak(DAEMON_ROUTE_DEFER_MS); return; }
+      const current = mayAct;
+      mayAct = () => current() && this.legacyPluginRoute() === "chat";
+    } else if (kind !== "chat") {
       mayAct = this.plane3DispatchFence(nc, true);
       if (!mayAct()) { m.nak(DAEMON_ROUTE_DEFER_MS); return; }
     }
@@ -1275,9 +1288,11 @@ export class EndpointDeliveryPlane {
     try { entry = m.json<Plane3Entry>(); } catch { m.ack(); return; } // undecodable — drop
     if (!isRecord(entry)) { m.ack(); return; } // non-object envelope — permanently invalid
     if (typeof entry.channel === "string" && this.routeChannel(entry.channel)) {
-      mayAct = this.plane3DispatchFence(nc, true);
-      if (!mayAct()) { m.nak(DAEMON_ROUTE_DEFER_MS); return; }
-      if (isRoutedPluginChannel(this.conn.pluginChannelsEnabled, entry.channel)) { m.ack(); return; }
+      const route = this.legacyPluginRoute();
+      if (route === "drop") { m.ack(); return; }
+      if (route === "defer") { m.nak(DAEMON_ROUTE_DEFER_MS); return; }
+      const current = mayAct;
+      mayAct = () => current() && this.legacyPluginRoute() === "chat";
     }
     const redeliveries = m.info?.deliveryCount ?? 1; // JsMsg delivery attempts (1 on first delivery)
     // Lifecycle-exact ACL re-auth (SPEC 13.1): the entry was addressed to pr.lifecycleUid's inbox, so

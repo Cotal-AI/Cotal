@@ -29,7 +29,7 @@ import { recordsBucket } from "../src/endpoint-records.js";
 import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../src/plugin-channel-projection.js";
 import { pluginChannelSpaceStateSubject } from "../src/plugin-channel-space-state.js";
 import { PLUGIN_CHANNEL_ROOT } from "../src/plugin-channel-route.js";
-import { CONTROL_DELIVERY, FANOUT_DURABLE, MENTION_NOTICE_KEY, chatStream, chatSubject, controlServiceSubject,
+import { CONTROL_DELIVERY, FANOUT_DURABLE, INBOX_READER_DURABLE, MENTION_NOTICE_KEY, chatStream, chatSubject, controlServiceSubject,
   dlvStream, dmStream, inboxStream, membersBucket, pluginFanoutDurableConfig, type CotalMessage, type Delivery, type MessageMeta, type PluginMentionPointer } from "../src/index.js";
 import { PLUGIN_FANOUT_DURABLE, pluginChannelStream, pluginChannelSubject } from "../src/plugin-channel-route.js";
 import { PLUGIN_MENTION_POINTER_KEY } from "../src/types.js";
@@ -581,8 +581,12 @@ async function checkOffOnlyDeliveryCredential() {
   try {
     const warnings: string[] = [];
     const attempts: number[] = [];
+    let bindError: Error | undefined;
     const daemon = await fixture.startDelivery(async (ep) => {
-      ep.on("warning", (error: Error) => warnings.push(error.message));
+      ep.on("warning", (error: Error) => {
+        warnings.push(error.message);
+        if (error.cause instanceof Error) bindError = error.cause;
+      });
       const { nc } = (ep as unknown as { conn: ConnectionState }).conn;
       const request = nc!.request.bind(nc);
       nc!.request = (...args) => {
@@ -593,12 +597,20 @@ async function checkOffOnlyDeliveryCredential() {
     const lease = await daemon.acquireDeliveryLease(0);
     const ready = await daemon.markDeliveryLeaseReady(0, lease);
     const writerCreds = await mintAgent({ read: [chatChannel], post: [chatChannel, channel], legacy: true });
+    let writerWire: NatsConnection | undefined;
     const writer = endpoint({ creds: writerCreds.creds, lifecycleUid: writerCreds.lifecycleUid, consume: false,
-      registerPresence: false, watchPresence: false, card: { kind: "agent", name: "off-only-delivery-writer" } });
-    await writer.start();
-    const control = await writer.multicast("chat with an off-only delivery credential", { channel: chatChannel });
-    const chat = await writer.readHistory(chatChannel);
-    check("CHAT remains ready when the isolated fan-out grant is refused", ready > 0 && chat.items.some(({ id }) => id === control.id));
+      registerPresence: false, watchPresence: false, card: { kind: "agent", name: "off-only-delivery-writer" },
+      onConnection: (nc) => { writerWire = nc; } });
+    const readerCreds = await mintAgent({ read: [chatChannel] });
+    const reader = endpoint({ creds: readerCreds.creds, lifecycleUid: readerCreds.lifecycleUid, channels: [],
+      watchPresence: false, card: { kind: "agent", name: "off-only-delivery-reader" } });
+    const delivered = new Set<string>();
+    reader.on("message", (msg, delivery) => { if (delivery.durable) delivered.add(msg.id); delivery.ack(); });
+    await Promise.all([writer.start(), reader.start()]);
+    if (!(await until(() => daemon.getRoster().some(({ card }) => card.name === "off-only-delivery-reader"))))
+      throw new Error("off-only delivery fixture did not see its chat reader");
+    const control = await writer.multicast("chat with an off-only delivery credential", { channel: chatChannel, mentions: ["off-only-delivery-reader"] });
+    check("CHAT remains ready when the isolated fan-out grant is refused", ready > 0 && await until(() => delivered.has(control.id)));
     const refused = await writer.multicast("plugin post refused by the off-only credential", { channel })
       .then(() => false, (error: Error) => /permission|acl/i.test(error.message));
     check("an off-only credential is refused publishing to EXT after the daemon binds",
@@ -607,10 +619,26 @@ async function checkOffOnlyDeliveryCredential() {
     await until(() => attempts.length >= 3);
     check("the refused EXT bind logs one warning naming the space and broker refusal", warnings.length === 1 &&
       warnings[0]?.includes(`plugin channel fan-out refused in space ${space}; chat delivery continues:`) && /permission/i.test(warnings[0]), warnings);
+    console.log(`  broker denied EXT consumer create: ${bindError?.constructor.name}: ${bindError?.message}`);
     check("the refused EXT bind backs off across repeated broker denials", attempts.length >= 3 &&
       attempts[1]! - attempts[0]! >= 200 && attempts[2]! - attempts[1]! >= 450, attempts);
     const stream = pluginChannelStream(space);
     check("an off-only delivery credential leaves no EXT consumer", (await jsm.streams.info(stream)).state.consumer_count === 0);
+    const stale = { ...control, id: randomUUID(), channel };
+    const staleSubject = chatSubject(space, writerCreds.owner, writerCreds.actor, channel);
+    await jetstream(writerWire!).publish(staleSubject, JSON.stringify(stale), { msgID: stale.id });
+    const queued = { ...stale, id: randomUUID() };
+    const backstop = (daemon as unknown as { durableBackstop: EndpointDurableBackstop }).durableBackstop;
+    await backstop.publishDinbox(reader.ref().id, readerCreds.lifecycleUid, { msg: queued, channel, seq: 0, reason: "live-mention", generation: 0 });
+    const next = await writer.multicast("ordinary CHAT after stale legacy work", { channel: chatChannel, mentions: ["off-only-delivery-reader"] });
+    const { jsm: offJsm } = (daemon as unknown as { conn: ConnectionState }).conn;
+    const acked = await until(async () => {
+      const fanout = await offJsm!.consumers.info(chatStream(space), FANOUT_DURABLE);
+      const inbox = await offJsm!.consumers.info(inboxStream(space), INBOX_READER_DURABLE);
+      return fanout.num_pending === 0 && fanout.num_ack_pending === 0 && inbox.num_pending === 0 && inbox.num_ack_pending === 0;
+    });
+    check("stale reserved CHAT and inbox work are acknowledged without delaying ordinary CHAT",
+      acked && await until(() => delivered.has(next.id)) && !delivered.has(stale.id) && !delivered.has(queued.id));
     await daemon.releaseDeliveryLease(0, ready);
     await daemon.stop();
     const permitted = await fixture.startDelivery();
