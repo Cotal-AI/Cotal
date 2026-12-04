@@ -25,7 +25,6 @@ import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFail
 import { deferredWindowsManagerStart, hasDeferredWindowsManagerStart, installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
 import { connectorWriter, ConnectorRepairRefusal, type ConnectorWriter } from "./connector-writer.js";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
-import { tryServiceAdmission } from "./agent-app-admission.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
 import { CONNECTOR_SETUP_REFUSAL, type HostedManager, type HostedAgents, type ManagerConnection } from "./protocol.js";
 import { HOSTED_AGENT_INVENTORY_BYTES, readHostedAgents, readHostedConnectors, readServeBound } from "./agents.js";
@@ -33,12 +32,20 @@ import { lostConnection } from "./lost-connection.js";
 import { brokerUnavailable } from "./broker-reachability.js";
 import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthority, managerCleanupFile, rebindRemovedManagerCleanup } from "./manager-cleanup.js";
 import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
-import { processBirth } from "./lifetime.js";
-import { probeLiveness } from "@cotal-ai/workspace/liveness";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { plainManagerReason } from "./manager-reason.js";
 import { hostedManagerChildren, HostedWorkflowsActive, managerLogLines, safeDiagnostic } from "./manager-children.js";
 import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import {
+  observeGenerationWork,
+  holdGenerationWorkflows,
+  assertNoHostedWorkflows,
+  holdHostedServiceAdmission,
+  acquireManagerAdmission,
+  managerAdmissionFree,
+  beginHostedServiceAdmission,
+  reapGenerationOwners,
+} from "./manager-admission.js";
 import { daemonManagerRoot } from "./manager-root.js";
 
 const diskFullRestartReason = "The disk is full. Free up space on this computer so Cotal can restart the hosted Manager.";
@@ -66,93 +73,6 @@ export class HostedManagerRefusal extends Error {
 function accountConnectorRepair(writer: ConnectorWriter, spaces: readonly string[]): Promise<void> {
   return writer.repairFor(spaces, updateActivationBlocked)
     .catch((error: unknown) => { throw error instanceof ConnectorRepairRefusal ? new HostedManagerRefusal(error.code, error.message, "choose Repair on this computer") : error; });
-}
-
-async function observeGenerationWork(live: Iterable<Live>, generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"]) {
-  return Promise.all([...live].flatMap(l => l.child ? [{ l, child: l.child }] : []).map(async ({ l, child }) => {
-    const work = await generationCall(child, randomUUID(), "inspect");
-    if (!work || l.child !== child) throw new Error(`hosted Manager for ${l.view.space} changed during restart observation`);
-    return { l, child, work };
-  }));
-}
-
-async function holdGenerationWorkflows(live: Iterable<Live>, generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"], attempts: Map<ManagerChild, string>): Promise<void> {
-  const rows = await observeGenerationWork(live, generationCall);
-  assertNoHostedWorkflows(rows);
-  for (const { l, child } of rows) {
-    const attemptId = randomUUID();
-    attempts.set(child, attemptId);
-    const result = await generationCall(child, attemptId, "hold-workflows");
-    if (l.child !== child || child.exitCode !== null || child.signalCode !== null) throw new Error(`hosted Manager for ${l.view.space} changed before agent stop`);
-    if (result?.workflowsActive) throw new HostedWorkflowsActive(l.view.space, result.runId);
-  }
-}
-
-function assertNoHostedWorkflows(rows: Awaited<ReturnType<typeof observeGenerationWork>>): void {
-  const blocker = rows.find(row => row.work.workflowsActive);
-  if (blocker) throw new HostedWorkflowsActive(blocker.l.view.space, blocker.work.runId);
-}
-
-async function holdHostedServiceAdmission(live: Map<string, Live>, attempt: Map<ManagerChild, string>, generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"]): Promise<void> {
-  await Promise.all([...live.values()].flatMap(l => [l.starting, l.healthTask]));
-  for (const l of live.values()) {
-    const child = l.child;
-    if (!child) continue;
-    const attemptId = randomUUID();
-    attempt.set(child, attemptId);
-    await generationCall(child, attemptId, "hold-service");
-    if (l.child !== child) throw new Error("the hosted Manager changed during service confirmation");
-  }
-}
-
-function acquireManagerAdmission(home: string, daemonHome?: string): (() => void) | undefined {
-  return tryServiceAdmission(daemonHome === undefined ? daemonPaths(process.env, home) : daemonPathsFor(daemonHome));
-}
-
-function managerAdmissionFree(home: string, daemonHome?: string): boolean {
-  const release = acquireManagerAdmission(home, daemonHome);
-  release?.();
-  return release !== undefined;
-}
-
-type ServiceAdmissionStart = {
-  queue: (operation: () => Promise<void>) => Promise<void>;
-  claim: (owner: string) => void;
-  hold: () => Promise<void>;
-  rollback: (owner: string, error: unknown) => Promise<never>;
-};
-
-function beginHostedServiceAdmission(owner: string, { queue, claim, hold, rollback }: ServiceAdmissionStart): Promise<void> {
-  return queue(async () => {
-    claim(owner);
-    try { await hold(); }
-    catch (error) { await rollback(owner, error); }
-  });
-}
-
-function reapGenerationOwners(owners: () => Iterable<string>, release: (owner: string) => Promise<void>, canRelease: (owner: string) => boolean, closed: () => boolean) {
-  let reaping = false;
-  const timer = setInterval(() => {
-    if (closed() || reaping) return;
-    reaping = true;
-    void (async () => {
-      for (const owner of owners()) {
-        let record: unknown;
-        try { record = JSON.parse(owner); } catch { continue; }
-        if (!Array.isArray(record) || record[0] !== "peer" || !Number.isSafeInteger(record[2]) || typeof record[3] !== "string") continue;
-        const pid = record[2] as number;
-        try {
-          const start = processBirth(pid);
-          const dead = start !== undefined ? start !== record[3] : probeLiveness(pid) === "dead";
-          if (dead && canRelease(owner)) {
-            await release(owner);
-            console.log(`machine daemon: released the admission hold of process ${pid} because it ended`);
-          }
-        } catch { /* Unknown custody keeps the fence and retries on the next bounded observation. */ }
-      }
-    })().finally(() => { reaping = false; });
-  }, 1000);
-  return timer.unref();
 }
 
 async function assertRestartIdle(live: Iterable<Live>, generationCall: ReturnType<typeof hostedManagerChildren>["generationCall"], command: (text: string) => string): Promise<void> {
