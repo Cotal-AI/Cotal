@@ -37,7 +37,8 @@ export async function attachHostedManagerUnit(deps: Adoption, space: string, exi
     resolve();
     if (l.child !== unit) return;
     const reason = managerExitReason(code, signal);
-    l.view = { ...l.view, pid: undefined, connection: undefined, reason, lastExit: code !== 0 && stderr ? `${reason}: ${stderr}` : reason };
+    const lastExit = l.stopping && code === 0 ? undefined : code !== 0 && stderr ? `${reason}: ${stderr}` : reason;
+    l.view = { ...l.view, pid: undefined, connection: undefined, reason, lastExit };
     exited(l);
   }));
   l.view = { ...l.view, instanceId };

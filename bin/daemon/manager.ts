@@ -965,7 +965,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         const tail = code !== 0 ? unitStderr ?? stderr.read() : "";
         const exitReason = managerExitReason(code, signal);
         l.unboundSamples = 0;
-        l.view = { ...l.view, pid: undefined, connection: undefined, lastExit: tail ? `${exitReason}: ${tail}` : exitReason };
+        const lastExit = l.stopping && code === 0 ? undefined : tail ? `${exitReason}: ${tail}` : exitReason;
+        l.view = { ...l.view, pid: undefined, connection: undefined, lastExit };
         if (!nativeReason) nativeReason = exitReason;
         if (!l.stopping && !closed && (l.view.state === "answering" || (l.view.state === "starting" && !l.starting))) {
           l.view = { ...l.view, reason: exitReason };
