@@ -234,6 +234,7 @@ The **sender** of every delivery is a principal (§2), carried as **two adjacent
 | Purpose | Subject | Sender tokens | Delivery |
 | --- | --- | --- | --- |
 | Multicast | `cotal.<space>.chat.<owner>.<actor>.<channel...>` | 3–4 | §4 multicast |
+| Event payload | `cotal.<space>.evp.<owner>.<actor>` | 3–4 | §13.19 payload, not a multicast post |
 | Unicast | `cotal.<space>.inst.<recipOwner>.<recipActor>.<sndOwner>.<sndActor>` | 5–6 | §4 unicast |
 | Anycast | `cotal.<space>.svc.<role>.<owner>.<actor>` | 4–5 | §4 anycast |
 | Anycast take | `cotal.<space>.take.<role>.<owner>.<actor>` | 4-5 | §8.1 request/reply |
@@ -249,6 +250,7 @@ Token indexing is zero-based on `subject.split(".")`: `cotal` = 0, `<space>` = 1
 
 - `chat`: sender owner at token 3, actor at token 4; the channel is everything after, tokens 5+,
   so it may be hierarchical (`team.backend`).
+- `evp`: publisher owner and actor at tokens 3 and 4, with no trailing token. The channel name for policy is `events.<owner>.<actor>`.
 - `svc`: route target at token 3; sender owner at token 4, actor at token 5. The `take` rail
   (§8.1) has the same layout, with the role at token 3.
 - `ep`: per-mode arities with the caller as the trailing identity tokens; §13.2 defines them.
@@ -263,6 +265,12 @@ validate that `<owner>` is a well-formed owner token; trust comes from the broke
 grant, and a reader that surfaces content additionally rejects a non-principal owner token at the
 surfacing boundary (§9). Reference implementation: `parseSubject` in
 `packages/core/src/subjects.ts`.
+
+The stock space authority supports plugin channels only on CHAT. A channel named
+`ext.<plugin>.<resource...>` is an ordinary channel in that mode. The proposed isolated kind
+`cotal.<space>.ext.<owner>.<actor>.<plugin>.<resource...>` is **not an active stock delivery
+kind**. Its reserved form has one literal plugin token and one or more resource segments.
+Parsing that form or finding its backing stream is not authorization to use it (§8, §15.23).
 
 **Channel tokens.** A channel is dotted; each segment is sanitized. The literal wildcards
 `*` and `>` are preserved only as whole segments for subscription and allow-list patterns;
@@ -802,6 +810,19 @@ mode.
 | `CHAT_<space>` | `cotal.<space>.chat.>` | Limits | file storage, `max_age` and `max_msgs_per_subject` from the chat history limit below, `discard=Old`, `allow_msg_ttl=false`, `allow_direct=true` |
 | `DM_<space>` | `cotal.<space>.inst.>` | Limits | file storage, `max_age` and `max_msgs_per_subject` from the DM history limit below, no Direct Get |
 | `TASK_<space>` | `cotal.<space>.svc.>` | WorkQueue | file storage, no Direct Get |
+| `EVP_<space>` | `cotal.<space>.evp.>` | Limits | file storage, no age limit and 1,000 per subject at creation, `discard=Old`, `allow_msg_ttl=false`, `allow_direct=true` |
+
+Ordinary space setup creates EVP, independently of whether a member may publish or read it.
+`allow_direct` is a stream setting, not a viewer grant. Stock setup does not enable isolated
+plugin channels. Its authority reads `plugin-channel-space` from the leader of the §13.7
+records bucket. Confirmed absence means off; the initializer creates only `{version:1, epoch:0,
+enabled:false}`. An invalid record, failed read or `enabled:true` does not authorize isolation.
+
+The optional authenticated storage builder for `EXT_<space>` captures
+`cotal.<space>.ext.*.*.*.>` using file-backed Limits retention, discard old, no Direct Get
+and no per-message TTL. Its creation defaults are 30 days and 1,000 per subject. Neither
+creating that store nor calling a low-level grant builder changes the authority record. This
+revision defines no transition to isolated delivery and no governed reader or writer on EXT.
 
 **History limits.** A space has one history limit for `CHAT_<space>` and one for `DM_<space>`. Each
 keeps an entry until the limit's count (`max_msgs_per_subject`) of newer entries share its subject,
@@ -1196,13 +1217,13 @@ DM mediation replaces raw DM reads (§15.14). Independently, role
 mediation replaces raw role reads (§15.15). Each restriction applies across all affected profiles,
 including `agent`, `admin` and `dm-reader`, whether or not the other switch is on. With
 scoped discovery on, §15.17 replaces raw presence, registry and membership reads and withdraws
-viewer `STREAM.INFO` on CHAT, DM and TASK, even when the profile combines several grants. Refuse issuance if the profile cannot be confined.
+viewer `STREAM.INFO` on CHAT, EVP, DM and TASK, even when the profile combines several grants. Refuse issuance if the profile cannot be confined.
 
 | Profile | Application publish | Read surface | Notes |
 | --- | --- | --- | --- |
-| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>` (stock; restrict queue entry under §15.15 even without mediation); endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT` and the world-readable KVs, plus `TASK` only for a role holder using a shared queue with scoped discovery off; never mint TASK `STREAM.INFO` for a scoped holder, who gets only the confined bind time under §15.15; presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates, one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | read bounded by `allowSubscribe`; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized for the lifecycle and current read ACL before the `dlv` handoff, with a covering original-post interval for durable fan-out; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. An interactive ledger row grants `inspect` and `ps` on that instance whatever its scope. Its stock `despawn`, `attach`, `input` and `interrupt` rows use owner mode with the caller's own owner as target (§13.21). When §15.13 applies, mint `attach`, `input` or `interrupt` only for paths verified to enforce that section; withhold other covering rows and fence any already issued. |
-| `observer` | none | chat, CHAT history, presence, channel registry | DMs invisible |
-| `admin` | none | whole space live tap plus DM history | plaintext god-view, opt-in |
+| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), own `evp.<owner>.<actor>` unless payload publication is withheld, `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>` (stock; restrict queue entry under §15.15 even without mediation); endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT`, `EVP` and the world-readable KVs, plus `TASK` only for a role holder using a shared queue with scoped discovery off; never mint TASK `STREAM.INFO` for a scoped holder, who gets only the confined bind time under §15.15; own-owner and concrete event-payload live and history reads (Appendix B); presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates, one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | ordinary channel reads bounded by `allowSubscribe`; EVP has the separate Appendix B limits; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized for the lifecycle and current read ACL before the `dlv` handoff, with a covering original-post interval for durable fan-out; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. An interactive ledger row grants `inspect` and `ps` on that instance whatever its scope. Its stock `despawn`, `attach`, `input` and `interrupt` rows use owner mode with the caller's own owner as target (§13.21). When §15.13 applies, mint `attach`, `input` or `interrupt` only for paths verified to enforce that section; withhold other covering rows and fence any already issued. |
+| `observer` | none | chat, CHAT history, presence, channel registry and own-owner EVP live and history reads | DMs invisible |
+| `admin` | none | stock messaging taps including `evp.>`, CHAT, DM and EVP history | opt-in; scoped restrictions in Appendix B |
 | `transfer-writer` | one carried transcript's chunk and meta subjects in one manager instance's transfer bucket (§8) | a last-message Direct Get on those two subjects | one-shot per CLI call, minted after the transcript is hashed; no consumer and no other object |
 | `dm-reader` | `CONSUMER.INFO` and `CONSUMER.MSG.NEXT` on its own lifecycle-scoped `dm_…`, and its `$JS.ACK` subtree | own `_INBOX_<connId>.>` | no message publish, presence, channel, CHAT, `dlv_`, `$JS.API.INFO` or stream INFO row; bound to the bearer's expiry |
 | `agent-caller` | the principal-route `owner` row for each command the `agent` cluster admits with `owner`, over the agents under its own owner (§13.21) | own `_INBOX_<connId>.>` and its own principal-route reply read | static mint only, with a lifecycle UID; no presence, channel, delivery or serve row |
@@ -9505,8 +9526,9 @@ rule, an operator grant, an assignment, the baseline or a discovery setting. Cal
 repair does not exempt it. A mediated-only change needs no size
 switch. A loss of access that nobody wrote takes effect with or without the switch.
 
-At a switch from disabled to enabled for policy writes (including forbid writes and owner-keyed
-policy), the size bound, DM or role mediation, or scoped discovery, the authority MUST complete the
+Enabling policy writes, forbid writes, owner-keyed policy, the size bound, DM or role mediation,
+or scoped discovery requires the following check. Enabling forbid writes for the first time is
+a switch even if other policy writes are already on. At that fence the authority MUST complete the
 withdrawal-capacity census: prove the step 1 reservation below for every issued and
 obtainable governed profile in the resulting mode. Include existing admissions, each independent accepted binding, offline and
 asleep holders, and every placement on which they may renew or wake. Check the limits that
@@ -10169,6 +10191,7 @@ return an unprojected governed record.
 | Event payload `STREAM.INFO` | Withdraw. |
 | Own-owner and concrete event channel and payload reads | Apply the Appendix B event-payload rows for the viewer's profile. Enforce by name, publisher and record form (§15.22). Use the trusted reader for retained records. |
 | Channel patterns on the chat rail | Keep ordinary posts under matching names. Move managed event posts off this rail. Preserve eligible own-owner reads under §15.22. |
+| Isolated plugin channel live and retained reads | No governed EXT read is specified. Refuse an admission or switch that relies on one (§15.23). A legacy plugin name reads its CHAT original under the CHAT rules. |
 | Observer and admin channel membership feed | Project for the governed person or refuse to issue the profile. |
 | Daemon's boot and single-channel membership answer | End an exact hidden membership under §7. A family has one interval: exclude a hidden child from live delivery, family expansion and queued release without ending eligible siblings. Fence every path that previously covered the child before applying the hide. Project each answer by concrete channel. |
 | Manager run list, `run-status` and journal | Replace a hidden identity with one fixed placeholder, the same for every hidden identity, before counts and paging. A later revision names the placeholder. Whether a step was answered remains visible. |
@@ -10183,14 +10206,16 @@ return an unprojected governed record.
 | Preview, explanation and refusal records (pending owner decision 9) | Project names, groups, counts and both sides of a preview. |
 
 For a new durable family join, require one admitted §7 `allowSubscribe` entry and proof that
-the entire requested family is eligible. If a hide or read restriction excludes a child, refuse the
-family join without naming the child; do not silently admit a subset. Test coverage of the
+the viewer may discover and read every channel the requested pattern covers. If a hide or read restriction excludes a child, refuse the
+family join with the same no-detail refusal for incomplete coverage; disclose no child or count
+and do not silently admit a subset. Test coverage of the
 pattern, not occupancy of an excluded name. A live subscription with an exception under §15.18
 does not prove this durable join. The §15.11 decision on admitting family coverage stays open.
 
 For an already admitted family, hiding one child leaves the family's membership interval and
-siblings' acknowledgments intact. Withhold an existing unacknowledged copy for the child in
-trusted custody; hiding alone neither deletes it nor acknowledges it. Ordinary retention
+siblings' acknowledgments intact. A copy already accepted in the pre-authorization INBOX is
+existing backlog even if it has not reached DELIVER or the member. Withhold it in trusted
+custody; hiding alone neither deletes nor acknowledges an existing copy. Ordinary retention
 still applies (§8). Fence any old delivery to the viewer. An unhide does not reopen a removed
 membership, synthesize a missed copy or undo retention. Release surviving backlog only after
 checking its original position, current decision and accepted entitlement (§15.23).
@@ -10386,11 +10411,14 @@ covers. Recompute the own-owner event coverage and grants by name against the fu
 policy, including visibility and fences on the actual publishers. Keep an own-owner pattern only
 if its resulting effective coverage meets §§15.11, 15.18 and 15.24.
 In this section and §§15.17–19 and 15.23–24, a kept pattern or family means coverage actually
-admitted under §15.11. The open owner decision supplies no such admission. On the chat rail,
+admitted under §15.11. These examples do not decide whether the first release can admit that coverage. On the chat rail,
 any such admitted pattern covers ordinary posts, including names of event shape. A
 person's session keeps its sender-bounded read of its own owner's ordinary posts under such
-names (§13.21). Its retained side is served under §15.23. This revision does not name the new
-event-post subject. Moving an event post to that rail preserves the channel's §4 delivery class,
+names (§13.21). Its retained side is served under §15.23. Stock has no separate scoped event-post publish or live-subscribe row. Do not issue either
+row or use EVP in its place. Until the separate event-post binding and its reader, publisher and
+durable handoff are specified and available, refuse scoped startup or a switch requiring that
+binding. Leave the prior mode and existing admissions unchanged. This does not refuse an
+otherwise supported withdrawal in the existing mode. Moving an event post to that rail preserves the channel's §4 delivery class,
 including its durable backstop for eligible members within retention. This does not turn a
 separate tool payload into a channel post.
 
@@ -10405,8 +10433,9 @@ after the cut is in that open interval without a rejoin; normal read and deliver
 apply. A membership closed before the cut gains no interval on `S`; a join after it takes its
 own frontier (§7). Commit the complete mapping and the switch together before opening the
 rail. If the membership census, source continuity or cut cannot be proved, refuse the switch
-and any hide that depends on it. Do not invent a frontier, skip offline members or expose the
-private position in a reply (§15.23).
+and any hide inseparable from that switch. This does not undo a committed withdrawal or refuse
+a supported withdrawal-only write in the prior mode (§15.5). Do not invent a frontier, skip
+offline members or expose the private position in a reply (§15.23).
 
 A payload-stream record is an event payload. On the scoped event-post rail only its publisher
 can write its events. For chat records under an event-shaped name, record the cutover position
@@ -10419,16 +10448,20 @@ identified sender posting there, produces an ordinary record. Do not serve an un
 record. Track publisher identity separately for each alias and original source incarnation,
 including historical CHAT and EVP. Before admitting the publisher's first write to that
 source, fence writes as that alias by any other lifecycle and record the source's last assigned sequence
-as its opening frontier. At loss or replacement of the binding, fence new writes, settle or
-exclude pending appends under it, and record the last assigned sequence as its closing frontier.
+as its opening frontier. When that lifecycle loses or yields publishing authority for the alias
+on that source, fence new writes. Confirm that each pending append under it either settled
+or was rejected by the fence and cannot still append. Record the last assigned sequence as its
+closing frontier.
 An original belongs to the publisher only above the opening frontier and at or below the closing
-frontier, if closed. An empty gap grants nothing. A successor opens its own interval. These are
-publisher frontiers, not membership or listing positions.
+frontier, if closed. Commit the predecessor's closing frontier before opening a successor
+interval on the same source incarnation. The successor's opening frontier cannot be less than
+that close. A gap grants nothing. These are publisher frontiers, not membership or listing positions.
 
 For pre-existing records, accept a migrated interval only with authenticated evidence of the
-original source incarnation, both applicable cuts and exclusive publishing authority throughout;
-an authenticated publisher binding at the individual original append also suffices for that
-record. A current alias, a wall-clock interval, a copied sequence or matching restored bytes
+original source incarnation, its opening frontier and exclusive publishing authority through the
+original append. A retired publisher requires a proved closing frontier; never infer an open
+interval from a missing close. Authenticated attribution at an individual original append
+proves only that record, not an interval. A current alias, a wall-clock interval, a copied sequence or matching restored bytes
 alone proves none of this. Retain the evidence while an original or queued copy depends on it;
 a restored reader must establish continuity back to that original before release.
 
@@ -10454,13 +10487,12 @@ At the scoped switch withdraw history-create rows with a pattern in the channel 
 an event-shaped channel name on every stream holding channel records, including chat, plugin
 channels and payloads. Fence existing consumers (§15.5). A row naming one ordinary channel with
 wildcards only at sender positions may stay within §15.4. The trusted history reader MUST serve
-retained reads under admitted channel patterns and of event channels on every affected stream,
-including for a governed person. In the NATS binding, legacy plugin channels are CHAT posts.
-Where trusted space configuration selects isolated plugin channels, `ext.<plugin>.<resource>`
-uses stream `EXT_<space>` with subject `cotal.<space>.ext.<owner>.<actor>.<plugin>.<resource>`.
-The plugin ID is one literal token and the resource is one or more channel segments. CHAT
-wildcards do not reach this stream. Census current and retained placements on both sides of any
-routing change; the current setting does not relocate an original. Fence matching creates, binds,
+retained reads under admitted channel patterns and of event channels on every supported source,
+including for a governed person. Stock plugin channels use CHAT (§3, §8). Check their actual
+originals; never infer or move a record's position from its logical name. If the census finds
+an isolated EXT placement, do not serve it or grant native access to it. Refuse the whole
+enabling write if it would rely on that unsupported placement. A later request to add it is
+refused without displacing existing coverage. Fence matching creates, binds,
 fetches, acknowledgments, outstanding deliveries, unchecked Direct Get and `STREAM.MSG.GET`
 requests and their replies on each source; verify consumer cleanup under §15.5.
 
@@ -10496,7 +10528,9 @@ record's own sequence; it does not permit a hidden-only source, count or waterma
 
 At a scoped durable join the authority takes the private §7 membership frontier and the
 reader's visible backfill positions at the same join cut. Capture a private frontier for each
-source of durable posts, including CHAT and the scoped event-post rail. Capture corresponding
+source of durable posts, including CHAT and the scoped event-post rail. A legacy `ext.<plugin>.<resource...>`
+join uses CHAT. An isolated join would require a frontier from its original EXT incarnation,
+not CHAT; refuse that join while the isolated binding is unsupported. Capture corresponding
 frontiers at leave. Apply the §7 membership interval to each post only within its source and
 incarnation. Never use a CHAT sequence to order a post from another stream, substitute a public
 position for a private frontier, or return the raw private frontier to the viewer. For example, if the last visible CHAT record is 10 and
@@ -10715,8 +10749,10 @@ also governs reads listed as available without DM mediation, role mediation or s
 Remove or replace an unconfined read before the enabling write; installation alone changes none.
 
 **Event payloads (§13.19).** `EVP` below is `EVP_<space>`; `F` is one live filter from the
-profile's row below, and `R` is one of its connection-bound history reader names. The stock
-EVP history grant for these viewers is publish to `$JS.API.STREAM.INFO.EVP`,
+profile's row below. `<owner>` is that credential's verified principal owner, also for an
+observer. `R = hist_<readerId>_<n>` for each integer `n` from 0 to 7. A static mint uses its
+signing user nkey as `readerId`; a callout uses `<serverId>_<clientId>` from the broker, not the
+client's chosen connection name. For stock history these viewers may publish to `$JS.API.STREAM.INFO.EVP`,
 `$JS.API.CONSUMER.CREATE.EVP.R.F`, and `$JS.API.CONSUMER.<INFO|MSG.NEXT|DELETE>.EVP.R`.
 Substitute the stream name, reader and complete filter; this is not a bare create. This group
 includes no EVP Direct Get, `STREAM.MSG.GET` or `$JS.ACK` permission.
@@ -10727,6 +10763,16 @@ includes no EVP Direct Get, `STREAM.MSG.GET` or `$JS.ACK` permission.
 | Observer | `P.evp.<owner>.*`; EVP history grant above. | None. | Same live and retained read checks for the governed viewer. No publish. |
 | Admin | `P.evp.>`; EVP history grant above. | None. | Remove the all-payload read and native history and stream-info group. Only independently authorized live coverage and trusted filtered reads remain. No publish. |
 | Operator, `dm-reader`, `session-caller`, and other member views without EVP rows | No EVP live or history read. | None. | Switching adds no EVP grant. Check any service acting for the viewer under the viewer's own authority. |
+
+| Plugin placement | Stock and governed viewer rows |
+| --- | --- |
+| Legacy plugin name on CHAT | Use the profile's existing CHAT rows. The name creates no grant. |
+| Separately provisioned isolated EXT | The supported authority issues no isolated publish, live subscribe or retained read. Refuse governed use of that placement (§8, §15.23). |
+
+An isolated routing configuration must deny the bare reserved `ext` name and `ext.>` on the
+legacy CHAT publish and subscribe paths and the matching legacy history creates. Those denies
+in a low-level builder do not activate isolation or authorize a new EXT row.
+No scoped event-post publish or subscribe subject is assigned here (§15.22).
 
 Backup, restore and stream provisioning are infrastructure operations, not viewer profiles or
 permission to serve payloads. Census them separately wherever a service can present content.
@@ -10749,12 +10795,14 @@ Fence all outstanding reads and deliveries under §15.23, including any broader 
   (§13.9 event-read row), incl. the caller's own per-goal subtree
   `P.epe.*.*.*.goal.<owner>.<actor>.<uid>.>`; the live tail of watch, granted per
   capability, none by default
+- The agent row of the event-payload table above: `P.evp.<owner>.*` and its permitted concrete foreign payload filters.
 - `P.chat.*.*.<ch>` for every `allowSubscribe` channel, the **live read boundary**: native core-sub join/leave is a `sub.allow`-bounded subscribe to this subject (wildcard sender owner+actor), so an agent whose ACL permits a channel joins it alone with no manager. Wildcards preserved (e.g. `P.chat.*.*.team.>` for `allowSubscribe: team.>`); a `team.>` grant matches strictly deeper channels, not the bare `team`; a `>` grant is read-all chat in the space on credential compromise
 - from an `interactive` row (§13.21): `P.chat.<owner>.*.events.<owner>.*`, its stock live read of the event channels of agents under its owner. At the scoped switch this chat filter carries only eligible ordinary posts; live event rows require §§15.22 and 15.24.
 
 `pub.allow`:
 
 - `P.chat.<owner>.<actor>.<ch>` for every `allowPublish` channel (post ACL; none by default)
+- `P.evp.<owner>.<actor>` unless payload publication is withheld; the filter-scoped EVP consumer group above for stock history. The publish and read are independent.
 - `P.inst.*.*.<owner>.<actor>` (DM any recipient, forge-locked to me as sender)
 - `P.svc.*.<owner>.<actor>` in the stock profile. With role-entry policy, mint only rows that cover allowed roles, whether or not delivery is mediated (§15.15).
 - `P.live.<manager|delivery>.<owner>.<actor>` (plane liveness probe, as me, §6.1; the agent holds no `live` serve filter)
@@ -10790,7 +10838,7 @@ Fence all outstanding reads and deliveries under §15.23, including any broader 
   subscription to granted `P.epe.…` subtrees within `allowSubscribe` (bytes land only on its
   own subscription, never a caller-chosen subject)
 - `$JS.API.INFO` without scoped discovery. With scoped discovery on, remove this grant from the profile (§15.17).
-- `$JS.API.STREAM.INFO.<CHAT|KV|CHKV|DLVKV>`: CHAT plus the world-readable presence/registry/lease KVs only; **not** DM/DLV/EPC (the stock agent binds its own pre-created `dmD`/`dlvD` and fetches contracts through the mediator; `subjects_filter` is a request-body field, so INFO would expose stream metadata). `TASK` rides the `role` gate below, not this row. With scoped discovery on, withdraw `STREAM.INFO.<CHAT>` as well as the raw presence and registry info rows. The caller obtains visible counts and join positions through `channels` (§15.17).
+- `$JS.API.STREAM.INFO.<CHAT|EVP|KV|CHKV|DLVKV>`: CHAT, EVP and the world-readable presence/registry/lease KVs; **not** DM/DLV/EPC (the stock agent binds its own pre-created `dmD`/`dlvD` and fetches contracts through the mediator; `subjects_filter` is a request-body field, so INFO would expose stream metadata). `TASK` rides the `role` gate below, not this row. With scoped discovery on, withdraw CHAT and EVP `STREAM.INFO` as well as the raw presence and registry info rows. The caller obtains visible counts and join positions through `channels` (§15.17).
 - `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.*.*.<ch>>` for every `allowSubscribe` channel (stock history reads; the server pins the single filter). Where §15.4 applies, keep this grant only with proved filter and destination confinement (§15.10). The live tail is a core subscription.
 - from an `interactive` row (§13.21): `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.<owner>.*.events.<owner>.*>`, its stock history read of the event channels of the agents under its owner. Withdraw this native create at the scoped switch and fence its consumer; use §15.23 instead.
 - `$JS.API.CONSUMER.INFO.<CHAT>.<chatHistD>`
@@ -10863,12 +10911,14 @@ Nothing else: no presence, channel, delivery, endpoint or serve row.
 `sub.allow`:
 
 - `P.chat.>`
+- `P.evp.<owner>.*` for the observer principal's owner
 - `inbox`
 
 Application publish is denied. The following stock read/control grants apply only where §§15.17
 and 15.21–15.23 permit them. In scoped discovery, withdraw bulk presence, channel registry and
 membership reads, including consumer and stream-info paths. Use the authorized viewer's scoped
-reads instead or refuse the profile. The stock `pub.allow` includes:
+reads instead or refuse the profile. The stock `pub.allow` includes the EVP stream-info and
+filter-scoped consumer group above, with `F = P.evp.<owner>.*`, and the following rows:
 
 - `$JS.API.INFO` without scoped discovery. With scoped discovery on, remove this grant from the profile (§15.17).
 - `$JS.API.STREAM.INFO.<CHAT>`
@@ -10897,7 +10947,7 @@ reads instead or refuse the profile. The stock `pub.allow` includes:
 The membership feed (`MEMKV`) is read-only for this profile and, per §8's membership-feed
 paragraph, display-only and not part of the contract a client must implement.
 
-The profile's only `CONSUMER.DELETE` rows name its eight history readers on `CHAT`,
+The profile's only `CONSUMER.DELETE` rows name its eight history readers per stream on CHAT and EVP,
 `hist_<readerId>_<n>`. A static credential's `readerId` is its user nkey, which its holder proves by
 signing. Under the auth callout the inbox id is a nonce the client chooses, so the callout sets
 `readerId` to `<serverId>_<clientId>`: the admitting server's id and the client id that server
@@ -10927,7 +10977,9 @@ exception. A skipped delete does not prove the consumer is gone and grants no ad
 
 ### Admin
 
-Stock admin has observer grants, with `sub.allow = [P.chat.>, P.inst.>, P.svc.>, inbox]`. Omit
+Stock admin has observer grants with the all-owner EVP filter replacing the observer filter for
+both live and history. Its `sub.allow` is `[P.chat.>, P.inst.>, P.svc.>, P.evp.>, inbox]`.
+Remove `P.evp.>` at the scoped switch and apply the table above. Omit
 both raw taps (`P.inst.>` and `P.svc.>`) when discovery is scoped. With discovery unscoped,
 omit `P.inst.>` with DM mediation and `P.svc.>` with role mediation. The stock
 god-view is the **messaging plane only**, enumerated: it deliberately excludes `P.ep.>`,
