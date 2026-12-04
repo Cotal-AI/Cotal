@@ -4,6 +4,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { LaunchOpts, SavedSessionInfo, SavedSessionList, SavedSessionListOpts } from "@cotal-ai/core";
+import { LOCAL_FORK_SNAPSHOT_MAX_BYTES } from "@cotal-ai/core";
 import { launchEnv } from "@cotal-ai/connector-core";
 
 const exec = promisify(execFile);
@@ -13,6 +14,8 @@ const MAX_SESSIONS = 256;
 const MAX_FORK_BYTES = 8 * 1024 * 1024;
 const HEX = /^[a-f0-9]{64}$/;
 const FORK_REF = /^pfr1_[A-Za-z0-9_-]{24}$/;
+/** A live seat's store, as the Manager names it for a fork of that seat. */
+const LIVE_STORE = /^live:[\x21-\x7e]{1,200}$/;
 const sha256 = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
 const unsupported = (): SavedSessionList => ({ supported: false, reason: "pi lists saved sessions only from an installed 0.84.3 or 1.7.0 package" });
 
@@ -56,6 +59,12 @@ function piPackage(bin: string | undefined): string | undefined {
   return undefined;
 }
 
+/** Whether this process is a qualified Pi build, read from the package of the Pi that is running,
+ *  not from the copy of Pi's module an extension resolves. */
+export function runsQualifiedPi(): boolean {
+  return piPackage(process.argv[1]) !== undefined;
+}
+
 function project(value: unknown): SavedSessionList {
   const listing = value as { store?: unknown; sessions?: unknown } | null;
   if (typeof listing?.store !== "string" || !HEX.test(listing.store) || !Array.isArray(listing.sessions) || listing.sessions.length > MAX_SESSIONS)
@@ -87,16 +96,28 @@ export async function listPiSavedSessions(opts: SavedSessionListOpts): Promise<S
   }
 }
 
-/** Refuses before any launch work a saved-session fork the Manager did not admit for this directory,
- *  and a retained fork reference: the seat reopens its own Pi session, never the reference. */
+/** Refuses before any launch work a saved-session or live fork the Manager did not admit for this
+ *  directory, and a retained fork reference: the seat reopens its own Pi session, never the reference. */
 export function checkPiResumeSource(opts: Pick<LaunchOpts, "cwd" | "resume" | "resumeFromHandle" | "resumeSource">): void {
   if (opts.resume !== undefined && FORK_REF.test(opts.resume))
     throw new Error("pi connector: a saved-session fork is recorded by reference only and cannot be launched again from it");
   const source = opts.resumeSource;
   if (source === undefined && opts.resumeFromHandle !== true) return;
   if (!source || opts.resumeFromHandle !== true || !opts.resume || !isAbsolute(opts.resume) || !opts.resume.endsWith(".jsonl") ||
-      source.cwd !== opts.cwd || !HEX.test(source.store) || !HEX.test(source.revision))
+      source.cwd !== opts.cwd || !HEX.test(source.revision) || !(source.snapshot ? LIVE_STORE : HEX).test(source.store))
     throw new Error("pi connector: a saved-session fork needs the approved local directory, store and revision");
+}
+
+/** A live seat's session, as the Manager captured it from that seat at the approved revision. */
+export function approvedPiSnapshot(snapshot: Uint8Array, revision: string, cwd: string): string {
+  const bytes = Buffer.from(snapshot);
+  const text = bytes.toString("utf8");
+  let header: { type?: unknown; cwd?: unknown } | undefined;
+  try { header = JSON.parse(text.slice(0, text.indexOf("\n"))) as typeof header; } catch { header = undefined; }
+  if (!bytes.length || bytes.length > LOCAL_FORK_SNAPSHOT_MAX_BYTES || sha256(bytes) !== revision || !Buffer.from(text, "utf8").equals(bytes) ||
+      header?.type !== "session" || header.cwd !== cwd)
+    throw new Error("pi connector: the approved live session does not match this launch");
+  return text;
 }
 
 /** The approved session's text, read once and checked against the revision it was listed at. */
