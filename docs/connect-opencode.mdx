@@ -96,6 +96,8 @@ To rebuild a wedged mesh connection from OpenCode, use `/reconnect`.
 
 The connector injects configuration through `OPENCODE_CONFIG_CONTENT` without writing your global config.
 This configuration merges with your existing settings, including MCP servers.
+OpenCode 2 seats require OpenCode 2.1.2 or later in the 2.x line. The connector disables idle location unloading for the seat's private server so it can receive messages while idle.
+If OpenCode unloads the Cotal plugin and does not reload it within a short grace period, the seat exits so the Manager can report the failure.
 Each managed agent stores its session database under `<workspace>/.cotal/opencode/<name>/`.
 See the [OpenCode connector reference](opencode-connector-reference.mdx) for configuration, message delivery, and shutdown behavior.
 

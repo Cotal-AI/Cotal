@@ -202,7 +202,7 @@ requests that name one handle at once launch one seat. A Manager restart forgets
 plain `resume` value is unchanged on connectors that accept native IDs.
 
 Manager revision 62 accepts an optional `source: { actor, uid, runtimeId }` instead of a cursor.
-On Linux, this can select the current idle source of an OpenCode 2.0.20 or 2.4.3 seat owned by the
+On Linux, this can select the current idle source of an OpenCode 2.4.3 seat owned by the
 same Manager and caller. The source must still be in its launch directory. A successful read
 returns one opaque handle. Pass it as `spawn`'s `resume` to start a separate seat in the same
 directory. If the source process, location or export changes before capture, list again. This path

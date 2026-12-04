@@ -56,7 +56,7 @@ import { readSettledModels } from "./settled-models.js";
 import { resolveManagedSession } from "./session-continuation.js";
 import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
-import { opencode2Launch, resolveOpencode2Root } from "./opencode2-launch.js";
+import { clearOpencode2Launch, opencode2Launch, resolveOpencode2Root } from "./opencode2-launch.js";
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -67,7 +67,10 @@ interface SetupState {
   complete: boolean;
   ready: Promise<() => Promise<void>>;
 }
-const guard = globalThis as { __cotalOpencodeSetup?: SetupState };
+const guard = globalThis as {
+  __cotalOpencodeSetup?: SetupState;
+  __cotalOpencodeReload?: ReturnType<typeof setTimeout>;
+};
 
 /** 2.x model check: `GET /api/model` lists the configured model directly (no `/provider.all`
  *  nesting to walk, unlike 1.x's `verifyServerModel`). Same refusal sentence shape, different
@@ -110,12 +113,28 @@ const COMMAND_TURN_START_MS = 5_000;
  *  exported `settleWithin`, rather than a second copy of the tradeoff (see that file's note). */
 const EVENT_QUIESCE_MS = 10_000;
 
+// OpenCode 2.4.3 called setup 1 ms after cleanup in a live file reload. Allow 5 s for a
+// loaded host to register its replacement; an eviction with no replacement must end the seat.
+const PLUGIN_RELOAD_GRACE_MS = 5_000;
+
+function exitUnlessOpenCodeSetsUp(message: string): void {
+  guard.__cotalOpencodeReload = setTimeout(() => {
+    log(message);
+    clearOpencode2Launch();
+    process.exit(1);
+  }, PLUGIN_RELOAD_GRACE_MS).unref();
+}
+
 /** The 2.x `setup(context)` entry point. Concurrent callers share the attempt's result. A refused
  *  attempt releases its slot; a completed one owns it until its teardown has finished. */
 export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<void>) | void> {
   if (!hasIdentity()) return; // no COTAL_* env — a plain `opencode`, stay inert (same rule as 1.x)
   const previous = guard.__cotalOpencodeSetup;
   if (previous) return previous.complete ? undefined : previous.ready;
+  const seatServer = process.env.COTAL_OPENCODE_LINE === "2";
+  const replacing = guard.__cotalOpencodeReload !== undefined;
+  clearTimeout(guard.__cotalOpencodeReload);
+  delete guard.__cotalOpencodeReload;
   const state: SetupState = {
     complete: false,
     // Install ownership before the host can call back into setup from a registration hook.
@@ -123,8 +142,11 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
       const teardown = await setupSession(ctx);
       state.complete = true;
       let stopping: Promise<void> | undefined;
-      return () => stopping ??= teardown().then(() => {
-        if (guard.__cotalOpencodeSetup === state) delete guard.__cotalOpencodeSetup;
+      return () => stopping ??= teardown().finally(() => {
+        if (guard.__cotalOpencodeSetup !== state) return;
+        delete guard.__cotalOpencodeSetup;
+        if (!seatServer) return;
+        exitUnlessOpenCodeSetsUp("OpenCode unloaded the Cotal plugin without a replacement; the seat is exiting");
       });
     }),
   };
@@ -132,6 +154,11 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
   try { return await state.ready; }
   catch (error) {
     if (guard.__cotalOpencodeSetup === state) delete guard.__cotalOpencodeSetup;
+    // OpenCode handles rejection by trying the original module. Let that setup cancel the exit.
+    if (seatServer && replacing) {
+      log("OpenCode could not set up the replacement Cotal plugin; waiting for fallback");
+      exitUnlessOpenCodeSetsUp("OpenCode did not recover the Cotal plugin after replacement failed; the seat is exiting");
+    }
     throw error;
   }
 }
@@ -180,7 +207,8 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
 
   const selectedModel = process.env.COTAL_MODEL?.trim();
   const modelReady = (async () => {
-    if (!selectedModel) return;
+    // The existing root passed preflight. OpenCode can expose a partial catalog during reload.
+    if (!selectedModel || reattaching) return;
     await verifyServerModel2(serverUrl, serverAuth, selectedModel, modelListBudget());
   })();
 
@@ -715,7 +743,10 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   const teardown = () => stopping ??= stopSession();
 
   function shutdown(code: number): void {
-    if (!controller.signal.aborted) void teardown().finally(() => process.exit(code));
+    if (!controller.signal.aborted) void teardown().finally(() => {
+      clearOpencode2Launch();
+      process.exit(code);
+    });
   }
 
   async function stopSession(): Promise<void> {
