@@ -130,6 +130,74 @@ async function exerciseConcurrentAppend(nc: NatsConnection): Promise<void> {
   assert.deepEqual(Buffer.from(fetched.bytes), bytes);
 }
 
+async function exerciseCommitAfterMarker(nc: NatsConnection): Promise<void> {
+  const { bytes, input: { sha256 } } = transcript("commit after the delete marker");
+  const bucket = await ensureTransferStore(nc, "transfer-smoke", "commit-after-marker");
+  const js = jetstream(nc);
+  const metaSubject = transferMetaSubject(bucket, sha256);
+  const h = headers();
+  h.set(OFFSET_HEADER, String(bytes.length));
+  h.set(CHUNK_HEADER, "1");
+  await js.publish(transferChunkSubject(bucket, sha256), bytes, { headers: h });
+  await js.publish(metaSubject, "not json");
+
+  // Run a real writer after each metadata publish, before removal can issue its next request.
+  const request = nc.request;
+  const attempts: Awaited<ReturnType<typeof writeTransfer>>[] = [];
+  const intercept: NatsConnection["request"] = async (subject, payload, opts) => {
+    const reply = await request.call(nc, subject, payload, opts);
+    if (subject === metaSubject) {
+      nc.request = request;
+      try { attempts.push(await writeTransfer(nc, bucket, bytes)); }
+      finally { nc.request = intercept; }
+    }
+    return reply;
+  };
+  nc.request = intercept;
+  try { await Promise.all([removeTransfer(nc, bucket, sha256), removeTransfer(nc, bucket, sha256)]); }
+  finally { nc.request = request; }
+
+  const fetched = await fetchTransfer(nc, bucket, sha256);
+  assert.ok(fetched.state === "fetched", "a commit made after the delete marker stays fetchable");
+  assert.deepEqual(Buffer.from(fetched.bytes), bytes);
+  assert.deepEqual(attempts, [
+    { state: "refused", sent: 0, chunks: 0 },
+    { state: "committed", sent: bytes.length, chunks: 1 },
+  ]);
+}
+
+async function exerciseInterruptedPurge(nc: NatsConnection): Promise<void> {
+  const { bytes, input } = transcript("interrupted purge");
+  const space = "transfer-smoke";
+  const instanceId = "interrupted-purge";
+  const bucket = await ensureTransferStore(nc, space, instanceId);
+  const stream = objectStoreStream(bucket);
+  const chunkSubject = transferChunkSubject(bucket, input.sha256);
+  assert.equal((await writeTransfer(nc, bucket, bytes)).state, "committed");
+
+  const interrupted = new Error("purge request interrupted");
+  const request = nc.request;
+  nc.request = (subject, payload, opts) => subject === `$JS.API.STREAM.PURGE.${stream}`
+    ? Promise.reject(interrupted)
+    : request.call(nc, subject, payload, opts);
+  try { await assert.rejects(removeTransfer(nc, bucket, input.sha256), interrupted); }
+  finally { nc.request = request; }
+  assert.deepEqual(await writeTransfer(nc, bucket, bytes), { state: "refused", sent: 0, chunks: 0 });
+  const jsm = await jetstreamManager(nc);
+  assert.ok(await jsm.streams.getMessage(stream, { last_by_subj: chunkSubject }), "interrupted purge left chunks to clean up");
+
+  const receiver = new TranscriptReceiver({ space, instanceId, workspaceRoot: root, withReader: (fn) => fn(nc), log: () => {} });
+  try {
+    await receiver.start();
+    assert.equal(await jsm.streams.getMessage(stream, { last_by_subj: chunkSubject }), null, "startup finishes the recent purge");
+    const retry = await writeTransfer(nc, bucket, bytes);
+    assert.equal(retry.state, "committed");
+    assert.equal(retry.sent, bytes.length);
+    const staged = await receiver.receive(input);
+    assert.ok(staged.state === "staged" && staged.fetched);
+  } finally { receiver.stop(); }
+}
+
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
   assert.equal(broker.exitCode, null, "the owned broker must hold the listener");
@@ -137,6 +205,8 @@ try {
   try {
     await exercise(nc);
     await exerciseConcurrentAppend(nc);
+    await exerciseCommitAfterMarker(nc);
+    await exerciseInterruptedPurge(nc);
   }
   finally { await nc.close(); }
 } finally {
