@@ -6086,7 +6086,8 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                   const initialAccount = before.account?.machineId;
                   if (initialAccount) assert.equal(status.account?.machineId, initialAccount, "account identity disappeared during activation");
                   const hosted = status.managers?.find(row => row.space === ON);
-                  assert.equal(hosted?.instanceId, manager.instanceId, "the daemon stopped reporting the retained Manager");
+                  assert.ok(hosted, "the daemon stopped reporting the retained Manager");
+                  assert.equal(hosted.instanceId, manager.instanceId);
                   assert.equal(hosted.pid, manager.pid);
                 }),
                 observeAcrossActivation(endObservation.signal, async () => {
