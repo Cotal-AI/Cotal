@@ -3,8 +3,8 @@
  * reads it and continues those retries. The note is this process's own bookkeeping, not a run record.
  * It lives under the space's own directory, so another space on the same root never reads it.
  */
-import { createPrivateRecord, mkSecretDir } from "@cotal-ai/core";
-import { closeSync, constants, existsSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createPrivateRecord, mkSecretDir, rejectionText } from "@cotal-ai/core";
+import { closeSync, constants, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { spaceSegment } from "@cotal-ai/workspace";
@@ -22,7 +22,7 @@ export interface InterruptedRunRecovery {
 export interface InterruptedRunRecoveryRead {
   readonly notes: InterruptedRunRecovery[];
   readonly dropped: number;
-  /** The file existed and could not be read as a note list. */
+  /** The file was read, but its contents were not a JSON note list. */
   readonly corrupt: boolean;
 }
 
@@ -36,22 +36,29 @@ function interruptedRunRecoveryPath(dir: string): string {
 }
 
 export function readInterruptedRunRecovery(dir: string): InterruptedRunRecoveryRead {
-  const path = interruptedRunRecoveryPath(dir);
-  if (!existsSync(path)) return { notes: [], dropped: 0, corrupt: false };
+  let contents: string;
   try {
-    const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
-    if (!Array.isArray(raw)) return { notes: [], dropped: 0, corrupt: true };
-    const notes: InterruptedRunRecovery[] = [];
-    let dropped = 0;
-    for (const row of raw) {
-      const note = interruptedRunRecoveryRow(row);
-      if (note === undefined) dropped += 1;
-      else notes.push(note);
-    }
-    return { notes, dropped, corrupt: false };
-  } catch {
+    contents = readFileSync(interruptedRunRecoveryPath(dir), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { notes: [], dropped: 0, corrupt: false };
+    throw error;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(contents);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
     return { notes: [], dropped: 0, corrupt: true };
   }
+  if (!Array.isArray(raw)) return { notes: [], dropped: 0, corrupt: true };
+  const notes: InterruptedRunRecovery[] = [];
+  let dropped = 0;
+  for (const row of raw) {
+    const note = interruptedRunRecoveryRow(row);
+    if (note === undefined) dropped += 1;
+    else notes.push(note);
+  }
+  return { notes, dropped, corrupt: false };
 }
 
 function interruptedRunRecoveryRow(row: unknown): InterruptedRunRecovery | undefined {
@@ -98,6 +105,29 @@ export async function updateInterruptedRunRecovery(dir: string, change: (read: I
   } finally {
     release();
   }
+}
+
+/** Load the notes still eligible for recovery at boot and remove corrupt or expired entries. */
+export async function pendingInterruptedRecovery(dir: string, log: (line: string) => void): Promise<InterruptedRunRecovery[]> {
+  const now = Date.now();
+  const live = (read: InterruptedRunRecoveryRead) => read.notes.filter((row) => row.until > now);
+  let first: InterruptedRunRecoveryRead;
+  try {
+    first = readInterruptedRunRecovery(dir);
+  } catch (error) {
+    log(`! automatic recovery could not read its note of released runs: ${rejectionText(error)}`);
+    return [];
+  }
+  const read = !first.corrupt && first.dropped === 0 && live(first).length === first.notes.length
+    ? first
+    : await updateInterruptedRunRecovery(dir, (current) => live(current)).catch((error: unknown) => {
+      log(`! automatic recovery could not record its note: ${rejectionText(error)}`);
+      return first;
+    });
+  if (read.corrupt) log("! automatic recovery could not read its note of released runs; those runs stay released. Resume one with `cotal run resume <runId>`");
+  else if (read.dropped > 0) log(`! automatic recovery skipped ${read.dropped} unreadable note${read.dropped === 1 ? "" : "s"}; resume a run that is still released with \`cotal run resume <runId>\``);
+  for (const row of read.notes) if (row.until <= now) log(`! run ${row.runId} is still released: its automatic recovery window ended while this manager was stopped. Resume it with \`cotal run resume ${row.runId}\``);
+  return live(read);
 }
 
 /** An exclusive create, so a second process waits. The file names its holder, and a release deletes

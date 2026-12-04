@@ -42,10 +42,7 @@ import { drainAndClose } from "@cotal-ai/core";
  */
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import {
-  readInterruptedRunRecovery, recoveryHttpStatus, updateInterruptedRunRecovery,
-  type InterruptedRunRecovery, type InterruptedRunRecoveryRead,
-} from "./interrupted-run-recovery.js";
+import { pendingInterruptedRecovery, recoveryHttpStatus, updateInterruptedRunRecovery, type InterruptedRunRecovery } from "./interrupted-run-recovery.js";
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
 import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
@@ -1009,7 +1006,9 @@ export class RunHosting {
 
   /** Resume released runs this manager was still retrying. A run already held, or already retrying, is left alone. */
   private async continueInterruptedRecovery(): Promise<void> {
-    for (const pending of await this.pendingInterruptedRecovery()) {
+    const dir = this.ctx.stateDir;
+    if (dir === undefined) return;
+    for (const pending of await pendingInterruptedRecovery(dir, (line) => this.ctx.log(line))) {
       if (this.stopping || this.runs.has(pending.runId) || this.recovering.has(pending.runId)) continue;
       this.recovering.add(pending.runId);
       void this.resumeInterruptedRun(pending.runId, pending.timeout,
@@ -1421,25 +1420,6 @@ export class RunHosting {
     if (dir === undefined) return;
     await updateInterruptedRunRecovery(dir, (read) => read.notes.filter((row) => row.runId !== runId))
       .catch((error: unknown) => { this.ctx.log(`! run ${runId}: automatic recovery could not record its note: ${rejectionText(error)}`); });
-  }
-
-  /** Runs this manager released and was still retrying when it stopped, inside the retry window. */
-  private async pendingInterruptedRecovery(): Promise<InterruptedRunRecovery[]> {
-    const dir = this.ctx.stateDir;
-    if (dir === undefined) return [];
-    const now = Date.now();
-    const live = (read: InterruptedRunRecoveryRead) => read.notes.filter((row) => row.until > now);
-    const first = readInterruptedRunRecovery(dir);
-    const read = !first.corrupt && first.dropped === 0 && live(first).length === first.notes.length
-      ? first
-      : await updateInterruptedRunRecovery(dir, (current) => live(current)).catch((error: unknown) => {
-        this.ctx.log(`! automatic recovery could not record its note: ${rejectionText(error)}`);
-        return first;
-      });
-    if (read.corrupt) this.ctx.log("! automatic recovery could not read its note of released runs; those runs stay released. Resume one with `cotal run resume <runId>`");
-    else if (read.dropped > 0) this.ctx.log(`! automatic recovery skipped ${read.dropped} unreadable note${read.dropped === 1 ? "" : "s"}; resume a run that is still released with \`cotal run resume <runId>\``);
-    for (const row of read.notes) if (row.until <= now) this.ctx.log(`! run ${row.runId} is still released: its automatic recovery window ended while this manager was stopped. Resume it with \`cotal run resume ${row.runId}\``);
-    return live(read);
   }
 
   /** One served read or answer over a one-shot `run-operator` connection (open mesh: bare). The
