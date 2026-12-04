@@ -97,7 +97,7 @@ import assert from "node:assert/strict";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { connect as netConnect, createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket } from "node:net";
-import { cpSync, mkdtempSync, chmodSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, chmodSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -2752,8 +2752,15 @@ process.stdin.once('data', () => {
         assert.equal(added.status, 0, added.stdout + added.stderr);
         console.log("  retired runtime: public ext add exited 0");
         const version = JSON.parse(readFileSync(join(retiredAppRuntime, "package.json"), "utf8")).version;
+        const entry = realpathSync(cliEntry);
+        const set = join(root, "config", "cotal", "installs", createHash("sha256").update(entry).digest("hex"), "sets", version);
+        const selection = join(set, "cotal");
+        mkdirSync(selection, { recursive: true, mode: 0o700 });
+        cpSync(prefix, join(selection, "extensions"), { recursive: true, verbatimSymlinks: true });
+        mkdirSync(join(selection, "seed"), { mode: 0o700 });
+        writeFileSync(join(set, "selection.json"), JSON.stringify({ v: 1, entry, version, root: selection }), { mode: 0o600 });
         for (const [file, data] of [["stamp.json", { generation: version }], ["witness.json", { initialized: true, firstGeneration: version }]] as const) {
-          writeFileSync(join(root, "config", "cotal", "seed", file), JSON.stringify(data));
+          writeFileSync(join(selection, "seed", file), JSON.stringify(data));
         }
         saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
       }
@@ -4611,6 +4618,23 @@ process.stdin.once('data', () => {
         }
         if (retiredAppRuntime) {
           assert(manager.connectors?.some((connector: { agent: string; state: string }) => connector.agent === "daemon-smoke" && connector.state === "available"));
+          const entry = realpathSync(cliEntry);
+          const version = JSON.parse(readFileSync(join(retiredAppRuntime, "package.json"), "utf8")).version;
+          const selection = join(root, "config", "cotal", "installs", createHash("sha256").update(entry).digest("hex"), "sets", version, "selection.json");
+          const manifest = join(JSON.parse(readFileSync(selection, "utf8")).root, "extensions", "extensions.json");
+          const inventory = readFileSync(manifest, "utf8");
+          const skew = JSON.parse(inventory);
+          skew.extensions.push({ pkg: "@cotal-ai/connector-claude-code", version: "0.0.0", source: "seeded", commands: [], provides: [{ kind: "connector", name: "claude" }] });
+          writeFileSync(manifest, JSON.stringify(skew));
+          try {
+            const refused = await ask(paths.socket, { op: "manager-start", space: ON }, 25_000);
+            assert.equal(refused?.ok, false);
+            assert.match((refused.error as { message?: string } | undefined)?.message ?? "", /connector-claude-code@0\.0\.0 does not match/);
+            const still = resultOf(await ask(paths.socket, { op: "manager-status", space: ON }, 25_000));
+            assert.equal(still.state, "answering");
+            assert.equal(still.pid, manager.pid);
+            assert.equal(still.restarts, manager.restarts);
+          } finally { writeFileSync(manifest, inventory); }
           const observeCli = async (...args: string[]) => {
             const command = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 });
             let out = "", err = "";

@@ -23,7 +23,7 @@ import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, preflightManagerA
 import { remoteManagerClient } from "@cotal-ai/manager";
 import { CommandFailure, controlCaller, COTAL_CLOUD_IDP, executionIdentity, findMesh, homeCotalDir, isCommandFailure, isDiskFull, isWorkflowUpdateWait, liveUpdateClosureOwner, loginRecoveryCommand, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, updateActivationBlocked, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFailure, managerFailure, notAdmittedRefusal } from "@cotal-ai/workspace/control";
-import { assertHostedAppConnectors, deferredWindowsManagerStart, hasDeferredWindowsManagerStart, installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
+import { deferredWindowsManagerStart, hasDeferredWindowsManagerStart, hostedAppConnectorMismatch, installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
 import { connectorWriter, ConnectorRepairRefusal, type ConnectorWriter } from "./connector-writer.js";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
@@ -891,13 +891,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const identity = executionIdentity();
     const source = dirname(dirname(identity?.loadedEntry ?? argv.at(-1)!));
     const appRuntime = existsSync(join(source, "desktop-runtime.json"));
-    if (appRuntime) {
-      try { assertHostedAppConnectors(version); }
-      catch (error) {
-        if (!(error instanceof ManagerStartupError) || error.code !== "connector-generation-mismatch") throw error;
-        return refuse(l, error.message, repairConnectorGeneration, error.code);
-      }
-    }
+    const mismatch = hostedAppConnectorMismatch(version);
+    if (mismatch) return refuse(l, mismatch, repairConnectorGeneration, "connector-generation-mismatch");
     const retaining = retainedManagerRuntime(source, argv.at(-1)!, identity?.logicalEntry, !!independentUnits, appRuntime, retainAppRuntime);
     if (retaining) {
       const retained = await retaining;
@@ -1084,6 +1079,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         rmSync(refusalFile(space), { force: true });
         l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
         l.startupFailure = undefined;
+        const mismatch = hostedAppConnectorMismatch(version);
+        if (mismatch) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", mismatch, repairConnectorGeneration);
         const retryClaudeSetup = l.view.connectors?.some(connector => connector.agent === "claude" && connector.state === "unavailable" && connector.reason?.startsWith("Claude wake channel setup failed:"));
         if (retryClaudeSetup || !l.view.connectors?.some(connector => connector.state === "available")) {
           const child = l.child;
