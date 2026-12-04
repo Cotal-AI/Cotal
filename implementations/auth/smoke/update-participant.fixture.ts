@@ -4,7 +4,7 @@ import { createServer, request as httpRequest, type Server } from "node:http";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
-import { mintCreds, mintLifecycleUid, newIdentity, setupSpaceStreams } from "@cotal-ai/core";
+import { CotalEndpoint, mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, setupSpaceStreams } from "@cotal-ai/core";
 import { checkDiscoveryDocument, discoveryDocumentUrl, findMesh, getCurrent, recordMesh, refreshRegistrationPolicy, setCurrent, userAuthStateDir } from "@cotal-ai/workspace";
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, saveIdpSession, startAuthService } from "../src/index.js";
 import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
@@ -15,11 +15,12 @@ export interface UpdateParticipantContext {
   project: string;
   cotalHome: string;
   report: Record<string, unknown>;
+  observeHostedManager?: (reader: CotalEndpoint) => void;
 }
 
 /** Uses join-user's broker/auth/IdP composition, selecting the private registry home until close. */
 export async function prepareUpdateParticipant(context: UpdateParticipantContext): Promise<() => Promise<void>> {
-  const { env, project, cotalHome, report } = context;
+  const { env, project, cotalHome, report, observeHostedManager } = context;
   assert(env.HOME && env.COTAL_HOME === cotalHome && env.XDG_CONFIG_HOME && env.TMPDIR, "fixture requires private paths");
   const pathKeys = ["HOME", "COTAL_HOME", "XDG_CONFIG_HOME", "TMPDIR"] as const;
   const prior = Object.fromEntries(pathKeys.map(key => [key, process.env[key]]));
@@ -30,18 +31,23 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
   let exchange: Server | undefined;
   let service: Awaited<ReturnType<typeof startAuthService>> | undefined;
   let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
+  let reader: CotalEndpoint | undefined;
   let tokenReads = 0;
   const close = async () => {
     report.participant = { ...report.participant as object, tokenReads, localManagerStarted: false };
-    try { await service?.close(); }
+    try { await reader?.stop(); }
     finally {
-      try { await delivery?.stop(); }
+      try { await service?.close(); }
       finally {
         try {
           try {
-            if (exchange?.listening) await new Promise<void>((resolve, reject) => exchange!.close(error => error ? reject(error) : resolve()));
+            await delivery?.stop();
           } finally {
-            if (idp?.listening) await new Promise<void>((resolve, reject) => idp!.close(error => error ? reject(error) : resolve()));
+            try {
+              if (exchange?.listening) await new Promise<void>((resolve, reject) => exchange!.close(error => error ? reject(error) : resolve()));
+            } finally {
+              if (idp?.listening) await new Promise<void>((resolve, reject) => idp!.close(error => error ? reject(error) : resolve()));
+            }
           }
         } finally {
           try { await fixture?.close(); }
@@ -81,7 +87,8 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     const secret = await loadOwnerSecret(account.store, account.space);
     assert(secret, "fixture owner secret exists");
     const owner = deriveOwnerForIdpSubject(secret, origin, "human");
-    grantActor(account.stateDir, { owner, actor: "cli", lifecycleUid: mintLifecycleUid(), scope: ["admin", "spawn", "supervise"], allowSubscribe: [">"], allowPublish: [">"] });
+    const cliLifecycle = mintLifecycleUid();
+    grantActor(account.stateDir, { owner, actor: "cli", lifecycleUid: cliLifecycle, scope: ["admin", "spawn", "supervise"], allowSubscribe: [">"], allowPublish: [">"] });
     const provisioner = await mintCreds(account.auth, newIdentity(), "provisioner");
     await setupSpaceStreams({ servers: fixture.servers, space: account.space, creds: provisioner });
     delivery = await bootDeliveryDaemon({ space: account.space, servers: fixture.servers, auth: account.auth, reloadStoreIdentity: account.store.identity });
@@ -136,6 +143,20 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     assert.equal(selected?.space, account.space, "participant is selected");
     assert.equal(selected?.userAuth?.remote, true, "selected participant uses remote user sign-in");
     report.participant = { space: account.space, server: fixture.servers, owner, remote: true, selected: true, localManagerStarted: false };
+    if (observeHostedManager) {
+      const writer = new CotalEndpoint({ space: account.space, servers: fixture.servers, creds: provisioner, channels: [],
+        consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "update-provisioner", kind: "endpoint" } });
+      try {
+        await writer.start();
+        await provisionAgentDurables(writer, { owner, actor: "cli", lifecycleUid: cliLifecycle });
+      } finally { await writer.stop(); }
+      reader = new CotalEndpoint({ space: account.space, servers: fixture.servers,
+        creds: await mintCreds(account.auth, newIdentity(), "deployer", { lifecycleUid: mintLifecycleUid() }),
+        channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+        card: { name: "update-lease-reader", kind: "endpoint" } });
+      await reader.start();
+      observeHostedManager(reader);
+    }
     return close;
   } catch (error) {
     await close();
