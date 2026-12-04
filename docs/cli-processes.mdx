@@ -1050,11 +1050,10 @@ steps and no string over 300 characters.
 
 If the heartbeat still exceeds 16 KiB after omitting the Manager startup failure report, the daemon
 removes the repair steps' `change` text, then removes steps from the end until the heartbeat fits.
-The heartbeat marks the shortened answer with `trimmed: true`. If that answer cannot fit, or
-shortening a `failed` answer would remove every step and imply that nothing ran, the heartbeat
-omits the ack. The daemon logs when an answer is first shortened or omitted, keeps the saved
-answer intact, and tries it again on the next heartbeat. These reductions let the desired-spaces
-poll continue.
+The heartbeat marks the shortened answer with `trimmed: true`. It omits the ack if it still cannot
+fit or if shortening a `failed` answer would remove the step that failed. The daemon logs when an
+answer is first shortened or omitted, keeps the saved answer intact, and tries it again on the next
+heartbeat. These reductions let the desired-spaces poll continue.
 
 A request acts for the account it came from: the spaces this computer holds for that account by
 its own records (the account's saved custody, or a catalog registration naming it as owner), and

@@ -189,8 +189,8 @@ function boundedAck(ack: RepairAck, maxBytes: number): RepairAck {
 export function fitRepairAck(ack: RepairAck, maxBytes: number): RepairAck | undefined {
   if (!Array.isArray(ack.steps)) return undefined;
   const fitted = boundedAck({ ...ack, trimmed: true }, maxBytes);
-  // An empty failed ack would tell the host that nothing ran.
-  if (ackBytes(fitted) > maxBytes || (ack.state === "failed" && !fitted.steps?.length)) return undefined;
+  // The host needs the step that failed to make sense of the reported run.
+  if (ackBytes(fitted) > maxBytes || (ack.state === "failed" && !fitted.steps?.some(step => step?.failed === true))) return undefined;
   return fitted;
 }
 

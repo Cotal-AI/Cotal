@@ -190,7 +190,8 @@ async function checkOversizedRepairPoll(vitals: ComputerVitals) {
     status: managerStatus, startupFailure: neverCalled, hasLiveChild: neverCalled,
     refresh: neverCalled, start: neverCalled, disconnect: neverCalled,
   });
-  const repair = createCloudRepair({ plan: neverCalled, apply: neverCalled, busy: neverCalled }, { scope: neverCalled });
+  const openRepair = () => createCloudRepair({ plan: neverCalled, apply: neverCalled, busy: neverCalled }, { scope: neverCalled });
+  const repair = openRepair();
   const context: AccountPollContext = {
     state: { mode: "account", hostSupport: "unknown", spaces: [] },
     lastHeartbeat: 0, abort: new AbortController(), failures: 0, retryAt: 0,
@@ -199,8 +200,8 @@ async function checkOversizedRepairPoll(vitals: ComputerVitals) {
   const before = { puts, gets };
   const logs: string[] = [];
   const hooks = { beginRetry: neverCalled, finishRetry: () => {}, requireSignIn: neverCalled, log: (line: string) => { logs.push(line); } };
-  const poll = (name: string) => pollAccountComputer(machineHome, account, machineId, name, "test", vitals, undefined,
-    reconciler, context, context.abort.signal, hooks, repair);
+  const poll = (name: string, door = repair) => pollAccountComputer(machineHome, account, machineId, name, "test", vitals, undefined,
+    reconciler, context, context.abort.signal, hooks, door);
   try {
     const metadata = { name: "repair-capacity", platform: process.platform, daemonVersion: "test", managers, vitals, capabilities: ["repair-v1"] };
     assert.ok(Buffer.byteLength(JSON.stringify(metadata)) < 16384);
@@ -239,6 +240,27 @@ async function checkOversizedRepairPoll(vitals: ComputerVitals) {
     assert.equal(logs.length, 2);
     assert.equal(readFileSync(file, "utf8"), saved);
     console.log("ok omission is logged and a later heartbeat with room resends the intact repair ack");
+
+    const failed: RepairAck = { ...ack, revision: 8, state: "failed", steps: ack.steps!.slice(0, -1).map((step, index, steps) =>
+      index === steps.length - 1 ? { ...step, failed: true } : { ...step, changed: true }
+    ) };
+    assert.ok(Buffer.byteLength(JSON.stringify(failed)) <= ACK_MAX_BYTES);
+    const failedRecord = JSON.stringify({ v: 1, handled: failed.revision, ack: failed });
+    writeFileSync(file, failedRecord, { mode: 0o600 });
+    const failedRepair = openRepair();
+    try {
+      context.snapshot = { v: 1, account, spaces };
+      await poll(metadata.name, failedRepair);
+      assert.equal(puts, before.puts + 4);
+      assert.equal(registration?.repair, undefined, "a failed answer cannot report only the successful prefix");
+      assert.equal(gets, before.gets + 4, "omitting the failed answer still allows the desired-spaces GET");
+      assert.equal(logs.at(-1), "cloud repair: revision 8 ack did not fit in the heartbeat; will retry on the next heartbeat");
+      await poll(metadata.name, failedRepair);
+      assert.equal(puts, before.puts + 5);
+      assert.deepEqual(registration?.repair, failed, "the failure is reported in full when room opens");
+      assert.equal(readFileSync(file, "utf8"), failedRecord);
+      console.log("ok a failed answer is omitted rather than losing the failed step");
+    } finally { await failedRepair.close(); }
   } finally { await repair.close(); await services.close(); }
 }
 
