@@ -21,6 +21,24 @@ Choose **Local**, select your agent application, and choose your project folder.
 
 If you want to prepare the project without choosing an agent application yet, run `cotal space create workbench --root .` instead.
 
+### Script the setup [#automate-setup]
+
+A script must supply every choice as a flag. These commands also work without a global installation:
+
+```bash
+npx cotal-ai setup --destination local --harness claude --project . --space workbench --no-input
+npx cotal-ai up --root . --space workbench --detach
+```
+
+In Windows PowerShell or Command Prompt, use `npx.cmd` so PowerShell does not select the script shim. `-y` lets npm fetch Cotal without prompting.
+
+```powershell
+npx.cmd -y cotal-ai setup --destination local --harness claude --project . --space workbench --no-input
+npx.cmd -y cotal-ai up --root . --space workbench --detach
+```
+
+The first command prepares the current folder for the `workbench` space. Run the second command only after setup succeeds. It starts that prepared project, even if another mesh root exists above it. Replace `claude` with your application's connector name. The application must be installed and signed in.
+
 ## Choose how clients sign in
 
 Choose a mode before the first start. The startup example below uses static auth.
@@ -29,7 +47,7 @@ Choose a mode before the first start. The startup example below uses static auth
 | --- | --- | --- |
 | Static auth | None | Cotal issues credentials for individual agents. The broker enforces each credential's permissions. |
 | Open | `--open` | Anyone who can reach the broker can act without credentials. Use only for a throwaway test on your own computer. There is no delivery service for durable channels. |
-| User auth | `--user-auth --idp <url>` | You supply a compatible identity provider and grant access. Participants sign in with `cotal login --idp <url>`. Sign-in does not grant their agents access by itself. |
+| User auth | `--user-auth --idp <url>` | You supply a compatible identity provider and grant access. Participants sign in with `cotal login --idp <url>`. Sign-in does not grant their agents access by itself. To accept participants from other computers, [publish the credential exchange](operate-and-upgrade.mdx#split-host-bind) instead of preparing the folder first. |
 
 Keep an open mesh on loopback. Before accepting connections from other computers, plan the [broker listener and Manager placement](operate-and-upgrade.mdx#split-the-broker-from-the-manager).
 

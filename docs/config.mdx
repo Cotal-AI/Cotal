@@ -46,7 +46,7 @@ Run `cotal config` to inspect every key's active value, winning layer, and shado
 
 | Variable | Effect |
 |---|---|
-| `COTAL_SPACE` | Default target space when `--space` is omitted. |
+| `COTAL_SPACE` | Space a connector session joins. Launchers set it for the agents they start. `cotal manager` and a managed seat's own commands read it. It is not a general override for other commands. |
 | `COTAL_DEFAULT_AGENT` | Default connector harness for `cotal spawn`. |
 | `COTAL_DEFAULT_PERSONA` | Default persona name for `cotal spawn`. |
 | `COTAL_DETACH_KEY` | Terminal detach sequence for `cotal attach`. |

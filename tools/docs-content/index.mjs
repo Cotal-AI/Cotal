@@ -117,9 +117,10 @@ function semanticComponents(path) {
           const attrs = attributes(node, path);
           if (node.name === 'ScreenshotPlaceholder') {
             if (node.children.length) fail(path, node, `${node.name} does not accept children`);
-            const title = requiredText(attrs, 'title', node, path);
-            const description = requiredText(attrs, 'description', node, path);
-            replaceSource(file, node, () => `> **Screenshot placeholder (${escapeLabel(title)}).** ${description}\n\n`);
+            requiredText(attrs, 'title', node, path);
+            requiredText(attrs, 'description', node, path);
+            // Exported Markdown leaves the slot out until its screenshot exists, as the site does.
+            replaceSource(file, node, () => '');
           } else if (node.name === 'AgentSetupCard' || node.name === 'AgentPrompt') {
             if (node.children.length) fail(path, node, `${node.name} does not accept children`);
             const heading = node.name === 'AgentSetupCard' ? '## Set up with your agent\n\n' : '';

@@ -5,7 +5,7 @@ import { assertPlainMarkdown } from './assert-plain-markdown.mjs';
 
 const artifact = path => readFileSync(new URL(`../dist/${path}`, import.meta.url), 'utf8');
 const workspaceSlugs = ['spaces-and-teams', 'access-and-permissions', 'modules', 'security'];
-const retiredInternals = [
+const inDepthInternals = [
   'delivery-service-reference',
   'identity-authority',
   'identity-user-auth',
@@ -35,9 +35,9 @@ for (const slug of workspaceSlugs) {
 }
 
 const redirects = artifact('_redirects');
-for (const slug of retiredInternals) {
-  assert(redirects.includes(`/docs/${slug}/ `), `retired internal doc redirects: ${slug}`);
-  assert(redirects.includes(`/api-reference/${slug}/ `), `retired internal api-ref redirects: ${slug}`);
+for (const slug of inDepthInternals) {
+  assert(!redirects.split('\n').some(line => line.startsWith(`/docs/${slug}/ `)), `in-depth reference published: ${slug}`);
+  assert(redirects.includes(`/api-reference/${slug}/ /docs/${slug}/ 301`), `in-depth reference api-ref alias: ${slug}`);
 }
 
 const { navigation } = await import('../src/generated/navigation.mjs');
@@ -52,4 +52,7 @@ for (const root of navigation) visit(root.children, [root.title]);
 for (const slug of workspaceSlugs) {
   assert.equal(homes.get(`/docs/${slug}/`), 'Docs / Workspace', `workspace navigation home: ${slug}`);
 }
-console.log(`check-security-coordination: ${workspaceSlugs.length} Workspace pages, ${retiredInternals.length} retired redirects, Markdown and navigation verified`);
+for (const slug of inDepthInternals) {
+  assert(homes.get(`/docs/${slug}/`)?.startsWith('Docs / In depth / '), `in-depth navigation home: ${slug}`);
+}
+console.log(`check-security-coordination: ${workspaceSlugs.length} Workspace pages, ${inDepthInternals.length} in-depth references, Markdown and navigation verified`);

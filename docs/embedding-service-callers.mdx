@@ -47,7 +47,7 @@ Caller grants need `max_payload >= 2098176` (`SERVICE_CALLER_PAYLOAD_FLOOR`: 2 M
 `max_control_line >= 4096`, and an auth stream with `max_msg_size: -1`. Broker generation accepts an
 explicit `serverConfig(broker, accounts, { ...options, maxPayload: SERVICE_CALLER_PAYLOAD_FLOOR })`;
 omission leaves the native 1 MiB default unchanged. No startup path raises limits automatically. The
-stock root sets it with [`cotal up --max-payload <bytes>`](cli.mdx#up), which records the value in
+stock root sets it with [`cotal up --max-payload <bytes>`](cli-reference.mdx#up), which records the value in
 `.cotal/broker-policy.json`; a renderer outside `up` reads it back with
 `readBrokerPolicy(root)?.maxPayload` so every render of that broker carries the same limit.
 

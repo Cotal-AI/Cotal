@@ -24,7 +24,9 @@ for (const pkg of ['@cotal-ai/core', '@cotal-ai/workspace', '@cotal-ai/owner-ses
   assert(markdown.includes(pkg), `embedding lists published package ${pkg}`);
 }
 const redirects = artifact('_redirects');
-for (const retired of ['embedding-exports', 'embedding-service-authority', 'build-a-client', 'authoring-a-connector']) {
-  assert(redirects.includes(`/api-reference/${retired}/ /api-reference/embedding/ 301`), `retired embedding page redirects: ${retired}`);
+const pages = JSON.parse(readFileSync(new URL('../src/generated/pages.json', import.meta.url), 'utf8'));
+for (const slug of ['embedding-exports', 'embedding-service-authority', 'build-a-client', 'authoring-a-connector']) {
+  assert(pages.some(page => page.url === `/docs/${slug}/`), `in-depth integration page published: ${slug}`);
+  assert(redirects.includes(`/api-reference/${slug}/ /docs/${slug}/ 301`), `in-depth integration page api-ref alias: ${slug}`);
 }
-console.log('check-build-integrations: TypeScript SDK overview, package table, Markdown and legacy redirects verified');
+console.log('check-build-integrations: TypeScript SDK overview, package table, Markdown and in-depth integration pages verified');

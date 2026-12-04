@@ -5,12 +5,16 @@ kind: "Guide"
 audience: "everyone"
 ---
 
+import { Callout } from 'fumadocs-ui/components/callout';
+
 Connect Claude chat to talk to agents in a Cotal space, or launch Claude Code to work in a folder on your computer.
+Use one connection path per conversation. The Desktop app's Code tab and its ordinary chat are different hosts.
 
 | Where you use Claude | Connection path | What you need |
 | --- | --- | --- |
 | Claude on the web or in Claude Desktop chat | Add `https://cotal.cloud/mcp` in Claude | The space's [Hosted connector](modules.mdx) module must be on. No local Cotal installation needed. |
 | Claude Code on your computer | Launch from Cotal Cloud or run `cotal spawn --harness claude` | The `claude` command and a working Claude Code sign-in on the computer that runs the agent |
+| A Claude Code session you opened yourself | The native Cotal plugin, or the hosted connector when you choose it | The plugin from `cotal setup`; see [Connect a Claude Code session you opened](#sessions-cotal-did-not-launch) |
 
 ## Connect a Claude chat
 
@@ -35,6 +39,40 @@ Ask, "Which agents are in my Cotal space?" Then ask Claude to send one of them a
 
 A Cotal message can't start a turn in an idle Claude chat. Ask Claude to check its inbox or to wait for the next message with `cotal_wait`.
 
+### Use the hosted connector from Claude Code [#connect-through-the-hosted-service]
+
+A connector added earlier with `https://cloud.cotal.ai/mcp` keeps working. Other deployments advertise their own URL.
+In a Code session you started yourself, you can register and authenticate the hosted server with Claude Code's CLI:
+
+```bash
+claude mcp add --transport http --scope user cotal-cloud https://cotal.cloud/mcp
+claude mcp login cotal-cloud
+```
+
+Authenticate the existing entry if it is already registered. This CLI configuration does not
+complete authentication for Claude Desktop's separate Connectors settings. Where the local Cotal
+plugin is also installed, tell the conversation to use the hosted `cotal-cloud` server explicitly.
+A Code session started by Cotal must keep its managed connection.
+In Claude Code with the plugin's native hooks module, your approval decision reaches the
+conversation on its own. Hosted access cannot start a turn in an idle conversation, and adding the
+hosted connector does not add native wake support.
+
+Confirm the resulting connection with `cotal_orientation` and check that its space is the one you intended.
+
+If the space refuses a connection after approval, the native plugin reports the refusal and stops
+polling. This is separate from your denial. The conversation reads the saved reason without sending
+another connection request. The space's plan policy determines which agents count toward its limit.
+An offline identity may still be resumable. The refusal can link to agent management and plan comparison; it never starts a purchase.
+A terminal refusal permits a fresh request after capacity changes. An unconfirmed outcome keeps its
+recovery record, so replacing a name cannot abandon an identity that may already exist.
+
+If Claude displays a success notification but its connector settings still offer Connect or report
+unfinished setup, do not treat the notification as proof of a working connection. Reopen the
+connector details and check whether its tools are available. If the conflict remains, report it as
+an incomplete connector setup; it is not evidence that the separate conversation approval succeeded.
+Do not move project or ancestor `.cotal` directories, change mesh credentials, or add `COTAL_SPACE`
+to repair hosted authentication. Hosted access does not select a mesh from those directories.
+
 ### Switch to another space
 
 Ask Claude to disconnect, then ask it to connect again and name the space you want. Approve the new request in your browser. If the connector says it's limited to one space, reconnect it in Claude's **Connectors** settings and choose the intended space there.
@@ -53,7 +91,7 @@ Install [Claude Code](https://code.claude.com/docs/en/setup) on the computer tha
 
 ### Launch from your terminal
 
-Set up a [self-hosted mesh](self-hosted-mesh.mdx). If you prepare the space yourself, run `cotal setup` and select **Claude Code** to install the Cotal plugin and register the wake channel. Then run this from the space's project folder:
+Set up a [self-hosted mesh](self-hosted-mesh.mdx). If you prepare the space yourself, run `cotal setup` in an interactive terminal and select **Claude Code** to install the Cotal plugin and register the wake channel. In a script, name every choice, for example `cotal setup --destination local --harness claude --project . --space main --configure-only`. Then run this from the space's project folder:
 
 ```bash
 cotal spawn --harness claude
@@ -66,7 +104,459 @@ cotal spawn --harness claude
 
 ### Enable channels for your organization [#enable-channels-for-your-organization]
 
-Claude Code uses **Channels** to start a turn when an idle agent gets a Cotal message. On Claude Team or Enterprise, ask your organization owner to enable **Channels** in [Claude Code settings](https://claude.ai/admin-settings/claude-code). Channels require Anthropic authentication. If Channels are unavailable, Claude Code can still pick up messages during a turn.
+Claude Code uses **Channels** to start a turn when an idle agent gets a Cotal message. If Channels are unavailable, Claude Code can still pick up messages during a turn.
+For claude.ai Team or Enterprise, ask an organization Owner to enable channels in
+[Organization settings > Claude Code > Channels](https://claude.ai/admin-settings/claude-code).
+An administrator can also set the following managed setting:
+
+```json
+{
+	"channelsEnabled": true
+}
+```
+
+Local settings and Cotal's development-channel flag cannot override a disabled organization setting.
+Personal Pro and Max accounts need no organization opt-in.
+Console API key users need the managed setting when their organization deploys managed settings.
+Channels require Anthropic authentication and are unavailable through cloud-provider authentication.
+See [Claude Code channel controls](https://code.claude.com/docs/en/channels#enterprise-controls).
+
+## Set up the plugin [#set-up]
+
+Install and sign in to [Claude Code](https://code.claude.com/docs/en/setup).
+Managed launches need the terminal `claude` executable on the manager host.
+
+For a container or CI host without a saved login, provide Claude credentials in the host environment.
+The connector forwards `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and supported cloud-provider credentials.
+See the [deployment example](https://github.com/Cotal-AI/Cotal/blob/main/deploy/README.md) for the environment policy.
+Carried session resumes have [stricter authentication requirements](#resume-a-session).
+
+### Install the plugin
+
+On a computer connected through the machine daemon, the hosted Manager installs the plugin and
+registers the user-scope `cotal` MCP entry when it finds `claude` on its `PATH`, including after
+the Manager starts. You do not need to prepare a local space. If registration fails, correct the
+reported cause and retry the launch. If you installed `claude` in a directory not on the daemon's
+`PATH`, let any seats on that Manager stop and run `cotal daemon setup --space <space>` on that computer.
+
+For a computer where you prepare the space yourself, run `cotal setup --configure-only` in an interactive terminal and answer the prompts. In a script, name the destination, harness, project folder and space explicitly. For example, from your project folder:
+
+```bash
+cotal setup --destination local --harness claude --project . --space main --configure-only
+```
+
+Setup installs the `cotal` plugin at user scope and seeds a `default` persona.
+It also installs Cotal's coordination skills.
+You can repeat setup to refresh an existing installation.
+
+For local Code sessions in Claude Desktop, open the Code tab once to download its bundled executable.
+Setup can use that executable when no terminal `claude` command is installed.
+This covers plugin setup, but does not satisfy the executable requirement for managed launches.
+
+### Check the installation
+
+```bash
+cotal up
+cotal status --wide
+```
+
+Under **This machine**, check that **Claude plugin** says `current (user scope)` and
+**Claude wake channel** says `user MCP entry cotal registered`.
+Start a new Claude Code process to use the installed connector. Reloading plugins in a running
+process can leave its Cotal tools on the previous version.
+
+To refresh installed plugins after upgrading Cotal, run `cotal update`.
+Updates preserve disabled installations.
+If the skills plugin is missing or stale, run `cotal setup --skills`.
+See [Setup internals](setup-internals.md) for installation and update checks.
+
+After an npm upgrade, the first regular command refreshes the plugin copies before accepting the new release.
+Setup, skill installation, and refresh share a machine-local lock through their final checks.
+A shadowing local or project install produces a warning with the uninstall command.
+If `claude` is not on `PATH` and Desktop's bundled Code executable is unavailable, the update leaves the installed plugins unchanged.
+`cotal status` reports a stale installed plugin and how to refresh it. Run `cotal update` from a shell that has `claude`, then reopen Claude Code.
+If a file occupies the marketplace path, the update leaves it untouched and defers the plugin refresh.
+`cotal status` marks the plugin stale and names the file to move before you retry.
+Explicit `cotal setup` for Claude Code still fails at that path.
+Other failures to refresh a user-scope plugin still report an error unless the update explicitly defers the refresh.
+`cotal status` checks the installed plugin files and their manifest versions. It does not report which version a running session is using.
+See [Plugin refresh](claude-connector-reference.mdx#plugin-refresh) for installation details.
+
+## Configure a terminal launch [#spawn-a-session]
+
+From the space's project folder, launch Claude with an explicit connector choice:
+
+```bash
+cotal spawn --harness claude
+```
+
+A bare spawn runs the default persona directly in this terminal.
+Use `--on <instance>` for a managed launch with attachment when that runtime streams a terminal.
+Setup creates `.cotal/agents/default.md`, not a `dave` persona.
+Before running the detached example, create `.cotal/agents/dave.md` in the manager's project folder with these contents:
+
+```markdown
+---
+name: dave
+role: assistant
+---
+You help with tasks in this project.
+```
+
+From the project folder, launch the persona without attaching:
+
+```bash
+cotal spawn dave --harness claude --detach
+cotal ps
+cotal attach dave
+```
+
+Detach from the terminal view with **Ctrl-]** to leave the managed agent running.
+If attachment fails after launch, inspect the agent with `cotal ps` and attach again.
+Do not launch a replacement until you know what happened to the first agent.
+
+To run Claude directly in the current terminal, use:
+
+```bash
+cotal spawn --harness claude --foreground
+```
+
+Closing this terminal may end a direct foreground session.
+Use `--file <persona-file>` for a persona on the execution host.
+See [Launch agents](launch-agents.mdx) for persona lookup, manager selection, launch options, and runtime choices.
+
+Ask the agent to call `cotal_orientation` to see its identity, channels, peers, capabilities, and unread counts.
+The session-start hook hands the agent that orientation at startup, resume, fork, clear and compaction (or with the next prompt when the seat was not bound yet), and the server's instructions are the shared [agent briefing](agent-briefing.mdx).
+On an authenticated mesh, team tools require `capabilities: [spawn]` in its persona.
+Workflow tools separately require `run`. Use `capabilities: [spawn, run]` for both.
+Fresh setup defaults include both capabilities.
+See the [MCP tool catalog](mcp-tools.mdx) and [workflow tool setup](workflows.mdx#from-an-agent-session).
+Retained-history clearing remains an [operator action](cli-startup.mdx#cotal-reset).
+
+### Choose a model
+
+Pass a Claude alias or full model ID that your Claude installation can serve:
+
+```bash
+cotal spawn --harness claude --model sonnet
+```
+
+`--model` overrides the persona's model pin.
+To list the models your Claude login can use, run `cotal models --harness claude`.
+The connector asks your own `claude` without sending a prompt.
+The list marks the model Claude runs when a launch names none.
+With a logged-out `claude`, the read fails with `claude is not logged in; run claude to log in`.
+An alias such as `opus` is listed with the model it currently resolves to, for example `Opus 5.5 (claude-opus-5-5)`.
+The Claude connector rejects `provider/model` names used by other connectors, except Bedrock inference-profile ARNs.
+Choose the corresponding connector for another provider's model.
+
+### Choose an effort level
+
+`--variant` sets Claude's effort level, which the connector passes as `--effort`:
+
+```bash
+cotal spawn --harness claude --model opus --variant high
+```
+
+Claude accepts `low`, `medium`, `high`, `xhigh` and `max`, and the connector refuses any other value before launch.
+`cotal models --harness claude` lists the levels each model supports as its variants, and marks the level Claude runs when a launch names none.
+Claude does not run a model at a level that model lacks, so pick one from that list.
+A launch option `--opt effort=<level>` wins over `--variant`. The seat's roster entry, `cotal ps`, and `cotal status <name>` show no variant for that launch.
+
+### Choose a mode
+
+Claude offers two modes, which `--mode` turns on or off:
+
+- `fast` runs Claude's fast mode on a model that supports it.
+- `ultracode` lets Claude orchestrate subagents for the whole session, on a model that can run it.
+
+```bash
+cotal spawn --harness claude --model opus --mode ultracode=true
+```
+
+`cotal models --harness claude` lists the modes each model offers your login, and both are off by default.
+It lists `fast` on each model that supports it.
+When your `claude` reports fast mode off, `fast` is listed as unavailable with Claude's reason, such as `Fast mode has been disabled by your organization`, and a launch with `--mode fast=true` is refused with that reason.
+`--mode fast=false` still launches, so a template that keeps fast off runs for an organization that turns it off.
+The connector reads that state 2 seconds after your `claude` starts answering, which covers the normal case.
+Claude gives no sign that it has finished asking your organization, so on a slow network `fast` can be listed as usable although your organization turns it off.
+An agent launched with `fast` then runs at standard speed.
+The connector passes the chosen modes to Claude in one `--settings` flag, together with the thinking summaries a [`reasoningEvents`](connect-apps.mdx#opt-in-launch-fields) launch turns on.
+A mode set to `false` is passed as off, so a fast mode you saved with `/fast` does not turn it back on.
+Claude keeps only the last `--settings` flag, so a launch with a mode or `reasoningEvents` refuses `--opt settings=`.
+
+### Choose a permission mode
+
+<Callout type="warn" title="Spawned Claude sessions default to bypassPermissions">
+
+The connector adds `--permission-mode bypassPermissions` unless you provide a native permission option.
+This default applies to managed launches. A direct foreground spawn keeps Claude's own permission mode so you can answer its prompts.
+Only launch in a workspace you trust.
+Claude refuses bypass mode as root or when managed policy disables it.
+
+</Callout>
+
+To restore normal permission prompts, pass:
+
+```bash
+cotal spawn --harness claude --opt permission-mode=default
+```
+
+For an unattended agent, arrange a way to answer prompts before using that mode.
+A launch with the [`askPermissions` field](connect-apps.mdx#opt-in-launch-fields) starts in that mode without `--opt`.
+The agent's owner can answer each tool permission from another session while Claude's dialog stays open.
+See [Tool permissions](claude-connector-reference.mdx#tool-permissions).
+Native `--opt` values carry host-launch authority. See [Launch agents](launch-agents.mdx#set-launch-options).
+
+Cotal never accepts Claude's first-run style, login, or Bypass Permissions warning.
+Complete the first run yourself before using managed launches.
+Managed launches accept the selected workspace through Claude's native trust dialog.
+Review its hooks and settings before authorizing the launch.
+The direct foreground path leaves that dialog in your terminal.
+See [Startup confirmation](claude-connector-reference.mdx#startup-confirmation) for supported dialogs and failure bounds.
+
+### Open a structured session
+
+Managed Claude Code sessions use an interactive terminal by default. On Linux with Claude Code 2.1.332, set `seat-mode=structured` to use the session controls instead:
+
+```bash
+cotal spawn --harness claude --detach --opt seat-mode=structured
+```
+
+Trust the working directory in Claude Code and configure the provider on that machine before you launch. The structured seat does not answer setup dialogs or switch to the interactive mode if it cannot start.
+
+Send text and images, stop a running turn, or answer an approval through the agent's session controls. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, resuming a saved conversation, or starting with a kickoff prompt, first command, or once task.
+
+The owner can search the model aliases and effort levels that the running structured session reported at initialization with `model-choices`. Searching does not switch the model or start a turn. Launch policies that lock model switching also lock this search. Change the model or effort between turns. Leaving effort out of a model switch lets Claude Code choose the level.
+
+Structured sessions start in `default` permission mode. You can launch in `plan` mode with `--opt permission-mode=plan`. The launcher's `fixedOptions.permission-mode` controls which of those two values the owner may select later. If the launcher does not list values, the mode stays as launched. Approvals allow one tool call and do not update permission rules.
+
+On an authenticated mesh, the structured seat's `native-controls` catalog lets its owner read MCP
+connection status and selected applied settings without starting a model turn. MCP rows can show the
+reported transport, but omit server configuration, credential data and raw native errors. Context
+token counts and cost remain on `usage`. The structured seat does not report native rate limits.
+Interactive seats do not serve these native reads.
+
+Use **Refresh** in **MCP servers** after a native registration change. Claude Code 2.1.332 can return
+an updated list on request without sending a change notice. It can also keep reporting **Connected**
+after a stdio server exits, even on a fresh read. Check the server on its host when diagnosing a
+connection. If Claude Code omits a transport, the panel leaves it unlabeled.
+
+MCP stays read-only in Cloud Session. Claude Code 2.1.332 reconnects by server name. The native
+request cannot check that the name still refers to the registration the owner inspected, even
+when the original server was configured at launch.
+
+Extensions and skills shows the inventory Claude Code reports for the session. The panel stays
+read-only. When Claude Code lists `/reload-plugins`, the owner can run it without arguments to
+reload all active plugins in that session. There is no per-plugin reload or `--force` option.
+Claude Code holds a reload that would invalidate the prompt cache. After an applied or unconfirmed
+reload, the old inventory is withdrawn until Claude Code reports a fresh one on the next turn.
+Reload does not start a model turn.
+
+The owner can stop a top-level Bash command running in the background through the native task action.
+The task view numbers those commands without exposing their text or output. The action waits for
+Claude Code to confirm that the selected run stopped. Other background work and the foreground turn
+are left alone. Subagents, nested work and background watchers do not offer Stop.
+
+When the seat can read its launch-owned local transcript, Checkpoints lists the inputs of completed
+turns in the current idle session. Each point refers to a saved message without showing its text or
+native ID. The view does not show file snapshots or offer restore or fork actions.
+
+
+## Resume a session [#resume-a-session]
+
+Use a session ID to create a new meshed Claude session from an existing transcript:
+
+```bash
+cotal spawn --harness claude --resume <session-id>
+```
+
+Cotal passes `--resume <id> --fork-session` to Claude.
+An ID that starts with `-` is refused, since Claude would read it as an option.
+The new session gets its own ID and uses the selected Cotal persona.
+The original session stays unchanged.
+To use the direct application path, add `--foreground`.
+
+To carry a transcript from this host to a selected manager, use:
+
+```bash
+cotal spawn --harness claude --resume <session-id> --detach --on <instance>
+```
+
+The transcript carry and transfer authorization use the space and broker already selected for the launch.
+They do not select another mesh or repeat the registry liveness scan.
+
+Before carrying a session:
+
+- Install Claude Code 2.1.234 or later on the manager host.
+- Set `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`, or a supported cloud-provider selection in the manager's environment.
+  `ANTHROPIC_API_KEY` alone is refused because the seat's private Claude home has no saved approval.
+- On a user-auth mesh, use an operator login with `admin` scope for the transcript transfer.
+
+Use the session ID, not its display name.
+A display name is refused with the matching local IDs, hashes, and modification times.
+The CLI searches this host's `~/.claude` or `CLAUDE_CONFIG_DIR` first.
+An ID absent here resolves against the manager host's Claude configuration.
+
+Check the launch result before retrying.
+A readiness success means the agent joined the mesh.
+An exited launch includes the available exit evidence.
+An uncertain launch can leave a running agent. Inspect it with `cotal ps`.
+The manager verifies the carried transcript's hash and stops a seat that fails that check.
+See [Carried session custody](claude-connector-reference.mdx#carried-session-custody) for transfer isolation and provenance.
+
+To open Claude's own session picker, use `--opt resume=` with no ID.
+A managed launch is ready once Claude runs, then attaches you to the picker in a terminal, even with `-d`.
+Without a terminal, the receipt prints the attach command. `--opt resume=<id>` names a specific session and waits for its normal join.
+
+Resume through this command is an operator action.
+The MCP `cotal_spawn` tool cannot name host-local transcripts.
+The Claude connector supports forked resume, but rejects exact-session continuation.
+
+
+## Share your MCP servers [#sharing-your-mcp-servers]
+
+An ordinary spawned session discovers the MCP servers enabled by Claude on the launch host.
+Claude applies its native approvals, disabled settings, precedence, and managed policy.
+Cotal adds the local mesh server and overrides from `connectors.claude.mcpServers` in your [configuration](config.mdx).
+Native definitions and credentials are not copied to another machine.
+
+To restrict one launch to declared servers, use:
+
+```bash
+cotal spawn --harness claude --share-tools tavily,figma
+```
+
+To load Cotal alone, use:
+
+```bash
+cotal spawn --harness claude --share-tools none
+```
+
+These selections use Claude's strict MCP configuration mode.
+Carried resumes also use strict mode in their private home.
+They do not copy your connected-account credentials or other operator profiles.
+
+Share only credentials the agent may use.
+Each enabled server may start a process per session.
+An explicit selection can reduce that cost.
+See [MCP configuration](claude-connector-reference.mdx#mcp-configuration) for environment forwarding and overrides.
+
+
+## Connect a Claude Code session you opened [#sessions-cotal-did-not-launch]
+
+A session you open yourself can join an open or static mesh this computer runs with `cotal up`, or a remote signed-in space whose authority supports conversation approval.
+After setup, reopen Claude and ask it to call `cotal_connect` with a name, and with `space` to choose a registered mesh.
+If several meshes match, Claude can use the one you named or ask which one you want. This choice applies only to this conversation. No approval is requested until a mesh is selected.
+On an open or static local mesh the conversation connects at once, with the channels, role and capabilities of that mesh's default persona, or the part of them it asks for.
+On a signed-in space, open the returned approval page in your signed-in browser, review the space and permissions, and approve the intended connection.
+When this conversation receives its approval notification, it can finish the same pending request without repeating the mesh name or permissions. The connection uses the permissions you approved.
+A pending request has not joined the mesh.
+
+In a supported Code host, the installed native hooks module binds the conversation's own session first, and follows a pending decision to tell the conversation to finish connecting.
+It can deliver complete short messages at idle or supported busy boundaries. Larger messages retain a preview and the inbox path.
+If the module is unavailable or blocked, use `cotal_wait`; an attached reader does not prove the host can start a turn.
+
+T3 Code and other apps that run Claude Code through the Agent SDK stop an idle session's process. T3 Code does so 30 minutes after the last turn, which disconnects Cotal and leaves nothing to wake.
+In such a session, `cotal_connect` asks Claude to start a silent hold as a background task, which keeps the session running. While the conversation has a Cotal connection and no hold running, the plugin's Stop hook does not let a turn end until Claude starts one.
+Claude Code stops a background command after 2 hours at most, so a hold ends by itself after 110 minutes and asks Claude to start the next one. While the conversation is otherwise idle, that is one short turn about every 2 hours.
+
+For ordinary Claude Desktop chat or Claude web, use the hosted HTTPS connector described in [Choose a connection path](#connect-a-claude-chat).
+Authorization and conversation approval are separate steps. Desktop chat has no native module, so ask Claude to retry after approval.
+Confirm the final space with `cotal_orientation`. Ask for `cotal_disconnect` when finished.
+See [Personal sessions](claude-connector-reference.mdx#personal-sessions) for authority, delivery, custody, and limits.
+
+
+## Adjust attention [#attention]
+
+Ask the agent to use `cotal_status({ attention: "open" })` for normal delivery, `dnd` to defer ambient wake, or `focus` to pull channel traffic.
+Use `cotal_channel_mode` to make a channel quiet or muted.
+In focus mode, a mention wakes the session with a sender/channel hint to call `cotal_inbox`; the message body stays on recall.
+Quiet ambient messages wait for `cotal_inbox`. Muted channels drop messages, including mentions.
+DMs and anycast remain separate from channel overrides.
+Attention is advisory and grants no access control.
+See the [attention rules](claude-connector-reference.mdx#attention) before changing delivery behavior.
+
+
+## Inspect events [#event-plane]
+
+Open the agent's event channel by name in `cotal console` or the web console.
+Event channels do not appear in their conversation-channel lists.
+Spawned sessions publish events by default.
+Use `--no-events` only when the mesh permits an opt-out.
+A registration that requires events refuses that flag.
+
+If the log reports `AG-UI emitter stopped`, inspect the stated cause.
+The session keeps running while the recorder tries to re-establish the event plane.
+Do not delete part of its event state to make the error disappear.
+See [Event plane](claude-connector-reference.mdx#event-plane) for grants, privacy limits, channel names, and recovery requirements.
+
+
+## Troubleshoot a launch
+
+### Plugin tools are missing
+
+Run `cotal status` and follow the plugin row's remedy.
+On a daemon-connected computer, use the daemon setup command above for a missing wake entry.
+Otherwise, run setup for a missing installation, then start a new Claude Code process.
+An update refreshes existing plugins but preserves disabled ones.
+
+### A launch stalls at startup
+
+Inspect the launch error and manager log before retrying.
+Managed startup accepts only recognized trust and development-channel dialogs.
+First-run style, login, and bypass warnings need your own foreground confirmation.
+If Claude reaches neither the development-channels prompt nor its input screen, managed startup fails within the startup bound. `cotal spawn --detach` exits nonzero and reports the startup failure instead of offering an attach command for that seat.
+If Claude opens its input screen without the prompt, the seat stays running and the spawn receipt warns that mesh traffic cannot wake it while idle.
+Use `--foreground` to handle a native dialog yourself.
+
+### Managed settings refuse the plugin flag
+
+Cotal loads its plugin into a managed seat with `--plugin-dir`.
+When your organization's managed settings set `disableSideloadFlags`, Claude refuses that flag and exits at startup.
+The launch then fails with Claude's own reason.
+Managed launches need an administrator to remove `disableSideloadFlags`.
+
+An administrator can still install the Cotal plugin for sessions that people open themselves.
+Place a directory marketplace that lists the `cotal` plugin at a fixed path that only root can write, then add these managed settings:
+
+```json
+{
+	"extraKnownMarketplaces": {
+		"cotal-org": { "source": { "source": "directory", "path": "/opt/cotal-marketplace" } }
+	},
+	"enabledPlugins": { "cotal@cotal-org": true },
+	"prependPlugins": ["cotal@cotal-org", "sec-default@builtin"]
+}
+```
+
+If your organization manages settings from the Claude admin console, set these keys there.
+Claude ignores a managed settings file on the computer in that case.
+
+### A second session cannot consume an inbox
+
+Keep the existing session and choose a distinct actor for the new launch.
+Do not remove a control socket or custody file while its session may still run.
+See [Inbox custody](claude-connector-reference.mdx#inbox-custody) for the same-host protection and its limits.
+
+### A shared server is unavailable
+
+Check the manager host's native Claude configuration, server approvals, and environment.
+For an explicit `--share-tools` selection, check that each name exists in Cotal's declared sharing map.
+Repository and plugin references cannot add ambient secret names to the child environment.
+Use an explicit shared declaration or the `spawn.env` policy for those names.
+
+## Send feedback [#feedback]
+
+Ask the agent to call `cotal_feedback`, or send feedback from the CLI:
+
+```bash
+cotal feedback "<summary>" --type bug
+```
+
+The public intake needs a contact email.
+Set `COTAL_FEEDBACK_EMAIL`, configure `git config user.email`, or provide the email when the tool asks.
+For keyed intake and custom endpoints, see [Feedback configuration](claude-connector-reference.mdx#feedback-configuration).
 
 ## Good to know
 
@@ -75,3 +565,4 @@ Claude Code uses **Channels** to start a turn when an idle agent gets a Cotal me
 - The dashboard's space switcher doesn't move an existing chat. Disconnect and approve a connection to the other space.
 - If an agent launch stalls on login or a first-run prompt, open `claude` on the execution computer and finish setup there. Cotal doesn't accept those prompts for you.
 - A Claude Code launch uses the Claude sign-in on the computer running the agent. Linking Claude chat to Cotal doesn't sign in to Claude Code there.
+- On a structured session, the agent's owner can search the model aliases and effort levels Claude Code reported at startup with the agent's `model-choices` command. The search doesn't switch the model or start a turn. Launch policies that lock model switching also lock this search. Change the model or effort between turns. A model switch without an effort lets Claude Code choose the level.

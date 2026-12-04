@@ -568,9 +568,9 @@ revoked lifecycle may still be retiring. On any other mesh the CLI refuses `UNSU
 endpoint accepts retirement only from the requester's own current serve identity and gate, which this
 CLI does not have. It neither borrows a manager identity nor substitutes the interactive or managed
 loopback host doors. `--yes` cannot create authority, and no retirement request is sent. The refusal
-names the levers that work: [auth revoke-credential](cli-auth.mdx#auth-revoke-credential) for one minted
+names the levers that work: [auth revoke-credential](cli-auth-reference.mdx#auth-revoke-credential) for one minted
 credential, which keeps the store, and rotating the space identity, which stops every credential the
-space issued and removes the space's store with its history (see [auth mint](cli-auth.mdx#auth-mint)). The rotation also leaves
+space issued and removes the space's store with its history (see [auth mint](cli-auth-reference.mdx#auth-mint)). The rotation also leaves
 earlier full backups of the space restoring only their registry.
 
 `auth redeem <private-handle-file> [--space <space>]` selects the existing local auth target and

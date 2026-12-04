@@ -63,6 +63,17 @@ If Cotal reports a missing extension, run `cotal ext add @cotal-ai/web` and repe
 
 Stop the dashboard with `cotal service stop web --space workbench --yes`. Stop it before you shut down the whole stack.
 
+| View | What it shows |
+| --- | --- |
+| Activity | A live feed of messages the dashboard can read, with delivery-mode filters. |
+| Channels | One channel's messages, its working members, and the members tab. |
+| Direct messages | The newest 500 direct messages across the space, one conversation per peer. |
+| Agents | Every agent grouped by status or by host, with each working agent's running step. |
+| Topology | Agents and channels connected by channel membership. |
+| Agent page | One agent at `#/agent/<id>`, with Work, Messages and Profile tabs. |
+
+Choose **Settings** at the foot of the rail to switch between **System**, **Light**, and **Dark**. The browser remembers your choice.
+
 ## Check what your view can see [#what-each-surface-can-see]
 
 On a user-auth mesh, `console` and `watch` require an `admin` grant for the observation view. On a static-auth mesh, an operator can supply a scoped observer credential with `--creds` for commands that accept it. A raw credential file does not authorize console controls. If a view refuses, check the target space and your authorization before looking for missing messages.

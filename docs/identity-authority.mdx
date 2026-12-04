@@ -15,7 +15,7 @@ privilege attaches to the signer, and a space can run without a manager.
 When join, foreground spawn, fixed-profile minting, or application identity issuance opens a
 short-lived CLI provisioner, it attempts to stop that endpoint even if startup or provisioning fails.
 A failed stop does not replace the provisioning result or its error. Endpoint-caller issuance has
-its own [close receipt](cli-auth.mdx#issuance-records), which can report a partial result.
+its own [close receipt](cli-auth-reference.mdx#issuance-records), which can report a partial result.
 
 User-credential and auth-callout JWT signing uses Node's native Ed25519 implementation. NATS
 libraries still encode keys and JWTs. The signer produces the same signature bytes for the same key
@@ -190,4 +190,4 @@ permission-builder and principal-tag checks. Broker admission remains a separate
 The intent selects coordinates; it is no wire grant, accepted-generation proof or live lifecycle
 check. Arbitrary raw files, different profiles and issued-generation files are not reinterpreted.
 This standalone caller-file path does not support user-auth issuance or managed launch. Hosted user-auth caller issuance is separately supported through [service caller policy](embedding-service-callers.mdx). See
-[the CLI limits](cli.mdx#endpoint-caller-credentials).
+[the CLI limits](cli-reference.mdx#endpoint-caller-credentials).

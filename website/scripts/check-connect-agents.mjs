@@ -12,11 +12,17 @@ const guides = [
   'connect-codex',
   'connect-opencode',
   'connect-more-apps',
+  'connect-hermes',
+  'connect-jcode',
+  'connect-pi',
+  'connect-mcp',
+  'acp-clients',
 ];
-const retiredConnectorRefs = [
+const connectorRefs = [
   'connector-runtime-reference',
   ...['claude', 'opencode', 'codex', 'hermes', 'jcode', 'pi'].map(name => `${name}-connector-reference`),
 ];
+const legacyAnchors = JSON.parse(readFileSync(new URL('./fixtures/connect-legacy-anchors.json', import.meta.url), 'utf8'));
 const attr = (node, name) => node.attrs?.find(attribute => attribute.name === name)?.value;
 const elements = (node, result = []) => {
   if (node.tagName) result.push(node);
@@ -33,12 +39,21 @@ for (const slug of guides) {
   const markdown = artifact(`docs/${slug}.md`);
   assert(markdown.startsWith('# '), `Markdown title: ${slug}`);
   assertPlainMarkdown(markdown, slug);
+  if (!['connect-hermes', 'connect-jcode', 'connect-pi', 'connect-mcp', 'acp-clients'].includes(slug)) continue;
+  for (const id of legacyAnchors[slug] ?? []) {
+    assert.equal(nodes.filter(node => attr(node, 'id') === id).length, 1, `preserved fragment: ${slug}/#${id}`);
+  }
+}
+// Shipped CLI output links to these sections.
+for (const [slug, id] of [['acp-clients', 'add-to-a-client'], ['connect-pi', 'load-the-extension-into-your-own-host']]) {
+  const nodes = elements(parse(artifact(`docs/${slug}/index.html`)));
+  assert.equal(nodes.filter(node => attr(node, 'id') === id).length, 1, `shipped deep link: ${slug}/#${id}`);
 }
 
 const redirects = artifact('_redirects');
-for (const slug of retiredConnectorRefs) {
-  assert(redirects.includes(`/docs/${slug}/ `), `retired connector doc redirects: ${slug}`);
-  assert(redirects.includes(`/api-reference/${slug}/ `), `retired connector api-ref redirects: ${slug}`);
+for (const slug of connectorRefs) {
+  assert(!redirects.split('\n').some(line => line.startsWith(`/docs/${slug}/ `)), `connector reference published: ${slug}`);
+  assert(redirects.includes(`/api-reference/${slug}/ /docs/${slug}/ 301`), `connector reference api-ref alias: ${slug}`);
 }
 
 const { navigation } = await import('../src/generated/navigation.mjs');
@@ -54,6 +69,7 @@ const visit = (nodes, path) => {
 };
 for (const section of navigation) visit(section.children, [section.title]);
 for (const slug of guides) assert.equal(homes.get(`/docs/${slug}/`), 'Docs / Connect your AI apps');
+for (const slug of connectorRefs) assert.equal(homes.get(`/docs/${slug}/`), 'Docs / In depth / Connector reference');
 
 const sidebar = elements(parse(artifact('docs/connect-apps/index.html'))).find(node => attr(node, 'id') === 'nd-sidebar');
 assert(sidebar, 'native docs sidebar');
@@ -68,5 +84,5 @@ for (const [slug, { src }] of brandIcons) {
   assert(readFileSync(new URL(`../dist${src}`, import.meta.url)).length > 0, `local icon exists: ${slug}`);
 }
 console.log(
-  `check-connect-agents: ${guides.length} guides, ${retiredConnectorRefs.length} retired redirects, ${brandIcons.size} sidebar brand icons, Markdown and navigation verified`,
+  `check-connect-agents: ${guides.length} guides, ${connectorRefs.length} connector references, ${brandIcons.size} sidebar brand icons, Markdown and navigation verified`,
 );

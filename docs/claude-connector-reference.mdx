@@ -213,7 +213,7 @@ This is the native plugin's `cotal_connect` argument. It takes precedence over t
 and the project folder, without changing either. `cotal space` lists this machine's registered
 spaces. A blank or unknown space is refused; it is never replaced by another mesh. With no `space`,
 the plugin uses the mesh a bare `cotal spawn` from the session's directory would pick, following
-[the CLI's selection rules](cli.mdx#selecting-a-space). Do not rename `.cotal` directories or add
+[the CLI's selection rules](cli-reference.mdx#selecting-a-space). Do not rename `.cotal` directories or add
 `COTAL_SPACE` to choose a personal conversation's target.
 
 If mesh startup fails in a personal Claude Code or Codex conversation, `cotal_connect` reports the
@@ -941,7 +941,7 @@ terminal, so it publishes.
 Claude Code's terminal turns its to-do tools off for current models, so a seat on one keeps no task
 list and a client shows no plan for it. The connector leaves that as Claude Code sets it. An
 operator can opt in: set `CLAUDE_CODE_ENABLE_TODO_TOOLS=true` in the environment that starts the
-Manager, and name it on `spawn.env` ([Launcher variables](config.mdx#launcher-variables)). The
+Manager, and name it on `spawn.env` ([Launcher variables](config-reference.mdx#launcher-variables)). The
 seat's task tool calls, such as `TaskCreate` and `TaskUpdate`, then publish as tool calls, and an
 ACP client shows them as the thread's plan.
 

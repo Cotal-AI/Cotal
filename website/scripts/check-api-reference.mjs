@@ -8,10 +8,12 @@ import { assertPlainMarkdown } from './assert-plain-markdown.mjs';
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const artifact = path => read(`../dist/${path}`);
 const cliSlugs = ['cli', 'cli-startup', 'cli-agents', 'cli-messaging', 'cli-endpoints', 'cli-auth', 'cli-runs'];
-const configSlugs = ['agent-files', 'manifest', 'channels-and-permissions', 'config'];
+const cliDepthSlugs = ['cli-reference', 'cli-usage', 'cli-installation', 'cli-selection', 'cli-startup-reference', 'cli-shutdown', 'cli-backups', 'cli-agents-reference', 'cli-agent-control', 'cli-agent-views', 'cli-messaging-reference', 'cli-observation', 'cli-endpoints-reference', 'cli-services', 'cli-processes', 'cli-maintenance', 'cli-integrations', 'cli-auth-reference', 'cli-runs-reference'];
+const configSlugs = ['agent-files', 'manifest', 'channels-and-permissions', 'config', 'config-reference'];
 const toolSlugs = ['mcp-tools', 'agent-briefing'];
-const sdkSlugs = ['embedding', 'mesh-commands'];
-const slugs = ['overview', ...cliSlugs, ...toolSlugs, ...configSlugs, ...sdkSlugs];
+const sdkSlugs = ['embedding', 'embedding-reference', 'mesh-commands'];
+const modelSlugs = ['mesh-view', 'lang-card', 'glossary'];
+const slugs = ['overview', ...cliSlugs, ...cliDepthSlugs, ...toolSlugs, ...configSlugs, ...sdkSlugs, ...modelSlugs];
 const attr = (node, name) => node.attrs?.find(attribute => attribute.name === name)?.value;
 const elements = (node, result = []) => {
   if (node.tagName) result.push(node);
@@ -30,6 +32,8 @@ for (const slug of slugs) {
   assert(markdown.startsWith('# '), `Markdown title: ${slug}`);
   assertPlainMarkdown(markdown, slug);
   assert(!/^> \*\*Reference\*\*/m.test(markdown), `classification outside prose: ${slug}`);
+  // The in-depth pages keep the previous site's classification; the structure below holds for the core set.
+  if ([...cliDepthSlugs, ...modelSlugs, 'config-reference', 'embedding-reference'].includes(slug)) continue;
   const document = await readDocument(new URL(`../../docs/${slug}.mdx`, import.meta.url).pathname);
   assert.equal(document.format, 'mdx', `direct MDX reference: ${slug}`);
   assert.equal(documentationCategory(document.metadata.kind, document.sourcePath), 'Reference', `reference metadata: ${slug}`);
@@ -70,6 +74,8 @@ for (const slug of cliSlugs) assert(homes.get(`/api-reference/${slug}/`).include
 for (const slug of toolSlugs) assert(homes.get(`/api-reference/${slug}/`).includes('Agent tools'), `agent tools grouping: ${slug}`);
 for (const slug of configSlugs) assert(homes.get(`/api-reference/${slug}/`).includes('Configuration'), `configuration grouping: ${slug}`);
 for (const slug of sdkSlugs) assert(homes.get(`/api-reference/${slug}/`).includes('SDK and mesh'), `SDK grouping: ${slug}`);
+for (const slug of cliDepthSlugs) assert(homes.get(`/api-reference/${slug}/`).includes('CLI in depth'), `CLI in-depth grouping: ${slug}`);
+for (const slug of modelSlugs) assert(homes.get(`/api-reference/${slug}/`).includes('Models'), `models grouping: ${slug}`);
 for (const path of ['/api-reference', '/api-reference/'])
   assert(artifact('_redirects').includes(`${path} /api-reference/overview/ 301`), 'API root redirects to overview');
 assert(artifact('_redirects').includes('/api-reference.md /api-reference/overview.md 301'), 'API root Markdown resolves to overview');

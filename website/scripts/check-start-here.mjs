@@ -26,6 +26,9 @@ for (const label of [
   'Workspace',
   'Self-hosted',
   'Resources',
+  'In depth',
+  'Specification',
+  'Project',
 ]) {
   assert(quickstart.includes(label), `sidebar includes ${label}`);
 }
@@ -33,6 +36,7 @@ for (const label of [
 const getStartedSlugs = [
   'what-is-cotal',
   'getting-started',
+  'installation',
   'computers',
   'headless-cli',
   'concepts',
@@ -71,8 +75,8 @@ for (const page of pages) {
 for (const slug of getStartedSlugs) {
   assert.equal(homes.get(`/docs/${slug}/`), 'Docs / Get started', `home for ${slug}`);
 }
-assert.equal(pages.filter(p => p.section === 'docs').length, 31, '30 authored Docs pages + docs-for-agents published');
-assert.equal(pages.filter(p => p.section === 'api-reference').length, 16, '16 API Reference pages published');
+assert.equal(pages.filter(p => p.section === 'docs').length, 90, '89 authored Docs pages + docs-for-agents published');
+assert.equal(pages.filter(p => p.section === 'api-reference').length, 40, '40 API Reference pages published');
 console.log(
-  `check-start-here: 7 Docs sections, ${getStartedSlugs.length} Get started pages, ${pages.length} unique navigation homes verified`,
+  `check-start-here: ${getStartedSlugs.length} Get started pages, ${pages.length} unique navigation homes verified`,
 );

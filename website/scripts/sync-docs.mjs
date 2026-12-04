@@ -34,7 +34,7 @@ const page = (source) => ({ kind: 'page', source });
 const group = (title, children) => ({ kind: 'group', title, children });
 const navigation = [
   { section: 'docs', title: 'Docs', children: [
-    group('Get started', ['what-is-cotal', 'getting-started', 'computers', 'headless-cli', 'concepts'].map(name => page(`docs/${name}.mdx`))),
+    group('Get started', ['what-is-cotal', 'getting-started', 'installation', 'computers', 'headless-cli', 'concepts'].map(name => page(`docs/${name}.mdx`))),
     group('Agents', [
       'chats-and-channels',
       'agents',
@@ -48,6 +48,11 @@ const navigation = [
       'connect-codex',
       'connect-opencode',
       'connect-more-apps',
+      'connect-hermes',
+      'connect-jcode',
+      'connect-pi',
+      'connect-mcp',
+      'acp-clients',
     ].map(name => page(`docs/${name}.mdx`))),
     group('Integrations', [
       'integrations',
@@ -63,15 +68,27 @@ const navigation = [
     ].map(name => page(`docs/${name}.mdx`))),
     group('Self-hosted', [
       'self-hosted-mesh',
+      'launch-agents',
       'define-a-team',
       'watch-a-mesh',
       'operate-and-upgrade',
       'architecture',
-    ].map(name => page(`docs/${name}.mdx`))),
+    ].map(name => page(`docs/${name}.mdx`)).concat(group('Self-hosted in depth', ['setup', 'run-a-mesh', 'register-a-mesh', 'console', 'web-dashboard', 'remote-supervision', 'supervise-processes', 'deploy', 'backup-a-mesh', 'recover-a-mesh', 'upgrade-cotal'].map(name => page(`docs/${name}.mdx`))))),
     group('Resources', [
       'faq',
       'troubleshooting',
+      'telemetry',
     ].map(name => page(`docs/${name}.mdx`))),
+    // The in-depth guides and references the task pages link to. Their folders start closed.
+    group('In depth', [
+      group('Connector reference', ['connector-runtime-reference', ...['claude', 'opencode', 'codex', 'hermes', 'jcode', 'pi'].map(name => `${name}-connector-reference`)].map(name => page(`docs/${name}.mdx`))),
+      group('Build integrations', ['authoring-a-connector', 'build-a-client', ...['exports', 'endpoints', 'remote-clients', 'daemons', 'provisioning', 'schema-inspection', 'service-authority', 'service-custody', 'service-host', 'service-access', 'service-callers', 'manager', 'delegated-seats'].map(name => `embedding-${name}`)].map(name => page(`docs/${name}.mdx`))),
+      group('Message delivery', ['delivery-service-reference', 'artifacts'].map(name => page(`docs/${name}.mdx`))),
+      group('Identity', ['identity-authority', 'identity-user-auth', 'identity-service-auth', 'security-boundaries'].map(name => page(`docs/${name}.mdx`))),
+      group('Agent coordination', ['control-discovery', 'control-lifecycle', 'workflow-operations', 'workflow-runtime', 'workflow-effects'].map(name => page(`docs/${name}.mdx`))),
+    ]),
+    group('Specification', [page('SPEC.md')]),
+    group('Project', ['roadmap', 'release', 'stability', 'setup-internals', 'upgrade-matrix', 'UPGRADING'].map(name => page(`docs/${name}.md`))),
   ] },
   { section: 'api-reference', title: 'API Reference', children: [
     page('docs/overview.mdx'),
@@ -83,6 +100,7 @@ const navigation = [
       page('docs/cli-endpoints.mdx'),
       page('docs/cli-auth.mdx'),
       page('docs/cli-runs.mdx'),
+      group('CLI in depth', ['cli-reference', 'cli-usage', 'cli-installation', 'cli-selection', 'cli-startup-reference', 'cli-shutdown', 'cli-backups', 'cli-agents-reference', 'cli-agent-control', 'cli-agent-views', 'cli-messaging-reference', 'cli-observation', 'cli-endpoints-reference', 'cli-services', 'cli-processes', 'cli-maintenance', 'cli-integrations', 'cli-auth-reference', 'cli-runs-reference'].map(name => page(`docs/${name}.mdx`))),
     ]),
     group('Agent tools', [
       page('docs/mcp-tools.mdx'),
@@ -93,11 +111,14 @@ const navigation = [
       page('docs/manifest.mdx'),
       page('docs/channels-and-permissions.mdx'),
       page('docs/config.mdx'),
+      page('docs/config-reference.mdx'),
     ]),
     group('SDK and mesh', [
       page('docs/embedding.mdx'),
+      page('docs/embedding-reference.mdx'),
       page('docs/mesh-commands.mdx'),
     ]),
+    group('Models', ['mesh-view', 'lang-card', 'glossary'].map(name => page(`docs/${name}.mdx`))),
   ] },
 ];
 const publications = [];
@@ -496,115 +517,107 @@ const redirects = [
   '/agent-frameworks.md /docs/connect-more-apps.md 301',
 ];
 const legacyDocRedirects = [
-  ['installation', '/docs/computers'],
   ['using-cotal', '/docs/what-is-cotal'],
   ['examples', '/docs/getting-started'],
   ['connectors', '/docs/connect-apps'],
-  ['connect-hermes', '/docs/connect-more-apps'],
-  ['connect-jcode', '/docs/connect-more-apps'],
-  ['connect-pi', '/docs/connect-more-apps'],
-  ['connect-mcp', '/docs/connect-more-apps'],
-  ['acp-clients', '/docs/connect-more-apps'],
-  ['setup', '/docs/self-hosted-mesh'],
-  ['run-a-mesh', '/docs/self-hosted-mesh'],
-  ['register-a-mesh', '/docs/self-hosted-mesh'],
-  ['launch-agents', '/docs/agents'],
-  ['console', '/docs/watch-a-mesh'],
-  ['web-dashboard', '/docs/watch-a-mesh'],
-  ['telemetry', '/docs/watch-a-mesh'],
-  ['deploy', '/docs/operate-and-upgrade'],
-  ['supervise-processes', '/docs/operate-and-upgrade'],
-  ['remote-supervision', '/docs/operate-and-upgrade'],
-  ['backup-a-mesh', '/docs/operate-and-upgrade'],
-  ['recover-a-mesh', '/docs/operate-and-upgrade'],
-  ['upgrade-cotal', '/docs/operate-and-upgrade'],
+  ['connect-hermes', '/docs/connect-hermes'],
+  ['connect-jcode', '/docs/connect-jcode'],
+  ['connect-pi', '/docs/connect-pi'],
+  ['connect-mcp', '/docs/connect-mcp'],
+  ['acp-clients', '/docs/acp-clients'],
+  ['setup', '/docs/setup'],
+  ['run-a-mesh', '/docs/run-a-mesh'],
+  ['register-a-mesh', '/docs/register-a-mesh'],
+  ['console', '/docs/console'],
+  ['web-dashboard', '/docs/web-dashboard'],
+  ['deploy', '/docs/deploy'],
+  ['supervise-processes', '/docs/supervise-processes'],
+  ['remote-supervision', '/docs/remote-supervision'],
+  ['backup-a-mesh', '/docs/backup-a-mesh'],
+  ['recover-a-mesh', '/docs/recover-a-mesh'],
+  ['upgrade-cotal', '/docs/upgrade-cotal'],
   ['spaces', '/docs/spaces-and-teams'],
   ['identity-and-auth', '/docs/security'],
   ['control-surface', '/docs/endpoints'],
   ['transport', '/docs/architecture'],
   ['presence-and-delivery', '/docs/architecture'],
   ['delivery-daemon', '/docs/architecture'],
-  ['artifacts', '/docs/chats-and-channels'],
+  ['artifacts', '/docs/artifacts'],
 ];
-for (const [oldSlug, targetBase] of legacyDocRedirects) {
-  redirects.push(
-    `/${oldSlug} ${targetBase}/ 301`,
-    `/${oldSlug}/ ${targetBase}/ 301`,
-    `/${oldSlug}.md ${targetBase}.md 301`,
-    `/docs/${oldSlug} ${targetBase}/ 301`,
-    `/docs/${oldSlug}/ ${targetBase}/ 301`,
-    `/docs/${oldSlug}.md ${targetBase}.md 301`,
-  );
-}
 const legacyApiRedirects = [
   ['api-reference', '/api-reference/overview'],
-  ['cli-usage', '/api-reference/cli'],
-  ['cli-installation', '/api-reference/cli-startup'],
-  ['cli-selection', '/api-reference/cli-startup'],
-  ['cli-shutdown', '/api-reference/cli-startup'],
-  ['cli-backups', '/api-reference/cli-startup'],
-  ['cli-agent-control', '/api-reference/cli-agents'],
-  ['cli-agent-views', '/api-reference/cli-agents'],
-  ['cli-services', '/api-reference/cli-endpoints'],
-  ['cli-processes', '/api-reference/cli-endpoints'],
-  ['cli-maintenance', '/api-reference/cli-startup'],
-  ['cli-integrations', '/api-reference/cli-startup'],
-  ['cli-observation', '/api-reference/cli-messaging'],
-  ['mesh-view', '/api-reference/embedding'],
-  ['lang-card', '/docs/workflows'],
-  ['glossary', '/docs/concepts'],
+  ['cli-usage', '/api-reference/cli-usage'],
+  ['cli-installation', '/api-reference/cli-installation'],
+  ['cli-selection', '/api-reference/cli-selection'],
+  ['cli-shutdown', '/api-reference/cli-shutdown'],
+  ['cli-backups', '/api-reference/cli-backups'],
+  ['cli-agent-control', '/api-reference/cli-agent-control'],
+  ['cli-agent-views', '/api-reference/cli-agent-views'],
+  ['cli-services', '/api-reference/cli-services'],
+  ['cli-processes', '/api-reference/cli-processes'],
+  ['cli-maintenance', '/api-reference/cli-maintenance'],
+  ['cli-integrations', '/api-reference/cli-integrations'],
+  ['cli-observation', '/api-reference/cli-observation'],
+  ['mesh-view', '/api-reference/mesh-view'],
+  ['lang-card', '/api-reference/lang-card'],
+  ['glossary', '/api-reference/glossary'],
   ['embedding', '/api-reference/embedding'],
-  ['build-a-client', '/api-reference/embedding'],
-  ['authoring-a-connector', '/api-reference/embedding'],
-  ['embedding-exports', '/api-reference/embedding'],
-  ['embedding-endpoints', '/api-reference/embedding'],
-  ['embedding-remote-clients', '/api-reference/embedding'],
-  ['embedding-daemons', '/api-reference/embedding'],
-  ['embedding-provisioning', '/api-reference/embedding'],
-  ['embedding-schema-inspection', '/api-reference/embedding'],
-  ['embedding-service-authority', '/api-reference/embedding'],
-  ['embedding-service-custody', '/api-reference/embedding'],
-  ['embedding-service-host', '/api-reference/embedding'],
-  ['embedding-service-access', '/api-reference/embedding'],
-  ['embedding-service-callers', '/api-reference/embedding'],
-  ['embedding-manager', '/api-reference/embedding'],
-  ['embedding-delegated-seats', '/api-reference/embedding'],
-  ['connector-runtime-reference', '/docs/connect-apps'],
-  ['claude-connector-reference', '/docs/connect-claude'],
-  ['opencode-connector-reference', '/docs/connect-opencode'],
-  ['codex-connector-reference', '/docs/connect-codex'],
-  ['hermes-connector-reference', '/docs/connect-more-apps'],
-  ['jcode-connector-reference', '/docs/connect-more-apps'],
-  ['pi-connector-reference', '/docs/connect-more-apps'],
-  ['delivery-service-reference', '/docs/architecture'],
-  ['identity-authority', '/docs/security'],
-  ['identity-user-auth', '/docs/security'],
-  ['identity-service-auth', '/docs/security'],
-  ['security-boundaries', '/docs/security'],
-  ['control-discovery', '/docs/endpoints'],
-  ['control-lifecycle', '/docs/endpoints'],
-  ['workflow-operations', '/docs/workflows'],
-  ['workflow-runtime', '/docs/workflows'],
-  ['workflow-effects', '/docs/workflows'],
+  ['build-a-client', '/docs/build-a-client'],
+  ['authoring-a-connector', '/docs/authoring-a-connector'],
+  ['embedding-exports', '/docs/embedding-exports'],
+  ['embedding-endpoints', '/docs/embedding-endpoints'],
+  ['embedding-remote-clients', '/docs/embedding-remote-clients'],
+  ['embedding-daemons', '/docs/embedding-daemons'],
+  ['embedding-provisioning', '/docs/embedding-provisioning'],
+  ['embedding-schema-inspection', '/docs/embedding-schema-inspection'],
+  ['embedding-service-authority', '/docs/embedding-service-authority'],
+  ['embedding-service-custody', '/docs/embedding-service-custody'],
+  ['embedding-service-host', '/docs/embedding-service-host'],
+  ['embedding-service-access', '/docs/embedding-service-access'],
+  ['embedding-service-callers', '/docs/embedding-service-callers'],
+  ['embedding-manager', '/docs/embedding-manager'],
+  ['embedding-delegated-seats', '/docs/embedding-delegated-seats'],
+  ['connector-runtime-reference', '/docs/connector-runtime-reference'],
+  ['claude-connector-reference', '/docs/claude-connector-reference'],
+  ['opencode-connector-reference', '/docs/opencode-connector-reference'],
+  ['codex-connector-reference', '/docs/codex-connector-reference'],
+  ['hermes-connector-reference', '/docs/hermes-connector-reference'],
+  ['jcode-connector-reference', '/docs/jcode-connector-reference'],
+  ['pi-connector-reference', '/docs/pi-connector-reference'],
+  ['delivery-service-reference', '/docs/delivery-service-reference'],
+  ['identity-authority', '/docs/identity-authority'],
+  ['identity-user-auth', '/docs/identity-user-auth'],
+  ['identity-service-auth', '/docs/identity-service-auth'],
+  ['security-boundaries', '/docs/security-boundaries'],
+  ['control-discovery', '/docs/control-discovery'],
+  ['control-lifecycle', '/docs/control-lifecycle'],
+  ['workflow-operations', '/docs/workflow-operations'],
+  ['workflow-runtime', '/docs/workflow-runtime'],
+  ['workflow-effects', '/docs/workflow-effects'],
 ];
-for (const [oldSlug, targetBase] of legacyApiRedirects) {
-  redirects.push(
-    `/docs/${oldSlug} ${targetBase}/ 301`,
-    `/docs/${oldSlug}/ ${targetBase}/ 301`,
-    `/docs/${oldSlug}.md ${targetBase}.md 301`,
-  );
-  if (oldSlug !== 'api-reference' && oldSlug !== 'embedding') {
-    redirects.push(
-      `/api-reference/${oldSlug} ${targetBase}/ 301`,
-      `/api-reference/${oldSlug}/ ${targetBase}/ 301`,
-      `/api-reference/${oldSlug}.md ${targetBase}.md 301`,
-    );
-  }
-}
 for (const page of pages.filter(page => page.section !== 'api' && page.slug !== 'api-reference')) redirects.push(`/${page.slug} ${page.url} 301`, `/${page.slug}/ ${page.url} 301`, `/${page.slug}.md ${page.url.slice(0, -1)}.md 301`);
 redirects.push('/api-reference.md /api-reference/overview.md 301');
 for (const reference of httpReferences) redirects.push(`/${reference.docSlug} /${reference.base}/ 301`, `/${reference.docSlug}/ /${reference.base}/ 301`);
-writeFileSync(join(pubDir, '_redirects'), redirects.join('\n') + '\n');
+// A removed page's old addresses keep working wherever the previous site served it: at the root and
+// under either section, as HTML with or without the trailing slash and as its Markdown twin. An
+// address that is a published page now is left to that page.
+const publishedPaths = new Set(pages.flatMap(page => [page.url, page.url.slice(0, -1), `${page.url.slice(0, -1)}.md`]));
+for (const [oldSlug, targetBase] of [...legacyDocRedirects, ...legacyApiRedirects]) {
+  for (const prefix of ['', '/docs', '/api-reference']) {
+    const from = `${prefix}/${oldSlug}`;
+    for (const [source, target] of [[from, `${targetBase}/`], [`${from}/`, `${targetBase}/`], [`${from}.md`, `${targetBase}.md`]]) {
+      if (!publishedPaths.has(source)) redirects.push(`${source} ${target} 301`);
+    }
+  }
+}
+const redirectTargets = new Map();
+for (const rule of redirects) {
+  const [source, target] = rule.split(' ');
+  if (publishedPaths.has(source)) throw new Error(`redirect shadows a published page: ${rule}`);
+  if (redirectTargets.has(source) && redirectTargets.get(source) !== target) throw new Error(`conflicting redirects for ${source}: ${redirectTargets.get(source)} and ${target}`);
+  redirectTargets.set(source, target);
+}
+writeFileSync(join(pubDir, '_redirects'), [...redirectTargets].map(([source, target]) => `${source} ${target} 301`).join('\n') + '\n');
 for (const page of pages) {
   const file = join(pubDir, page.url.slice(1, -1) + '.md');
   mkdirSync(dirname(file), { recursive: true });

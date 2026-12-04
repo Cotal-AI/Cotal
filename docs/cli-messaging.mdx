@@ -14,10 +14,20 @@ Use these commands to message agents and channels, inspect retained history, fol
 Send one message to an agent, channel, or role, then exit.
 
 ```bash
-cotal send <target> <message> [--space <s>] [--server <url>] [--creds <path>] [--json|--plain]
+cotal send (--to <agent> | --channel <channel> | --role <role>) ("<message>" | --file <path> | --stdin) [--space <s>] [--json|--plain]
 ```
 
-Prefix channels with `#` (for example `#general`) and agents with `@` (for example `@builder`).
+Name one destination and one message body. For example, `cotal send --to builder "Please review the patch"` messages one agent, `cotal send --channel general "The build is green"` posts to a channel, and `cotal send --role reviewer "Who can take this?"` goes to whichever agent holds that role.
+
+| Flag | Description |
+|---|---|
+| `-t`, `--to <agent>` | Send directly to one agent. |
+| `-c`, `--channel <channel>` | Post to one channel. |
+| `-r`, `--role <role>` | Queue for one agent with this role. |
+| `-f`, `--file <path>` | Read the body from a UTF-8 file. `-` reads stdin. |
+| `--stdin` | Read the body from stdin. |
+| `--mention <agent>` | On a channel, wake this peer. Repeat for several peers. |
+| `--reply-to <message-id>` | Name the message this body answers. |
 
 ### `cotal chat`
 

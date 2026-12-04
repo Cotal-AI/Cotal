@@ -111,7 +111,7 @@ the space's `harness` preference, runs the application's setup actions, and reco
 skills. When you have no `harness` preference of your own, setup also records the application as
 yours, so a space you prepare later with `space create` uses it. A value you already set stays.
 A preferences folder another account could write is refused with `PERMISSION_DENIED`, exit 2, before
-anything is written (see [Preferences](config.mdx#preferences)).
+anything is written (see [Preferences](config-reference.mdx#preferences)).
 If application, client or runtime preparation is incomplete, the next step explains what to repair.
 When it asks you to repeat setup, run the original command from the same folder so relative paths still work.
 After successful preparation, the result names the next command: `cotal up` in the project for a local space, or
@@ -1204,7 +1204,7 @@ connector fails loud with the exact
 seed/refresh entirely (for a controlled or offline setup that manages connectors by hand); `cotal ext
 seed` still runs on request. `cotal agent-bearer` never takes the seed at all: it is exec'd by
 spawned seats on every bearer refresh, so it neither reconciles nor is refused by the store's
-generation (see [Plumbing](cli-auth.mdx#plumbing)).
+generation (see [Plumbing](cli-auth-reference.mdx#plumbing)).
 `cotal logout` skips the seed as well. Signing out does not install a connector, and a seed
 refusal must not leave the cached login in place.
 `cotal completion` skips the seed as well, so a shell profile that sources its stub never reconciles
@@ -1275,7 +1275,7 @@ cotal config unset <key> [--user | --space <name>] [--json | --plain]
 | `--json` / `-j` | off | One JSON document |
 | `--plain` | off | The same report without color |
 
-Your [preferences](config.mdx#preferences): `harness`, `persona`, `detach-key`, `color`, `editor` and `name`.
+Your [preferences](config-reference.mdx#preferences): `harness`, `persona`, `detach-key`, `color`, `editor` and `name`.
 Bare `config` lists every key with the value a command uses, where it came from (a variable, your
 value for the space, your own value, or the default) and the values it outranks. `get` shows one
 key. A read looks through `--space`, else the space a launch here uses, the space `spawn` resolves
@@ -1313,7 +1313,7 @@ with `USAGE_INVALID` and the valid choices, and a write that lost a race with an
 refused with `CONFLICT`. A preferences folder you cannot write is refused with `PERMISSION_DENIED`
 (exit 2), naming the folder, before anything is changed. So is a folder another account could write,
 with the `chmod` that fixes it, and a linked `preferences.json`, which `config set` never replaces
-(see [Preferences](config.mdx#preferences)).
+(see [Preferences](config-reference.mdx#preferences)).
 
 `result.settings` (or `result.setting` for `get`) holds each key's `value`, its `winner` and the
 `shadowed` layers below it. `winner` is `null` when no preference layer applies. Each winning or
@@ -1579,7 +1579,7 @@ folder that is already trusted is a `no-op`. A path that is not a folder refuses
 A folder whose `.cotal` another account owns refuses `PERMISSION_DENIED`.
 The refusal for an untrusted project prints a command you can copy into your shell. The command
 uses `--hex` when a path contains characters that a shell might interpret.
-[Trusted project folders](config.mdx#trusted-project-folders) describes the rule.
+[Trusted project folders](config-reference.mdx#trusted-project-folders) describes the rule.
 
 
 ### Preparation [#preparation]
@@ -1592,11 +1592,11 @@ See the [current command contract](cli-installation.mdx#setup) for this behavior
 
 ### Runtimes [#runtimes]
 
-See the [current command contract](cli-agents.mdx#runtimes) for this behavior.
+See the [current command contract](cli-agents-reference.mdx#runtimes) for this behavior.
 
 ### Setup outcomes [#setup-outcomes]
 
-See the [current command contract](cli-agents.mdx#runtimes) for this behavior.
+See the [current command contract](cli-agents-reference.mdx#runtimes) for this behavior.
 
 ### Reconciliation [#reconciliation]
 

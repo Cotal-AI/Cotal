@@ -39,6 +39,8 @@ cotal logout [--idp <auth base URL>] [--stop-agents] [--local] [--json|--plain]
 | `--stop-agents` | Stop running agents on this computer for this account's spaces without prompting. |
 | `--local` | Disconnect spaces and forget the cached login on this machine without contacting the provider. |
 
+Sign-out leaves saved conversations at their space authorities. If a newer login replaces the cached session while `logout` runs, `logout` keeps it and reports `localLoginCleared: false`. `serverRevoked` then refers to the previous session. After an ordinary sign-out, the spaces enabled for this computer reconnect when you sign in again. After `--local`, enable a space again to resume hosting its Manager.
+
 ## Project trust
 
 ### `cotal trust`
@@ -58,7 +60,7 @@ Inspect cached accounts, manage actor grants in a space, mint or revoke static c
 ```bash
 cotal auth [--space <s>] [--json|--plain]
 cotal auth grants [--sub <IdP subject>] [--space <s>] [--json|--plain]
-cotal auth grant <actor> --sub <subject> [--full | --allow-subscribe <a,b> --allow-publish <a,b>] [--role <r>] [--space <s>]
+cotal auth grant <actor> --sub <subject> (--full | --scope <a,b> --allow-subscribe <a,b> --allow-publish <a,b>) [--role <r>] [--space <s>]
 cotal auth revoke <actor> --sub <subject> [--space <s>]
 cotal auth mint <name> [--profile agent|observer|admin] [--out <private-file>] [--space <s>]
 cotal auth mint <name> --endpoint <class> --out <private-file> [--channels <a,b>] [--space <s>]
@@ -72,7 +74,7 @@ cotal auth redeem <private-handle-file> [--space <s>]
 |---|---|
 | default (no subcommand) | List cached provider account metadata on this machine. Does not contact the provider or prove live space access. |
 | `grants` | List authoritative local actor grants for the selected space. Filter by `--sub <subject>`. |
-| `grant <actor>` | Store an actor grant for an identity provider subject. Pass `--full` for default full access or specify `--allow-subscribe` and `--allow-publish`. |
+| `grant <actor>` | Store an actor grant for an identity provider subject. A scoped grant needs all three of `--scope`, `--allow-subscribe` and `--allow-publish`. `--full` instead takes the wide default for every flag you leave off: all channels and the scope `spawn,run,role:default`. |
 | `revoke <actor>` | Retire and revoke an interactive actor grant. |
 | `mint <name>` | Issue a static credential for a fixed profile (`agent`, `observer`, `admin`) or an endpoint caller (`--endpoint <class>`). Write to a `0600` file with `--out`. |
 | `revoke-credential <key\|file>` | Revoke a static credential on a stopped local stack. The broker refuses it on the next `cotal up`. |

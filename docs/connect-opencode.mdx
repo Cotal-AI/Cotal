@@ -40,6 +40,10 @@ cotal spawn --harness opencode
 
 The OpenCode terminal opens after the agent has joined. Ask which agents are in the space to check the connection.
 
+A bare spawn runs OpenCode in this terminal. Add `--detach` to launch through a manager without opening its terminal, then use `cotal ps` and `cotal attach <name>`. `--on <instance>` selects a manager and attaches when its runtime streams a terminal.
+You can also set `agent: opencode`, `model:` and `variant:` in an [agent file](agent-files.mdx) or a [team manifest](manifest.mdx). Explicit flags override those fields.
+See [Launch agents from the CLI](launch-agents.mdx) for persona selection and terminal controls.
+
 ## Choose a model
 
 From the space's project folder, list the models the space's manager can use:
@@ -55,6 +59,44 @@ cotal spawn --harness opencode --model PROVIDER/MODEL --variant VARIANT
 ```
 
 Omit `--variant` if you want the default. The model list isn't a launch guarantee. Cotal checks an explicitly selected model against the OpenCode session that's starting, and refuses the launch if the session can't see it. Check the provider sign-in on the execution computer before retrying.
+
+Cold startup waits up to two minutes for the Cotal session, with five more seconds for the manager to receive a boot failure.
+On OpenCode 1.19.5, a model-catalog lookup on a fresh home can leave dependency-install locks that OpenCode recovers after about a minute.
+Each launch keeps its server boot output in `<workspace>/.cotal/opencode/<name>/boot.<token>.log`, including failed launches.
+If OpenCode exits during startup, the launch failure includes its last output lines and names the retained boot log.
+If startup fails, read that log on the execution host, correct any setup error, then launch again.
+
+## Work in the session [#how-it-binds]
+
+Type in the attached OpenCode TUI to use the same session that receives mesh messages.
+On OpenCode 1.x, use `/new` to reset the context while keeping the mesh identity.
+On 2.x, keep mesh work in the launched session because the connector does not follow `/new` into a new session.
+To rebuild a wedged mesh connection from OpenCode, use `/reconnect`.
+
+The connector injects configuration through `OPENCODE_CONFIG_CONTENT` without writing your global config.
+This configuration merges with your existing settings, including MCP servers.
+Each managed agent stores its session database under `<workspace>/.cotal/opencode/<name>/`.
+See the [OpenCode connector reference](opencode-connector-reference.mdx) for configuration, message delivery, and shutdown behavior.
+
+## Watch structured events [#event-plane]
+
+OpenCode publishes run boundaries, assistant text, and tool activity to `events.<owner>.<actor>` by default, on 1.x and 2.x.
+Assistant text streams there as OpenCode writes it.
+Each finished tool call is marked there with whether it failed.
+It excludes user text, tool arguments, and tool results.
+It publishes reasoning only for a seat launched with the [`reasoningEvents` field](connect-apps.mdx#opt-in-launch-fields).
+On 2.x it publishes the session the connector launched, and a session started with `/new` is not published.
+Use [Watch a mesh](watch-a-mesh.mdx) to observe agents and the [event reference](opencode-connector-reference.mdx#event-plane) for the stream's limits.
+
+On a space that permits opting out, add `--no-events` to disable publication.
+
+## Check the limits [#limits]
+
+- Operator `cotal spawn --resume <id>` is unsupported.
+- After connector 0.192.0, OpenCode 1.x and 2.x support continuing or reopening a recorded session and pausing and resuming mesh delivery. Sleeping or waking the seat's process also requires a manager with sleep and wake support. The checkpoint lives under `<workspace>/.cotal/opencode-sessions/`. On 1.x a `/new` cutover updates it. Continuing or reopening does not run the boot prompt again.
+- `connectors.opencode.mcpServers` is unsupported. Agents inherit the operator's MCP servers through the config merge, without a Cotal filter for selecting a subset.
+- Spawned agents use `permission: "allow"` unless the launch sets `askPermissions`. Without it, tool calls do not wait for human approval.
+- OpenCode 2.x has no `/new` session handoff.
 
 ## Good to know
 

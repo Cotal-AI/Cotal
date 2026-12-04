@@ -100,7 +100,7 @@ signing key. One daemon serves a space (a single-flight lease guards against a s
 same durables).
 
 One process can also serve every space on a host: `cotal deliver --spaces <manifest> --server <url>`
-holds one lane per space the manifest names ([server daemons](cli.mdx#server-daemons)). A lane is
+holds one lane per space the manifest names ([server daemons](cli-reference.mdx#server-daemons)). A lane is
 that space's daemon. It reads the space's own credential from the root, dials on its own
 connections, which authenticate into that space's account, and holds its own lease, broker
 watchdog, timer writer and membership feed, so a second daemon for the space is refused by the lease
@@ -279,7 +279,7 @@ key expired creates it again. Only a create refused because a live lease exists 
 another daemon has taken the shard. Any other refusal is quoted, with the line saying it could not
 re-acquire the lease, and the daemon exits all the same, because it serves only under its lease.
 The daemon writes its own reason to `.cotal/delivery.<key>.log`, the log
-for the space it serves ([Config](config.mdx#project-files)). That path is project-local. Detached
+for the space it serves ([Config](config-reference.mdx#project-files)). That path is project-local. Detached
 `up` redirects the daemon's stdout and stderr onto the file, so wrapping the launcher in a
 systemd unit does not put those lines in that unit's journal. A daemon stopped by SIGTERM or
 SIGINT, which is what `cotal down`, a service stop and Ctrl-C send, writes `received <signal>,

@@ -81,6 +81,37 @@ cotal up -f <cotal.yaml> [--dry-run] [options]
 | `-d`, `--detach` | Start the stack in the background and return once ready. |
 | `-f <cotal.yaml>` | Boot from a mesh manifest file. See [Mesh manifest](manifest.mdx). |
 | `--dry-run` | Validate a manifest boot without starting processes. |
+| `--space <s>` | Name the space. Without it, a new project's space is named after its folder. |
+| `--root <dir>` | Start the project in this folder instead of the current one. It must already have its own `.cotal`. |
+| `--server <url>`, `--host <host>` | Set the listen URL or bind host. A stack's first `up` records them and later starts keep them. |
+| `--open` | Start an unauthenticated development mesh with no delivery service. |
+| `--user-auth --idp <url>` | Use per-user sign-in through the space's auth service. See [Run your own mesh](self-hosted-mesh.mdx#choose-how-clients-sign-in). |
+| `--no-manager` | Start the broker and, in authenticated mode, the delivery service, without a local Manager. |
+| `--tls-cert <file> --tls-key <file>` | Serve the broker over TLS. |
+| `--restore <dir>` | Restore an offline backup before the normal listener opens. |
+| `--rotate-sys` | Renew the system account's credentials on a stopped mesh. See [System account rotation](#system-account-rotation). |
+| `--max-agents <n>`, `--manager-name <name>` | Set the Manager's seat slots (1 to 120, default 50) and its name. Later starts keep them. |
+
+Run `cotal help up` for every option, including the legacy user-auth exchange flags in [Publish the credential exchange](operate-and-upgrade.mdx#split-host-bind).
+
+#### System account rotation [#system-account-rotation]
+
+The two system-account credentials, `membership-observer` and `connection-evictor`, expire after 30 days, and a plain `cotal up` reuses them. `cotal doctor auth` reports when they are due. To renew them, rotate the system account during a stopped boot:
+
+```bash
+cotal down --space <space>
+cotal up --rotate-sys --detach --space <space>
+cotal doctor auth --space <space>
+```
+
+The data account, its signing key, every agent credential and the stored messages stay as they were, and agents reconnect. A rotation refuses a running mesh, an open mesh, `--restore`, an unfinished restore or resume on this root, and a root that hosts more than one space. Before you run it:
+
+- **Stop every broker for this root.** A `nats-server` still running the previous configuration would keep honoring the old credentials. Do not start one by hand against this root's `server.conf`; Cotal can't see it.
+- **It invalidates earlier full backups.** Every full backup taken before a rotation refuses to restore afterwards.
+  After the rotated mesh boots, follow the [offline backup steps](operate-and-upgrade.mdx#offline-backups).
+  From the stopped, preserved project root, run `cotal backup create ./space-backup` to take a fresh full backup.
+
+An interrupted rotation can leave the trust record ahead of the credentials. `cotal up` warns about it and `cotal doctor auth` names the retired account. Run the rotation again to fix it.
 
 ### `cotal down`
 
@@ -100,7 +131,7 @@ Create, inspect, verify, and restore offline backups from a stopped space.
 cotal backup create <directory> [--json|--plain]
 cotal backup inspect <directory> [--json|--plain]
 cotal backup verify <directory> [--json|--plain]
-cotal backup restore <directory> [--yes|--dry-run] [--json|--plain]
+cotal backup restore <directory> [--only registry] [--store-dir <dir>] [--accept-missing-source] [--json|--plain]
 cotal backup recover <full-attempt-id> [--yes|--dry-run] [--json|--plain]
 cotal backup cleanup-fallback <full-attempt-id> [--yes|--dry-run] [--json|--plain]
 ```
@@ -113,6 +144,8 @@ cotal backup cleanup-fallback <full-attempt-id> [--yes|--dry-run] [--json|--plai
 | `restore <dir>` | Restore the artifact into the stopped root and resume it. |
 | `recover <id>` | Roll back an interrupted backup create or pre-commit restore. |
 | `cleanup-fallback <id>` | Remove the old preserved data after a confirmed restore. |
+
+`restore` has no preview. `--dry-run` and `--yes` belong to `recover` and `cleanup-fallback`.
 
 ### `cotal reset`
 

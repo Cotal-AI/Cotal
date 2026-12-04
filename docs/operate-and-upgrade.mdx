@@ -48,7 +48,19 @@ Check both the unit and `cotal status --components --space workbench` before you
 
 Keep the delivery service on the broker host. Run `cotal up --detach --space workbench --no-manager` there with the listener settings for your deployment. The broker binds to loopback by default. On a private overlay, set `--host` to the broker's overlay IP and `--server` to the matching `nats://` URL with a port. Set these on the first start of a prepared stack. Stopping an existing controller stack does not let you replace its recorded broker address. If you started on loopback, use a new project and space for the overlay example rather than trying to rebind the old stack. Use `--allow-unencrypted-overlay` when registering that address and keep the tunnel active. Do not expose a plaintext broker to the internet.
 
-On the Manager host, install the agent applications and [register the remote space](self-hosted-mesh.mdx#register-a-space-that-already-runs-elsewhere) with its trust and Manager authority. Run `cotal manager start --space workbench` and look for `Readiness observation: endpoint-serving`. Use `cotal manager logs --space workbench` if it fails. For user auth, the space operator must publish remote Manager authority and grant the signed-in participant `supervise`. A participant login alone is not enough.
+On the Manager host, install the agent applications and [register the remote space](self-hosted-mesh.mdx#register-a-space-that-already-runs-elsewhere) with its trust and Manager authority. Run `cotal manager start --space workbench` and look for `Readiness observation: endpoint-serving`. Use `cotal manager logs --space workbench` if it fails. For user auth, publish the credential exchange as described below and grant the signed-in participant `supervise`. A participant login alone is not enough, and neither `spawn` nor `admin` implies `supervise`.
+
+### Publish the credential exchange for user auth [#split-host-bind]
+
+Participants on other computers reach a user-auth space through its credential exchange. The flags that publish it work only for a legacy user-auth start: run `up` from an unprepared project folder with an unused space name. Do not run `cotal setup` or `cotal space create` there first. A prepared project refuses these flags.
+
+```bash
+cotal up --detach --user-auth --idp https://idp.example/api/auth \
+  --exchange-public-port 7443 \
+  --exchange-public-url https://auth.example
+```
+
+The public listener still binds to `127.0.0.1:7443`. Put an HTTPS reverse proxy you operate in front of it, terminate TLS at the proxy, and forward requests to that listener. `--exchange-public-url` must be the proxy's `https://` URL. Participants fetch discovery only from that origin and dial the advertised broker address. Add `--advertised-server <url>`, such as a `wss://` address, when the `--server` address is not reachable for them. Add `--exchange-trusted-proxy` only when the listener is reachable solely through that proxy. To change these listener flags later, stop and start the stack again.
 
 On the broker host, check the delivery credentials with `cotal doctor auth --space workbench` from the broker project. Run `cotal doctor auth --fix --space workbench` there when renewal is due. A Manager that uses a different credential store cannot renew them for you.
 
@@ -95,3 +107,4 @@ A full backup includes channel settings, stored messages, and durable delivery c
 - Built-in backups require an offline, ready preserved stop with no potentially running recorded process and no listener at the broker address. A normal stop does not create that state. Saved controller stacks from `setup` or `space create` do not support the built-in backup and restore flow.
 - `cotal backup verify` checks the declared files, sizes, and hashes. It does not prove a restore will work. A full authenticated restore requires the original trust state, which the backup does not include.
 - `cotal update --self` updates the standalone CLI and reconciles its extensions. It does not replace a separately installed `nats-server`, and it refuses the CLI bundled with Cotal Desktop.
+- The repository's [container example](../deploy/README.md) runs agents in a container that connects to an existing broker. Its image build is unsupported today: the image runs `pnpm cotal setup` from a source checkout, and the CLI refuses to seed connectors from one. Treat it as a starting point, not a verified deployment.

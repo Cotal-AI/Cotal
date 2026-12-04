@@ -6,11 +6,15 @@ import { assertPlainMarkdown } from './assert-plain-markdown.mjs';
 const artifact = path => readFileSync(new URL(`../dist/${path}`, import.meta.url), 'utf8');
 const slugs = [
   'self-hosted-mesh',
+  'launch-agents',
   'define-a-team',
   'watch-a-mesh',
   'operate-and-upgrade',
   'architecture',
 ];
+// The focused guides from the previous site, published again so their URLs and fragments keep working.
+const inDepth = ['setup', 'run-a-mesh', 'register-a-mesh', 'console', 'web-dashboard', 'remote-supervision', 'supervise-processes', 'deploy', 'backup-a-mesh', 'recover-a-mesh', 'upgrade-cotal'];
+const legacyAnchors = JSON.parse(readFileSync(new URL('./fixtures/operate-legacy-anchors.json', import.meta.url), 'utf8'));
 const attr = (node, name) => node.attrs?.find(attribute => attribute.name === name)?.value;
 const elements = (node, result = []) => {
   if (node.tagName) result.push(node);
@@ -18,7 +22,17 @@ const elements = (node, result = []) => {
   return result;
 };
 const findArticle = tree => elements(tree).find(node => attr(node, 'id') === 'nd-page');
-const articles = new Map(slugs.map(slug => [slug, elements(findArticle(parse(artifact(`docs/${slug}/index.html`))))]));
+const articles = new Map([...slugs, ...inDepth].map(slug => [slug, elements(findArticle(parse(artifact(`docs/${slug}/index.html`))))]));
+let fragments = 0;
+for (const slug of ['launch-agents', ...inDepth]) {
+  for (const id of legacyAnchors[slug] ?? []) {
+    assert.equal(articles.get(slug).filter(node => attr(node, 'id') === id).length, 1, `preserved fragment: ${slug}/#${id}`);
+    fragments++;
+  }
+}
+assert(fragments > 50, `legacy fragments checked: ${fragments}`);
+// Shipped CLI output links here (implementations/cli/src/lib/systemd-supervision.ts).
+assert.equal(articles.get('run-a-mesh').filter(node => attr(node, 'id') === 'supervising-the-detached-stack').length, 1, 'shipped deep link: run-a-mesh/#supervising-the-detached-stack');
 
 for (const [slug, nodes] of articles) {
   assert.equal(nodes.filter(node => node.tagName === 'h1').length, 1, `one page title: ${slug}`);
@@ -40,18 +54,9 @@ for (const [slug, nodes] of articles) {
 }
 
 const redirects = artifact('_redirects');
-for (const [oldSlug, target] of [
-  ['setup', '/docs/self-hosted-mesh/'],
-  ['run-a-mesh', '/docs/self-hosted-mesh/'],
-  ['register-a-mesh', '/docs/self-hosted-mesh/'],
-  ['console', '/docs/watch-a-mesh/'],
-  ['web-dashboard', '/docs/watch-a-mesh/'],
-  ['deploy', '/docs/operate-and-upgrade/'],
-  ['backup-a-mesh', '/docs/operate-and-upgrade/'],
-  ['recover-a-mesh', '/docs/operate-and-upgrade/'],
-  ['upgrade-cotal', '/docs/operate-and-upgrade/'],
-]) {
-  assert(redirects.includes(`/docs/${oldSlug}/ ${target} 301`), `legacy redirect: /docs/${oldSlug}/`);
+for (const slug of inDepth) {
+  assert(!redirects.split('\n').some(line => line.startsWith(`/docs/${slug}/ `)), `published, not redirected: /docs/${slug}/`);
+  assert(redirects.includes(`/${slug}/ /docs/${slug}/ 301`), `root alias: /${slug}/`);
 }
 
 const { navigation } = await import('../src/generated/navigation.mjs');
@@ -69,4 +74,7 @@ for (const section of navigation) visit(section.children, [section.title]);
 for (const slug of slugs) {
   assert.equal(homes.get(`/docs/${slug}/`), 'Docs / Self-hosted', `home for ${slug}`);
 }
-console.log(`check-operate-mesh: ${slugs.length} self-hosted guides, legacy redirects, Markdown and navigation verified`);
+for (const slug of inDepth) {
+  assert.equal(homes.get(`/docs/${slug}/`), 'Docs / Self-hosted / Self-hosted in depth', `home for ${slug}`);
+}
+console.log(`check-operate-mesh: ${slugs.length} self-hosted guides, ${inDepth.length} in-depth guides, ${fragments} legacy fragments, Markdown and navigation verified`);

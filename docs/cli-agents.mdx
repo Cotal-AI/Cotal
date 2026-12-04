@@ -32,6 +32,8 @@ Aliases: `sp`.
 | `--cwd <dir>` | Set the working directory for the agent session. |
 | `--prompt <text>` | Send an initial prompt as soon as the agent joins. |
 
+A managed `cotal spawn` run from an agent's own shell acts as that agent, never as the operator. It refuses `--creds` and any target the agent can't act on as itself. That refusal starts nothing and points the agent to its `cotal_spawn` tool, which acts as the agent in its own space.
+
 ### `cotal ps`
 
 List managed agent seats and their mesh status.

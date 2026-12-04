@@ -5,6 +5,8 @@ kind: Guide
 audience: "everyone"
 ---
 
+import { Callout } from 'fumadocs-ui/components/callout';
+
 Define your agents and their channel permissions in `cotal.yaml` so you can launch the team without starting each agent by hand.
 
 ## Create the persona files
@@ -82,35 +84,165 @@ cotal ps --space studio
 
 If the broker address is in use, add `broker: { servers: 'nats://127.0.0.1:14222' }` to the manifest with a free local port. If the project already has a stack with saved service records, `up -f` refuses to replace it. Use a separate prepared folder and space for the fresh team.
 
+## Choose a lifecycle command [#the-command-lifecycle]
+
+Use the command that matches the target's state:
+
+| Goal | Command |
+| --- | --- |
+| Resolve the file without a broker | `cotal team check <file> --graph` |
+| Render the declaration's access graph | `cotal topology view -f <file>` |
+| Preview a fresh boot | `cotal team boot <file> --dry-run` |
+| Boot a prepared local root | `cotal team boot <file>` |
+| Preview deployment against a running mesh | `cotal team deploy <file> --dry-run` |
+| Add a supported team to that mesh | `cotal team deploy <file>` |
+| Inspect a returned deployment or retained attempt | `cotal team show <id> --space <space>` |
+| Preview removal of a recorded deployment | `cotal team remove <id> --space <space> --dry-run` |
+| Confirm a supported removal | `cotal team remove <id> --space <space> --yes` |
+
+For inspection and removal, use the space from the deployment receipt.
+
+Boot previews show the manager PID record even if the process is dead and make a bounded credential-free broker probe where an address is known.
+Neither result authorizes replacing a manager.
+Deploy previews inspect native presence and channel registry state.
+Remove previews inspect native manager and card state; membership observations are for display.
+A preview does not authorize an apply.
+
+Static and user-auth boot attempts retain their intent before preparing trust.
+Boot apply supports rich, JSON, and plain receipts. `--foreground` holds the stack in this terminal.
+Inspect an uncertain or partial outcome rather than repeating the operation.
+
+## Remove only owned resources [#manifest-ownership]
+
+A fresh boot owns its stack. From its recorded root, use `cotal down` to stop that stack.
+See [Run a mesh](run-a-mesh.mdx#stop-the-stack) for agent-lifetime limits and `--with-agents`.
+A launch summary does not authorize stopping resources and does not prove that whole-set impact was reviewed.
+
+A live `team deploy` records its own intent and returned native receipts.
+Removal names the full deployment ID, not a manifest file or whichever agent currently has the same name.
+Run it from the root and space that own those records.
+When `team remove` requires confirmation, the suggested preview and apply commands name the resolved space and keep `--json` or `--plain` if requested.
+
+Current removal can retire a returned static-auth agent team, remove unchanged cards from a returned channel-only team, or retire a returned static mixed team before removing its cards.
+Agent retirement checks the original manager, identity, and lifecycle UID and requires native retirement and cleanup evidence.
+Card removal rechecks the original create revisions and the current space defaults.
+It does not purge retained history, change grants, or stop other readers.
+Open and user-auth agent retirement is unsupported.
+An uncertain removal keeps its evidence; inspect `team show` before any next action.
+
+### Inspect an older ledger
+
+Older `spawn -f` deployments recorded creation-only ownership in `.cotal/manifests/<runId>.json`.
+Those ledgers remain separate from current `team deploy` intents and receipts.
+The retained cleanup route is `cotal down -f <file> --run <id>`, from the checkout that created the ledger.
+Use the run ID if the manifest changed or a previous cleanup was retained.
+
+That route validates the ledger before deleting anything.
+It stops an agent only if the live name and ID match, and removes an owned channel only when no other members remain.
+An unreachable broker or uncertain outcome leaves the ledger for later inspection and cleanup.
+It never tears down a foreign actor merely because a manifest mentions one.
+A legacy ledger preview supplies no authority for a new `team remove`, and legacy `down -f` cannot remove resources recorded by current `team deploy`.
+
 ## Add to a running mesh [#deploying-onto-a-shared-mesh-spawn--f]
 
-To deploy to an already running space, use a manifest that names that space and declares only new resources. Every new channel must set `deliveryClass: live` explicitly, even if the space already defaults to live delivery. To launch new agents, use a static-auth or open space with a running Manager and the required connector and runtime. This route does not launch agents in user-auth spaces.
+Register the mesh locally and run the deployment from the project root that owns that registration.
+If you stopped a local stack, run `cotal up` from its recorded project root before previewing or applying a deployment.
+If the manifest names a single broker URL, its scheme can use either case and its trailing slash is optional.
+The URL must still name the registered broker and transport.
+For an agent or mixed deployment, use a static-auth or open mesh and set `deliveryClass: live` on every declared channel.
+A new deployment accepts one to 100 new agents and at most 100 new live channel cards.
+It refuses user-auth agent apply, default or bind changes, existing-card mutation, and a registered list of brokers.
+The requested runtime must match the selected manager.
 
-From the project folder that owns the local registration, preview the deployment:
+<Callout type="warn" title="Partial deployment is not rolled back">
+
+Completed effects remain if a later step fails.
+Unknown effects are not replayed, and an unfinished intent is not permission to retry it.
+Inspect the deployment before retrying.
+`team remove <id>` removes resources the attempt journal records it created; a failed partial deploy names that command as its next action.
+
+</Callout>
+
+Preview the manifest, inspect the result, then apply it:
 
 ```bash
 cotal team deploy cotal.yaml --dry-run
-```
-
-Check the target, proposed additions, and warnings. The preview does not reserve names or verify launch readiness or write permissions. If the proposed changes match what you intend to add, apply them:
-
-```bash
 cotal team deploy cotal.yaml
 ```
 
-If a later step fails, Cotal does not undo the resources it already created. Save the deployment ID from the receipt, then run `cotal team show <id> --space <name>` to inspect the recorded outcome before you retry or remove anything.
+Inspect the result using the deployment ID and space from the receipt:
+
+```bash
+cotal team show <id> --space <space>
+```
+
+`team deploy` takes its space from the manifest. Without `--space`, `team show` follows `cotal use` even in the deploying project.
+
+`spawn --file` now means a persona file on the execution host. It does not deploy a Mesh manifest.
+Use `team deploy` for the manifest, including when the selected manager runs on another machine.
+A channel-only apply uses a separate create-only writer on one non-reconnecting connection.
+A mixed apply creates the channel cards before it launches agents through one pinned native manager.
+Each returned revision, original request, allocation, and matched join is recorded before the next effect.
+A complete mixed receipt must match both its channel and agent results.
+
+Reapplying an identical retained agent or mixed manifest verifies its original manager incarnations and unchanged cards.
+It does not launch, restart, update, adopt, or record another deployment.
+Changed agent policy is refused unless `--allow-stale <names>` names those stale agents.
+That waiver leaves them on their old policy; it does not restart them.
+A new deployment refuses that stale waiver, and a retained channel-only deployment is not recreated through agent reapply.
+
+Older ledger engines classified existing channels as `exists-unmanaged`, unchanged agents as `already-owned`, and changed agents as `stale`.
+Those historical classifications do not authorize current `team deploy` to adopt an existing card or actor.
+Their shared-mesh access warning used presence and the broker membership feed, which provided only a lower bound on other access.
+For a remotely managed legacy run, resolved launch specifications were sent inline and validated on that manager, then saved under its `.cotal/run/`.
+The local ledger remained in the registered checkout.
+Legacy cleanup treats a locally absent credential file as absent, but credentials minted on the remote manager remain there until the mesh's cleanup.
+
+## Select the manifest mesh [#operating-a-manifest-mesh]
+
+Use `--space <name>` to target a registered manifest mesh without repeating its broker address:
+
+```bash
+cotal ps --space research-team
+```
+
+The registry resolves its recorded port for messaging, channel commands, console, web, team commands, and manager operations.
+`--server` remains an explicit override for an off-registry broker.
 
 ## Start personas with the Manager [#roster-files]
 
-If you only need the Manager to start the same personas each time it starts, use a roster. A roster does not create channels. In this example the Manager loads `planner.md` from the project's `.cotal/agents` folder:
+Use a manager roster when you want the same personas started each time that manager starts:
+
+```bash
+cotal manager start --roster <file> --foreground
+```
+
+`--roster` takes an absolute path. `cotal manager start` checks the roster before saving its path for later starts.
+An invalid roster leaves any saved definition unchanged. A `--dry-run` preview reports the problem without saving or starting anything.
+Changing it while the manager runs refuses until `cotal manager stop`.
+Without `--foreground`, the manager runs in the background.
+The deprecated `cotal supervise --roster <file>` loads the same list.
+Each entry starts one agent through the manager. A roster creates no channels; access comes from the persona.
 
 ```yaml
 agents:
-  - name: planner
-    agent: opencode
+  - { name: planner, agent: claude,   role: planner }
+  - { name: builder, agent: opencode, cwd: services/api, share-tools: [tavily] }
 ```
 
-Save the roster and pass its absolute path to `cotal manager start --roster /absolute/path/to/roster.yaml --space studio` while the Manager is stopped.
+Each entry requires `name`, the persona to load from `.cotal/agents/<name>.md`, and `agent`, its connector.
+The connector has no default. The agent joins under the persona file's `name:`.
+Optional keys are:
+
+- `role` overrides the persona's role.
+- `config` chooses an agent file by catalog name or path.
+- `cwd` selects an existing working directory, resolved against the manager's workspace root.
+- `share-tools` lists the MCP servers to share from [configuration](config-reference.mdx#the-config-file).
+
+Unknown keys, including keys beside `agents:`, are refused before startup.
+This catches spelling errors such as `share_tools` or `cdw` before they silently change a launch.
+
+See [Agent files](agent-files.mdx) for persona fields and [Channels and permissions](channels-and-permissions.mdx) for access rules.
 
 ## Good to know
 
