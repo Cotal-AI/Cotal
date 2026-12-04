@@ -107,6 +107,7 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
         try { proc.kill(); } catch { /* The console may have already exited. */ }
         finish(-1, true);
       }, stopTimeoutMs);
+      if (!Number.isSafeInteger(proc.pid) || proc.pid <= 0) return;
       execFile(taskkill, ["/T", "/F", "/PID", String(proc.pid)], { windowsHide: true, timeout: stopTimeoutMs }, error => {
         treeStopped = !error;
         if (exitCode !== undefined) finish(exitCode, !treeStopped);

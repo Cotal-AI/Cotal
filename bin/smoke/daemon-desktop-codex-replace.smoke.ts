@@ -1,6 +1,7 @@
 /** The actual OpenAI installer writes the current Windows user's PATH. Run on a disposable runner. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,10 +34,13 @@ interface Frame {
 
 async function request(replace?: true): Promise<Frame[]> {
   const child = spawn(process.execPath, [cli, "daemon", "desktop", "--daemon-home", daemonHome], { env, windowsHide: true, timeout: 180_000 });
+  const exited = once(child, "exit");
   child.stdin.end(JSON.stringify({ op: "agent-app-install", name: "codex", ...(replace ? { replace } : {}) }) + "\n");
   child.stderr.pipe(process.stderr);
   let output = "";
   for await (const chunk of child.stdout.setEncoding("utf8")) { output += chunk; process.stdout.write(chunk); }
+  const [code, signal] = await exited;
+  assert.equal(code, 0, `The Codex installer bridge did not exit successfully (${signal ?? code}):\n${output}`);
   const frames = output.trim().split("\n").map(line => JSON.parse(line) as Frame);
   assert.equal(frames.at(-1)?.event, "result", `The Codex installer request did not return a result within three minutes:\n${output}`);
   assert.match(frames[0]?.line ?? "", /^Downloading the Codex installer from chatgpt\.com$/);
