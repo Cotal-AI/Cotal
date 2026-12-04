@@ -368,6 +368,19 @@ await sleep(300);
   console.log(`  open mode: plaintext broker answered ${JSON.stringify(acceptedPlain.reply.replace(/\r\n/g, " "))}; TLS-required open listener refused cleartext and served the expected leaf`);
 }
 
+// Node rejects this reserved WebSocket port before delivering the socket to nats-core.
+{
+  const server = "wss://127.0.0.1:1";
+  const refused = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { dialerFor } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+    const servers = ${JSON.stringify(server)};
+    await assert.rejects(dialerFor(servers)({ servers, reconnect: false, timeout: 1500 }),
+      { name: "ConnectionError", message: /could not open a websocket to wss:\\/\\/127\\.0\\.0\\.1:1\\// });
+  `], { encoding: "utf8", timeout: 4000 });
+  assert.equal(refused.status, 0, `an early WebSocket refusal settles with its target:\n${refused.stderr}`);
+}
+
 // Required TLS must also survive the WebSocket transport's option boundary.
 {
   const tcpPort = await freePort(), wsPort = await freePort(), conf = join(dir, "ws.conf");

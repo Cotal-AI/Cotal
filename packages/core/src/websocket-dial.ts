@@ -45,7 +45,6 @@ function givenReason(event: unknown): string {
 class DialedWebSocket {
   onopen: Handler = null;
   onmessage: Handler = null;
-  onerror: Handler = null;
   onclose: Handler = null;
   errorMessage?: string;
   private readonly socket: WebSocket;
@@ -55,6 +54,9 @@ class DialedWebSocket {
   private openedAt?: number;
   private closeTimer?: ReturnType<typeof setTimeout>;
   private finished = false;
+  private errorHandler: Handler = null;
+  private pendingError?: { type: "error"; message: string; error: unknown };
+  private pendingClose?: CloseFields;
 
   constructor(url: string) {
     this.socket = new WebSocket(url);
@@ -67,12 +69,15 @@ class DialedWebSocket {
     };
     this.socket.onmessage = (event) => this.onmessage?.(event);
     this.socket.onerror = (event) => {
+      if (this.finished) return;
       const reason = givenReason(event) || "the runtime gave no reason";
       const message = this.openedAt === undefined
         ? `could not open a websocket to ${this.target}: it failed after ${duration(Date.now() - this.startedAt)}; ${reason}`
         : `the websocket to ${this.target} failed after ${duration(Date.now() - this.openedAt)} open; ${reason}`;
       this.errorMessage = message;
-      this.onerror?.({ type: "error", message, error: (event as { error?: unknown }).error });
+      const failure = { type: "error" as const, message, error: (event as { error?: unknown }).error };
+      if (this.errorHandler) this.errorHandler(failure);
+      else this.pendingError = failure;
     };
     this.socket.onclose = (event) => {
       const { wasClean, code, reason } = event as unknown as CloseFields;
@@ -87,6 +92,19 @@ class DialedWebSocket {
       this.errorMessage ??= message;
       this.finish({ wasClean, code, reason: message });
     };
+  }
+
+  set onerror(handler: Handler) {
+    this.errorHandler = handler;
+    if (!handler) return;
+    // Node can reject a URL before nats-core resumes from awaiting its socket factory.
+    // At this point nats-core has installed both handlers; the error can clear the close handler.
+    const error = this.pendingError;
+    const close = this.pendingClose;
+    this.pendingError = undefined;
+    this.pendingClose = undefined;
+    if (error) handler(error);
+    if (close) this.onclose?.({ type: "close", ...close });
   }
 
   get url(): string {
@@ -112,12 +130,16 @@ class DialedWebSocket {
   close(): void {
     this.socket.close();
     if (this.finished || this.closeTimer !== undefined) return;
+    if (this.openedAt === undefined) {
+      // An opening socket has no WebSocket closing handshake to wait for.
+      this.finish({ wasClean: false, code: 1006, reason: `the websocket to ${this.target} was closed before it opened` });
+      return;
+    }
     this.closeTimer = setTimeout(() => this.finish({
       wasClean: false,
       code: 1006,
       reason: `the websocket to ${this.target} did not answer its closing handshake within ${duration(CLOSE_ANSWER_MS)}`,
     }), CLOSE_ANSWER_MS);
-    this.closeTimer.unref?.();
   }
 
   /** Deliver one close to the transport: the runtime's, or the one {@link close} supplies when the
@@ -127,7 +149,8 @@ class DialedWebSocket {
     this.finished = true;
     clearTimeout(this.closeTimer);
     this.closeTimer = undefined;
-    this.onclose?.({ type: "close", ...event });
+    if (this.onclose) this.onclose({ type: "close", ...event });
+    else if (!this.errorHandler && this.openedAt === undefined) this.pendingClose = event;
   }
 }
 
