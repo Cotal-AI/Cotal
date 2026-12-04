@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -11,11 +11,13 @@ import { Worker } from "node:worker_threads";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { releaseWatcherActivation, waitForLegacySeats } from "../daemon/update-watcher-admission.js";
 
-if (process.platform !== "linux") skipSuite("daemon-generation-live: Linux only");
+const args = process.argv.slice(2);
+const connectorsOnly = args.includes("--retained-app-connectors-only");
+if (process.platform !== "linux" && !(process.platform === "darwin" && connectorsOnly)) skipSuite("daemon-generation-live: Linux only outside the retained app connector cell");
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 // All copies stay under this suite's private TMPDIR. The invoking lane owns cleanup once no
 // process can enter them. Never merge artifact assembly into an existing install.
-const root = mkdtempSync(join(tmpdir(), "daemon-generation-ci-"));
+const root = realpathSync(mkdtempSync(join(tmpdir(), "daemon-generation-ci-")));
 const fixture = join(root, "packages");
 async function run(args: string[], env = process.env, cpuQuota?: string): Promise<void> {
   const child = cpuQuota
@@ -24,8 +26,6 @@ async function run(args: string[], env = process.env, cpuQuota?: string): Promis
   const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
   if (code !== 0) throw new Error(`generation acceptance subprocess exited ${code}`);
 }
-const args = process.argv.slice(2);
-
 /** Use the production launch decision, retention worker and bootstrap to resolve a copied app's connectors. */
 async function checkRetainedAppConnectors(): Promise<void> {
   const home = join(root, "connector-home");
@@ -61,7 +61,7 @@ async function checkRetainedAppConnectors(): Promise<void> {
   assert.equal(invoke(process.execPath, old.entry), old.selection);
   assert.equal(invoke(process.execPath, app.entry), app.selection);
   const { retainedManagerRuntime } = await import("../daemon/manager-runtime-node.js");
-  const launch = await retainedManagerRuntime(app.runtime, app.entry, app.entry, false, true, async (source, logicalEntry) => {
+  const launch = await retainedManagerRuntime(app.runtime, app.entry, app.entry, process.platform === "darwin", true, async (source, logicalEntry) => {
     const worker = new Worker(join(repo, "bin/dist/daemon/manager-runtime-worker.js"), { execArgv: [], workerData: { home, source, logicalEntry } });
     const [path] = await once(worker, "message") as [string];
     return path;
@@ -69,6 +69,12 @@ async function checkRetainedAppConnectors(): Promise<void> {
   assert.ok(launch);
   assert.equal(invoke(launch.node, launch.entry), app.selection, "the retained hosted Manager uses the app's selected connector set");
   console.log("daemon-generation-live: copied app Manager uses the app's own connector set");
+}
+
+if (connectorsOnly) {
+  try { await checkRetainedAppConnectors(); }
+  finally { rmSync(root, { recursive: true, force: true }); }
+  process.exit(0);
 }
 
 if (args.length === 0 || args.includes("--runtime-owner-only")) {
