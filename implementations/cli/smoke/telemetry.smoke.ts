@@ -296,7 +296,7 @@ if (process.platform === "linux") {
     check("daemon serve refuses an unmatched socket without touching its listener or hiding local recovery",
       r.status === 2 && error?.code === "CONFLICT" && typeof error.message === "string" && error.message.includes(path) &&
       error.message.includes("lock record names no socket to compare it with") && typeof error.remedy === "string" &&
-      error.remedy.includes("inspect the conflicting endpoint") && connections === 0 && after?.isSocket() === true &&
+      error.remedy.includes("inspect the socket at the reported path") && connections === 0 && after?.isSocket() === true &&
       after.dev === before.dev && after.ino === before.ino && after.mode === before.mode && after.uid === before.uid, shown(r));
     check("daemon serve reports an occupied endpoint without sending its socket path, UID or stack",
       event?.command === "daemon" && event.subcommand === "serve" && event.outcome === "refused" && event.exitCode === 2 &&
