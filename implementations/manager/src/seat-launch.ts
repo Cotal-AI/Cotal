@@ -637,7 +637,7 @@ export class SeatLaunch {
       return { kind: "none", reason: "its credential carries no issued generation (an unissued mint or a legacy rail)" };
     const ref = { space: this.config.space, owner: caller.owner, actor: caller.actor, uid: caller.uid, generation: caller.generation };
     try {
-      const { evidence } = await withIssuerSession({ servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, auth: this.auth!, tls: false }, (s) =>
+      const { evidence } = await withIssuerSession({ servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, auth: this.auth!, tls: this.config.tlsRequired }, (s) =>
         s.store.resolve(ref, s.sourceIsLive));
       return issuedSpawnerStanding(evidence) === "bounded" ? { kind: "bounded", caller, ceiling: evidence.permissions } : { kind: "exempt" };
     } catch (e) {

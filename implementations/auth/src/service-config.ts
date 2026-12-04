@@ -1,9 +1,15 @@
 /** Auth service input configuration and per-space manifest grammar. */
 import { type ParsedArgs } from "@cotal-ai/core";
-import { parseSpaceManifest, type SpaceSettings, type SpaceSettingsManifest } from "@cotal-ai/workspace";
+import { brokerUrlKey, findMesh, parseSpaceManifest, tlsIntent, type SpaceSettings, type SpaceSettingsManifest } from "@cotal-ai/workspace";
 import { calloutLimits, type AuthCalloutLimits } from "./callout.js";
 
 type Values = Record<string, string | undefined>;
+
+export function authBrokerTlsRequired(space: string, server: string): boolean {
+  if (tlsIntent(server, false)) return true;
+  const recorded = findMesh(space);
+  return recorded?.tlsRequired === true && brokerUrlKey(recorded.server) === brokerUrlKey(server);
+}
 
 /** Pure native daemon input validation, shared with its explicit service launch plan. */
 export function authServiceConfiguration(args: ParsedArgs) {

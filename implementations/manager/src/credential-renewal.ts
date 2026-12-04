@@ -467,6 +467,7 @@ export class CredentialRenewal {
         if (await readDaemonEndpointInstanceId(this.config.secrets, this.config.space, name) === undefined) continue;
         await renewDaemonEndpoint({
           auth, servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, store: this.config.secrets,
+          tls: this.config.tlsRequired,
           log: (line) => console.error(line),
         }, spec());
         out.push({ file, ok: true });

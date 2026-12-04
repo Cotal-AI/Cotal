@@ -4,6 +4,7 @@ import { drainAndClose } from "@cotal-ai/core";
 import { existsSync, readFileSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { Kvm } from "@nats-io/kv";
+import { ConnectionError } from "@nats-io/transport-node";
 import * as prompts from "@clack/prompts";
 import {
   dialerFor,
@@ -36,7 +37,7 @@ import {
   brokerAddressForDisplay, brokerUrlCredentialRefusal, brokerUrlHasUserinfo, CommandFailure, exitCode, inputDisabledByFlag, isCommandFailure, jsonFlag, plainFlag, presentationOf, renderReport, resolveNativeServiceTarget, writeResult, type Report,
   refreshRegistrationPolicy, publishServiceIdleExit, publishServiceStartup, serviceStartupPath, publishServiceStopReceipt, publishServedContract, protectedCredentialReference, readLocalRecordSource, type NativeServiceStopRequest,
   ConfirmationRequired, findMesh, folderSpace, folderSpaceHeld, getCurrent, targetErrorCode, targetErrorSpace, workspaceErrorParts, type MeshEntry, type MeshTargetError, type SeatCap,
-  deprecatedDaemonEntry, DEPRECATED_MANAGER_ENTRY, loadRoster, migrateProjectTrust,
+  deprecatedDaemonEntry, DEPRECATED_MANAGER_ENTRY, loadRoster, migrateProjectTrust, tlsIntent,
   managerMaxAgentsFlag, parseManagerMaxAgentsFlag, inspectManagerMaxAgents, recordManagerMaxAgents,
 } from "@cotal-ai/workspace";
 import { Manager } from "./manager.js";
@@ -202,7 +203,8 @@ export function superviseTarget(v: Values, root = findCotalRoot()): { space: str
     } catch (error) {
       // A space this folder prepared whose stack here is stopped, or not started, is refused as such.
       if (!isWorkspaceTargetError(error) || error.code === "not-started") throw error;
-      return { space: localSpace, server: ve.server ?? DEFAULT_SERVER, remoteUser: false, tlsRequired: false, eventsRequired: false };
+      const server = ve.server ?? DEFAULT_SERVER;
+      return { space: localSpace, server, remoteUser: false, tlsRequired: tlsIntent(server, false), eventsRequired: false };
     }
   }
 
@@ -232,8 +234,10 @@ export function superviseTarget(v: Values, root = findCotalRoot()): { space: str
       // space's account record on disk, beside any other space it hosts: `.cotal/auth` is the host
       // proof `resolveMeshTarget` cannot see without a record. The broker address then comes from
       // the flag/env, exactly what a service unit's EnvironmentFile supplies.
-      if (loadSpaceAccountAuth(authDir(root), localSpace))
-        return { space: localSpace, server: ve.server ?? DEFAULT_SERVER, remoteUser: false, tlsRequired: false, eventsRequired: false };
+      if (loadSpaceAccountAuth(authDir(root), localSpace)) {
+        const server = ve.server ?? DEFAULT_SERVER;
+        return { space: localSpace, server, remoteUser: false, tlsRequired: tlsIntent(server, false), eventsRequired: false };
+      }
       // Nothing named or selected a space and this folder hosts none, so the default name is no one's
       // space and the refusal does not name it. It words that state as `cotal manager start` does, and
       // leads with the commands that start a hosted space's manager from any folder: `supervise
@@ -740,7 +744,10 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     console.error(c.red(`✗ ${rejectionText(e)}`));
     process.exit(1);
   }
-  if (!(await isReachable(server))) {
+  // Only the non-strict path needs a credless liveness hint. The supervisor connection checks
+  // required TLS and reports the native failure before it registers or serves anything.
+  const tlsRequired = target.tlsRequired;
+  if (!tlsRequired && !(await isReachable(server))) {
     console.error(c.red(`Can't reach NATS at ${server}. Run: \`cotal up\``));
     process.exit(1);
   }
@@ -796,6 +803,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     mgr = new Manager({
       space,
       servers: server,
+      tlsRequired,
       eventsRequired,
       eventPayloadsWithheld,
       runtime,
@@ -905,6 +913,8 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     // settles, so wait for it to release the lease first; the start error still decides the exit.
     startFailed = true;
     await stopped;
+    if (tlsRequired && error instanceof ConnectionError && error.message === "server does not support 'tls'")
+      throw new Error(`The broker at ${server} does not offer the required TLS`, { cause: error });
     throw !service && isAuthRejection(error) ? await refusedManagerCredential(error as Error, space, managerRoot, server, target.remoteUser) : error;
   } finally {
     // Closure delegation is for machine-hosted startup, not the Manager's serving lifetime.

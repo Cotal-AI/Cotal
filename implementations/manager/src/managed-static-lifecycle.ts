@@ -186,6 +186,7 @@ export class ManagedStaticLifecycle {
     const evict = this.deps.evictor() ?? makeManagerEndpointEvictionEvidence({
       space: this.config.space,
       servers: this.config.servers ?? DEFAULT_SERVER,
+      tlsRequired: this.config.tlsRequired,
       auth: this.auth!,
       log: (line) => console.error(`static retirement ${a.name}: ${line}`),
       // A daemon credential reload briefly removes its responder while it reconnects.
@@ -520,7 +521,7 @@ export class ManagedStaticLifecycle {
     // Resolve this incarnation's original issuance, not its current spawner or a reconstructed run
     // admission. Old seats and run helpers keep the exact ceiling they were minted with.
     const caller = { owner: DEV_OWNER, actor: a.id, uid: a.lifecycleUid, generation: issued.generation };
-    const { evidence } = await withIssuerSession({ servers: this.config.servers ?? DEFAULT_SERVER, space, auth: this.auth!, tls: false }, (s) =>
+    const { evidence } = await withIssuerSession({ servers: this.config.servers ?? DEFAULT_SERVER, space, auth: this.auth!, tls: this.config.tlsRequired }, (s) =>
       s.store.resolve({ space, ...caller }, s.sourceIsLive));
     const endpoints = lowerPersonaEndpoints(a.launch.endpoints);
     const reads = this.parts.seatLaunch.managedStaticInstanceReads(a.launch.capabilities);
@@ -624,7 +625,7 @@ export class ManagedStaticLifecycle {
     if (!this.auth) return undefined;
     const identity = newIdentity();
     const creds = await mintCreds(this.auth!, identity, "provisioner");
-    const nc = await this.deps.dial({ ...standaloneConnectOpts({ creds, /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 });
+    const nc = await this.deps.dial({ ...standaloneConnectOpts({ creds, tls: this.config.tlsRequired }), maxReconnectAttempts: 0 });
     try {
       const recordsKv = await new Kvm(nc).open(recordsBucket(this.config.space));
       return (await readStaticSlot(staticLifecycleTransport(recordsKv, recordsKv), DEV_OWNER, alias))?.row;
@@ -871,7 +872,7 @@ export class ManagedStaticLifecycle {
       try {
         const identity = newIdentity();
         const creds = await mintCreds(this.auth!, identity, "provisioner");
-        const nc = await this.deps.dial({ ...standaloneConnectOpts({ creds, /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 });
+        const nc = await this.deps.dial({ ...standaloneConnectOpts({ creds, tls: this.config.tlsRequired }), maxReconnectAttempts: 0 });
         try {
           const jsm = await jetstreamManager(nc);
           const kvm = new Kvm(nc);

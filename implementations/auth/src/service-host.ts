@@ -8,7 +8,7 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { dialerFor, endpointToken, assertDerivedOwnerToken, EpEnvelopeError, isReachable, parseSecretStoreIdentity, sameSecretStoreIdentity, invokeCommand, resolveService, mintLifecycleUid, nativeCredsAuthenticator, type EpAttributedReply, type EpCaller, type EpGateState, type ParsedArgs, type PlatformControlAssignment, type PlatformControlAuthorityRequest, type PlatformControlAuthorityResult, type PlatformControlInnerRequest, type RemoteRetainedAgentValidationRequest, type SecretStore } from "@cotal-ai/core";
-import { findCotalRoot, loadManagerInstanceIdentity, runSpaceHost, userAuthStateDir, workspaceSecretStore, type SpaceLane, type HostedContextInputs, type HostedContextKey, type HostedServiceHandle, type HostedServiceState, type ManagerInstanceIdentity } from "@cotal-ai/workspace";
+import { findCotalRoot, loadManagerInstanceIdentity, runSpaceHost, tlsIntent, userAuthStateDir, workspaceSecretStore, type SpaceLane, type HostedContextInputs, type HostedContextKey, type HostedServiceHandle, type HostedServiceState, type ManagerInstanceIdentity } from "@cotal-ai/workspace";
 import { platformControlOwner } from "./derive.js";
 import { makePlatformControlAuthority, makePlatformControlReadiness, type ManagerAuthorityHolder } from "./platform-control.js";
 import { OwnedConnections, type AuthConnectionState, type AuthServiceClosed } from "./owned-connections.js";
@@ -43,7 +43,7 @@ import {
   saveAuthServiceRefusal,
   spaceIssuer,
 } from "./store.js";
-import { authServiceConfiguration, authHostSettings, checkPublicFace, type PublicFaceInput } from "./service-config.js";
+import { authBrokerTlsRequired, authServiceConfiguration, authHostSettings, checkPublicFace, type PublicFaceInput } from "./service-config.js";
 import {
   type AuthAuthorityPlane,
   type AuthServiceRuntimeOptions,
@@ -100,6 +100,7 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
     return runAuthServiceHost({ manifest: spaces, server, root, runtime: options, ...(limits !== undefined ? { limits } : {}) }, store);
   }
   const dir = userAuthStateDir(root, space);
+  const tlsRequired = authBrokerTlsRequired(space, server);
   const secrets = store ?? workspaceSecretStore(root);
   // Scrub any stale discovery file FIRST — a dead prior daemon's entry must never satisfy a
   // readiness poll for THIS start (the provider's ready() also pid-checks; belt and braces).
@@ -126,6 +127,7 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
   const started = await startAuthContext({
     space,
     server,
+    tlsRequired,
     port,
     dir,
     identityRoot: root,
@@ -226,6 +228,7 @@ async function openAuthServiceLane(o: {
   const started = await startAuthContext({
     space,
     server: o.server,
+    tlsRequired: authBrokerTlsRequired(space, o.server),
     port: 0,
     dir,
     identityRoot: root,
@@ -411,6 +414,7 @@ export interface PlatformControlInput {
  *  open so `close()` can be retried after reconnection; the context stays draining. */
 export async function startAuthService(inputs: HostedContextInputs & {
   port?: number;
+  tlsRequired?: boolean;
   /** Absent: the handle has no `publicUrl` and nothing serves the discovery bundle. */
   publicFace?: PublicFaceInput;
   /** Present only in a platform composition. Absent: the handle has no platform control door. */
@@ -465,6 +469,7 @@ export async function startAuthService(inputs: HostedContextInputs & {
   const started = await startAuthContext({
     space: inputs.space,
     server: inputs.servers,
+    tlsRequired: tlsIntent(inputs.servers, inputs.tlsRequired === true),
     port,
     dir: resolve(inputs.stateDir),
     identityRoot: resolve(inputs.stateDir),
@@ -497,6 +502,7 @@ interface AuthContextOptions extends AuthServiceRuntimeOptions {
   toolResultConsents?: ToolResultConsentSignerOptions;
   space: string;
   server: string;
+  tlsRequired: boolean;
   port: number;
   dir: string;
   identityRoot: string;
@@ -518,9 +524,8 @@ interface AuthContextOptions extends AuthServiceRuntimeOptions {
   log?: (line: string) => void;
 }
 
-async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<AuthServiceHandle, "readiness">; status(): AuthContextStatus; ended: Promise<AuthContextEnd>; abandon(): Promise<void> }> {
-  const { space, server, dir, secrets, port } = o;
-  const log = o.log ?? ((l: string) => console.error(l));
+async function loadAuthContextMaterial(o: AuthContextOptions) {
+  const { space, server, dir, secrets, tlsRequired } = o;
   const keys = await loadServiceKeys(secrets, space);
   const callout = await loadCalloutAuth(secrets, space);
   const issuer = await loadIssuer(secrets, space);
@@ -543,15 +548,22 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
   if (o.context !== undefined && keys.dataAccount.pub !== o.context.accountPublicKey)
     throw new Error("auth-service: the store's data account does not match the assigned hosted context");
 
-  if (!(await isReachable(server, { creds: callout.calloutCreds })))
+  if (!(await isReachable(server, { creds: callout.calloutCreds, tls: tlsRequired })))
     throw new Error(`auth-service: can't reach the broker at ${server} with the callout creds - is the mesh up (with the callout account preloaded)?`);
+  return { keys, callout, issuer, ownerSecret, idp };
+}
 
+async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<AuthServiceHandle, "readiness">; status(): AuthContextStatus; ended: Promise<AuthContextEnd>; abandon(): Promise<void> }> {
+  const { space, server, dir, secrets, port, tlsRequired } = o;
+  const log = o.log ?? ((l: string) => console.error(l));
+  const { keys, callout, issuer, ownerSecret, idp } = await loadAuthContextMaterial(o);
   // ---- The authority plane (R1): stores ensured + registry + supervised reader, BEFORE the
   // callout exists — a connect must never be answered without the credential arm bound.
   const owned = new OwnedConnections();
   const onConnection = (nc: NatsConnection, label: string) => owned.track(nc, label);
   const plane = await openAuthAuthorityPlaneWithCustody({
     server,
+    tlsRequired,
     space,
     dir,
     identityRoot: o.identityRoot,
@@ -587,6 +599,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     // ---- Plane 2: the callout, on its own callout-account connection ----
     nc = await dialerFor(server)({
       servers: server,
+      ...(tlsRequired ? { tls: {} } : {}),
       authenticator: nativeCredsAuthenticator(callout.calloutCreds),
       name: `cotal:auth-service:${space}`,
     });
@@ -836,6 +849,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
         const client = openAuthorityClient({
           onConnection,
           server,
+          tlsRequired,
           space,
           dataAccount: { pub: keys.dataAccount.pub, signingSeed: keys.dataAccount.signingSeed },
           label: `cotal:platform-readiness:${space}`,

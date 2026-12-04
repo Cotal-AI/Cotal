@@ -58,6 +58,7 @@ export interface KeeperTarget {
 
 export interface KeeperAuthorityDeps {
   space: string;
+  tlsRequired: boolean;
   managerInstanceId: () => string;
   auth: () => SpaceAuth | undefined;
   remoteAuthority: () => NonNullable<ManagerOptions["remoteAuthority"]> | undefined;
@@ -237,7 +238,7 @@ export class PresenceKeeper {
     this.keepers.splice(0, this.keepers.length, ...next);
     this.deps.persistKeepers(next);
     this.nc = await this.deps.dial({
-      ...standaloneConnectOpts({ creds: minted.creds, tls: false }),
+      ...standaloneConnectOpts({ creds: minted.creds, tls: this.deps.tlsRequired }),
       maxReconnectAttempts: -1,
     });
     this.armRenewal(minted.entry.exp);
@@ -341,7 +342,7 @@ export class PresenceKeeper {
     if (this.closed) return;
     const oldNc = this.nc;
     const nextNc = await this.deps.dial({
-      ...standaloneConnectOpts({ creds: minted.creds, tls: false }),
+      ...standaloneConnectOpts({ creds: minted.creds, tls: this.deps.tlsRequired }),
       maxReconnectAttempts: -1,
     });
     this.nc = nextNc;
@@ -495,6 +496,7 @@ export function buildKeeperAuthorityDeps(
   return {
     space: config.space,
     managerInstanceId: () => state.managerInstanceId!,
+    tlsRequired: config.tlsRequired,
     auth: () => state.auth,
     remoteAuthority: () => config.remoteAuthority,
     serveGrant: () => m["servePlane"].serviceServe?.grant,
@@ -507,7 +509,7 @@ export function buildKeeperAuthorityDeps(
         return out;
       }
       if (!state.auth) return principals.map(() => false);
-      return makeManagerEndpointHolderEvictor({ space: config.space, servers: config.servers ?? DEFAULT_SERVER, auth: state.auth, log: (line) => console.error(`  ${line}`) })(principals);
+      return makeManagerEndpointHolderEvictor({ space: config.space, servers: config.servers ?? DEFAULT_SERVER, auth: state.auth, tlsRequired: config.tlsRequired, log: (line) => console.error(`  ${line}`) })(principals);
     },
     persistKeepers: (keepers) => {
       const cur = getRecord();

@@ -138,7 +138,7 @@ export class GoalWriter {
     gw: { nc: NatsConnection; ctx: ActionContext; creds?: string; identity: Identity; gate?: EpIssuanceGate },
   ): Promise<void> {
     const nc = await this.dial({
-      ...((this.auth || this.remoteAuthority) ? standaloneConnectOpts({ creds: () => gw.creds!, tls: false }) : {}),
+      ...((this.auth || this.remoteAuthority) ? standaloneConnectOpts({ creds: () => gw.creds!, tls: this.config.tlsRequired }) : {}),
       inboxPrefix: `_INBOX_${gw.identity.id}`,
       maxReconnectAttempts: -1,
     });
@@ -244,7 +244,7 @@ export class GoalWriter {
         }));
       } else {
         const nc = this.auth
-          ? await this.dial({ ...standaloneConnectOpts({ creds: await mintCreds(this.auth, newIdentity(), "provisioner"), /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 })
+          ? await this.dial({ ...standaloneConnectOpts({ creds: await mintCreds(this.auth, newIdentity(), "provisioner"), tls: this.config.tlsRequired }), maxReconnectAttempts: 0 })
           : await this.dial({ maxReconnectAttempts: 0 });
         try {
           const kvm = new Kvm(nc);

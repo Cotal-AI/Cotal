@@ -10,9 +10,7 @@
 import { Kvm, type KV, type KvEntry } from "@nats-io/kv";
 import { drainAndClose } from "./connection-cleanup.js";
 import { type NatsConnection } from "@nats-io/transport-node";
-import { dialerFor } from "./endpoint.js";
 import { channelBucket, CHANNEL_DEFAULTS_KEY } from "./subjects.js";
-import { standaloneConnectOpts } from "./streams.js";
 import { connectOperation } from "./standalone-connect.js";
 import type { ChannelConfig, ChannelDefaults, DeliveryClass } from "./types.js";
 import { lastKvEntries, liveKvEntries } from "./kv-scan.js";
@@ -287,9 +285,10 @@ export async function ensureDefaultDeliveryClass(opts: {
   servers: string;
   space: string;
   creds?: string;
+  tls?: boolean;
   deliveryClass: DeliveryClass;
 }): Promise<boolean> {
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ ...opts, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }) });
+  const nc = await connectOperation(opts.servers, opts);
   try {
     const kv = await openChannelRegistry(nc, opts.space, { create: true });
     const current = entryDecode(await kv.get(CHANNEL_DEFAULTS_KEY));

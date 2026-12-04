@@ -40,6 +40,8 @@ import {
   readMaintenanceJournal,
   readMaintenanceLockHolder,
   readBrokerPolicy,
+  readNatsInfoGreeting,
+  tlsIntent,
   readContainedRecord,
   keepsRegistration,
   recordMesh,
@@ -872,8 +874,11 @@ async function liveUnownedBrokers(context: LocalProcessContext): Promise<Array<{
   if (!nats || processRecorded(nats, context)) return [];
   const matching = meshesForRoot(context.root);
   const live: Array<{ space: string; server: string }> = [];
-  for (const mesh of matching) {
-    if (await isReachable(mesh.server)) live.push({ space: mesh.space, server: mesh.server });
+  for (const { space, server, tlsRequired } of matching) {
+    const tls = tlsIntent(server, tlsRequired === true);
+    // A listener that cannot satisfy the mesh's TLS policy still occupies the address.
+    if (await isReachable(server, { tls }) || (tls && await readNatsInfoGreeting(server)))
+      live.push({ space, server });
   }
   return live;
 }

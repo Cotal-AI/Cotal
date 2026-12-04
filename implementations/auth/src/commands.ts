@@ -496,7 +496,7 @@ async function evictRevokedPrincipal(space: string, principal: string, rootOverr
   const mesh = loadMeshes().find((m) => m.space === space);
   if (!mesh) return fallback("mesh not in the local registry");
   try {
-    return await withDeliveryAdminEndpoint({ space, server: mesh.server, dataAccount: auth.account }, "supervisor", "revoke-evict", async (ep) => {
+    return await withDeliveryAdminEndpoint({ space, server: mesh.server, tlsRequired: mesh.tlsRequired, dataAccount: auth.account }, "supervisor", "revoke-evict", async (ep) => {
       const r = await ep.requestDeliveryAdmin("evictPrincipal", { principal }, 15_000);
       if (!r.ok) return `live-connection eviction refused: ${r.error}`;
       const d = checkedEviction(principal, r.data, (_principal, note) => note);

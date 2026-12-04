@@ -16,6 +16,7 @@ import { dataAccountAuth, type ServiceKeys } from "./store.js";
 /** This is opened only under the auth lane's held plane claim. The factory gets no signing key. */
 export async function openAuthRegistry(opts: {
   server: string;
+  tlsRequired?: boolean;
   space: string;
   store: SecretStore;
   dataAccount: ServiceKeys["dataAccount"];
@@ -29,7 +30,7 @@ export async function openAuthRegistry(opts: {
   /** Trusted-host fixture option; ordinary endpoint renewal still owns the timer and fenced mint. */
   ttlSeconds?: number;
 }): Promise<{ refuse(): void; close(): Promise<void> }> {
-  const { server, space, store, dataAccount, implementation, signal, log, onConnection } = opts;
+  const { server, space, tlsRequired, store, dataAccount, implementation, signal, log, onConnection } = opts;
   const ttl = opts.ttlSeconds;
   if (ttl !== undefined && (!Number.isSafeInteger(ttl) || ttl < 5 || ttl > 900))
     throw new Error("registry rehearsal credential lifetime must be an integer from 5 to 900 seconds");
@@ -89,14 +90,14 @@ export async function openAuthRegistry(opts: {
     const { instanceId, serveIdentity } = identity;
     const cluster = registryClusterArtifacts();
     const artifacts = [...registryContractArtifactValues(), cluster.document, cluster.manifest];
-    executor = await openAuthorityClient({ server, space, dataAccount, log, onConnection,
+    executor = await openAuthorityClient({ server, space, tlsRequired, dataAccount, log, onConnection,
       label: `cotal:registry-registration:${space}`,
       grants: (id) => registrationExecutorGrants(space, id, REGISTRY_ENDPOINT, instanceId),
       onRenewalFailure: () => failure(new Error("registry registration credential renewal failed")),
     });
     available();
-    const principalOracle = makeDeliveryAdminPrincipalOracle({ server, space, dataAccount, log, onConnection });
-    const evict = makeDeliveryAdminHolderEvictor({ server, space, dataAccount, log, onConnection });
+    const principalOracle = makeDeliveryAdminPrincipalOracle({ server, space, tlsRequired, dataAccount, log, onConnection });
+    const evict = makeDeliveryAdminHolderEvictor({ server, space, tlsRequired, dataAccount, log, onConnection });
     const registration = await registerSelfAuthorizedInstance(executor.nc, {
       space, endpoint: REGISTRY_ENDPOINT, instanceId,
       principal: principalKey(DEV_OWNER, serveIdentity.id).key,
@@ -140,7 +141,7 @@ export async function openAuthRegistry(opts: {
     const auth = dataAccountAuth(space, dataAccount);
     const readerIdentity = newIdentity();
     reader = new CotalEndpoint({
-      space, servers: server, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+      space, servers: server, tls: tlsRequired, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
       card: { id: readerIdentity.id, name: "registry-reader", kind: "endpoint" },
       creds: async () => {
         try {
@@ -163,7 +164,7 @@ export async function openAuthRegistry(opts: {
     await reader.start();
     available();
     serverEndpoint = new CotalEndpoint({
-      space, servers: server, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+      space, servers: server, tls: tlsRequired, channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
       card: { id: serveIdentity.id, name: "registry", kind: "endpoint" },
       creds: async () => {
         try {

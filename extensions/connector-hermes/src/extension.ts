@@ -186,7 +186,7 @@ export const hermesConnector: Connector = {
       // The exit watcher owns the socket directory and the single carrier even on a forced stop.
       const control = controlEndpoint(opts.space, opts.name, artifacts);
       env.COTAL_CONTROL_SOCKET = control.path;
-      Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
+      Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, tlsRequired: opts.tlsRequired, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
       const seat = hermesSeatHome(opts.space, opts.name);
       if (!adoptHome && !opts.resume && (process.platform === "win32" || !existsSync(join(seat.home, HERMES_FORK_RECORD)))) {
         const root = mkdtempSync(join(tmpdir(), "cotal-hermes-"));

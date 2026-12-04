@@ -356,7 +356,7 @@ export async function ensureDelivery(
   // the safe direction, which is why it went unnoticed, but the #837 guarantee this argument exists
   // to enforce was not actually in force - it was defeated by always-false rather than by accepting
   // anything. Found in review (#1318), where the same two namespaces were confused a third time.
-  const ready = await waitForDeliveryLease({ servers: server, space, creds, id: id.id, holder: launched !== undefined ? deliveryLeaseHolderFor(creds) : undefined });
+  const ready = await waitForDeliveryLease({ servers: server, space, creds, id: id.id, tls: o.tls === true, holder: launched !== undefined ? deliveryLeaseHolderFor(creds) : undefined });
   // A launch we performed whose process is GONE is not a slow start, and reporting it as one is the
   // #837 false-green: the daemon lost the single-flight CAS to a live-or-stale lease and exited (it
   // says so in `.cotal/delivery.log`), while this returned `running: true` over a pidfile fronting a

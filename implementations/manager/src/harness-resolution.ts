@@ -149,10 +149,11 @@ export class HarnessResolution {
     agent: string,
     shareTools: readonly string[] | undefined,
     harness: { binaries?: Readonly<Record<string, string>> },
-  ): Pick<LaunchOpts, "space" | "servers" | "mcpServers" | "mcpServersExclusive" | "envAllow" | "resolvedBinaries" | "eventsRequired" | "eventPayloads" | "workspaceRoot"> {
+  ): Pick<LaunchOpts, "space" | "servers" | "tlsRequired" | "mcpServers" | "mcpServersExclusive" | "envAllow" | "resolvedBinaries" | "eventsRequired" | "eventPayloads" | "workspaceRoot"> {
     return {
       space: this.config.space,
       servers: this.config.servers,
+      tlsRequired: this.config.tlsRequired,
       // Declared overrides plus the connector's native default, unless this spawn explicitly
       // restricts sharing. An empty selection is deliberate isolation, not the default.
       mcpServers: connectorServers(cotalConfig, agent, shareTools),

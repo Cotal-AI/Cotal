@@ -110,6 +110,7 @@ export async function waitForDeliveryLease(opts: {
   space: string;
   creds: string;
   id: string;
+  tls?: boolean;
   holder: string | undefined;
   timeoutMs?: number;
 }): Promise<boolean> {
@@ -118,6 +119,7 @@ export async function waitForDeliveryLease(opts: {
   try {
     nc = await dialerFor(opts.servers)({
       servers: opts.servers,
+      ...(opts.tls ? { tls: {} } : {}),
       authenticator: credsAuthenticator(new TextEncoder().encode(opts.creds)),
       inboxPrefix: `_INBOX_${opts.id}`,
       maxReconnectAttempts: 5,

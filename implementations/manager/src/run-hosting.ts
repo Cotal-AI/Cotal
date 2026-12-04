@@ -47,7 +47,7 @@ import {
   type InterruptedRunRecovery, type InterruptedRunRecoveryRead,
 } from "./interrupted-run-recovery.js";
 import { interruptedRunRetryWaitMs, interruptedRunStoppedLine, retryInterruptedRun } from "./interrupted-run-retry.js";
-import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
@@ -120,6 +120,7 @@ export interface RunHostingContext {
   readonly canClaimInternally?: () => boolean;
   readonly space: string;
   readonly servers: string | undefined;
+  readonly tlsRequired?: boolean;
   /** The endpoint hosting the runs: the manager's own service name. */
   readonly endpoint: string;
   /** The registration instance id, the coordinate a checkpoint's timer schedule is addressed by. */
@@ -348,7 +349,7 @@ export class RunHosting {
         const auth = this.ctx.auth;
         if (!auth || !isIssuedCaller(caller)) throw new EpEnvelopeError("unimplemented", "keyed runs require issued static or signerless authority");
         const ref = { space: this.ctx.space, owner: caller.owner, actor: caller.actor, uid: caller.uid, generation: caller.generation };
-        const resolved = await withIssuerSession({ servers: this.ctx.servers ?? DEFAULT_SERVER, space: this.ctx.space, auth, tls: false }, s => s.store.resolve(ref, s.sourceIsLive));
+        const resolved = await withIssuerSession({ servers: this.ctx.servers ?? DEFAULT_SERVER, space: this.ctx.space, auth, tls: this.ctx.tlsRequired === true }, s => s.store.resolve(ref, s.sourceIsLive));
         const subject = this.servedSubject(ctx);
         if (!importedIssuedPermitsSubject(resolved.evidence.permissions.publish, subject))
           throw new EpEnvelopeError("permission-denied", "issued ceiling does not permit keyed start");
@@ -363,7 +364,7 @@ export class RunHosting {
           processEpoch: ctx.identity.epoch, deadline: { requestEndsAt,
             ...(resolved.evidence.expiresAt !== undefined ? { authorityExpiresAt: resolved.evidence.expiresAt * 1000 } : {}) },
           assertCurrent: async () => {
-            const fresh = await withIssuerSession({ servers: this.ctx.servers ?? DEFAULT_SERVER, space: this.ctx.space, auth, tls: false }, s => s.store.resolve(ref, s.sourceIsLive));
+            const fresh = await withIssuerSession({ servers: this.ctx.servers ?? DEFAULT_SERVER, space: this.ctx.space, auth, tls: this.ctx.tlsRequired === true }, s => s.store.resolve(ref, s.sourceIsLive));
             if (fresh.revision !== resolved.revision || canonicalJson(fresh.evidence) !== canonicalJson(resolved.evidence))
               throw new EpEnvelopeError("permission-denied", "original keyed authority changed; retain its binding");
           } }), { caller, id: ctx.request.id });
@@ -399,7 +400,7 @@ export class RunHosting {
     const auth = this.ctx.auth;
     if (!auth || !isIssuedCaller(caller)) throw new EpEnvelopeError("unimplemented", "keyed read needs issued authority");
     const ref = { space: this.ctx.space, owner: caller.owner, actor: caller.actor, uid: caller.uid, generation: caller.generation };
-    await withIssuerSession({ servers: this.ctx.servers ?? DEFAULT_SERVER, space: this.ctx.space, auth, tls: false }, async s => {
+    await withIssuerSession({ servers: this.ctx.servers ?? DEFAULT_SERVER, space: this.ctx.space, auth, tls: this.ctx.tlsRequired === true }, async s => {
       const resolved = await s.store.resolve(ref, s.sourceIsLive);
       if (!importedIssuedPermitsSubject(resolved.evidence.permissions.publish, this.servedSubject(ctx)))
         throw new EpEnvelopeError("permission-denied", "issued ceiling does not permit submission read");
@@ -434,7 +435,7 @@ export class RunHosting {
     if (this.remote) return { admission: await this.admitRemote(this.ctx.admitRun!, ctx, runId), revoked: undefined };
     if (auth === undefined) throw new EpEnvelopeError("unimplemented", "an open mesh admits no hosted run (SPEC 14.8)");
     const ref = { space: this.ctx.space, owner: caller.owner, actor: caller.actor, uid: caller.uid, generation: caller.generation };
-    const resolved = await withIssuerSession({ servers: this.ctx.servers ?? DEFAULT_SERVER, space: this.ctx.space, auth, tls: false }, (s) =>
+    const resolved = await withIssuerSession({ servers: this.ctx.servers ?? DEFAULT_SERVER, space: this.ctx.space, auth, tls: this.ctx.tlsRequired === true }, (s) =>
       s.store.resolve(ref, s.sourceIsLive));
     const admission: RunAdmission = {
       version: 1,
@@ -497,7 +498,7 @@ export class RunHosting {
       servers: this.ctx.servers ?? DEFAULT_SERVER,
       ...standaloneConnectOpts({
         creds: await mintCreds(auth, newIdentity(), "run-admitter", { runAdmitter: { endpoint: this.ctx.endpoint, runId, ...(submission ? { submission } : {}) } }),
-        /* not yet wired to a recorded transport */ tls: false,
+        tls: this.ctx.tlsRequired === true,
       }),
       maxReconnectAttempts: 0,
     });
@@ -579,7 +580,7 @@ export class RunHosting {
         budget();
         return;
       }
-      await withIssuerSession({ servers: this.ctx.servers ?? DEFAULT_SERVER, space: this.ctx.space, auth: auth!, tls: false }, async session => {
+      await withIssuerSession({ servers: this.ctx.servers ?? DEFAULT_SERVER, space: this.ctx.space, auth: auth!, tls: this.ctx.tlsRequired === true }, async session => {
         const resolved = await session.store.resolve({ space: this.ctx.space, owner: caller.owner, actor: caller.actor, uid: caller.uid, generation: caller.generation }, session.sourceIsLive);
         if (!importedIssuedPermitsSubject(resolved.evidence.permissions.publish, subject))
           throw new EpEnvelopeError("permission-denied", "run-cancel request is not authorized");
@@ -1068,7 +1069,7 @@ export class RunHosting {
         for (const cred of [pair.driver, pair.mediator]) {
           const candidate = await dialerFor(this.ctx.servers ?? DEFAULT_SERVER)({
             servers: this.ctx.servers ?? DEFAULT_SERVER,
-            ...standaloneConnectOpts({ creds: cred, tls: false }),
+            ...standaloneConnectOpts({ creds: cred, tls: this.ctx.tlsRequired === true }),
             maxReconnectAttempts: 0,
           });
           await candidate.close();
@@ -1230,14 +1231,11 @@ export class RunHosting {
     // The attempt's coordinates on the slot before the connection: the renewal loop re-mints from
     // these, and the epoch is a per-attempt fact.
     const holder: HostedRun = Object.assign(slot, { epoch: req.epoch, fencingToken: req.fencingToken, caller: req.admission.admission.caller, admission: req.admission.admission, ...(creds !== undefined ? { creds, mediatorCreds } : {}) });
-    const enc = new TextEncoder();
     // A STANDING connection: the drive may park for hours inside a pause, so it reconnects without
     // bound and presents whatever credential the renewal loop last minted.
     const nc = await dialerFor(this.ctx.servers ?? DEFAULT_SERVER)({
       servers: this.ctx.servers ?? DEFAULT_SERVER,
-      ...(creds !== undefined
-        ? { authenticator: (nonce?: string) => credsAuthenticator(enc.encode(holder.creds!))(nonce), inboxPrefix: `_INBOX_${identity.id}` }
-        : {}),
+      ...standaloneConnectOpts({ creds: creds === undefined ? undefined : () => holder.creds!, tls: this.ctx.tlsRequired === true }),
       maxReconnectAttempts: -1,
     });
     let planes: RunHostPlanes;
@@ -1247,9 +1245,7 @@ export class RunHosting {
       planes = { nc, js: jetstream(nc), jsm: await jetstreamManager(nc), kv: await openRecordsBucket(nc, this.ctx.space), space: this.ctx.space };
       mediatorNc = await dialerFor(this.ctx.servers ?? DEFAULT_SERVER)({
         servers: this.ctx.servers ?? DEFAULT_SERVER,
-        ...(mediatorCreds !== undefined
-          ? { authenticator: (nonce?: string) => credsAuthenticator(enc.encode(holder.mediatorCreds!))(nonce), inboxPrefix: `_INBOX_${mediatorIdentity.id}` }
-          : {}),
+        ...standaloneConnectOpts({ creds: mediatorCreds === undefined ? undefined : () => holder.mediatorCreds!, tls: this.ctx.tlsRequired === true }),
         maxReconnectAttempts: -1,
       });
       mediator = { nc: mediatorNc, js: jetstream(mediatorNc), jsm: await jetstreamManager(mediatorNc), kv: await openRecordsBucket(mediatorNc, this.ctx.space), space: this.ctx.space };
@@ -1468,12 +1464,7 @@ export class RunHosting {
       : auth ? await mintCreds(auth, operator, "run-operator", { runOperator: { endpoint, ...pin, ...(answers !== undefined ? { answers: { token: answers.token } } : {}) } }) : undefined;
     const nc = await dialerFor(this.ctx.servers ?? DEFAULT_SERVER)({
       servers: this.ctx.servers ?? DEFAULT_SERVER,
-      ...(creds !== undefined
-        ? standaloneConnectOpts({
-            creds,
-            /* not yet wired to a recorded transport */ tls: false,
-          })
-        : {}),
+      ...standaloneConnectOpts({ creds, tls: this.ctx.tlsRequired === true }),
       maxReconnectAttempts: 0,
     });
     try {

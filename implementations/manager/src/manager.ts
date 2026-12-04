@@ -70,7 +70,7 @@ import { readEndpointGateGeneration, deregisterServiceInstance, type ServiceDere
 import { MANAGER_ENDPOINT, type ManagerStaticReconciliationStatus, type ManagerStopImpact } from "./manager-service-contract.js";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { KV } from "@nats-io/kv";
-import { normalizeManagerMaxAgents, type ManagerConfig } from "./manager-config.js";
+import { managerTlsRequired, normalizeManagerMaxAgents, type ManagerBrokerOptions, type ManagerConfig } from "./manager-config.js";
 
 /** The bound on one {@link Connector.retireAfterExit} call. An expired bound is not proof: the debt
  *  stays and the turn sweep asks again. */
@@ -101,7 +101,7 @@ const RETIREMENT_CONCURRENCY = 8;
  * cut rather than pretending a child is gone. Held in ManagerOptions so fake runtimes can shorten it. */
 const PRESERVE_STOP_TIMEOUT_MS = 10_000;
 
-export interface ManagerOptions {
+export interface ManagerOptions extends ManagerBrokerOptions {
   space: string;
   /** Assert the embedding generation matches this Manager. Installed first-party connectors
    *  always use the Manager's captured generation, even when this assertion is omitted. */
@@ -113,7 +113,6 @@ export interface ManagerOptions {
    * `none` accepts genuine hosting user-auth authority or pooled remote authority, never both,
    * and refuses any runtime. Local NONE requires a fresh or previously classified instance. */
   execution?: "runtime" | "none";
-  servers?: string;
   name?: string;
   /** Spawn backend. `auto` (default) → pty; external runtimes are explicit-only. */
   runtime?: RuntimeMode;
@@ -832,6 +831,7 @@ export class Manager {
       throw new Error("pooled control requires a closed host-issued all-duty renewal callback before construction");
     config.space = opts.space;
     config.servers = opts.servers;
+    config.tlsRequired = managerTlsRequired(opts);
     config.name = opts.name ?? "manager";
     config.workspaceRoot = opts.workspaceRoot ?? findCotalRoot();
     config.onServiceIdentity = opts.onServiceIdentity;
@@ -1865,7 +1865,7 @@ export class Manager {
 
 
   protected probeStaticCredential(creds: string) {
-    return probeConnect(this.config.servers ?? DEFAULT_SERVER, { creds, timeoutMs: 5_000 });
+    return probeConnect(this.config.servers ?? DEFAULT_SERVER, { creds, tls: this.config.tlsRequired, timeoutMs: 5_000 });
   }
 
 

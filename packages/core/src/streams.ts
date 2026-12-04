@@ -14,7 +14,7 @@ import {
   type StreamConfig,
 } from "@nats-io/jetstream";
 import { nanos, type NatsConnection } from "@nats-io/transport-node";
-import { dialerFor, isPublishPermissionDenied } from "./endpoint.js";
+import { isPublishPermissionDenied } from "./endpoint.js";
 import { Kvm } from "@nats-io/kv";
 import { Objm } from "@nats-io/obj";
 import {
@@ -65,7 +65,7 @@ import {
   type HistoryLimit,
   type StoredHistoryLimitStream,
 } from "./backup-config.js";
-import { connectOperation, standaloneConnectOpts } from "./standalone-connect.js";
+import { connectOperation } from "./standalone-connect.js";
 
 export { standaloneConnectOpts, type StandaloneAuth } from "./standalone-connect.js";
 export {
@@ -675,11 +675,9 @@ async function deleteLegacyMembershipStore(opts: {
   servers: string;
   space: string;
   creds?: string;
+  tls?: boolean;
 }): Promise<void> {
-  const nc = await dialerFor(opts.servers)({
-    servers: opts.servers,
-    ...standaloneConnectOpts({ creds: opts.creds, tls: false }),
-  });
+  const nc = await connectOperation(opts.servers, opts);
   try {
     requireBrokerFloor(nc);
     const jsm = await jetstreamManager(nc);
@@ -704,16 +702,10 @@ export async function recreateMembershipStore(opts: {
   space: string;
   provisionerCreds?: string;
   recreateCreds?: string;
+  tls?: boolean;
 }): Promise<MemoryBucketReconciled> {
-  await deleteLegacyMembershipStore({
-    servers: opts.servers,
-    space: opts.space,
-    creds: opts.recreateCreds,
-  });
-  const nc = await dialerFor(opts.servers)({
-    servers: opts.servers,
-    ...standaloneConnectOpts({ creds: opts.provisionerCreds, tls: false }),
-  });
+  await deleteLegacyMembershipStore({ ...opts, creds: opts.recreateCreds });
+  const nc = await connectOperation(opts.servers, { ...opts, creds: opts.provisionerCreds });
   try {
     requireBrokerFloor(nc);
     await ensureMembershipStore(await jetstreamManager(nc), new Kvm(nc), opts.space);
@@ -746,6 +738,7 @@ export async function reconcileSpaceMemoryBuckets(opts: {
   space: string;
   /** Privileged creds for an authed mesh; omit on an open mesh (a bare connection has the rights). */
   creds?: string;
+  tls?: boolean;
   /** Explicitly delete a legacy File-backed derived membership feed before recreating it in Memory. */
   recreateFileMembership?: RecreateFileMembership;
 }): Promise<SpaceMemoryReconciled[]> {
@@ -754,11 +747,12 @@ export async function reconcileSpaceMemoryBuckets(opts: {
     converted = await recreateMembershipStore({
       servers: opts.servers,
       space: opts.space,
+      tls: opts.tls,
       provisionerCreds: opts.creds,
       recreateCreds: opts.recreateFileMembership.creds,
     });
   }
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ creds: opts.creds, tls: false }) });
+  const nc = await connectOperation(opts.servers, opts);
   try {
     // SPEC §13.12: the control surface requires nats-server >= 2.12; this runs on every
     // fresh connection, including reconnects.
@@ -805,6 +799,7 @@ export async function reconcileSpaceTtls(opts: {
   servers: string;
   space: string;
   creds?: string;
+  tls?: boolean;
 }): Promise<SpaceMemoryReconciled[]> {
   return reconcileSpaceMemoryBuckets(opts);
 }
@@ -945,6 +940,7 @@ export async function setupSpaceStreams(opts: {
   pluginChannels?: boolean;
   /** Privileged creds for an authed mesh; omit on an open mesh (a bare connection has the rights). */
   creds?: string;
+  tls?: boolean;
   /** Explicit consent plus exact delete authority for legacy File-backed derived membership. */
   recreateFileMembership?: RecreateFileMembership;
 }): Promise<void> {
@@ -952,11 +948,12 @@ export async function setupSpaceStreams(opts: {
     await recreateMembershipStore({
       servers: opts.servers,
       space: opts.space,
+      tls: opts.tls,
       provisionerCreds: opts.creds,
       recreateCreds: opts.recreateFileMembership.creds,
     });
   }
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ creds: opts.creds, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }) });
+  const nc = await connectOperation(opts.servers, opts);
   try {
     // SPEC §13.12: the control surface requires nats-server >= 2.12; this runs on every
     // fresh connection, including reconnects.

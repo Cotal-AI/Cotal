@@ -148,7 +148,8 @@ and closes any resources created by that late completion.
 ### Auth handle
 
 `startAuthService` takes the same `HostedContextInputs`. The store must declare the assigned
-injected identity, and its data account must be the assigned account. The IdP pin and ledger live
+injected identity, and its data account must be the assigned account. Pass `tlsRequired: true`
+when the broker requires TLS but the address uses `nats://`. The IdP pin and ledger live
 under the explicit `stateDir`. The auth plane's instance identity holds its private serve seed, so it
 lives in the store under `authInstanceKey(space)`. A record an earlier release kept under `stateDir`
 moves into the store on the first start. If the store and file disagree on the instance id,

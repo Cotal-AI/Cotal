@@ -76,8 +76,8 @@ export function dnsListenerMismatch(server: string): CommandFailure {
 /** The broker's version, and whether `space`'s presence stream exists file-backed. Cotal creates
  *  it in memory (#1356), so only a bucket an older cotal created is file-backed; an absent one
  *  will be created in memory by `setupSpaceStreams`. */
-export async function brokerVersion(server: string, space: string, creds?: string, serverName?: string): Promise<BrokerFacts> {
-  const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({ creds, tls: false }) });
+export async function brokerVersion(server: string, space: string, creds?: string, serverName?: string, tls = false): Promise<BrokerFacts> {
+  const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({ creds, tls }) });
   try {
     if (serverName !== undefined && nc.info?.server_name !== serverName)
       throw dnsListenerMismatch(server);

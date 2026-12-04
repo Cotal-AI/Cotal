@@ -200,28 +200,38 @@ export function dialerFor(servers: string): typeof connect {
     tls: { servername: pin.name } as NonNullable<NonNullable<typeof opts>["tls"]>, reconnect: false, ignoreClusterUpdates: true });
   if (!wsServers(servers)) return ((opts?: Parameters<typeof connect>[0]) => connect(withDialedTlsHost(servers, opts))) as typeof connect;
   return ((opts: Parameters<typeof connect>[0]) => {
-    const { tls, ...rest } = (opts ?? {}) as Record<string, unknown>;
-    const targets = Array.isArray(rest.servers) ? rest.servers : String(rest.servers ?? servers).split(",");
-    if (tls && targets.some((target) => !/^wss:\/\//i.test(String(target).trim())))
-      return Promise.reject(new Error("TLS-required WebSocket connections must use wss:// for every server"));
-    return (wsconnect as unknown as typeof connect)({ ...rest, wsFactory: dialWebSocket } as Parameters<typeof connect>[0]);
+    const { tls, ...rest } = opts ?? {};
+    const targets = (Array.isArray(rest.servers) ? rest.servers : (rest.servers ?? servers).split(",")).map((url) => url.trim());
+    const tlsRequired = Boolean(tls) || isSecureWebSocket(servers.trim());
+    if (tlsRequired && targets.some((target) => !isSecureWebSocket(target))) return rejectPlainWebSocket();
+    return (wsconnect as unknown as typeof connect)({ ...rest, ...(tlsRequired ? { servers: targets } : {}), wsFactory: tlsRequired ? dialSecureWebSocket : dialWebSocket } as Parameters<typeof connect>[0]);
   }) as typeof connect;
+}
+
+const isSecureWebSocket = (url: string): boolean => /^wss:\/\//i.test(url);
+const rejectPlainWebSocket = () => Promise.reject(new Error("TLS-required WebSocket connections must use wss:// for every server"));
+
+// Reconnect may learn new addresses from INFO. Check each socket, not only the initial list.
+function dialSecureWebSocket(url: string) {
+  return isSecureWebSocket(url) ? dialWebSocket(url) : rejectPlainWebSocket();
 }
 
 /** `opts` for a dial to `servers`, with the IP address it names as the host a TLS certificate must
  *  cover when the dial requires TLS: a `tls` block, or a `tls://` address. The TCP transport upgrades
  *  to TLS with no server name for an IP, and Node then checks the certificate against "localhost":
  *  a certificate for the dialed address alone is refused, and one naming localhost passes for any
- *  address. A dial that does not require TLS keeps its options, because a `tls` block refuses a
- *  plaintext broker, and so does a list of several servers, whose one host the options cannot name. */
+ *  address. A `tls` block refuses a plaintext broker. A multi-address dial keeps that block without
+ *  naming one host for all servers. */
 function withDialedTlsHost(servers: string, opts: Parameters<typeof connect>[0]): Parameters<typeof connect>[0] {
   const urls = servers.split(",").map((url) => url.trim()).filter(Boolean);
   const tls = opts?.tls;
-  if (urls.length !== 1 || tls === null || tls === undefined && !/^tls:\/\//i.test(urls[0]!)) return opts;
+  if (!tls && !/^tls:\/\//i.test(urls[0] ?? "")) return opts;
+  const required = { ...opts, tls: tls ?? {} };
+  if (urls.length !== 1) return { ...required, ...(urls.length > 1 && opts?.servers === servers ? { servers: urls } : {}) };
   let host: string;
-  try { ({ host } = hostPort(urls[0]!)); } catch { return opts; }
+  try { ({ host } = hostPort(urls[0]!)); } catch { return required; }
   // Node checks an upgraded socket's certificate against `host` when no server name is set.
-  return { ...opts, tls: { ...(isIP(host) ? { host } : {}), ...tls } as NonNullable<typeof tls> };
+  return { ...required, tls: { ...(isIP(host) ? { host } : {}), ...required.tls } as NonNullable<typeof tls> };
 }
 
 /** Parse a NATS server URL (`nats://host:port`, `host:port`, a bare host, or a comma list — the

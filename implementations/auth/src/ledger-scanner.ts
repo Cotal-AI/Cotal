@@ -166,13 +166,14 @@ export interface LedgerScannerCandidate {
  */
 export async function openAuthLedgerScannerCandidate(opts: {
   server: string;
+  tlsRequired?: boolean;
   space: string;
   dataAccount: ServiceKeys["dataAccount"];
   onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"];
   log: (line: string) => void;
 }): Promise<LedgerScannerCandidate> {
   const client: AuthorityClient = await openAuthorityClient({
-    server: opts.server, space: opts.space, dataAccount: opts.dataAccount, label: `cotal:auth-scan:${opts.space}`,
+    server: opts.server, tlsRequired: opts.tlsRequired, space: opts.space, dataAccount: opts.dataAccount, label: `cotal:auth-scan:${opts.space}`,
     onConnection: opts.onConnection,
     grants: (id) => authorityScannerGrants(opts.space, id), log: opts.log, planeCandidate: true,
   });

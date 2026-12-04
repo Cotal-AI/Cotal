@@ -18,6 +18,7 @@ export async function deregisterUserEndpoint(args: {
   granter: EndpointDeregisterGranter;
   space: string;
   server: string;
+  tlsRequired?: boolean;
   auth: SpaceAuth;
   observeGate(instanceId: string): Promise<EpGateState | null>;
   onConnection?: (nc: NatsConnection, label: string) => void;
@@ -37,7 +38,7 @@ export async function deregisterUserEndpoint(args: {
     const executorCreds = await mintCreds(args.auth, newIdentity(), "endpoint-serve-executor", {
       endpointServeExecutor: { endpoint, instanceId }, expiresInSeconds: 60,
     });
-    execNc = await dialerFor(args.server)({ servers: args.server, ...standaloneConnectOpts({ creds: executorCreds, tls: false }), maxReconnectAttempts: 0 });
+    execNc = await dialerFor(args.server)({ servers: args.server, ...standaloneConnectOpts({ creds: executorCreds, tls: args.tlsRequired === true }), maxReconnectAttempts: 0 });
     args.onConnection?.(execNc, `cotal:endpoint-deregister-executor:${space}`);
     // Bind the authorization read to the same spec revision the native executor must delete.
     const spec = await readSvcRecordLeader(await jetstreamManager(execNc), space, recordSpecKey(RECORD_KINDS.svc, [endpoint, instanceId]));
@@ -54,7 +55,7 @@ export async function deregisterUserEndpoint(args: {
       lifecycleUid: uid, expiresInSeconds: 60,
       endpointCapabilities: [{ endpoint, command: "describe", instanceId, instanceOnly: true, routes: [] }],
     });
-    probeNc = await dialerFor(args.server)({ servers: args.server, ...standaloneConnectOpts({ creds: probeCreds, tls: false }), maxReconnectAttempts: 0 });
+    probeNc = await dialerFor(args.server)({ servers: args.server, ...standaloneConnectOpts({ creds: probeCreds, tls: args.tlsRequired === true }), maxReconnectAttempts: 0 });
     args.onConnection?.(probeNc, `cotal:endpoint-deregister-probe:${space}`);
     const kvm = new Kvm(execNc);
     const kv = await kvm.open(recordsBucket(space)), authKv = await kvm.open(epAuthBucket(space));

@@ -144,6 +144,7 @@ async function release(clients: Map<string, AuthorityClient | "opening">, key: s
  */
 export function makeRetirementCleaners(opts: {
   server: string;
+  tlsRequired?: boolean;
   space: string;
   dataAccount: ServiceKeys["dataAccount"];
   onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"];
@@ -170,6 +171,7 @@ export function makeRetirementCleaners(opts: {
     return acquire(clients, principal, what, () => openAuthorityClient({
       onConnection: opts.onConnection,
       server: opts.server,
+      tlsRequired: opts.tlsRequired,
       space: opts.space,
       dataAccount: opts.dataAccount,
       label: `cotal:ep-${label}:${opts.space}:${args.opId}`,

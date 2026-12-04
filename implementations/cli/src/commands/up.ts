@@ -1644,19 +1644,19 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           // a same-root caller holds the space's signing material either way.
           reconcileCreds = await mintCreds(spaceAuth, newIdentity(), "provisioner");
         }
-        const v = await brokerVersion(server, held.space, reconcileCreds);
+        const v = await brokerVersion(server, held.space, reconcileCreds, undefined, wantTls);
         if (belowPresenceSafeBroker(v.version) && v.presenceFileBacked)
           console.error(
             c.yellow(
               `! nats-server ${v.version} is below 2.14.5 and the presence bucket of "${held.space}" is file-backed: it can latch after a stall and close the mesh to new joins (#1356); put a nats-server 2.14.5 or newer on PATH (it wins over the bundled one)`,
             ),
           );
-        if (await fileMembershipStore(server, held.space, reconcileCreds)) throw membershipConversionRefusal(held.space, `${stopAdvice()}; then retry the original start from its original folder with \`--recreate-membership-store\``);
-        for (const r of await reconcileSpaceMemoryBuckets({ servers: server, space: held.space, creds: reconcileCreds }))
+        if (await fileMembershipStore(server, held.space, wantTls, reconcileCreds)) throw membershipConversionRefusal(held.space, `${stopAdvice()}; then retry the original start from its original folder with \`--recreate-membership-store\``);
+        for (const r of await reconcileSpaceMemoryBuckets({ servers: server, space: held.space, creds: reconcileCreds, tls: wantTls }))
           console.log(c.dim(r.recreated
             ? `  re-created ${r.stream}: it is Memory-backed and was lost when the broker restarted`
             : `  reconciled ${r.stream} TTL ${r.fromMs === 0 ? "none" : `${r.fromMs}ms`} -> ${r.toMs}ms`));
-        for (const stream of await reconcileArtifactIndexStores({ servers: server, space: held.space, creds: reconcileCreds }))
+        for (const stream of await reconcileArtifactIndexStores({ servers: server, space: held.space, creds: reconcileCreds, tls: wantTls }))
           console.log(c.dim(`  created ${stream}: the space predates the artifact index stores`));
         // The dashboard cred is minted on a refresh too: a space that predates it may never boot again.
         if (held.mode === "auth" && spaceAuth) await provisionWebCreds(spaceAuth, root, held.space);

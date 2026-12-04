@@ -217,12 +217,13 @@ export function drainCancellerGrants(space: string, completionSubject: string, c
  */
 export function makeDrainRepairers(opts: {
   server: string;
+  tlsRequired?: boolean;
   space: string;
   dataAccount: ServiceKeys["dataAccount"];
   onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"];
   log: (line: string) => void;
 }) {
-  const { server, space, dataAccount, log } = opts;
+  const { server, space, tlsRequired, dataAccount, log } = opts;
   const kvPrefix = `$KV.${recordsBucket(space)}`;
 
   const applyCommitFor = (opId: string): ApplyCommit => async (commitKey, valueBytes, baseRevision) => {
@@ -232,7 +233,7 @@ export function makeDrainRepairers(opts: {
     const subject = `${kvPrefix}.${commitKey}`;
     const client = await openAuthorityClient({
       onConnection: opts.onConnection,
-      server, space, dataAccount,
+      server, space, tlsRequired, dataAccount,
       label: `cotal:ep-apply:${space}:${commitKey}`,
       principal: { owner: INFRA_OWNER, actor: opActor("epapl", opId) },
       grants: (id) => drainApplierGrants(space, commitKey, id),
@@ -269,7 +270,7 @@ export function makeDrainRepairers(opts: {
       throw new EpEnvelopeError("permission-denied", `the pool repair for ${repair.subject} carries no item bytes; no reconciler credential mints (SPEC 13.6)`);
     const client = await openAuthorityClient({
       onConnection: opts.onConnection,
-      server, space, dataAccount,
+      server, space, tlsRequired, dataAccount,
       label: `cotal:ep-reenqueue:${space}`,
       principal: { owner: INFRA_OWNER, actor: opActor("eprec", opId) },
       grants: (id) => drainReconcilerGrants(space, repair.subject, id),
@@ -308,7 +309,7 @@ export function makeDrainRepairers(opts: {
       : effectCancelledFactOf(repair.acceptance, { opId, target }, Date.now());
     const client = await openAuthorityClient({
       onConnection: opts.onConnection,
-      server, space, dataAccount,
+      server, space, tlsRequired, dataAccount,
       label: `cotal:ep-cancel:${space}`,
       principal: { owner: INFRA_OWNER, actor: opActor("epcan", opId) },
       grants: (id) => drainCancellerGrants(space, repair.subject, id),

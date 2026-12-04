@@ -17,7 +17,7 @@ import {
   completeMaintenanceCut, cutController, identityRecord, markPreservedStopPublished, readLocalRecordSource,
   readMaintenanceJournal, readMaintenanceResumeDocument, readPreservationPrepareIntent, readServedContract, readServiceIdentity,
   readServiceStopReceipts, readServiceStopRequest, recordPreservationManagerCommit, releaseMaintenanceLock,
-  requestServiceObservation, resolveControlTarget, seatCheckpointDir, serviceMetadataDigest, stopReservationPath,
+  requestServiceObservation, resolveControlTarget, resolveNativeServiceTarget, seatCheckpointDir, serviceMetadataDigest, stopReservationPath,
   writeMaintenanceResumeDocument, writePreservationCommitIntent, writePreservationPrepareIntent,
   type ControllerMember, type ControllerStop, type JsonValue, type MaintenanceCutCommittedRecord, type MaintenanceLock,
   type NativeServiceIdentity, type NativeServiceStopRequest, type PreservedExitCapability, type PreservedStopAttempt, type ServiceAdapterPreservedStop,
@@ -96,7 +96,7 @@ async function provePreservedExitCapability(journal: StackJournal, manager: Memb
   if (!served || served.endpoint !== MANAGER_ENDPOINT) return unsupported("no served-contract binding");
   const statusRow = (served.document as { commands?: Array<{ name?: unknown; outputDigest?: unknown }> }).commands?.find((row) => row.name === "status");
   if (!statusRow || typeof statusRow.outputDigest !== "string") return unsupported("no status command in its served contract");
-  const tls = journal.server.startsWith("tls:");
+  const { tlsRequired: tls } = resolveNativeServiceTarget(journal.root, journal.space, journal.server);
   const target = journal.mode === "open" ? undefined : await resolveControlTarget({ space: journal.space, server: journal.server }, "control-caller-privileged", value.instanceId, { endpoint: MANAGER_ENDPOINT, onRefusal: "throw" });
   const auth = target?.auth;
   if (target && (target.space !== journal.space || target.server !== journal.server || !auth?.epCaller)) refuse("CONFLICT", "the manager caller did not resolve to this stack's space and broker", { space: journal.space });

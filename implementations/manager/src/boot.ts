@@ -194,7 +194,7 @@ export class ManagerBoot {
         }
         const localInstanceId = local.instanceId;
         this.claimExecutionRecord(localInstanceId);
-        const nc = await this.dial({ ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "provisioner"), tls: false }), maxReconnectAttempts: 0 });
+        const nc = await this.dial({ ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "provisioner"), tls: this.config.tlsRequired }), maxReconnectAttempts: 0 });
         try {
           const kvm = new Kvm(nc);
           await ensureAuthorityStores(await jetstreamManager(nc), kvm, this.config.space);
@@ -331,6 +331,7 @@ export class ManagerBoot {
     this.ep = new CotalEndpoint({
       space: this.config.space,
       servers: this.config.servers,
+      tls: this.config.tlsRequired,
       channels: [],
       creds,
       // The supervisor registers on the roster, and an authed presence-registering endpoint is
@@ -519,6 +520,7 @@ export class ManagerBoot {
       this.runHosting = new RunHosting({
         space: this.config.space,
         servers: this.config.servers,
+        tlsRequired: this.config.tlsRequired,
         endpoint: MANAGER_ENDPOINT,
         instanceId: this.managerInstanceId,
         holder: { id: this.remoteAuthority.identities.supervisor.id, lifecycleUid: this.config.managerLifecycleUid },
@@ -539,6 +541,7 @@ export class ManagerBoot {
       this.runHosting = new RunHosting({
         space: this.config.space,
         servers: this.config.servers,
+        tlsRequired: this.config.tlsRequired,
         endpoint: MANAGER_ENDPOINT,
         instanceId: this.managerInstanceId,
         holder: { id: this.ep.ref().id, lifecycleUid: this.config.managerLifecycleUid },
@@ -592,8 +595,8 @@ export class ManagerBoot {
     try {
       report = await reconcileEndpointGate({
         kv: authKv, space: this.config.space, endpoint: MANAGER_ENDPOINT, instanceId,
-        probeHolder: makeManagerHolderLivenessProbe({ space: this.config.space, servers, auth, log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
-        evictHolders: makeManagerEndpointHolderEvictor({ space: this.config.space, servers, auth, log }),
+        probeHolder: makeManagerHolderLivenessProbe({ space: this.config.space, servers, auth, tlsRequired: this.config.tlsRequired, log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
+        evictHolders: makeManagerEndpointHolderEvictor({ space: this.config.space, servers, auth, tlsRequired: this.config.tlsRequired, log }),
         log,
         recordsKv,
       });

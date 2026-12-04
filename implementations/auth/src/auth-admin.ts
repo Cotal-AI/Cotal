@@ -153,6 +153,7 @@ export interface AuthAdminListener {
  */
 export async function openAuthAdminListener(opts: {
   server: string;
+  tlsRequired?: boolean;
   space: string;
   dataAccount: ServiceKeys["dataAccount"];
   reg: LifecycleRegistry;
@@ -177,7 +178,7 @@ export async function openAuthAdminListener(opts: {
   // caller-suffix positions (`ep.reply.*.*.*.<cO>.<cA>.<cUid>.*`), so they never need to learn it.
   const responder = { instanceId: opts.instanceId, epoch: opts.epoch };
   const client: AuthorityClient = await openAuthorityClient({
-    server: opts.server, space, dataAccount: opts.dataAccount,
+    server: opts.server, tlsRequired: opts.tlsRequired, space, dataAccount: opts.dataAccount,
     label: `cotal:auth-admin:${space}`,
     onConnection: opts.onConnection,
     grants: (id) => authAdminListenerGrants(space, id, responder),

@@ -15,6 +15,7 @@ import type { OpenAuthAuthorityPlaneOptions } from "./service.js";
  *  or parameter bound once before the plane's operations are built, never reassigned. */
 export interface ManagedAgentDeps {
   server: OpenAuthAuthorityPlaneOptions["server"];
+  tlsRequired: boolean;
   space: OpenAuthAuthorityPlaneOptions["space"];
   dataAccount: OpenAuthAuthorityPlaneOptions["dataAccount"];
   observeLegacyManagerGate: ReturnType<typeof managerGateReads>["observeLegacyManagerGate"];
@@ -33,7 +34,7 @@ export interface ManagedAgentDeps {
 /** The plane's managed-agent operations (retained validation, enrollment and its verification,
  *  prepare-retirement verification and the runtime check), over the closure's deps. */
 export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorityPlane, "validateRetainedAgent" | "verifyManagedAgentEnrollment" | "verifyManagedAgentPrepareRetirement" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "verifyManagedAgentRuntime"> {
-  const { server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, resolvePluginChannelState } = deps;
+  const { server, tlsRequired, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, resolvePluginChannelState } = deps;
   return {
     validateRetainedAgent: async (holder) => {
       refuseIfFenced();
@@ -155,6 +156,7 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
           const provisioner = new CotalEndpoint({
             space,
             servers: server,
+            tls: tlsRequired,
             onConnection: (nc) => onConnection?.(nc, `cotal:provisioner:${space}`),
             channels: [],
             creds: await mintCreds(issuerAuth(), identity, "provisioner"),

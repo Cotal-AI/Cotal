@@ -58,8 +58,8 @@ export function membershipConversionRefusal(space: string, remedy = "stop the st
   });
 }
 
-export async function fileMembershipStore(server: string, space: string, creds?: string, stockOnly = false): Promise<boolean> {
-  const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({ creds, tls: false }) });
+export async function fileMembershipStore(server: string, space: string, tls: boolean, creds?: string, stockOnly = false): Promise<boolean> {
+  const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({ creds, tls }) });
   try {
     requireBrokerFloor(nc);
     const { config } = await (await jetstreamManager(nc)).streams.info(`KV_${membershipStoreDefinition(space).bucket}`);
@@ -78,14 +78,15 @@ export async function fileMembershipStore(server: string, space: string, creds?:
 export async function postStart(
   server: string,
   space: string,
+  tls: boolean,
   setup?: { creds: string },
   seedFile?: ChannelRegistryFile,
   recreateIssuedStores?: string,
   recreateMembershipStore?: boolean,
   freshOwnedLocalBroker = false,
 ): Promise<void> {
-  if (recreateIssuedStores !== undefined) await recreateIssuedStoresBeforeSetup(server, space, setup !== undefined, recreateIssuedStores);
-  const legacyMembership = await fileMembershipStore(server, space, setup?.creds, recreateMembershipStore !== true);
+  if (recreateIssuedStores !== undefined) await recreateIssuedStoresBeforeSetup(server, space, tls, setup !== undefined, recreateIssuedStores);
+  const legacyMembership = await fileMembershipStore(server, space, tls, setup?.creds, recreateMembershipStore !== true);
   if (legacyMembership) {
     const running = serviceInstances(space).filter((row) => row.record.value.definition !== STACK_DEFINITION.broker).some((row) => !["gone", "previous-boot", "foreign-pid"].includes(observeServiceProcess(row.record.value)));
     if ((!freshOwnedLocalBroker && !recreateMembershipStore) || running) throw membershipConversionRefusal(space);
@@ -101,6 +102,7 @@ export async function postStart(
     await setupSpaceStreams({
       servers: server,
       space,
+      tls,
       creds: setup?.creds,
       ...(convertMembership ? { recreateFileMembership: { creds: recreateCreds } } : {}),
     });
@@ -113,7 +115,7 @@ export async function postStart(
   if (convertMembership) console.error(`Converted ${membershipStoreDefinition(space).bucket} from File to Memory; broker-sourced membership rebuilds on startup.`);
   try {
     if (seedFile) {
-      await seedChannelRegistry({ servers: server, space, creds: setup?.creds, file: seedFile });
+      await seedChannelRegistry({ servers: server, space, tls, creds: setup?.creds, file: seedFile });
     }
     // SPEC §4: `defaults.deliveryClass` MUST be written at space creation so the effective default is
     // discoverable on the wire, never inferred from the `?? "durable"` resolution fallback. Auth mode
@@ -123,6 +125,7 @@ export async function postStart(
     await ensureDefaultDeliveryClass({
       servers: server,
       space,
+      tls,
       creds: setup?.creds,
       deliveryClass: setup ? "durable" : "live",
     });
@@ -137,7 +140,7 @@ export async function postStart(
  *  retention, so the stream setup that follows creates them in the current shape. It runs the core
  *  step an embedder runs, on a one-shot `issued-store-recreate` credential minted from the root's
  *  trust; an open space uses its bare connection, as stream setup does. */
-async function recreateIssuedStoresBeforeSetup(server: string, space: string, authenticated: boolean, backupDir: string): Promise<void> {
+async function recreateIssuedStoresBeforeSetup(server: string, space: string, tls: boolean, authenticated: boolean, backupDir: string): Promise<void> {
   let creds: string | undefined;
   let inboxPrefix = "_INBOX";
   if (authenticated) {
@@ -147,7 +150,7 @@ async function recreateIssuedStoresBeforeSetup(server: string, space: string, au
     creds = await mintCreds(auth, identity, "issued-store-recreate");
     inboxPrefix = `_INBOX_${identity.id}`;
   }
-  const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({ creds, tls: false }), inboxPrefix });
+  const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({ creds, tls }), inboxPrefix });
   let removed;
   try {
     removed = await removeIssuedStoresBeforeRetention(nc, { space, backupDir, inboxPrefix });
@@ -168,8 +171,8 @@ async function recreateIssuedStoresBeforeSetup(server: string, space: string, au
  *  same `ttlBuckets` list `setupSpaceStreams` creates them from, before any daemon opens them.
  *  Only an ordinary resume that just started this listener may opt into replacing a File feed.
  *  An explicit seed on an ordinary resume patches the preserved channel registry. */
-export async function recreateMemoryBuckets(server: string, space: string, setup?: { creds: string }, ownedResume?: { convertMembership: boolean }, seed?: ChannelRegistryFile): Promise<void> {
-  const legacy = await fileMembershipStore(server, space, setup?.creds);
+export async function recreateMemoryBuckets(server: string, space: string, tls: boolean, setup?: { creds: string }, ownedResume?: { convertMembership: boolean }, seed?: ChannelRegistryFile): Promise<void> {
+  const legacy = await fileMembershipStore(server, space, tls, setup?.creds);
   if (legacy) {
     if (!ownedResume?.convertMembership) throw membershipConversionRefusal(space, ownedResume && "retry this preserved resume with `cotal up --recreate-membership-store`");
     const running = serviceInstances(space).filter((row) => row.record.value.definition !== STACK_DEFINITION.broker).some((row) => !["gone", "previous-boot", "foreign-pid"].includes(observeServiceProcess(row.record.value)));
@@ -178,7 +181,7 @@ export async function recreateMemoryBuckets(server: string, space: string, setup
       const auth = setup && await getSpaceAuth(workspaceSecretStore(cotalRoot()), space);
       if (setup && !auth) throw new Error(`space "${space}" has no trust material under ${authDir(cotalRoot())}`);
       await recreateMembershipStore({
-        servers: server, space, provisionerCreds: setup?.creds,
+        servers: server, space, tls, provisionerCreds: setup?.creds,
         recreateCreds: auth ? await mintCreds(auth, newIdentity(), "membership-store-recreate") : undefined,
       });
     } catch (error) {
@@ -188,7 +191,7 @@ export async function recreateMemoryBuckets(server: string, space: string, setup
     }
     console.error(`Converted ${membershipStoreDefinition(space).bucket} from File to Memory; broker-sourced membership rebuilds on startup.`);
   }
-  const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({ creds: setup?.creds, tls: false }) });
+  const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({ creds: setup?.creds, tls }) });
   try {
     requireBrokerFloor(nc);
     const kvm = new Kvm(nc);
@@ -201,32 +204,32 @@ export async function recreateMemoryBuckets(server: string, space: string, setup
   } finally {
     await drainAndClose(nc);
   }
-  if (seed) await seedChannelRegistry({ servers: server, space, creds: setup?.creds, file: seed });
+  if (seed) await seedChannelRegistry({ servers: server, space, tls, creds: setup?.creds, file: seed });
 }
 
 /** An adopted listener may have been bound by an `up` that stopped before {@link recreateMemoryBuckets},
  *  so the memory buckets the daemons open can be missing on it. An existing bucket is left as it is. */
-export async function recreateAdoptedMemoryBuckets(root: string, space: string, server: string, mode: "open" | "auth" | "user", channels?: string): Promise<void> {
+export async function recreateAdoptedMemoryBuckets(root: string, space: string, server: string, tls: boolean, mode: "open" | "auth" | "user", channels?: string): Promise<void> {
   const seed = channels ? loadChannelsFile(root, channels, false) : undefined;
-  if (mode === "open") return recreateMemoryBuckets(server, space, undefined, undefined, seed);
+  if (mode === "open") return recreateMemoryBuckets(server, space, tls, undefined, undefined, seed);
   const auth = await getSpaceAuth(workspaceSecretStore(root), space);
   if (!auth) throw new Error(`space "${space}" has no trust material under ${authDir(root)}; cannot recreate its memory buckets on the adopted listener`);
-  await recreateMemoryBuckets(server, space, { creds: await mintCreds(auth, newIdentity(), "provisioner") }, undefined, seed);
+  await recreateMemoryBuckets(server, space, tls, { creds: await mintCreds(auth, newIdentity(), "provisioner") }, undefined, seed);
 }
 
 /** `cotal space delete` removes a space's streams from a broker that keeps running. When a stack
  *  reuses that broker and every canonical stream of the space is gone, create them again, empty, as
  *  a broker start does, and return true. A broker that still holds any of them is left as it is. */
-export async function recreateDeletedStreams(opts: { root: string; space: string; server: string; mode: "open" | "auth" | "user"; readSeed: () => ChannelRegistryFile | undefined }): Promise<boolean> {
+export async function recreateDeletedStreams(opts: { root: string; space: string; server: string; tls: boolean; mode: "open" | "auth" | "user"; readSeed: () => ChannelRegistryFile | undefined }): Promise<boolean> {
   let setup: { creds: string } | undefined;
   if (opts.mode !== "open") {
     const auth = await getSpaceAuth(workspaceSecretStore(opts.root), opts.space);
     if (!auth) throw new Error(`space "${opts.space}" has no trust material under ${authDir(opts.root)}; cannot read its streams on the running broker`);
     setup = { creds: await mintCreds(auth, newIdentity(), "provisioner") };
   }
-  if (await fileMembershipStore(opts.server, opts.space, setup?.creds)) throw membershipConversionRefusal(opts.space);
+  if (await fileMembershipStore(opts.server, opts.space, opts.tls, setup?.creds)) throw membershipConversionRefusal(opts.space);
   if (opts.mode === "user") return false; // User-auth running stacks retain their existing stream lifecycle.
-  const nc = await dialerFor(opts.server)({ servers: opts.server, ...standaloneConnectOpts({ creds: setup?.creds, tls: false }) });
+  const nc = await dialerFor(opts.server)({ servers: opts.server, ...standaloneConnectOpts({ creds: setup?.creds, tls: opts.tls }) });
   let held = false;
   try {
     requireBrokerFloor(nc);
@@ -244,6 +247,6 @@ export async function recreateDeletedStreams(opts: { root: string; space: string
     await drainAndClose(nc);
   }
   if (held) return false;
-  await postStart(opts.server, opts.space, setup, opts.readSeed());
+  await postStart(opts.server, opts.space, opts.tls, setup, opts.readSeed());
   return true;
 }

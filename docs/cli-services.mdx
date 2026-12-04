@@ -513,10 +513,9 @@ and restarts; a missing or inconclusive authority refuses without clearing the g
 [the registry lifecycle](embedding-daemons.mdx#endpoint-registry).
 
 The preset supports a prepared local user-auth root and its registered plain loopback NATS
-broker only. The native authority path does not yet carry a required TLS policy through every
-connection. TLS-required and remote broker targets refuse before authority startup rather than
-weakening that requirement. The preset declares foreground control through the shared
-terminal-bound lifetime; OS-service installation remains unsupported.
+broker only. TLS-required and remote broker targets refuse before authority startup. The preset
+declares foreground control through the shared terminal-bound lifetime; OS-service installation
+remains unsupported.
 
 The real child exclusively claims the existing native per-space PID slot and publishes its
 creation pin privately before opening authority planes. Any existing slot, including a dead or
@@ -564,6 +563,7 @@ endpoint the public bundle advertises, as on [`up`](cli-startup.mdx#up). `--auth
 broker config renders, which `cotal up` passes from `--auth-timeout`.
 `cotal up --user-auth` starts and supervises the service for you, so you run it directly only to
 recover one by hand.
+The legacy daemon entry and its callout-only lanes honor the TLS policy of a matching mesh registration.
 `--callout-only` runs a callout replica beside the full service: it answers connects alongside it
 and serves no HTTP, so it refuses `--port`, the public-face flags and `--service-endpoints`. It
 refuses to start in a space that admits service endpoints: one whose full service has ever run with

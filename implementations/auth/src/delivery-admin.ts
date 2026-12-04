@@ -21,7 +21,7 @@ const DELIVERY_ADMIN_CRED_TTL_SECONDS = 60;
 /** Run `work` on a short-lived, non-participating endpoint holding one `profile` credential minted
  *  from the data account's signing seed. A failed stop never replaces the outcome. */
 export async function withDeliveryAdminEndpoint<T>(
-  opts: { space: string; server: string; dataAccount: ServiceKeys["dataAccount"]; onConnection?: AuthorityClientOpts["onConnection"] },
+  opts: Pick<AuthorityClientOpts, "server" | "space" | "tlsRequired" | "onConnection"> & { dataAccount: ServiceKeys["dataAccount"] },
   profile: "supervisor" | "endpoint-evictor",
   name: string,
   work: (ep: CotalEndpoint) => Promise<T>,
@@ -33,6 +33,7 @@ export async function withDeliveryAdminEndpoint<T>(
       onConnection: (nc) => opts.onConnection?.(nc, `cotal:${name}:${opts.space}`),
       space: opts.space,
       servers: opts.server,
+      tls: opts.tlsRequired,
       creds: await mintCreds(dataAccountAuth(opts.space, opts.dataAccount), id, profile, { expiresInSeconds: DELIVERY_ADMIN_CRED_TTL_SECONDS }),
       card: { id: id.id, name, kind: "endpoint" },
       channels: [],

@@ -519,6 +519,7 @@ export class Retirement {
       deprovisionAgent({
         servers: this.config.servers ?? DEFAULT_SERVER,
         space: this.config.space,
+        tls: this.config.tlsRequired,
         targetId: a.id,
         lifecycleUid: a.lifecycleUid,
         memberChannels: [...memberChannels],

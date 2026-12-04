@@ -41,9 +41,8 @@ export async function connectOperation(
   options?: Parameters<ReturnType<typeof dialerFor>>[0],
 ) {
   const tls = target.tls === true;
-  const addresses = tls ? servers.split(",").map((address) => address.trim()) : [servers];
   try {
-    return await dialerFor(servers)({ ...options, servers: addresses.length > 1 ? addresses : servers, ...standaloneConnectOpts({ ...target, tls }) });
+    return await dialerFor(servers)({ ...options, servers, ...standaloneConnectOpts({ ...target, tls }) });
   } catch (error) {
     if (tls && error instanceof ConnectionError && error.message === "server does not support 'tls'") {
       const mesh = target.space === undefined ? "The selected mesh" : `Mesh ${JSON.stringify(oneLine(target.space))}`;

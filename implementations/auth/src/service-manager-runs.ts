@@ -25,6 +25,7 @@ import type { OpenAuthAuthorityPlaneOptions } from "./service.js";
  *  or parameter bound once before the plane's operations are built, never reassigned. */
 export interface ManagerRunDeps {
   server: OpenAuthAuthorityPlaneOptions["server"];
+  tlsRequired: boolean;
   space: OpenAuthAuthorityPlaneOptions["space"];
   dataAccount: OpenAuthAuthorityPlaneOptions["dataAccount"];
   cancelObservations: RunCancelObservations;
@@ -48,7 +49,7 @@ export interface ManagerRunDeps {
 /** The plane's manager run operations (goal-index scan, admin and participation authorization, run
  *  submit, admit, cancel and revoke, and run-attempt issuance), over the closure's deps. */
 export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPlane, "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerParticipation" | "submitManagerRun" | "admitManagerRun" | "cancelManagerRun" | "revokeManagerRun" | "issueManagerRunAttempt"> {
-  const { server, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection } = deps;
+  const { server, tlsRequired, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection } = deps;
   return {
     scanManagerGoalIndex: async (holder) => {
       refuseIfFenced();
@@ -84,7 +85,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
       refuseIfFenced();
       const { owner } = holder;
       requireManagerAuthorityHolder(holder, String((request as { instanceId?: unknown })?.instanceId), 'keyed run submission needs scope "supervise"');
-      return withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, session => handleRemoteRunSubmission({
+      return withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: tlsRequired }, session => handleRemoteRunSubmission({
         request, owner, space, accountPublicKey: dataAccount.pub, proofSecret: dataAccount.signingSeed, endpoint: "manager",
         observeManagerGate: observeLegacyManagerGate, issued: session.store, sourceIsLive: composedSourceIsLive(session),
         takeObserved: takeObservedRunRequest,
@@ -96,7 +97,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
         },
         withStore: async (runId, submission, work) => {
           const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({
-            creds: await mintCreds(issuerAuth(), newIdentity(), "run-admitter", { runAdmitter: { endpoint: "manager", runId, submission }, expiresInSeconds: 60 }), tls: false,
+            creds: await mintCreds(issuerAuth(), newIdentity(), "run-admitter", { runAdmitter: { endpoint: "manager", runId, submission }, expiresInSeconds: 60 }), tls: tlsRequired,
           }), maxReconnectAttempts: 0 });
           onConnection?.(nc, `cotal:keyed-admitter:${space}`);
           try { return await work(await new Kvm(nc).open(admissionBucket(space)), await jetstreamManager(nc)); }
@@ -111,12 +112,12 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
       const parsed = parseRemoteRunAdmissionRequest(request);
       await observeLegacyManagerGate(parsed.instanceId);
       const runId = parsed.run.runId;
-      return withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, async (session) => {
+      return withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: tlsRequired }, async (session) => {
         const admitterNc = await dialerFor(server)({
           servers: server,
           ...standaloneConnectOpts({
             creds: await mintCreds(issuerAuth(), newIdentity(), "run-admitter", { runAdmitter: { endpoint: "manager", runId }, expiresInSeconds: 60 }),
-            tls: false,
+            tls: tlsRequired,
           }),
           maxReconnectAttempts: 0,
         });
@@ -140,7 +141,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
       refuseIfFenced();
       const req = parseRemoteRunCancelRequest(request);
       requireManagerAuthorityHolder(holder, req.instanceId, 'manager run cancellation needs scope "supervise"');
-      return withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, session => handleRemoteRunCancel({
+      return withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: tlsRequired }, session => handleRemoteRunCancel({
         request: req, owner: holder.owner, space, endpoint: "manager", accountPublicKey: dataAccount.pub,
         proofSecret: dataAccount.signingSeed, observeManagerGate: observeLegacyManagerGate,
         observations: cancelObservations, flush: () => remoteIssuer.nc.flush(), assertServing: refuseIfFenced,
@@ -161,7 +162,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
         readRevocation: runId => readRunRevocation(recordsJsm, space, "manager", runId),
         withStore: async (runId, work) => {
           const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({
-            creds: await mintCreds(issuerAuth(), newIdentity(), "run-admitter", { runAdmitter: { endpoint: "manager", runId }, expiresInSeconds: 60 }), tls: false,
+            creds: await mintCreds(issuerAuth(), newIdentity(), "run-admitter", { runAdmitter: { endpoint: "manager", runId }, expiresInSeconds: 60 }), tls: tlsRequired,
           }), maxReconnectAttempts: 0 });
           onConnection?.(nc, `cotal:run-cancel:${space}`);
           try { return await work(await new Kvm(nc).open(admissionBucket(space))); }
@@ -177,7 +178,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
         servers: server,
         ...standaloneConnectOpts({
           creds: await mintCreds(issuerAuth(), newIdentity(), "run-admitter", { runAdmitter: { endpoint: "manager", runId: req.revoke.runId }, expiresInSeconds: 60 }),
-          tls: false,
+          tls: tlsRequired,
         }),
         maxReconnectAttempts: 0,
       });
@@ -229,7 +230,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
             servers: server,
             ...standaloneConnectOpts({
               creds: await mintCreds(issuerAuth(), newIdentity(), "run-operator", { runOperator: { endpoint: "manager", takeoverId, runId }, expiresInSeconds: 60 }),
-              tls: false,
+              tls: tlsRequired,
             }),
             maxReconnectAttempts: 0,
           });
@@ -248,7 +249,7 @@ export function managerRunAuthority(deps: ManagerRunDeps): Pick<AuthAuthorityPla
       });
       // A served resume or answer resolves its caller's issuance, which needs one issuer window.
       const grant = req.attempt?.served !== undefined || req.operator?.served !== undefined
-        ? await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, (session) => authorize(session))
+        ? await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: tlsRequired }, (session) => authorize(session))
         : await authorize();
       if (grant.kind === "attempt") {
         const caller = runDriverCaller(grant.driver.runDriver.runId, owner);

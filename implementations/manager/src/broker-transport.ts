@@ -59,10 +59,10 @@ export class BrokerTransport {
    *  can be a `ws://`/`wss://` broker published through an HTTPS edge. The raw node transport
    *  refuses such a URL instead of dialing it, so the scheme picks the dialer here rather than at
    *  thirteen call sites. `dialerFor` also owns the websocket transport's options, which is why
-   *  callers below still pass their own auth options unchanged. */
+   *  callers still pass their own auth options. All of these dials keep the selected TLS policy. */
   dial(opts: Parameters<ReturnType<typeof dialerFor>>[0]): Promise<NatsConnection> {
     const servers = this.config.servers ?? DEFAULT_SERVER;
-    return dialerFor(servers)({ ...opts, servers });
+    return dialerFor(servers)({ ...opts, servers, tls: this.config.tlsRequired ? opts?.tls ?? {} : opts?.tls });
   }
 
   /** Initial NATS timeout is per dial, not per server list. Keep the aggregate deadline too, and
@@ -131,7 +131,7 @@ export class BrokerTransport {
     const creds = await mintCreds(this.auth, identity, "lifecycle-executor", {
       lifecycleExecutor: { owner: pin.owner, actor: pin.actor, lifecycleUid: pin.lifecycleUid, alias: pin.alias },
     });
-    const nc = await this.deps.dialViaManager({ ...standaloneConnectOpts({ creds, /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 });
+    const nc = await this.deps.dialViaManager({ ...standaloneConnectOpts({ creds, tls: this.config.tlsRequired }), maxReconnectAttempts: 0 });
     try {
       const kvm = new Kvm(nc);
       const recordsKv = await kvm.open(recordsBucket(this.config.space));
@@ -149,7 +149,7 @@ export class BrokerTransport {
   async withIssuer<T>(fn: (i: { store: IssuedStore; accepted: KV }) => Promise<T>): Promise<T> {
     if (!this.auth) throw new Error("withIssuer: no space auth (an open mesh issues nothing)");
     const creds = await mintCreds(this.auth, newIdentity(), "issuer");
-    const nc = await this.deps.dialViaManager({ ...standaloneConnectOpts({ creds, /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 });
+    const nc = await this.deps.dialViaManager({ ...standaloneConnectOpts({ creds, tls: this.config.tlsRequired }), maxReconnectAttempts: 0 });
     try {
       const kvm = new Kvm(nc);
       return await fn(await bindIssuedStores(kvm, await jetstreamManager(nc), this.config.space));
@@ -210,7 +210,7 @@ export class BrokerTransport {
         })
       : undefined);
     if (!creds) throw new Error("withEndpointServeExecutor: no scoped executor authority (an open mesh must use the bare path)");
-    const nc = await this.deps.dialViaManager({ ...standaloneConnectOpts({ creds, /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 });
+    const nc = await this.deps.dialViaManager({ ...standaloneConnectOpts({ creds, tls: this.config.tlsRequired }), maxReconnectAttempts: 0 });
     try {
       const kvm = new Kvm(nc);
       return await fn({ recordsKv: await kvm.open(recordsBucket(this.config.space)), authKv: await kvm.open(epAuthBucket(this.config.space)), nc });
@@ -248,7 +248,7 @@ export class BrokerTransport {
   async withProvisioner<T>(fn: (prov: CotalEndpoint) => Promise<T>): Promise<T> {
     if (!this.auth) throw new Error("withProvisioner: no space auth (an open mesh has no scoped creds)");
     // Onboarding runs several provisioning ops, so it keeps the provisioner profile's five-minute window.
-    return withScopedEndpoint({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth: this.auth }, "provisioner", "provisioner", fn, 5 * 60);
+    return withScopedEndpoint({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth: this.auth, tlsRequired: this.config.tlsRequired }, "provisioner", "provisioner", fn, 5 * 60);
   }
 
   /** A connection holding this instance's transfer reader grants (docs/design/resume-transfer.md
@@ -263,7 +263,7 @@ export class BrokerTransport {
       ? await issue(identity)
       : this.auth && await mintCreds(this.auth, identity, "transfer-reader", { transferReader: { instanceId: this.managerInstanceId } });
     const nc = await this.deps.dialViaManager(creds
-      ? { ...standaloneConnectOpts({ creds, /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 }
+      ? { ...standaloneConnectOpts({ creds, tls: this.config.tlsRequired }), maxReconnectAttempts: 0 }
       : { maxReconnectAttempts: 0 });
     try {
       return await fn(nc);

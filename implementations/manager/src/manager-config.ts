@@ -1,10 +1,23 @@
-import type { SecretStore } from "@cotal-ai/core";
-import { DEFAULT_MANAGER_MAX_AGENTS, MAX_MANAGER_MAX_AGENTS, validManagerMaxAgents, type SeatCap } from "@cotal-ai/workspace";
+import { DEFAULT_SERVER, type SecretStore } from "@cotal-ai/core";
+import { brokerUrlKey, DEFAULT_MANAGER_MAX_AGENTS, findMesh, MAX_MANAGER_MAX_AGENTS, tlsIntent, validManagerMaxAgents, type SeatCap } from "@cotal-ai/workspace";
 import type { ManagerOptions } from "./manager.js";
+
+export interface ManagerBrokerOptions {
+  servers?: string;
+  /** Require TLS even when the broker address uses nats://. */
+  tlsRequired?: boolean;
+}
 
 export function normalizeManagerMaxAgents(value = DEFAULT_MANAGER_MAX_AGENTS): number {
   if (validManagerMaxAgents(value)) return value;
   throw new Error(`maxAgents must be a whole number from 1 to ${MAX_MANAGER_MAX_AGENTS}`);
+}
+
+export function managerTlsRequired(opts: ManagerBrokerOptions & { space: string }): boolean {
+  const server = opts.servers ?? DEFAULT_SERVER;
+  if (tlsIntent(server, opts.tlsRequired === true)) return true;
+  const recorded = findMesh(opts.space);
+  return recorded?.tlsRequired === true && brokerUrlKey(recorded.server) === brokerUrlKey(server);
 }
 
 /** What the Manager knows about itself from construction: its identity, its operator settings and its
@@ -16,6 +29,7 @@ export function normalizeManagerMaxAgents(value = DEFAULT_MANAGER_MAX_AGENTS): n
 export interface ManagerConfig {
   readonly space: string;
   readonly servers: string | undefined;
+  readonly tlsRequired: boolean;
   /** The broker ws listener port (loopback) `cotal up` allocated, for the console session
    *  client's wsUrl. Undefined ⇒ no console session client (POST /session 503s). */
   readonly wsPort?: number;
