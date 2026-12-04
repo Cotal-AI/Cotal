@@ -66,10 +66,16 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
       || !Array.isArray(o.consent) || o.consent.length > REPAIR_CONSENTS.length || !o.consent.every(item => (REPAIR_CONSENTS as readonly unknown[]).includes(item))) throw new Error("invalid repair approval");
     return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])] };
   }
+  if (o.op === "agent-app-install") {
+    if (Object.keys(o).some(key => !["op", "name", "replace"].includes(key))) throw new Error("unknown operation or field");
+    if (typeof o.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(o.name)) throw new Error("invalid application name");
+    if (o.replace !== undefined && (o.replace !== true || o.name !== "codex")) throw new Error("invalid Codex replacement consent");
+    return { op: o.op, name: o.name, ...(o.replace === true ? { replace: true } : {}) };
+  }
   const simple = ["about", "command-line", "status", "status-watch", "install", "log", "service", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "service-connect", "service-disconnect", "service-status"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
-  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
+  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-sign-in" ? ["op", "name"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
   if (o.op === "update-release") {
     if (typeof o.version !== "string" || !/^\d+\.\d+\.\d+$/.test(o.version)) throw new Error("invalid release version");
@@ -93,7 +99,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (o.refresh !== undefined && typeof o.refresh !== "boolean") throw new Error("invalid refresh");
     return { op: "agent-apps", ...(o.refresh ? { refresh: true } : {}) };
   }
-  if (o.op === "agent-app-install" || o.op === "agent-app-sign-in") {
+  if (o.op === "agent-app-sign-in") {
     if (typeof o.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(o.name)) throw new Error("invalid application name");
     return { op: o.op, name: o.name };
   }

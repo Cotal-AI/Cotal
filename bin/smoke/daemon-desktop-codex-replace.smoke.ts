@@ -1,0 +1,71 @@
+/** The actual OpenAI installer writes the current Windows user's PATH. Run on a disposable runner. */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+assert.equal(process.platform, "win32");
+assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
+const root = mkdtempSync(join(tmpdir(), "cotal-codex-replace-"));
+const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:COTAL|CODEX)_/i.test(key)));
+Object.assign(env, {
+  HOME: join(root, "profile"), USERPROFILE: join(root, "profile"), COTAL_HOME: join(root, "cotal"),
+  XDG_CONFIG_HOME: join(root, "xdg"), APPDATA: join(root, "appdata"), LOCALAPPDATA: join(root, "localappdata"),
+  TEMP: join(root, "temp"), TMP: join(root, "temp"), CODEX_HOME: join(root, "codex"),
+  COTAL_TELEMETRY: "off", DO_NOT_TRACK: "1",
+});
+const bin = join(env.LOCALAPPDATA!, "Programs", "OpenAI", "Codex", "bin");
+const extra = join(bin, "unrelated.txt");
+
+interface Frame {
+  event: string;
+  line?: string;
+  ok?: boolean;
+  result?: { app?: { name: string; state: string; version?: string } };
+  error?: { message?: string; native?: { code: string; detail?: string } };
+}
+
+async function request(replace?: true): Promise<Frame[]> {
+  const child = spawn(process.execPath, [cli, "daemon", "desktop"], { env, windowsHide: true });
+  child.stdin.end(JSON.stringify({ op: "agent-app-install", name: "codex", ...(replace ? { replace } : {}) }) + "\n");
+  child.stderr.pipe(process.stderr);
+  let output = "";
+  for await (const chunk of child.stdout.setEncoding("utf8")) { output += chunk; process.stdout.write(chunk); }
+  const frames = output.trim().split("\n").map(line => JSON.parse(line) as Frame);
+  assert.equal(frames.at(-1)?.event, "result", output);
+  assert.match(frames[0]?.line ?? "", /^Downloading the Codex installer from chatgpt\.com$/);
+  return frames;
+}
+
+try {
+  for (const dir of [env.HOME!, env.COTAL_HOME!, env.XDG_CONFIG_HOME!, env.APPDATA!, env.TEMP!, bin]) mkdirSync(dir, { recursive: true });
+  // The installer identifies the older layout by its filenames; it does not run these files.
+  writeFileSync(join(bin, "codex.exe"), "old Codex fixture");
+  writeFileSync(join(bin, "rg.exe"), "old ripgrep fixture");
+  const blocked = (await request()).at(-1)!;
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.error?.native?.code, "CODEX_REPLACE_REQUIRED", JSON.stringify(blocked));
+  assert.match(blocked.error?.native?.detail ?? "", /Cannot replace older standalone install without confirmation:/);
+  assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "old Codex fixture");
+
+  writeFileSync(extra, "keep this file");
+  const refused = (await request(true)).at(-1)!;
+  assert.equal(refused.ok, false);
+  assert.equal(refused.error?.native?.code, "CODEX_REPLACE_FAILED", JSON.stringify(refused));
+  assert.match(refused.error?.native?.detail ?? "", /Refusing to replace non-empty directory/);
+  assert.equal(readFileSync(extra, "utf8"), "keep this file");
+  rmSync(extra);
+
+  const frames = await request(true);
+  assert.ok(frames.some(frame => frame.line === "Replacing the older Codex installation…"));
+  const done = frames.at(-1)!;
+  assert.equal(done.ok, true, JSON.stringify(done));
+  assert.equal(done.result?.app?.name, "codex");
+  assert.match(done.result?.app?.version ?? "", /^\d+\.\d+\.\d+/);
+  assert.ok(lstatSync(bin).isSymbolicLink(), "OpenAI's installer replaced the original folder with its junction");
+} finally {
+  rmSync(root, { force: true, recursive: true });
+}

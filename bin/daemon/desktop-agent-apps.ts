@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
 import { checkedHarnessInstall, cmdSpawnSpec, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, resolveOnPath } from "@cotal-ai/workspace";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
+import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex } from "./desktop-codex-replace.js";
 
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
 
@@ -234,7 +235,7 @@ export function serviceAgentAppBinDirs(os: "darwin" | "linux", home = userHome()
  *  that checks the PATH it runs with does not stop to ask about it with no terminal. One that reads
  *  the stored user PATH (Codex on Windows) still adds its folder there itself.
  *  curl and the shell are still found on the account's own PATH. */
-async function runInstaller(installer: HarnessInstaller, path: string, emit?: Emit): Promise<Ran> {
+async function runInstaller(installer: HarnessInstaller, path: string, emit?: Emit, replacement?: Emit): Promise<Ran> {
   const env = { ...process.env, PATH: path, ...installer.env };
   const dir = folder(installer.binDir);
   const installerEnv = { ...env, PATH: process.platform === "win32" ? `${path.replace(/;+$/, "")};${dir}` : `${dir}:${path}` };
@@ -245,6 +246,10 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
     const powershell = win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     // A script that stops by throwing leaves its own sentence as the last line, not a PowerShell error record.
     const command = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { irm '${installer.script}' | iex } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+    if (replacement) {
+      const replaceEnv = { ...installerEnv, CODEX_NON_INTERACTIVE: "0", CODEX_INSTALL_DIR: dir, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" };
+      return await replaceStandaloneCodex(powershell, command, dir, replaceEnv, timeoutMs, replacement, shownLine);
+    }
     return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: installerEnv, timeoutMs, ...(emit ? { emit } : {}) });
   }
   const curl = resolveOnPath("curl", env);
@@ -322,21 +327,27 @@ async function addToAccountPath(dir: string): Promise<string> {
 }
 
 /** Install one application with its maker's installer, then make sure this account's PATH finds it. */
-async function installAgentApp(app: Declared, download: Emit, emit?: Emit) {
+async function installAgentApp(app: Declared, download: Emit, emit?: Emit, replace?: true) {
   const { name } = app;
   const installer = system ? app.install?.installers[system] : undefined;
   if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no installer for this operating system`);
+  const canReplace = system === "win32" && name === "codex" && app.pkg === OFFICIAL_CONNECTORS.codex
+    && installer.script === codexWindowsInstaller && installer.binDir === "%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin";
+  if (replace && !canReplace) throw codexReplacementFailure("Use OpenAI’s Codex installer; this installation of Cotal cannot replace the older Codex.");
   const before = await accountPath();
   const missingNeeds = installer.needs?.filter(command => !resolveOnPath(command, { ...process.env, PATH: before })) ?? [];
   if (missingNeeds.length) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the ${app.install.title} installer needs ${missingNeeds.join(" and ")} on PATH`, { native: { code: "INSTALLER_NEEDS", detail: missingNeeds.join(",") } });
   // Name what is downloaded: Hermes runs through uv, so its installer is uv's.
   const installs = app.requires.every(command => command === app.name) ? app.install.title : new Intl.ListFormat("en", { type: "conjunction" }).format(app.requires);
   download(shownLine(`Downloading the ${installs} installer from ${new URL(installer.script).host}`));
-  const ran = await runInstaller(installer, before, emit);
+  const ran = await runInstaller(installer, before, replace ? undefined : emit, replace ? download : undefined);
   if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer did not finish within 15 minutes and was stopped`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
   // On Windows the last line is the reason the script gave; elsewhere the output is in Details.
   const reason = process.platform === "win32" && ran.tail.length ? `: ${ran.tail.at(-1)}` : "";
-  if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
+  if (ran.code !== 0) {
+    const code = canReplace && ran.tail.at(-1)?.startsWith(codexReplaceBlocked) ? "CODEX_REPLACE_REQUIRED" : "INSTALLER_FAILED";
+    throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code, detail: ran.tail.join("\n") } });
+  }
   let path = await accountPath();
   let pathAdded: string | undefined;
   const unresolved = () => app.requires.filter(command => !resolveOnPath(command, { ...process.env, PATH: path }));
@@ -367,7 +378,7 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean): Promi
 
 export type AgentAppRequest =
   | { readonly op: "agent-apps"; readonly refresh?: boolean }
-  | { readonly op: "agent-app-install"; readonly name: string }
+  | { readonly op: "agent-app-install"; readonly name: string; readonly replace?: true }
   | { readonly op: "agent-app-sign-in"; readonly name: string };
 export type AppManagement = "service" | "local" | "other-copy" | "checking" | "foreground" | "unrecorded-service" | "no-user-services" | "version-conflict" | "older-service";
 type ServiceRefresh = { readonly state: "refreshed" } | { readonly state: "pending"; readonly reason: "agents-running" | "unconfirmed" };
@@ -430,7 +441,7 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
   }
   if (req.op === "agent-app-sign-in") return { app: await signInAgentApp(req.name, progress, management === "service") };
   try {
-    return await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined);
+    return await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined, req.replace);
   } catch (error) {
     if (management === "local") throw error;
     throw new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");

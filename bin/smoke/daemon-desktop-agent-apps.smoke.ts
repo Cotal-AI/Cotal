@@ -18,6 +18,7 @@ import { daemonPaths } from "../daemon/endpoint.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
 import { withAppMutation } from "../daemon/agent-app-admission.js";
 import { daemonAppApproval } from "../daemon/desktop-agent-apps.js";
+import { codexReplacementConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
 
 if (process.platform === "win32") skipSuite("daemon-desktop-agent-apps: the recording curl and login-shell PATH are POSIX; Windows runs the real installers in the setup proof");
@@ -378,6 +379,17 @@ try {
 }
 
 async function standardCells() {
+  const replies: string[] = [], stages: string[] = [];
+  const replacement = codexReplacementConsole(value => replies.push(value), value => stages.push(value));
+  replacement.push("Uninstall the existing npm-managed Codex now? [y/N]: ");
+  replacement.push("Replace it with the current Codex");
+  check(!replacement.confirmed && replies.join("") === "n\r", "replacement waits for the full prompt and declines an unrelated uninstall");
+  replacement.push(" setup now? \x1b[0m[y/N]: ");
+  replacement.push("Replace it with the current Codex setup now? [y/N]: ");
+  replacement.push("Start Codex now? [y/N]: ");
+  assert.deepEqual(replies, ["n\r", "y\r", "n\r"]); checks++;
+  assert.deepEqual(stages, ["Replacing the older Codex installation…"]); checks++;
+  check(replacement.confirmed, "only the exact Codex replacement prompt is approved once");
   const approval = new URL("https://auth.openai.com/oauth/authorize");
   approval.search = new URLSearchParams({ client_id: "fixture", response_type: "code", redirect_uri: "http://localhost:1455/auth/callback", code_challenge_method: "S256", code_challenge: "a".repeat(43), state: "b".repeat(64) }).toString();
   check(approval.href.length > 200 && daemonAppApproval("codex", `Visit ${approval.href}`) === approval.href, "the full approved URL survives the service hop");
@@ -458,10 +470,12 @@ async function standardCells() {
   }
   // Cell 6: the webview can name an application and nothing else.
   {
-    for (const body of [{ op: "agent-app-install", name: "claude", script: "https://example.com/x.sh" }, { op: "agent-app-install", name: "../claude" }, { op: "agent-app-sign-in" }, { op: "agent-apps", refresh: "yes" }]) {
+    for (const body of [{ op: "agent-app-install", name: "claude", script: "https://example.com/x.sh" }, { op: "agent-app-install", name: "../claude" }, { op: "agent-app-sign-in" }, { op: "agent-apps", refresh: "yes" }, { op: "agent-app-install", name: "claude", replace: true }, { op: "agent-app-install", name: "codex", replace: "yes" }]) {
       const end = resultOf(await request(target, body));
       check(end.ok === false && end.error?.code === "BAD_REQUEST", `refused ${JSON.stringify(body)}`);
     }
+    const replace = resultOf(await request(target, { op: "agent-app-install", name: "codex", replace: true }));
+    check(replace.ok === false && replace.error?.native?.code === "CODEX_REPLACE_FAILED", `replacement is refused on ${process.platform}: ${JSON.stringify(replace)}`);
     const unknown = resultOf(await request(target, { op: "agent-app-install", name: "nonesuch" }));
     check(unknown.ok === false && unknown.error?.code === "TARGET_NOT_FOUND", JSON.stringify(unknown));
   }

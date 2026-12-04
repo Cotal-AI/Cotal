@@ -138,6 +138,9 @@ importers:
       '@cotal-ai/workspace':
         specifier: workspace:*
         version: link:../packages/workspace
+      '@lydell/node-pty':
+        specifier: 1.2.0-beta.12
+        version: 1.2.0-beta.12
       jose:
         specifier: ^6.2.3
         version: 6.2.3
