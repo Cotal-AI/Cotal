@@ -169,7 +169,7 @@ export class EndpointConsumers {
   }
 
   private async bufferReadyDms(nc: NatsConnection, stream: string, durable: string, batch: number, ackWaitMs: number): Promise<void> {
-    for await (const { message, delivery, term } of pullReadyDmBatch(nc, stream, durable, batch, ackWaitMs)) {
+    for await (const { message, delivery, term } of pullReadyDmBatch(nc, `_INBOX_${this.identity.connId}`, stream, durable, batch, ackWaitMs)) {
       if (this.conn.nc !== nc || this.lifecycle.stopped) return;
       const { subject, headers } = message;
       const authed = this.authenticateStreamMsg({ subject, headers, json: () => message.json(), term });
