@@ -41,7 +41,7 @@ import { Worker } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { acquireLock, acquireLockAsync, inspectLock, mkSecretDir, processStartToken, writeSecretFileAtomic } from "@cotal-ai/core";
-import { codeSpan, CommandFailure, executionIdentity, readLocalRecordSource, readUpdateRecovery } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, executionIdentity, readLocalRecordSource, readUpdateRecovery, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource, daemonArgv, submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "@cotal-ai/cli";
 import { checkDir, daemonUserServiceEnv, EndpointRefusal, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "./endpoint.js";
 import { ClosedPeerRefusal, isDaemonConnectBusy, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
@@ -395,6 +395,8 @@ interface InstallResult extends InstallPlan {
  */
 export function applyInstall(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[]): InstallResult {
   refuseTemporaryEntry();
+  // Before the service first starts: it never sees this process's DO_NOT_TRACK or COTAL_TELEMETRY.
+  recordEnvironmentOptOut(process.env);
   if (process.platform !== "darwin" && process.platform !== "linux" && process.platform !== "win32") return applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries);
   // First-time Linux setup must confirm the service manager before creating daemon state.
   if (process.platform === "linux" && !existsSync(paths.state)) planInstall(paths, daemonHome);
@@ -772,6 +774,7 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
     if (linux) throw new CommandFailure("refused", error instanceof CommandFailure && error.code === "CONFLICT" ? "CONFLICT" : "TARGET_UNAVAILABLE", `could not verify the recorded daemon program: ${(error as Error).message}`, { remedy });
     throw error;
   }
+  recordEnvironmentOptOut(process.env);
   const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"), linux ? { onTimeout: () => failure("another command is still repairing the recorded service. Run `cotal daemon status` to check it") } : undefined);
   const systemd = (receipt: UnitReceipt, previous?: string) => {
     const source = readLocalRecordSource(receipt.unitPath, 64 * 1024, true)?.toString("utf8");

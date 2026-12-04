@@ -15,7 +15,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { CommandFailure } from "@cotal-ai/workspace";
+import { CommandFailure, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon } from "./client.js";
@@ -427,6 +427,8 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
   if (missing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Repair needs your approval for this step; nothing was changed", { native: { code: "CONSENT_REQUIRED", detail: { step: missing.step } } });
+  // A repaired service starts with its unit's environment, so an opt-out here reaches it only through the file.
+  recordEnvironmentOptOut(process.env);
   let failure: unknown;
   // The agent-app admission gate covers every step that changes the service, so no agent-app install,
   // sign-in or pickup runs across a set-up, start, restart, move or space start. The agent-apps step
