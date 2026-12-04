@@ -8,6 +8,7 @@ import {
   OFFICIAL_CONNECTORS,
   cmdSpawnSpec,
   codeSpan,
+  inOperationSpace,
   isCommandFailure,
   isConnectRefusal,
   renderReport,
@@ -634,7 +635,7 @@ async function planSetup(inputs: SetupInputs, runtimes: readonly RuntimeChoice[]
     try {
       await resolveNatsServer();
     } catch (e) {
-      if (e instanceof CommandFailure) throw e;
+      if (isCommandFailure(e)) throw inOperationSpace(e, inputs.space);
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", (e as Error).message.split("\n")[0]!, { target, remedy: "install nats-server and put it on PATH, or reinstall cotal-ai under Node 22.10 or newer" });
     }
   }

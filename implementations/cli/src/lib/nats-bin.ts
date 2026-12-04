@@ -84,7 +84,9 @@ async function bundledBinaryPath(): Promise<string> {
   } catch {
     const entry = executionIdentity()?.loadedEntry;
     if (entry && existsSync(join(dirname(dirname(entry)), "desktop-runtime.json"))) {
-      throw new Error(`Cotal Desktop does not include a local broker. Install nats-server ${FLOOR} or newer from https://github.com/nats-io/nats-server/releases and put it on PATH.`);
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Cotal Desktop does not include a local broker.", {
+        remedy: `install nats-server ${FLOOR} or newer from https://github.com/nats-io/nats-server/releases and put it on PATH`,
+      });
     }
     // The bundled binary requires Node >= 22; npm silently skips an optional dependency whose
     // engine the running Node doesn't satisfy, so an install done under an older Node lacks it —

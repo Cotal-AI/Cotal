@@ -157,13 +157,28 @@ try {
   const manifestYaml = join(projDir, 'cotal.yaml');
   writeFileSync(manifestYaml, 'apiVersion: cotal/v1\nkind: Mesh\nspace: localcheck\nchannels:\n  main: {}\n', { mode: 0o600 });
   const noBrokerEnv = { ...env, PATH: noBrokerBin };
+  // Admit setup's preflight without installing or launching a harness.
+  const setupProject = join(scratch, 'setup-proj'); mkdirSync(setupProject, { mode: 0o700 });
+  const setupConnector = join(scratch, 'setup-connector.mjs');
+  const core = pathToFileURL(join(relocated, 'node_modules/@cotal-ai/core/dist/index.js')).href;
+  writeFileSync(setupConnector, `import { registry } from ${JSON.stringify(core)};
+registry.register({ kind: 'connector', name: 'setup-smoke', requires: [], buildLaunch() { throw new Error('unexpected harness launch'); } });\n`);
   const localUp = run(['up', '-f', manifestYaml], undefined, noBrokerEnv);
-  assert.notEqual(localUp.status, 0);
-  const localUpOutput = localUp.stdout + localUp.stderr;
-  assert.match(localUpOutput, /Cotal Desktop does not include a local broker/);
-  assert.match(localUpOutput, /Install nats-server \d+\.\d+ or newer .* and put it on PATH/);
-  assert.doesNotMatch(localUpOutput, /Node [<>]|\b(?:npm|npx)\b/);
-  console.log('PASS local-broker command explains how to supply a broker for Cotal Desktop');
+  const localSetup = spawnSync(node, ['--import', pathToFileURL(setupConnector).href, cli,
+    'setup', '--destination', 'local', '--harness', 'setup-smoke', '--project', setupProject, '--space', 'localcheck', '--yes', '--start', '--detach', '--json',
+  ], { cwd: scratch, env: noBrokerEnv, encoding: 'utf8', timeout: 30000 });
+  for (const result of [localUp, localSetup]) {
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, 2, output);
+    assert.match(output, /DEPENDENCY_UNAVAILABLE/);
+    assert.match(output, /Cotal Desktop does not include a local broker/);
+    assert.match(output, /install nats-server \d+\.\d+ or newer .* and put it on PATH/);
+    assert.doesNotMatch(output, /\b(?:Node|npm|npx)\b/);
+  }
+  const setupReceipt = JSON.parse(localSetup.stdout);
+  assert.equal(setupReceipt.target.space, 'localcheck');
+  assert.equal(existsSync(join(setupProject, '.cotal')), false);
+  console.log('PASS up and setup --start explain how to supply a broker for Cotal Desktop');
 
   const addons = manifest.files.filter((file) => file.path.endsWith('.node')).map((file) => join(relocated, file.path));
   assert.ok(addons.length >= 2, `expected at least 2 native .node addons, found ${addons.length}`);

@@ -337,6 +337,8 @@ of a detached start exits without one.
 `up` runs the `nats-server` on PATH when one answers `--version`, and the bundled one otherwise.
 Cotal Desktop does not include a local broker. To start one with its CLI, install
 [nats-server 2.12 or newer](https://github.com/nats-io/nats-server/releases) and put it on PATH.
+With neither a broker on PATH nor a bundled binary in Cotal Desktop, `up` refuses
+`DEPENDENCY_UNAVAILABLE` (exit 2).
 A broker start refuses a `nats-server` file that another local account could replace, or that sits in
 a folder another account could write, as the folder of a Homebrew install on macOS is. So when the
 one on PATH is like that and the bundled one is not, `up` runs the bundled one and never runs the
