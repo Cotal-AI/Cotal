@@ -8539,14 +8539,16 @@ A client copy is not an authority source. A later revision defines the read and 
 these records. No client or server writer may store or edit them until that interface is specified.
 The audit trail is part of the same store (§15.6).
 A space can enable policy writes only in user-auth mode with enforced revocation and verified
-eviction (§13.1, §13.9). The authority MUST refuse to enable or accept tag, grant, and forbid
-writes in open mode, in static credential mode, or while any credential that could carry
-affected access cannot be revoked and its live connections verified evicted. In particular,
-waiting for a copied static credential to expire (§13.15) does not meet this requirement. If a
+eviction (§13.1, §13.9). Open and static credential modes accept no policy writes. Refuse
+enablement, a new admission or a change that can add access if an affected credential cannot
+be revoked and its live connections verified evicted. If that capability is lost in an already
+governed space, apply §15.5 to a withdrawal-only write. Waiting for a copied static credential
+to expire (§13.15) does not establish eviction. If a
 space uses more than one credential mode, credentials outside §15 MUST NOT provide another way
 for a governed principal to exercise that access. Before enablement, and before admitting a
 new profile, overlapping credential or placement, verify that every affected native grant can
-be withdrawn under §15.5 without leaving it usable. Check the actual revocation and eviction
+be withdrawn under §15.5 without leaving it usable. Recheck before any policy write that
+would create new overlap, even if it admits no new profile. Check the actual revocation and eviction
 scopes, including when a credential is reused on several connections. If a placement can only
 retire the lifecycle root and has no independent way to contain the path while preserving an
 otherwise admitted lifecycle, do not enable policy there or admit that placement. A policy-enabled
@@ -8930,9 +8932,10 @@ broker received or accepted the response.
 ### 15.5 Policy changes and credential replacement
 
 The authority MUST evaluate the proposed result before committing a policy write, including a
-removal. It MUST refuse without changing stored policy if it cannot verify the affected credential
-modes or if any credential the write requires fails §15.11 or its §13.9 transport bounds. A
-precommit refusal MUST tell the writer that nothing was stored and why.
+removal. Except for a withdrawal-only write as defined below, it MUST refuse without changing
+stored policy if it cannot verify the affected credential modes or if a required credential fails
+§15.11 or its §13.9 transport bounds. A precommit refusal MUST tell the writer that nothing was
+stored and why.
 
 A tag, rule, direct grant, or membership change MUST be evaluated on the server, including when
 an agent writer's permanent ID is retired or the writer otherwise loses authority. A parent
@@ -8955,12 +8958,24 @@ withdraw selectively: do not issue overlapping profiles that require independent
 under one indivisible native credential. Check this before issuance, not when a member later
 withdraws access. A future unissued profile needs an issuance fence but no revocation.
 
-A withdrawal-only write MUST NOT be refused because another credential shares its eviction
-scope. If precise withdrawal is unavailable at an otherwise admissible withdrawal, a committed
-withdrawal or an unwritten loss, close admission and use the smallest authorized coarser scope
-that actually prevents use and readmission of the superseded authority. Apply the withdrawal
-and verify eviction, including collateral connections. If a kick alone permits reconnection,
-it is not containment. Keep the affected serving path closed until all of §15.5 is confirmed.
+In an enabled policy mode, subject to §15.11's pre-switch freeze on compiled changes, a
+withdrawal-only write is an authorized write that removes access and whose entire proposed
+effect, compared to the same committed starting
+revision, provably adds none for any current or obtainable profile, including through dependencies. The verb or presence of a forbid does not prove that condition.
+Do not treat an unknown effect, a mixed change or a request to enable a mode as a withdrawal.
+Commit such a withdrawal with its audit even if a credential shares an eviction scope, the
+binding census or lineage is incomplete, transport fit is unknown, the safe replacement cannot
+fit, or precise revocation or eviction is unavailable. Do not release a replacement on missing
+evidence. The fence and containment duties apply even if no replacement can be issued.
+
+For a written withdrawal close admission to old work before commit. For an unwritten loss
+close admission and revoke known superseded credentials as soon as the loss is established;
+do not wait for a census or for selection of a wider scope. If precision is unavailable, the
+space authority must use the narrowest preauthorized isolation that covers **all** possible
+superseded uses and prevents readmission. Apply it and verify eviction, including collateral
+connections. A broader isolation requires its operator's authority; a member's write does not
+grant it. Retiring a lifecycle root is not a way to restore an otherwise admitted sibling.
+If a kick alone permits reconnection, it is not containment. Keep the affected serving path closed until all of §15.5 is confirmed.
 Do not wait for token expiry or roll back the loss. If containment itself cannot be verified,
 report enforcement unconfirmed immediately, keep issuance and all controllable reads closed
 and require operator isolation of the affected native path. Do not claim existing native
@@ -8970,9 +8985,11 @@ Record the collateral interruption separately. Recover each otherwise admitted b
 own lifecycle, against current policy and its own predecessor; never silently terminate a
 sibling lifecycle or copy one credential's rights to another. Restore affected online bindings
 automatically, and offline ones at the next authorized connect. Collateral recovery uses space
-batch capacity but costs the member no write-budget or outside-reach unit. Do not charge a
-member merely because its credentials shared the broker's eviction scope. Coarse containment
-is not an alternative to the admission checks above.
+batch capacity but costs the member no write-budget or outside-reach unit. Queue it at the
+space owner's priority using the sequence of the interruption in the authority's order. Keep
+the binding's original renewal deadline, or the next authorized connect for an offline binding;
+a repeated interruption cannot postpone it. Do not readmit the overlapping placement until it
+passes the withdrawal isolation check. Coarse containment is not a substitute for that check.
 
 1. On a narrowing of channel read access, fence every affected reader on every issued profile,
    including `chathist_`, observer and admin `hist_`, and plugin history readers. Delete affected
@@ -9175,8 +9192,8 @@ principal route is the target and MUST NOT be relied on to enforce a caller's li
 broker subject, omitting a grant and admitting a request at its destination are distinct: a
 mediator may narrow a route the ceiling supplies, but cannot create a missing route.
 
-A read of stored content MUST use a trusted reader or a grant shown in the reference implementation
-to confine the delivery destination. This includes direct messages, role work, history and the
+A read of stored content MUST use a trusted reader or meet the native record and destination
+checks below on the actual deployment. This includes direct messages, role work, history and the
 daemon handoff. The same requirement applies to every retained consumer operation or other read
 that can name a destination, including presence and registry gets and watches and payload reads,
 even when message mediation is on and scoped discovery is off. A publish or subscribe row alone
@@ -9206,8 +9223,10 @@ in §9 have no destination guarantee from a durable name, a pinned filter or a p
 | KV gets, watches and metadata reads | With discovery off, keep the existing visibility but not an unconfined delivery path: withdraw raw gets, watch creation, existing watches and metadata requests that fail the destination check. Use a confined reader for required operations or refuse enablement. With discovery on, also apply §§15.16–17 even to a destination-confined read. |
 
 Replace an unconfined operation with a trusted reader that selects the records and the final
-destination. Withdraw its raw grants and fence every old delivery under §15.5. An optional read
-may instead be disabled and fenced. If a promised operation has no safe path, an outstanding
+destination. Withdraw its raw grants and fence every old delivery under §15.5. A read is required
+if the wire contract or the profile the space advertises promises it in the resulting modes;
+an implementation cannot declare it optional because its native path is unconfined. Other reads
+may instead be disabled and fenced. If a required operation has no safe path, an outstanding
 delivery cannot be fenced, or the inventory is incomplete, refuse enablement. A switch left off
 preserves its feature semantics, not an unsafe grant around another enabled feature. Installation
 alone leaves the existing space on its previous paths and makes no confinement claim for them.
@@ -9226,12 +9245,19 @@ the same generation must not be able to subscribe to it or redirect it. A caller
 reference, including a copied one, does not suffice. If either the request or the reply cannot
 be confined, do not release scoped bytes. This includes an unattributable legacy request.
 
-For each independent admission the authority creates a lineage ID unique and never reused in
-the space and binds it to the principal, lifecycle and profile. Its durable head starts empty. Before releasing a mint, the
-authority records whether its authenticated admission is new or is a renewal or replacement of
-a named head. Only a genuinely new independent admission reserves an empty lineage. For a
-renewal or replacement, the holder must be bound to the issuer's designation of that lineage,
-its predecessor's acceptance ID and the new attempt. A policy reconnect uses the one-use claim
+The **acceptance record** is the immutable binding above, written on authenticated evidence of
+what the broker actually admitted. Its **acceptance ID** identifies that one record uniquely in
+the space, never a generation shared by two connections. A lineage is the ordered sequence of
+accepted bindings for one independently authorized admission to a space, principal, lifecycle
+and profile. Its unique, never-reused ID remains the same across replacements.
+
+Start an empty lineage only on a trusted authority decision authorizing this holder to open an
+*additional independent session*, made before minting and distinguishable from a retry of the
+same decision. Consume that decision once to reserve the empty head. A retry resolves the same
+reservation, including after a lost response. A fresh nonce, a second socket, or the absence of
+a replacement designation proves no such decision. For renewal or replacement the authenticated
+admission must instead name the existing lineage, the predecessor's acceptance ID and this attempt,
+and bind the holder to that designation. With evidence of neither kind, do not mint or create a head. A policy reconnect uses the one-use claim
 below. Neither a client-supplied ID nor a lost response can turn a replacement into a first
 issuance. On positive broker admission, condition the head advance on that designation and the
 unchanged expected predecessor. Never admit a competing or late candidate to governed use;
@@ -9246,9 +9272,14 @@ example, if two sockets can lawfully publish on the same listing-generation rout
 request on that route does not distinguish the sockets. Do not select the newer entitlement
 or their union. Without per-connection acceptance and request attribution, do not enable a read
 that needs those facts. Without an authenticated lineage, acceptance record and ordered head
-advance, do not enable held-row compilation, admit a dependent policy write or issue its
-replacement (§15.11). A historical issuance with no provable head cannot bootstrap itself into
-this mode. This requirement gives readers no new broker or issuance-store grants.
+advance, do not enable held-row compilation, admit a write that can add access, or issue its
+replacement (§15.11). For a §15.5 withdrawal, commit and contain without using the unproved
+head. A historical issuance can supply a head only if the authority can establish the same
+independent admission, accepted binding and uninterrupted ordered succession up to the current
+head from authenticated evidence. Missing history cannot be backfilled from a signed credential.
+Otherwise keep the path off for that admission. A future independent admission starts empty only
+after the old unprovable path is verifiably retired or isolated from governed access and the new
+admission meets the same rules as any other. This gives readers no new broker or store grants.
 
 Compute the whole effect before a write, including changes through tags, visibility, admission
 caps and launch inheritance. A change confined to mediated paths reissues nobody and MUST NOT be
@@ -9268,12 +9299,13 @@ which MUST be finite and separate from the client exchange rate limit (§10). Ke
 An offline principal with a superseded accepted credential still has a lineage head. Count
 that binding once even though it has no live socket. With proved absence of a prior binding,
 a future first issuance costs zero outside-reach reissue units; do not invent a binding or a
-reconnect. Revoke outstanding unaccepted credentials if necessary and fence their admission.
-They supply no held access. A principal that requires no replacement costs no member reissue
-unit. Census and check the new profile's fit in all cases. If the authority cannot enumerate
-all issued credentials, pending mints and accepted bindings for the affected profiles, refuse
-enablement or a dependent write before commit. Unknown binding state is not absence. After
-commit or for an unwritten loss, apply §15.5 containment rather than guessing the count.
+reconnect. Fence pending admissions and revoke every unaccepted credential that could still
+confer superseded rights. They supply no held access. A principal that requires no replacement
+costs no member reissue unit. If the authority cannot enumerate all issued credentials, pending
+mints and accepted bindings for the affected profiles, refuse enablement or a dependent write
+that can add access. Unknown binding state is not absence. For a withdrawal-only write or
+unwritten loss, apply §15.5 containment. Record any unresolved accounting obligation at the
+original change; do not guess a charge or admit a later gain against an unverified balance.
 
 A member requests a retirement or end of lifecycle when one of that member's
 principals, or the member as a person, issues the command that ends it. Count those reissues
@@ -9292,7 +9324,10 @@ queue entries never pools ceilings, resets a deadline or cancels an earlier comm
 Order the pending *bindings*, not entire principal entries. For each binding take the earliest
 still-outstanding owner-priority commit, if any, otherwise its earliest outstanding commit.
 Dispatch by priority class, then by that commit's sequence in the space's policy order, then by
-lineage ID in byte order. Remove fulfilled obligations before choosing the next binding; one
+lineage ID in byte order. Use the same durable order for rule and non-rule causes, including
+admission changes, observed losses and collateral interruption. Assign a position once when
+the authority records the cause; retries keep that position. Remove fulfilled obligations before
+choosing the next binding; one
 binding never lends its priority to a sibling. Reserve capacity to meet the deadlines below.
 
 None of the counts blocks a withdrawal-only change, an unwritten loss or a change with no
@@ -9310,14 +9345,17 @@ which enforcement remains unconfirmed. Never report a gain as usable before acce
 superseded access continue because the replacement failed.
 
 After verified policy eviction the authority may designate one reconnect for each evicted
-binding. Its one-use allowance spends no second member charge or ordinary §10 allowance.
+binding, including an otherwise admitted binding interrupted by collateral isolation, only after
+verified withdrawal. The same proof and deadline apply. Its one-use allowance spends no second
+member charge or ordinary §10 allowance.
 Bind the designation to the space, eviction, predecessor binding, lifecycle, profile, intended
 holder's proof-of-possession key and replacement attempt. The authority sets a finite expiry
-at designation, capped by the remaining lifetime of the authenticated holder's admission to
-that lifecycle and profile. Loss of that admission invalidates the designation immediately;
-the evicted credential itself cannot authorize a reconnect. Deliver it only to that holder over an authenticated path. Claim it
-atomically after verifying the holder and before admitting the exchange. Bind the resulting
-exchange proof to the same attempt and holder. At callout, verify both and consume the claim
+at designation, capped by the remaining lifetime of the authenticated holder's authority for
+that lifecycle and profile. Loss of that authority invalidates the designation immediately;
+the evicted credential itself cannot authorize a reconnect. Deliver it only to that holder over
+an authenticated path. Claim it atomically after verifying the holder and before admitting the
+exchange. Bind the resulting exchange proof to the same attempt and holder. At callout, recheck
+the holder's authority, attempt, proof and expiry, then consume the claim
 once for the authenticated broker connection attempt. Replays, an ordinary connect racing the
 exchange, and a callout for another attempt have no exception. If the deployment cannot bind
 both stages in this way, it cannot advertise this replacement path.
@@ -9391,11 +9429,11 @@ first issuance. Check all affected bindings
 before committing a write. An issuance record or an unaccepted release supplies no held rows.
 At each step, compile the complete candidate including prior reservations, sign it as for the
 real mint and test both its JWT size and the applicable §13.9 transport bound: the encoded
-CONNECT line or the entire sealed response. For an offline binding use the smallest verified
-transport limit across placements where it can next connect, including any client-specific
-lower bound those placements admit. Without a verified bound refuse a write requiring that
-replacement; after an unwritten loss contain the old access and withhold the replacement until
-a fit can be established. Always recheck at actual connection. A group that passes the JWT
+CONNECT line or the entire sealed response. For an offline binding check every placement its
+admission permits for the next connection: the client, issuer path and broker listener that can
+handle it. Use the smallest verified applicable limit, including any lower client limit. Without a verified bound refuse a newly allowing write
+that requires a replacement. For a §15.5 withdrawal or unwritten loss, contain the old access
+and withhold the replacement until a fit can be established. Always recheck at actual connection. A group that passes the JWT
 gate but fails transport does not fit. Step 1 and every required reservation
 form a mandatory floor. Only a group that its own step permits the issuer to omit may be left
 out for lack of room, and then only as a whole. Never drop a deny, expand coverage or select
@@ -9406,8 +9444,9 @@ a subset by arrival order. Recheck the final candidate before recording issuance
    access over all present and future subjects, with every deny and profile restriction applied.
    Exclude rows a loss nobody wrote narrowed and rows the current activation newly charges to
    others (§15.12).
-   If this floor does not fit, refuse a proposed write without storing it. For an unwritten
-   loss only, step 3 permits omitting the whole acting list if the kept pins cannot fit.
+   If this floor does not fit, refuse a proposed write that can add access. A withdrawal-only
+   write still commits under §15.5 but receives no replacement if its mandatory floor fails.
+   For an unwritten loss only, step 3 permits omitting the whole acting list if the kept pins cannot fit.
    If the remaining mandatory floor still fails either bound, enforce the loss, issue nothing
    and report replacement unavailable. Do not describe that outcome as a usable reduced
    credential. Verified withdrawal and failure to issue are separate outcomes.
@@ -9419,27 +9458,30 @@ a subset by arrival order. Recheck the final candidate before recording issuance
 After step 2, reserve together all rows the proposed write requires except new acting pins.
 Keep this reservation in every later candidate. Recompaction may change its spelling, not its
 effective coverage. A write MUST NOT take room from held access or from step 2 replacements
-that fit without the write. If the combined required candidate does not fit, refuse the write
-without storing it. Step 3 alone admits new acting pins. Continue with the room still available:
+that fit without the write. If the combined required candidate does not fit, refuse a write
+that can add access. A withdrawal-only write follows §15.5 and issues no over-bound replacement.
+Step 3 alone admits new acting pins. Continue with the room still available:
 
 3. Take all other eligible targets of the principal-route acting list together (§15.19). If the
    write makes a target eligible, refuse the write when this group does not fit. An issuance
    without such a write may omit the group. If an unwritten loss leaves no room even for kept
    pins, omit the whole acting list. A write MUST NOT drop kept pins to make room for itself.
 4. Take as one group the other still-allowed rows omitted earlier for size or share that the
-   subject's owner or the space owner supports.
+   subject's owner or the space owner supports. Omit the whole group if it does not fit.
 5. At activation take the alias's event-post and payload rows that activation adds or newly
    charges to others, as one group. They must fit the size bound and, for rows caused by
    others, their share (§15.12).
-6. Take as one group the remaining still-allowed rows left out earlier that others alone cause,
-   within their share.
+6. Take as one group the remaining still-allowed rows left out earlier that others alone cause.
+   Omit the whole group if it exceeds their share or does not fit.
 
 A row waiting under the rate is in no group before the viewer's own scheduled renewal. When
 restoring access, the owner's waiting rows come before other members' rows, except for access
-kept in step 1 or replaced in step 2. A write that only removes a row or pin cannot fail for
-size. Use any freed room in the stated order. A protective write that needs more room, for
-example a forbid that replaces a wildcard with a list, MUST be refused with a reason and nothing
-stored. The writer may narrow it or make room. The issuer MUST NOT drop other held access.
+kept in step 1 or replaced in step 2. Classify a withdrawal by effective authority, not by
+encoded length. A forbid that only narrows a wildcard remains a §15.5 withdrawal if its exact
+replacement list is larger. Commit it in the enabled mode, contain superseded access, and
+withhold a replacement that cannot fit. Do not silently drop other held access to make it fit.
+This rule neither enables a size switch nor permits a compiled-row change during its pre-switch
+freeze. In a valid replacement use any freed room in the stated order.
 
 An unwritten loss such as retirement or lapse has no write to refuse. Never leave lost access
 in force. Confirm revocation, eviction and consumer fences (§15.5) before issuing the safe
@@ -9459,8 +9501,10 @@ charge. A mediated-only change costs nothing. Apply both of the following bounds
 
 - **Share of credential bytes.** Reserve part of each credential for its owner and the space
   owner. Attribute the compacted candidate's permission rows as specified below. The remaining
-  share is one bound for all other members together. Refuse another member's write
-  if it raises their combined bytes above that share or raises them while already above it. A
+  share is one bound for all other members together. Refuse another member's newly allowing write
+  if it raises their combined bytes above that share or raises them while already above it.
+  If an authorized §15.5 withdrawal alone requires an over-share spelling, enforce the withdrawal
+  and withhold that replacement until it fits. A
   change that frees bytes, or one by either owner, MUST NOT be refused for the share. If an owner's
   change leaves a held row supported only by others, the charge can remain above the share. A
   change of support alone reissues nobody. A later write that does not increase the charge passes
@@ -9491,9 +9535,10 @@ Attribute each row of the **full candidate** once, in its own permission field a
   Mere absence of an owner allow is not an owner forbid. A restriction imposed by the broker
   profile itself belongs to the owners. Joint support in either polarity counts as owner support.
   Missing policy or incomplete coverage evidence makes the check unavailable. Do not assign a
-  zero charge. Refuse a proposed write that requires that check without storing or charging it;
-  omit an optional refill with unproved support. A committed or unwritten withdrawal is still
-  enforced under §15.5. Withhold an unsized mandatory replacement.
+  zero charge. Refuse a newly allowing write that requires that check without storing or charging
+  it; omit an optional refill with unproved support. If the policy effect is proved withdrawal-only
+  but byte attribution is unavailable, commit and contain under §15.5 as for any other withdrawal.
+  Withhold an unsized mandatory replacement.
 
 Measure the UTF-8 length of the full candidate's RFC 8785 permission block. From **that same
 block**, delete the outside-attributed entries, leaving field names, arrays (even empty ones)
