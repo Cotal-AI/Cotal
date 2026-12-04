@@ -16,7 +16,7 @@ import {
   reportHeldSeatRecord, writeAsleepSeatRecord, type AsleepSeatRecord,
 } from "./resume.js";
 import {
-  authorizeSleepTarget, buildAsleepPsRow, preValidateWakeAuthority, relaunchSleepingSeat,
+  authorizeSleepTarget, buildAsleepPsRow, preValidateWakeAuthority, relaunchSleepingSeat, wakeDidNotStart,
   retireFencedSleepingSeat, seatActorOf, seatIdOf, seatOwnerOf, sha256File, type AsleepPsRow,
   renewSleepingStaticCredIfNeeded,
 } from "./sleep-relaunch.js";
@@ -554,9 +554,11 @@ export class ManagerSleep {
     if (!preAuth.ok) return preAuth.reply;
     entry.record = preAuth.record;
 
-    const fenced = await this.fenceEntryKeepers(entry, false);
-    if (!fenced.ok) {
-      return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not fence presence-keeper for ${name} before wake (${fenced.error}); ${name} stays asleep` };
+    try {
+      const fenced = await this.fenceEntryKeepers(entry, false);
+      if (!fenced.ok) return wakeDidNotStart(name, `could not fence the presence keeper (${fenced.error})`);
+    } catch (error) {
+      return wakeDidNotStart(name, `could not fence the presence keeper (${rejectionText(error)})`);
     }
 
     const relaunched = await relaunchSleepingSeat(
@@ -570,8 +572,13 @@ export class ManagerSleep {
       now,
     );
     if (!relaunched.ok) {
-      if (!this.m["agents"].has(name) && relaunched.code !== "OPERATION_UNKNOWN") await this.restartKeeperAfterFailedWake(entry);
-      return { ok: false, code: relaunched.code ?? "DEPENDENCY_UNAVAILABLE", error: relaunched.error };
+      if (!this.m["agents"].has(name) && relaunched.code !== "OPERATION_UNKNOWN") {
+        await this.restartKeeperAfterFailedWake(entry);
+        if (entry.record.state !== "asleep") {
+          return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as asleep after its failed wake; custody was kept` };
+        }
+      }
+      return relaunched;
     }
     const managed = this.m["agents"].get(name)!;
     try {

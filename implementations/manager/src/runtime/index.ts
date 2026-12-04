@@ -5,6 +5,7 @@ import {
   SpawnRefused,
   type AgentHandle,
   type AttachSession,
+  type LaunchSpec,
   type Runtime,
   type RuntimeKind,
   type RuntimeProvider,
@@ -205,9 +206,15 @@ function ownLaunchArtifacts(runtime: Runtime): Runtime {
   if (isCustodialRuntime(runtime)) return runtime;
   const spawn = runtime.spawn.bind(runtime);
   runtime.spawn = (name, spec, cwd, reference) => {
+    let launch: LaunchSpec;
+    try {
+      launch = reclaimWithChild(spec);
+    } catch (error) {
+      throw new SpawnRefused(rejectionText(error));
+    }
     let handle: AgentHandle;
     try {
-      handle = spawn(name, reclaimWithChild(spec), cwd, reference);
+      handle = spawn(name, launch, cwd, reference);
     } catch (e) {
       if (e instanceof SpawnRefused) removeOwned(name, spec.artifacts);
       throw e;
