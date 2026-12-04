@@ -785,10 +785,59 @@ export function signedInMachineAccounts(dir: string): AuthSpaceCatalogAccount[] 
   });
 }
 
+interface AccountMachineMetadata {
+  name: string;
+  platform: "linux" | "darwin" | "win32";
+  daemonVersion: string;
+  managers: readonly { spaceId: string; instanceId: string }[];
+  managerStartFailures?: readonly { spaceId: string; code: string; message?: string; action: "repair" | "sign-in" | "none" }[];
+  vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number };
+  capabilities?: readonly string[];
+  repair?: object;
+}
+
+const ACCOUNT_REGISTRATION_MAX_BYTES = 16384;
+
+function registrationWithTrimmedRepair(metadata: AccountMachineMetadata, repair: object): string | undefined {
+  const { steps } = repair as { steps?: unknown };
+  if (!Array.isArray(steps) || steps.length === 0) return undefined;
+  const kept: object[] = [];
+  const trimmed = { ...metadata, repair: { ...repair, steps: kept, trimmed: true } };
+  let bytes = Buffer.byteLength(JSON.stringify(trimmed));
+  if (bytes > ACCOUNT_REGISTRATION_MAX_BYTES) return undefined;
+  // The empty array is already counted. Each row adds its JSON and, after the first row, a comma.
+  for (const step of steps as unknown[]) {
+    if (!step || typeof step !== "object" || Array.isArray(step)) break;
+    const { change: _, ...row } = step as Record<string, unknown>;
+    bytes += Buffer.byteLength(JSON.stringify(row)) + (kept.length ? 1 : 0);
+    if (bytes > ACCOUNT_REGISTRATION_MAX_BYTES) break;
+    kept.push(row);
+  }
+  return JSON.stringify(trimmed);
+}
+
+function accountRegistrationBody(metadata: AccountMachineMetadata | undefined): string | undefined {
+  const fits = (body: string) => Buffer.byteLength(body) <= ACCOUNT_REGISTRATION_MAX_BYTES;
+  let body = JSON.stringify(metadata);
+  if (!metadata || body === undefined || fits(body)) return body;
+  const { managerStartFailures, ...withoutReport } = metadata;
+  if (managerStartFailures) {
+    const report = managerStartFailures.map(({ spaceId, code, action }) => ({ spaceId, code, action }));
+    body = JSON.stringify({ ...withoutReport, managerStartFailures: report });
+    if (fits(body)) return body;
+    body = JSON.stringify(withoutReport);
+    if (fits(body)) return body;
+  }
+  const { repair, ...withoutRepair } = withoutReport;
+  if (!repair) return body;
+  const trimmed = registrationWithTrimmedRepair(withoutRepair, repair);
+  return trimmed !== undefined && fits(trimmed) ? trimmed : JSON.stringify(withoutRepair);
+}
+
 /** Call only the account-computer routes on the signed-in provider's origin. */
 export async function requestAccountMachine(opts: {
   dir: string; idpUrl: string; machineId: string; method: "PUT" | "GET";
-  metadata?: { name: string; platform: "linux" | "darwin" | "win32"; daemonVersion: string; managers: readonly { spaceId: string; instanceId: string }[]; managerStartFailures?: readonly { spaceId: string; code: string; message?: string; action: "repair" | "sign-in" | "none" }[]; vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number }; capabilities?: readonly string[]; repair?: object };
+  metadata?: AccountMachineMetadata;
   etag?: string; signal?: AbortSignal;
   intent?: { spaceId: string; enabled: boolean; expectedRevision: number };
 }): Promise<{ status: number; etag?: string; body?: unknown; retryAfterMs?: number }> {
@@ -802,16 +851,10 @@ export async function requestAccountMachine(opts: {
   const headers: Record<string, string> = { authorization: `Bearer ${session.token}` };
   if (opts.etag) headers["if-none-match"] = opts.etag;
   if (opts.method === "PUT") headers["content-type"] = "application/json";
-  let body = opts.method === "PUT" ? JSON.stringify(opts.intent ? { enabled: opts.intent.enabled, expectedRevision: opts.intent.expectedRevision } : opts.metadata) : undefined;
-  if (body !== undefined && Buffer.byteLength(body, "utf8") > 16384 && !opts.intent && opts.metadata?.managerStartFailures) {
-    const managerStartFailures = opts.metadata.managerStartFailures.map(({ spaceId, code, action }) => ({ spaceId, code, action }));
-    body = JSON.stringify({ ...opts.metadata, managerStartFailures });
-    if (Buffer.byteLength(body, "utf8") > 16384) {
-      const { managerStartFailures: _, ...original } = opts.metadata;
-      body = JSON.stringify(original);
-    }
-  }
-  if (body !== undefined && Buffer.byteLength(body, "utf8") > 16384) throw new Error("invalid computer registration exceeds 16384 bytes");
+  const body = opts.intent ? JSON.stringify({ enabled: opts.intent.enabled, expectedRevision: opts.intent.expectedRevision })
+    : opts.method === "PUT" ? accountRegistrationBody(opts.metadata) : undefined;
+  if (body !== undefined && Buffer.byteLength(body) > ACCOUNT_REGISTRATION_MAX_BYTES)
+    throw new Error(`invalid computer registration exceeds ${ACCOUNT_REGISTRATION_MAX_BYTES} bytes`);
   const response = await idpFetch(url, { method: opts.method, headers, redirect: "manual", ...(opts.method === "PUT" ? { body } : {}) }, opts.signal);
   const etag = response.headers.get("etag");
   // A refusal can name a removed computer. Other error bodies stay unread.

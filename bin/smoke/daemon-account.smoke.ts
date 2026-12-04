@@ -12,7 +12,8 @@ import { remoteManagerClient, type ComputerVitals } from "@cotal-ai/manager";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { queryDaemon } from "../daemon/client.js";
-import { accountComputerId } from "../daemon/account-identity.js";
+import { accountComputerId, accountRecordDir } from "../daemon/account-identity.js";
+import { ACK_MAX_BYTES } from "../daemon/cloud-repair.js";
 
 const root = mkdtempSync(join(tmpdir(), "dacct-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && !["COTAL_TELEMETRY", "COTAL_SKIP_CONNECTOR_SEED"].includes(key)) delete process.env[key];
@@ -41,6 +42,9 @@ console.log("ok recorded Manager selection is read-only and refuses corrupt or l
 const machineHome = process.env.COTAL_HOME;
 const runtime = join(root, "rt"); mkdirSync(runtime, { mode: 0o700 });
 let registration: (Record<string, unknown> & { vitals?: ComputerVitals }) | undefined;
+let lastPutBytes = 0;
+let getsAfterPut = 0;
+let desiredSpaces: { id: string; slug: string; name: string; kind: string; role: string; unavailable: string }[] = [];
 let malformed = false;
 let wrongComputer = false;
 let observeGet: (() => void) | undefined;
@@ -63,13 +67,20 @@ const fixture = createServer((req, res) => {
   if (req.url === "/api/auth/token") { tokens++; res.writeHead(tokenBody.token ? tokenStatus : 401); res.end(JSON.stringify(tokenBody.token ? tokenBody : {})); return; }
   if (!machine) { res.writeHead(404); res.end("{}"); return; }
   if (req.method === "PUT") {
-    let body = "";
-    req.on("data", chunk => { body += String(chunk); });
-    req.on("end", () => { assert.ok(Buffer.byteLength(body) <= 16384); registration = JSON.parse(body) as typeof registration; });
     puts++;
-    persistedBeforePut = readdirSync(join(machineHome, "daemon", "accounts"), { recursive: true }).some(path => String(path).endsWith("computer.json"));
-    if (mode !== 200 && mode !== 304) { if (retryAfter) res.setHeader("retry-after", retryAfter); res.writeHead(mode); res.end(JSON.stringify(refusal ?? {})); return; }
-    res.end(JSON.stringify({ v: 1, machine: { id: machine[1], lastSeenAt: new Date().toISOString(), revision } })); return;
+    const chunks: Buffer[] = [];
+    req.on("data", chunk => { chunks.push(chunk); });
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      lastPutBytes = body.length;
+      getsAfterPut = gets;
+      assert.ok(body.length <= 16384);
+      registration = JSON.parse(body.toString("utf8")) as typeof registration;
+      persistedBeforePut = readdirSync(join(machineHome, "daemon", "accounts"), { recursive: true }).some(path => String(path).endsWith("computer.json"));
+      if (mode !== 200 && mode !== 304) { if (retryAfter) res.setHeader("retry-after", retryAfter); res.writeHead(mode); res.end(JSON.stringify(refusal ?? {})); return; }
+      res.end(JSON.stringify({ v: 1, machine: { id: machine[1], lastSeenAt: new Date().toISOString(), revision } }));
+    });
+    return;
   }
   gets++; conditional = req.headers["if-none-match"] as string | undefined;
   observeGet?.();
@@ -77,7 +88,9 @@ const fixture = createServer((req, res) => {
   if (holdNext) { heldReply = res; return; }
   if (mode !== 200) { if (retryAfter) res.setHeader("retry-after", retryAfter); res.writeHead(mode); res.end(mode === 304 ? undefined : JSON.stringify(refusal ?? {})); return; }
   res.setHeader("etag", etag);
-  res.end(JSON.stringify({ v: 1, machineId: wrongComputer ? "another-computer" : machine[1], revision, ...(malformed ? {} : { bindingRevisions: {} }), account: { idpUrl, issuer, sub: "owner" }, spaces: [] }));
+  res.end(JSON.stringify({ v: 1, machineId: wrongComputer ? "another-computer" : machine[1], revision,
+    ...(malformed ? {} : { bindingRevisions: Object.fromEntries(desiredSpaces.map(({ id }) => [id, revision])) }),
+    account: { idpUrl, issuer, sub: "owner" }, spaces: desiredSpaces }));
 });
 await new Promise<void>(resolve => fixture.listen(0, "127.0.0.1", resolve));
 const issuer = `http://127.0.0.1:${(fixture.address() as { port: number }).port}`;
@@ -91,6 +104,75 @@ async function until(test: () => boolean, label: string, timeoutMs = 12_000) {
   while (!test() && Date.now() < end) await sleep(50);
   assert.ok(test(), label);
   console.log(`ok ${label}`);
+}
+function repairAnswer(spaceIds: string[]) {
+  return { revision: 7, state: "planned", completedAt: "2026-12-04T00:00:00.000Z", digest: "a".repeat(64),
+    steps: [{ step: "spaces", outcome: "fix", found: `${spaceIds.length} spaces have stopped on this computer.`, change: "Start those spaces again.", spaces: spaceIds }] };
+}
+const jsonBytes = (value: object) => Buffer.byteLength(JSON.stringify(value));
+
+async function checkRepairReportBudget() {
+  const record = join(accountRecordDir(machineHome, { issuer, sub: "owner" }), "repair.json");
+  const spaces = Array.from({ length: 85 }, (_, i) => ({ id: `sp_${i}_${"x".repeat(116)}`, slug: `unavailable-${i}`, name: `Unavailable ${i}`,
+    kind: "team", role: "owner", unavailable: "fixture space" }));
+  const repair = repairAnswer(spaces.slice(0, 45).map(({ id }) => id));
+  const bytes = JSON.stringify({ v: 1, handled: repair.revision, ack: repair });
+  assert.ok(jsonBytes(repair) <= ACK_MAX_BYTES);
+  writeFileSync(record, bytes, { mode: 0o600 });
+  try {
+    await daemon.close();
+    const before = gets;
+    desiredSpaces = spaces;
+    revision = 2;
+    daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome });
+    await until(() => gets > before && daemon.status().account?.desiredRevision === revision, "restart loads the saved ack and reads desired spaces");
+    assert.deepEqual(registration?.repair, repair);
+    const report = spaces.map(({ id }) => ({ spaceId: id, code: "space-unavailable", action: "none" }));
+    assert.ok(jsonBytes({ ...registration, managerStartFailures: report }) > 16384, "even the compact report and ack together exceed the limit");
+    assert.ok(jsonBytes({ ...registration, repair: undefined, managerStartFailures: report }) <= 16384, "the compact report fits without the ack");
+    await until(() => getsAfterPut > before && !Object.hasOwn(registration ?? {}, "managerStartFailures") && gets > getsAfterPut,
+      "the oversized heartbeat drops the report, sends the saved ack and polls again");
+    assert.deepEqual(registration?.repair, repair);
+    assert.equal(readFileSync(record, "utf8"), bytes);
+    console.log(`ok saved ack heartbeat: ${lastPutBytes} bytes, desired-spaces GET followed PUT`);
+  } finally {
+    await daemon.close();
+    renameSync(record, `${record}.tested`);
+    desiredSpaces = [];
+    revision = 1;
+  }
+  const before = gets;
+  daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome });
+  await until(() => gets > before && daemon.status().account?.desiredRevision === revision, "restored the normal desired-spaces fixture");
+}
+
+async function checkRepairTrim(identity: string, metadata: NonNullable<Parameters<typeof requestAccountMachine>[0]["metadata"]>) {
+  const { steps: [first], ...head } = repairAnswer(["sp_first"]);
+  const steps = [first!, { ...first!, spaces: [`sp_${"界".repeat(96)}`] }, { ...first!, spaces: ["sp_third"] }];
+  const trimmedSteps = steps.map(({ change: _, ...step }) => step);
+  const repair = { ...head, steps };
+  const send = async (value: typeof metadata) => {
+    const response = await requestAccountMachine({ dir: machineHome, idpUrl, machineId: identity, method: "PUT", metadata: value });
+    assert.equal(response.status, 200);
+  };
+  const atBytes = (candidate: object, bytes: number) => ({ ...metadata, name: "x".repeat(bytes - jsonBytes({ ...candidate, name: "" })) });
+  const compact = { ...head, steps: trimmedSteps, trimmed: true };
+  const fitsAfterChanges = atBytes({ ...metadata, repair: compact }, 16384);
+  await send({ ...fitsAfterChanges, repair });
+  assert.deepEqual(registration?.repair, compact, "changing only the sentences is enough");
+  assert.equal(lastPutBytes, 16384, "the limit is inclusive");
+
+  const fitsWithPrefix = atBytes({ ...metadata, repair: { ...compact, steps: trimmedSteps.slice(0, 1) } }, 16380);
+  await send({ ...fitsWithPrefix, repair });
+  assert.deepEqual(registration?.repair, { ...compact, steps: trimmedSteps.slice(0, 1) }, "only a prefix fits the UTF-8 byte budget");
+  assert.equal(lastPutBytes, 16380);
+
+  const bare = atBytes(metadata, 16384);
+  await send({ ...bare, repair });
+  assert.deepEqual(registration, bare, "an ack whose header cannot fit is omitted");
+  assert.equal(lastPutBytes, 16384);
+  assert.ok(steps.every(step => step.change), "compaction never mutates the caller's ack");
+  console.log("ok repair compaction keeps the longest fitting prefix or omits the ack");
 }
 async function checkRetryTimers() {
   const startRetry = async () => {
@@ -158,6 +240,7 @@ try {
   const initialRegistration = registration;
   assert.equal(initialRegistration?.vitals, undefined, "initial registration does not wait for sampling");
   assert.deepEqual(initialRegistration?.managerStartFailures, [], "no failure is an explicit empty list");
+  await checkRepairReportBudget();
   await checkRetryTimers();
   await until(() => !!daemon.status().vitals, "background sample becomes available");
   const beforeVitals = daemon.status().vitals;
@@ -217,6 +300,7 @@ try {
   await until(() => puts > beforeFallback && registration?.name === legacy.name, "encoded non-ASCII failure rows leave the legacy heartbeat intact when compact rows cannot fit");
   assert.deepEqual(registration, legacy);
   console.log(`ok legacy metadata ${Buffer.byteLength(JSON.stringify(legacy))} bytes; compact report ${Buffer.byteLength(oversized)} bytes`);
+  await checkRepairTrim(identity, { ...legacy, name: "repair-trim", capabilities: ["repair-v1"] });
   const beforeOversize = puts;
   await assert.rejects(() => requestAccountMachine({ dir: machineHome, idpUrl, machineId: identity, method: "PUT", metadata: { name: "x".repeat(16384), platform: "linux", daemonVersion: "test", managers: [], vitals } }), /exceeds 16384 bytes/);
   assert.equal(puts, beforeOversize, "oversized registration refuses before network");

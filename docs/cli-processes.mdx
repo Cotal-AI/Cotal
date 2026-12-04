@@ -972,9 +972,9 @@ computer's name. A change in that list is sent with the next poll.
 The heartbeat's `managerStartFailures` lists observed Manager startup failures for desired spaces.
 Each entry has `spaceId` as in `managers`, a stable `code`, an `action` (`repair`, `sign-in` or
 `none`), and a fixed plain-language `message` when it fits. If the heartbeat exceeds 16 KiB,
-the daemon removes the messages. If it still exceeds the limit, the daemon sends the original
-metadata without the report if that fits. Repair asks the computer to retry and repair
-its local setup. Sign-in is for the space and requires the person at the computer. A 429, a 5xx or no answer from the token route during a start reports `space-unavailable` with no action, as the account poll keeps the session through the same answers. The report
+the daemon removes the messages. If it still exceeds the limit, the daemon removes the report
+before [trimming the repair ack](#repair-requested-from-the-account). Repair asks the computer to
+retry and repair its local setup. Sign-in is for the space and requires the person at the computer. A 429, a 5xx or no answer from the token route during a start reports `space-unavailable` with no action, as the account poll keeps the session through the same answers. The report
 contains no local error text, paths, account names or credentials. When the daemon observes
 recovery or the space is turned off, it sends the updated list at the next poll. A failed status
 probe alone does not report a startup failure for a running Manager. After a daemon restart,
@@ -1075,8 +1075,12 @@ when that save fails. With no readable record, the first `apply` seen is answere
 does not run. So a repeated request, an unchanged poll, a restart, a power cut or a lost record
 never runs a revision again. A digest stays valid whenever the computer is back in the same state,
 so an apply at a new revision with an earlier digest runs if nothing changed. Once an account has
-handled a revision, every heartbeat for it carries the latest ack. A newer revision replaces an
-older one that has not started, so a new `plan` withdraws an `apply` that is waiting. When several
+handled a revision, its heartbeats include the latest ack when it fits. If the heartbeat is still
+over 16 KiB after dropping the Manager start-failure report, the daemon removes the ack's `change`
+sentences, then trailing steps as needed, and marks the sent ack with `trimmed: true`. If even that
+ack cannot fit alongside the rest of the metadata, the daemon leaves it out. The saved ack is
+unchanged. A newer revision replaces an older one that has not started, so a new `plan` withdraws an
+`apply` that is waiting. When several
 accounts ask in the same poll, one read of the computer answers every plan request, identical
 applies share one run, and each account gets its own ack.
 
