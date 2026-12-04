@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, parse, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -29,15 +29,14 @@ const fixed = !process.env.GITHUB_REF_NAME?.endsWith("-red");
 const registry = await proofRegistry(output, repo, fixed);
 process.env.npm_config_registry = registry.url;
 const results = [];
-try {
-for (const forceRefusal of [false, true]) {
-  if (forceRefusal) {
-    process.env.RUNNER_TEMP = join(homedir(), "cotal-rollback-cell");
-    assert.notEqual(parse(process.env.RUNNER_TEMP).root, drive, "rollback must use a separate drive with an accepted owner");
-  }
+const rollbackHome = mkdtempSync(join(homedir(), "cotal-rollback-"));
+assert.notEqual(parse(rollbackHome).root, drive, "rollback must use a separate drive with an accepted owner");
+async function runCell(forceRefusal: boolean) {
   const nativeLoads = join(output, `native-loads-${forceRefusal}.jsonl`);
   const report = await matrixCell({
     source: "0.193.1", layout: "npm", state: "fresh", method: "self", "expected-target": "0.194.0",
+    // Keep only the test configuration on C:. The workspace volume is faster for npm replacement.
+    ...(forceRefusal && { configHome: rollbackHome }),
     output: join(output, forceRefusal ? "acl-refusal" : "drive-root"),
     prepare({ env, config, root }: { env: NodeJS.ProcessEnv; config: string; root: string }) {
       const preload = join(root, "record-native-loads.mjs");
@@ -66,11 +65,13 @@ if (process.argv.includes('install') && process.argv.includes('cotal-ai@0.193.1'
   const update = report.calls.find((row: { label: string }) => row.label === "upgrade under test");
   if (existsSync(nativeLoads)) console.log(readFileSync(nativeLoads, "utf8"));
   console.log(JSON.stringify({ forceRefusal, result: report.result, update, assertions: report.assertions, error: report.error }));
-  results.push({ update, report });
+  return { update, report };
 }
+try {
+  for (const forceRefusal of [false, true]) results.push(await runCell(forceRefusal));
 } finally {
-  process.env.RUNNER_TEMP = temp;
   await registry.close();
+  rmSync(rollbackHome, { recursive: true, force: true, maxRetries: 3 });
 }
 const upgrade = results[0]!;
 const rollback = results[1]!;
