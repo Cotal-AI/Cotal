@@ -74,9 +74,10 @@ minutes available. On a local user-auth mesh, the auth service reads the expiry 
 lifecycle registry. On restart, the Manager restores sleeping seats without launching them. A start
 failure returns a seat to sleep only when the Manager has proof the process start did not happen.
 The reply is `DEPENDENCY_UNAVAILABLE` with outcome `not-executed`: “`<name>`'s wake did not start;
-`<name>` is still asleep and can be woken again: `<cause>`”. If the start may have happened, wake and
-stop refuse with `OPERATION_UNKNOWN` until exit is proved. The Manager keeps custody and does not
-start a presence keeper while the process may still exist.
+`<name>` is still asleep and can be woken again: `<cause>`”. If the start may have happened and the
+Manager has no process identity, wake and stop refuse with `OPERATION_UNKNOWN`. The Manager keeps
+custody and does not start a presence keeper. Recovery from that state is tracked in
+[#12194](https://github.com/Cotal-AI/Cotal/issues/12194).
 
 
 ### Signer custody

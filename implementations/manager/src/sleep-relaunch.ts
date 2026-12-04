@@ -50,16 +50,19 @@ type WakeRelaunchFailure = { ok: false; error: string } & (
   | { code: "OPERATION_FAILED" | "OPERATION_UNKNOWN"; outcome?: never }
 );
 
-/** Use only where the launch has not reached spawn or the runtime has refused before handoff. */
-export function wakeDidNotStart(name: string, cause: unknown): WakeRelaunchFailure & { outcome: "not-executed" } {
+function wakeFailureCause(cause: unknown): string {
   const text = stripVTControlCharacters(rejectionText(cause))
     .replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim();
-  const reason = text.length > 300 ? `${text.slice(0, 300)}…` : text || "no cause was reported";
+  return text.length > 300 ? `${text.slice(0, 300)}…` : text || "no cause was reported";
+}
+
+/** Use only where the launch has not reached spawn or the runtime has refused before handoff. */
+export function wakeDidNotStart(name: string, cause: unknown): WakeRelaunchFailure & { outcome: "not-executed" } {
   return {
     ok: false,
     code: "DEPENDENCY_UNAVAILABLE",
     outcome: "not-executed",
-    error: `${name}'s wake did not start; ${name} is still asleep and can be woken again: ${reason}`,
+    error: `${name}'s wake did not start; ${name} is still asleep and can be woken again: ${wakeFailureCause(cause)}`,
   };
 }
 
@@ -415,7 +418,7 @@ export async function relaunchSleepingSeat(
       lifecycleUid: managed.lifecycleUid,
     };
   } catch (error) {
-    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${name}'s wake; custody was kept (${rejectionText(error)})` };
+    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${name}'s wake; custody was kept (${wakeFailureCause(error)})` };
   } finally {
     removeWakePersona(name, tempDir);
   }
@@ -503,8 +506,7 @@ async function resolveWakeLaunchSpec(
     cwd: wakeEntry.launch.cwd,
   };
   const spec = connector.buildLaunch(launchOpts);
-  spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(config, launchOpts.role), COTAL_HOST: hostname() };
-  return { ok: true as const, connector, runtime, launchOpts, spec, retainedSession };
+  return { ok: true as const, connector, runtime, launchOpts, spec, retainedSession, config };
 }
 
 async function prepareWakeStart(
@@ -519,6 +521,7 @@ async function prepareWakeStart(
     const built = await resolveWakeLaunchSpec(deps, record, wakeEntry, origSource, persistedSession);
     if (!built.ok) return wakeDidNotStart(wakeEntry.name, built.error);
     spec = built.spec;
+    spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(built.config, built.launchOpts.role), COTAL_HOST: hostname() };
     const principal = principalKey(seatOwnerOf(record), seatActorOf(record)).key;
     const joinedAfter = deps.m["ep"].getRoster()
       .filter((p) => p.card.id === principal && p.lifecycleUid === wakeEntry.identity.lifecycleUid)
@@ -561,7 +564,7 @@ async function spawnWokenProcess(
   } catch (error) {
     // A runtime can lose the handle after starting a child. Only SpawnRefused proves no handoff.
     if (error instanceof SpawnRefused) return wakeDidNotStart(wakeEntry.name, error);
-    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${wakeEntry.name}'s wake process did not start: ${rejectionText(error)}` };
+    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${wakeEntry.name}'s wake process did not start: ${wakeFailureCause(error)}` };
   }
   const idObj = record.agent.identity;
   const managed: ManagedAgent = {
