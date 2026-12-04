@@ -461,7 +461,7 @@ try {
     report.verdict = 'occupied update deferred; same LaunchAgent service, Manager, seat and Manager lease holder';
     console.log('RED', report.verdict);
     if (published) {
-      assert.equal(ok(await cli('--version')).trim(), `cotal-ai ${B}`, 'update must publish B before work is allowed to finish');
+      assert.equal(ok(await cli('--version')).split(/\r?\n/, 1)[0], `cotal-ai ${B}`, 'update must publish B before work is allowed to finish');
       writeFileSync(join(root, 'task-completed'), 'fixture task completed');
       await until(() => processStartTime(report.before.seat.pid), value => value !== report.before.seat.start);
       const activated = await waitForReplacement(report.before.service, space, B);
@@ -470,6 +470,10 @@ try {
       instance = undefined;
     }
   }
+} catch (error) {
+  report.failure = redactDiagnostic(String(error));
+  console.error(error);
+  throw error;
 } finally {
   try {
     if (instance) await cli('stop', 'hosted_update_worker', '--space', space, '--on', instance, '--json');
@@ -477,6 +481,12 @@ try {
   } finally {
     if (existsSync(join(cotalHome, 'daemon', 'daemon.log'))) {
       writeFileSync(join(output, 'daemon.log'), redactDiagnostic(readFileSync(join(cotalHome, 'daemon', 'daemon.log'), 'utf8')));
+    }
+    if (space) {
+      const state = join(cotalHome, 'daemon', `space.${Buffer.from(space).toString('hex')}`);
+      for (const [file, name] of [[join(state, 'manager-launchd.log'), 'manager-launchd.log'], [join(state, 'manager/manager.log'), 'manager.log']]) {
+        if (existsSync(file)) writeFileSync(join(output, name), redactDiagnostic(readFileSync(file, 'utf8').slice(-16384)));
+      }
     }
     writeFileSync(join(output, 'result.json'), JSON.stringify(report, null, 2));
     try { await closeLeaseWatch?.(); }
