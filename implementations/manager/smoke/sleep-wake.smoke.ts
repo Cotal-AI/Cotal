@@ -1595,11 +1595,12 @@ try {
     const bootSlot = await mgr["readStaticReconcileSlot"](bootName);
     const bootSleeper = readSeatRecord(staticWs, staticSpace, bootName);
     const bootKeeper = mgr["sleepComponent"].asleep.get(bootName)?.keeper;
+    const bootStarted = mgr["agents"].has(bootName);
     const bootWake = await mgr.wake(bootName);
     check("Cell 27 (boot): same-instance boot clears the refused reservation and restores the sleeper",
       bootSlot?.phase === "active" && bootSlot.runtime === undefined && bootSleeper?.state === "asleep" &&
-      bootKeeper !== undefined && bootWake.ok && mgr["agents"].get(bootName)?.handle.status() === "running",
-      { bootSlot, state: bootSleeper?.state, keeper: Boolean(bootKeeper), bootWake });
+      bootKeeper !== undefined && !bootStarted && bootWake.ok && mgr["agents"].get(bootName)?.handle.status() === "running",
+      { bootSlot, state: bootSleeper?.state, keeper: Boolean(bootKeeper), bootStarted, bootWake });
     if (!bootWake.ok) await retireCustodyClearFixture(mgr, bootName);
     else await mgr["opStop"]({ name: bootName }, "operator", true);
 
