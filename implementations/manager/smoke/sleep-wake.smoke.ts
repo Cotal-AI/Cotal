@@ -1187,6 +1187,7 @@ try {
         check("Cell 22h: an ordinary error from the start call stays OPERATION_UNKNOWN and does not move the seat to asleep",
           ambiguous?.ok === false &&
           ambiguous.code === "OPERATION_UNKNOWN" &&
+          ambiguous.error === "could not confirm ambiguous-seat's wake process did not start; custody was kept (smoke: the start call lost the handle)" &&
           wakeStarts === 1 &&
           hidden[0]?.status() === "running" &&
           held?.state === "waking" &&
@@ -1197,6 +1198,7 @@ try {
         check("Cell 22i: wake and stop refuse after an ambiguous start and do not attempt a second process",
           second?.ok === false &&
           second.code === "OPERATION_UNKNOWN" &&
+          second.error === "ambiguous-seat's wake process has not confirmed exit; custody was kept" &&
           stop?.ok === false && stop.code === "OPERATION_UNKNOWN" &&
           wakeStarts === 1 &&
           readSeatRecord(staticWs, staticSpace, "ambiguous-seat")?.state === "waking",
