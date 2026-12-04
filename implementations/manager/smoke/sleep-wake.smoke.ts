@@ -45,7 +45,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { emitSentinel } from "@cotal-ai/smoke-kit";
+import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
 import { processStatFields, processStartToken } from "@cotal-ai/seat";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
@@ -99,6 +99,8 @@ import { Manager, type ManagerOptions } from "../dist/index.js";
 import { readSeatRecord, seatRecordPath } from "../src/resume.js";
 import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
 import { MANAGER_CONTRACTS, managerClusterDocument } from "../src/manager-service-contract.js";
+
+if (process.platform !== "linux") skipSuite("sleep/wake crash recovery requires Linux PTY custody and process start tokens");
 
 const repoRoot = resolve(import.meta.dirname, "../../..");
 const piBinDir = process.env.COTAL_SMOKE_PI_BIN_DIR ?? join(repoRoot, "extensions", "pi", "node_modules", ".bin");
