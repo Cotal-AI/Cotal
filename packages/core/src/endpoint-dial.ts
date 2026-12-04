@@ -187,11 +187,10 @@ function startupPin(server: string) {
 /** Pick the dial function by SCHEME: `ws://`/`wss://` servers go through nats-core's
  *  `wsconnect` (the websocket transport - e.g. a broker published through an HTTPS edge at
  *  `wss://host/path`), everything else through the TCP transport. The websocket dial OWNS its
- *  transport options: a required TLS connection refuses any `ws://` target before dialing.
- *  `wss://` performs TLS itself, and the w3c transport refuses a `tls` block outright
- *  ("'tls' is not configurable"), so the block is removed after that check. Every websocket it
- *  opens is a {@link dialWebSocket} socket, which names a failed dial and bounds a close the peer
- *  never answers.
+ *  transport options: a required TLS connection checks that every target uses `wss://` before
+ *  dialing. `wss://` performs TLS itself, so `wssOnly` carries the requirement to the native
+ *  transport instead of a `tls` block. {@link dialWebSocket} names a failed dial and bounds a
+ *  close the peer never answers.
  *  A TCP dial that requires TLS to one IP address names that address as the host its certificate
  *  must cover (see {@link withDialedTlsHost}). */
 export function dialerFor(servers: string): typeof connect {
@@ -199,13 +198,13 @@ export function dialerFor(servers: string): typeof connect {
   if (pin) return (opts) => connect({ ...opts, servers: pin.endpoint,
     tls: { servername: pin.name } as NonNullable<NonNullable<typeof opts>["tls"]>, reconnect: false, ignoreClusterUpdates: true });
   if (!wsServers(servers)) return ((opts?: Parameters<typeof connect>[0]) => connect(withDialedTlsHost(servers, opts))) as typeof connect;
-  return ((opts: Parameters<typeof connect>[0]) => {
-    const { tls, ...rest } = (opts ?? {}) as Record<string, unknown>;
-    const targets = Array.isArray(rest.servers) ? rest.servers : String(rest.servers ?? servers).split(",");
-    if (tls && targets.some((target) => !/^wss:\/\//i.test(String(target).trim())))
+  return (opts) => {
+    const { tls, ...rest } = opts ?? {};
+    const targets = Array.isArray(rest.servers) ? rest.servers : (rest.servers ?? servers).split(",");
+    if (tls && targets.some((target) => !/^wss:\/\//i.test(target.trim())))
       return Promise.reject(new Error("TLS-required WebSocket connections must use wss:// for every server"));
-    return (wsconnect as unknown as typeof connect)({ ...rest, wsFactory: dialWebSocket } as Parameters<typeof connect>[0]);
-  }) as typeof connect;
+    return wsconnect({ ...rest, wssOnly: tls ? true : undefined, wsFactory: dialWebSocket });
+  };
 }
 
 /** `opts` for a dial to `servers`, with the IP address it names as the host a TLS certificate must

@@ -83,6 +83,10 @@ class DialedWebSocket {
     };
   }
 
+  get url(): string {
+    return this.socket.url;
+  }
+
   get binaryType(): WebSocket["binaryType"] {
     return this.socket.binaryType;
   }
@@ -123,6 +127,6 @@ class DialedWebSocket {
 
 /** nats-core's `wsFactory` for a websocket dial: `url` is the server address as listed. nats-core
  *  passes its connection options as a second argument, which this does not read. */
-export function dialWebSocket(url: string): Promise<{ socket: WebSocket; encrypted: boolean }> {
-  return Promise.resolve({ socket: new DialedWebSocket(url) as unknown as WebSocket, encrypted: url.startsWith("wss://") });
+export function dialWebSocket(url: string): Promise<{ socket: WebSocket }> {
+  return Promise.resolve({ socket: new DialedWebSocket(url) as unknown as WebSocket });
 }
