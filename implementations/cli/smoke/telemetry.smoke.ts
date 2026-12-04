@@ -964,6 +964,12 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const denied = seed.sent.find(body => body.event === "command");
   check("a refused checkout writer keeps the seed store and executable local", seed.status === 2 && seed.stdout.includes(marker) && denied?.errorCode === "DEPENDENCY_UNAVAILABLE"
     && denied.errorMessage === null && denied.errorStack === null && !JSON.stringify(seed.sent).includes(marker), shown(seed));
+  // A command without structured output prints the seed refusal itself and must still record it.
+  const plainSeed = await s.run(["ext", "remove", "@cotal-ai/acp"], { XDG_CONFIG_HOME: join(s.home, `config ${marker}`), COTAL_SKIP_CONNECTOR_SEED: undefined, COTAL_ALLOW_CHECKOUT_SEED: undefined });
+  const plainDenied = plainSeed.sent.find(body => body.event === "command");
+  check("ext remove refused by the seed records the refusal class, not a bare exit 1", plainSeed.status === 1 && plainSeed.stderr.includes(marker)
+    && plainDenied?.outcome === "refused" && plainDenied.errorCode === "DEPENDENCY_UNAVAILABLE" && plainDenied.errorStack === null
+    && !JSON.stringify(plainSeed.sent).includes(marker), { ...shown(plainSeed), event: plainDenied });
   const missing = await s.run(["spawn", "absent", "--dry-run", "--space", "existing", "--json"]), miss = missing.sent.find(body => body.event === "command");
   check("a missing launch persona shows the catalog only locally", missing.status === 2 && missing.stdout.includes(marker) && missing.stdout.includes("persona --space existing --json")
     && miss?.errorCode === "TARGET_NOT_FOUND" && miss.errorMessage === null && miss.errorStack === null && !JSON.stringify(missing.sent).includes(marker), shown(missing));
