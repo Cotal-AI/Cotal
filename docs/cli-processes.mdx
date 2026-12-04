@@ -207,8 +207,11 @@ trust.
 The broker URL in the registry entry decides the transport. A remote broker is often published
 over a `wss://` edge rather than a raw `nats://` port, and `supervise` dials whichever scheme the
 record holds, starting with the manager-authority registration it runs before the manager exists.
-The record also decides whether that registration requires TLS, so a participant never downgrades
-the credential exchange to a plaintext connection the registry did not describe.
+If the mesh record requires TLS, both `cotal manager start` and `cotal supervise` enforce it on their
+broker connections, including registration, workflow connections, and the connections of agents they
+launch. The requirement applies even when the recorded URL starts with `nats://`.
+The legacy browser console cannot open a terminal session over its plaintext WebSocket listener
+on a TLS-required mesh. Use `cotal attach` to open a terminal session there.
 
 Without that advertised host service or scope, `supervise` refuses before it starts a manager.
 Run `cotal spawn` without `--detach` to launch a foreground agent, or ask the space host to enable

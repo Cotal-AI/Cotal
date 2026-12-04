@@ -440,7 +440,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     token: material?.token || env.COTAL_TOKEN?.trim() || link?.token,
     user: link?.user,
     pass: link?.pass,
-    tls: envFlag(env, "COTAL_TLS") || link?.tls || false,
+    tls: material?.tlsRequired === true || envFlag(env, "COTAL_TLS") === true || link?.tls === true,
     feedbackKey: env.COTAL_FEEDBACK_KEY?.trim() || undefined,
     feedbackUrl: env.COTAL_FEEDBACK_URL?.trim() || undefined,
   };

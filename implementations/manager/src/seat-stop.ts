@@ -1,6 +1,6 @@
 import { assertValidName, clearGoalIndex, clearSpaceHistory, commitGoalResult, DEFAULT_SERVER, deprovisionTargetPrincipal, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, fenceLifecycleAcl, isChannelFamily, isConcreteChannel, managedRetirementOpId, mintCreds, newIdentity, parsePrincipalKey, principalKey, rejectionText, transitionGoal } from "@cotal-ai/core";
 import type { CleanupFailure, ControlReply, Presence } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, findMesh } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths } from "@cotal-ai/workspace";
 import { controlShutdown } from "./control-shutdown.js";
 import { removeInlineSnapshot } from "./launch.js";
 import { noteModelSet } from "./seat-model.js";
@@ -390,7 +390,7 @@ export class SeatStop {
     try {
       const creds = await mintCreds(this.auth!, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: a.id, lifecycleUid: a.lifecycleUid, memberChannels: [] } });
       await withTimeout(
-        fenceLifecycleAcl({ servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, targetId: a.id, lifecycleUid: a.lifecycleUid, creds }),
+        fenceLifecycleAcl({ servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, targetId: a.id, lifecycleUid: a.lifecycleUid, creds, tls: this.config.tlsRequired }),
         DEPROVISION_TIMEOUT_MS,
         `fence ${a.id}: the ACL fence timed out`,
       );
@@ -616,11 +616,10 @@ export class SeatStop {
     try {
       const creds = this.auth ? await mintCreds(this.auth, newIdentity(), "purger") : undefined;
       const servers = this.config.servers ?? DEFAULT_SERVER;
-      const mesh = findMesh(this.config.space);
       const result = await clearSpaceHistory({
         servers,
         space: this.config.space,
-        tls: mesh?.server === servers && mesh.tlsRequired === true,
+        tls: this.config.tlsRequired,
         creds,
         includeDms,
       });

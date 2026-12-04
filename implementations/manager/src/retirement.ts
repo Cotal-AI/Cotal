@@ -518,6 +518,7 @@ export class Retirement {
     const accounting = await this.deps.brokerTeardown(
       deprovisionAgent({
         servers: this.config.servers ?? DEFAULT_SERVER,
+        tls: this.config.tlsRequired,
         space: this.config.space,
         targetId: a.id,
         lifecycleUid: a.lifecycleUid,

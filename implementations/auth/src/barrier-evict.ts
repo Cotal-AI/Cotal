@@ -84,6 +84,7 @@ function confirmsConnections(data: unknown, expected: readonly KickTarget[]): bo
 export function makeDeliveryAdminEvictor(opts: {
   space: string;
   server: string;
+  tlsRequired?: boolean;
   dataAccount: ServiceKeys["dataAccount"];
   onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"];
   log: (line: string) => void;

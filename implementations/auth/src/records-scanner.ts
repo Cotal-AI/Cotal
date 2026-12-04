@@ -145,6 +145,7 @@ export interface RecordsScannerCandidate {
 
 export async function openRecordsScannerCandidate(opts: {
   server: string;
+  tlsRequired?: boolean;
   space: string;
   dataAccount: ServiceKeys["dataAccount"];
   onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"];
@@ -153,7 +154,7 @@ export async function openRecordsScannerCandidate(opts: {
   probe?: RecordsScannerProbe;
 }): Promise<RecordsScannerCandidate> {
   const client: AuthorityClient = await openAuthorityClient({
-    server: opts.server, space: opts.space, dataAccount: opts.dataAccount, label: `cotal:records-scan:${opts.space}`,
+    server: opts.server, tlsRequired: opts.tlsRequired, space: opts.space, dataAccount: opts.dataAccount, label: `cotal:records-scan:${opts.space}`,
     onConnection: opts.onConnection,
     grants: (id) => recordsScannerGrants(opts.space, id), log: opts.log, planeCandidate: true,
   });

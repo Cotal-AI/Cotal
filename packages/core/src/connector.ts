@@ -59,6 +59,8 @@ export interface LaunchOpts {
    *  generation the issuer bound and pins it into its caller rails. Static issued launches only. */
   acceptedToken?: string;
   servers?: string;
+  /** Require TLS when the launched session dials the broker. */
+  tlsRequired?: boolean;
   /** The agent's resolved access policy — the SAME read/post set the manager mints the agent's
    *  creds from. The connector forwards it (`COTAL_SUBSCRIBE` / `COTAL_ALLOW_SUBSCRIBE` /
    *  `COTAL_ALLOW_PUBLISH`) so the session's runtime read set matches its credentials. Essential

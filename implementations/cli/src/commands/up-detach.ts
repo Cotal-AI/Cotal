@@ -308,12 +308,12 @@ export async function awaitSpawnedListener(l: {
         if (info.server_name !== proof.name || info.tls_required !== true) throw exitedBeforeReady(l) ?? dnsListenerMismatch(server);
         proof = undefined;
       }
-      const reachable = await isReachable(server, l.creds ? { creds: l.creds } : undefined);
-      if (l.tls) await refuseUntrustedListener(server, l.creds);
+      const reachable = await isReachable(server, { creds: l.creds, tls: l.tls });
+      if (l.tls && !reachable) await refuseUntrustedListener(server, l.creds);
       return reachable;
     });
     if (!ready) throw exitedBeforeReady(l) ?? new Error(`nats-server did not become reachable at ${server} - see ${l.log}`);
-    facts = await brokerVersion(server, space, l.creds, l.dnsProof?.name);
+    facts = await brokerVersion(server, space, l.creds, l.dnsProof?.name, l.tls);
   } catch (e) {
     await stopFailedListener(child, true, l.heldLock);
     throw e;
@@ -393,13 +393,14 @@ export async function serveReadyListener(l: {
   heldLock?: MaintenanceLock;
 }): Promise<{ authService: boolean; controlPlane: Awaited<ReturnType<typeof ensureControlPlane>> | undefined }> {
   const { child, server, space, setup, transport } = l;
+  const tlsRequired = transport.kind === "tls-required";
   try {
     if (l.resumeAttempt) {
       const ordinaryResume = pendingOrdinaryResumes.has(l.resumeAttempt);
-      await recreateMemoryBuckets(server, space, setup, ordinaryResume ? { convertMembership: l.recreateMembershipStore === true } : undefined,
+      await recreateMemoryBuckets(server, space, tlsRequired, setup, ordinaryResume ? { convertMembership: l.recreateMembershipStore === true } : undefined,
         ordinaryResume ? l.seedFile : undefined);
     } else {
-      await postStart(server, space, setup, l.seedFile, l.recreateIssuedStores, l.recreateMembershipStore, true);
+      await postStart(server, space, tlsRequired, setup, l.seedFile, l.recreateIssuedStores, l.recreateMembershipStore, true);
     }
   } catch (e) {
     await stopFailedListener(child, true, l.heldLock);
@@ -424,7 +425,7 @@ export async function serveReadyListener(l: {
       space, server, root: cotalRoot(),
       mode: setup?.prepared ? "user" : setup ? "auth" : "open",
       // Record the transport decision even for plaintext. Omit the host unless the operator chose one.
-      tlsRequired: transport.kind === "tls-required",
+      tlsRequired,
       ...(svc.userAuth ? { userAuth: svc.userAuth } : {}),
       ...(attachHost ? { attachHost } : {}),
       ...(maxSessions !== undefined ? { maxSessions } : {}),
@@ -444,7 +445,7 @@ export async function serveReadyListener(l: {
   // An open mesh has no delivery daemon. Its mode is passed down because the root can still hold a
   // static stack's accounts. Class-2 credential renewal is NOT wired here: the MANAGER is the
   // renewal owner (it is resident in every mesh mode, where a foreground `up` process is not).
-  const controlPlane = await startDeliveryWithBroker(space, server, transport.kind === "tls-required", {
+  const controlPlane = await startDeliveryWithBroker(space, server, tlsRequired, {
     open: setup === undefined,
     onDeliveryExit: l.onDeliveryExit,
     runtime: l.runtime,
@@ -1027,7 +1028,7 @@ function brokerRecoveryEvidence(log?: string): { evidence: number; restoring: bo
 async function refuseUntrustedListener(server: string, creds?: string): Promise<void> {
   let code: unknown, reason = "";
   try {
-    const nc = await dialerFor(server)({ servers: server, timeout: 1_000, reconnect: false, maxReconnectAttempts: 0, ...standaloneConnectOpts({ creds, tls: false }) });
+    const nc = await dialerFor(server)({ servers: server, timeout: 1_000, reconnect: false, maxReconnectAttempts: 0, ...standaloneConnectOpts({ creds, tls: true }) });
     await nc.close();
     return;
   } catch (e) {

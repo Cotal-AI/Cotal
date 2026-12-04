@@ -11,8 +11,7 @@
 import { jetstreamManager, type JetStreamManager, type StreamConfig } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { drainAndClose } from "./connection-cleanup.js";
-import { dialerFor } from "./endpoint-dial.js";
-import { standaloneConnectOpts } from "./standalone-connect.js";
+import { connectOperation } from "./standalone-connect.js";
 import { isStreamNotFound } from "./jetstream-missing.js";
 import { artifactAttachBucket, artifactPossessBucket, artifactReserveBucket } from "./subjects.js";
 
@@ -66,8 +65,8 @@ export async function ensureArtifactIndexStores(jsm: JetStreamManager, kvm: Kvm,
 /** The running-space upgrade path: `cotal up` on a space that is already running never reaches
  *  setup, so a space created before these stores existed gets them here. Returns the backing
  *  streams it created, so the caller can say so; a store that already exists is only verified. */
-export async function reconcileArtifactIndexStores(opts: { servers: string; space: string; creds?: string }): Promise<string[]> {
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ creds: opts.creds, tls: false }) });
+export async function reconcileArtifactIndexStores(opts: { servers: string; space: string; creds?: string; tls?: boolean }): Promise<string[]> {
+  const nc = await connectOperation(opts.servers, opts);
   try {
     const jsm = await jetstreamManager(nc);
     const created: string[] = [];

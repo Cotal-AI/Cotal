@@ -5,7 +5,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:f
 import { join, resolve } from "node:path";
 import { CotalEndpoint, accountFromCreds, DEFAULT_SERVER, DEV_OWNER, injectedSecretStoreIdentity, type DeprovisionResourceAccounting, type IssuedBinding, type IssuedStore, mintLifecycleUid, parsePrincipalKey, principalKey, probeConnect, resolveAuthProvider } from "@cotal-ai/core";
 import { retainConnectorSeat } from "@cotal-ai/workspace";
-import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInstanceIdentity, manifestExtensionNames, materializeFromManifest, runtimeInstallHint, spaceKey, userAuthStateDir, workspaceSecretStore, type ManagerInstanceIdentity, type SeatCap } from "@cotal-ai/workspace";
+import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInstanceIdentity, manifestExtensionNames, materializeFromManifest, runtimeInstallHint, spaceKey, tlsIntent, userAuthStateDir, workspaceSecretStore, type ManagerInstanceIdentity, type SeatCap } from "@cotal-ai/workspace";
 import type { PersonaEndpoint, RunAdmission, Connector, FixedOptions, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeProvider, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
 import {
   createRuntime,
@@ -113,6 +113,7 @@ export interface ManagerOptions {
    * and refuses any runtime. Local NONE requires a fresh or previously classified instance. */
   execution?: "runtime" | "none";
   servers?: string;
+  tlsRequired?: boolean;
   name?: string;
   /** Spawn backend. `auto` (default) → pty; external runtimes are explicit-only. */
   runtime?: RuntimeMode;
@@ -808,6 +809,7 @@ export class Manager {
       throw new Error("pooled control requires a closed host-issued all-duty renewal callback before construction");
     config.space = opts.space;
     config.servers = opts.servers;
+    config.tlsRequired = tlsIntent(opts.servers ?? DEFAULT_SERVER, opts.tlsRequired === true);
     config.name = opts.name ?? "manager";
     config.workspaceRoot = opts.workspaceRoot ?? findCotalRoot();
     config.onServiceIdentity = opts.onServiceIdentity;
@@ -868,7 +870,7 @@ export class Manager {
       opts.consolePort ?? 0,
       // The console's mesh §13.6 session establisher — injected ONLY when a broker ws
       // listener exists (cotal up allocated a wsPort). Never a second plane; it drives THE plane.
-      opts.wsPort !== undefined ? (name) => this.establishConsoleSession(name) : undefined,
+      opts.wsPort !== undefined && !config.tlsRequired ? (name) => this.establishConsoleSession(name) : undefined,
       // Loopback unless the OPERATOR said otherwise. A broker *dial* address is not a manager *bind*
       // address: deriving one from the other breaks every topology where they differ (a manager
       // supervising a broker on another host cannot bind that host's address at all, and a failover
@@ -1825,12 +1827,8 @@ export class Manager {
   /** {@link PreservedResume.resumePreservedAgent}. */
   protected resumePreservedAgent(...args: Parameters<PreservedResume["resumePreservedAgent"]>): ReturnType<PreservedResume["resumePreservedAgent"]> { return this.preservedResumeComponent.resumePreservedAgent(...args); }
 
-
-
-
-
   protected probeStaticCredential(creds: string) {
-    return probeConnect(this.config.servers ?? DEFAULT_SERVER, { creds, timeoutMs: 5_000 });
+    return probeConnect(this.config.servers ?? DEFAULT_SERVER, { creds, tls: this.config.tlsRequired, timeoutMs: 5_000 });
   }
 
 

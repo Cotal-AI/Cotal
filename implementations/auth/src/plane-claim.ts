@@ -378,6 +378,7 @@ export async function acquirePlaneClaim(opts: {
 export function makeDeliveryAdminPlaneOracle(opts: {
   space: string;
   server: string;
+  tlsRequired?: boolean;
   dataAccount: ServiceKeys["dataAccount"];
   onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"];
   log: (line: string) => void;
@@ -415,6 +416,7 @@ export function makeDeliveryAdminPlaneOracle(opts: {
 export function makeDeliveryAdminPrincipalOracle(opts: {
   space: string;
   server: string;
+  tlsRequired?: boolean;
   dataAccount: ServiceKeys["dataAccount"];
   onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"];
   log: (line: string) => void;

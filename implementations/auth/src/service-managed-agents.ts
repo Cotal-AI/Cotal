@@ -155,6 +155,7 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
           const provisioner = new CotalEndpoint({
             space,
             servers: server,
+            tls: opts.tlsRequired,
             onConnection: (nc) => onConnection?.(nc, `cotal:provisioner:${space}`),
             channels: [],
             creds: await mintCreds(issuerAuth(), identity, "provisioner"),

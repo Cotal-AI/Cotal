@@ -55,6 +55,7 @@ import {
 } from "@cotal-ai/workspace";
 import {
   isReachable,
+  probeConnect,
   MANAGER_START_PAYLOAD_FLOOR,
   realDirNoSymlink,
 } from "@cotal-ai/core";
@@ -873,7 +874,11 @@ async function liveUnownedBrokers(context: LocalProcessContext): Promise<Array<{
   const matching = meshesForRoot(context.root);
   const live: Array<{ space: string; server: string }> = [];
   for (const mesh of matching) {
-    if (await isReachable(mesh.server)) live.push({ space: mesh.space, server: mesh.server });
+    if (mesh.tlsRequired) {
+      const probe = await probeConnect(mesh.server, { tls: true });
+      // A transport mismatch still proves the address is occupied by a listener we don't own.
+      if (probe.ok || probe.reason === "auth-required" || probe.reason === "tls-unsupported") live.push({ space: mesh.space, server: mesh.server });
+    } else if (await isReachable(mesh.server)) live.push({ space: mesh.space, server: mesh.server });
   }
   return live;
 }

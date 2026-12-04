@@ -369,7 +369,7 @@ async function proveBoundListener(
   const auth = await resumeControlAuth(attempt.root, attempt.mode);
   const nc = await dialerFor(attempt.server)({
     servers: attempt.server,
-    ...standaloneConnectOpts({ ...auth, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }),
+    ...standaloneConnectOpts({ ...auth, tls: mesh?.tlsRequired === true || adoptedTlsRequired(attempt.root) }),
     maxReconnectAttempts: 0,
   });
   try {
@@ -591,7 +591,8 @@ export async function adoptProvenListener(
   heldLock?: MaintenanceLock,
   channels?: string,
 ): Promise<void> {
-  await recreateAdoptedMemoryBuckets(attempt.root, attempt.space, attempt.server, attempt.mode, channels);
+  const tlsRequired = findMesh(attempt.space)?.tlsRequired === true || adoptedTlsRequired(attempt.root);
+  await recreateAdoptedMemoryBuckets(attempt.root, attempt.space, attempt.server, attempt.mode, tlsRequired, channels);
   const svc = await ensureRecoveredUserAuth(attempt);
   // Read the recorded exposure BEFORE re-recording: `recordOurMesh` writes the entry whole, so a
   // record built without this field would erase the operator's decision, and the adopted manager
@@ -599,8 +600,6 @@ export async function adoptProvenListener(
   const attachHost = attachHostFor(attempt.space);
   const maxSessions = maxSessionsFor(attempt.space);
   const serve = serveFor(attempt.space);
-  // Adopted from the recorded policy: an adopted listener was started from it, never from a default.
-  const tlsRequired = adoptedTlsRequired(attempt.root);
   recordOurMesh({
     space: attempt.space,
     server: attempt.server,

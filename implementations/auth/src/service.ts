@@ -251,6 +251,7 @@ export function runtimeSelection(options: AuthServiceRuntimeOptions): AuthServic
 /** Inputs to the sealed authority-plane composition. */
 export interface OpenAuthAuthorityPlaneOptions extends AuthServiceRuntimeOptions {
   server: string;
+  tlsRequired?: boolean;
   space: string;
   /** The provider state dir — the file-ledger connect arm reads it fresh per connect. */
   dir: string;
@@ -418,7 +419,8 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     throw new Error("auth-service: registry requires an explicitly assigned secret store");
   if (opts.registry === undefined && opts.registryCredentialTtlSeconds !== undefined)
     throw new Error("auth-service: registryCredentialTtlSeconds requires a registry implementation");
-  const { server, space, dataAccount, log } = opts;
+  const { server, tlsRequired, space, dataAccount, log } = opts;
+  const broker = { server, tlsRequired, space, dataAccount, log, onConnection };
   const cancelObservations = new RunCancelObservations(space, opts.runCancelLimits);
   const standingTtl = opts.standingRenewableTtlSeconds ?? STANDING_RENEWABLE_TTL_SEC;
   if (!Number.isSafeInteger(standingTtl) || standingTtl < 5 || standingTtl > STANDING_RENEWABLE_TTL_SEC) {
@@ -427,11 +429,11 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   // The plane's held issuer session for connect-time issuance (SPEC 13.15). It dials nothing until
   // the first issuance, and closes with the plane: on close, on a fence and on a failed open.
   const issuer = holdIssuerSession({
-    servers: server, space, auth: dataAccountAuth(space, dataAccount), tls: false, name: `cotal:auth-issuer:${space}`,
+    servers: server, space, auth: dataAccountAuth(space, dataAccount), tls: tlsRequired === true, name: `cotal:auth-issuer:${space}`,
     ...(opts.issuerSessionTtlSeconds !== undefined ? { ttlSeconds: opts.issuerSessionTtlSeconds } : {}),
   });
   unwind.push(() => issuer.close());
-  const writer = await openAuthorityClient({ onConnection, server, space, dataAccount, label: `cotal:auth-mint:${space}`, grants: (id) => authorityWriterGrants(space, id), log });
+  const writer = await openAuthorityClient({ ...broker, label: `cotal:auth-mint:${space}`, grants: (id) => authorityWriterGrants(space, id) });
   unwind.push(() => writer.close());
   await ensureAuthorityStores(await jetstreamManager(writer.nc), new Kvm(writer.nc), space);
   const registry = await openLifecycleRegistry(writer.nc, space);
@@ -451,10 +453,9 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     const iid = authIdentity.instanceId;
     const artifacts = authClusterArtifacts();
     const values = [...authContractArtifactValues(), artifacts.document, artifacts.manifest];
-    const regClient = await openAuthorityClient({ onConnection,
-      server, space, dataAccount, label: `cotal:auth-registration:${space}`,
+    const regClient = await openAuthorityClient({ ...broker,
+      label: `cotal:auth-registration:${space}`,
       grants: (id) => registrationExecutorGrants(space, id, AUTH_SERVICE_ENDPOINT, iid),
-      log,
     });
     try {
       const { grant } = await registerSelfAuthorizedInstance(regClient.nc, {
@@ -468,13 +469,13 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       await regClient.close();
     }
   }
-  const reader = await openSupervisedConnectReader({ onConnection, server, space, dataAccount, log });
+  const reader = await openSupervisedConnectReader(broker);
   unwind.push(() => reader.close());
   // The typed remote-manager issuer is a distinct self-minted connection. It adds only the
   // endpoint-manager gate/credential family to the root issuance surface and is never exposed as
   // a generic mint endpoint. Its JWTs are signed for caller-generated public nkeys; private seeds
   // stay on the participant machine.
-  const remoteIssuer = await openAuthorityClient({ onConnection, server, space, dataAccount, label: `cotal:remote-manager-issuer:${space}`, grants: (id) => remoteManagerIssuerGrants(space, id), log });
+  const remoteIssuer = await openAuthorityClient({ ...broker, label: `cotal:remote-manager-issuer:${space}`, grants: (id) => remoteManagerIssuerGrants(space, id) });
   unwind.push(() => remoteIssuer.close());
 
   // The BARRIER EXECUTOR: the third self-minted connection, with its own registry bind — the
@@ -515,17 +516,17 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     settleFatal(reason);
   };
   void fenced.then(() => issuer.close());
-  const barrier = await openAuthorityClient({ onConnection, server, space, dataAccount, label: `cotal:auth-barrier:${space}`, grants: (id) => authorityBarrierGrants(space, id), log });
+  const barrier = await openAuthorityClient({ ...broker, label: `cotal:auth-barrier:${space}`, grants: (id) => authorityBarrierGrants(space, id) });
   unwind.push(() => barrier.close());
   // Unwound after both scanners close: held → released is valid only once neither scanner can act.
   // A failed open throws its own error, so a release failing on the way out is only logged: the
   // row stays held and the next open reclaims it like a crash.
   unwind.push(async () => hold?.release().catch((r: Error) => log(r.message)));
-  const ledgerCand = await openAuthLedgerScannerCandidate({ onConnection, server, space, dataAccount, log });
+  const ledgerCand = await openAuthLedgerScannerCandidate(broker);
   unwind.push(() => ledgerCand.close());
-  const recordsCand = await openRecordsScannerCandidate({ onConnection, server, space, dataAccount, log });
+  const recordsCand = await openRecordsScannerCandidate(broker);
   unwind.push(() => recordsCand.close());
-  const oracle = opts.probePlaneOracle ?? makeDeliveryAdminPlaneOracle({ onConnection, space, server, dataAccount, log });
+  const oracle = opts.probePlaneOracle ?? makeDeliveryAdminPlaneOracle(broker);
   hold = await acquirePlaneClaim({ nc: barrier.nc, space, ledger: ledgerCand.tuple, records: recordsCand.tuple, oracle, log });
   const scanner = ledgerCand.activate(hold.guard);
   const recordsScanner = recordsCand.activate(hold.guard);
@@ -550,7 +551,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   unwind.push(async () => { closing = true; });
   opts.probePlaneDeath?.({ ledger: () => ledgerCand.close(), records: () => recordsCand.close() });
   const barrierReg = await openLifecycleRegistry(barrier.nc, space, scanner, recordsScanner);
-  const evictPrincipal = opts.probeEvictor ?? makeDeliveryAdminEvictor({ onConnection, space, server, dataAccount, log });
+  const evictPrincipal = opts.probeEvictor ?? makeDeliveryAdminEvictor(broker);
   // The RETIREMENT deps (#29 piece 4): the barrier's injected mechanics, assembled from reviewed
   // §13.9 profiles only. The obligation drain runs per endpoint on a SHORT-LIVED client minted
   // with that endpoint's admission-mediator profile (the daemon owns no standing mediator; the
@@ -573,15 +574,13 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   //     effect gets the EffectCancelledFact union member. Never a forged success: a reader sees
   //     the effect did NOT run and which retirement cancelled it; a racing real completion wins
   //     by landing first.
-  const repairers = makeDrainRepairers({ onConnection, server, space, dataAccount, log });
+  const repairers = makeDrainRepairers(broker);
   const retirement: RetirementDeps = {
     evictPrincipal,
     drainTargetObligations: async (endpoint, targetUid, opId) => {
-      const drain = await openAuthorityClient({ onConnection,
-        server, space, dataAccount,
+      const drain = await openAuthorityClient({ ...broker,
         label: `cotal:ep-drain:${space}:${endpoint}`,
         grants: (id) => admissionMediatorGrants(space, endpoint, id),
-        log,
       });
       try {
         await drainTargetForEndpoint(await openAdmissionMediator(drain.nc, space, endpoint, { recordsScanner }), targetUid, {
@@ -593,7 +592,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
         await drain.close();
       }
     },
-    ...makeRetirementCleaners({ onConnection, server, space, dataAccount, log }),
+    ...makeRetirementCleaners(broker),
     now: Date.now,
   };
   // Boot crash-resume BEFORE the plane answers anything (SPEC 13.1): finish every takeover this
@@ -610,12 +609,12 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   // stays with the plane's own registry + retirement deps (the drain rides the ONE sealed records
   // scanner exactly like the boot resume); the listener only authorizes (subject attribution +
   // the FRESH space-manager-lease holder check) and dispatches.
-  const authAdmin = await openAuthAdminListener({ onConnection, server, space, dataAccount, reg: barrierReg, retirement, barrierFlight: retirementFlights, instanceId: authServeInstanceId, epoch: authServeGrant.epoch, grant: authServeGrant, log });
+  const authAdmin = await openAuthAdminListener({ ...broker, reg: barrierReg, retirement, barrierFlight: retirementFlights, instanceId: authServeInstanceId, epoch: authServeGrant.epoch, grant: authServeGrant });
   unwind.push(() => authAdmin.close());
   if (opts.registry !== undefined) {
     unwind.push(async () => { await registryHost?.close(); });
     await openAuthRegistry({
-      server, space, dataAccount, log, onConnection, store: opts.registryStore!,
+      ...broker, store: opts.registryStore!,
       implementation: opts.registry, signal: registryFence.signal,
       ...(opts.registryCredentialTtlSeconds !== undefined ? { ttlSeconds: opts.registryCredentialTtlSeconds } : {}),
       onCustody: (handle) => { registryHost = handle; },
@@ -718,7 +717,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   unwind.push(drainCallerPayload);
   if (opts.serviceEndpoints !== undefined) {
     const label = `cotal:service-host-discovery:${space}`;
-    const d = discoveryClient = await openAuthorityClient({ onConnection, server, space, dataAccount, label, grants: (id) => serviceHostDiscoveryGrants(space, id), log,
+    const d = discoveryClient = await openAuthorityClient({ ...broker, label, grants: (id) => serviceHostDiscoveryGrants(space, id),
       onRenewalFailure: () => {
         log(`${label}: credential renewal failed - service host discovery is closed until the auth plane is opened again`);
         void discoveryClient?.close().catch(() => {});
@@ -741,7 +740,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       serving: { readContractArtifact },
       evictPrincipal: (principal) => evictPrincipal(principal),
       openEffect: async (scope) => {
-        const opened = await openServiceHostEffect({ onConnection, server, space, dataAccount, log }, scope);
+        const opened = await openServiceHostEffect(broker, scope);
         const effect: ServiceHostEffect = { ...opened, close: async () => { await opened.close(); openEffects.delete(effect); } };
         openEffects.add(effect);
         if (probeEffect !== undefined) {
@@ -752,14 +751,14 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     });
     unwind.push(() => engine.close());
     if (opts.serviceEndpoints.callerPayload !== undefined) {
-      verifyCallerPayload = await bootstrapServiceCallerPayload({ onConnection, registry: discovery, hold: hold!, servers: server,
+      verifyCallerPayload = await bootstrapServiceCallerPayload({ onConnection, registry: discovery, hold: hold!, servers: server, tlsRequired,
         accountPublicKey: dataAccount.pub, dataAccount, source: opts.serviceEndpoints.callerPayload });
     }
     // The canonical void closure (SPEC 13.7) is the host's to publish: every payload-free command
     // names it, and a registration that submitted only its cluster closures resolves against it.
     // Create-only under an effect scoped to exactly these two artifacts; a store that holds them
     // already answers without a write.
-    await publishCanonicalVoidClosure({ onConnection, server, space, dataAccount, log });
+    await publishCanonicalVoidClosure(broker);
     serviceHost = engine;
     SERVICE_HOST_ENGINES.set(engine.handle, engine);
     // A fence while the engine was opening latches it now.
@@ -768,7 +767,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     // assignment its witness names, read from the engine, on a writer that stages and touches the
     // endpoint gate and credential rows. A fenced plane or a latched engine refuses it.
     const calloutLabel = `cotal:service-callout:${space}`;
-    const cw = calloutWriter = await openAuthorityClient({ onConnection, server, space, dataAccount, label: calloutLabel, grants: (id) => serviceCalloutWriterGrants(space, id), log });
+    const cw = calloutWriter = await openAuthorityClient({ ...broker, label: calloutLabel, grants: (id) => serviceCalloutWriterGrants(space, id) });
     unwind.push(() => cw.close());
     SERVICE_CALLOUTS.set(engine.handle, createNativeServiceCalloutAuthority({
       registry: await openLifecycleRegistry(cw.nc, space), reader: () => reader.current(), dataAccount,
@@ -780,7 +779,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     jsm: recordsJsm, kv: registryStores(registry).authKv, space, secret: dataAccount.signingSeed,
     releaseWindowMs: (opts.sessionCalloutTimeoutMs ?? 2000) + 1000,
     canSweep: () => !closing && fatalReason === undefined,
-    evict: makeDeliveryAdminEvictor({ onConnection, space, server, dataAccount, log }), log,
+    evict: makeDeliveryAdminEvictor(broker), log,
   });
   unwind.push(stopSessionSweep);
   const authKv = await new Kvm(remoteIssuer.nc).open(epAuthBucket(space));
@@ -962,12 +961,12 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     const channels = new Set(memberChannels);
     const missed: string[] = [];
     try {
-      await fenceLifecycleAcl({ servers: server, space, targetId, lifecycleUid, creds: await pinned([]) });
+      await fenceLifecycleAcl({ servers: server, space, tls: tlsRequired, targetId, lifecycleUid, creds: await pinned([]) });
     } catch (e) {
       missed.push(`the ACL fence was not written (${(e as Error).message})`);
     }
     try {
-      const r = await withDeliveryAdminEndpoint({ space, server, dataAccount, onConnection }, "endpoint-evictor", "auth-retire-inventory", (ep) =>
+      const r = await withDeliveryAdminEndpoint(broker, "endpoint-evictor", "auth-retire-inventory", (ep) =>
         ep.requestDeliveryAdmin("lifecycleMemberships", { principal: targetId, lifecycleUid }, 5_000));
       const listed = r.ok ? (r.data as { complete?: unknown; channels?: unknown } | undefined) : undefined;
       if (listed?.complete !== true || !Array.isArray(listed.channels) || !listed.channels.every((c) => typeof c === "string" && (isConcreteChannel(c) || isChannelFamily(c))))
@@ -976,7 +975,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     } catch (e) {
       missed.push(`the inventory could not be read (${(e as Error).message})`);
     }
-    await deprovisionAgent({ servers: server, space, targetId, lifecycleUid, memberChannels: [...channels], creds: await pinned([...channels]) });
+    await deprovisionAgent({ servers: server, space, tls: tlsRequired, targetId, lifecycleUid, memberChannels: [...channels], creds: await pinned([...channels]) });
     if (missed.length > 0)
       throw new Error(`membership inventory incomplete (${missed.join("; ")}); rows on channels outside the grant stay for uid ${lifecycleUid}`);
   };
@@ -989,6 +988,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     const provisioner = new CotalEndpoint({
       space,
       servers: server,
+      tls: tlsRequired,
       onConnection: (nc) => { conn = nc; onConnection?.(nc, `cotal:chat-provisioner:${space}`); },
       channels: [],
       creds: await mintCreds(issuerAuth(), identity, "provisioner"),
@@ -1117,9 +1117,9 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
         managerInstance: `auth-service:${space}`,
       });
     },
-    ...managerIssuanceAuthority({ server, space, dataAccount, log, standingTtl, remoteIssuer, scanner, authKv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, onConnection, composedSourceIsLive }),
+    ...managerIssuanceAuthority({ ...broker, standingTtl, remoteIssuer, scanner, authKv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive }),
     ...managedAgentAuthority({ server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, resolvePluginChannelState: callout.resolvePluginChannelState }),
-    ...managerRunAuthority({ server, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection }),
+    ...managerRunAuthority({ ...broker, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts }),
     observeManagerInstance: async (instanceId) => {
       refuseIfFenced();
       const gate = await observeManagerGate(instanceId);
@@ -1128,10 +1128,9 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     },
     registerHostInstance: async (host, instanceId) => {
       refuseIfFenced();
-      const regClient = await openAuthorityClient({ onConnection,
-        server, space, dataAccount, label: `cotal:host-registration:${space}`,
+      const regClient = await openAuthorityClient({ ...broker,
+        label: `cotal:host-registration:${space}`,
         grants: (id) => registrationExecutorGrants(space, id, host.endpoint, instanceId),
-        log,
       });
       try {
         return (await registerSelfAuthorizedInstance(regClient.nc, {

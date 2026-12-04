@@ -19,7 +19,7 @@ import { isConsumerNotFound } from "./jetstream-missing.js";
 import { isCasLoss } from "./endpoint-records.js";
 import { openAclRegistry, fenceAcl } from "./acls.js";
 import { openMembersRegistry } from "./members.js";
-import { standaloneConnectOpts } from "./standalone-connect.js";
+import { connectOperation, standaloneConnectOpts } from "./standalone-connect.js";
 
 /**
  * Bounded accounting for logical resources inspected, deleted, verified absent, or refused
@@ -96,10 +96,9 @@ export async function fenceLifecycleAcl(opts: {
   targetId: string;
   lifecycleUid: string;
   creds?: string;
+  tls?: boolean;
 }): Promise<"fenced" | "absent"> {
-  const nc = await dialerFor(opts.servers)({
-    servers: opts.servers,
-    ...standaloneConnectOpts({ creds: opts.creds, tls: false }),
+  const nc = await connectOperation(opts.servers, opts, {
     // A teardown step: fail fast, as deprovisionAgent does.
     maxReconnectAttempts: 0,
     timeout: 5_000,

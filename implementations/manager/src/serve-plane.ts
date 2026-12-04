@@ -170,7 +170,7 @@ export class ServePlane {
   ): Promise<{ nc: NatsConnection; handle: EpServeHandle }> {
     const opts = {
       // Open mesh: a bare serve connection (no credential exists; the broker enforces nothing).
-      ...(state.creds !== undefined ? standaloneConnectOpts({ creds: readCreds, tls: false }) : {}),
+      ...standaloneConnectOpts({ creds: state.creds !== undefined ? readCreds : undefined, tls: this.config.tlsRequired }),
       inboxPrefix: `_INBOX_${state.identity.id}`,
       maxReconnectAttempts: -1,
       // A silent network loss resets no socket, so only pings find it, and the liveness grade above
@@ -333,7 +333,7 @@ export class ServePlane {
     {
       // Open mesh: the bare connection holds the rights (there is no credential system to mint from).
       const provCreds = auth ? await mintCreds(auth, newIdentity(), "provisioner") : undefined;
-      const provNc = await this.deps.dial({ ...standaloneConnectOpts({ creds: provCreds, /* not yet wired to a recorded transport */ tls: false }), maxReconnectAttempts: 0 });
+      const provNc = await this.deps.dial({ ...standaloneConnectOpts({ creds: provCreds, tls: this.config.tlsRequired }), maxReconnectAttempts: 0 });
       try {
         // The manager now WRITES goal facts (EPF) + progress events (EPE), so the §13.12
         // endpoint streams must exist. Nothing provisioned them before spawn-as-action (no endpoint
@@ -427,7 +427,7 @@ export class ServePlane {
       // error text - a crash-restart never silently skips eviction (no-fallbacks).
       const barrier = endpointRegistrationBarrier(authKv, this.config.space, {
         endpoint: MANAGER_ENDPOINT, instanceId: iid, opId: registrationOpId,
-        evict: auth ? makeManagerEndpointHolderEvictor({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, auth, log: (line) => console.error(line), unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }) : this.deps.openMeshUnverifiedEviction,
+        evict: auth ? makeManagerEndpointHolderEvictor({ space: this.config.space, servers: this.config.servers ?? DEFAULT_SERVER, tlsRequired: this.config.tlsRequired, auth, log: (line) => console.error(line), unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }) : this.deps.openMeshUnverifiedEviction,
       });
       const spec = { endpoint: MANAGER_ENDPOINT, owner: DEV_OWNER, clusterDigests: [artifacts.closureDigest], protocol: { v: 1 as const } };
       const { grant } = await registerServingInstance(recordsKv, {
@@ -543,7 +543,7 @@ export class ServePlane {
     sw: SessionLedgerConnection, identity: Identity,
   ): Promise<void> {
     const nc = await this.deps.dial({
-      ...((this.auth || this.remoteAuthority) ? standaloneConnectOpts({ creds: () => sw.creds!, tls: false }) : {}),
+      ...standaloneConnectOpts({ creds: this.auth || this.remoteAuthority ? () => sw.creds! : undefined, tls: this.config.tlsRequired }),
       inboxPrefix: `_INBOX_${identity.id}`,
       maxReconnectAttempts: -1,
     });
@@ -766,7 +766,7 @@ export class ServePlane {
       open: async (cred) => {
         // FAIL LOUD: there is deliberately no shared connection to fall back to. Serving a session
         // without its own credential is exactly the standing-writer shape this design removes.
-        const opts = (this.auth || this.remoteAuthority) ? standaloneConnectOpts({ creds: cred.creds, /* not yet wired to a recorded transport */ tls: false }) : {};
+        const opts = standaloneConnectOpts({ creds: this.auth || this.remoteAuthority ? cred.creds : undefined, tls: this.config.tlsRequired });
         return this.deps.dial({ ...opts, maxReconnectAttempts: -1 });
       },
       revoke: async (credentialId) => {

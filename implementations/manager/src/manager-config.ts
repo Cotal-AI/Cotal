@@ -16,6 +16,7 @@ export function normalizeManagerMaxAgents(value = DEFAULT_MANAGER_MAX_AGENTS): n
 export interface ManagerConfig {
   readonly space: string;
   readonly servers: string | undefined;
+  readonly tlsRequired: boolean;
   /** The broker ws listener port (loopback) `cotal up` allocated, for the console session
    *  client's wsUrl. Undefined ⇒ no console session client (POST /session 503s). */
   readonly wsPort?: number;

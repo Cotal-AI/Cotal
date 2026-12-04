@@ -112,6 +112,7 @@ async function supervisorGeneration(session: IssuerSession, space: string, owner
  *  or parameter bound once before the plane's operations are built, never reassigned. */
 export interface ManagerIssuanceDeps {
   server: OpenAuthAuthorityPlaneOptions["server"];
+  tlsRequired?: boolean;
   space: OpenAuthAuthorityPlaneOptions["space"];
   dataAccount: OpenAuthAuthorityPlaneOptions["dataAccount"];
   log: OpenAuthAuthorityPlaneOptions["log"];
@@ -132,7 +133,8 @@ export interface ManagerIssuanceDeps {
 /** The plane's manager-service issuance, platform-supervisor end, endpoint deregistration and remote
  *  Manager maintenance operations, over the closure's deps. */
 export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAuthorityPlane, "issueManagerServiceAuthority" | "endPlatformSupervisor" | "deregisterEndpoint" | "maintainRemoteManager"> {
-  const { server, space, dataAccount, log, standingTtl, remoteIssuer, scanner, authKv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, onConnection } = deps;
+  const { server, tlsRequired, space, dataAccount, log, standingTtl, remoteIssuer, scanner, authKv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, onConnection } = deps;
+  const tls = tlsRequired === true;
   return {
     issueManagerServiceAuthority: async (holder) => {
       refuseIfFenced();
@@ -142,7 +144,7 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
       if (holder.supervisorExpiresAt !== undefined) {
         const gate = await observeLegacyManagerGate(holder.request.instanceId);
         if (gate?.state === "retired") throw platformSupervisorEnded(owner);
-        await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, async (session) => {
+        await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls }, async (session) => {
           for (const duty of ["supervisor", "executor"] as const) {
             const ref = await supervisorGeneration(session, space, owner, holder.request.instanceId, holder.request.managerLifecycleUid, duty);
             if (ref === undefined) continue;
@@ -385,7 +387,7 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
       });
       const supervisorExpiresAt = holder.supervisorExpiresAt;
       if (supervisorExpiresAt !== undefined) {
-        await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, async (session) => {
+        await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls }, async (session) => {
           for (const duty of ["supervisor", "executor"] as const) {
             const credential = material.credentials[duty];
             if (!credential) continue;
@@ -415,7 +417,7 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
       await observeLegacyManagerGate(instanceId);
       // Retire the issued generations first, then the gate. Each step is idempotent, so a retry after
       // a partial end completes it. The retired gate alone refuses a lifecycle that issued nothing.
-      await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, async (session) => {
+      await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls }, async (session) => {
         for (const duty of ["supervisor", "executor"] as const) {
           const ref = await supervisorGeneration(session, space, owner, instanceId, lifecycleUid, duty);
           if (ref !== undefined) await session.store.retire(ref);
@@ -453,7 +455,7 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
     },
     deregisterEndpoint: async (request, granter) => {
       refuseIfFenced();
-      return deregisterUserEndpoint({ request, granter, space, server, auth: issuerAuth(), observeGate: observeManagerGate, onConnection });
+      return deregisterUserEndpoint({ request, granter, space, server, tls, auth: issuerAuth(), observeGate: observeManagerGate, onConnection });
     },
     maintainRemoteManager: async (holder) => {
       refuseIfFenced();
@@ -465,7 +467,7 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
         scanner,
         observeManagerGate: observeLegacyManagerGate,
       });
-      const evictHolders = makeDeliveryAdminHolderEvictor({ onConnection, space, server, dataAccount, log });
+      const evictHolders = makeDeliveryAdminHolderEvictor({ onConnection, space, server, tlsRequired, dataAccount, log });
       if (authorized.operation === "evict-family-principal") {
         const evictions = await evictHolders(authorized.principals!);
         return completeRemoteManagerMaintenance(authorized, owner, { evictions });
@@ -474,7 +476,7 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
         const unhandled: never = authorized.operation;
         throw new EpEnvelopeError("internal", `manager maintenance has no host effect for operation ${unhandled}`);
       }
-      const principalOracle = makeDeliveryAdminPrincipalOracle({ onConnection, space, server, dataAccount, log });
+      const principalOracle = makeDeliveryAdminPrincipalOracle({ onConnection, space, server, tlsRequired, dataAccount, log });
       const executorIdentity = newIdentity();
       const executorCreds = await mintCreds(issuerAuth(), executorIdentity, "endpoint-serve-executor", {
         endpointServeExecutor: { endpoint: "manager", instanceId: authorized.targetInstanceId },
@@ -482,7 +484,7 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
       });
       const maintenanceNc = await dialerFor(server)({
         servers: server,
-        ...standaloneConnectOpts({ creds: executorCreds, tls: false }),
+        ...standaloneConnectOpts({ creds: executorCreds, tls }),
         maxReconnectAttempts: 0,
       });
       onConnection?.(maintenanceNc, `cotal:remote-manager-maintenance:${space}`);

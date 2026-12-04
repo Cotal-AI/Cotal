@@ -325,7 +325,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
       const seatTarget = { server, space, tlsRequired: target.tlsRequired, auth: spaceAuth };
       const thisSeat = { actor: identity.id, alias: identity.id, lifecycleUid };
       try {
-        await withProvisioner({ space, servers: server, auth: spaceAuth }, "join-provisioner", async (prov) => {
+        await withProvisioner({ space, servers: server, tls: seatTarget.tlsRequired, auth: spaceAuth }, "join-provisioner", async (prov) => {
           await activateTerminalSeat(seatTarget, thisSeat);
           retireSeat = async () => {
             await retireTerminalSeat(seatTarget, thisSeat);

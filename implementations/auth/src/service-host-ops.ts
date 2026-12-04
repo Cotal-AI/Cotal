@@ -155,13 +155,12 @@ export interface ServiceHostEffect { registry: LifecycleRegistry; gone: Promise<
  *  `scope.keys`, never reconnects or renews, and expires at `scope.deadlineMs` rounded up to the
  *  whole second. The registry over it is the effect registry. */
 export async function openServiceHostEffect(
-  opts: { server: string; space: string; dataAccount: ServiceKeys["dataAccount"]; log: (line: string) => void; onConnection?: (nc: NatsConnection, label: string) => void },
+  opts: { server: string; tlsRequired?: boolean; space: string; dataAccount: ServiceKeys["dataAccount"]; log: (line: string) => void; onConnection?: (nc: NatsConnection, label: string) => void },
   scope: Pick<ServiceHostEffectScope, "keys" | "deadlineMs"> & { reads?: ServiceHostEffectReads },
 ): Promise<ServiceHostEffect> {
   const client = await openAuthorityClient({
-    server: opts.server, space: opts.space, dataAccount: opts.dataAccount, log: opts.log, label: serviceHostEffectLabel(opts.space),
+    ...opts, label: serviceHostEffectLabel(opts.space),
     grants: (connId) => serviceHostEffectGrants(opts.space, connId, scope.keys, scope.reads), noReconnect: true, serviceHostInvocation: { deadlineMs: scope.deadlineMs },
-    ...(opts.onConnection ? { onConnection: opts.onConnection } : {}),
   });
   try {
     return { registry: await openLifecycleRegistry(client.nc, opts.space), gone: client.gone!, close: () => client.close(),

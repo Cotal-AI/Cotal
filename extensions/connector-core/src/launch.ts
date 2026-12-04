@@ -291,6 +291,7 @@ export function materialEnv(
   opts: {
     creds?: string;
     servers?: string;
+    tlsRequired?: boolean;
     token?: string;
     control?: ControlEndpoint;
     eventsRequired?: boolean;
@@ -316,6 +317,7 @@ function writeMaterial(opts: Parameters<typeof materialEnv>[0], artifacts: strin
   const material: LaunchMaterial = {};
   if (opts.creds) material.creds = opts.creds;
   if (opts.servers) material.servers = opts.servers;
+  if (opts.tlsRequired) material.tlsRequired = true;
   if (opts.token) material.token = opts.token;
   if (opts.control) {
     material.controlKey = opts.control.token;

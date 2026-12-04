@@ -46,7 +46,7 @@ const emptyObject = (o: unknown): boolean => !!o && typeof o === "object" && !Ar
 
 /** A real complete single-server observation. Cluster/gateway/leaf configurations refuse even
  * when no peer is connected: reply counts and current route counts cannot prove topology. */
-async function observe(registry: LifecycleRegistry, servers: string, source: ServiceCallerPayloadBootstrap, deadline: number,
+async function observe(registry: LifecycleRegistry, servers: string, tlsRequired: boolean | undefined, source: ServiceCallerPayloadBootstrap, deadline: number,
   onConnection?: (nc: NatsConnection, label: string) => void) {
   const serverId = registryServerId(registry), creds = await beforeDeadline(deadline, async () => source.observerCreds()), claims = credsClaims(creds);
   const remaining = () => { const ms = deadline - Date.now(); if (ms <= 0) fail("observation deadline expired"); return ms; };
@@ -59,7 +59,7 @@ async function observe(registry: LifecycleRegistry, servers: string, source: Ser
     fail("observer must have exactly VARZ-only read authority");
   let nc: NatsConnection | undefined;
   try {
-    nc = await beforeDeadline(deadline, () => dialerFor(servers)({ servers, authenticator: credsAuthenticator(enc.encode(creds)), inboxPrefix: `_INBOX_${claims.sub}`,
+    nc = await beforeDeadline(deadline, () => dialerFor(servers)({ servers, ...(tlsRequired ? { tls: {} } : {}), authenticator: credsAuthenticator(enc.encode(creds)), inboxPrefix: `_INBOX_${claims.sub}`,
       reconnect: false, timeout: Math.min(3000, remaining()), name: "cotal:service-caller-payload-observer" }), late => late.close());
     onConnection?.(nc, "cotal:service-caller-payload-observer");
     if (nc.info?.server_id !== serverId) fail("observer and data connection reached different brokers");
@@ -108,7 +108,7 @@ async function observe(registry: LifecycleRegistry, servers: string, source: Ser
  * issuance, and still refuses.
  */
 export async function bootstrapServiceCallerPayload(opts: {
-  registry: LifecycleRegistry; hold: PlaneClaimHold; servers: string; accountPublicKey: string;
+  registry: LifecycleRegistry; hold: PlaneClaimHold; servers: string; tlsRequired?: boolean; accountPublicKey: string;
   dataAccount: ServiceKeys["dataAccount"]; source: ServiceCallerPayloadBootstrap;
   onConnection?: (nc: NatsConnection, label: string) => void;
 }): Promise<() => Promise<void>> {
@@ -129,7 +129,7 @@ export async function bootstrapServiceCallerPayload(opts: {
    */
   const commit = async (row: Extract<ServiceCallerPayloadRecord, { state: "asserted" }>, serverId: string, deadline: number,
     expect: "adopt" | { revision: number; body: string }): Promise<number> => {
-    const writer = await beforeDeadline(deadline, () => openAuthorityClient({ onConnection: opts.onConnection, server: servers, space, dataAccount, label: "cotal:service-caller-payload-bootstrap", noReconnect: true,
+    const writer = await beforeDeadline(deadline, () => openAuthorityClient({ onConnection: opts.onConnection, server: servers, tlsRequired: opts.tlsRequired, space, dataAccount, label: "cotal:service-caller-payload-bootstrap", noReconnect: true,
       grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.KV_${epAuthBucket(space)}`, `$JS.API.STREAM.INFO.KV_${recordsBucket(space)}`,
         `$JS.API.STREAM.MSG.GET.KV_${epAuthBucket(space)}`, `$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`, `$KV.${epAuthBucket(space)}.${SERVICE_CALLER_PAYLOAD_KEY}`], subscribe: [`_INBOX_${id}.>`] }), log: () => {} }), late => late.close());
     const writerDeadline = setTimeout(() => { void writer.close(); }, Math.max(0, deadline - Date.now()));
@@ -153,7 +153,7 @@ export async function bootstrapServiceCallerPayload(opts: {
 
   const deadline = Date.now() + 10_000;
   await assertHeld("assert caller payload", deadline);
-  const evidence = await observe(registry, servers, source, deadline, opts.onConnection);
+  const evidence = await observe(registry, servers, opts.tlsRequired, source, deadline, opts.onConnection);
   const identity = canonicalJson(evidence.identity);
   let row: Extract<ServiceCallerPayloadRecord, { state: "asserted" }> = { v: 1, kind: "service-caller-payload", state: "asserted", floor: evidence.floor,
     assertedAtMs: Date.now(), evidenceDigest: evidence.evidenceDigest, broker: { serverId: evidence.serverId, configDigest: evidence.configDigest, ...claimBinding } };
@@ -180,7 +180,7 @@ export async function bootstrapServiceCallerPayload(opts: {
   return async () => {
     const deadline = Date.now() + 10_000;
     await assertHeld("verify caller payload", deadline);
-    const fresh = await observe(registry, servers, source, deadline, opts.onConnection);
+    const fresh = await observe(registry, servers, opts.tlsRequired, source, deadline, opts.onConnection);
     if (canonicalJson(fresh.identity) !== identity)
       fail("broker incarnation or auth store changed since bootstrap; reopen and reassert before caller issuance");
     // The configuration moved and every invariant still holds: re-bind the record to what is in

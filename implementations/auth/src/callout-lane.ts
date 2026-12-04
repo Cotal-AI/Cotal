@@ -17,7 +17,7 @@
 import type { NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { dialerFor, EpEnvelopeError, holdIssuerSession, isReachable, nativeCredsAuthenticator, type SecretStore } from "@cotal-ai/core";
-import { loadManagerInstanceIdentity, userAuthStateDir } from "@cotal-ai/workspace";
+import { findMesh, loadManagerInstanceIdentity, userAuthStateDir } from "@cotal-ai/workspace";
 import { calloutReplicaGrants, openAuthorityClient, openAuthorityClientInternal, type AuthorityClient, type AuthorityClientOpts, type AuthorityRenewalProbe } from "./authority-client.js";
 import { makeDeliveryAdminEvictor } from "./barrier-evict.js";
 import { calloutAuthority, managerGateReads, serveCallout } from "./callout-authority.js";
@@ -77,10 +77,11 @@ async function admissionOpen(registry: LifecycleRegistry): Promise<boolean> {
  *  space's service keys are missing or its stores cannot be read. */
 export async function admitsServiceEndpoints(options: { space: string; server: string; secrets: SecretStore }): Promise<boolean> {
   const { space, server, secrets } = options;
+  const tlsRequired = findMesh(space)?.tlsRequired === true;
   const keys = await loadServiceKeys(secrets, space);
   if (!keys) throw new Error(`admitsServiceEndpoints: the service keys for space "${space}" are missing - the space's auth service is not provisioned`);
   const client = await openAuthorityClient({
-    server, space, dataAccount: { pub: keys.dataAccount.pub, signingSeed: keys.dataAccount.signingSeed },
+    server, tlsRequired, space, dataAccount: { pub: keys.dataAccount.pub, signingSeed: keys.dataAccount.signingSeed },
     label: `cotal:auth-replica-admission:${space}`, grants: (id) => calloutReplicaGrants(space, id), log: (l) => console.error(l), noReconnect: true,
   });
   try {
@@ -97,7 +98,7 @@ export function openCalloutLane(options: CalloutLaneOptions): Promise<CalloutLan
   return openCalloutLaneInternal(options);
 }
 
-async function loadLaneMaterial({ space, server, secrets }: CalloutLaneOptions) {
+async function loadLaneMaterial({ space, server, secrets }: CalloutLaneOptions, tls: boolean) {
   const keys = await loadServiceKeys(secrets, space);
   const callout = await loadCalloutAuth(secrets, space);
   const issuer = await loadIssuer(secrets, space);
@@ -107,7 +108,7 @@ async function loadLaneMaterial({ space, server, secrets }: CalloutLaneOptions) 
   }
   if (issuer.issuer !== spaceIssuer(space))
     throw new Error(`auth-service --callout-only: issuer pin ${issuer.issuer} does not match space "${space}"`);
-  if (!(await isReachable(server, { creds: callout.calloutCreds })))
+  if (!(await isReachable(server, { creds: callout.calloutCreds, tls })))
     throw new Error(`auth-service --callout-only: can't reach the broker at ${server} with the callout creds for space "${space}" - is the mesh up?`);
   return { keys, callout, issuer };
 }
@@ -115,9 +116,10 @@ async function loadLaneMaterial({ space, server, secrets }: CalloutLaneOptions) 
 /** The lane composition. Only in-package smoke fixtures can supply a probe. */
 export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe?: LaneProbe): Promise<CalloutLane> {
   const { space, server, root } = options;
+  const tlsRequired = findMesh(space)?.tlsRequired === true;
   const dir = userAuthStateDir(root, space);
   const log = options.log ?? ((l: string) => console.error(l));
-  const { keys, callout, issuer } = await loadLaneMaterial(options);
+  const { keys, callout, issuer } = await loadLaneMaterial(options, tlsRequired);
   const dataAccount = { pub: keys.dataAccount.pub, signingSeed: keys.dataAccount.signingSeed };
   let stopping = false;
   let settle!: (what: string) => void;
@@ -136,7 +138,7 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
   let rejectProof: ((reason: Error) => void) | undefined;
   // This lane's own held issuer session for user-caller issuance (SPEC 13.15). It is one session per
   // account, space and authority plane, private to this lane and never shared with another space's.
-  const issuerSession = holdIssuerSession({ servers: server, space, auth: dataAccountAuth(space, dataAccount), tls: false, name: `cotal:auth-replica-issuer:${space}` });
+  const issuerSession = holdIssuerSession({ servers: server, space, auth: dataAccountAuth(space, dataAccount), tls: tlsRequired, name: `cotal:auth-replica-issuer:${space}` });
   const closeAll = async (): Promise<void> => {
     // The callout connection goes first: from then on the queue group routes around this lane.
     await calloutNc?.close().catch(() => {});
@@ -162,7 +164,7 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
     };
     const open = async (role: "store" | "reader", grants: AuthorityClientOpts["grants"], hooks?: Pick<NonNullable<AuthorityClientOpts["calloutRenewal"]>, "unbound" | "prove">) => {
       const label = `cotal:auth-replica-${role}:${space}`;
-      const client = await openAuthorityClientInternal({ server, space, dataAccount, label, grants, log,
+      const client = await openAuthorityClientInternal({ server, tlsRequired, space, dataAccount, label, grants, log,
         ...(probe?.onConnection ? { onConnection: probe.onConnection } : {}),
         ...(probe?.[role] ? { probeRenewal: probe[role] } : {}),
         calloutRenewal: { lost: () => end("its store connection"), ...hooks },
@@ -225,6 +227,7 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
     });
     calloutNc = await dialerFor(server)({
       servers: server,
+      ...(tlsRequired ? { tls: {} } : {}),
       authenticator: nativeCredsAuthenticator(callout.calloutCreds),
       name: `cotal:auth-callout-replica:${space}`,
     });
@@ -239,7 +242,7 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
       jsm: recordsJsm, kv: registryStores(registry).authKv, space, secret: dataAccount.signingSeed,
       releaseWindowMs: (options.limits?.authTimeoutMs ?? 2000) + 1000,
       canSweep: () => !stopping,
-      evict: makeDeliveryAdminEvictor({ space, server, dataAccount, log }), log,
+      evict: makeDeliveryAdminEvictor({ space, server, tlsRequired, dataAccount, log }), log,
     });
     serving = true;
   } catch (e) {

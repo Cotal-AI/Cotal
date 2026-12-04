@@ -8,6 +8,7 @@ import * as prompts from "@clack/prompts";
 import {
   dialerFor,
   isReachable,
+  probeConnect,
   epAuthBucket,
   recordsBucket,
   mintCreds,
@@ -733,7 +734,16 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     console.error(c.red(`✗ ${rejectionText(e)}`));
     process.exit(1);
   }
-  if (!(await isReachable(server))) {
+  if (target.tlsRequired) {
+    const probe = await probeConnect(server, { tls: true });
+    if (!probe.ok && probe.reason !== "auth-required") {
+      const message = probe.reason === "tls-unsupported"
+        ? `The listener at ${server} does not offer the required TLS. Check the broker address and configure TLS on the broker.`
+        : `Can't reach NATS at ${server} over TLS. Check the broker address and TLS configuration.`;
+      if (args.values["machine-parent"] === true) await reportManagerBrokerUnavailable();
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", message, { target: { space, server } });
+    }
+  } else if (!(await isReachable(server))) {
     console.error(c.red(`Can't reach NATS at ${server}. Run: \`cotal up\``));
     process.exit(1);
   }
@@ -789,6 +799,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     mgr = new Manager({
       space,
       servers: server,
+      tlsRequired: target.tlsRequired,
       eventsRequired,
       eventPayloadsWithheld,
       runtime,

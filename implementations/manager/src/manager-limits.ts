@@ -1,5 +1,5 @@
 import { DEFAULT_SERVER, DEV_OWNER, EpEnvelopeError, isIssuedCaller, issuedSpawnerStanding, rejectionText, withIssuerSession, type EpServeContext } from "@cotal-ai/core";
-import { findMesh, isCommandFailure, readManagerMaxAgents, recordManagerMaxAgents, validManagerMaxAgents } from "@cotal-ai/workspace";
+import { isCommandFailure, readManagerMaxAgents, recordManagerMaxAgents, validManagerMaxAgents } from "@cotal-ai/workspace";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
@@ -11,11 +11,10 @@ export async function authorizeManagerLimitChange(config: Readonly<ManagerConfig
     if (remote) {
       if (caller.owner === remote.owner && await remote.authorizeAdmin({ owner: caller.owner, actor: caller.actor, lifecycleUid: caller.uid })) return;
     } else if (auth && caller.owner === DEV_OWNER && isIssuedCaller(caller)) {
-      const { space, servers = DEFAULT_SERVER } = config;
+      const { space, servers = DEFAULT_SERVER, tlsRequired } = config;
       const ref = { space, owner: caller.owner, actor: caller.actor, uid: caller.uid, generation: caller.generation };
       try {
-        const tls = findMesh(space)?.tlsRequired === true || /^(?:tls|wss):\/\//i.test(servers);
-        const { evidence } = await withIssuerSession({ servers, space, auth, tls }, (s) => s.store.resolve(ref, s.sourceIsLive));
+        const { evidence } = await withIssuerSession({ servers, space, auth, tls: tlsRequired }, (s) => s.store.resolve(ref, s.sourceIsLive));
         if (issuedSpawnerStanding(evidence) === "instrument") return;
       } catch (error) {
         throw new EpEnvelopeError("unavailable", `the space owner's authority could not be verified: ${rejectionText(error)}`, undefined, "not-executed");

@@ -65,6 +65,8 @@ export const LAUNCH_MATERIAL_ENV = "COTAL_LAUNCH_MATERIAL";
 export type LaunchMaterial = {
   /** Broker URL(s) the session dials. */
   servers?: string;
+  /** The launched session must require TLS even when its broker URL has a nats:// scheme. */
+  tlsRequired?: true;
   /** Path to the session's NATS creds file (static auth). */
   creds?: string;
   /** Auth token (token / open modes). */
@@ -183,6 +185,10 @@ function validate(raw: Record<string, unknown>, path: string): LaunchMaterial {
     material[key] = v;
   };
   str("servers");
+  if (raw.tlsRequired !== undefined) {
+    if (raw.tlsRequired !== true) throw new Error(`launch material: ${path} has tlsRequired that is not true`);
+    material.tlsRequired = true;
+  }
   str("creds");
   str("token");
   str("controlKey");

@@ -8,7 +8,7 @@ import { createServer } from "node:http";
 import { resolve } from "node:path";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { dialerFor, endpointToken, assertDerivedOwnerToken, EpEnvelopeError, isReachable, parseSecretStoreIdentity, sameSecretStoreIdentity, invokeCommand, resolveService, mintLifecycleUid, nativeCredsAuthenticator, type EpAttributedReply, type EpCaller, type EpGateState, type ParsedArgs, type PlatformControlAssignment, type PlatformControlAuthorityRequest, type PlatformControlAuthorityResult, type PlatformControlInnerRequest, type RemoteRetainedAgentValidationRequest, type SecretStore } from "@cotal-ai/core";
-import { findCotalRoot, loadManagerInstanceIdentity, runSpaceHost, userAuthStateDir, workspaceSecretStore, type SpaceLane, type HostedContextInputs, type HostedContextKey, type HostedServiceHandle, type HostedServiceState, type ManagerInstanceIdentity } from "@cotal-ai/workspace";
+import { findCotalRoot, findMesh, loadManagerInstanceIdentity, runSpaceHost, userAuthStateDir, workspaceSecretStore, type SpaceLane, type HostedContextInputs, type HostedContextKey, type HostedServiceHandle, type HostedServiceState, type ManagerInstanceIdentity } from "@cotal-ai/workspace";
 import { platformControlOwner } from "./derive.js";
 import { makePlatformControlAuthority, makePlatformControlReadiness, type ManagerAuthorityHolder } from "./platform-control.js";
 import { OwnedConnections, type AuthConnectionState, type AuthServiceClosed } from "./owned-connections.js";
@@ -23,7 +23,7 @@ import { pinnedJwksResolver } from "./issuer.js";
 import { completeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
 import { type ObserveManagerGate } from "./managed-agent-enrollment.js";
 import { validateRetainedManagedAgent } from "./continuity.js";
-import { openAuthorityClient, platformReadinessGrants, type AuthorityClient } from "./authority-client.js";
+import { openAuthorityClient, platformReadinessGrants, type AuthorityClient, type AuthorityClientOpts } from "./authority-client.js";
 import { type ServiceEndpointHost } from "./service-host-contract.js";
 import { serviceEndpointsOption } from "./own-broker-caller-payload.js";
 import type { DelegatedUserIntentIncarnation } from "./delegated-user-intent.js";
@@ -126,6 +126,7 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
   const started = await startAuthContext({
     space,
     server,
+    tlsRequired: findMesh(space)?.tlsRequired,
     port,
     dir,
     identityRoot: root,
@@ -226,6 +227,7 @@ async function openAuthServiceLane(o: {
   const started = await startAuthContext({
     space,
     server: o.server,
+    tlsRequired: findMesh(space)?.tlsRequired,
     port: 0,
     dir,
     identityRoot: root,
@@ -411,6 +413,8 @@ export interface PlatformControlInput {
  *  open so `close()` can be retried after reconnection; the context stays draining. */
 export async function startAuthService(inputs: HostedContextInputs & {
   port?: number;
+  /** Require TLS on this context's broker connections. */
+  tlsRequired?: boolean;
   /** Absent: the handle has no `publicUrl` and nothing serves the discovery bundle. */
   publicFace?: PublicFaceInput;
   /** Present only in a platform composition. Absent: the handle has no platform control door. */
@@ -465,6 +469,7 @@ export async function startAuthService(inputs: HostedContextInputs & {
   const started = await startAuthContext({
     space: inputs.space,
     server: inputs.servers,
+    tlsRequired: inputs.tlsRequired,
     port,
     dir: resolve(inputs.stateDir),
     identityRoot: resolve(inputs.stateDir),
@@ -493,10 +498,39 @@ type AuthContextEnd = { kind: "fenced"; cause: string } | { kind: "broker"; caus
  *  to report it under, so the CLI composition never carries one. */
 type AuthContextStatus = { state: "ready" | "draining" } | { state: "unavailable"; cause: string };
 
+/** Own the standing readiness connection for the instance the platform is currently checking. */
+function platformReadinessReader(opts: Omit<AuthorityClientOpts, "label" | "grants">) {
+  const { space, log } = opts;
+  let reader: { instanceId: string; caller: EpCaller; client: Promise<AuthorityClient> } | undefined;
+  return {
+    close: () => reader?.client.then((c) => c.close(), () => {}),
+    read: async (owner: string, instanceId: string): Promise<EpAttributedReply> => {
+      if (reader?.instanceId !== instanceId) {
+        void reader?.client.then((c) => c.close(), () => {}).catch((e: unknown) => {
+          log(`auth readiness reader close failed: ${e instanceof Error ? e.message : String(e)}`);
+        });
+        const caller = { owner, actor: `manager_ready_${instanceId}`, uid: mintLifecycleUid() };
+        const client = openAuthorityClient({
+          ...opts,
+          label: `cotal:platform-readiness:${space}`,
+          grants: (id) => platformReadinessGrants(space, id, caller, instanceId),
+        });
+        // A failed open is not cached: the next read opens again.
+        client.catch(() => { if (reader?.client === client) reader = undefined; });
+        reader = { instanceId, caller, client };
+      }
+      const { caller, client } = reader;
+      const { nc } = await client;
+      return await invokeCommand(nc, space, await resolveService(nc, space, "manager", caller, { instanceId, commands: ["status"] }), "status", undefined, {});
+    },
+  };
+}
+
 interface AuthContextOptions extends AuthServiceRuntimeOptions {
   toolResultConsents?: ToolResultConsentSignerOptions;
   space: string;
   server: string;
+  tlsRequired?: boolean;
   port: number;
   dir: string;
   identityRoot: string;
@@ -519,7 +553,7 @@ interface AuthContextOptions extends AuthServiceRuntimeOptions {
 }
 
 async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<AuthServiceHandle, "readiness">; status(): AuthContextStatus; ended: Promise<AuthContextEnd>; abandon(): Promise<void> }> {
-  const { space, server, dir, secrets, port } = o;
+  const { space, server, tlsRequired, dir, secrets, port } = o;
   const log = o.log ?? ((l: string) => console.error(l));
   const keys = await loadServiceKeys(secrets, space);
   const callout = await loadCalloutAuth(secrets, space);
@@ -543,7 +577,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
   if (o.context !== undefined && keys.dataAccount.pub !== o.context.accountPublicKey)
     throw new Error("auth-service: the store's data account does not match the assigned hosted context");
 
-  if (!(await isReachable(server, { creds: callout.calloutCreds })))
+  if (!(await isReachable(server, { creds: callout.calloutCreds, tls: tlsRequired })))
     throw new Error(`auth-service: can't reach the broker at ${server} with the callout creds - is the mesh up (with the callout account preloaded)?`);
 
   // ---- The authority plane (R1): stores ensured + registry + supervised reader, BEFORE the
@@ -551,7 +585,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
   const owned = new OwnedConnections();
   const onConnection = (nc: NatsConnection, label: string) => owned.track(nc, label);
   const plane = await openAuthAuthorityPlaneWithCustody({
-    server,
+    server, tlsRequired,
     space,
     dir,
     identityRoot: o.identityRoot,
@@ -586,7 +620,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
   try {
     // ---- Plane 2: the callout, on its own callout-account connection ----
     nc = await dialerFor(server)({
-      servers: server,
+      servers: server, ...(tlsRequired ? { tls: {} } : {}),
       authenticator: nativeCredsAuthenticator(callout.calloutCreds),
       name: `cotal:auth-service:${space}`,
     });
@@ -751,9 +785,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
         log(`auth callout for ${space} could not drain before close`);
       } finally { clearTimeout(timer); }
     };
-    // The readiness reader: one standing connection pinned to the assigned instance, replaced when
-    // the assignment names another instance.
-    let reader: { instanceId: string; caller: EpCaller; client: Promise<AuthorityClient> } | undefined;
+    const readinessReader = platformReadinessReader({ onConnection, server, tlsRequired, space, dataAccount: keys.dataAccount, log });
     const close = (): Promise<void> => {
       if (closePromise !== undefined) return closePromise;
       closeStarted = true;
@@ -761,7 +793,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       const flight = (async () => {
         const admissionFlight = closeAdmission ??= (async () => {
           await Promise.all([closeServer(http), closeServer(publicHttp)]);
-          await reader?.client.then((c) => c.close(), () => {});
+          await readinessReader.close();
         })();
         const [admission] = await Promise.allSettled([admissionFlight, drainCallout()]);
         let admissionFailure: unknown;
@@ -827,27 +859,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     };
     const readStatus = (owner: string) => async (instanceId: string): Promise<EpAttributedReply> => {
       refuseUnlessReady();
-      if (reader?.instanceId !== instanceId) {
-        void reader?.client.then((c) => c.close(), () => {}).catch((e: unknown) => {
-          log(`auth readiness reader close failed: ${e instanceof Error ? e.message : String(e)}`);
-        });
-        const caller = { owner, actor: `manager_ready_${instanceId}`, uid: mintLifecycleUid() };
-        const client = openAuthorityClient({
-          onConnection,
-          server,
-          space,
-          dataAccount: { pub: keys.dataAccount.pub, signingSeed: keys.dataAccount.signingSeed },
-          label: `cotal:platform-readiness:${space}`,
-          grants: (id) => platformReadinessGrants(space, id, caller, instanceId),
-          log,
-        });
-        // A failed open is not cached: the next read opens again.
-        client.catch(() => { if (reader?.client === client) reader = undefined; });
-        reader = { instanceId, caller, client };
-      }
-      const { caller, client } = reader;
-      const { nc: readerNc } = await client;
-      return await invokeCommand(readerNc, space, await resolveService(readerNc, space, "manager", caller, { instanceId, commands: ["status"] }), "status", undefined, {});
+      return readinessReader.read(owner, instanceId);
     };
     const service: Omit<AuthServiceHandle, "readiness"> = {
       deregisterEndpoint: (request, granter) => { refuseUnlessReady(); return plane.deregisterEndpoint(request, granter); },

@@ -556,8 +556,10 @@ cotal service start intake --space <s>
 
 `auth-service` runs a user-auth space's identity plane: the NATS auth callout, the
 capability-gated local exchange and JWKS, and, when `--exchange-public-port` is set, the closed public
-exchange/discovery face forwarded by an HTTPS reverse proxy. `--exchange-public-url` is the proxy URL
-advertised to clients; `--exchange-trusted-proxy` opts into last-hop `X-Forwarded-For` attribution.
+exchange/discovery face forwarded by an HTTPS reverse proxy. The auth service and its callout
+replicas enforce a recorded TLS requirement on their broker connections. `--exchange-public-url`
+is the proxy URL advertised to clients; `--exchange-trusted-proxy` opts into last-hop
+`X-Forwarded-For` attribution.
 `--advertised-server` and `--agent-provisioning-url` set the broker address and agent-provisioning
 endpoint the public bundle advertises, as on [`up`](cli-startup.mdx#up). `--auth-timeout` is the broker's
 `authorization { timeout }` in whole seconds, which the callout answers inside; give it the value the

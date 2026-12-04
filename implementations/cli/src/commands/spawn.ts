@@ -724,7 +724,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     process.exit(1);
   }
   const launchOpts: LaunchOpts = {
-    space, name, role, servers: server, configPath: path,
+    space, name, role, servers: server, tlsRequired: target.tlsRequired, configPath: path,
     model, variant, modes, launchOptions, subscribe, allowSubscribe, allowPublish,
     endpoints: copyPersonaEndpoints(def.endpoints) ?? [], prompt: values.prompt,
     resume: values.resume, events: launchEvents, eventPayloads, eventsRequired,
@@ -891,7 +891,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     // daemon the boot join itself reports live-only, ACL row or not. A failed provisioner stop
     // never reaches this catch, so it cannot retire a credential the provisioning already minted.
     try {
-      const creds = await withProvisioner({ space, servers: server, auth }, "spawn-provisioner", async (prov) => {
+      const creds = await withProvisioner({ space, servers: server, tls: target.tlsRequired, auth }, "spawn-provisioner", async (prov) => {
         // The seat's lifecycle is activated first, so the issuance can name its gate as the source of
         // the evidence a helper's spawn is bounded by.
         const seatTarget = { server, space, tlsRequired: target.tlsRequired, auth };
