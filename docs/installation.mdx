@@ -75,6 +75,10 @@ It does not run startup files to check their effect. If it finds matching lines 
 a startup file, it prints the export command to use if your shell cannot find `cotal`.
 The installer's files are not writable by other users.
 
+On macOS, if the Cotal app is installed, the shell installer uses the command bundled with the app.
+If you installed the shell command first, opening the app points the installer’s launcher at the app and keeps the original launcher beside it.
+If the background service still runs from the shell installation, the launcher stays where it is.
+
 To install and open guided setup in one command instead, omit `--no-setup`:
 
 ```bash
@@ -155,6 +159,10 @@ npm.cmd install -g --prefix . cotal-ai
 
 Add that folder to your user PATH before the old prefix, then [check the installation](#check-the-installation).
 Use the same prefix for later manual npm installs and removals of this copy.
+
+If you have the Cotal app, it already supplies `cotal` and updates it with the app. A global npm install refuses to add a second copy.
+If you installed with npm first, opening the app points npm’s launchers at the app and keeps the original launchers beside them.
+If the background service still runs from the npm installation, the launchers stay where they are.
 
 ### Switch from a shell installation
 

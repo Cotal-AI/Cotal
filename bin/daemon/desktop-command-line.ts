@@ -1,14 +1,20 @@
-import { randomBytes } from "node:crypto";
-import { accessSync, constants, existsSync, linkSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, type Stats } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import { accessSync, constants, existsSync, linkSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type Stats } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { homedir } from "node:os";
 import type { DaemonPaths } from "./endpoint.js";
 import { readLocalRecordSource } from "@cotal-ai/workspace";
-import { recordedSystemdArgv } from "./install-identity.js";
+import { recordedServiceProgram, recordedSystemdArgv } from "./install-identity.js";
 import { readReceipt } from "./install-receipt.js";
 import { sourceEditFile } from "./install-source-edit.js";
 import { servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
+import { discoverDesktopApplicationPath } from "./desktop-path.js";
+import { temporaryCopy } from "./temporary-copy.js";
+import { launchAgentLabel } from "./install-darwin.js";
+import { darwinLaunchdJob } from "@cotal-ai/seat";
+import { recordedUnit } from "./install.js";
 
 /** The first lines of the launcher the shell installer (get.cotal.ai) writes. */
 const INSTALLER_LAUNCHER = "#!/bin/sh\n# Cotal launcher, written by https://get.cotal.ai\n";
@@ -39,11 +45,34 @@ export function linuxAppCommand(runtimeRoot = fileURLToPath(new URL("../..", imp
  * progress (checked before and after the read), a unit that is not systemd's, or unit bytes that
  * differ from the digest the install recorded (an edit the running service may not have loaded).
  */
-export function observeService(paths: Pick<DaemonPaths, "state">): ServiceObservation {
+export function observeService(paths: Pick<DaemonPaths, "state">, native = false): ServiceObservation {
   const pending = () => [serviceRepairFile(paths.state), servicePolicyRepairFile(paths.state), sourceEditFile(paths.state), startupRecoveryParkedReceiptFile(paths)]
     .some(file => lstatSync(file, { throwIfNoEntry: false }));
   if (pending()) return { busy: true };
   const receipt = readReceipt(paths);
+  if (native) {
+    const mechanism = process.platform === "darwin" ? "launchd-agent" : "scheduled-task";
+    if (!receipt) {
+      // The service source is published before its receipt. A lost receipt or a loaded job with
+      // no matching source also gives us no authority to adopt a launcher.
+      const label = launchAgentLabel(undefined);
+      const unrecorded = mechanism === "launchd-agent"
+        ? lstatSync(join(homedir(), "Library", "LaunchAgents", `${label}.plist`), { throwIfNoEntry: false }) || darwinLaunchdJob(label).state !== "absent"
+        : lstatSync(join(paths.state, "service-task.xml"), { throwIfNoEntry: false });
+      return unrecorded || pending() || readReceipt(paths) ? { busy: true } : undefined;
+    }
+    if (receipt.mechanism !== mechanism || !isAbsolute(receipt.unitPath)) return { busy: true };
+    const bytes = readLocalRecordSource(receipt.unitPath, 64 * 1024, true);
+    if (!bytes || createHash("sha256").update(bytes).digest("hex") !== receipt.unitSha256) return { busy: true };
+    try {
+      const current = recordedUnit(paths, receipt.daemonHome).receipt;
+      if (JSON.stringify(current) !== JSON.stringify(receipt) || pending()) return { busy: true };
+      const { entry } = recordedServiceProgram(bytes, mechanism);
+      // A retained npm generation may be a sibling of node_modules. Only treat a known
+      // owning entry as safe to compare to the launcher's installation root.
+      return isAbsolute(entry) && !entry.split(/[\\/]/).includes(".cotal-generations") ? { entry } : { busy: true };
+    } catch { return { busy: true }; }
+  }
   const source = receipt && (receipt.mechanism ?? "systemd-user") === "systemd-user" ? readLocalRecordSource(receipt.unitPath, 64 * 1024, true)?.toString("utf8") : undefined;
   if (pending()) return { busy: true };
   if (!receipt) return undefined;
@@ -77,7 +106,8 @@ function physical(path: string): string {
 }
 
 function inside(path: string, root: string): boolean {
-  return physical(path).startsWith(`${physical(root).replace(/\/+$/, "")}/`);
+  const child = relative(physical(root), physical(path));
+  return child !== "" && child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
 }
 
 /**
@@ -114,21 +144,96 @@ export function adoptInstallerCommands(home: string, appCommand: string, service
 export function adoptLauncher(launcher: string, appCommand: string, service: ServiceObservation): CommandLineResult {
   const found = readInstallerLauncher(launcher);
   if (found === undefined) return { state: "app" };
+  return replaceLauncher(launcher, found, service, staged => {
+    if (process.platform === "darwin") {
+      writeFileSync(staged, `#!/bin/sh\n# Cotal app command\nexec ${shellLiteral(appCommand)} "$@"\n`, { flag: "wx", mode: 0o755 });
+    } else symlinkSync(appCommand, staged);
+  });
+}
+
+const shellLiteral = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+
+function replaceLauncher(launcher: string, found: { root: string; stat: Stats }, service: ServiceObservation, stage: (file: string) => void): CommandLineResult {
   if (service !== undefined && "busy" in service) return { state: "service-busy", launcher };
   if (service !== undefined && inside(service.entry, found.root)) return { state: "service-runs-from-copy", launcher };
   const suffix = `${process.pid}.${randomBytes(6).toString("hex")}`;
   const staged = join(dirname(launcher), `.cotal-app.${suffix}`);
   // The replaced launcher is kept beside it, edits and all, so nothing the person wrote is lost.
   const kept = join(dirname(launcher), `.cotal-before-app.${suffix}`);
-  symlinkSync(appCommand, staged);
+  stage(staged);
+  let linked = false;
   try {
     linkSync(launcher, kept);
+    linked = true;
     // Replace only the launcher inspected above; another writer's newer file is left alone.
     const now = lstatSync(launcher, { throwIfNoEntry: false });
-    if (!now || now.ino !== found.stat.ino || now.dev !== found.stat.dev || now.mtimeMs !== found.stat.mtimeMs || now.size !== found.stat.size) {
+    if (!now || !now.isFile() || now.ino !== found.stat.ino || now.dev !== found.stat.dev || now.mtimeMs !== found.stat.mtimeMs || now.size !== found.stat.size) {
       throw new Error(`${launcher} changed while Cotal was moving it onto the app; nothing was replaced`);
     }
     renameSync(staged, launcher);
-  } catch (error) { rmSync(staged, { force: true }); rmSync(kept, { force: true }); throw error; }
+  } catch (error) { rmSync(staged, { force: true }); if (linked) rmSync(kept, { force: true }); throw error; }
   return { state: "moved", launcher, kept };
+}
+
+const windowsShims = ["cotal.cmd", "cotal.ps1", "cotal"] as const;
+type WindowsShim = typeof windowsShims[number];
+
+/** npm creates all three shims with these headers and a relative command targeting its own prefix. */
+function npmShim(dir: string, name: WindowsShim): { root: string; stat: Stats } | undefined {
+  const launcher = join(dir, name);
+  const stat = lstatSync(launcher, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.size > 64 * 1024) return undefined;
+  const text = readFileSync(launcher, "utf8").replaceAll("\r\n", "\n");
+  const owned = name === "cotal.cmd"
+    ? /^@ECHO off\nGOTO start\n:find_dp0\nSET dp0=%~dp0\n/i.test(text) && /"%dp0%\\node_modules\\cotal-ai\\dist\\cotal\.js" %\*$/im.test(text)
+    : name === "cotal.ps1"
+      ? text.startsWith("#!/usr/bin/env pwsh\n$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent\n") && /"\$basedir\/node_modules\/cotal-ai\/dist\/cotal\.js" \$args$/m.test(text)
+      : text.startsWith('#!/bin/sh\nbasedir=$(dirname ') && /"\$basedir\/node_modules\/cotal-ai\/dist\/cotal\.js" "\$@"$/m.test(text);
+  if (!owned) return undefined;
+  const root = join(dir, "node_modules", "cotal-ai");
+  const entry = join(root, "dist", "cotal.js");
+  if (!existsSync(entry) || !inside(entry, root)) return undefined;
+  const manifest: unknown = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  if (!manifest || typeof manifest !== "object" || !("name" in manifest) || manifest.name !== "cotal-ai" ||
+      !("bin" in manifest) || !manifest.bin || typeof manifest.bin !== "object" ||
+      !("cotal" in manifest.bin) || manifest.bin.cotal !== "./dist/cotal.js") return undefined;
+  return { root, stat };
+}
+
+function windowsForwarder(name: WindowsShim, node: string, entry: string): string {
+  if (name === "cotal.cmd") return `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${node}" "${entry}" %*\r\nexit /b %errorlevel%\r\n`;
+  if (name === "cotal.ps1") {
+    const quote = (path: string) => `'${path.replaceAll("'", "''")}'`;
+    const invoke = `& ${quote(node)} ${quote(entry)} @args`;
+    return `if ($MyInvocation.ExpectingInput) { $input | ${invoke} } else { ${invoke} }\r\nexit $LASTEXITCODE\r\n`;
+  }
+  return `#!/bin/sh\nexec ${shellLiteral(node.replaceAll("\\", "/"))} ${shellLiteral(entry.replaceAll("\\", "/"))} "$@"\n`;
+}
+
+/** Repoint owned launchers only when this app and both native observations are usable. */
+export async function adoptNativeInstallerCommands(home: string, paths: () => Pick<DaemonPaths, "state">, runtime = fileURLToPath(new URL("../..", import.meta.url))): Promise<{ launchers: readonly CommandLineResult[] } | { state: "app" }> {
+  const windows = process.platform === "win32";
+  if (!windows && process.platform !== "darwin") return { state: "app" };
+  if (!existsSync(join(runtime, "desktop-runtime.json")) || (!windows && temporaryCopy(runtime))) return { state: "app" };
+  const resources = realpathSync(dirname(runtime));
+  const app = join(resources, "bin", windows ? "cotal.cmd" : "cotal");
+  if (!statSync(app).isFile()) throw new Error("This app's cotal command is missing. Reinstall the Cotal app.");
+  accessSync(app, constants.X_OK);
+  const { path } = await discoverDesktopApplicationPath(5_000, true, false);
+  const service = observeService(paths(), true);
+  if (!windows) return adoptInstallerCommands(home, app, service, path);
+
+  const node = join(resources, "node.exe"), entry = join(resources, "runtime", "dist", "cotal.js");
+  if (/[\r\n%]/.test(node) || /[\r\n%]/.test(entry)) throw new Error("This app's folder cannot be written safely into a Windows command launcher.");
+  const dirs = new Map<string, string>();
+  for (const dir of path.split(";")) {
+    const real = lstatSync(dir, { throwIfNoEntry: false }) && realpathSync.native(dir);
+    if (real && statSync(real).isDirectory()) dirs.set(real.toLowerCase(), real);
+  }
+  const candidates = [...dirs.values()].flatMap(dir => windowsShims.flatMap(name => {
+    const found = npmShim(dir, name);
+    return found ? [{ name, launcher: join(dir, name), found }] : [];
+  }));
+  return { launchers: candidates.map(({ name, launcher, found }) => replaceLauncher(launcher, found, service,
+    staged => writeFileSync(staged, windowsForwarder(name, node, entry), { flag: "wx" }))) };
 }

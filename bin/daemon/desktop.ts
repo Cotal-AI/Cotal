@@ -22,7 +22,7 @@ import type { ServiceOwner } from "./repair.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { readLatestRelease } from "./desktop-latest.js";
-import { adoptInstallerCommands, linuxAppCommand, observeService } from "./desktop-command-line.js";
+import { adoptInstallerCommands, adoptNativeInstallerCommands, linuxAppCommand, observeService } from "./desktop-command-line.js";
 import type { AgentAppRequest } from "./desktop-agent-apps.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import { withAppMutation } from "./agent-app-admission.js";
@@ -597,6 +597,11 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       return;
     }
     if (req.op === "command-line") {
+      if (process.platform !== "linux") {
+        const result = await adoptNativeInstallerCommands(homedir(), () => opts.resolveTarget().paths);
+        emit({ v: 1, event: "result", ok: true, result });
+        return;
+      }
       const app = linuxAppCommand();
       if (!app) { emit({ v: 1, event: "result", ok: true, result: { state: "app" } }); return; }
       emit({ v: 1, event: "result", ok: true, result: adoptInstallerCommands(homedir(), app, observeService(opts.resolveTarget().paths), process.env.PATH ?? "") });

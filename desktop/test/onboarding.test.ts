@@ -80,6 +80,7 @@ async function app(options: { relocated?: string; moveFails?: string; openFails?
       if (r.op === "update-settings") { update = { ...update!, ...(r.notify !== undefined ? { notify: r.notify } : {}), ...(r.auto !== undefined ? { automatic: r.auto } : {}) }; return ok({ update }); }
       if (r.op === "update-check") return ok({ update });
       if (r.op === "update-release") return ok({ assets: [] });
+      if (r.op === "command-line") return ok({ launchers: [] });
       if (r.op === "about") {
         if (options.interruptedAbout) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
         if (options.loading) await new Promise(() => {});
