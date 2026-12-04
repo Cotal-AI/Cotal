@@ -1055,7 +1055,10 @@ rejections and outages, report `DEPENDENCY_UNAVAILABLE`.
 If you selected an account with `--idp`, the suggested retry refreshes only that account.
 
 The registry is updated under the same lock that guards the catalog cache, so a command never lists
-a discovered space set that another command is still writing. The cache records a fetched snapshot
+a discovered space set that another command is still writing. If the filesystem is busy when Cotal
+tries to acquire this lock, it retries once. If it is still busy, the command refuses with
+`DEPENDENCY_UNAVAILABLE` (exit 2) before refreshing the catalog or updating the registry. Retry
+once the filesystem is no longer busy. The cache records a fetched snapshot
 as not yet applied before the first registry write and as applied after the last. If a command dies
 or is stopped in between, the next command applies that snapshot again before it can use it, with
 no request inside the freshness window.

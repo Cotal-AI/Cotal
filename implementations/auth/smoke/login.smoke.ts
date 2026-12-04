@@ -13,6 +13,7 @@
  * Loopback HTTP only; broker-free. Run: pnpm smoke:auth-login
  */
 import { execFile } from "node:child_process";
+import { checkBusyCatalogLock } from "./_catalog-lock-busy.js";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -481,6 +482,8 @@ console.log("C2) advertised space catalog cache");
     first[0]?.state === "updated" && tokenRequests === 1 && catalogRequests === 1, first);
   const warm = await prepareIdpSpaceCatalogs({ dir: catalogDir, idpUrl: catalogIdp, validate, apply });
   check("a snapshot younger than five seconds makes zero requests", warm[0]?.state === "fresh" && tokenRequests === 1 && catalogRequests === 1, warm);
+  await checkBusyCatalogLock(catalogDir, () => prepareIdpSpaceCatalogs({ dir: catalogDir, idpUrl: catalogIdp, force: true, validate, apply }), () => catalogRequests);
+  check("catalog lock publication retries only EBUSY and waits for the real owner before refresh", true);
   const priorHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = catalogDir;
   rejectSession = true;
