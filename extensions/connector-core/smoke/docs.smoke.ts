@@ -49,10 +49,14 @@ console.log("✓ 2 — the index names the version and offers real page slugs");
   const arch = await runDocs({ page: "architecture" });
   assert.equal(arch.isError, undefined);
   assert.match(arch.text, new RegExp(`bundled v${DOCS_VERSION.replace(/\./g, "\\.")}`), "page notes the bundled source");
-  assert.match(arch.text, /# Architecture/, "page carries its real body");
+  assert.match(arch.text, /# How Cotal works/, "page carries its real body");
 
   const spec = await runDocs({ page: "spec" });
   assert.match(spec.text, /Cotal Wire Specification/, "spec alias returns SPEC.md");
+  for (const reference of ["docs/cli.mdx", "docs/mcp-tools.mdx"]) {
+    assert.ok(spec.text.includes(`](${reference})`), `the spec links to ${reference}`);
+    assert.equal((await runDocs({ page: reference })).isError, undefined, `${reference} opens offline`);
+  }
 
   const lang = await runDocs({ page: "lang" });
   assert.match(lang.text, /# Cotal Lang: the workflow language/, "lang alias returns spec/cotal-lang.md");
@@ -65,12 +69,8 @@ console.log("✓ 2 — the index names the version and offers real page slugs");
   const quickstart = await runDocs({ page: "getting-started.md" });
   assert.equal(quickstart.isError, undefined);
   assert.match(quickstart.text, /# Quickstart/);
-  assert.match(quickstart.text, /cotal setup --configure-only/);
-  assert.match(quickstart.text, /cotal down --with-agents/);
-  assert.match(quickstart.text, /deprovisions its managed agents/);
-  assert.match(quickstart.text, /Read https:\/\/docs\.cotal\.ai\/prompt\.md, then set up Cotal/);
-  assert.match(quickstart.text, /\[Define a team\]\(define-a-team\.mdx\)/, "Card title and URL reach the installed tool");
-  assert.match(quickstart.text, /Choose several agents and their channels in one file/, "Card children reach the installed tool");
+  assert.match(quickstart.text, /\[Invite your team\]\(spaces-and-teams\.mdx\)/, "Card title and URL reach the installed tool");
+  assert.match(quickstart.text, /Create a shared space and invite teammates/, "Card children reach the installed tool");
   assert.doesNotMatch(quickstart.text, /<(?:Card|Cards|Step|Steps|Callout)\b|^import /m);
 
   const interfaces = await runDocs({ page: "api-reference" });
@@ -87,7 +87,7 @@ console.log("✓ 2 — the index names the version and offers real page slugs");
 
   // Case-insensitive and tolerant of a trailing .md.
   const alt = await runDocs({ page: "Architecture.md" });
-  assert.match(alt.text, /# Architecture/);
+  assert.match(alt.text, /# How Cotal works/);
 }
 console.log("✓ 3 — page reads carry real markdown; spec/lang/schema aliases resolve");
 
@@ -119,11 +119,11 @@ console.log("✓ 4 — an unknown page fails loud and lists what is available");
     "exact identifier ‘allowSubscribe’ retrieves the channels page",
   );
 
-  for (const wildcard of ["team.>", "team.*"]) {
+  for (const wildcard of ["eng.>", "eng.*"]) {
     const literal = searchDocs(wildcard, Number.MAX_SAFE_INTEGER);
     assert.ok(literal[0]?.text.includes(wildcard), `leading result documents literal wildcard ${wildcard}`);
-    const reference = literal.find((hit) => hit.slug === "channels-and-permissions" && hit.heading.endsWith(" › Wildcards"));
-    const base = searchDocs("team", Number.MAX_SAFE_INTEGER).find((hit) => hit.slug === reference?.slug && hit.heading === reference.heading);
+    const reference = literal.find((hit) => hit.slug === "channels-and-permissions" && hit.heading.endsWith(" › Channel naming"));
+    const base = searchDocs("eng", Number.MAX_SAFE_INTEGER).find((hit) => hit.slug === reference?.slug && hit.heading === reference.heading);
     assert.ok(reference && base, `wildcard reference remains reachable for ${wildcard} and its base subject`);
     assert.ok(reference.score > base.score, `literal wildcard ${wildcard} increases its reference section score`);
   }
@@ -247,7 +247,7 @@ console.log("✓ 6 — the built docs module serves every page in docs/ at the s
       followed.add(href);
     }
   }
-  assert.ok(followed.has("identity-and-auth.mdx"), "the link census follows an authored MDX reference");
+  assert.ok(followed.has("identity-authority.mdx"), "the link census follows an authored MDX reference");
   assert.ok(followed.has("../SPEC.md#7-channels"), "the link census follows a relative spec heading");
   assert.ok(outsideBundle.size > 0, "repository source links remain outside the documentation bundle");
   for (const page of ["https://elsewhere.test/architecture.mdx", "../examples/architecture.mdx", "../packages/architecture.md"]) {

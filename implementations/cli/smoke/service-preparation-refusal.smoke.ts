@@ -85,7 +85,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createSpaceAuth } from "@cotal-ai/core";
 import { createSuite, freePort } from "@cotal-ai/smoke-kit";
-import { authDir, loopbackListeners, recordMesh, saveSpaceAuth, spaceKey } from "@cotal-ai/workspace";
+import { authDir, loopbackListeners, recordMesh, saveSpaceAuth, spaceKey, userAuthStateDir } from "@cotal-ai/workspace";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 const LINEAR = join(import.meta.dirname, "..", "..", "linear", "dist", "index.js");
@@ -117,11 +117,35 @@ const run = (args: string[], extra: NodeJS.ProcessEnv = {}) => {
 };
 const shown = (r: ReturnType<typeof run>) => ({ status: r.status, stdout: r.stdout.slice(0, 900), stderr: r.stderr.slice(0, 600) });
 
+{
+  const project = mkdtempSync(join(home, "login-project-")), localHome = mkdtempSync(join(home, "login-home-"));
+  const local = { COTAL_HOME: localHome }, space = "login-read";
+  const prep = run(["space", "create", space, "--root", project], local);
+  check("prepare the isolated Manager login fixture", prep.status === 0, shown(prep));
+  const dir = userAuthStateDir(project, space), idp = "http://127.0.0.1:8000/auth";
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, "idp.json"), JSON.stringify({ ver: 1, url: idp, issuer: idp, audience: space, jwksUri: `${idp}/jwks` }), { mode: 0o600, flag: "wx" });
+  const words = ["manager", "start", "--space", space, "--dry-run", "--json"];
+  const absent = run(words, local);
+  check("an absent login still names the pinned provider", absent.status === 2 && absent.envelope?.error?.remedy?.includes(`cotal login --idp ${idp}`) === true);
+  const cache = join(localHome, "idp-sessions.json");
+  writeFileSync(cache, "{", { mode: 0o600, flag: "wx" });
+  const broken = run(words, local), error = broken.envelope?.error;
+  check("a damaged login cache still refuses the Manager start and remains unchanged", broken.status === 2 && error?.code === "AUTH_REQUIRED" && error.message.includes("could not be read") && readFileSync(cache, "utf8") === "{");
+  check("unreadable login state calls for a local read repair before the original retry", error?.remedy?.includes("readable") === true && !error.remedy.includes("cotal login") && error.remedy.includes(words.join(" ")));
+}
+
 const created = run(["space", "create", "b1", "--root", root]);
 check("rig: the space is prepared and not started", created.status === 0, shown(created));
 const added = run(["service", "add", "mymgr", "--preset", "manager", "--root", root, "--runtime", "pty", "--space", "b1"]);
 check("rig: the manager preset is saved without starting anything", added.status === 0 && added.envelope?.outcome === "ok", shown(added));
 
+for (const format of ["--json", "--plain"]) {
+  const absent = run(["service", "start", "web", "--space", "b1", "--no-open", "--dry-run", format]);
+  const next = format === "--json" ? absent.envelope?.error?.remedy ?? "" : absent.stderr;
+  check(`a missing dashboard start preview offers only a catalog read in ${format}`, absent.status === 2 && next.includes(`service --space b1 ${format}`)
+    && !next.includes("ext add") && !next.includes("service start web"), shown(absent));
+}
 const first = run(["service", "start", "mymgr", "--space", "b1"]);
 check("rig: the start reached allocation; the binary is a verified entry for an adapter launch", first.envelope?.error?.code !== "UNSUPPORTED", shown(first));
 const instance = first.envelope?.target?.instanceId;
@@ -169,7 +193,8 @@ const ambiguous = run(["service", "status", "worker", "--space", "b1"]);
 const ambiguousNext = ambiguous.envelope?.error?.remedy ?? "";
 check("a bare status with two records is TARGET_AMBIGUOUS, exit 2, naming each with its state",
   ambiguous.status === 2 && ambiguous.envelope?.error?.code === "TARGET_AMBIGUOUS" && [one, two].every((id) => new RegExp(`${id} \\(\\w+\\)`).test(ambiguousNext)), shown(ambiguous));
-check("its Next names the remove --instance command for each stopped record", [one, two].every((id) => ambiguousNext.includes(`cotal service remove worker --instance ${id} --space b1 --yes`)), ambiguous.envelope?.error);
+const choices = ambiguousNext.match(/`cotal service remove [^`]+`/g) ?? [];
+check("each stopped record has its own removal choice, never a chain of confirmed removals", choices.length === 2 && ambiguousNext.includes(choices.join(" or ")) && [one, two].every((id) => choices.includes(`\`cotal service remove worker --instance ${id} --space b1 --yes\``)), ambiguous.envelope?.error);
 const unconfirmed = run(["service", "remove", "worker", "--instance", String(two), "--space", "b1"]);
 const confirm = unconfirmed.envelope?.error?.remedy?.match(/^confirm with `cotal (.+)`$/)?.[1];
 check("remove --instance in a script needs --yes and its confirmation keeps --json", unconfirmed.status === 1 && unconfirmed.envelope?.error?.code === "USAGE_INVALID" && confirm === `svc remove worker --space b1 --instance ${two} --yes --json`, shown(unconfirmed));
@@ -271,7 +296,7 @@ const member = run(["service", "add", "stack-manager", "--preset", "manager", "-
 check("rig: a definition under a stack member's name is saved", member.status === 0, shown(member));
 const keptMember = run(["service", "remove", "stack-manager", "--space", "b1", "--yes"]);
 check("service remove of a stack member's definition refuses UNSUPPORTED, exit 2, naming down and space forget, and keeps it",
-  keptMember.status === 2 && keptMember.envelope?.error?.code === "UNSUPPORTED" && keptMember.envelope.error.remedy === `from ${realpathSync(root)}, run \`cotal down --space b1 --yes\`, then run \`cotal space forget b1\``
+  keptMember.status === 2 && keptMember.envelope?.error?.code === "UNSUPPORTED" && keptMember.envelope.error.remedy === `inspect the definition with \`cotal service show stack-manager --space b1 --json\`. Only to stop the whole stack and forget its local registration: from ${realpathSync(root)}, run \`cotal down --space b1 --yes\`, then run \`cotal space forget b1\``
     && run(["service", "show", "stack-manager", "--space", "b1"]).status === 0, shown(keptMember));
 
 // A bare executable name, looked up once on add's PATH. The pinned script and a decoy of the same
@@ -559,7 +584,11 @@ if (process.platform === "linux") {
   writeFileSync(file, definition(join(dir, "nosuch.sh")));
   const missingAdd = run(["service", "add", "moved", "--file", file, "--space", "b1"]);
   check("add of an executable that does not exist refuses DEPENDENCY_UNAVAILABLE, exit 2, naming it and the field to correct",
-    unavailable(missingAdd, `the declared executable ${join(dir, "nosuch.sh")} does not exist`, "correct launch.executable in the definition, then run the command again"), shown(missingAdd));
+    unavailable(missingAdd, `the declared executable ${join(dir, "nosuch.sh")} does not exist`, "correct the program path in --exec or launch.executable in the definition file, then run the command again"), shown(missingAdd));
+  for (const [program, cwd, option] of [[join(dir, "nosuch.sh"), work, "--exec"], [script, join(dir, "nosuch-dir"), "--cwd"]] as const) {
+    const missing = run(["service", "add", "moved", "--exec", JSON.stringify(program), "--cwd", cwd, "--space", "b1"]);
+    check(`a missing path supplied on the command line names ${option} as the correction`, missing.status === 2 && missing.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" && missing.envelope.error.remedy?.includes(option) === true, shown(missing));
+  }
   writeFileSync(file, definition(script));
   check("rig: the definition is saved", run(["service", "add", "moved", "--file", file, "--space", "b1"]).status === 0);
   renameSync(script, `${script}.moved`);

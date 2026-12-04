@@ -35,7 +35,7 @@ Only the retained legacy launcher writes these files under the mesh's project fo
 | `.cotal/nats.log` | Broker. |
 
 The legacy launcher keeps one manager and delivery log pair per space.
-[Project files](config.mdx#project-files) explains the space key.
+[Project files](config-reference.mdx#project-files) explains the space key.
 Its detached starts redirect child output to those project files.
 A systemd unit wrapping that launcher does not put the children's output into its journal, so `journalctl -u <unit>` can be empty while the project log contains the failure.
 
@@ -60,7 +60,7 @@ Cotal reports the fault rather than attempting an unsafe delete-and-recreate seq
 
 Current Cotal creates presence in memory storage.
 Every endpoint rewrites its liveness record on each heartbeat, so losing those records on a broker restart loses no durable information.
-A broker stop removes the memory stream itself. Every `cotal up`, including a preserved-state resume, recreates it before starting daemons.
+A broker stop removes the memory stream itself. Running endpoints on an open space recreate the missing bucket and resume heartbeats. Where clients require provisioned credentials, `cotal up`, including a preserved-state resume, recreates the bucket with provisioner authority.
 JetStream fixes storage type at stream creation, so an older file-backed bucket stays file-backed until it is recreated.
 
 nats-server fixed the file-store latch in 2.14.5.

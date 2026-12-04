@@ -5,7 +5,9 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { decode, type Account } from "@nats-io/jwt";
 import { fromCurveSeed, fromSeed } from "@nats-io/nkeys";
-import type { AuthTrustFingerprint, RetainedAgentAuthority, SecretStore } from "@cotal-ai/core";
+import { EpEnvelopeError, parseOptionalRootExpiresAt, type AuthTrustFingerprint, type RetainedAgentAuthority, type SecretStore } from "@cotal-ai/core";
+import { credRowKey, parseLedgerRow } from "./credential-ledger.js";
+import { readLifecycleHeadForOperation, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { ledgerAuthorizeAgentExchange, loadActorLedger } from "./ledger.js";
 import {
   loadCalloutAuth,
@@ -142,6 +144,10 @@ export async function validateRetainedManagedAgent(input: {
   actor: string;
   actorToken: string;
   sentinelCreds: string;
+  /** When set, the answer carries that incarnation's current root expiry. No root row leaves it absent. */
+  registry?: LifecycleRegistry;
+  /** A root expiry the caller already read. Ignored when `registry` is set. */
+  rootExpiresAt?: number;
 }): Promise<RetainedAgentAuthority> {
   const issuer = requireState(await loadIssuer(input.store, input.space), `for space "${input.space}"`, "the bearer issuer");
   if (issuer.issuer !== spaceIssuer(input.space))
@@ -154,6 +160,9 @@ export async function validateRetainedManagedAgent(input: {
   const row = ledgerAuthorizeAgentExchange(input.dir, input.owner, input.actor, input.actorToken);
   if (!row.lifecycleUid)
     throw new Error(`retained agent ${input.owner}.${input.actor} has no lifecycleUid on its current ledger row; re-grant it (bearers are lifecycle-bound from v0.4)`);
+  const rootExpiresAt = input.registry !== undefined
+    ? await readRetainedRootExpiresAt(input.registry, { owner: row.owner, actor: row.actor, lifecycleUid: row.lifecycleUid })
+    : parseOptionalRootExpiresAt(input.rootExpiresAt, "retained agent authority");
   return {
     owner: row.owner,
     actor: row.actor,
@@ -163,5 +172,29 @@ export async function validateRetainedManagedAgent(input: {
     allowPublish: [...row.allowPublish],
     ...(row.role ? { role: row.role } : {}),
     ...(row.parent ? { parent: row.parent } : {}),
+    ...(rootExpiresAt !== undefined ? { rootExpiresAt } : {}),
   };
+}
+
+/** Read the expiry of this incarnation's stamped root without minting a credential. */
+export async function readRetainedRootExpiresAt(
+  registry: LifecycleRegistry,
+  args: { owner: string; actor: string; lifecycleUid: string },
+): Promise<number | undefined> {
+  const head = await readLifecycleHeadForOperation(registry, args.owner, args.actor);
+  const credentialId = head?.mapping.state === "active" && head.mapping.lifecycleUid === args.lifecycleUid
+    ? head.mapping.currentCredentialId
+    : undefined;
+  if (credentialId === undefined) return undefined;
+  const { authKv } = registryStores(registry);
+  const key = credRowKey(args.lifecycleUid, credentialId);
+  const entry = await authKv.get(key);
+  if (entry?.operation !== "PUT")
+    throw new EpEnvelopeError("internal", `the retained lifecycle head names root credential ${key}, but its row is unavailable`);
+  const row = parseLedgerRow(entry.value, key);
+  if (row.holderPrincipal !== `${args.owner}.${args.actor}` || row.sourceChain.length !== 1 || row.sourceChain[0] !== "root")
+    throw new EpEnvelopeError("internal", `retained root credential ${key} does not match the lifecycle head`);
+  if (row.state !== "active")
+    throw new EpEnvelopeError("permission-denied", `retained root credential ${key} is ${row.state}`);
+  return parseOptionalRootExpiresAt(row.exp, "retained root credential");
 }

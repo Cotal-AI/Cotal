@@ -34,7 +34,9 @@ export interface ConnectionState {
   readonly watchDeletePermissions: WeakMap<object, () => IssuedSubjectPermission | undefined>;
   /** Includes detached predecessors until their actual connection reports closed. */
   readonly ownedConnections: Set<NatsConnection>;
-  readonly requestsAwaitingReply: Map<NatsConnection, Set<(error: Error) => void>>;
+  readonly requestsAwaitingReply: Map<NatsConnection, Map<(error: Error) => void, { reply: string; settled: Promise<void> }>>;
+  /** Detached connection owned by the rebuild until its bounded reply wait ends. */
+  retiringConnection?: { nc: NatsConnection; stop: AbortController };
   /** The issuer-bound generation, learned once per connection from the accepted row. */
   issuedGeneration?: string;
   /** Routing metadata from the last validated agent transport. Not a broker grant. */
@@ -51,7 +53,7 @@ export function newConnectionState(): ConnectionState {
     membershipFeedWatches: new Set<MembershipFeedWatch>(),
     watchDeletePermissions: new WeakMap<object, () => IssuedSubjectPermission | undefined>(),
     ownedConnections: new Set<NatsConnection>(),
-    requestsAwaitingReply: new Map<NatsConnection, Set<(error: Error) => void>>(),
+    requestsAwaitingReply: new Map(),
     pluginChannelsEnabled: false,
     nativeBound: false,
   };

@@ -100,18 +100,21 @@ for (const args of [["reviewer", "Audit text"], ["--name", "reviewer", "--text=-
     missing.envelope.error?.code === "TARGET_NOT_FOUND" && missing.envelope.error.message?.includes('"fifth_missing"') === true, shown(missing));
 }
 
-const emptyInputPin = cotal("input", "--name", "reviewer", "--text", "/compact", "--no-enter", "--on", "", "--space", "fifth_missing", "-j");
-const inputRetry = /`((?:pnpm )?cotal input [^`]+)`/.exec(emptyInputPin.envelope?.error?.message ?? "")?.[1];
-const inputInstance = "a".repeat(26);
-const inputWords = inputRetry ? execWords(inputRetry.replace("<instance>", inputInstance)) : [];
-const inputArgs = inputWords.slice(inputWords.indexOf("input"));
-check("an empty input pin keeps the text, --no-enter, target and JSON format in its retry",
-  emptyInputPin.status === 1 && emptyInputPin.stderr === "" && emptyInputPin.envelope?.error?.code === "USAGE_INVALID" &&
-  same(inputArgs, ["input", "reviewer", "/compact", "--no-enter", "--json", "--space", "fifth_missing", "--on", inputInstance]), shown(emptyInputPin));
-const retriedInput = inputArgs[0] === "input" ? cotal(...inputArgs) : undefined;
-check("replacing only the manager instance placeholder keeps the retry refusal on JSON stdout",
-  retriedInput?.status === 2 && retriedInput.stderr === "" && retriedInput.envelope?.outcome === "refused" &&
-  retriedInput.envelope.error?.code === "TARGET_NOT_FOUND", retriedInput && shown(retriedInput));
+for (const name of ["reviewer", "-reviewer"]) {
+  const emptyInputPin = cotal("input", `--name=${name}`, "--text", "/compact", "--no-enter", "--on", "", "--space", "fifth_missing", "-j");
+  const inputRetry = /`((?:pnpm )?cotal input [^`]+)`/.exec(emptyInputPin.envelope?.error?.message ?? "")?.[1];
+  const inputInstance = "a".repeat(26);
+  const inputWords = inputRetry ? execWords(inputRetry.replace("<instance>", inputInstance)) : [];
+  const inputArgs = inputWords.slice(inputWords.indexOf("input"));
+  const targetAndText = name === "reviewer" ? [name, "/compact"] : ["--name=-reviewer", "--text=/compact"];
+  check(`an empty input pin keeps the text, --no-enter, target and JSON format for ${name}`,
+    emptyInputPin.status === 1 && emptyInputPin.stderr === "" && emptyInputPin.envelope?.error?.code === "USAGE_INVALID" &&
+    same(inputArgs, ["input", ...targetAndText, "--no-enter", "--json", "--space", "fifth_missing", "--on", inputInstance]), shown(emptyInputPin));
+  const retriedInput = inputArgs[0] === "input" ? cotal(...inputArgs) : undefined;
+  check(`replacing only the manager instance placeholder keeps the retry refusal on JSON stdout for ${name}`,
+    retriedInput?.status === 2 && retriedInput.stderr === "" && retriedInput.envelope?.outcome === "refused" &&
+    retriedInput.envelope.error?.code === "TARGET_NOT_FOUND", retriedInput && shown(retriedInput));
+}
 
 const prepared = cotal("space", "create", "opsp", "--root", ".");
 check("fixture: the space is prepared and not started", prepared.status === 0, shown(prepared));
@@ -233,7 +236,8 @@ check("personas new with a corrected name creates the definition",
 
 // A malformed --on names the command to rerun, with --on written once.
 for (const [argv, rerun] of [
-  [["persona", "--on", "bad"], "cotal persona --on <instance>"],
+  [["persona", "--space", "elsewhere", "--on", "bad"], "cotal persona --space elsewhere --json --on <instance>"],
+  [["persona", "show", "reader", "--server", "nats://127.0.0.1:39200", "--on", "bad"], "cotal persona show reader --server nats://127.0.0.1:39200 --json --on <instance>"],
   // #7322: a verb that targets an agent keeps the agent, its other positionals and the space it named.
   [["stop", "default_agent", "--on", "bad"], "cotal stop default_agent --json --on <instance>"],
   // #7644: input gives its text again, quoted for a shell, rather than a `<text>` a shell reads as a redirection.
@@ -244,7 +248,7 @@ for (const [argv, rerun] of [
   // #7644: ps and models keep the --space and filter they were given.
   [["ps", "--space", "elsewhere", "--on", "bad"], "cotal ps --json --space elsewhere --on <instance>"],
   [["ps", "--slots", "--server", "nats://127.0.0.1:39200", "--on", "bogus"], "cotal ps --slots --json --server nats://127.0.0.1:39200 --on <instance>"],
-  [["models", "--harness", "claude", "--on", "bad"], "cotal models --harness claude --on <instance>"],
+  [["models", "--harness", "claude", "--refresh", "--space", "opsp", "--on", "bad"], "cotal models --harness claude --refresh --json --space opsp --on <instance>"],
   [["spawn", "default", "-d", "--on", "bad"], "cotal spawn default -d --json --on <instance>"],
 ] as const) {
   const pinned = cotal(...argv, "--json");
@@ -252,10 +256,21 @@ for (const [argv, rerun] of [
   check(`${argv.slice(0, -2).join(" ")} --on bad names ${rerun} and never --on twice`,
     pinned.status === 1 && pinned.envelope?.error?.code === "USAGE_INVALID" && (pinned.envelope.error.remedy ?? "").endsWith(`rerun it as \`${rerun}\``) && !said.includes("--on --on"), shown(pinned));
 }
+const emptyModelsPin = cotal("models", "--harness", "pi", "--refresh", "--space", "opsp", "--plain", "--on=");
+check("an empty model catalog pin keeps plain output on the roster and the filtered refresh",
+  emptyModelsPin.status === 1 && emptyModelsPin.stderr.includes("cotal ps --plain --space opsp") &&
+  emptyModelsPin.stderr.includes("cotal models --harness pi --refresh --plain --space opsp --on <instance>"), shown(emptyModelsPin));
 const emptyPsPin = cotal("ps", "--slots", "--space", "elsewhere", "--json", "--on=");
 const lookupHint = emptyPsPin.envelope?.error?.message ?? "";
 check("an empty slot pin names the JSON manager lookup and a separate JSON slot retry", emptyPsPin.status === 1
   && lookupHint.includes("`cotal ps --json --space elsewhere`") && lookupHint.includes("`cotal ps --slots --json --space elsewhere --on <instance>`"), shown(emptyPsPin));
+for (const flags of [[], ["--components"]]) {
+  for (const pin of ["", "local.U123"]) {
+    const result = cotal("status", ...flags, "--space", "elsewhere", `--on=${pin}`);
+    check(`${flags.length ? "component" : "infrastructure"} status rejects ${pin ? "a principal" : "an empty pin"} without offering another pin`,
+      result.status === 1 && result.stderr.includes("--on selects a named agent read") && !result.stderr.includes("--on <instance>"), shown(result));
+  }
+}
 const widePsPin = cotal("ps", "--wide", "--plain", "--on", "local.U123");
 check("a roster principal leaves the wide plain view on the pin retry", widePsPin.status === 1
   && widePsPin.stderr.includes("cotal ps --wide --plain --on <instance>"), shown(widePsPin));
@@ -265,6 +280,23 @@ for (const [verb, ...args] of [["stop", "target"], ["attach", "target"], ["statu
     const refused = cotal(verb, ...args, "--on", pin, "--space", "elsewhere", "--server", server);
     check(`${verb} keeps the selected space and broker on the manager lookup for ${pin || "an empty pin"}`,
       refused.status === 1 && refused.stderr.includes(`\`cotal ps --space elsewhere --server ${server}\``) && !refused.stderr.includes("`cotal ps`"), shown(refused));
+  }
+}
+const namedStatusPin = cotal("status", "target", "--space", "elsewhere", "--plain", "--on", "bad");
+check("named status keeps plain output on the manager lookup", namedStatusPin.status === 1 &&
+  namedStatusPin.stderr.includes("`cotal ps --plain --space elsewhere`"), shown(namedStatusPin));
+const statusBroker = "nats://127.0.0.1:39200";
+const brokerUser = "demo-user", brokerPassword = "demo-pass";
+const brokerWithUserinfo = `nats://${brokerUser}:${brokerPassword}@127.0.0.1:39200`;
+for (const [server, source] of [[brokerWithUserinfo, "with user info"], [statusBroker, "without user info"]] as const) {
+  for (const [flags, retry] of [[[], "status"], [["target", "--json"], "status target --json"]] as const) {
+    const refused = cotal("status", ...flags, "--on", "", "--server", server);
+    const output = refused.stdout + refused.stderr;
+    const message = refused.envelope?.error?.message ?? refused.stderr;
+    check(`an empty status pin on a broker ${source} keeps the broker in the ${flags.length ? "JSON" : "terminal"} retry without user info`,
+      refused.status === 1 && (!flags.length || refused.envelope?.error?.code === "USAGE_INVALID") &&
+      ["cotal", "pnpm cotal"].some(cli => message.includes(`\`${cli} ${retry} --server ${statusBroker} --on <instance>\``)) &&
+      !output.includes(brokerUser) && !output.includes(brokerPassword), { status: refused.status, code: refused.envelope?.error?.code });
   }
 }
 const createPin = cotal("persona", "create", "h1", "--prompt", "keep this definition private", "--on", "bad", "--space", "opsp", "--server", "nats://127.0.0.1:39200", "--json");
@@ -295,7 +327,7 @@ for (const words of [["describe", "manager"], ["invoke", "ep:manager", "ps"]]) {
   const denied = cotal("endpoint", ...words, "--on", "bad", "--space", "elsewhere", "--server", server, "--json");
   const message = denied.envelope?.error?.message ?? "";
   check(`endpoint ${words[0]} names the requested Manager roster for a malformed pin`, denied.status === 1 &&
-    denied.envelope?.error?.code === "USAGE_INVALID" && message.includes(`\`cotal ps --space elsewhere --server ${server}\``) && !message.includes("`cotal ps`"), shown(denied));
+    denied.envelope?.error?.code === "USAGE_INVALID" && message.includes(`\`cotal ps --json --space elsewhere --server ${server}\``) && !message.includes("`cotal ps`"), shown(denied));
 }
 const otherEndpoint = cotal("endpoint", "invoke", "ref:reviews", "read", "--args", '{"note":"fixture body"}', "--on", "bad", "--json");
 check("a saved endpoint pin keeps the original request and never suggests a Manager roster", otherEndpoint.status === 1 &&
@@ -393,6 +425,29 @@ if (process.platform !== "win32") {
       refused.envelope.error.message === `the editor ${JSON.stringify(visual)} was not found - not saved` &&
       readdirSync(drafts).length === 0 && readFileSync(persona, "utf8") === saved, shown(refused));
   }
+  for (const code of [126, 127]) {
+    const edited = jsonEdit(`sh '${editorScript(`shell-${code}`, `printf 'extra\\n' >> "$1"; exit ${code}`)}'`);
+    const [dir] = readdirSync(drafts), file = join(drafts, dir ?? "", "rev.md");
+    check(`a shell editor that changed the draft before exit ${code} reports the retained bytes`,
+      edited.status === 0 && edited.envelope?.outcome === "no-op" && edited.stdout.includes(file) && existsSync(file) &&
+      readFileSync(file, "utf8") === saved + "extra\n" && readFileSync(persona, "utf8") === saved, shown(edited));
+    if (dir) rmSync(join(drafts, dir), { recursive: true });
+  }
+  const moved = jsonEdit(editorScript("ed-save-as", `printf 'extra\\n' >> "$1"; mv "$1" "$1.copy"`));
+  const [folder] = readdirSync(drafts), copy = join(drafts, folder ?? "", "rev.md.copy");
+  check("a missing editor draft names the private folder and leaves a saved-as copy there intact",
+    moved.status === 2 && moved.envelope?.error?.code === "TARGET_NOT_FOUND" && moved.envelope.error.message?.includes("draft") === true &&
+    !!folder && moved.envelope.error.remedy?.includes(dirname(copy)) === true && existsSync(copy) && readFileSync(copy, "utf8") === saved + "extra\n" && readFileSync(persona, "utf8") === saved, shown(moved));
+  if (folder) rmSync(join(drafts, folder), { recursive: true });
+  if (process.getuid?.() !== 0) for (const code of [0, 3]) {
+    const refused = jsonEdit(editorScript(`unreadable-${code}`, `printf 'extra\\n' >> "$1"; chmod 000 "$1"; exit ${code}`));
+    const [dir] = readdirSync(drafts), file = join(drafts, dir ?? "", "rev.md");
+    if (existsSync(file)) chmodSync(file, 0o600);
+    check(`an unreadable edit after exit ${code} leaves recoverable bytes at the repair path`,
+      refused.status === 2 && refused.envelope?.error?.code === "PERMISSION_DENIED" && refused.envelope.error.remedy?.includes(file) === true &&
+      existsSync(file) && readFileSync(file, "utf8") === saved + "extra\n" && readFileSync(persona, "utf8") === saved, shown(refused));
+    if (dir) rmSync(join(drafts, dir), { recursive: true });
+  }
   const reportingEditor = editorScript("editor with spaces", `test "$1" = --wait && test -f "$2" || exit 1
 printf 'Editor stdout\n'
 printf 'Editor stderr\n' >&2`);
@@ -437,7 +492,19 @@ const catalog = dirname(agentFilePath(root, "default"));
 const noName = cotal("spawn", "nosuch", "--dry-run", "--json");
 check("spawn --dry-run of a missing name is TARGET_NOT_FOUND, naming the catalog and --file",
   noName.status === 2 && noName.envelope?.error?.code === "TARGET_NOT_FOUND" && noName.envelope.error.message === `no persona "nosuch" in ${catalog} (mesh "opsp")`
-    && noName.envelope.error.remedy === "pass a catalog name, or a persona file elsewhere with `--file <persona.md>`", shown(noName));
+    && noName.envelope.error.remedy === "list the catalog with `cotal persona --space opsp --json`, then pass a name from it, or a persona file with `--file <persona.md>`", shown(noName));
+if (process.platform !== "win32") {
+  const path = mkdtempSync(join(home, "no-launcher-"));
+  symlinkSync(process.execPath, join(path, "node"));
+  const isolated = { ...env, PATH: path };
+  for (const style of [[], ["--plain"]]) {
+    const miss = outcome(spawnSync(process.execPath, [BIN, "spawn", "nosuch", "--dry-run", ...style], { cwd: root, env: isolated, encoding: "utf8" }));
+    const command = /list the catalog with `([^`]+)`/.exec(miss.stderr)?.[1];
+    const list = command && spawnSync("/bin/sh", ["-c", command], { cwd: alternate, env: isolated, encoding: "utf8" });
+    check(`missing launch persona: the ${style.length ? "plain" : "rich"} catalog command runs from another space without cotal on PATH`,
+      miss.status === 2 && miss.stderr.includes("TARGET_NOT_FOUND") && !!list && list.status === 0 && /\brev\b/.test(list.stdout));
+  }
+}
 const noFile = cotal("spawn", "--file", "missing.md", "--dry-run", "--json");
 check("spawn --dry-run of a missing --file names the file it checked",
   noFile.status === 2 && noFile.envelope?.error?.code === "TARGET_NOT_FOUND" && noFile.envelope.error.message === `no persona "missing.md": ${join(root, "missing.md")} was not found`, shown(noFile));
@@ -737,6 +804,19 @@ const noVariantResult = (noVariant.envelope as { result?: Preview } | undefined)
 check("direct preview passes connector validation after removing the persona variant",
   noVariant.status === 0 && noVariantResult?.variant === null && noVariantResult.connectorArgumentValidation === "checked"
     && noVariant.envelope?.result?.allocated === false && noVariant.envelope.result.launched === false, shown(noVariant));
+const unsupportedPrompt = previewVariant("--json", "--prompt", "fixture-request");
+check("direct preview refuses an initial prompt the connector cannot deliver without quoting it",
+  unsupportedPrompt.status === 1 && unsupportedPrompt.envelope?.error?.code === "USAGE_INVALID"
+    && unsupportedPrompt.envelope.error.message === `${NO_VARIANT_HARNESS} connector does not support an initial prompt (prompt)`
+    && !unsupportedPrompt.stdout.includes("fixture-request"), shown(unsupportedPrompt));
+const supportedPrompt = previewVariant("--json", "--harness", "claude", "--prompt", "fixture-request");
+check("direct preview accepts an initial prompt the connector supports",
+  supportedPrompt.status === 0 && (supportedPrompt.envelope?.result as Preview)?.connectorArgumentValidation === "checked"
+    && supportedPrompt.envelope?.result?.launched === false, shown(supportedPrompt));
+const unsupportedMode = previewVariant("--json", "--mode", "sample=true");
+check("direct preview refuses a mode the connector does not support",
+  unsupportedMode.status === 1 && unsupportedMode.envelope?.error?.code === "USAGE_INVALID"
+    && unsupportedMode.envelope.error.remedy === "omit `--mode`" && unsupportedMode.envelope.target?.path === variantPersona, shown(unsupportedMode));
 const variantFlag = previewVariant("--json", "--variant", "high");
 check("direct preview names only the variant flag when the file has no variant",
   variantFlag.status === 1 && variantFlag.envelope?.error?.remedy === "omit `--variant`", shown(variantFlag));

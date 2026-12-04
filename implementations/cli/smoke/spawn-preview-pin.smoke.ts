@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { countedAssert, emitSentinel, killAndAwaitExit, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
@@ -77,10 +77,9 @@ try {
   check.equal(bad.envelope.error?.code, "USAGE_INVALID");
   check.match(bad.envelope.error?.message ?? "", /instanceId "not-a-pin" is not a valid lifecycle token/);
   check.match(bad.envelope.error?.message ?? "", /A manager's name or host is taken only on a user-auth mesh/);
-  const roster = `\`cotal ps --space samplemesh --server ${server}\``;
-  check.ok(bad.envelope.error?.remedy?.includes(`${roster} prints each manager's instance id`));
-  const ps = ["ps", "--space", "samplemesh", "--server", server];
   const jsonRoster = `\`cotal ps --json --space samplemesh --server ${server}\``;
+  check.ok(bad.envelope.error?.remedy?.includes(`${jsonRoster} prints each manager's instance id`));
+  const ps = ["ps", "--space", "samplemesh", "--server", server];
   for (const pin of ["", "local.sample", "not-a-pin"]) {
     const read = preview([...ps, "--on", pin, "--json"]);
     check.equal(read.status, 1);
@@ -92,9 +91,12 @@ try {
   check.ok(["cotal", "pnpm cotal"].some((launcher) =>
     textRead.stderr.includes(`\`${launcher} ps --space samplemesh --server ${server}\``)), textRead.stderr);
 
-  const empty = preview([...base, "--on", ""]);
-  check.equal(empty.status, 1, JSON.stringify(empty.envelope));
-  check.equal(empty.envelope.error?.code, "USAGE_INVALID");
+  for (const pin of ["", "local.sample"]) {
+    const refused = preview([...base, "--on", pin]);
+    check.equal(refused.status, 1, JSON.stringify(refused.envelope));
+    check.equal(refused.envelope.error?.code, "USAGE_INVALID");
+    check.ok(refused.envelope.error?.message?.includes(jsonRoster), refused.envelope.error?.message);
+  }
 
   const pin = "a".repeat(26);
   const valid = preview([...base, "--on", pin]);
@@ -108,6 +110,16 @@ try {
   check.equal(unpinned.status, 0, JSON.stringify(unpinned.envelope));
   check.equal(unpinned.envelope.outcome, "ok");
   check.equal(unpinned.envelope.result?.requested?.instanceId, null);
+
+  const emptyModel = preview([...base, "-m", "  "]);
+  check.deepEqual([emptyModel.status, emptyModel.envelope.error?.code, emptyModel.envelope.error?.message], [1, "USAGE_INVALID", "--model cannot be empty"]);
+  check.match(emptyModel.envelope.error?.remedy ?? "", /remove the model option and its value/);
+  const textBase = base.filter((word) => word !== "--json");
+  for (const [flags, expected] of [[["--plain", "--model", "preview-fixture"], "preview-fixture"], [[], "no override"]] as const) {
+    const display = cli([...textBase, ...flags]);
+    check.equal(display.status, 0, display.stderr);
+    check.match(display.stdout.replace(/\x1b\[[\d;]*m/g, ""), new RegExp(`Model request:?\\s+${expected}`));
+  }
 
   const restart = ["--restarts", "1", "--restart-window", "60000"];
   for (const [flags, advice] of [
@@ -124,6 +136,10 @@ try {
   const requested = supervised.envelope.result?.requested;
   check.deepEqual([supervised.status, requested?.restarts, requested?.restartWindowMs,
     supervised.envelope.result?.allocated, supervised.envelope.result?.launched], [0, 1, 60000, false, false]);
+  const credsPreview = preview([...file, "--foreground", "--creds", "unused.creds"]);
+  check.deepEqual([credsPreview.status, credsPreview.envelope.error?.code, credsPreview.envelope.error?.message],
+    [1, "USAGE_INVALID", "a foreground spawn preview takes no manager credential or manager pin"]);
+  check.equal(credsPreview.envelope.error?.remedy, "omit --creds to preview a launch in this terminal, or omit --creds, use a registered --space you can access, and replace --foreground with -d to preview a managed launch");
   const foreground = preview([...file, "--foreground"]);
   check.deepEqual([foreground.status, foreground.envelope.result?.kind,
     foreground.envelope.result?.allocated, foreground.envelope.result?.launched], [0, "direct-launch-preview", false, false]);
@@ -171,6 +187,20 @@ try {
     } finally { chmodSync(dir, 0o700); }
   }
 
+  const policyFile = join(root, "project", ".cotal", "config.json");
+  writeFileSync(policyFile, JSON.stringify({ modelPolicy: { reviewer: { models: ["allowed-model"], variants: ["low"] } } }));
+  for (const flags of [[], ["--model", "other-model"], ["--model", "allowed-model", "--variant", "high"],
+    ["--model", "allowed-model", "--variant", "low", "--opt", "verbosity=normal"]]) {
+    const denied = preview([...file, ...flags]);
+    check.deepEqual([denied.status, denied.envelope.error?.code], [1, "USAGE_INVALID"]);
+    check.match(denied.envelope.error?.message ?? "", /modelPolicy\.reviewer/);
+  }
+  const managed = preview([...base, "--model", "other-model"]);
+  check.deepEqual([managed.status, managed.envelope.result?.kind, managed.envelope.result?.launched], [0, "managed-launch-preview", false]);
+  writeFileSync(policyFile, JSON.stringify({ modelPolicy: { reviewer: { models: ["allowed-model"] } } }));
+  const allowedModel = preview([...file, "--model", "allowed-model"]);
+  check.deepEqual([allowedModel.status, allowedModel.envelope.result?.kind, allowedModel.envelope.result?.launched], [0, "direct-launch-preview", false]);
+
   await killAndAwaitExit(broker);
   releaseBroker();
   children.splice(children.indexOf(broker), 1);
@@ -196,6 +226,17 @@ try {
     check.equal(retry.envelope.result?.cwd, realpathSync(join(root, "project")));
     check.equal(retry.envelope.result?.allocated, false);
     check.equal(retry.envelope.result?.launched, false);
+  }
+  const preparedRoot = join(root, "other-project");
+  renameSync(preparedRoot, join(root, "moved-project"));
+  for (const reason of ["no longer exists", "is not a directory"]) {
+    if (reason === "is not a directory") writeFileSync(preparedRoot, "fixture", { flag: "wx" });
+    for (const route of ["--foreground", "--detach"]) {
+      const refused = preview(["spawn", "absent", route, "--space", "preview-cwd", "--dry-run", "--json"]);
+      check.deepEqual([refused.status, refused.envelope.error?.code, refused.envelope.result], [2, "TARGET_UNAVAILABLE", null]);
+      check.ok(refused.envelope.error?.message?.includes(reason));
+      check.match(refused.envelope.error?.remedy ?? "", /restore the original project folder/);
+    }
   }
 } finally {
   for (const child of children) {

@@ -1,5 +1,317 @@
 # @cotal-ai/runtime
 
+## 0.194.0
+
+### Patch Changes
+
+- Updated dependencies [bd423aa]
+- Updated dependencies [d60d6d3]
+- Updated dependencies [4bafe54]
+- Updated dependencies [40dbfb0]
+- Updated dependencies [210c1b4]
+- Updated dependencies [ae8b47f]
+- Updated dependencies [5ef9fd0]
+- Updated dependencies [e7587ef]
+- Updated dependencies [672f458]
+- Updated dependencies [c6a5438]
+- Updated dependencies [2a5e1d9]
+  - @cotal-ai/workspace@0.194.0
+  - @cotal-ai/core@0.194.0
+  - @cotal-ai/lang@0.194.0
+
+## 0.193.1
+
+### Patch Changes
+
+- Updated dependencies [5076c22]
+  - @cotal-ai/workspace@0.193.1
+  - @cotal-ai/core@0.193.1
+  - @cotal-ai/lang@0.193.1
+
+## 0.193.0
+
+### Patch Changes
+
+- Updated dependencies [93b87ad]
+- Updated dependencies [5731bb2]
+- Updated dependencies [3ee646e]
+- Updated dependencies [8e93317]
+- Updated dependencies [442a616]
+- Updated dependencies [340c237]
+- Updated dependencies [2e030f0]
+- Updated dependencies [07a5b9a]
+- Updated dependencies [253ee13]
+- Updated dependencies [0a93307]
+- Updated dependencies [75d84a4]
+- Updated dependencies [0bafb85]
+- Updated dependencies [19ca372]
+- Updated dependencies [dc71cca]
+- Updated dependencies [266fb23]
+- Updated dependencies [8847fce]
+- Updated dependencies [0649c1b]
+- Updated dependencies [7cfb917]
+- Updated dependencies [1165bfa]
+- Updated dependencies [418acaa]
+- Updated dependencies [b160b3c]
+- Updated dependencies [9cf50b0]
+- Updated dependencies [c5b90f0]
+- Updated dependencies [7413e98]
+- Updated dependencies [77b1120]
+- Updated dependencies [329441e]
+- Updated dependencies [5f78961]
+- Updated dependencies [6ba071c]
+- Updated dependencies [9b67c97]
+- Updated dependencies [0752230]
+  - @cotal-ai/core@0.193.0
+  - @cotal-ai/workspace@0.193.0
+  - @cotal-ai/lang@0.193.0
+
+## 0.192.0
+
+### Patch Changes
+
+- 1686957: Retry the same checkpoint answer after an interruption without changing its original filing time.
+- 3be50e0: Keep workflows running when an update removes the previous release files before the first worker starts.
+- Updated dependencies [514ac83]
+- Updated dependencies [f9d2250]
+- Updated dependencies [3190afb]
+- Updated dependencies [7656b13]
+- Updated dependencies [8279621]
+- Updated dependencies [80e3722]
+- Updated dependencies [7503f8c]
+- Updated dependencies [2adf323]
+- Updated dependencies [440df45]
+- Updated dependencies [e4ce290]
+- Updated dependencies [f1c71d7]
+- Updated dependencies [e71774a]
+- Updated dependencies [84d6d95]
+- Updated dependencies [37a1e8f]
+- Updated dependencies [cfecdb5]
+- Updated dependencies [2270745]
+- Updated dependencies [425276a]
+- Updated dependencies [1686957]
+- Updated dependencies [2338abf]
+- Updated dependencies [9affd39]
+- Updated dependencies [4e2a411]
+- Updated dependencies [01c3b9a]
+- Updated dependencies [3be50e0]
+- Updated dependencies [ec42adc]
+- Updated dependencies [ef3710b]
+- Updated dependencies [41f3259]
+- Updated dependencies [65db4ce]
+- Updated dependencies [b094ade]
+- Updated dependencies [8953706]
+- Updated dependencies [40024db]
+- Updated dependencies [8100f4f]
+  - @cotal-ai/core@0.192.0
+  - @cotal-ai/workspace@0.192.0
+  - @cotal-ai/lang@0.192.0
+
+## 0.191.0
+
+### Patch Changes
+
+- Updated dependencies [1a05f34]
+- Updated dependencies [c090b36]
+- Updated dependencies [d147eb7]
+- Updated dependencies [937fcd5]
+- Updated dependencies [6a5dabc]
+- Updated dependencies [72ef791]
+- Updated dependencies [da23916]
+- Updated dependencies [4f09783]
+- Updated dependencies [8e2ac82]
+- Updated dependencies [07768d9]
+- Updated dependencies [c8b942f]
+- Updated dependencies [a5b4ca9]
+  - @cotal-ai/workspace@0.191.0
+  - @cotal-ai/core@0.191.0
+  - @cotal-ai/lang@0.191.0
+
+## 0.190.0
+
+### Patch Changes
+
+- Updated dependencies [cbe2ead]
+- Updated dependencies [8cd3e14]
+  - @cotal-ai/workspace@0.190.0
+  - @cotal-ai/core@0.190.0
+  - @cotal-ai/lang@0.190.0
+
+## 0.189.0
+
+### Patch Changes
+
+- Updated dependencies [0982c40]
+- Updated dependencies [3f89b81]
+- Updated dependencies [7eefa52]
+- Updated dependencies [1c4ef90]
+- Updated dependencies [511b903]
+- Updated dependencies [f9ad12e]
+- Updated dependencies [a6d8358]
+  - @cotal-ai/workspace@0.189.0
+  - @cotal-ai/core@0.189.0
+  - @cotal-ai/lang@0.189.0
+
+## 0.188.0
+
+### Patch Changes
+
+- 68ddaaf: When a local workflow start or resume rejects an output flag, tell the operator to remove it and keep the original command.
+- d957097: Validate the Manager pin before suggesting how to recover a missing or invalid workflow journal ID.
+- Updated dependencies [d03e33d]
+- Updated dependencies [3be79f6]
+  - @cotal-ai/core@0.188.0
+  - @cotal-ai/workspace@0.188.0
+  - @cotal-ai/lang@0.188.0
+
+## 0.187.0
+
+### Patch Changes
+
+- 9a2bc11: Explain how to correct an invalid JSON value when answering or amending a workflow checkpoint. Keep the original target and options, and leave validation unchanged.
+- Updated dependencies [fe5fd90]
+- Updated dependencies [e11880c]
+- Updated dependencies [052b2e6]
+- Updated dependencies [9f3b4a3]
+- Updated dependencies [cd4fb7e]
+- Updated dependencies [fabffb4]
+  - @cotal-ai/core@0.187.0
+  - @cotal-ai/workspace@0.187.0
+  - @cotal-ai/lang@0.187.0
+
+## 0.186.0
+
+### Patch Changes
+
+- a78d31e: Explain that restarting a stopped broker-only stack does not restore workflow hosting. Keep its broker-only restart command and tell the operator to check for a Manager in that space before retrying a hosted start.
+- f2d4acb: Keep the selected space, broker and endpoint when pointing to a failed local workflow's journal so the suggested read finds the run from another project.
+- 04c782f: Show asleep agents in rosters, explain why fresh prompts cannot reach them, and confirm that direct messages are stored without claiming delivery.
+- 6f6be2c: Retry a working-directory lookup once on the same manager if it times out before a placed workflow spawn is submitted.
+- 08dfb0a: Keep a dash-leading run ID after the option separator in the retry suggested by `run check`, so following the retry checks that ID instead of interpreting it as a flag.
+- Updated dependencies [66f04b1]
+- Updated dependencies [36e7ef0]
+- Updated dependencies [b5fc479]
+- Updated dependencies [dd33a67]
+- Updated dependencies [93f8898]
+- Updated dependencies [62ec794]
+- Updated dependencies [04c782f]
+- Updated dependencies [a562e47]
+- Updated dependencies [89b5e7b]
+- Updated dependencies [323c567]
+- Updated dependencies [4911ab8]
+- Updated dependencies [9e4951e]
+- Updated dependencies [1b62470]
+- Updated dependencies [7e343ea]
+- Updated dependencies [2e32f1c]
+- Updated dependencies [2d43343]
+- Updated dependencies [28c648d]
+  - @cotal-ai/workspace@0.186.0
+  - @cotal-ai/core@0.186.0
+  - @cotal-ai/lang@0.186.0
+
+## 0.185.4
+
+### Patch Changes
+
+- Updated dependencies [bc98da9]
+- Updated dependencies [276a45c]
+- Updated dependencies [ebec939]
+- Updated dependencies [9eab67e]
+- Updated dependencies [6fd843a]
+  - @cotal-ai/workspace@0.185.4
+  - @cotal-ai/core@0.185.4
+  - @cotal-ai/lang@0.185.4
+
+## 0.185.3
+
+### Patch Changes
+
+- Updated dependencies [d8ecbea]
+- Updated dependencies [93503d4]
+- Updated dependencies [c7dc5ee]
+- Updated dependencies [d302c96]
+- Updated dependencies [23179fa]
+- Updated dependencies [d9833df]
+  - @cotal-ai/workspace@0.185.3
+  - @cotal-ai/core@0.185.3
+  - @cotal-ai/lang@0.185.3
+
+## 0.185.2
+
+### Patch Changes
+
+- 003db70: `cotal run` lists the runs recorded in a space without reading the rest of that space's record store, so a store that has grown for days still answers inside the list budget. A list that still misses its budget says it may miss it again and names `cotal run --page --on <instance>`, which needs a manager at contract revision 29 or later. `--creds` prints as `<file>`, and a server address that carries credentials is left out.
+- fb57ecd: Keep the selected space, broker, Manager and output format on the diagnostic read suggested when a hosted workflow request finds no responder.
+- Updated dependencies [4e0a555]
+- Updated dependencies [109b352]
+- Updated dependencies [5d4ad53]
+- Updated dependencies [003db70]
+  - @cotal-ai/workspace@0.185.2
+  - @cotal-ai/core@0.185.2
+  - @cotal-ai/lang@0.185.2
+
+## 0.185.1
+
+### Patch Changes
+
+- bdfa4e4: Keep the selected broker, caller and output format when a hosted workflow answer or amendment points to the journal for a missing step.
+- 6473266: Keep the target and output format in the run list suggested when a hosted answer or amendment has a malformed run ID.
+- 816333b: Preserve the error code when a command reports a failure alongside its findings, including credential health checks. Keep the findings and diagnostic text out of command telemetry.
+- Updated dependencies [ec13d0c]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [8ffcff5]
+- Updated dependencies [33722af]
+- Updated dependencies [816333b]
+  - @cotal-ai/workspace@0.185.1
+  - @cotal-ai/core@0.185.1
+  - @cotal-ai/lang@0.185.1
+
+## 0.185.0
+
+### Patch Changes
+
+- 4def782: Report an invalid offline workflow as a validation refusal in command telemetry. The file name and detailed findings stay in the local report.
+- Updated dependencies [4def782]
+- Updated dependencies [9708a08]
+- Updated dependencies [658b202]
+  - @cotal-ai/workspace@0.185.0
+  - @cotal-ai/core@0.185.0
+  - @cotal-ai/lang@0.185.0
+
+## 0.184.1
+
+### Patch Changes
+
+- 48f3312: When a workflow inventory page needs a Manager ID, or a hosted run command rejects a malformed ID, point to the roster in the requested space, broker and output format. Keep private broker and caller details out of the advice.
+- Updated dependencies [0a2d3dd]
+- Updated dependencies [c3e56b3]
+- Updated dependencies [7c5c7ff]
+  - @cotal-ai/workspace@0.184.1
+  - @cotal-ai/core@0.184.1
+  - @cotal-ai/lang@0.184.1
+
+## 0.184.0
+
+### Patch Changes
+
+- 4974e08: Report a conflict when local workflow resume receives a file that differs from the recorded program, and explain how to resume with the original source.
+- Updated dependencies [68fc37d]
+- Updated dependencies [14aa844]
+- Updated dependencies [f9301f2]
+- Updated dependencies [902f3c3]
+- Updated dependencies [35fa703]
+- Updated dependencies [50b7040]
+- Updated dependencies [e693bb2]
+- Updated dependencies [56ff3d1]
+- Updated dependencies [6e28100]
+- Updated dependencies [5efbfdc]
+- Updated dependencies [274a820]
+- Updated dependencies [aa7d8a2]
+- Updated dependencies [ec3c29f]
+  - @cotal-ai/core@0.184.0
+  - @cotal-ai/workspace@0.184.0
+  - @cotal-ai/lang@0.184.0
+
 ## 0.183.1
 
 ### Patch Changes

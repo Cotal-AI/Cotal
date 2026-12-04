@@ -189,13 +189,16 @@ try {
     const never = spawnSync("tmux", ["-u", "has-session", "-t", "first"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     check("never-listened socket: native tmux reports a connect failure", never.status === 1 && never.stderr.startsWith("error connecting to "));
     check("never-listened socket: ensureSession creates the first server", caught(() => tmux.ensureSession("first", root)) === undefined);
-    const [sock, first] = native(["display-message", "-p", "#{socket_path}\t#{pid}"]).split("\t");
+    const [sock, first, pane] = native(["display-message", "-p", "#{socket_path}\t#{pid}\t#{pane_id}"]).split("\t");
     freshSocket = sock;
     check("never-listened socket: the new server lives in the fresh directory", sock!.startsWith(`${fresh}/`) && native(["list-sessions", "-F", "#S"]) === "first");
     native(["-S", sock!, "kill-server"]);
     await waitFor(() => spawnSync("tmux", ["-S", sock!, "display-message", "-p", "#{pid}"], { stdio: "ignore" }).status !== 0);
     const exited = spawnSync("tmux", ["-u", "has-session", "-t", "again"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     check("exited server: its socket file stays and native tmux says no server is running", existsSync(sock!) && exited.status === 1 && exited.stderr.startsWith("no server running on "));
+    await tmux.waitForPaneExit(pane!, { server: first! });
+    check("exited server: closing its recorded pane again is a no-op", caught(() => tmux.closePane(pane!, { server: first! })) === undefined);
+    check("no listener: closing a pane of a server that still runs reports the failure", caught(() => tmux.closePane(pane!, { server: server! })) !== undefined);
     check("exited server: ensureSession creates a new server", caught(() => tmux.ensureSession("again", root)) === undefined && tmux.serverPid() !== first);
   } finally {
     if (freshSocket !== undefined && spawnSync("tmux", ["-S", freshSocket, "display-message", "-p", "#{pid}"], { stdio: "ignore" }).status === 0)

@@ -232,6 +232,7 @@ export class EndpointConsumers {
    *  and acking one unseen on the work queue would delete the only copy of the request. */
   private async pump(stream: string, durable: string, opts: { inbox?: boolean; takeRole?: string } = {}): Promise<void> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
+    const nc = this.conn.nc;
     const consumer = opts.takeRole === undefined
       ? await this.conn.js.consumers.get(stream, durable)
       : await this.bindTaskConsumer(stream, durable);
@@ -241,6 +242,7 @@ export class EndpointConsumers {
     if (opts.inbox) this.watchInbox(msgs, stream, durable);
     void (async () => {
       for await (const m of msgs) {
+        if (this.conn.nc !== nc) break;
         const authed = this.authenticateStreamMsg(m);
         if (!authed) continue;
         const { msg, parsed } = authed;
@@ -421,7 +423,7 @@ export class EndpointConsumers {
    *  every channel (boot + runtime). For a `durable` channel it is also the low-latency wake-hint
    *  alongside the Plane-3 durable copy, coalesced by the receiver's id-dedup. Drops our own echo +
    *  spoofed senders. */
-  subscribeChat(channel: string): void {
+  subscribeChat(channel: string, onLive?: (id: string) => void): void {
     if (!this.conn.nc || this.delivery.chatSubs.has(channel)) return;
     this.delivery.chatSubDenied.delete(channel);
     const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, channel);
@@ -475,6 +477,7 @@ export class EndpointConsumers {
         if (!isFromSubjectSender(msg, parsed)) return; // spoof/malformed/old-shape-alias — drop (at-most-once)
         if (msg.from.id === this.identity.card.id) return; // our own echo
         if (route.kind !== "chat" && !this.recordPluginReceipt(channel, m.subject, msg.id)) return;
+        onLive?.(msg.id);
         const delivery: Delivery = { ack: () => {}, nak: () => {}, durable: false }; // live = at-most-once, not acked
         this.emit("message", authenticatedMessage(msg, parsed), delivery, {
           historical: false,

@@ -9,8 +9,13 @@
 // 1000 + the turn's number as the last call's total tokens, in a 258400-token window.
 // `model/list` answers MODELS over two pages. `thread/settings/update`
 // sets the model and effort later turns run on, answers `{}` and sends `thread/settings/updated`,
-// except for fake-refused, which it refuses as Codex refuses an override it cannot apply. Each
-// journaled `turn/start` carries `runs`, the model and effort that turn runs on. When
+// except for fake-refused, which it refuses as Codex refuses an override it cannot apply. A
+// `collaborationMode` in the update sets the thread's mode and replaces its model and effort with the
+// ones the mode carries, as codex-cli 0.170.0 does, and a mode it does not know is refused -32600.
+// `thread/start` answers the model, effort, approval policy and
+// sandbox, but not the mode, which starts `default`. A turn whose text contains TUI-PLAN switches the
+// thread to plan as an attached TUI would, which sends `thread/settings/updated` and nothing else. Each
+// journaled `turn/start` carries `runs`, the model, effort and mode that turn runs on. When
 // `<FAKE_CODEX_LOG>.crash` exists, this app-server removes it and exits, as a crash does.
 import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -56,13 +61,18 @@ const model = (name, efforts, effort) => ({
   supportedReasoningEfforts: efforts.map((e) => ({ reasoningEffort: e, description: e })), defaultReasoningEffort: effort,
 });
 const MODELS = [[model("fake-model", ["low", "medium", "high"], "medium")], [model("fake-next", ["low", "high"], "high"), model("fake-refused", ["low"], "low")]];
-const thread = { model: "fake-model", effort: null };
+const thread = { model: "fake-model", effort: null, mode: "default" };
+const MODES = new Set(["plan", "code", "custom", "default", "execute", "pair_programming"]);
+const settingsNow = () => ({
+  model: thread.model, effort: thread.effort, approvalPolicy: "never", sandboxPolicy: { type: "workspaceWrite", networkAccess: true },
+  collaborationMode: { mode: thread.mode, settings: { model: thread.model, reasoning_effort: thread.effort, developer_instructions: null } },
+});
 
 /** What the journal keeps of a request besides its method. */
 function seen(msg) {
   if (msg.method === "turn/start")
-    return { input: msg.params?.input, model: msg.params?.model, effort: msg.params?.effort, runs: { model: msg.params?.model ?? thread.model, effort: msg.params?.effort ?? thread.effort } };
-  if (msg.method === "thread/settings/update" || msg.method === "model/list") return { params: msg.params };
+    return { input: msg.params?.input, model: msg.params?.model, effort: msg.params?.effort, runs: { model: msg.params?.model ?? thread.model, effort: msg.params?.effort ?? thread.effort, mode: thread.mode } };
+  if (["thread/resume", "thread/settings/update", "model/list"].includes(msg.method)) return { params: msg.params };
   return {};
 }
 
@@ -72,12 +82,18 @@ function listModels(msg) {
 }
 
 function updateSettings(msg) {
-  const { model: name, effort } = msg.params ?? {};
+  const { model: name, effort, collaborationMode: cm } = msg.params ?? {};
   if (name === "fake-refused") return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `invalid thread settings override: ${name} is not available here` } });
+  if (cm) {
+    if (!MODES.has(cm.mode)) return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: `Invalid request: unknown variant \`${cm.mode}\`` } });
+    thread.mode = cm.mode;
+    thread.model = cm.settings?.model ?? thread.model;
+    thread.effort = cm.settings?.reasoning_effort ?? null;
+  }
   if (name !== undefined) thread.model = name;
   if (effort !== undefined) thread.effort = effort;
   reply(msg.id, {});
-  notify("thread/settings/updated", { threadId: THREAD, threadSettings: { ...thread } });
+  notify("thread/settings/updated", { threadId: THREAD, threadSettings: settingsNow() });
 }
 
 const CRASH = logPath ? `${logPath}.crash` : undefined;
@@ -103,8 +119,20 @@ function onMessage(msg) {
     reply(msg.id, { userAgent: "fake-skills", codexHome: process.env.CODEX_HOME ?? null });
     notify("mcpServer/startupStatus/updated", { name: "cotal", status: "ready" });
   } else if (msg.method === "account/read") reply(msg.id, { account: { type: "fake" }, requiresOpenaiAuth: true });
-  else if (msg.method === "thread/start") reply(msg.id, { thread: { id: THREAD }, model: "fake-model" });
+  else if (msg.method === "thread/start" || msg.method === "thread/resume") {
+    if (msg.method === "thread/resume" && msg.params?.threadId !== THREAD) {
+      return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "thread not found" } });
+    }
+    thread.mode = "default";
+    reply(msg.id, { thread: { id: THREAD }, model: thread.model, reasoningEffort: thread.effort, approvalPolicy: "never", sandbox: { type: "workspaceWrite", networkAccess: true } });
+  }
   else if (msg.method === "skills/list") reply(msg.id, { data: [{ cwd, skills: SKILLS, errors: [] }] });
+  // The native controls' reads, as codex-cli 0.172.0 answers them for this thread.
+  else if (msg.method === "mcpServerStatus/list") reply(msg.id, { data: [{ name: "cotal", runtimeStatus: "connected", tools: { cotal_dm: {}, cotal_send: {} }, toolsError: null, authStatus: "bearerToken", httpOrigin: "http://127.0.0.1:1" }], nextCursor: null });
+  else if (msg.method === "config/read") reply(msg.id, { config: { mcp_servers: { cotal: { url: "http://127.0.0.1:1/mcp", enabled: true } } }, origins: { "mcp_servers.cotal.url": { name: { type: "sessionFlags" }, version: "x" } }, layers: null });
+  else if (msg.method === "thread/read") reply(msg.id, { thread: { id: THREAD, name: null, preview: "first words", status: { type: "idle" }, updatedAt: 1796113493 } });
+  else if (msg.method === "thread/list") reply(msg.id, { data: [], nextCursor: null });
+  else if (msg.method === "plugin/installed") reply(msg.id, { marketplaces: [], marketplaceLoadErrors: [] });
   else if (msg.method === "model/list") listModels(msg);
   else if (msg.method === "thread/settings/update") updateSettings(msg);
   else if (msg.method === "turn/start") {
@@ -112,6 +140,10 @@ function onMessage(msg) {
     reply(msg.id, { turn: { id: turnId, status: "inProgress" } });
     notify("turn/started", { threadId: THREAD, turn: { id: turnId, status: "inProgress" } });
     const text = (msg.params?.input ?? []).map((i) => i?.text ?? "").join("\n");
+    if (text.includes("TUI-PLAN")) {
+      thread.mode = "plan";
+      notify("thread/settings/updated", { threadId: THREAD, threadSettings: settingsNow() });
+    }
     if (text.includes("HOLD-OPEN")) held = turnId;
     else if (text.includes("RACE-END")) racing = turnId;
     else {

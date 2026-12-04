@@ -13,7 +13,7 @@ interface TurnDesk extends Pick<BridgeServer, "submitTurn" | "ask"> {
   /** Send every turn not yet sent to the subscribed adapter. */
   pushTurns(): void;
   settleTurn(id: unknown, error?: Error): void;
-  settleRequest(id: unknown, answer: Answer): void;
+  settleRequest(from: Socket, id: unknown, answer: Answer): void;
   /** Settle every turn and request that went to `sock`, which closed before it answered. */
   connectionClosed(sock: Socket): void;
   /** Turns not yet answered by the gateway. */
@@ -48,9 +48,9 @@ export function createTurnDesk(
     turn.settle(error);
     onIdle();
   };
-  const settleRequest = (id: unknown, answer: Answer): void => {
+  const settleRequest = (from: Socket, id: unknown, answer: Answer): void => {
     const request = typeof id === "string" ? requests.get(id) : undefined;
-    if (!request) return;
+    if (request?.to !== from) return;
     requests.delete(id as string);
     request.settle(answer);
   };
@@ -65,20 +65,29 @@ export function createTurnDesk(
         pushTurns();
       });
     },
-    ask(request) {
+    ask(request, args, signal) {
       return new Promise((resolve, reject) => {
         const to = adapter();
         if (!to) return reject(new Error("the gateway's cotal adapter is not connected"));
+        signal?.throwIfAborted();
         const id = `${request}-${++frameIds}`;
-        requests.set(id, { to, settle: ({ data, error }) => (error ? reject(error) : resolve(data!)) });
-        sendFrame(to, { t: request, id });
+        const abort = () => settleRequest(to, id, { error: new Error("the gateway read expired") });
+        const settle = ({ data, error }: Answer) => {
+          signal?.removeEventListener("abort", abort);
+          if (error) reject(error);
+          else if (signal && adapter() !== to) reject(new Error("the gateway adapter changed during the read"));
+          else resolve(data!);
+        };
+        requests.set(id, { to, settle });
+        signal?.addEventListener("abort", abort, { once: true });
+        sendFrame(to, { ...args, t: request, id });
       });
     },
     connectionClosed(sock) {
       for (const [id, turn] of turns)
         if (turn.to === sock) settleTurn(id, new Error("the gateway disconnected before it answered the turn, so whether it started is unknown"));
       for (const [id, request] of requests)
-        if (request.to === sock) settleRequest(id, { error: new Error("the gateway disconnected before it answered") });
+        if (request.to === sock) settleRequest(sock, id, { error: new Error("the gateway disconnected before it answered") });
     },
     pending() {
       return turns.size;

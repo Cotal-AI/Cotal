@@ -53,7 +53,7 @@ export async function console_(args: ParsedArgs): Promise<void> {
   // The line stream cannot host the overview picker, so use the resolved mesh's space.
   if (values.plain || inputDisabledByFlag() || process.stdin.isTTY !== true || process.stdout.isTTY !== true) {
     const s = space ?? resolvedSpace;
-    await runLog(openObserver({ space: s, server, auth: observerAuth, name: operator, operator: true }), s, creds || user ? chatWildcard(s) : undefined, values.plain === true, conn);
+    await runLog(openObserver({ space: s, server, tls: conn.tls, auth: observerAuth, name: operator, operator: true }), s, creds || user ? chatWildcard(s) : undefined, values.plain === true, conn);
     return;
   }
 
@@ -101,7 +101,7 @@ export async function console_(args: ParsedArgs): Promise<void> {
     process.exit(143);
   });
 
-  const { waitUntilExit } = render(createElement(Root, { server, auth: observerAuth, space, canWrite, canControl, controlCtx, name: operator }), {
+  const { waitUntilExit } = render(createElement(Root, { server, mesh: resolvedSpace, tls: conn.tls, auth: observerAuth, space, canWrite, canControl, controlCtx, name: operator }), {
     exitOnCtrlC: true,
     maxFps: 30,
     incrementalRendering: true,

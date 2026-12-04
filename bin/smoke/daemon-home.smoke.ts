@@ -65,8 +65,8 @@
  */
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createHash } from "node:crypto";
-import type { AddressInfo } from "node:net";
-import { chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer as createSocketServer, type AddressInfo } from "node:net";
+import { chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -74,8 +74,11 @@ import { fileURLToPath } from "node:url";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { flockExclusiveNb } from "@cotal-ai/seat";
 import { saveIdpSession } from "@cotal-ai/auth";
-import { getCurrent, loadMeshes, meshFile, readMeshRegistry, recordMesh, setCurrent, userAuthStateDir, type MeshEntry } from "@cotal-ai/workspace";
-import { daemonPaths } from "../daemon/endpoint.js";
+import { getCurrent, loadMeshes, meshFile, readMeshRegistry, recordMesh, recordPreparedSpace, removePreparedSpace, setCurrent, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
+import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
+import { queryDaemon } from "../daemon/client.js";
+import { generationOf, holdLifetime } from "../daemon/lifetime.js";
+import { managerCleanupFile, writeManagerCleanup } from "../daemon/manager-cleanup.js";
 
 if (process.platform !== "linux") skipSuite(`daemon-home smoke: Linux only; skipped on ${process.platform}`);
 // Read the scratch-parent override before the COTAL_* environment is cleared below.
@@ -85,6 +88,11 @@ for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = join(here, "..", "..");
+const builtBin = join(repo, "bin", "dist", "cotal.js");
+if (!existsSync(builtBin)) {
+  console.error(`✗ ${builtBin} missing - build first: pnpm --filter cotal-ai... build`);
+  process.exit(1);
+}
 // node itself, with the tsx loader: the child's pid IS the daemon's pid (the tsx bin relays to a
 // grandchild, which would hide the pid the status, lock-owner and SIGKILL cells compare).
 const daemonArgv = (args: string[]) => ["--import", import.meta.resolve("tsx"), join(repo, "bin", "cotal.ts"), "daemon", ...args];
@@ -127,11 +135,19 @@ const lockFree = (d: string): boolean => {
   return held;
 };
 // Every per-user location the CLI could read or write points into this sandbox, never the real user's.
-const childEnv = {
+const childEnv: NodeJS.ProcessEnv = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
   HOME: user, XDG_CONFIG_HOME: join(user, "config"), XDG_STATE_HOME: join(user, "state"), XDG_CACHE_HOME: join(user, "cache"),
   XDG_RUNTIME_DIR: rt, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", NO_COLOR: "1", DO_NOT_TRACK: "1",
 };
+const native = join(root, "native"), emptyPath = join(root, "empty-path");
+for (const dir of [native, emptyPath]) mkdirSync(dir, { mode: 0o700 });
+writeFileSync(join(native, "systemctl"), "#!/bin/sh\n[ \"$*\" = '--user show-environment' ] || exit 89\n[ \"$STATUS_MANAGER_DOWN\" != 1 ] || exit 1\nprintf 'XDG_CONFIG_HOME=%s\\n' \"$XDG_CONFIG_HOME\"\n", { mode: 0o700 });
+const statusEnv = { ...childEnv, PATH: `${native}:${childEnv.PATH}` };
+const systemd = existsSync("/run/systemd/system");
+const foregroundStatus = (flags = "") => `The background service requires a running systemd and systemctl on PATH. To run the daemon in the foreground, use \`cotal daemon serve${flags}\`.`;
+const selectedHome = ` --daemon-home '${managed.replaceAll("'", "'\\''")}'`;
+const absentStatus = (flags = "") => systemd ? `Set up the background service with \`cotal daemon setup${flags}\`.` : foregroundStatus(flags);
 const runtimeEntries = (): string[] => existsSync(runtimeDir) ? readdirSync(runtimeDir, { recursive: true }).map(String).sort() : [];
 
 /** Every child this smoke starts, so teardown can wait for each one to exit before removing the root. */
@@ -150,12 +166,12 @@ function track(child: ChildProcess): ChildProcess {
   return child;
 }
 
-type Doc = { command?: string; target?: { space?: string; idp?: string } | null; outcome?: string; result?: Record<string, any>; error?: { code?: string; message?: string; remedy?: string; cause?: { code?: string } } };
+type Doc = { command?: string; target?: { space?: string; requested?: string; idp?: string; file?: string } | null; outcome?: string; result?: Record<string, any> | null; error?: { code?: string; message?: string; remedy?: string; cause?: { code?: string } }; warnings?: { code: string; target: unknown; message: string }[] };
 /** One CLI invocation to completion. A command string exercises copied guidance through the built CLI. */
-async function cli(args: string[] | string, timeoutMs = 30_000, env: NodeJS.ProcessEnv = childEnv): Promise<{ status: number | null; doc: Doc; out: string; err: string }> {
+async function cli(args: string[] | string, timeoutMs = 30_000, env: NodeJS.ProcessEnv = childEnv, built = false, shellJson = true): Promise<{ status: number | null; doc: Doc; out: string; err: string }> {
   const child = track(typeof args === "string"
-    ? spawn("/bin/sh", ["-c", `cotal() { exec "$DAEMON_COPY_NODE" "$DAEMON_COPY_ENTRY" "$@"; }\n${args} --json`], { cwd: root, env: { ...env, DAEMON_COPY_NODE: process.execPath, DAEMON_COPY_ENTRY: join(repo, "bin", "dist", "cotal.js") }, stdio: ["ignore", "pipe", "pipe"] })
-    : spawn(process.execPath, daemonArgv(args), { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] }));
+    ? spawn("/bin/sh", ["-c", `cotal() { exec "$DAEMON_COPY_NODE" "$DAEMON_COPY_ENTRY" "$@"; }\n${args}${shellJson ? " --json" : ""}`], { cwd: root, env: { ...env, DAEMON_COPY_NODE: process.execPath, DAEMON_COPY_ENTRY: builtBin }, stdio: ["ignore", "pipe", "pipe"] })
+    : spawn(process.execPath, built ? [builtBin, "daemon", ...args] : daemonArgv(args), { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] }));
   let out = "", err = "";
   child.stdout!.on("data", (b) => { out += String(b); });
   child.stderr!.on("data", (b) => { err += String(b); });
@@ -169,10 +185,14 @@ async function cli(args: string[] | string, timeoutMs = 30_000, env: NodeJS.Proc
   return { status, doc, out, err };
 }
 
+/** Run the built binary (`bin/dist/cotal.js`) directly for newly added CLI behaviour. */
+const builtCli = (args: string[], timeoutMs?: number, env?: NodeJS.ProcessEnv) => cli(args, timeoutMs, env, true);
+
 /** A `daemon serve` child, read until it reports ready or exits. */
 interface Serve { child: ChildProcess; socket?: string; status?: number | null; out: string; err: string }
-async function serve(extra: string[], env: NodeJS.ProcessEnv = childEnv): Promise<Serve> {
-  const child = track(spawn(process.execPath, daemonArgv(["serve", ...extra]), { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] }));
+async function serve(extra: string[], env: NodeJS.ProcessEnv = childEnv, useBuilt = false): Promise<Serve> {
+  const argv = useBuilt ? [builtBin, "daemon", "serve", ...extra] : daemonArgv(["serve", ...extra]);
+  const child = track(spawn(process.execPath, argv, { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] }));
   const s: Serve = { child, out: "", err: "" };
   child.stderr!.on("data", (b) => { s.err += String(b); });
   await new Promise<void>((resolve) => {
@@ -202,9 +222,23 @@ const hits: Array<{ method: string; url: string }> = [];
 const authority = createHttpServer(async (req: IncomingMessage, res: ServerResponse) => {
   for await (const _ of req) { /* drain */ }
   if (req.url === "/api/auth/token") {
+    if (req.headers.authorization === "Bearer g1-expired-token") {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end("{}");
+      return;
+    }
     res.writeHead(200, { "content-type": "application/json" });
     const token = [JSON.stringify({ alg: "EdDSA" }), JSON.stringify({ sub: "fixture", exp: Date.now() / 1000 + 30 })].map((s) => Buffer.from(s).toString("base64url")).join(".") + ".fixture";
     res.end(JSON.stringify({ token }));
+    return;
+  }
+  if (req.url?.startsWith("/api/cli/machines/")) {
+    const g1 = req.headers.authorization === "Bearer g1-signed-in-token";
+    const machine = req.url.split("/")[4];
+    res.writeHead(req.headers.authorization === "Bearer g1-expired-token" ? 401 : g1 ? 200 : 404, { "content-type": "application/json" });
+    res.end(JSON.stringify(g1 && req.method === "PUT"
+      ? { v: 1, machine: { id: machine, lastSeenAt: new Date().toISOString() } }
+      : g1 ? { v: 1, machineId: machine, revision: 1, account: { idpUrl: IDP, issuer: base, sub: "g1-sub" }, spaces: [], bindingRevisions: {} } : {}));
     return;
   }
   hits.push({ method: req.method ?? "", url: req.url ?? "" });
@@ -262,21 +296,29 @@ try {
 
   await cell("G2 failure documents retain their selected operation", async () => {
     const expected = "start it with `cotal daemon serve --daemon-home '" + managed.replaceAll("'", "'\\''") + "'`";
-    const absent = await cli(["status", "--daemon-home", managed, "--json"]);
+    const absent = await cli(["status", "--daemon-home", managed, "--json"], 30_000, statusEnv);
     check("G2 absent status retains its mode and null local target", absent.status === 2 && absent.doc.command === "daemon status" && absent.doc.target === null, absent.doc);
-    check("G2 stopped explicit status names a shell-quoted foreground start", absent.doc.error?.cause?.code === "NOT_RUNNING" && absent.doc.error.remedy === expected, absent.doc);
-    const defaultStatus = await cli(["status", "--json"]);
-    check("G2 stopped default status keeps the bare foreground start", defaultStatus.status === 2 && defaultStatus.doc.error?.cause?.code === "NOT_RUNNING" && defaultStatus.doc.error.remedy === "start it with `cotal daemon serve`", defaultStatus.doc);
+    check("G2 stopped explicit status gives a usable command for the shell-quoted home", absent.doc.error?.cause?.code === "NOT_RUNNING" && absent.doc.error.remedy === absentStatus(selectedHome), absent.doc);
+    const defaultStatus = await cli(["status", "--json"], 30_000, statusEnv);
+    check("G2 stopped default status gives a usable command without a daemon-home flag", defaultStatus.status === 2 && defaultStatus.doc.error?.code === "TARGET_UNAVAILABLE" && defaultStatus.doc.error.cause?.code === "NOT_RUNNING" && defaultStatus.doc.error.remedy === absentStatus(), defaultStatus.doc);
+    const noSystemctl = await cli(["status", "--daemon-home", managed, "--json"], 30_000, { ...statusEnv, PATH: emptyPath });
+    check("G2 no systemctl on PATH gives explicit foreground guidance for the selected home", noSystemctl.status === 2 && noSystemctl.doc.error?.cause?.code === "NOT_RUNNING" && noSystemctl.doc.error.remedy === foregroundStatus(selectedHome), noSystemctl.doc);
+    if (systemd) {
+      const noManager = await cli(["status", "--json"], 30_000, { ...statusEnv, STATUS_MANAGER_DOWN: "1" });
+      check("G2 a missing user manager points to a logged-in session, not setup or start", noManager.status === 2 && noManager.doc.error?.cause?.code === "NOT_RUNNING"
+        && noManager.doc.error.remedy?.startsWith("The systemd user manager is not reachable: run from a logged-in session") === true
+        && !/daemon (setup|start|serve)/.test(noManager.doc.error.remedy), noManager.doc);
+    }
     const invalidSpace = await cli(["status", "--space", "bad.space", "--json"]);
-    for (const mode of ["service-connect", "service-disconnect", "service-status"]) {
-      const invalid = await cli([mode, "--space", "bad.space", "--json"]);
+    for (const mode of ["connect-check", "register", "service-connect", "service-disconnect", "service-status"]) {
+      const invalid = await builtCli([mode, "--space", "bad.space", "--json"]);
       check(`G2 stopped ${mode} rejects a malformed space locally`, invalid.status === 1 && invalid.doc.command === `daemon ${mode}` && invalid.doc.target?.space === "bad.space" && invalid.doc.error?.code === "USAGE_INVALID" && invalid.doc.error.cause?.code === "BAD_FIELD" && invalid.doc.error.remedy === undefined && invalid.doc.error.message === invalidSpace.doc.error?.message, invalid);
     }
     for (const mode of ["connect-check", "register", "service-connect", "service-disconnect", "service-status", "setup"]) {
       const result = await cli([mode, "--daemon-home", managed, "--space", "missing", "--json", ...(mode === "setup" ? ["--wait", "bad"] : [])]);
       check(`G2 ${mode} refuses with its selected space and command`, result.status === (mode === "setup" ? 1 : 2) && result.doc.command === `daemon ${mode}` && result.doc.target?.space === "missing", result.doc);
       if (mode.startsWith("service-")) check(`G2 stopped ${mode} still reports the missing daemon for a valid space`, result.doc.error?.code === "TARGET_UNAVAILABLE" && result.doc.error.cause?.code === "NOT_RUNNING", result.doc);
-      if (mode === "connect-check" || mode === "service-connect") check(`G2 stopped ${mode} names the same quoted foreground start`, result.doc.error?.cause?.code === "NOT_RUNNING" && result.doc.error.remedy === expected, result.doc);
+      if (mode !== "setup") check(`G2 stopped ${mode} names the same quoted foreground start`, result.doc.error?.cause?.code === "NOT_RUNNING" && result.doc.error.remedy === expected, result.doc);
     }
     for (const mode of ["name", "spaces"]) {
       const explicit = await cli([mode, "--daemon-home", managed, "--json"]);
@@ -316,7 +358,7 @@ try {
     const missingRuntime = join(root, "absent-runtime");
     const env = { ...childEnv, XDG_RUNTIME_DIR: missingRuntime };
     for (const mode of ["status", "serve"]) {
-      const result = await cli([mode, "--daemon-home", managed, "--json"], 30_000, env);
+      const result = await builtCli([mode, "--daemon-home", managed, "--json"], 30_000, env);
       const { status, doc } = result;
       check(`H0d ${mode} refuses NO_RUNTIME_DIR`, status === 2 && doc.outcome === "refused" && doc.error?.code === "TARGET_UNAVAILABLE" && doc.error.cause?.code === "NO_RUNTIME_DIR", result);
       check(`H0d ${mode} names the missing runtime and tells the caller how to select a private one`, doc.error?.message?.includes(missingRuntime) === true && doc.error.remedy?.includes("owned by your user with mode 0700 and set XDG_RUNTIME_DIR to it") === true, result);
@@ -329,7 +371,7 @@ try {
     writeFileSync(runtimeFile, "keep this file");
     const env = { ...childEnv, XDG_RUNTIME_DIR: runtimeFile };
     for (const mode of ["status", "serve"]) {
-      const result = await cli([mode, "--daemon-home", managed, "--json"], 30_000, env);
+      const result = await builtCli([mode, "--daemon-home", managed, "--json"], 30_000, env);
       const { status, doc } = result;
       check(`${mode} refuses the runtime file and names the remedy`, status === 2 && doc.outcome === "refused"
         && doc.error?.code === "TARGET_UNAVAILABLE" && doc.error.cause?.code === "NO_RUNTIME_DIR"
@@ -345,8 +387,8 @@ try {
     chmodSync(nearLimit, 0o755);
     const env = { ...childEnv, XDG_RUNTIME_DIR: nearLimit };
     const args = ["--daemon-home", managed];
-    const before = await cli(["status", ...args, "--json"], 30_000, env);
-    check("H0e status recommends foreground serve", before.status === 2 && before.doc.error?.cause?.code === "NOT_RUNNING" && before.doc.error.remedy?.includes("cotal daemon serve") === true, before);
+    const before = await cli(["status", ...args, "--json"], 30_000, { ...statusEnv, XDG_RUNTIME_DIR: nearLimit });
+    check("H0e status gives a usable command for the selected home before serve", before.status === 2 && before.doc.error?.cause?.code === "NOT_RUNNING" && before.doc.error.remedy === absentStatus(selectedHome), before);
     const daemon = await serve(args, env);
     try {
       check("H0e serve publishes the 107-byte socket", live(daemon) && Buffer.byteLength(daemon.socket ?? "") === 107, daemon.err);
@@ -366,8 +408,8 @@ try {
     const st = await cli(["status", "--json"]);
     check("H0 no-flag status answers ready with the legacy serve's pid, exit 0", st.status === 0 && st.doc.result?.state === "ready" && st.doc.result?.pid === legacyServe.child.pid, { status: st.status, doc: st.doc });
     const invalidSpace = await cli(["status", "--space", "bad.space", "--json"]);
-    for (const mode of ["service-connect", "service-disconnect", "service-status"]) {
-      const invalid = await cli([mode, "--space", "bad.space", "--json"]);
+    for (const mode of ["connect-check", "register", "service-connect", "service-disconnect", "service-status"]) {
+      const invalid = await builtCli([mode, "--space", "bad.space", "--json"]);
       check(`H0 running ${mode} reports the same malformed space as status`, invalid.status === 1 && invalid.doc.error?.code === "USAGE_INVALID" && invalid.doc.error.cause?.code === "BAD_FIELD" && invalid.doc.error.remedy === undefined && invalid.doc.error.message === invalidSpace.doc.error?.message, invalid);
     }
     check("H0 the runtime dir holds exactly the legacy socket", JSON.stringify(runtimeEntries()) === JSON.stringify(["daemon.sock"]), runtimeEntries());
@@ -417,9 +459,13 @@ try {
     const args = ["--daemon-home", managed];
     const command = "`cotal daemon status --daemon-home '" + managed.replaceAll("'", "'\\''") + "'`";
     const remedy = `use the same XDG_RUNTIME_DIR as the running daemon, then run ${command}`;
-    for (const [op, code, native] of [["status", "TARGET_UNAVAILABLE", "NOT_RUNNING"], ["serve", "CONFLICT", "LOCK_HELD"]] as const) {
-      const json = await cli([op, ...args, "--json"], 30_000, env);
-      const plain = await cli([op, ...args, "--plain"], 30_000, env);
+    const spaceOps = ["connect-check", "register", "service-status", "service-connect", "service-disconnect"];
+    for (const op of ["status", "name", "spaces", "serve", ...spaceOps]) {
+      const scope = spaceOps.includes(op) ? ["--space", "sample"] : [];
+      const code = op === "serve" ? "CONFLICT" : "TARGET_UNAVAILABLE";
+      const native = op === "serve" ? "LOCK_HELD" : "NOT_RUNNING";
+      const json = await cli([op, ...scope, ...args, "--json"], 30_000, env);
+      const plain = await cli([op, ...scope, ...args, "--plain"], 30_000, env);
       check(`H1 ${op} keeps its refusal and tells both formats to use the serving runtime and selected home`, json.status === 2
         && json.doc.error?.code === code && json.doc.error?.cause?.code === native
         && json.doc.error?.message?.includes("a different runtime directory") === true && json.doc.error?.remedy === remedy
@@ -437,7 +483,8 @@ try {
     check("H1 running daemon status rejects malformed space as usage", malformed.status === 1 && malformed.doc.error?.code === "USAGE_INVALID" && malformed.doc.target?.space === "bad space", malformed);
     const targetArgs = ["--daemon-home", managed, "--space", "unknown-space"];
     const connect = await cli(["service-connect", ...targetArgs, "--json"]);
-    check("H1 connecting an unknown space names the missing registration and lists the remedy", connect.status === 2 && connect.doc.error?.code === "TARGET_NOT_FOUND" && connect.doc.error.cause?.code === "NOT_REGISTERED" && connect.doc.error.message?.includes("unknown-space is not registered") === true && connect.doc.error.remedy?.includes("`cotal space`") === true, connect);
+    const lookup = "cotal daemon spaces --json --daemon-home '" + managed.replaceAll("'", "'\\''") + "'";
+    check("H1 connecting an unknown space names the missing registration and the selected daemon's JSON inventory", connect.status === 2 && connect.doc.error?.code === "TARGET_NOT_FOUND" && connect.doc.error.cause?.code === "NOT_REGISTERED" && connect.doc.error.message?.includes("unknown-space is not registered") === true && connect.doc.error.remedy?.includes(`\`${lookup}\``) === true, connect);
     const serviceStatus = await cli(["service-status", ...targetArgs, "--json"]);
     check("H1 service status of an unknown space gives the same refusal and remedy as connect", serviceStatus.status === 2 && serviceStatus.doc.error?.code === connect.doc.error?.code && serviceStatus.doc.error?.cause?.code === connect.doc.error?.cause?.code && serviceStatus.doc.error?.remedy === connect.doc.error?.remedy, serviceStatus);
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -465,6 +512,21 @@ try {
       check("H1 an empty user-auth disconnect still warns that the remote record may remain", user.status === 0 && user.out.includes("The remote record may remain") && user.out.includes("dashboard"), user);
     } finally {
       for (const space of ["offline", "user-disconnect"]) rmSync(meshFile(space), { force: true });
+    }
+  });
+
+  await cell("catalog sign-in advice targets the daemon that refused refresh", async () => {
+    for (const [label, extra, daemon] of [["default", [], legacyServe], ["managed", ["--daemon-home", managed], managedServe]] as const) {
+      const args = ["spaces", "--refresh", ...extra];
+      const result = await builtCli([...args, "--json"]);
+      const login = /`(cotal daemon login --idp (?:'<url>'|<url>)([^`]*))`/.exec(result.doc.error?.remedy ?? "");
+      check(`${label} refresh refuses without a sign-in`, result.status === 2 && result.doc.error?.code === "AUTH_REQUIRED" && login !== null);
+      if (!login) continue;
+      // Resolve the printed daemon selector with a read-only command. No sign-in is started.
+      const selected = await cli(`cotal daemon status${login[2]}`);
+      check(`${label} login advice selects the daemon that refused`, selected.status === 0 && selected.doc.result?.pid === daemon?.child.pid);
+      const plain = await builtCli([...args, "--plain"]);
+      check(`${label} plain refresh gives the same login command`, plain.status === 2 && plain.err.includes(login[1]!));
     }
   });
 
@@ -531,19 +593,216 @@ try {
   });
 
   await cell("G1 flags are scoped before daemon actions", async () => {
-    for (const flags of [["--idp", "not-a-url"], ["--wait", "not-a-number"], ["--refresh"], ["--dry-run"], ["--yes"], ["--client-id", ""]]) {
-      const result = await cli(["status", "--daemon-home", managed, "--json", ...flags]);
-      check(`G1 status refuses ${flags[0]} from another mode`, result.status === 1 && result.doc.error?.code === "USAGE_INVALID" && result.doc.error.message?.includes(flags[0]!) === true, { status: result.status, doc: result.doc });
+    const g1Home = join(root, "g1 built home '$test");
+    mkdirSync(g1Home, { mode: 0o700 });
+    const g1Serve = await serve(["--daemon-home", g1Home], childEnv, true);
+    check("G1 built daemon serve reports ready", live(g1Serve), { out: g1Serve.out, err: g1Serve.err });
+    const quotedHome = `'${g1Home.replace(/'/g, `'\\''`)}'`;
+    const localRunningRoot = join(root, "local-running-root");
+    const localStoppedRoot = join(root, "local-stopped-root");
+    mkdirSync(localRunningRoot, { mode: 0o700 });
+    mkdirSync(localStoppedRoot, { mode: 0o700 });
+    const hostedSpace = "hosted-stopped", knownUser = "-known-user", knownOpen = "known-open", manualOpen = "manual-open", localPrepared = "local-prepared", damagedSpace = "-damaged-record", damagedPrepared = "damaged-prepared", unknownSpace = "no-such-space";
+    try {
+      for (const flags of [["--idp", "not-a-url"], ["--wait", "not-a-number"], ["--refresh"], ["--dry-run"], ["--yes"], ["--client-id", ""]]) {
+        const result = await builtCli(["status", "--daemon-home", g1Home, "--json", ...flags]);
+        check(`G1 status refuses ${flags[0]} from another mode`, result.status === 1 && result.doc.error?.code === "USAGE_INVALID" && result.doc.error.message?.includes(flags[0]!) === true, { status: result.status, doc: result.doc });
+      }
+      const filtered = await builtCli(["status", "--daemon-home", g1Home, "--space", "nonexistent", "--json"]);
+      check("G1 status refuses an unhosted unknown space with TARGET_NOT_FOUND", filtered.status === 2 && filtered.doc.outcome === "refused" && filtered.doc.result === null && filtered.doc.target?.requested === "nonexistent" && filtered.doc.target?.space === undefined && filtered.doc.error?.code === "TARGET_NOT_FOUND" && filtered.doc.error.cause?.code === "NOT_REGISTERED" && filtered.doc.error.remedy === "Run `cotal space` to list the spaces registered on this computer.", filtered);
+      recordMesh(userMesh(hostedSpace));
+      recordMesh(userMesh(knownUser));
+      recordMesh({ space: knownOpen, mode: "open", origin: "up", root: localRunningRoot, server: "nats://127.0.0.1:1", ts: new Date().toISOString() });
+      recordMesh({ space: manualOpen, mode: "open", origin: "manual", root: localRunningRoot, server: "nats://remote.example.invalid:4222", ts: new Date().toISOString() });
+      recordPreparedSpace({ space: localPrepared, root: localStoppedRoot, ts: new Date().toISOString() });
+      const damagedFile = meshFile(damagedSpace);
+      writeFileSync(damagedFile, "{not-valid-json", { mode: 0o600 });
+      const emptyAll = await builtCli(["status", "--daemon-home", g1Home, "--json"]);
+      check("G1 empty daemon reports 0 hosted Managers before records exist", emptyAll.status === 0 && emptyAll.doc.result?.managers?.length === 0, emptyAll);
+      const emptyUnknownPlain = await builtCli(["status", "--daemon-home", g1Home, "--space", unknownSpace, "--plain"]);
+      check("G1 signed-out unknown space with 0 hosted Managers refuses without Mesh header or Manager section and points to cotal space", emptyUnknownPlain.status === 2 && emptyUnknownPlain.out === "" && emptyUnknownPlain.err.startsWith("Request refused\n") && !emptyUnknownPlain.err.includes(`Mesh: ${unknownSpace}`) && !emptyUnknownPlain.err.includes("Manager:") && emptyUnknownPlain.err.includes(`Space ${unknownSpace} is not registered on this computer. The background service is not hosting any spaces.`) && emptyUnknownPlain.err.includes("Run `cotal space` to list the spaces registered on this computer."), emptyUnknownPlain);
+      const emptyKnownPlain = await builtCli(["status", "--daemon-home", g1Home, `--space=${knownUser}`, "--plain"]);
+      check("G1 known unhosted user space with 0 hosted Managers refuses NOT_REQUESTED and names the background service and setup", emptyKnownPlain.status === 2 && emptyKnownPlain.out === "" && emptyKnownPlain.err.startsWith(`Mesh: ${knownUser}\n`) && !emptyKnownPlain.err.includes("Manager:") && emptyKnownPlain.err.includes(`The background service does not host a Manager for ${knownUser}. It is not hosting any spaces.`) && emptyKnownPlain.err.includes(`Run \`cotal daemon setup --space=${knownUser} --daemon-home ${quotedHome}\` to host its Manager here.`), emptyKnownPlain);
+      const damagedJson = await builtCli(["status", "--daemon-home", g1Home, `--space=${damagedSpace}`, "--json"]);
+      const damagedPlain = await builtCli(["status", "--daemon-home", g1Home, `--space=${damagedSpace}`, "--plain"]);
+      const forget = `cotal space forget -- ${damagedSpace}`;
+      check("G1 unreadable space registration refuses DEPENDENCY_UNAVAILABLE naming the file and cotal space forget", damagedJson.status === 2 && damagedJson.doc.outcome === "refused" && damagedJson.doc.target?.space === damagedSpace && damagedJson.doc.target?.file === damagedFile && damagedJson.doc.error?.code === "DEPENDENCY_UNAVAILABLE" && damagedJson.doc.error.cause?.code === "UNAVAILABLE" && damagedJson.doc.error.message?.includes(damagedFile) === true && !damagedJson.doc.error.message.includes("mesh registry") && damagedJson.doc.error.remedy?.includes(`\`${forget}\``) === true && damagedPlain.status === 2 && damagedPlain.err.includes(damagedFile) && damagedPlain.err.includes(`\`${forget}\``), { damagedJson, damagedPlain });
+      const forgotten = await cli(forget, 30_000, childEnv, false, false);
+      check("G1 the printed forget command accepts a leading-hyphen name and removes only its damaged record", forgotten.status === 0 && !existsSync(damagedFile) && existsSync(meshFile(knownUser)), forgotten);
+      console.log(`  $ ${forget} (exit ${forgotten.status})\n${forgotten.out.trim()}`);
+      const damagedPreparedFile = recordPreparedSpace({ space: damagedPrepared, root: localStoppedRoot, ts: new Date().toISOString() });
+      writeFileSync(damagedPreparedFile, "{not-valid-prepared-json", { mode: 0o600 });
+      const damagedPreparedJson = await builtCli(["status", "--daemon-home", g1Home, "--space", damagedPrepared, "--json"]);
+      check("G1 unreadable prepared-space record names prepared space record and file without calling it mesh registry", damagedPreparedJson.status === 2 && damagedPreparedJson.doc.outcome === "refused" && damagedPreparedJson.doc.target?.space === damagedPrepared && damagedPreparedJson.doc.target?.file === damagedPreparedFile && damagedPreparedJson.doc.error?.code === "DEPENDENCY_UNAVAILABLE" && damagedPreparedJson.doc.error.cause?.code === "UNAVAILABLE" && damagedPreparedJson.doc.error.message === `${damagedPreparedFile} is not a usable prepared space record.` && damagedPreparedJson.doc.error.remedy === `remove it with \`cotal space forget ${damagedPrepared}\``, damagedPreparedJson);
+      const emptyPreparedJson = await builtCli(["status", "--daemon-home", g1Home, "--space", localPrepared, "--json"]);
+      const warning = emptyPreparedJson.doc.warnings?.[0];
+      check("G1 a prepared local refusal with no hosted spaces warns about one unrelated damaged record", emptyPreparedJson.status === 2
+        && emptyPreparedJson.doc.error?.code === "TARGET_NOT_FOUND" && emptyPreparedJson.doc.error.cause?.code === "NOT_REQUESTED"
+        && emptyPreparedJson.doc.error.message?.endsWith(". It is not hosting any spaces.") === true
+        && emptyPreparedJson.doc.warnings?.length === 1 && warning?.code === "PREPARED_RECORD_SKIPPED"
+        && JSON.stringify(warning.target) === JSON.stringify({ file: damagedPreparedFile, space: damagedPrepared })
+        && warning.message.startsWith(`${damagedPreparedFile} does not parse as a prepared space record`)
+        && warning.message.endsWith(`, so it is skipped; remove it with \`cotal space forget ${damagedPrepared}\``)
+        && emptyPreparedJson.err.includes(warning.message), emptyPreparedJson);
+      rmSync(damagedPreparedFile);
+      const registrations = dirname(damagedFile);
+      const heldRegistrations = `${registrations}.held`;
+      const otherClientHome = join(root, "healthy-client-registry");
+      mkdirSync(join(otherClientHome, "meshes"), { recursive: true, mode: 0o700 });
+      renameSync(registrations, heldRegistrations);
+      try {
+        writeFileSync(registrations, "not a folder", { mode: 0o600 });
+        const env = { ...childEnv, COTAL_HOME: otherClientHome };
+        const unfiltered = await builtCli(["status", "--daemon-home", g1Home, "--json"], 30_000, env);
+        const scoped = await builtCli(["status", "--daemon-home", g1Home, `--space=${knownUser}`, "--json"], 30_000, env);
+        check("G1 both status forms report the daemon's unreadable folder, even with a healthy CLI registry", unfiltered.status === 2 && scoped.status === 2
+          && JSON.stringify(scoped.doc) === JSON.stringify(unfiltered.doc) && scoped.doc.outcome === "refused" && scoped.doc.result === null
+          && JSON.stringify(scoped.doc.target) === JSON.stringify({ file: registrations })
+          && scoped.doc.error?.code === "DEPENDENCY_UNAVAILABLE" && scoped.doc.error.cause?.code === "UNAVAILABLE"
+          && scoped.doc.error.message === `The space registrations folder ${registrations} could not be read.`
+          && scoped.doc.error.remedy?.includes(registrations) === true, { unfiltered, scoped });
+      } finally {
+        rmSync(registrations, { force: true });
+        renameSync(heldRegistrations, registrations);
+      }
+      const storeIdentity = workspaceSecretStore(meshRoot).identity;
+      if (storeIdentity.kind !== "fs") throw new Error("expected fs store identity");
+      writeManagerCleanup(g1Home, { version: 1, space: hostedSpace, root: meshRoot, provider: "cotal", storeIdentity, instanceId: "a".repeat(31), phase: "pending" });
+      const withHostedAll = await builtCli(["status", "--daemon-home", g1Home, "--json"]);
+      check("G1 daemon reports 1 hosted stopped Manager when cleanup record exists", withHostedAll.status === 0 && withHostedAll.doc.result?.managers?.length === 1 && withHostedAll.doc.result.managers[0]?.space === hostedSpace && withHostedAll.doc.result.managers[0]?.state === "stopped", withHostedAll);
+      const hostedJson = await builtCli(["status", "--daemon-home", g1Home, "--space", hostedSpace, "--json"]);
+      const hostedPlain = await builtCli(["status", "--daemon-home", g1Home, "--space", hostedSpace, "--plain"]);
+      check("G1 hosted stopped space still exits 0 with 1 Manager row in JSON and plain", hostedJson.status === 0 && hostedJson.doc.outcome === "ok" && hostedJson.doc.target?.space === hostedSpace && hostedJson.doc.result?.managers?.length === 1 && hostedJson.doc.result.managers[0]?.space === hostedSpace && hostedJson.doc.result.managers[0]?.state === "stopped" && hostedPlain.status === 0 && hostedPlain.err === "" && hostedPlain.out.startsWith(`Mesh: ${hostedSpace}\n`) && hostedPlain.out.includes(`Manager: ${hostedSpace}\n  Last observed state:  stopped`), { hostedJson, hostedPlain });
+      const knownUserJson = await builtCli(["status", "--daemon-home", g1Home, `--space=${knownUser}`, "--json"]);
+      check("G1 known unhosted user space lists the 1 hosted space and refuses NOT_REQUESTED", knownUserJson.status === 2 && knownUserJson.doc.outcome === "refused" && knownUserJson.doc.result === null && knownUserJson.doc.target?.space === knownUser && knownUserJson.doc.error?.code === "TARGET_NOT_FOUND" && knownUserJson.doc.error.cause?.code === "NOT_REQUESTED" && knownUserJson.doc.error.message === `The background service does not host a Manager for ${knownUser}. Spaces hosted by the background service: ${hostedSpace}.` && knownUserJson.doc.error.remedy === `Run \`cotal daemon setup --space=${knownUser} --daemon-home ${quotedHome}\` to host its Manager here.`, knownUserJson);
+      const knownOpenJson = await builtCli(["status", "--daemon-home", g1Home, "--space", knownOpen, "--json"]);
+      check("G1 running local space names the background service, recorded root, and cotal status --space", knownOpenJson.status === 2 && knownOpenJson.doc.outcome === "refused" && knownOpenJson.doc.result === null && knownOpenJson.doc.target?.space === knownOpen && knownOpenJson.doc.error?.code === "TARGET_NOT_FOUND" && knownOpenJson.doc.error.cause?.code === "NOT_REQUESTED" && knownOpenJson.doc.error.message === `The background service does not run local spaces, so it does not host a Manager for ${knownOpen} (${localRunningRoot}). Spaces hosted by the background service: ${hostedSpace}.` && knownOpenJson.doc.error.remedy === `Run \`cotal status --space ${knownOpen}\` to inspect its local stack in ${localRunningRoot}.`, knownOpenJson);
+      const preparedLocalJson = await builtCli(["status", "--daemon-home", g1Home, "--space", localPrepared, "--json"]);
+      const manualOpenJson = await builtCli(["status", "--daemon-home", g1Home, "--space", manualOpen, "--json"]);
+      check("G1 a manual open registration points to the broker's Manager, not a local stack", manualOpenJson.status === 2 && manualOpenJson.doc.target?.space === manualOpen
+        && manualOpenJson.doc.error?.code === "TARGET_NOT_FOUND" && manualOpenJson.doc.error.cause?.code === "NOT_REQUESTED"
+        && manualOpenJson.doc.error.message === `The background service hosts Managers only for spaces that sign in through a provider. The Manager for ${manualOpen} runs where its broker runs. Spaces hosted by the background service: ${hostedSpace}.`
+        && manualOpenJson.doc.error.remedy === `Run \`cotal status --space ${manualOpen}\` to inspect the space.`, manualOpenJson);
+      check("G1 stopped prepared local space names the background service, recorded root, and cotal up", preparedLocalJson.status === 2 && preparedLocalJson.doc.outcome === "refused" && preparedLocalJson.doc.result === null && preparedLocalJson.doc.target?.space === localPrepared && preparedLocalJson.doc.error?.code === "TARGET_NOT_FOUND" && preparedLocalJson.doc.error.cause?.code === "NOT_REQUESTED" && preparedLocalJson.doc.error.message === `The background service does not run local spaces, so it does not host a Manager for ${localPrepared} (${localStoppedRoot}). Spaces hosted by the background service: ${hostedSpace}.` && preparedLocalJson.doc.error.remedy === `Run \`cotal up\` in ${localStoppedRoot} to start its local stack.`, preparedLocalJson);
+      const unknownSignedOutJson = await builtCli(["status", "--daemon-home", g1Home, "--space", unknownSpace, "--json"]);
+      check("G1 signed-out unknown space lists the 1 hosted space and gives one pasteable cotal space command", unknownSignedOutJson.status === 2 && unknownSignedOutJson.doc.outcome === "refused" && unknownSignedOutJson.doc.result === null && unknownSignedOutJson.doc.target?.requested === unknownSpace && unknownSignedOutJson.doc.target?.space === undefined && unknownSignedOutJson.doc.error?.code === "TARGET_NOT_FOUND" && unknownSignedOutJson.doc.error.cause?.code === "NOT_REGISTERED" && unknownSignedOutJson.doc.error.message === `Space ${unknownSpace} is not registered on this computer. Spaces hosted by the background service: ${hostedSpace}.` && unknownSignedOutJson.doc.error.remedy === "Run `cotal space` to list the spaces registered on this computer.", unknownSignedOutJson);
+      saveIdpSession(g1Home, IDP, { token: "g1-signed-in-token", sub: "g1-sub", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+      try {
+        const waitForAccount = async (matches: (account: any) => boolean) => {
+          for (let i = 0; i < 40; i++) {
+            const result = await builtCli(["status", "--daemon-home", g1Home, "--json"]);
+            if (matches(result.doc.result?.account)) return;
+            await sleep(250);
+          }
+          throw new Error("G1 daemon did not observe the fixture account state");
+        };
+        await waitForAccount(account => account?.desiredRevision === 1);
+        const unknownSignedInJson = await builtCli(["status", "--daemon-home", g1Home, "--space", unknownSpace, "--json"]);
+        check("G1 signed-in unknown space gives one pasteable cotal daemon setup command", unknownSignedInJson.status === 2 && unknownSignedInJson.doc.error?.cause?.code === "NOT_REGISTERED" && unknownSignedInJson.doc.error.remedy === `Run \`cotal daemon setup --space ${unknownSpace} --daemon-home ${quotedHome}\` to discover this space from your signed-in account and host its Manager here.`, unknownSignedInJson);
+        saveIdpSession(g1Home, IDP, { token: "g1-expired-token", sub: "g1-sub", expiresAt: 1 });
+        await waitForAccount(account => account?.mode === "sign-in-required");
+        const unknownExpiredJson = await builtCli(["status", "--daemon-home", g1Home, "--space", unknownSpace, "--json"]);
+        check("G1 rejected-account unknown space gives one pasteable cotal daemon setup --idp command", unknownExpiredJson.status === 2 && unknownExpiredJson.doc.error?.cause?.code === "NOT_REGISTERED" && unknownExpiredJson.doc.error.remedy === `Run \`cotal daemon setup --space ${unknownSpace} --idp '${IDP}' --daemon-home ${quotedHome}\` to sign in and host its Manager here.`, unknownExpiredJson);
+        const afterChecks = await builtCli(["status", "--daemon-home", g1Home, "--json"]);
+        check("G1 unhosted status refusals leave hosted Manager count at 1", afterChecks.status === 0 && afterChecks.doc.result?.managers?.length === 1 && !existsSync(join(g1Home, "daemon", spaceSegment(unknownSpace))), afterChecks);
+      } finally {
+        rmSync(join(g1Home, "idp-sessions.json"), { force: true });
+      }
+    } finally {
+      await stop(g1Serve);
+      rmSync(managerCleanupFile(g1Home, hostedSpace), { force: true });
+      rmSync(join(g1Home, "daemon", spaceSegment(hostedSpace)), { recursive: true, force: true });
+      removePreparedSpace(localPrepared);
+      removePreparedSpace(damagedPrepared);
+      for (const space of [hostedSpace, knownUser, knownOpen, manualOpen, damagedSpace]) rmSync(meshFile(space), { force: true });
     }
-    const filtered = await cli(["status", "--daemon-home", managed, "--space", "nonexistent", "--json"]);
-    check("G1 status accepts the hosted Manager space filter", filtered.status === 0 && filtered.doc.result?.pid === managedServe?.child.pid && filtered.doc.result?.managers?.[0]?.space === "nonexistent" && filtered.doc.result?.managers?.[0]?.state === "stopped", filtered);
     const unused = join(root, "unused"); mkdirSync(unused, { mode: 0o700 });
     const before = runtimeEntries();
-    const dry = await cli(["serve", "--daemon-home", unused, "--dry-run", "--json"]);
+    const dry = await builtCli(["serve", "--daemon-home", unused, "--dry-run", "--json"]);
     check("G1 serve --dry-run refuses rather than starting a daemon", dry.status === 1 && dry.doc.error?.code === "USAGE_INVALID" && dry.doc.error.message?.includes("--dry-run") === true, { status: dry.status, doc: dry.doc });
     check("G1 refused serve creates no socket or lifetime lock", JSON.stringify(runtimeEntries()) === JSON.stringify(before) && !existsSync(lockFile(unused)));
-    const st = await cli(["status", "--daemon-home", managed, "--json"]);
+    const st = await builtCli(["status", "--daemon-home", managed, "--json"]);
     check("G1 valid status still reaches the same daemon", st.status === 0 && st.doc.result?.pid === managedServe?.child.pid, { status: st.status, doc: st.doc });
+  });
+
+  await cell("G2 a status refusal without a message does not guess from the CLI's registrations", async () => {
+    const daemonHome = join(root, "status-reply-fixture");
+    const clientHome = join(root, "broken-client-registry");
+    const paths = daemonPathsFor(daemonHome, childEnv);
+    mkdirSync(daemonHome, { mode: 0o700 });
+    mkdirSync(clientHome, { mode: 0o700 });
+    mkdirSync(paths.dir!, { recursive: true, mode: 0o700 });
+    writeFileSync(join(clientHome, "meshes"), "not a folder", { mode: 0o600 });
+    const lifetime = holdLifetime(paths.lock);
+    const requests: string[] = [];
+    const peer = createSocketServer(socket => {
+      let line = "";
+      socket.setEncoding("utf8");
+      socket.on("data", (chunk: string) => {
+        line += chunk;
+        if (!line.includes("\n")) return;
+        const request = JSON.parse(line) as { v: number; id: string; op: string };
+        requests.push(request.op);
+        socket.end(JSON.stringify({ v: request.v, id: request.id, ok: false, error: { code: "MANAGER_UNAVAILABLE" } }) + "\n");
+      });
+    });
+    try {
+      await new Promise<void>((resolve, reject) => { peer.once("error", reject); peer.listen(paths.socket, resolve); });
+      chmodSync(paths.socket, 0o600);
+      lifetime.publishing(generationOf(paths.socket));
+      const env = { ...childEnv, COTAL_HOME: clientHome };
+      const unfiltered = await builtCli(["status", "--daemon-home", daemonHome, "--json"], 30_000, env);
+      const scoped = await builtCli(["status", "--daemon-home", daemonHome, "--space", "missing", "--json"], 30_000, env);
+      check("G2 both status forms give the same cause-less failure without registry details", JSON.stringify(requests) === '["status","status"]'
+        && unfiltered.status === 5 && scoped.status === 5 && JSON.stringify(scoped.doc) === JSON.stringify(unfiltered.doc)
+        && scoped.doc.outcome === "failed" && scoped.doc.target === null && scoped.doc.result === null
+        && scoped.doc.error?.code === "OPERATION_FAILED" && scoped.doc.error.message === "The background service did not answer the status request."
+        && scoped.doc.error.remedy === undefined && scoped.doc.error.cause === undefined, { requests, unfiltered, scoped });
+    } finally {
+      try { if (peer.listening) await new Promise<void>(resolve => peer.close(() => resolve())); }
+      finally { lifetime.release(); }
+    }
+  });
+
+  await cell("G3 a built daemon reports a failure reading its own state folder", async () => {
+    const daemonHome = join(root, "status-state-folder");
+    const state = join(daemonHome, "daemon"), held = `${state}.held`;
+    mkdirSync(daemonHome, { mode: 0o700 });
+    const daemon = await serve(["--daemon-home", daemonHome], childEnv, true);
+    try {
+      if (!live(daemon)) throw new Error(`the built daemon did not start: ${daemon.err}`);
+      const status = ["status", "--daemon-home", daemonHome];
+      const before = await builtCli([...status, "--json"]);
+      check("G3 the daemon answers status before its state folder becomes unreadable", before.status === 0 && before.doc.result?.pid === daemon.child.pid, before);
+      const hadState = existsSync(state);
+      if (hadState) renameSync(state, held);
+      try {
+        writeFileSync(state, "not a folder", { mode: 0o600 });
+        const wire = await queryDaemon({ paths: daemonPathsFor(daemonHome, childEnv) });
+        const message = `the daemon could not complete status: ENOTDIR: not a directory, scandir '${state}'`;
+        check("G3 the daemon sends MANAGER_UNAVAILABLE with the state path, cause and remedy", !wire.ok
+          && wire.error.code === "MANAGER_UNAVAILABLE" && wire.error.message === message && wire.error.file === undefined
+          && wire.error.remedy === "read `cotal daemon status`, restore the Manager connection if needed, then run the same command again", wire);
+        const scoped = [...status, "--space", "missing"];
+        const unfilteredJson = await builtCli([...status, "--json"]);
+        const scopedJson = await builtCli([...scoped, "--json"]);
+        const unfilteredPlain = await builtCli([...status, "--plain"]);
+        const scopedPlain = await builtCli([...scoped, "--plain"]);
+        const cliMessage = `The background service could not complete the status request: ${message}`;
+        check("G3 both JSON forms exit 5 and report the same daemon-wide cause", unfilteredJson.status === 5 && scopedJson.status === 5
+          && scopedJson.out === unfilteredJson.out && scopedJson.doc.outcome === "failed" && scopedJson.doc.target === null
+          && scopedJson.doc.result === null && scopedJson.doc.error?.code === "OPERATION_FAILED" && scopedJson.doc.error.message === cliMessage,
+          { unfilteredJson, scopedJson });
+        check("G3 both plain forms exit 5 and report the same daemon-wide cause", unfilteredPlain.status === 5 && scopedPlain.status === 5
+          && scopedPlain.out === "" && unfilteredPlain.out === "" && scopedPlain.err === unfilteredPlain.err && scopedPlain.err.includes(cliMessage),
+          { unfilteredPlain, scopedPlain });
+      } finally {
+        rmSync(state, { force: true });
+        if (hadState) renameSync(held, state);
+      }
+      const recovered = await builtCli([...status, "--json"]);
+      check("G3 restoring the state folder recovers the same daemon without a restart", recovered.status === 0 && recovered.doc.result?.pid === daemon.child.pid, recovered);
+    } finally { await stop(daemon); }
   });
 
   await cell("H6 managed catalog refresh never applies to the shared registry", async () => {
@@ -730,6 +989,9 @@ try {
     check("H3 a relative home refuses USAGE_INVALID naming an absolute path", r3.status === 1 && r3.doc.error?.code === "USAGE_INVALID" && /absolute/i.test(r3.doc.error?.message ?? ""), { status: r3.status, doc: r3.doc });
     const r4 = await cli(["serve", "--daemon-home", home, "--json"]);
     check("H3 the Cotal home itself refuses USAGE_INVALID naming the Cotal home", r4.status === 1 && r4.doc.error?.code === "USAGE_INVALID" && /Cotal home/.test(r4.doc.error?.message ?? ""), { status: r4.status, doc: r4.doc });
+    const plain = await builtCli(["serve", "--daemon-home", home, "--plain"]);
+    const remedy = r4.doc.error?.remedy;
+    check("H3 both formats distinguish the default daemon from a separate one", !!remedy && remedy.includes("omit --daemon-home and its value to use the default daemon") && remedy.includes("separate private directory") && plain.status === 1 && plain.err.replace(/\s+/g, " ").includes(remedy));
     check("H3 and no lock was created in the Cotal home", !existsSync(lockFile(home)));
     check("H3 the four refusals created 0 runtime entries", JSON.stringify(runtimeEntries()) === JSON.stringify(before), { before, after: runtimeEntries() });
   });
@@ -745,9 +1007,9 @@ try {
     check("H4 the first serve's socket keeps its inode and still answers", lstatSync(derived).ino === ino && (await cli(["status", "--daemon-home", managed, "--json"])).doc.result?.pid === killedPid);
     await stop(managedServe, "SIGKILL");
     check("H4 instrument: after SIGKILL the socket is left behind, and the kernel has released the lock while its record still names the dead pid", existsSync(derived) && lstatSync(derived).ino === ino && lockFree(managed) && lockRecordPid(managed) === killedPid, { free: lockFree(managed), recorded: lockRecordPid(managed), killedPid });
-    const stopped = await cli(["status", "--daemon-home", managed, "--json"], 30_000, { ...childEnv, XDG_RUNTIME_DIR: join(root, "rt2") });
-    check("H4 a dead lifetime record leaves the foreground start remedy intact", stopped.status === 2 && stopped.doc.error?.cause?.code === "NOT_RUNNING"
-      && stopped.doc.error?.remedy?.startsWith("start it with `cotal daemon serve --daemon-home ") === true, stopped);
+    const stopped = await cli(["status", "--daemon-home", managed, "--json"], 30_000, { ...statusEnv, XDG_RUNTIME_DIR: join(root, "rt2") });
+    check("H4 a dead lifetime record is not an installed service", stopped.status === 2 && stopped.doc.error?.cause?.code === "NOT_RUNNING"
+      && stopped.doc.error?.remedy === absentStatus(selectedHome), stopped);
     // No operator step: the successor removes exactly the socket the record names and binds its own.
     // A second name keeps the dead inode allocated through the restart, so the successor's socket
     // cannot be given its number, which some filesystems hand straight back once it is freed. Its

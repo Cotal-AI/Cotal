@@ -180,7 +180,7 @@ const baseCommands: Command[] = [
     name: "update",
     group: "Setup",
     summary: "reconcile first-party extensions and check for a coherent cotal-ai upgrade",
-    usage: "cotal update [--self [--stop-agents]] [-s|--space <s>] [--server <url>] [--creds <path>] [--on <instance>]\n" +
+    usage: "cotal update [--self [--stop-agents]] [--plain] [-s|--space <s>] [--server <url>] [--creds <path>] [--on <instance>]\n" +
       "cotal update --check [-j|--json|--plain]\n" +
       "cotal update --auto [off|on] [-j|--json|--plain]\n" +
       "cotal update --notify [off|on] [-j|--json|--plain]",
@@ -663,10 +663,10 @@ const baseCommands: Command[] = [
     kind: "command",
     name: "app-identity",
     group: "Agents",
-    // Machine-facing: the Claude connector's local server runs it; nobody types it.
+    // Machine-facing: the native connectors' local servers run it.
     hidden: true,
-    summary: "open or retire one Claude app conversation's identity on a local mesh (plumbing)",
-    positionals: "<provision|retire>",
+    summary: "Manage or inspect a native conversation identity (plumbing).",
+    positionals: "<provision|retire|release|retire-session|reap|saved-approval>",
     flags: appIdentityFlags,
     run: appIdentity,
   },

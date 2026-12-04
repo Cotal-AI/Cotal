@@ -18,6 +18,57 @@ const childEnv: NodeJS.ProcessEnv = { ...process.env };
 for (const key of Object.keys(childEnv)) if (key.startsWith("COTAL_")) delete childEnv[key];
 let passed = 0;
 try {
+  if (process.platform === "linux" || process.platform === "darwin") {
+    const foreign = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {chmodSync,mkdirSync,mkdtempSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {dirname,join} from 'node:path';
+const entry=realpathSync.native(${JSON.stringify(entry)});
+Object.defineProperty(globalThis,Symbol.for('cotal.execution.identity'),{value:Object.freeze({logicalEntry:entry,loadedEntry:entry})});
+process.env.COTAL_HOME=join(realpathSync.native(${JSON.stringify(root)}),'foreign-home');
+process.env.XDG_CONFIG_HOME=join(realpathSync.native(${JSON.stringify(root)}),'foreign-config');
+const {foreignUpdateInstallation,retainConnectorConfig,retainConnectorSeat}=await import(${JSON.stringify(module)});
+const workspace=await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../src/index.ts")).href)});
+const own=retainConnectorConfig();
+const lib=join(dirname(process.env.COTAL_HOME),'other/lib');
+const installed=join(lib,'node_modules/cotal-ai'), other=join(installed,'dist/cotal.js');
+mkdirSync(dirname(other),{recursive:true,mode:0o700});
+writeFileSync(other,'// foreign entry');
+const store=join(lib,'.cotal-generations'), transaction=join(store,'.transaction-case');
+mkdirSync(transaction,{recursive:true,mode:0o700});
+const execution=join(transaction,'execution.json'), id='a'.repeat(32), previous='0.165.4', target='0.165.5';
+const journal={v:1,installed,launchEntry:other,previous:{manifest:JSON.stringify({name:'cotal-ai',version:previous,bin:{cotal:'./dist/cotal.js'}}),bootstrap:'',descriptor:null},target:{id,version:target,root:join(store,id,'cotal-ai'),inventorySha256:'a'.repeat(64)}};
+writeFileSync(execution,JSON.stringify(journal),{mode:0o600});
+const hash=createHash('sha256').update(other).digest('hex');
+const config=join(process.env.XDG_CONFIG_HOME,'cotal','installs',hash,'sets',previous,'cotal');
+mkdirSync(config,{recursive:true,mode:0o700});
+const snapshot=mkdtempSync(join(config,'.update-snapshot-'));
+const abandoned={previous,target,installed:previous,phase:'replacing',reason:'interrupted update',owner:{pid:2147483647,start:'dead-start',nonce:'old-owner'},execution,snapshot};
+workspace.writeUpdateRecovery(abandoned);
+assert.equal(foreignUpdateInstallation(workspace.readUpdateRecovery()),true,'two protected paths identify B');
+assert.throws(()=>retainConnectorSeat('manager','ordinary'),/interrupted update needs restoration/,'non-launch access still blocks');
+const holder=retainConnectorSeat('manager','accepted',true);
+assert.equal(holder.active,true,'A reserves its own connector holder');
+holder.ended();
+assert.equal(workspace.updateActivationBlocked(),true,'hosted activation stays blocked');
+workspace.writeUpdateRecovery({...abandoned,owner:{pid:process.pid,start:workspace.processStartToken(process.pid),nonce:'live-owner'}});
+assert.throws(()=>retainConnectorSeat('manager','active',true),/interrupted update needs restoration/,'a live recorded updater is not abandoned');
+workspace.writeUpdateRecovery(abandoned);
+assert.equal(foreignUpdateInstallation({...abandoned,snapshot:join(own,'.update-snapshot-wrong')}),false,'wrong installation is not proof');
+chmodSync(execution,0o644);
+assert.throws(()=>retainConnectorSeat('manager','exposed',true),/interrupted update needs restoration/,'an unprotected execution record blocks');
+chmodSync(execution,0o600);
+chmodSync(snapshot,0o755);
+assert.equal(foreignUpdateInstallation(abandoned),false,'non-private snapshot blocks');
+rmSync(snapshot,{recursive:true});
+const replacement=mkdtempSync(join(config,'other-'));
+symlinkSync(replacement,snapshot,'dir');
+assert.equal(foreignUpdateInstallation(abandoned),false,'linked snapshot blocks');
+`], { env: childEnv, encoding: "utf8", timeout: 30_000 });
+    assert.equal(foreign.status, 0, `${foreign.stdout}${foreign.stderr}`);
+    passed++;
+  }
   const freshConfig = join(root, "fresh");
   mkdirSync(freshConfig, { mode: 0o700 });
   const fresh = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
@@ -82,7 +133,7 @@ try {
 `], { env: { ...childEnv, XDG_CONFIG_HOME: join(root, "repair-config"), COTAL_HOME: join(root, "repair-home") }, encoding: "utf8", timeout: 30_000 });
   assert.equal(repair.status, 0, `${repair.stdout}${repair.stderr}`);
   passed++;
-  for (const scenario of ["unfinished-root", "unfinished-holders", "unfinished-seat", "unfinished-live-seat", "unfinished-dead-seat", "unfinished-link", "unselected-holder", "seat-holder", "unknown-set", "unknown-seat", "previous-read", "previous-wrong-entry", "previous-wrong-root", "previous-wrong-version", "previous-linked-ancestor", "previous-nonprivate-ancestor", "retain", "linked-config", "moved-config", "pnpm-dlx-refresh", "no-identity", "invalid-selection", "linked-prefix", "linked-parent", "stage-root", "next-version", "live-holder", "removal-failure", "orphan-child", "interrupted-lineage", "interrupted-canonical-move", "interrupted-canonical-cleanup", "initial-inherit", "checkout", "desktop", "windows"] as const) {
+  for (const scenario of ["unfinished-root", "unfinished-holders", "unfinished-seat", "unfinished-live-seat", "unfinished-dead-seat", "unfinished-link", "unselected-holder", "seat-holder", "unknown-set", "unknown-seat", "previous-read", "previous-wrong-entry", "previous-wrong-root", "previous-wrong-version", "previous-linked-ancestor", "previous-nonprivate-ancestor", "retain", "linked-config", "moved-config", "pnpm-dlx-refresh", "no-identity", "invalid-selection", "linked-prefix", "linked-parent", "stage-root", "next-version", "live-holder", "removal-failure", "orphan-child", "interrupted-lineage", "interrupted-canonical-move", "interrupted-canonical-cleanup", "initial-inherit", "checkout", "desktop"] as const) {
     const config = join(root, scenario);
     mkdirSync(join(config, "cotal/seed/store/0.162.0"), { recursive: true, mode: 0o700 });
     mkdirSync(join(config, "cotal/extensions/node_modules/old"), { recursive: true, mode: 0o700 });
@@ -101,8 +152,12 @@ import {syncBuiltinESMExports} from 'node:module';
 import {createHash} from 'node:crypto';
 import {join,dirname} from 'node:path';
 ${scenario === "checkout" ? `const checkout=${JSON.stringify(join(config, "checkout"))};mkdirSync(join(checkout,'bin/dist'),{recursive:true,mode:0o700});mkdirSync(join(checkout,'implementations'),{mode:0o700});writeFileSync(join(checkout,'bin/package.json'),JSON.stringify({name:'cotal-ai',version:'0.166.0',bin:{cotal:'./dist/cotal.js'}}));writeFileSync(join(checkout,'bin/dist/cotal.js'),'');Object.defineProperty(globalThis,Symbol.for('cotal.execution.identity'),{value:Object.freeze({logicalEntry:join(checkout,'bin/dist/cotal.js'),loadedEntry:join(checkout,'bin/dist/cotal.js')})});` : scenario === "pnpm-dlx-refresh" ? `const dlxA=${JSON.stringify(join(config, "cache/pnpm/dlx/f366da99/mwm2iwjx-ygzp/node_modules/.pnpm/cotal-ai@0.165.4/node_modules/cotal-ai"))},dlxB=${JSON.stringify(join(config, "cache/pnpm/dlx/f366da99/mwm2kdsm-z19x/node_modules/.pnpm/cotal-ai@0.165.4/node_modules/cotal-ai"))};for(const dir of [dlxA,dlxB]){mkdirSync(join(dir,'dist'),{recursive:true,mode:0o700});writeFileSync(join(dir,'package.json'),JSON.stringify({name:'cotal-ai',version:'0.165.4',bin:{cotal:'./dist/cotal.js'}}));writeFileSync(join(dir,'dist/cotal.js'),'// dlx fixture\\n');}let currentDlx=join(dlxA,'dist/cotal.js');Object.defineProperty(globalThis,Symbol.for('cotal.execution.identity'),{get(){return Object.freeze({logicalEntry:currentDlx,loadedEntry:currentDlx});}});` : scenario === "no-identity" ? "" : `Object.defineProperty(globalThis,Symbol.for('cotal.execution.identity'),{value:Object.freeze({logicalEntry:${JSON.stringify(entry)},loadedEntry:${JSON.stringify(entry)}})});`}
-${scenario === "desktop" ? `writeFileSync(${JSON.stringify(join(installed, "desktop-runtime.json"))},'{}');` : scenario === "windows" ? `Object.defineProperty(process,'platform',{value:'win32'});` : ""}
+${scenario === "desktop" ? `writeFileSync(${JSON.stringify(join(installed, "desktop-runtime.json"))},'{}');` : ""}
 const {connectorConfigDir,retainConnectorConfig,inheritConnectorConfig,canRecoverConnectorConfig,prepareConnectorConfigForUpdate}=await import(${JSON.stringify(module)});
+const {connectorProcessHolds}=await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../src/connector-process-holds.ts")).href)});
+function unreadableProcessEvidence(path) {
+  return /local process liveness could not be verified|the process check reached its time limit|a Cotal process is running under another account|local process checks are unavailable/.test(connectorProcessHolds({entry:${JSON.stringify(entry)},path},true).forSet(path) ?? '');
+}
 function assertRootPermissionRefusal(path) {
   if (process.getuid?.()===0) return;
   const ino=fs.lstatSync(path).ino, chmod=fs.chmodSync;
@@ -130,7 +185,8 @@ assert.equal(connectorConfigDir(),original);
 assert.equal(canRecoverConnectorConfig(),true,'canonical state keeps implicit recovery');
 assert.deepEqual(snapshot(original),canonicalBefore,'no predecessor must read canonical state without writes');
 ${scenario === "initial-inherit" ? "inheritConnectorConfig();assert.notEqual(connectorConfigDir(),original,'first installed seed must select without existing lineage');" : ""}
-${scenario === "no-identity" || scenario === "checkout" || scenario === "desktop" || scenario === "windows" ? `inheritConnectorConfig();assert.equal(connectorConfigDir(),original);assert.throws(()=>retainConnectorConfig(),/installed POSIX/);` : scenario === "linked-prefix" ? `renameSync(join(original,'extensions'),join(original,'foreign'));symlinkSync(join(original,'foreign'),join(original,'extensions'));assert.throws(()=>retainConnectorConfig(),/non-directory/);` : `
+${scenario === "desktop" ? `inheritConnectorConfig();const desktopSelected=connectorConfigDir();assert.notEqual(desktopSelected,original,'the app runtime selects a retained copy like an installed CLI');assert.match(desktopSelected,/\\/installs\\/[a-f0-9]{64}\\/sets\\/0\\.165\\.4\\/cotal$/);assert.equal(retainConnectorConfig(),desktopSelected);` : ""}
+${scenario === "no-identity" || scenario === "checkout" ? `inheritConnectorConfig();assert.equal(connectorConfigDir(),original);assert.throws(()=>retainConnectorConfig(),/installed POSIX/);` : scenario === "linked-prefix" ? `renameSync(join(original,'extensions'),join(original,'foreign'));symlinkSync(join(original,'foreign'),join(original,'extensions'));assert.throws(()=>retainConnectorConfig(),/non-directory/);` : `
 ${scenario === "linked-config" ? `const parent=mkdtempSync(join(${JSON.stringify(root)},'replaceable-link-parent-'));symlinkSync(process.env.XDG_CONFIG_HOME,join(parent,'config'));const safe=process.env.XDG_CONFIG_HOME;process.env.XDG_CONFIG_HOME=join(parent,'config');fs.chmodSync(parent,0o777);assert.throws(()=>retainConnectorConfig(),/replaceable-link-parent.*writable/);assert.equal(fs.existsSync(join(original,'installs')),false,'refused link parent publishes no retained state');fs.chmodSync(parent,0o700);process.env.XDG_CONFIG_HOME=safe;` : ""}
 ${scenario === "interrupted-lineage" ? `const rename=fs.renameSync;let publications=0;fs.renameSync=(source,target)=>{if(/(?:selection|current)\\.json$/.test(String(target))&&++publications===2)throw new Error('interrupted second publication');return rename(source,target)};syncBuiltinESMExports();assert.throws(()=>retainConnectorConfig(),/interrupted second publication/);fs.renameSync=rename;syncBuiltinESMExports();const selected=connectorConfigDir();assert.notEqual(selected,original);` : "const selected=retainConnectorConfig();"}
 assert.notEqual(selected,original);
@@ -278,9 +334,9 @@ assert.equal(fs.existsSync(aside),false);
 ` : ""}
 ${scenario === "pnpm-dlx-refresh" ? `currentDlx=join(dlxB,'dist/cotal.js');assert.equal(connectorConfigDir(),selected,'refreshed pnpm dlx cache instance reuses the retained connector directory');assert.equal(retainConnectorConfig(),selected,'refreshed pnpm dlx cache instance does not create a second retained tree');assert.equal(fs.readdirSync(join(original,'installs')).length,1,'pnpm dlx cache refresh keeps one installs/<key> directory');` : ""}
 ${scenario === "unselected-holder" ? `const {retainConnectorSeat,pruneRetainedConnectorConfig}=await import(${JSON.stringify(module)});const before=snapshot(dirname(selected));writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.5',bin:{cotal:'./dist/cotal.js'}}));assert.equal(connectorConfigDir(),selected,'unselected version reads predecessor');const holder=retainConnectorSeat('manager-B','worker');assert.equal(holder.active,false,'unselected version must not reserve a holder');holder.launched(process.pid);holder.ended();pruneRetainedConnectorConfig([]);assert.deepEqual(snapshot(dirname(selected)),before,'unselected version neither writes predecessor nor prunes');assert.equal(fs.existsSync(join(dirname(dirname(selected)),'0.165.5')),false,'unselected version creates no set');` : ""}
-${scenario === "seat-holder" ? `const {retainConnectorSeat,pruneRetainedConnectorConfig}=await import(${JSON.stringify(module)});const {launchSeat,reapSeat,identityVerdict}=await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../../seat/dist/index.js")).href)});const custody=join(process.env.HOME,'custody-${scenario}');const holder=retainConnectorSeat('manager-A','worker');const rec=launchSeat({root:custody,name:'worker',cwd:process.env.HOME,spec:{command:process.execPath,args:['-e','setInterval(()=>{},1000)']}});holder.launched(rec.childPid);try{writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.5',bin:{cotal:'./dist/cotal.js'}}));retainConnectorConfig();pruneRetainedConnectorConfig(['0.165.5']);assert(fs.existsSync(join(selected,'extensions/node_modules/old/lazy.js')),'orphan seat keeps its plugin');assert.equal(identityVerdict(rec.childPid,rec.childStart,rec.bootId),'live');await reapSeat(custody,rec.id);pruneRetainedConnectorConfig(['0.165.5']);assert(!fs.existsSync(selected),'dead custody identity releases its set without Manager cleanup');}finally{await reapSeat(custody,rec.id);}` : ""}
-${scenario === "unknown-set" || scenario === "unknown-seat" ? `const {retainConnectorSeat,pruneRetainedConnectorConfig}=await import(${JSON.stringify(module)});${scenario === "unknown-set" ? "rmSync(join(dirname(selected),'holders-v1.json'));" : "const holder=retainConnectorSeat('manager-A','worker');holder.launched();"}writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.5',bin:{cotal:'./dist/cotal.js'}}));retainConnectorConfig();pruneRetainedConnectorConfig(['0.165.5']);assert(fs.existsSync(selected),'unknown provenance keeps the old set');${scenario === "unknown-seat" ? "holder.ended();pruneRetainedConnectorConfig(['0.165.5']);assert(!fs.existsSync(selected),'only the owning Manager releases an identity-less holder');" : ""}` : ""}
-${scenario === "live-holder" ? `const {pruneRetainedConnectorConfig}=await import(${JSON.stringify(module)});const {homeCotalDir}=await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../src/cotal-home.ts")).href)});mkdirSync(join(homeCotalDir(),'daemon'),{recursive:true,mode:0o700});writeFileSync(join(homeCotalDir(),'daemon/daemon.lock'),JSON.stringify({v:1,pid:process.pid}),{mode:0o600});writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.5',bin:{cotal:'./dist/cotal.js'}}));const next=retainConnectorConfig();assert(fs.existsSync(selected),'live unversioned daemon preserves every set');pruneRetainedConnectorConfig(['0.165.4']);assert(fs.existsSync(selected),'authenticated older holder keeps its set');pruneRetainedConnectorConfig([undefined]);assert(fs.existsSync(selected),'unknown holder keeps every set');pruneRetainedConnectorConfig(['0.165.5']);assert(!fs.existsSync(selected),'older set retires once all authenticated holders use current');assert.equal(connectorConfigDir(),next);` : ""}
+${scenario === "seat-holder" ? `const {retainConnectorSeat,pruneRetainedConnectorConfig}=await import(${JSON.stringify(module)});const {launchSeat,reapSeat,identityVerdict}=await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../../seat/dist/index.js")).href)});const custody=join(process.env.HOME,'custody-${scenario}');const holder=retainConnectorSeat('manager-A','worker');const rec=launchSeat({root:custody,name:'worker',cwd:process.env.HOME,spec:{command:process.execPath,args:['-e','setInterval(()=>{},1000)']}});holder.launched(rec.childPid);try{writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.5',bin:{cotal:'./dist/cotal.js'}}));retainConnectorConfig();pruneRetainedConnectorConfig(['0.165.5']);assert(fs.existsSync(join(selected,'extensions/node_modules/old/lazy.js')),'orphan seat keeps its plugin');assert.equal(identityVerdict(rec.childPid,rec.childStart,rec.bootId),'live');await reapSeat(custody,rec.id);pruneRetainedConnectorConfig(['0.165.5']);assert.equal(fs.existsSync(selected),unreadableProcessEvidence(selected),'dead custody releases its set on Linux without Manager cleanup');}finally{await reapSeat(custody,rec.id);}` : ""}
+${scenario === "unknown-set" || scenario === "unknown-seat" ? `const {retainConnectorSeat,pruneRetainedConnectorConfig}=await import(${JSON.stringify(module)});${scenario === "unknown-set" ? "writeFileSync(join(dirname(selected),'holders-v1.json'),'unreadable');" : "const holder=retainConnectorSeat('manager-A','worker');holder.launched();"}writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.5',bin:{cotal:'./dist/cotal.js'}}));retainConnectorConfig();pruneRetainedConnectorConfig(['0.165.5']);assert(fs.existsSync(selected),'unknown provenance keeps the old set');${scenario === "unknown-seat" ? "holder.ended();pruneRetainedConnectorConfig(['0.165.5']);assert.equal(fs.existsSync(selected),unreadableProcessEvidence(selected),'only the owning Manager releases an identity-less holder');" : ""}` : ""}
+${scenario === "live-holder" ? `const {pruneRetainedConnectorConfig}=await import(${JSON.stringify(module)});const {homeCotalDir}=await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../src/cotal-home.ts")).href)});mkdirSync(join(homeCotalDir(),'daemon'),{recursive:true,mode:0o700});writeFileSync(join(homeCotalDir(),'daemon/daemon.lock'),JSON.stringify({v:1,pid:process.pid}),{mode:0o600});writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.5',bin:{cotal:'./dist/cotal.js'}}));const next=retainConnectorConfig();assert(fs.existsSync(selected),'live unversioned daemon preserves every set');pruneRetainedConnectorConfig(['0.165.4']);assert(fs.existsSync(selected),'authenticated older holder keeps its set');pruneRetainedConnectorConfig([undefined]);assert(fs.existsSync(selected),'unknown holder keeps every set');pruneRetainedConnectorConfig(['0.165.5']);assert.equal(fs.existsSync(selected),unreadableProcessEvidence(selected),'older set retires on Linux once authenticated holders use current');assert.equal(connectorConfigDir(),next);` : ""}
 ${scenario === "removal-failure" ? `const remove=fs.rmSync;fs.rmSync=(path,options)=>{if(String(path)===dirname(selected))throw new Error('collection denied');return remove(path,options)};syncBuiltinESMExports();try{writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.5',bin:{cotal:'./dist/cotal.js'}}));const next=retainConnectorConfig();assert.equal(connectorConfigDir(),next);assert(fs.existsSync(selected),'failed removal retains earlier set without failing publication');assert.equal(readFileSync(join(next,'extensions/node_modules/old/lazy.js'),'utf8'),'new graph\\n');}finally{fs.rmSync=remove;syncBuiltinESMExports();}` : ""}
 ${scenario === "invalid-selection" ? `const record=join(dirname(selected),'selection.json');writeFileSync(record,JSON.stringify({v:1,entry:'wrong',version:'0.165.4',root:selected}),{mode:0o600});assert.throws(()=>connectorConfigDir(),/differs/);` : ""}
 ${scenario === "linked-parent" ? `const parent=dirname(dirname(dirname(selected))),outside=join(original,'moved-install');renameSync(parent,outside);symlinkSync(outside,parent);assert.throws(()=>connectorConfigDir(),/private|link/);` : ""}
@@ -309,9 +365,11 @@ const release=claimUpdateClosureAccess();
 try {
   const rollbackRecord={previous:'0.165.4',target:'0.165.5',installed:'0.165.5',phase:'verified-ready',owner:updateClosureOwner(),reason:'final verification pending'};
   writeUpdateRecovery({...rollbackRecord,snapshot:rollback});
-  pruneRetainedConnectorConfig([]);
+  const reported=[];const writeError=console.error;console.error=(...line)=>reported.push(line.join(' '));
+  try { pruneRetainedConnectorConfig([],true); } finally { console.error=writeError; }
   assert(fs.existsSync(rollback),'collection must keep the rollback snapshot until final verification');
-  assert(!fs.existsSync(idle),'the pending rollback does not pin an unrelated idle set');
+  assert(!reported.some(line=>line.includes('roll back')),'a set kept for the running update prints no cleanup instruction: '+reported.join(' | '));
+  assert.equal(fs.existsSync(idle),unreadableProcessEvidence(idle),'collect an unrelated idle set only with local process evidence');
   const retryRoot=join(dirname(selected),'cotal-0123456789abcdef');
   mkdirSync(retryRoot,{mode:0o700});
   const retryRollback=join(retryRoot,'.update-snapshot-rollback');
@@ -322,8 +380,12 @@ try {
   assert.equal(readFileSync(join(selected,'extensions/node_modules/old/lazy.js'),'utf8'),'new graph\\n');
   rmSync(retryRollback,{recursive:true});
 } finally { try { clearUpdateRecovery(); } finally { release(); } }
-pruneRetainedConnectorConfig([]);
-assert(!fs.existsSync(selected),'authenticated idle inventory collects earlier release after commit');
+writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.4',bin:{cotal:'./dist/cotal.js'}}));
+pruneRetainedConnectorConfig(['0.165.4'],true,'0.165.5');
+assert(fs.existsSync(selected),'post-commit cleanup preserves the generation used by a reported live holder');
+pruneRetainedConnectorConfig([],true,'0.165.5');
+assert.equal(fs.existsSync(selected),unreadableProcessEvidence(selected),'authenticated inventory still requires local process evidence');
+writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.5',bin:{cotal:'./dist/cotal.js'}}));
 assert.equal(readFileSync(join(next,'extensions/node_modules/old/lazy.js'),'utf8'),'new graph\\n');
 assert.equal(readFileSync(join(original,'extensions/node_modules/old/lazy.js'),'utf8'),'old graph\\n');
 ` : ""}

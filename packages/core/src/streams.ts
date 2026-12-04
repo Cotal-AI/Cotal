@@ -1,4 +1,5 @@
 import { drainAndClose } from "./connection-cleanup.js";
+import { ensureArtifactIndexStores } from "./artifact-index-stores.js";
 import { eventPayloadStream } from "./event-payloads.js";
 import {
   jetstream,
@@ -64,7 +65,7 @@ import {
   type HistoryLimit,
   type StoredHistoryLimitStream,
 } from "./backup-config.js";
-import { standaloneConnectOpts } from "./standalone-connect.js";
+import { connectOperation, standaloneConnectOpts } from "./standalone-connect.js";
 
 export { standaloneConnectOpts, type StandaloneAuth } from "./standalone-connect.js";
 export {
@@ -904,10 +905,13 @@ export function assertArtifactStoreConfig(config: StreamConfig, space: string): 
   // on an otherwise canonical store, `put` fails outright with "rollup not permitted" - the object
   // store uses a rollup to replace an object's metadata. So a store drifted here accepts setup and
   // then rejects every artifact, which is the worst shape: green provisioning, broken feature.
-  //
-  // `allow_direct` is deliberately NOT checked. Measured on the same probe: with it false, put and
-  // get both still succeed, because this client's info path uses STREAM.MSG.GET rather than
-  // DIRECT.GET. Asserting it would refuse a store that works.
+  // `allow_direct` MUST be true, and the reason changed with the artifacts service. The stock client
+  // reads metadata with STREAM.MSG.GET and works either way, but the delivery daemon's artifacts
+  // service reads every chunk and meta record with a subject-scoped last-by-subject DIRECT.GET, the
+  // only object-store read its credential holds (it holds no bare DIRECT.GET and no consumer create,
+  // so no body can select another subject). With direct gets off, every fetch fails. The stock object
+  // store creates the stream with it on, so a store that has it off was changed by hand.
+  if (config.allow_direct !== true) drift.push("allow_direct is not true (the artifacts service reads chunks by last-by-subject direct get)");
   if (config.allow_rollup_hdrs !== true) drift.push("allow_rollup_hdrs is false, expected true (put fails without it)");
   // max_age: SILENT DATA LOSS, measured. With max_age 1s on an otherwise canonical store, a put
   // succeeds and the object is GONE 1.8s later (stream messages back to 0) - while every reference
@@ -1002,6 +1006,8 @@ export async function setupSpaceStreams(opts: {
     // Artifact Object Store (SPEC section 5): the bytes an `artifact` reference part points at.
     // Create-or-VERIFY, drift fails loud - see ensureArtifactStore for why create alone is not enough.
     await ensureArtifactStore(nc, opts.space);
+    // The three artifact index stores beside it (attachments, possession, reservations).
+    await ensureArtifactIndexStores(jsm, kvm, opts.space);
   } finally {
     await drainAndClose(nc);
   }
@@ -1012,13 +1018,14 @@ export async function setupSpaceStreams(opts: {
 export async function clearSpaceHistory(opts: {
   servers: string;
   space: string;
+  tls?: boolean;
   creds?: string;
   /** User mode: a `purger`-view bearer + the space's sentinel creds (instead of a creds file). */
   bearer?: string;
   sentinelCreds?: string;
   includeDms?: boolean;
 }): Promise<ClearSpaceHistoryResult> {
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ ...opts, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }) });
+  const nc = await connectOperation(opts.servers, opts);
   try {
     const jsm = await jetstreamManager(nc);
     // A missing stream holds no retained messages. Keep going so a later stream is still purged.
@@ -1080,6 +1087,7 @@ export class ChannelRegistryRemovalFailed extends Error {
 export async function clearChannel(opts: {
   servers: string;
   space: string;
+  tls?: boolean;
   channel: string;
   /** Trusted space state; the legacy chat path is unchanged when plugin channels are off. */
   pluginChannels?: boolean;
@@ -1091,7 +1099,7 @@ export async function clearChannel(opts: {
   if (!isConcreteChannel(opts.channel))
     throw new Error(`"${opts.channel}" is a wildcard, not a deletable channel`);
   const route = opts.pluginChannels ? channelRoute(opts.space, "*", "*", opts.channel, "isolated") : undefined;
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ ...opts, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }) });
+  const nc = await connectOperation(opts.servers, opts);
   try {
     const jsm = await jetstreamManager(nc);
     if (route?.rail.kind === PLUGIN_CHANNEL_ROOT) {

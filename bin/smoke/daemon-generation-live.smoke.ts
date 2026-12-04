@@ -1,10 +1,14 @@
 /** CI acceptance for copied-install generation changes and guarded manual update admission. */
 import { spawn } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 import { skipSuite } from "@cotal-ai/smoke-kit";
+import { releaseWatcherActivation, waitForLegacySeats } from "../daemon/update-watcher-admission.js";
 
 if (process.platform !== "linux") skipSuite("daemon-generation-live: Linux only");
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -19,8 +23,115 @@ async function run(args: string[], env = process.env, cpuQuota?: string): Promis
   const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
   if (code !== 0) throw new Error(`generation acceptance subprocess exited ${code}`);
 }
-await run([join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixture, "--workspace-source"]);
 const args = process.argv.slice(2);
+if (args.includes("--published-watcher")) {
+  const published = process.env.COTAL_PUBLISHED_WATCHER_PACKAGE;
+  assert.ok(published, "point COTAL_PUBLISHED_WATCHER_PACKAGE to a private npm install of cotal-ai@0.192.0");
+  assert.equal(JSON.parse(readFileSync(join(published, "package.json"), "utf8")).version, "0.192.0");
+  const dist = join(root, "dist"), entry = join(dist, "cotal.js");
+  mkdirSync(dist, { mode: 0o700 });
+  writeFileSync(entry, 'console.log("cotal-ai 0.192.1");\n');
+  writeFileSync(join(root, "package.json"), JSON.stringify({ name: "cotal-ai", version: "0.192.1", bin: { cotal: "./dist/cotal.js" } }));
+  process.env.COTAL_HOME = join(root, "home");
+  mkdirSync(process.env.COTAL_HOME, { mode: 0o700 });
+  Object.defineProperty(globalThis, Symbol.for("cotal.execution.identity"), { value: Object.freeze({ logicalEntry: entry, loadedEntry: entry, launchEntry: entry }) });
+  const { deferredUpdateActivation, recordUpdateActivation } = await import("@cotal-ai/workspace");
+  const { watchDaemonGeneration } = await import(pathToFileURL(join(published, "dist/daemon/generation.js")).href) as typeof import("../daemon/generation.js");
+  let reason = waitForLegacySeats as string;
+  const lateSeat = args.includes("--published-prepare-race");
+  if (lateSeat) {
+    // Exercise the released IPC decoder with a Manager that becomes busy after inspect.
+    const { hostedManagerChildren } = await import(pathToFileURL(join(published, "dist/daemon/manager-children.js")).href);
+    class ManagerChannel extends EventEmitter {
+      exitCode = null;
+      signalCode = null;
+      send(frame: { attemptId: string; op: string }) {
+        queueMicrotask(() => this.emit("message", { ...frame, kind: "machine-generation-result", seats: 0, ok: frame.op === "inspect" }));
+      }
+    }
+    const { generationCall } = hostedManagerChildren({ home: process.env.COTAL_HOME, notify() {} });
+    const channel = new ManagerChannel();
+    assert.equal(await generationCall(channel, "first", "inspect"), 0);
+    await assert.rejects(generationCall(channel, "second", "prepare"), (error: Error) => {
+      reason = `restart preparation was not confirmed: the daemon refused managers-prepare-restart: MANAGER_UNAVAILABLE the daemon could not complete managers-prepare-restart: ${error.message}`;
+      return true;
+    });
+  } else if (args.includes("--published-seat-race")) {
+    const { assertHostedGenerationEmpty } = await import(pathToFileURL(join(published, "dist/daemon/manager.js")).href) as typeof import("../daemon/manager.js");
+    await assertHostedGenerationEmpty(0, "alpha", "", async () => []);
+    // A seat arrives after the census. The released client wraps the actual fence refusal.
+    await assert.rejects(assertHostedGenerationEmpty(1, "alpha", "", async () => []), (error: Error) => {
+      reason = `restart preparation was not confirmed: the daemon refused managers-prepare-restart: SEATS_ACTIVE ${error.message}`;
+      return true;
+    });
+  }
+  recordUpdateActivation(entry, "0.192.1", reason);
+  if (lateSeat || args.includes("--published-seat-race")) {
+    releaseWatcherActivation(entry, "0.192.2");
+    assert.equal(deferredUpdateActivation(entry, "0.192.1"), reason, "a different target cannot release the deferral");
+    const unrelated = lateSeat ? `${reason}: extra failure detail` : "restart preparation was not confirmed: the daemon could not answer";
+    recordUpdateActivation(entry, "0.192.1", unrelated);
+    releaseWatcherActivation(entry, "0.192.1");
+    assert.equal(deferredUpdateActivation(entry, "0.192.1"), unrelated, "an unrelated refusal remains deferred");
+    recordUpdateActivation(entry, "0.192.1", reason);
+  }
+  if (args.includes("--resume-published")) {
+    process.env.XDG_CONFIG_HOME = join(root, "config");
+    const snapshot = join(process.env.XDG_CONFIG_HOME, "cotal", ".update-snapshot-fixture");
+    mkdirSync(snapshot, { recursive: true, mode: 0o700 });
+    const { claimUpdateClosureAccess } = await import("@cotal-ai/workspace");
+    const { updateRuntime } = await import("@cotal-ai/cli/update");
+    const { resumePublishedUpdate } = await import("../../implementations/cli/src/lib/update-recovery-state.js");
+    const release = claimUpdateClosureAccess();
+    try {
+      await resumePublishedUpdate({ ...updateRuntime, executionGlobalRoot: () => root, claimGlobalUpdate: () => () => {},
+        recoverExecution: journal => ({ entry, journal, verifyPublished: () => true, async preflight() {}, restore() {}, verify() {}, publish() {} }),
+        finishDeferredActivation: version => releaseWatcherActivation(entry, version),
+      }, { v: 1, previous: "0.192.0", target: "0.192.1", installed: "0.192.1", phase: "verified-ready",
+        reason: "fixture updater ended after reconciliation", recordedAt: new Date().toISOString(), execution: join(root, "execution.json"), snapshot,
+        admission: { disposition: "deferred", occupied: 1, hostedSpaces: ["alpha"], reason },
+      }, []);
+    } finally { release(); }
+  } else releaseWatcherActivation(entry, "0.192.1");
+  let occupied = true;
+  let inspected = false;
+  let activated = false;
+  const stop = watchDaemonGeneration("0.192.0", async () => {
+    inspected = true;
+    if (occupied) throw new Error("waiting for 1 seat");
+    activated = true;
+  }, console.log);
+  const until = async (check: () => boolean) => {
+    const deadline = Date.now() + 15_000;
+    while (!check() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+    assert.ok(check(), "published watcher did not advance");
+  };
+  try {
+    await until(() => inspected);
+    assert.equal(activated, false);
+    occupied = false;
+    await until(() => activated);
+    console.log("daemon-generation-live: published 0.192.0 watcher activated after the last seat finished");
+  } finally { stop(); }
+  process.exit(0);
+}
+if (args.length === 0 || args.includes("--retain-hosted-repro")) {
+  const home = join(root, "copy-home"), source = join(root, "copy-source");
+  mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(source, "dist"), { recursive: true, mode: 0o755 });
+  const logicalEntry = join(source, "dist", "cotal.js");
+  writeFileSync(logicalEntry, "", { mode: 0o644 });
+  if (args.includes("--runtime-copy-npm-mode")) chmodSync(source, 0o775);
+  const mask = process.umask(0o002);
+  try {
+    const worker = new Worker(join(repo, "bin/dist/daemon/manager-runtime-worker.js"), { execArgv: [], workerData: { home, source, logicalEntry } });
+    const [launcher] = await once(worker, "message");
+    assert.match(launcher, /manager-[a-f0-9]{64}\.mjs$/);
+    console.log("daemon-generation-live: protected Manager runtime copy under umask 0002 passed");
+  } finally { process.umask(mask); }
+  if (args.includes("--runtime-copy-only")) process.exit(0);
+}
+await run([join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixture, "--workspace-source"]);
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
 if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")) {
   const home = join(root, "cold-home");
@@ -58,10 +169,27 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
   process.exit(0);
 } else {
   const cases = args.includes("--manual-admission-repros")
-    ? [["--update-repro", "--manual-admission-race-repro"], ["--update-repro", "--manual-admission-empty-repro"]]
-    : [args.length ? args : ["--upgrade-active-repro", "--watcher-seat-repro"]];
+    ? [["--update-repro", "--manual-admission-race-repro"], ["--update-repro", "--manual-admission-empty-repro"],
+       ["--update-repro", "--manual-admission-empty-repro", "--round-three-rollback-private"],
+       ["--update-repro", "--manual-admission-empty-repro", "--round-three-rollback-private", "--rollback-wait-bound"],
+       ["--update-repro", "--manual-admission-empty-repro", "--rollback-obstruction"]]
+    : args.includes("--deferred-activation-repros")
+    ? [["--update-repro", "--deferred-activation-repro"], ["--update-repro", "--deferred-activation-repro", "--deferred-activation-empty"],
+       ["--update-repro", "--deferred-activation-repro", "--workflow-activation-repro"],
+       ["--update-repro", "--deferred-activation-repro", "--workflow-activation-repro", "--workflow-activation-without-record"]]
+    : args.includes("--manager-update-repros")
+    ? [["--update-repro", "--broker-update-repro"], ["--update-repro", "--whole-host-update-repro"],
+       ["--update-repro", "--live-broker-update-repro"], ["--update-repro", "--invalid-manager-update-repro"],
+       ["--update-repro", "--service-dns-update-repro"], ["--update-repro", "--proxy-update-repro"],
+       ["--update-repro", "--live-wss-update-repro"]]
+     : args.length ? [args] : [["--upgrade-active-repro", "--watcher-seat-repro"], ["--retain-hosted-repro"]];
+  const failures: unknown[] = [];
   for (const flags of cases) {
-    await run([join(repo, "node_modules/tsx/dist/cli.mjs"), join(repo, "bin/smoke/daemon-service-connect.smoke.ts"), "--hosting-only", ...(flags.includes("--update-repro") ? [] : ["--upgrade-repro"]), ...flags], { ...env, COTAL_DAEMON_UPGRADE_FIXTURE: fixture });
+    try {
+      const focused = flags.includes("--retain-hosted-repro") || flags.includes("--occupied-bridge-repro");
+      await run([join(repo, "node_modules/tsx/dist/cli.mjs"), join(repo, "bin/smoke/daemon-service-connect.smoke.ts"), "--hosting-only", ...(flags.includes("--update-repro") ? [] : ["--upgrade-repro"]), ...(focused ? ["--skip-default-probe"] : []), ...flags], { ...env, COTAL_DAEMON_UPGRADE_FIXTURE: fixture });
+    } catch (error) { failures.push(error); }
   }
+  if (failures.length) throw new AggregateError(failures, "daemon-generation-live acceptance failed");
 }
 console.log("daemon-generation-live: copied-install generation acceptance passed");

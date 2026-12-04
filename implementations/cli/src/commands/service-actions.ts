@@ -5,7 +5,7 @@ import { lstatSync, readlinkSync } from "node:fs";
 import type { ParsedArgs } from "@cotal-ai/core";
 import { ConfirmationRequired, CommandFailure, canonicalRoot, commandFailureReport, isCommandFailure, oneLine, presentationOf, processGroupMembers, processGroupOf, protectedLocalDirectory, renderReport, writeResult, type Report, type ServiceAdapterKernelStopPlan, type ServiceAdapterStopPlan } from "@cotal-ai/workspace";
 import { reportOnInterrupt } from "../lib/interrupt-report.js";
-import { observeRecordedSupervisor, systemdUserUnitDirectory } from "../lib/service-systemd.js";
+import { observeRecordedSupervisor, systemdServiceExit, systemdUserUnitDirectory } from "../lib/service-systemd.js";
 import { observeSystemdAttempt } from "../lib/service-systemd-attempt-read.js";
 import { inspectSystemdInstall } from "../lib/service-systemd-plan.js";
 import { inspectLaunchdInstall } from "../lib/service-launchd-plan.js";
@@ -29,10 +29,16 @@ import { controlsRecordedAdapter, resolveServiceAdapter } from "../lib/service-a
 import { assertDefinitionRoot, serviceDefinitionStore, type ServiceDefinitionSnapshot } from "../lib/service-definitions.js";
 import { addedDefinitionStep, stackMemberFor, STACK_ADAPTER } from "../lib/stack-journal.js";
 import { assertManagerStartOptions, checkManagerStartRoster } from "../lib/service-presets.js";
-import { adapterInstallRefusal, stopPreviewStep, type PresetServiceTarget } from "../lib/service-preset-target.js";
+import { adapterInstallRefusal, serviceListStep, stopPreviewStep, type PresetServiceTarget } from "../lib/service-preset-target.js";
 import { definitionListeners, exposedPlaintext, listenerRow } from "../lib/stack-listeners.js";
 import { instanceProjection, observeServiceProcess, serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
 import { assertNoServiceUnitAttempts, assertRestartAdmitted, PROCESS_STOP_GRACE_MS, prepareKernelServiceStop, prepareNativeServiceStop, prepareProcessService, readinessAddressSurvivors, readServiceLog, retainedStopRequest, selectServiceInstance, startProcessService, stopProcessService } from "../lib/service-process.js";
+import { recordTelemetryError } from "../telemetry.js";
+
+function foregroundServiceSignalExit(signal: "SIGINT" | "SIGTERM"): number {
+  recordTelemetryError(`foreground service received ${signal}`);
+  return signal === "SIGINT" ? 130 : 143;
+}
 
 /** The file a running instance's process executes, as the kernel reports it, or null when the
  *  process is not running here or this platform has no `/proc`. */
@@ -164,8 +170,9 @@ function missingServiceDefinition(space: string, name: string, mode: string, com
   const verb = commandName === "down" ? "down" : `${commandName} ${mode}`;
   const remedy = mode === "stop" && values["dry-run"]
     ? stopPreviewStep(space, values, stackName ? { name: stackName, verb } : undefined)
+    : values["dry-run"] || (reading && !stackName) ? serviceListStep(values, space)
     : stackName ? `this space's controller stack names it ${stackName}: use \`cotal ${verb} ${stackName} --space ${space}\`${mode === "stop" ? ", or bare `cotal down` to stop the whole stack" : ""}`
-    : reading ? `list this space's saved definitions with \`cotal service --space ${shellWord(space)}\`` : unsavedServiceStep(name, mode, space);
+    : unsavedServiceStep(name, mode, space);
   return new CommandFailure("refused", "TARGET_NOT_FOUND", `no saved service definition resolves this name in the selected space; ${effect}`, { target: { space, name }, remedy });
 }
 
@@ -241,7 +248,7 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
   // before anything is allocated.
   if (mode === "install" && definition.record.value.launch.type === "adapter") {
     const launch = definition.record.value.launch;
-    throw adapterInstallRefusal(space, name, launch.adapter, launch.options, commandName === "manager" || resolved?.preset === "manager" ? "manager" : undefined, target);
+    throw adapterInstallRefusal(space, name, launch.adapter, launch.options, commandName === "manager" || resolved?.preset === "manager" ? "manager" : undefined, target, args.values);
   }
   if (mode === "install" && values["dry-run"]) return previewNativeInstall(definition, selected, presentation, commandName);
   if (mode === "uninstall" && values["dry-run"]) return previewSystemdUninstall(definition, selected!, presentation, commandName);
@@ -299,10 +306,14 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     const installObservation = pending ? observeSystemdAttempt(pending) : null;
     const uninstallObservation = removal ? observeSystemdAttempt(removal) : null;
     const actionObservation = action ? observeSystemdAttempt(action) : null;
-    const nativeSupervisor = observeRecordedSupervisor(selected.record.value, result.supervisorRecord);
+    const main = {};
+    const nativeSupervisor = observeRecordedSupervisor(selected.record.value, result.supervisorRecord, main);
+    const exit = systemdServiceExit(selected.record.value, nativeSupervisor, main)?.exit;
+    if (exit) result.exit = exit;
     const incomplete = installIntent !== null || uninstallIntent !== null || unitAction !== null || result.supervisorRecord.mechanism !== "none-recorded" && (nativeSupervisor.state !== "observed" || nativeSupervisor.daemonReloadRequired || nativeSupervisor.dropInsReported || nativeSupervisor.mainProcessAttribution === "different-or-unattributed" || nativeSupervisor.mainProcessAttribution === "not-reported" && result.observedProcess === "running");
     writeResult(presentation, { command: commandName, target, result: { kind: "service-status", ...result, listeners: result.observedProcess === "running" ? definitionListeners(definition) ?? null : [], executable: runningExecutable(result), nativeSupervisor, installIntent, uninstallIntent, unitAction, installObservation, uninstallObservation, actionObservation }, warnings: await readinessAddressSurvivors(space, [name]), ...(incomplete ? { completeness: "partial" as const, partial: { message: installIntent ? "A service installation attempt is retained; its submitted or acknowledged effects are not a completed owned supervisor. Inspect its private store and native unit before any retry." : uninstallIntent ? "A native removal attempt is retained; a disabled or missing unit is not proof its private store and receipt were cleaned. Inspect each named step before reconciliation." : unitAction ? "A native service action is retained; its submission and unit state require reconciliation before a new control request." : "The recorded supervisor could not be established as the unchanged complete loaded configuration with an attributed main process. No direct-process fallback or readiness was inferred." } } : {}) }, (row): Report => ({ sections: [
       ...instanceView(row, "Service instance").sections,
+      ...(row.supervisorRecord.mechanism === "systemd-user" && row.exit ? [{ title: "Process exit", blocks: [{ kind: "fields" as const, rows: [["Exit code", row.exit.code === null ? "not reported" : String(row.exit.code)], ["Signal", row.exit.signal ?? "not reported"]] as const }] }] : []),
       ...(row.listeners === null || row.listeners.length ? [{ title: "Listeners", blocks: [
         row.listeners ? { kind: "fields" as const, rows: row.listeners.map(listenerRow) } : { kind: "lines" as const, lines: ["The broker's configuration could not be read, so its listeners are not listed."] },
         ...(row.listeners && exposedPlaintext(row.listeners) ? [{ kind: "lines" as const, lines: [{ text: exposedPlaintext(row.listeners)!, tone: "waiting" as const }] }] : []),
@@ -421,7 +432,7 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
   }
   // A restart whose original process is already gone stops nothing, so it asks for nothing.
   const confirmStop = mode === "stop" || mode === "restart" && !["gone", "previous-boot", "foreign-pid"].includes(observeServiceProcess(selected!.record.value));
-  if (confirmStop && !values.yes && (!canPrompt() || presentation === "json")) throw new ConfirmationRequired(yesRequired(mode, presentation === "json"), { target, remedy: `confirm with \`${serviceConfirmCommand(mode, name, space, values, presentation === "json" ? "json" : "rich")}\`, or preview it with --dry-run` });
+  if (confirmStop && !values.yes && (!canPrompt() || presentation === "json")) throw new ConfirmationRequired(yesRequired(mode, presentation === "json"), { target, remedy: `confirm with \`${serviceConfirmCommand(mode, name, space, values, presentation)}\`, or preview it with --dry-run` });
   if (mode === "restart") assertRestartAdmitted(definition);
   let nativePlan: Awaited<ReturnType<typeof prepareNativeServiceStop>> | undefined;
   try { nativePlan = mode === "stop" || mode === "restart" ? await prepareNativeServiceStop(definition, selected!, values["with-agents"] === true) : undefined; }
@@ -522,7 +533,7 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     try {
       await Promise.race([started.exit.done, shutdownDone]);
       if (shutdown) await shutdown;
-      if (signal && !started.exit.observed()) { process.exitCode = signal === "SIGINT" ? 130 : 143; return; }
+      if (signal && !started.exit.observed()) { process.exitCode = foregroundServiceSignalExit(signal); return; }
       const exit = started.exit.result();
       // Wait for a concurrent stop to record its receipt before adding the child's exit status.
       const hold = store.pin(definition);
@@ -532,7 +543,7 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
         // A stop still unsettled after releasing the hold keeps its record.
         if (current && value && value.launchRequestId === startedValue.launchRequestId && value.process?.pid === startedValue.process?.pid && value.process?.token === startedValue.process?.token && value.state !== "stopping" && !retainedStopRequest(value)) instances.commit(current.name, current, { ...value, state: "stopped", readiness: "not-checked", adapterReadiness: undefined, exit, updatedAt: new Date().toISOString() });
       } finally { hold.release(); }
-      process.exitCode = signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : exit.code === 0 ? 0 : 5;
+      process.exitCode = signal ? foregroundServiceSignalExit(signal) : exit.code === 0 ? 0 : 5;
     } catch (error) {
       if (isCommandFailure(error)) process.stderr.write(`${renderReport(commandFailureReport(error), presentation === "plain" ? "plain" : "rich", process.stderr)}\n`);
       throw error;

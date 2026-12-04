@@ -139,7 +139,12 @@ try {
   // ── D. the mesh and the pin are read before anything is asked ──
   const unknown = await pty(["spawn", "default", "-d", "--on", "krudqi08ilzx2viqeh8sv34ygs1surr"]);
   check("an --on that names no running manager is refused TARGET_NOT_FOUND with no question asked",
-    unknown.code === 2 && unknown.out.includes("TARGET_NOT_FOUND") && !/should the agent work in/.test(unknown.out), unknown);
+    unknown.code === 2 && unknown.out.includes("TARGET_NOT_FOUND") && !/should the agent work in/.test(unknown.out) && unknown.out.includes("or without --on"), unknown);
+  for (const cwd of [[], ["--cwd", inner]]) {
+    const attached = await pty(["spawn", "--file", join(root, ".cotal", "agents", "default.md"), "--on", "krudqi08ilzx2viqeh8sv34ygs1surr", ...cwd]);
+    check("an attached spawn with a missing pin suggests the running Manager without changing placement",
+      attached.code === 2 && attached.out.includes("TARGET_NOT_FOUND") && attached.out.includes(`with --on ${on}`) && !attached.out.includes("without --on"), attached);
+  }
 
   // ── F. a runtime this root's own manager cannot run is refused before the launch is sent ──
   // "Managed launch" is printed just before the request goes out, and a sent request has a requestId.
@@ -255,10 +260,12 @@ try {
         createRes.status === 1 && createRes.stderr.includes("--root cannot be empty") && findPreparedSpace("empty7562") === undefined,
         { status: createRes.status, stderr: createRes.stderr.slice(0, 200) });
 
-      const addRes = cli("space", "add", "emptyadd7562", "--server", SERVER, "--root", blank, "--force");
-      check(`#7562: space add --root ${JSON.stringify(blank)} refuses with exit 1 without registering a space`,
-        addRes.status === 1 && addRes.stderr.includes("--root cannot be empty") && findMesh("emptyadd7562") === undefined,
-        { status: addRes.status, stderr: addRes.stderr.slice(0, 200) });
+      for (const command of ["space", "meshes"]) {
+        const addRes = cli(command, "add", "emptyadd7562", "--server", SERVER, "--root", blank, "--force");
+        check(`#7562: ${command} add --root ${JSON.stringify(blank)} refuses with exit 1 without registering a space`,
+          addRes.status === 1 && addRes.stderr.includes("--root cannot be empty") && findMesh("emptyadd7562") === undefined,
+          { status: addRes.status, stderr: addRes.stderr.slice(0, 200) });
+      }
 
       const svcRes = cli("service", "add", "emptysvc7562", "--exec", "echo hi", "--cwd", blank, "--space", SPACE);
       check(`#7562: service add --cwd ${JSON.stringify(blank)} refuses with exit 1 without saving definition`,

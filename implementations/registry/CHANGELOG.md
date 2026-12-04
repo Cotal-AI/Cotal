@@ -1,5 +1,171 @@
 # @cotal-ai/registry
 
+## 0.194.0
+
+### Patch Changes
+
+- Updated dependencies [d60d6d3]
+- Updated dependencies [4bafe54]
+- Updated dependencies [210c1b4]
+- Updated dependencies [ae8b47f]
+- Updated dependencies [e7587ef]
+- Updated dependencies [672f458]
+- Updated dependencies [c6a5438]
+  - @cotal-ai/core@0.194.0
+
+## 0.193.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.193.1
+
+## 0.193.0
+
+### Patch Changes
+
+- Updated dependencies [93b87ad]
+- Updated dependencies [8e93317]
+- Updated dependencies [253ee13]
+- Updated dependencies [0a93307]
+- Updated dependencies [75d84a4]
+- Updated dependencies [dc71cca]
+- Updated dependencies [266fb23]
+- Updated dependencies [0649c1b]
+- Updated dependencies [7cfb917]
+- Updated dependencies [418acaa]
+- Updated dependencies [77b1120]
+- Updated dependencies [329441e]
+- Updated dependencies [5f78961]
+- Updated dependencies [6ba071c]
+- Updated dependencies [9b67c97]
+  - @cotal-ai/core@0.193.0
+
+## 0.192.0
+
+### Patch Changes
+
+- Updated dependencies [514ac83]
+- Updated dependencies [3190afb]
+- Updated dependencies [80e3722]
+- Updated dependencies [440df45]
+- Updated dependencies [e71774a]
+- Updated dependencies [37a1e8f]
+- Updated dependencies [cfecdb5]
+- Updated dependencies [1686957]
+- Updated dependencies [9affd39]
+  - @cotal-ai/core@0.192.0
+
+## 0.191.0
+
+### Patch Changes
+
+- Updated dependencies [d147eb7]
+- Updated dependencies [937fcd5]
+- Updated dependencies [72ef791]
+- Updated dependencies [4f09783]
+- Updated dependencies [8e2ac82]
+  - @cotal-ai/core@0.191.0
+
+## 0.190.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.190.0
+
+## 0.189.0
+
+### Patch Changes
+
+- Updated dependencies [3f89b81]
+- Updated dependencies [7eefa52]
+- Updated dependencies [1c4ef90]
+- Updated dependencies [511b903]
+- Updated dependencies [a6d8358]
+  - @cotal-ai/core@0.189.0
+
+## 0.188.0
+
+### Patch Changes
+
+- Updated dependencies [d03e33d]
+  - @cotal-ai/core@0.188.0
+
+## 0.187.0
+
+### Patch Changes
+
+- e11880c: Agents can share bytes too large for a message. `cotal up --serve artifacts` has the delivery daemon serve a new endpoint, `artifacts` (a draft name), which stores the bytes an `artifact` part references and serves them to readers of the channel they were posted on. An agent uploads the bytes, posts a message referencing their digest, and confirms the attachment by that post's sequence, which the new `multicastWithAck` returns. Readers list a channel's artifacts and fetch them, and the client checks every fetched byte against the digest. Only agents minted with the new capability token `artifacts` can call it; no existing credential changes. An attachment lasts 14 days unless pinned, and the daemon removes bytes nothing attaches.
+  
+  The choice to serve is recorded, so a restart, repair or resume keeps serving. The store is left out of a backup and comes back empty after a restore, and a space delete removes it. `@cotal-ai/core` adds `putArtifact`, `fetchArtifact`, `listArtifacts`, `confirmAttach`, `pinArtifact` and `multicastWithAck`. See the [artifacts page](docs/artifacts.mdx) and SPEC §13.23.
+- Updated dependencies [fe5fd90]
+- Updated dependencies [e11880c]
+- Updated dependencies [fabffb4]
+  - @cotal-ai/core@0.187.0
+
+## 0.186.0
+
+### Patch Changes
+
+- Updated dependencies [04c782f]
+- Updated dependencies [89b5e7b]
+- Updated dependencies [2e32f1c]
+- Updated dependencies [28c648d]
+  - @cotal-ai/core@0.186.0
+
+## 0.185.4
+
+### Patch Changes
+
+- Updated dependencies [276a45c]
+- Updated dependencies [ebec939]
+- Updated dependencies [6fd843a]
+  - @cotal-ai/core@0.185.4
+
+## 0.185.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.185.3
+
+## 0.185.2
+
+### Patch Changes
+
+- Updated dependencies [003db70]
+  - @cotal-ai/core@0.185.2
+
+## 0.185.1
+
+### Patch Changes
+
+- Updated dependencies [8ffcff5]
+- Updated dependencies [8ffcff5]
+  - @cotal-ai/core@0.185.1
+
+## 0.185.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.185.0
+
+## 0.184.1
+
+### Patch Changes
+
+- Updated dependencies [7c5c7ff]
+  - @cotal-ai/core@0.184.1
+
+## 0.184.0
+
+### Patch Changes
+
+- Updated dependencies [68fc37d]
+- Updated dependencies [e693bb2]
+- Updated dependencies [56ff3d1]
+- Updated dependencies [6e28100]
+- Updated dependencies [aa7d8a2]
+  - @cotal-ai/core@0.184.0
+
 ## 0.183.1
 
 ### Patch Changes

@@ -17,10 +17,11 @@ import { archiveHostedDiagnostics, writeHostedSeatRecorder } from './hosted-cons
 import { captureDaemonDiagnostics, inspectInstalledUpdateRoute } from './daemon-cell-diagnostics.mjs';
 import { evaluateManualDaemonState } from './daemon-manual-acceptance.mjs';
 import { compareVersions } from './upgrade-matrix-plan.mjs';
-import { candidateSourceIdentity, hostedManagerRestored, hostedManagerRetryAfter, intermediateWholeMachine } from './candidate-next-evidence.mjs';
+import { candidateSourceIdentity, hostedManagerRestored, hostedManagerRetryAfter, intermediateWholeMachine, manualNpmOfflineLaunchPassed } from './candidate-next-evidence.mjs';
 export { hostedManagerRetryAfter } from './candidate-next-evidence.mjs';
 import { matchSource16410Refusal } from './source-16410-refusal.mjs';
 import { matchKnownRefusal } from './upgrade-matrix-refusals.mjs';
+import { prepareProjectTrustMigration } from './project-trust-upgrade.mjs';
 
 export function candidateNextOptions(options, disposable = hosted) {
   if (options['candidate-next'] === undefined) {
@@ -343,6 +344,27 @@ export function configureCandidateRegistry(home, registry) {
     else unlinkSync(path);
   };
 }
+
+async function manualNpmOfflineLaunch(cotal, observeExtensions, env, home, space) {
+  const broken = 'http://127.0.0.1:1';
+  const restore = configureCandidateRegistry(home, broken);
+  const previous = env.npm_config_registry;
+  env.npm_config_registry = broken;
+  try {
+    const command = await cotal('bare manual npm launch gate when registry unreachable', ['space', 'forget', space]);
+    const runtimes = await cotal('bare manual npm runtimes while registry unreachable', ['runtimes', '--json']);
+    const { root, extensions } = await observeExtensions('offline manual npm extension root');
+    const installedExtensions = extensions.map(({ pkg }) => {
+      const path = join(root, 'node_modules', pkg, 'package.json');
+      return { pkg, version: existsSync(path) ? json(path).version : undefined };
+    });
+    return { command, runtimes, extensions, installedExtensions };
+  } finally {
+    restore();
+    env.npm_config_registry = previous;
+  }
+}
+
 export async function policyRegistry(version) {
   assert.match(version, /^\d+\.\d+\.\d+$/);
   const requests = [];
@@ -409,6 +431,9 @@ export async function matrixCell(options) {
   const foreignSnapshot = options['foreign-config-snapshot'] === 'true';
   const interruptedSnapshot = options['interrupt-snapshot-copy'] === 'true';
   if (interruptedSnapshot) assert(process.platform === 'linux' && layout === 'npm' && state === 'configured' && method === 'self', 'interrupted snapshot copy requires Linux configured npm self-update');
+  const projectTrustMigration = options['project-trust-migration'] === 'true';
+  if (options['project-trust-migration'] !== undefined) assert.equal(options['project-trust-migration'], 'true', 'project-trust-migration accepts only true');
+  if (projectTrustMigration) assert(['linux', 'darwin', 'win32'].includes(process.platform) && layout === 'npm' && state === 'configured' && method === 'self' && options.prepare === undefined, 'project trust migration requires configured npm self-update without a competing composition');
   const containerManager = options['container-manager'] === 'true';
   if (containerManager) assert(hosted && process.platform === 'linux' && state === 'configured', 'container Manager cell requires disposable hosted Linux configured state');
   if (foreignSnapshot) assert(state === 'recovery' && process.platform === 'linux', 'foreign snapshot cell requires Linux recovery state');
@@ -418,7 +443,7 @@ export async function matrixCell(options) {
   if (windowsPolicy) assert(hosted && process.platform === 'win32' && !options.candidate && source === '0.164.6' && layout === 'npm' && state === 'daemon' && method === 'scheduler', 'Windows policy baseline requires hosted published 0.164.6 npm daemon scheduler');
   const output = resolve(options.output ?? join(process.env.RUNNER_TEMP ?? localMatrixRoot(), 'upgrade-evidence'));
   const variant = [options['stale-version'] ? `stale-${options['stale-version']}` : '', options['prior-status'] === 'true' ? 'prior-status' : '', options['desktop-runtime'] ? 'desktop-beside-cli' : '', options['stopped-daemon-before-update'] === 'true' ? 'stopped-daemon' : '', options['disabled-daemon-before-update'] === 'true' ? 'disabled-daemon' : '', options['stop-agents'] === 'true' ? 'stop-agents' : '', daemonHostedManager ? 'daemon-hosted-manager' : '', options['other-home-auth'] === 'true' ? 'other-home-auth' : '', options['first-install'] === 'true' ? 'first-install' : '', options['follow-on-action'] ? `follow-on-${options['follow-on-action']}` : '', launchdProof ?? '', windowsPolicy ? 'windows-policy' : ''].filter(Boolean).join('-');
-  const id = `${nextHopMode ? 'candidate-next-' : options.candidate ? `candidate-${options.direction ?? 'B'}-` : 'published-'}${process.platform}-${source}-${layout}-${state}-${method}${variant ? `-${variant}` : ''}${interruptedSnapshot ? '-interrupted-snapshot-copy' : ''}`;
+  const id = `${nextHopMode ? 'candidate-next-' : options.candidate ? `candidate-${options.direction ?? 'B'}-` : 'published-'}${process.platform}-${source}-${layout}-${state}-${method}${variant ? `-${variant}` : ''}${interruptedSnapshot ? '-interrupted-snapshot-copy' : ''}${projectTrustMigration ? '-project-trust-migration' : ''}`;
   const report = { tier: nextHopMode ? 'candidate-next (synthetic registry, real native processes)' : options.candidate ? `candidate-${options.direction ?? 'B'} (synthetic registry, real native processes)` : 'published', id, sourceRequested: source, platform: process.platform, layout, state, method, calls: [], assertions: [], startedAt: new Date().toISOString(), harnessSource: process.env.GITHUB_SHA ?? execFileSync('git', ['rev-parse', 'HEAD'], { cwd: resolve(import.meta.dirname, '..'), encoding: 'utf8' }).trim(), harnessSha256: digest(readFileSync(import.meta.filename)) };
   report.agentHost = state === 'agent' ? daemonHostedManager ? 'daemon' : 'standalone' : undefined;
   const omit = exclusion({ layout, method, state });
@@ -463,7 +488,7 @@ export async function matrixCell(options) {
   env.PATH = [dirname(launcher), join(prefix, process.platform === 'win32' ? '' : 'bin'), join(home, '.local/bin'), env.PATH].join(delimiter);
   const [npm, npmPrefix] = npmCommand();
   let bootstrapEnvironment;
-  let uncertain = false, installedService = false, stackStarted = false, plan, receipt, holderPromise, releaseHolder, overlay, restoreRegistry, launchdObserver, offInventory, killControl, finalDaemon, container, compositionCleanup;
+  let uncertain = false, installedService = false, stackStarted = false, plan, receipt, holderPromise, releaseHolder, overlay, restoreRegistry, launchdObserver, offInventory, killControl, finalDaemon, container, compositionCleanup, compositionCleanupReturned = false;
   let removeClaudeFixture;
   const transcript = [];
   async function captureServiceEvidence(stage) {
@@ -611,6 +636,13 @@ export async function matrixCell(options) {
     const sourceInstall = ok(layout === 'installer' ? await installer(report.source) : await npmCall(nextHopMode === 'candidate' ? 'install exact candidate source' : 'install published source', ['install', '-g', '--prefix', prefix, `cotal-ai@${report.source}`, '--no-audit', '--no-fund']), 'source install');
     assert.equal(json(join(pkg, 'package.json')).version, report.source, 'source installed version');
     report.sourceManifestSha256 = digest(readFileSync(join(pkg, 'package.json')));
+    // A native service keeps only PATH from this run, so it reads telemetry.json rather than DO_NOT_TRACK and would
+    // report every version it updates to. Save the opt-out in that file before anything can start a service.
+    // `telemetry off` saves nothing while the environment already opts out, so this one call runs without it.
+    const { DO_NOT_TRACK: _dnt, COTAL_TELEMETRY: _level, ...trackingEnv } = bootstrapEnvironment ?? env;
+    const optOut = await call('save telemetry opt-out', ...(layout === 'installer' ? [launcher, ['telemetry', 'off', '--json']] : [process.execPath, [cli, 'telemetry', 'off', '--json']]), undefined, { cwd: project, env: trackingEnv });
+    const saved = JSON.parse(ok(optOut, 'telemetry opt-out').stdout).result;
+    assert(saved.level === 'off' && saved.source === 'file', 'telemetry opt-out must be saved in the settings file');
     if (process.platform === 'win32') {
       const core = pathToFileURL(join(pkg, 'node_modules/@cotal-ai/core/dist/index.js')).href;
       const prepare = `const {mkSecretDir}=await import(${JSON.stringify(core)});for(const dir of ${JSON.stringify([root, ...(home.startsWith(root) ? [home] : []), project])})mkSecretDir(dir);`;
@@ -642,6 +674,8 @@ export async function matrixCell(options) {
       assert.equal(typeof options.prepare, 'function', 'composition prepare must be an in-process callback, never a CLI string');
       compositionCleanup = await options.prepare({ env, project, pkg, root, config, cotalHome, prefix, call, cotal, daemon, check, report, output, cli, options });
       assert(compositionCleanup === undefined || typeof compositionCleanup === 'function', 'composition prepare returns an optional owned cleanup callback');
+    } else if (projectTrustMigration) {
+      compositionCleanup = await prepareProjectTrustMigration({ env, project, pkg, root, config, cotalHome, prefix, call, cotal, daemon, check, report, output, cli, launcher, options, adoptCleanup: cleanup => { compositionCleanup = cleanup; } });
     }
     if (containerManager) {
       assert(report.participant?.remote === true && report.participant?.localManagerStarted === false, 'container Manager regression requires a selected remote-user participant composition, not a local host control');
@@ -986,6 +1020,9 @@ export async function matrixCell(options) {
           if (followOnAction === 'self') {
             update = await cotal('candidate follow-on self update under test', ['update', '--self']);
           } else if (followOnAction === 'npm') {
+            for (const space of ['manual-npm-gate-offline', 'manual-npm-gate-online']) {
+              ok(await cotal(`prepare ${space}`, ['space', 'create', space, '--root', join(root, space)]), 'prepare launch gate probe');
+            }
             npmInstall = ok(await npmCall('manual npm install follow-on target', ['install', '-g', '--prefix', prefix, `cotal-ai@${report.target}`, '--no-audit', '--no-fund']), 'manual npm follow-on install');
             const bareVersion = await cotal('bare manual npm CLI version observation', ['--version']);
             const bareRoute = inspectInstalledUpdateRoute(pkg, process.platform);
@@ -1013,23 +1050,8 @@ export async function matrixCell(options) {
               if (entry.version === report.target) return true;
               return entry.version === report.candidateNext.targetVersion && remedyPresent;
             });
-            env.npm_config_registry = 'http://127.0.0.1:1';
-            const restoreBrokenRegistry = configureCandidateRegistry(home, 'http://127.0.0.1:1');
-            let launchGateRefusal;
-            try {
-              launchGateRefusal = await cotal('bare manual npm launch gate refusal when registry unreachable', ['space', 'forget', 'manual-npm-gate-probe']);
-            } finally {
-              restoreBrokenRegistry();
-              env.npm_config_registry = overlay.url;
-            }
-            const refusalObservation = await observeExtensions('refused manual npm extension root');
-            const refusalExtensions = refusalObservation.extensions;
-            const refusalInstalledExtensions = refusalExtensions.map(entry => {
-              const path = join(refusalObservation.root, 'node_modules', entry.pkg);
-              const metadata = existsSync(join(path, 'package.json')) ? json(join(path, 'package.json')) : undefined;
-              return { pkg: entry.pkg, version: metadata?.version };
-            });
-            const launchGateReconcile = await cotal('bare manual npm launch gate reconciles official extensions', ['space', 'forget', 'manual-npm-gate-probe']);
+            const launchGateOffline = await manualNpmOfflineLaunch(cotal, observeExtensions, env, home, 'manual-npm-gate-offline');
+            const launchGateReconcile = await cotal('bare manual npm launch gate reconciles official extensions', ['space', 'forget', 'manual-npm-gate-online']);
             const launchGateVersion = await cotal('bare manual npm version after launch gate', ['--version']);
             const launchGateRuntimes = await cotal('bare manual npm runtimes after launch gate', ['runtimes', '--json']);
             const launchGateTmuxRow = launchGateRuntimes.exit === 0 ? JSON.parse(launchGateRuntimes.stdout).result?.items?.find(row => row.name === 'tmux') : undefined;
@@ -1093,8 +1115,8 @@ export async function matrixCell(options) {
               noRecoveryRecord: bareRecovery === null,
               extensionsAtTargetOrNamedWithRemedy: bareExtensionsAccounted,
               staleTmuxRefusedWithRemedyBeforeReconcile: [0, 4].includes(bareRuntimes.exit) && typeof bareTmuxRow?.error === 'string' && bareTmuxRow.error.includes(`@cotal-ai/tmux is ${report.candidateNext.targetVersion} and this cotal is ${report.target} - run \`cotal update --self\` to reconcile this installation`),
-              launchGateRefusesWhenUnreachableWithRemedy: launchGateRefusal.exit === 2 && /run `cotal update --self` to reconcile this installation/.test(launchGateRefusal.stdout + launchGateRefusal.stderr) && refusalExtensions.some(entry => entry.pkg === '@cotal-ai/tmux' && entry.version === report.candidateNext.targetVersion) && refusalInstalledExtensions.some(entry => entry.pkg === '@cotal-ai/tmux' && entry.version === report.candidateNext.targetVersion),
-              launchGateReconcilesOfficialExtensionsAndLoadsTmux: launchGateVersion.exit === 0 && cliReportsVersion(launchGateVersion.stdout, report.target) && !/Reconciliation pending/.test(launchGateVersion.stdout) && launchGateTmuxRow?.state === 'installed' && launchGateTmuxRow?.package === '@cotal-ai/tmux' && launchGateTmuxRow?.error === null && launchGateExtensions.length >= 8 && launchGateExtensions.every(entry => entry.version === report.target && launchGateInstalledExtensions.find(row => row.pkg === entry.pkg)?.version === report.target),
+              launchGateContinuesWhenUnreachableWithRemedy: manualNpmOfflineLaunchPassed(launchGateOffline, report.candidateNext.targetVersion, report.target),
+              launchGateReconcilesOfficialExtensionsAndLoadsTmux: launchGateReconcile.exit === 0 && launchGateVersion.exit === 0 && cliReportsVersion(launchGateVersion.stdout, report.target) && !/Reconciliation pending/.test(launchGateVersion.stdout) && launchGateTmuxRow?.state === 'installed' && launchGateTmuxRow?.package === '@cotal-ai/tmux' && launchGateTmuxRow?.error === null && launchGateExtensions.length >= 8 && launchGateExtensions.every(entry => entry.version === report.target && launchGateInstalledExtensions.find(row => row.pkg === entry.pkg)?.version === report.target),
               scheduledCheckReconcilesPendingExtensionsAndLoadsTmux: /Reconciliation pending: Run `cotal update` to reconcile this home's extensions\./.test(pendingBeforeScheduled.stdout) && scheduledAttempt?.version === report.target && scheduledAttempt?.result === `updated to ${report.target}` && scheduledVersion.exit === 0 && cliReportsVersion(scheduledVersion.stdout, report.target) && !/Reconciliation pending/.test(scheduledVersion.stdout) && scheduledTmuxRow?.state === 'installed' && scheduledTmuxRow?.package === '@cotal-ai/tmux' && scheduledTmuxRow?.error === null && scheduledExtensions.length >= 8 && scheduledExtensions.every(entry => entry.version === report.target && scheduledInstalledExtensions.find(row => row.pkg === entry.pkg)?.version === report.target),
             };
             const bareBytes = Buffer.from(JSON.stringify({
@@ -1105,14 +1127,14 @@ export async function matrixCell(options) {
               recovery: bareRecovery,
               extensions: bareExtensions,
               installedExtensions: bareInstalledExtensions,
-              launchGateRefusal: { command: launchGateRefusal, extensions: refusalExtensions, installedExtensions: refusalInstalledExtensions },
+              launchGateOffline,
               launchGateReconcile: { command: launchGateReconcile, version: launchGateVersion, runtimes: launchGateRuntimes, extensions: launchGateExtensions, installedExtensions: launchGateInstalledExtensions },
               scheduledReconcile: { pendingBefore: pendingBeforeScheduled, attempt: scheduledAttempt, version: scheduledVersion, runtimes: scheduledRuntimes, daemonStatus: scheduledDaemonStatus, extensions: scheduledExtensions, installedExtensions: scheduledInstalledExtensions },
               checks: bareChecks,
             }));
             const bareCommands = { artifact: `${id}-bare-manual-npm.txt`, bytes: bareBytes.length, sha256: digest(bareBytes) };
             writeFileSync(join(output, bareCommands.artifact), bareBytes, { flag: 'wx', mode: 0o600 });
-            bareNpmObservation = { passed: Object.values(bareChecks).every(Boolean), selectedCliVersion: bareRoute.selectedCliVersion, packageManagerRecordVersion: bareRoute.packageManagerRecordVersion, updateRoute: bareRoute.updateRoute, daemonVersion: bareDaemon?.version, recovery: bareRecovery, extensions: bareExtensions, installedExtensions: bareInstalledExtensions, remedyPresent, versionCommand: bareVersion, daemonStatusCommand: bareDaemonStatus, runtimesCommand: bareRuntimes, launchGateRefusal: { command: launchGateRefusal, extensions: refusalExtensions, installedExtensions: refusalInstalledExtensions }, launchGateReconcile: { command: launchGateReconcile, version: launchGateVersion, runtimes: launchGateRuntimes, extensions: launchGateExtensions, installedExtensions: launchGateInstalledExtensions }, scheduledReconcile: { pendingBefore: pendingBeforeScheduled, attempt: scheduledAttempt, version: scheduledVersion, runtimes: scheduledRuntimes, daemonStatus: scheduledDaemonStatus, extensions: scheduledExtensions, installedExtensions: scheduledInstalledExtensions }, checks: bareChecks, commands: bareCommands };
+            bareNpmObservation = { passed: Object.values(bareChecks).every(Boolean), selectedCliVersion: bareRoute.selectedCliVersion, packageManagerRecordVersion: bareRoute.packageManagerRecordVersion, updateRoute: bareRoute.updateRoute, daemonVersion: bareDaemon?.version, recovery: bareRecovery, extensions: bareExtensions, installedExtensions: bareInstalledExtensions, remedyPresent, versionCommand: bareVersion, daemonStatusCommand: bareDaemonStatus, runtimesCommand: bareRuntimes, launchGateOffline, launchGateReconcile: { command: launchGateReconcile, version: launchGateVersion, runtimes: launchGateRuntimes, extensions: launchGateExtensions, installedExtensions: launchGateInstalledExtensions }, scheduledReconcile: { pendingBefore: pendingBeforeScheduled, attempt: scheduledAttempt, version: scheduledVersion, runtimes: scheduledRuntimes, daemonStatus: scheduledDaemonStatus, extensions: scheduledExtensions, installedExtensions: scheduledInstalledExtensions }, checks: bareChecks, commands: bareCommands };
             check('bare manual npm install reaches target in-place and names any pending extension reconciliation', bareNpmObservation.passed, bareNpmObservation);
             update = await cotal('reconcile manual npm follow-on target', ['update', '--self']);
           } else {
@@ -1464,7 +1486,11 @@ export async function matrixCell(options) {
       report.nextHop.passed = report.nextHop.passed === true && report.assertions.every(row => row.passed);
     }
     if (compositionCleanup && !daemonHostedManager) {
-      try { await compositionCleanup(); report.compositionCleanup = 'owned composition stopped before reporting'; }
+      try {
+        await compositionCleanup();
+        compositionCleanupReturned = true;
+        report.compositionCleanup = 'owned composition stopped before reporting';
+      }
       catch (error) { uncertain = true; report.cleanupFailure = error.message; report.result = 'failed'; }
     }
     if (container) {
@@ -1542,6 +1568,7 @@ export async function matrixCell(options) {
     if (compositionCleanup && daemonHostedManager) {
       try {
         await compositionCleanup();
+        compositionCleanupReturned = true;
         report.compositionCleanup = report.managerHost?.stop?.exit === 0
           ? 'owned composition stopped after confirmed hosted Manager removal'
           : 'owned composition stopped; hosted Manager removal not confirmed';
@@ -1557,7 +1584,14 @@ export async function matrixCell(options) {
       catch (error) { report.cleanupFailure = error.message; report.result = 'failed'; }
     }
     if (overlay) report.registryRequests = await overlay.close();
-    report.cleanupSafety = { required: true, uncertain, ownedStackExit: report.ownedStackCleanup?.exit, hostedAgentStopExit: report.managerHost?.stop?.exit, nativeUninstallExit: report.nativeUninstall?.exit, container: report.foreignContainerCleanup, passed: !uncertain && !report.cleanupFailure && (!installedService || report.cleanup === 'receipt-guarded native removal confirmed') && (!stackStarted || report.ownedStackCleanup?.exit === 0) && (!container || report.foreignStackEnd?.passed === true) && (!daemonHostedManager || report.managerHost?.stop?.exit === 0) };
+    const compositionStopped = compositionCleanupConfirmed({ compositionCleanup, returned: compositionCleanupReturned });
+    const cleanupPassed = !uncertain && !report.cleanupFailure
+      && (!installedService || report.cleanup === 'receipt-guarded native removal confirmed')
+      && (!stackStarted || report.ownedStackCleanup?.exit === 0)
+      && (!container || report.foreignStackEnd?.passed === true)
+      && (!daemonHostedManager || report.managerHost?.stop?.exit === 0)
+      && compositionStopped;
+    report.cleanupSafety = { required: true, uncertain, ownedStackExit: report.ownedStackCleanup?.exit, hostedAgentStopExit: report.managerHost?.stop?.exit, nativeUninstallExit: report.nativeUninstall?.exit, container: report.foreignContainerCleanup, compositionCleanup: report.compositionCleanup ?? null, passed: cleanupPassed };
     if (!report.cleanupSafety.passed) { report.result = 'failed'; report.cleanupFailure ??= 'cleanup safety not established; retained for disposable runner teardown'; }
     if (!report.refusal && report.result === 'failed') report.refusal = report.cleanupFailure;
     if (options['expect-recovery-refusal'] === 'true') report.expectedRefusal = { kind: 'paused-snapshot reconciliation', passed: expectedRecoveryRefusal(report) };
@@ -1570,6 +1604,12 @@ export async function matrixCell(options) {
     if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, `| Cell | Target | Result | Exact refusal |\n|---|---|---|---|\n| ${id} | ${report.target ?? 'unresolved'} | ${report.result} | ${(report.refusal ?? '').replaceAll('|', '\\|').replaceAll('\n', '<br>')} |\n`, { flag: 'a' });
   }
   return report;
+}
+
+/** Cleanup passed when there was no owned composition, or its callback returned without throwing.
+ *  The sentence a cell writes afterwards is a report, not the fact. */
+export function compositionCleanupConfirmed({ compositionCleanup, returned }) {
+  return !compositionCleanup || returned === true;
 }
 
 export function bootstrapVersion(latest, direction) {

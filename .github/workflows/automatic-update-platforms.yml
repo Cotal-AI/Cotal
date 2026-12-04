@@ -28,7 +28,13 @@ on:
       - .github/workflows/automatic-update-platforms.yml
       - scripts/automatic-update-platform-baseline.mjs
       - docs/upgrade-matrix.md
-# No workflow-level queue: every immutable PR head and publication must finish.
+# A new push to a pull request supersedes the matrix of the head it replaces: that head can no
+# longer merge, and its 78 jobs only delay the head that can. Every other event (a publication, a
+# manual candidate, this workflow's own test branch) gets a group of its own, so nothing cancels it
+# and nothing makes it wait.
+concurrency:
+  group: upgrade-matrix-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
   actions: read
@@ -277,7 +283,7 @@ jobs:
           const manifest = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/release-candidate/manifest.json'));
           assert.equal(manifest.source, process.env.SOURCE_SHA);
           assert(manifest.packages.every(pkg => pkg.version === process.env.TARGET_VERSION));
-          assert.equal(manifest.packages.length, 25);
+          assert.equal(manifest.packages.length, JSON.parse(readFileSync(process.env.GITHUB_WORKSPACE + '/product/.changeset/config.json')).fixed.flat().length);
           NODE
       - name: Fetch exact published A package closure without rebuilding
         if: needs.select.outputs.phase == 'published'
@@ -372,7 +378,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 47
+      max-parallel: 53
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -426,7 +432,9 @@ jobs:
           assert.equal(manifest.source, process.env.SOURCE_SHA);
           assert.equal(bootstrap.source, manifest.source);
           assert.equal(bootstrap.version, process.env.TARGET_VERSION);
-          assert.equal(manifest.packages.length, 25);
+          const names = closure => closure.packages.map(pkg => pkg.name).sort();
+          const fixedPackages = JSON.parse(readFileSync(process.env.GITHUB_WORKSPACE + '/.changeset/config.json')).fixed.flat().sort();
+          assert.deepEqual(names(manifest), fixedPackages);
           assert(manifest.packages.every(pkg => pkg.version === process.env.TARGET_VERSION));
           mkdirSync(process.env.RUNNER_TEMP + '/upgrade-evidence', { recursive: true });
           writeFileSync(process.env.RUNNER_TEMP + '/upgrade-evidence/candidate-origin.json', JSON.stringify({ source: manifest.source, artifact: process.env.CANDIDATE_ARTIFACT, digest: process.env.CANDIDATE_DIGEST }));
@@ -436,7 +444,7 @@ jobs:
             const next = JSON.parse(readFileSync(nextRoot + 'manifest.json'));
             const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex');
             assert.equal(next.source, manifest.source);
-            assert.equal(next.packages.length, 25);
+            assert.deepEqual(names(next), fixedPackages);
             const expectedNextVersion = cell.followOnAction ? cell.targetVersion : (cell.finalTargetVersion ?? cell.targetVersion);
             assert(next.packages.every(pkg => pkg.version === expectedNextVersion));
             writeFileSync(process.env.RUNNER_TEMP + '/upgrade-evidence/candidate-source-manifest.json', readFileSync(root + 'manifest.json'), { flag: 'wx', mode: 0o600 });
@@ -446,7 +454,7 @@ jobs:
               const followOnRoot = process.env.RUNNER_TEMP + '/release-follow-on/';
               const followOn = JSON.parse(readFileSync(followOnRoot + 'manifest.json'));
               assert.equal(followOn.source, manifest.source);
-              assert.equal(followOn.packages.length, 25);
+              assert.deepEqual(names(followOn), fixedPackages);
               assert(followOn.packages.every(pkg => pkg.version === cell.finalTargetVersion));
               writeFileSync(process.env.RUNNER_TEMP + '/upgrade-evidence/candidate-follow-on-manifest.json', readFileSync(followOnRoot + 'manifest.json'), { flag: 'wx', mode: 0o600 });
               Object.assign(originReceipt, { followOnArtifact: process.env.FOLLOW_ON_ARTIFACT, followOnDigest: process.env.FOLLOW_ON_DIGEST, followOnManifestSha256: hash(followOnRoot + 'manifest.json') });
@@ -542,7 +550,7 @@ jobs:
           } else {
           const states = { fresh: 'fresh', configured: 'configured', 'stale-self': 'stale-extensions', 'configured-rerun': 'configured', 'daemon-scheduler': 'daemon', 'daemon-self': 'daemon', 'candidate-next-daemon-self': 'daemon', 'candidate-next-stopped-daemon-self': 'daemon', 'candidate-next-disabled-daemon-self': 'daemon', 'candidate-next-stopped-desktop-self': 'daemon', 'candidate-next-second-self': 'daemon', 'candidate-next-manual-npm': 'daemon', 'candidate-next-installer-rerun': 'daemon', 'source-0.164.10-daemon-self-chain': 'daemon', 'agent-stop-consent': 'agent', 'standalone-stop-consent': 'agent', 'foreign-config-recovery': 'recovery', 'candidate-next-foreign-config-recovery': 'recovery', 'container-manager': 'configured' };
           const method = cell.scenario === 'configured-rerun' ? 'installer' : cell.scenario === 'daemon-scheduler' ? 'scheduler' : 'self';
-          if (cell.scenario === 'interrupted-snapshot-copy') states[cell.scenario] = 'configured';
+          if (['interrupted-snapshot-copy', 'project-trust-migration', 'project-trust-migration-0.182.1'].includes(cell.scenario)) states[cell.scenario] = 'configured';
           const args = ['scripts/automatic-update-platform-baseline.mjs', '--source', cell.sourceVersion, '--layout', cell.channel, '--state', (cell.deadUpdater || cell.otherHomeAuth ? 'daemon' : states[cell.scenario]), '--method', method, '--expected-target', cell.targetVersion, '--output', directory];
           const paired = cell.scenario === 'candidate-next-daemon-self' || cell.scenario === 'candidate-next-stopped-daemon-self' || cell.scenario === 'candidate-next-disabled-daemon-self' || cell.scenario === 'candidate-next-stopped-desktop-self' || cell.scenario === 'candidate-next-foreign-config-recovery' || Boolean(cell.followOnAction) || cell.chain === true || cell.deadUpdater === true || cell.otherHomeAuth === true;
           const candidate = process.env.RUNNER_TEMP + '/release-candidate';
@@ -566,6 +574,7 @@ jobs:
           if (['foreign-config-recovery', 'candidate-next-foreign-config-recovery'].includes(cell.scenario)) args.push('--foreign-config-snapshot', 'true');
           if (cell.scenario === 'container-manager') args.push('--container-manager', 'true');
           if (cell.scenario === 'interrupted-snapshot-copy') args.push('--interrupt-snapshot-copy', 'true');
+          if (['project-trust-migration', 'project-trust-migration-0.182.1'].includes(cell.scenario)) args.push('--project-trust-migration', 'true');
           if (cell.platform === 'darwin' && method === 'scheduler') {
             args.push('--launchd-proof', 'transition');
             if (process.env.PHASE === 'published') args.push('--published-launchd', 'true');
@@ -775,7 +784,7 @@ jobs:
               const states = { fresh: 'fresh', configured: 'configured', 'stale-self': 'stale-extensions', 'configured-rerun': 'configured', 'daemon-scheduler': 'daemon', 'daemon-self': 'daemon', 'candidate-next-daemon-self': 'daemon', 'candidate-next-stopped-daemon-self': 'daemon', 'candidate-next-disabled-daemon-self': 'daemon', 'candidate-next-stopped-desktop-self': 'daemon', 'candidate-next-second-self': 'daemon', 'candidate-next-manual-npm': 'daemon', 'candidate-next-installer-rerun': 'daemon', 'source-0.164.10-daemon-self-chain': 'daemon', 'agent-stop-consent': 'agent', 'standalone-stop-consent': 'agent', 'foreign-config-recovery': 'recovery', 'candidate-next-foreign-config-recovery': 'recovery', 'container-manager': 'configured' };
               const method = cell.scenario === 'configured-rerun' ? 'installer' : cell.scenario === 'daemon-scheduler' ? 'scheduler' : 'self';
               assert.equal(report.layout, cell.channel);
-              if (cell.scenario === 'interrupted-snapshot-copy') states[cell.scenario] = 'configured';
+              if (['interrupted-snapshot-copy', 'project-trust-migration', 'project-trust-migration-0.182.1'].includes(cell.scenario)) states[cell.scenario] = 'configured';
               assert.equal(report.state, (cell.deadUpdater || cell.otherHomeAuth ? 'daemon' : states[cell.scenario]));
               assert.equal(report.method, method);
               const next = cell.scenario === 'candidate-next-daemon-self' || cell.scenario === 'candidate-next-stopped-daemon-self' || cell.scenario === 'candidate-next-disabled-daemon-self' || cell.scenario === 'candidate-next-stopped-desktop-self' || cell.scenario === 'candidate-next-foreign-config-recovery' || Boolean(cell.followOnAction) || cell.deadUpdater === true || cell.otherHomeAuth === true;
@@ -784,7 +793,7 @@ jobs:
               assert.equal(report.source, cell.sourceVersion);
               assert.equal(report.sourceRequested, cell.sourceVersion);
               assert.equal(report.target, cell.finalTargetVersion ?? cell.targetVersion);
-              if (!paired) {
+              if (!paired && !cell.pinnedTrustSource) {
                 assert.equal(cell.sourceVersion, plan.sourceVersion);
                 assert.equal(cell.targetVersion, plan.targetVersion);
               }
@@ -845,9 +854,9 @@ jobs:
                   assert.equal(digest(bytes), origin[side + 'ManifestSha256'], 'archived manifest differs from origin receipt');
                   assert.equal(digest(bytes), report.candidateNext?.[side + 'ManifestSha256'], 'archived manifest differs from reported pair');
                   assert.equal(manifest.source, plan.sourceSHA);
-                  assert.equal(manifest.packages.length, 25);
+                  assert.equal(manifest.packages.length, expectedPackages.length);
                   assert.deepEqual(manifest.packages.map(pkg => pkg.name).sort(), expectedPackages);
-                  assert.equal(new Set(manifest.packages.map(pkg => pkg.archive)).size, 25);
+                  assert.equal(new Set(manifest.packages.map(pkg => pkg.archive)).size, expectedPackages.length);
                   for (const pkg of manifest.packages) {
                     assert.equal(pkg.version, version);
                     assert.match(pkg.sha256, /^[a-f0-9]{64}$/);
@@ -866,9 +875,13 @@ jobs:
               const otherHomeAssertions = cell.otherHomeAuth
                 ? (await import('./scripts/other-home-auth-evidence.mjs')).verifyOtherHomeAuthEvidence({ report, cell })
                 : undefined;
+              const projectTrustAssertions = ['project-trust-migration', 'project-trust-migration-0.182.1'].includes(cell.scenario)
+                ? (await import('./scripts/project-trust-upgrade.mjs')).verifyProjectTrustEvidence({ report, cell, output: directory })
+                : undefined;
               const assertions = {
                 ...otherHomeAssertions,
                 ...deadUpdaterEvidence?.assertions,
+                'project-trust-migrated': projectTrustAssertions?.['project-trust-migrated'] === true && ok('existing project trust migrates and untrusted projects still refuse'),
                 'candidate-source-identity': pairedEvidence?.sourceIdentity === true,
                 'candidate-next-target': report.candidateNext?.targetVersion === (cell.followOnAction ? cell.targetVersion : finalTarget),
                 'next-hop-success': pairedEvidence?.nextHopSuccess === true,

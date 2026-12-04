@@ -1,24 +1,25 @@
 ---
 title: "Install Cotal"
-description: "Install the cotal command with the shell installer or npm."
+description: "Install the cotal command or install the Linux desktop packages."
 kind: Start here
 audience: "first-time users"
 ---
 
 import { Card, Cards } from 'fumadocs-ui/components/card';
 
-Install the `cotal` command on your machine, then use the Quickstart to create your first space.
+Install the `cotal` command on your machine. Then [connect it to Cotal Cloud](headless-cli.mdx) or [start a self-hosted mesh](self-hosted-mesh.mdx).
 Choose the shell installer on macOS or Linux, or use npm if you already have Node.js.
+For the `.deb` and `.rpm` desktop packages, see [Install the desktop app on Linux](#install-the-desktop-app-on-linux).
 
 ## Use the shell installer
 
 The installer supports x64 and arm64 machines.
-On Linux, use a glibc distribution such as Debian, Ubuntu, Fedora, or Arch.
+On Linux, use a glibc distribution such as Debian, Ubuntu, Fedora, RHEL, AlmaLinux, Rocky Linux, or Arch.
 Alpine and other musl distributions are not supported.
 
 If the installer needs to download Node.js, it requires `curl` or `wget`, `tar` with gzip support,
 `mktemp`, and a SHA-256 tool (`sha256sum`, `shasum`, or `openssl`).
-Minimal cloud images may omit `tar`. On Rocky Linux 9, install it before running the installer:
+Minimal cloud images may omit `tar`. On RHEL, AlmaLinux, or Rocky Linux 9, install it before running the installer:
 
 ```bash
 sudo dnf install tar
@@ -74,14 +75,17 @@ It does not run startup files to check their effect. If it finds matching lines 
 a startup file, it prints the export command to use if your shell cannot find `cotal`.
 The installer's files are not writable by other users.
 
+On macOS, if the Cotal app is installed, the shell installer uses the command bundled with the app.
+If you installed the shell command first, opening the app points the installer’s launcher at the app and keeps the original launcher beside it.
+If the background service still runs from the shell installation, the launcher stays where it is.
+
 To install and open guided setup in one command instead, omit `--no-setup`:
 
 ```bash
 curl -fsSL https://get.cotal.ai | sh
 ```
 
-For the manual Quickstart, choose not to start a session at the end of setup.
-The Quickstart starts the prepared space separately.
+To start the stack yourself, choose not to start a session at the end of setup. Follow [Start the mesh](self-hosted-mesh.mdx#start-the-mesh) to bring up the prepared space.
 
 ## Install with npm
 
@@ -124,7 +128,7 @@ If you put your own `nats-server` on PATH, Cotal uses it when its folder is not 
 Otherwise it uses the bundled binary. `cotal up` refuses a selected broker older than 2.12 and names its path and version.
 `cotal status --verbose` shows which binary Cotal will run in the `NATS` row of the `Machine` section.
 An older deployment with a file-backed presence bucket needs 2.14.5 or newer to avoid a known write failure.
-See [Run a mesh](run-a-mesh.mdx#the-stack) before reusing an existing broker.
+See [Diagnose an unresponsive agent](operate-and-upgrade.mdx#diagnose-an-unresponsive-agent) before reusing an existing broker.
 
 The CLI sends usage telemetry by default. Run `cotal telemetry off` to disable it (`cotal.cmd telemetry off` on Windows).
 [Telemetry](telemetry.mdx) lists the fields and other opt-outs.
@@ -155,6 +159,10 @@ npm.cmd install -g --prefix . cotal-ai
 Add that folder to your user PATH before the old prefix, then [check the installation](#check-the-installation).
 Use the same prefix for later manual npm installs and removals of this copy.
 
+If you have the Cotal app, it already supplies `cotal` and updates it with the app. A global npm install refuses to add a second copy.
+If you installed with npm first, opening the app points npm’s launchers at the app and keeps the original launchers beside them.
+If the background service still runs from the npm installation, the launchers stay where they are.
+
 ### Switch from a shell installation
 
 To upgrade the shell-installed copy, run `cotal update --self` using its launcher.
@@ -164,6 +172,62 @@ Do not use `npm --force` to overwrite it.
 Keep the shell installation and its files if your user daemon still uses them. Changing PATH
 picks the npm CLI for new shell commands without moving the daemon or deleting any spaces.
 Use the original launcher's absolute path to manage its installation and daemon.
+
+## Install the desktop app on Linux
+
+GitHub releases publish x64 Linux desktop packages as `.deb` (`Cotal_<version>_amd64.deb`) and `.rpm` (`Cotal-<version>-1.x86_64.rpm`).
+Both packages require WebKitGTK 4.1 (`libwebkit2gtk-4.1.so.0`) and the Ayatana AppIndicator tray library (`libayatana-appindicator3.so.1`).
+
+Tested on (`<dir>` is the folder holding the downloaded package):
+
+- **Ubuntu 24.04 (`.deb`):**
+
+  ```bash
+  sudo apt-get install <dir>/Cotal_<version>_amd64.deb
+  ```
+
+- **Fedora 45 (`.rpm`):**
+
+  ```bash
+  sudo dnf install <dir>/Cotal-<version>-1.x86_64.rpm
+  ```
+
+- **openSUSE Tumbleweed (`.rpm`):** The published `.rpm` is unsigned, so pass `--allow-unsigned-rpm`:
+
+  ```bash
+  sudo zypper install --allow-unsigned-rpm <dir>/Cotal-<version>-1.x86_64.rpm
+  ```
+
+- **CentOS Stream 10 (`.rpm`):** Enable EPEL and CRB as root before installing the `.rpm`:
+
+  ```bash
+  dnf install dnf-plugins-core epel-release && dnf config-manager --set-enabled crb
+  ```
+
+  Then install the `.rpm`:
+
+  ```bash
+  sudo dnf install <dir>/Cotal-<version>-1.x86_64.rpm
+  ```
+
+Enterprise Linux 10 needs EPEL and CRB (CodeReady Builder on RHEL) for WebKitGTK 4.1 and the tray library. Without both enabled, `dnf` refuses the `.rpm` with `nothing provides libayatana-appindicator3.so.1()(64bit)` and `nothing provides libwebkit2gtk-4.1.so.0()(64bit)`.
+
+### Enterprise Linux 9
+
+RHEL 9, AlmaLinux 9, and Rocky Linux 9 ship WebKitGTK 4.0 (`webkit2gtk3`), and EPEL 9 does not add WebKitGTK 4.1.
+The desktop `.rpm` cannot be installed on version 9 (`dnf` fails with `nothing provides libwebkit2gtk-4.1.so.0()(64bit)` even with EPEL and CRB enabled).
+
+On RHEL, AlmaLinux, or Rocky Linux 9, use the [command-line install](#use-the-shell-installer) instead.
+The shell installer installs `cotal-ai` with its own Node 24 runtime, and the background service runs without the desktop window (tested on AlmaLinux 9.9):
+
+```bash
+sudo dnf install tar
+curl -fsSL https://get.cotal.ai | sh -s -- --no-setup
+cotal daemon install
+cotal daemon status
+```
+
+Open a new shell first if `~/.local/bin` was just added to `PATH`. `cotal daemon status` reports `ready` once the service is running.
 
 ## Check the installation
 
@@ -219,6 +283,7 @@ In PowerShell or Command Prompt, use `cotal.cmd` in place of `cotal` in the foll
 Run `cotal daemon status` to check the machine daemon. A daemon that is not running can still have an installed service.
 If you installed the machine daemon, run `cotal daemon uninstall` from the installation that owns it before removing any CLI files.
 In a script, use `cotal daemon uninstall --yes`. If you installed with `--daemon-home`, pass the same option and directory to both daemon commands.
+If the daemon endpoint is busy, uninstall cannot confirm shutdown. Check the status for the same daemon home and retry from the owning installation if the service is still installed.
 If the daemon uninstall fails, resolve the error before continuing.
 
 For an npm installation on macOS or Linux, remove the package and any generation store created by `cotal update --self`:
@@ -244,7 +309,17 @@ For a shell installation with the default locations, remove `~/.local/bin/cotal`
 If you selected custom install locations, remove those locations instead.
 Delete each `# cotal` block the installer added to your shell startup files.
 
-Removal leaves your project files, the [operator configuration directory](config.mdx#configuration-files), and systemd linger in place.
+For a Windows desktop installation made with the `.exe` setup program, open a terminal in
+the installation folder and run `.\uninstall.exe`. For a silent uninstall, run `.\uninstall.exe /S`.
+A silent uninstall keeps the recorded installation folder in `HKEY_CURRENT_USER\Software\Cotal\Cotal`.
+Setup uses that record to reinstall to the same folder unless you choose another one.
+If you want setup to forget that location, run this in PowerShell or Command Prompt after uninstalling:
+
+```powershell
+reg.exe delete "HKCU\Software\Cotal\Cotal" /f
+```
+
+Removal leaves your project files, the [operator configuration directory](config-reference.mdx#configuration-files), and systemd linger in place.
 The configuration directory holds settings, installed extensions, and the built-in connector seed store.
 The directory is `$XDG_CONFIG_HOME/cotal` when `XDG_CONFIG_HOME` is non-empty. Otherwise it is `%APPDATA%\Cotal` on Windows when `APPDATA` is set, or `~/.config/cotal`.
 For complete removal, back up any settings you want to keep, then delete that directory only if no other Cotal installation or running Cotal process uses it.
@@ -259,11 +334,11 @@ This removes the systemd service only. See [Daemon commands](cli-processes.mdx#d
 ## Next steps
 
 <Cards>
-<Card title="Quickstart" href="getting-started.mdx">
-Start a local space and launch an agent.
+<Card title="Headless CLI" href="headless-cli.mdx">
+Connect this computer to Cotal Cloud from the command line.
 </Card>
 
-<Card title="Configure a space" href="setup.mdx">
-Prepare a space with guided setup or command-line flags.
+<Card title="Run your own mesh" href="self-hosted-mesh.mdx">
+Prepare and start a local space without a Cloud account.
 </Card>
 </Cards>

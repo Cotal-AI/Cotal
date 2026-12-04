@@ -36,6 +36,7 @@ interface Options {
   abort?: (turnId: string) => Stub
   messages?: SessionMessage[] | (() => SessionMessage[])
   stop?: (taskId: string) => Stub
+  nativeBinding?: string
   readerFails?: boolean
   drop?: string
   usage?: { context: { tokens?: number; window: number }; cost?: { usd: number } }
@@ -49,11 +50,13 @@ function seat(on: On, options: Options = {}) {
   const answers = new Map<string, (frame: Frame) => void>()
   let wake = () => {}
   mock.env(on, options.env ?? { COTAL_NAME: 'seat-a' })
-  on('fs.read', () => ({ deny: 'this test has no CLI record' }))
+  on('fs.read', () => options.nativeBinding ? { value: JSON.stringify({ argv: ['node'] }) } : { deny: 'this test has no CLI record' })
+  on('session.id', () => ({ value: 'sdk-session' }))
   on('ui.log', () => ({ value: undefined }))
   on('session.start', () => ({ cwd: '/work' }))
   on('session.version', () => ({ value: { version: '2.1.330' } }))
   on('process.spawn', async function* ($, e) {
+    if (e.argv.includes('--native')) await new Promise<void>(() => {})
     record.reader.push([...e.argv])
     if (options.readerFails) throw new Error('node is not on PATH')
     for (;;) {
@@ -62,6 +65,7 @@ function seat(on: On, options: Options = {}) {
     }
   })
   on('process.run', ($, e) => {
+    if (e.argv.includes('--native')) return { value: { exitCode: 0, stdout: JSON.stringify({ session_id: options.nativeBinding }), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     record.helper.push([...e.argv])
     const frame = JSON.parse(e.init?.stdin ?? '{}') as Frame
     answers.get(String(frame.id))?.(frame)
@@ -103,6 +107,7 @@ function seat(on: On, options: Options = {}) {
     return { value: settled ? list : list.slice(0, list.findLastIndex(isPrompt) + 1) }
   })
   on('tool.call', ($, e) => {
+    if (e.tool === 'mcp__cotal__cotal_connect') return { result: { ok: true } }
     if (e.tool !== 'TaskStop') return { deny: `this test runs no ${e.tool}` }
     const task = String((e as { task_id?: unknown }).task_id)
     record.stops.push(task)
@@ -556,6 +561,20 @@ describe('reader and helper', () => {
     await clock.settle()
     expect(record.reader).toHaveLength(0)
   })
+  for (const bound of [true, false]) {
+    test(`a noninteractive native conversation ${bound ? 'serves its own prompt once' : 'refuses a foreign binding'}`, async ($, on) => {
+      const clock = mock.clock(on)
+      const { record, ask } = seat(on, { env: {}, nativeBinding: bound ? 'sdk-session' : 'other-session' })
+      await $.session.start({ surface: null, isInteractive: false, cwd: '/work' })
+      for (let i = 0; i < 2; i++) await $.tool.call({ tool: 'mcp__cotal__cotal_connect', input: {} })
+      await clock.settle()
+      expect(record.reader).toHaveLength(bound ? 1 : 0)
+      if (bound) {
+        expect(await ask({ op: 'prompt', text: 'one native instruction' })).toEqual({ id: 'r1', op: 'prompt', outcome: 'submitted' })
+        expect(record.prompts).toHaveLength(1)
+      }
+    })
+  }
   test('a reader that fails leaves nothing unhandled', async ($, on) => {
     const clock = mock.clock(on)
     const { record } = seat(on, { readerFails: true })

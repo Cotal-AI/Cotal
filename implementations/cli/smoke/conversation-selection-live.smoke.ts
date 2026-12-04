@@ -141,6 +141,10 @@ try {
     assert.throws(() => checkConversationSelection({ v: 1, channels: [], role: null, capabilities: [], endpoints: [] }), /selects nothing/);
     assert.throws(() => checkConversationSelection({ ...selection, role: null }), /role must be set exactly/);
   });
+  await check("a connection approval may propose the artifacts capability, and an unknown one is refused", () => {
+    assert.deepEqual(conversationSelection({ capabilities: ["artifacts", "spawn"] }).capabilities, ["artifacts", "spawn"]);
+    assert.throws(() => checkConversationSelection({ v: 1, channels: [], role: null, capabilities: ["teleport"], endpoints: [] }), /is not run, spawn, artifacts or role/);
+  });
   for (const mode of ["absent", "old"]) {
     selectionMode = mode;
     await check(`${mode} selection discovery refuses before authenticated effects`, async () => {
@@ -163,11 +167,14 @@ try {
   });
   const replay = await connect("sel", "session-s", selection);
   await check("the same conversation and selection replay one identity", () => { assert.deepEqual(replay, s); assert.equal(issued, 1); });
-  await check("the same conversation with a different selection is refused locally", async () => {
+  await check("a different selection requests independent approval without changing the saved identity", async () => {
     const sent = posts.length;
-    await assert.rejects(provisionUserApp(target, "sel", "session-s", true, conversationSelection({ capabilities: ["spawn"] })), /different selection/);
-    await assert.rejects(provisionUserApp(target, "sel", "session-s", true), /different selection/);
-    assert.equal(posts.length, sent);
+    const changed = await provisionUserApp(target, "sel", "session-s", true, conversationSelection({ capabilities: ["spawn"] }));
+    assert("pending" in changed && changed.reason?.includes("its grant were retained"));
+    assert.equal(posts.length, sent + 1);
+    assert.equal(issued, 1);
+    assert(existsSync(s.retire.dir));
+    assert.deepEqual(await connect("sel", "session-s", selection), s);
   });
   const plain = await connect("plain", "session-p");
   await check("a baseline request is the v1 body and the own-event-only grant", () => {
@@ -219,7 +226,7 @@ try {
   createMode = "exact";
   for (const dir of [s.retire.dir, plain.retire.dir, recovered.retire.dir, narrower.retire.dir]) await retireUserApp(dir);
   await check("selected identities retire by the unchanged v1 wire", () => assert(!existsSync(s.retire.dir) && !existsSync(narrower.retire.dir)));
-  assert.equal(assertions, 23);
+  assert.equal(assertions, 24);
   console.log(`conversation-selection-live: ${assertions} checks passed; isolated HTTPS only, no hosted selection server exists yet`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

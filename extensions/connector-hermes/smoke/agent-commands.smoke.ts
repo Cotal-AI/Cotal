@@ -16,7 +16,7 @@ import { skipSuite } from "@cotal-ai/smoke-kit";
 import { startBridgeServer, type BridgeServer } from "../src/bridge.js";
 import { drainWhileIdle, hermesCommands } from "../src/commands.js";
 import { gatewayIdle } from "../src/hermes-hooks.js";
-import { bridgeKey, openBridge } from "./bridge-open.js";
+import { bridgeKey, openBridge, subscribeFrame } from "./bridge-open.js";
 
 if (process.platform === "win32") skipSuite("the Hermes connector is Unix-only");
 
@@ -80,7 +80,9 @@ const config = {
 };
 const agent = new QueueAgent();
 let bridge: BridgeServer | undefined;
-const commands = hermesCommands(() => bridge);
+const commands = hermesCommands(() => bridge, { managedProfile: true });
+// An adopted or standalone profile is the operator's own, which set-model does not edit.
+const ownProfile = hermesCommands(() => bridge);
 agent.turn = commands.turn;
 const drain = drainWhileIdle(agent as unknown as MeshAgent, () => bridge);
 agent.on("command", drain);
@@ -107,7 +109,7 @@ interface Adapter {
 const FRAME_MS = 5_000;
 
 /** Connect and subscribe as the adapter; read the frames the sidecar sends, one at a time. */
-async function adapter(): Promise<Adapter> {
+async function adapter(nativeCheckpoints = false): Promise<Adapter> {
   const sock = connect(socketPath);
   await once(sock, "connect");
   const frames: Record<string, unknown>[] = [];
@@ -122,7 +124,8 @@ async function adapter(): Promise<Adapter> {
     }
     waiter?.();
   });
-  await openBridge(sock, key);
+  if (nativeCheckpoints) send(sock, { ...JSON.parse(subscribeFrame(key)), nativeCheckpoints: true });
+  else await openBridge(sock, key);
   const next = async (): Promise<Record<string, unknown>> => {
     const deadline = Date.now() + FRAME_MS;
     while (read >= frames.length) {
@@ -190,6 +193,47 @@ async function interrupt(a: Adapter): Promise<void> {
   check("interrupt reports idle when nothing was in progress", idle.out.ok && idle.out.v === "idle", idle.out);
   const odd = await answered(a, () => commands.interrupt!(), { ok: true, data: { state: "paused" } });
   check("an unknown interrupt state is an error", !odd.out.ok && odd.out.e.message.includes("unknown interrupt state"), odd.out);
+}
+
+async function setModel(a: Adapter): Promise<void> {
+  check("an operator's own profile serves no set-model", ownProfile.setModel === undefined);
+  const both = await answered(a, () => commands.setModel!("m-two", "high"), { ok: true, data: { model: "m-two", variant: "high" } });
+  check("set-model asks the adapter with a model frame carrying the model and variant", both.frame.t === "model" && both.frame.model === "m-two" && both.frame.variant === "high", both.frame);
+  check("it answers the model and variant the gateway resolved", both.out.ok && JSON.stringify(both.out.v) === JSON.stringify({ model: "m-two", variant: "high" }), both.out);
+  const effort = await answered(a, () => commands.setModel!(undefined, "none"), { ok: true, data: { model: "m-two", variant: "none" } });
+  check("a variant-only switch sends no model", effort.frame.t === "model" && !("model" in effort.frame) && effort.frame.variant === "none", effort.frame);
+  const plain = await answered(a, () => commands.setModel!("m-one", undefined), { ok: true, data: { model: "m-one" } });
+  check("a model-only switch sends no variant, and an answer without one names none", !("variant" in plain.frame) && plain.out.ok && JSON.stringify(plain.out.v) === JSON.stringify({ model: "m-one" }), plain);
+  const missing = await answered(a, () => commands.setModel!("nope", undefined), { ok: false, error: "lists no model nope", code: "not-found" });
+  check("a model the provider does not list is refused not-found", !missing.out.ok && missing.out.e instanceof CommandRefused && missing.out.e.code === "not-found" && missing.out.e.message.includes("nope"), missing.out);
+  const effortRefused = await answered(a, () => commands.setModel!(undefined, "bogus"), { ok: false, error: "not \"bogus\"", code: "failed-precondition" });
+  check("an effort Hermes does not take is refused failed-precondition", !effortRefused.out.ok && effortRefused.out.e instanceof CommandRefused && effortRefused.out.e.code === "failed-precondition", effortRefused.out);
+  const broke = await answered(a, () => commands.setModel!("m-two", undefined), { ok: false, error: "disk full" });
+  check("a failure with no refusal code leaves the model unknown, never a refusal", !broke.out.ok && !(broke.out.e instanceof CommandRefused) && broke.out.e.message === "disk full", broke.out);
+  const odd = await answered(a, () => commands.setModel!("m-two", undefined), { ok: true, data: { variant: "high" } });
+  check("an answer naming no model is an error", !odd.out.ok && odd.out.e.message.includes("invalid model"), odd.out);
+}
+
+async function modelChoices(a: Adapter): Promise<void> {
+  check("an operator's own profile serves no model choices", ownProfile.listModelChoices === undefined);
+  const controller = new AbortController();
+  const data = { models: ["m-two", "m-one", "m-two"], efforts: ["none", "high"], provider: "not a choice" };
+  const first = await answered(a, () => commands.listModelChoices!(controller.signal), { ok: true, data });
+  const want = ["m-two", "m-one"].map((model) => ({ model, variants: data.efforts }));
+  check("the read sends only its frame kind and ID", first.frame.t === "model_choices" && Object.keys(first.frame).length === 2, first.frame);
+  check("the read returns only valid model and effort tokens", first.out.ok && JSON.stringify(first.out.v) === JSON.stringify(want), first.out);
+  const invalid = await answered(a, () => commands.listModelChoices!(controller.signal), { ok: true, data: { ...data, models: ["bad id"] } });
+  check("an invalid ID refuses the catalog", !invalid.out.ok && invalid.out.e.message.includes("invalid model ID"), invalid.out);
+
+  const read = settled(commands.listModelChoices!(controller.signal));
+  const abandoned = await a.next();
+  controller.abort();
+  const ended = await Promise.race([read, tick().then(() => undefined)]);
+  check("the pending read rejects without an adapter reply on abort", ended?.ok === false);
+  send(a.sock, { t: "answer", id: abandoned.id, ok: true, data });
+  await read;
+  const again = await answered(a, () => commands.listModelChoices!(new AbortController().signal), { ok: true, data });
+  check("a late answer does not affect a fresh read", again.out.ok && JSON.stringify(again.out.v) === JSON.stringify(want), again.out);
 }
 
 const LISTED = [
@@ -321,6 +365,33 @@ async function disconnect(a: Adapter): Promise<void> {
   check("with no adapter subscribed, the bridge is not idle", bridge!.idle() === false);
 }
 
+async function checkpointHints(a: Adapter): Promise<void> {
+  const atIdle: boolean[] = [];
+  bridge!.watchCheckpoints(() => atIdle.push(bridge!.idle()));
+  send(a.sock, { t: "busy", count: 0, checkpointsChanged: true });
+  await tick();
+  check("an adapter without Checkpoints cannot advance its hint", atIdle.length === 0);
+  const qualified = await adapter(true);
+  await tick();
+  try {
+    send(a.sock, { t: "busy", count: 0, checkpointsChanged: true });
+    const turn = settled(commands.turn!({ text: "pending", images: [] }));
+    const frame = await qualified.next();
+    send(qualified.sock, { t: "busy", count: 1, checkpointsChanged: true });
+    send(qualified.sock, { t: "busy", count: 0 });
+    await tick();
+    check("a superseded adapter cannot notify and an owned hint waits for the pending turn", atIdle.length === 0);
+    send(qualified.sock, { t: "turn_taken", id: frame.id });
+    await turn;
+    send(qualified.sock, { t: "busy", count: 0 });
+    await tick();
+    check("the dirty Checkpoints view notifies once when it is readable", atIdle.join() === "true", atIdle);
+    await disconnect(qualified);
+  } finally {
+    qualified.sock.destroy();
+  }
+}
+
 /** Run one section; one that throws, such as on a frame that never came, fails by name. */
 async function section(name: string, run: () => Promise<void>): Promise<void> {
   try {
@@ -339,11 +410,13 @@ try {
   await section("turns", () => frames(a));
   await section("usage", () => usage(a));
   await section("interrupt", () => interrupt(a));
+  await section("set-model", () => setModel(a));
+  await section("model-choices", () => modelChoices(a));
   await section("the command list", () => commandList(a));
   await section("command dispatch", () => commandDispatch(a));
   await section("the busy gate", () => busyGate(a));
   await section("a turn the gateway gave up on", () => gaveUp(a));
-  await section("disconnect", () => disconnect(a));
+  await section("scoped checkpoint hints and disconnect", () => checkpointHints(a));
 } finally {
   await bridge.close();
   rmSync(dir, { recursive: true, force: true });

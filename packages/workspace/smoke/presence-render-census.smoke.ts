@@ -47,7 +47,36 @@ const renderRoots = [
 ];
 const skipDirs = new Set(["dist", "smoke", "test", "tests", "fixtures", "node_modules"]);
 const sourceExt = /\.(?:ts|tsx|js|mjs|mts)$/;
-const statusTokens = new Set(["working", "waiting", "idle", "offline"]);
+const typeFile = "packages/core/src/types.ts";
+const statusUnion = readFileSync(join(root, typeFile), "utf8").match(/export type PresenceStatus\s*=([^;]+);/)?.[1];
+assert.ok(statusUnion, `${typeFile}: missing PresenceStatus`);
+const statuses = [...statusUnion.matchAll(/"([a-z]+)"/g)].map((match) => match[1]);
+assert.ok(statuses.length > 0, `${typeFile}: empty PresenceStatus`);
+const statusTokens = new Set(statuses);
+
+function checkStatusLists(): void {
+  const expected = [...statuses].sort();
+  const ticks = /`([a-z]+)`/g;
+  const lists: [string, RegExp, RegExp][] = [
+    ["SPEC.md", /\| `status` \| `PresenceStatus` \| MUST \| ([^|\n]+) \|/, ticks],
+    ["docs/embedding-endpoints.mdx", /and `status` is one of ([^.]+)\./, ticks],
+    ["docs/mesh-view.mdx", /in the order ([^\n]+), then by name/, /\b(?!and\b)([a-z]+)\b/g],
+    ["docs/mesh-view.mdx", /counts: \{([^}\n]+)\}/, /\b([a-z]+): number/g],
+    ["docs/mesh-view.mdx", /The glyphs are ([^\n]+)/, /\bfor ([a-z]+)/g],
+    ["docs/concepts.mdx", /and see whether it is ([^.]+)\./, ticks],
+    ["docs/cli-agent-control.mdx", /from the roster \(([^,\n]+)/, /`(?:mesh )?([a-z]+)`/g],
+    ["examples/01-lateral-coordination/README.md", /and live state\s*\(([^)]+)\)/, ticks],
+  ];
+  for (const [path, anchor, tokens] of lists) {
+    const list = readFileSync(join(root, path), "utf8").match(anchor)?.[1];
+    assert.ok(list, `${path}: missing status list (${anchor})`);
+    const values = [...list.matchAll(tokens)].map((match) => match[1]);
+    assert.deepEqual(values.sort(), expected, `${path}: status values differ from PresenceStatus (${anchor})`);
+  }
+  const schema = "spec/cotal.schema.json";
+  const values = JSON.parse(readFileSync(join(root, schema), "utf8")).definitions.PresenceStatus.enum as string[];
+  assert.deepEqual([...values].sort(), expected, `${schema}: status values differ from PresenceStatus`);
+}
 const probeDir = join(root, "implementations/cli/src/commands");
 const webProbeDir = join(root, "implementations/web/src");
 // A probe is [id, fileName, expectedKind, source, dir?]. expectedKind "none" marks a negative
@@ -306,6 +335,7 @@ if (selectedProbe) {
 
 const probeOnly = process.env.COTAL_PRESENCE_RENDER_SINGLE_PROBE;
 const probeKind = process.env.COTAL_PRESENCE_RENDER_EXPECT_KIND as CandidateKind | "none" | undefined;
+if (!probeOnly) checkStatusLists();
 const activeRenderRoots = probeOnly ? [join(root, probeOnly)] : renderRoots;
 const candidates = activeRenderRoots.flatMap((path) => [...shippedSources(path)]).flatMap(collectCandidates);
 if (probeOnly) {

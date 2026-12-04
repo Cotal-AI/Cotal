@@ -1,10 +1,13 @@
 /** Validate an installed replacement before releasing the daemon to its recorded supervisor. */
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { connectorConfigDir, deferredUpdateActivation, loadExtensionsManifest, logicalExecutionEntry, updateActivationBlocked } from "@cotal-ai/workspace";
+import { claimUpdateClosureAccess, codeSpan, connectorConfigDir, deferredUpdateActivation, installationWriter, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, recordUpdateActivation, updateActivationBlocked } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { fileURLToPath } from "node:url";
+import { ManagerStartupError } from "./manager-start-failure.js";
+import { windowsActivationDeferral, windowsActivationDeferred } from "./update-windows-result.js";
+import { daemonCommandCopy } from "./guidance.js";
 
 export function installedGenerationVersion(): string {
   const selected = selectExecutionProgram(dirname(packageFile()));
@@ -20,14 +23,29 @@ export class ReplacedDaemonGeneration extends Error {
   }
 }
 
+export function hasDeferredWindowsManagerStart(installed: string): boolean {
+  if (process.platform !== "win32") return false;
+  try { return !updateActivationBlocked() && windowsActivationDeferral(installed) === windowsActivationDeferred; }
+  catch { return false; }
+}
+
+export function deferredWindowsManagerStart(installed: string, home?: string): { reason: string; next: string } | undefined {
+  if (!hasDeferredWindowsManagerStart(installed)) return;
+  return {
+    reason: windowsActivationDeferred,
+    next: `Choose Restart in Background service in the app, or run ${codeSpan(daemonCommandCopy("stop", home))} and then ${codeSpan(daemonCommandCopy("start", home))}. Review which agents will stop before confirming.`,
+  };
+}
+
 export async function reconcileHostedConnectors(version: string): Promise<void> {
-  if (updateActivationBlocked()) throw new Error("an update is in progress, retry in a minute");
+  if (updateActivationBlocked()) throw new ManagerStartupError("update-pending", "an update is in progress, retry in a minute");
   const installed = installedGenerationVersion();
   if (installed !== version) throw new ReplacedDaemonGeneration(version, installed);
   try {
-    const stamp = JSON.parse(readFileSync(join(connectorConfigDir(), "seed", "stamp.json"), "utf8"));
+    const seed = join(connectorConfigDir(), "seed");
+    const stamp = JSON.parse(readFileSync(join(seed, "stamp.json"), "utf8"));
     const skewed = loadExtensionsManifest().extensions.some((entry) => entry.pkg.startsWith("@cotal-ai/") && entry.version !== version);
-    if (stamp?.generation === version && !skewed) return;
+    if (stamp?.generation === version && !skewed && !existsSync(join(seed, "reconcile.cursor.json"))) return;
   } catch (error) {
     if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
@@ -47,12 +65,25 @@ function packageFile(): string {
 }
 
 async function reconcileInstalledGeneration(): Promise<void> {
+  await runInstalledSeed([], "replacement connector reconciliation failed");
+}
+
+/** Repair this home's connector setup with the daemon's own installed CLI: the same repair
+ *  `cotal ext seed --repair` runs, with no terminal. Any failure names the CLI's own last line. */
+export async function repairInstalledConnectors(version: string): Promise<void> {
+  if (updateActivationBlocked()) throw new Error("an update is in progress, retry in a minute");
+  const installed = installedGenerationVersion();
+  if (installed !== version) throw new ReplacedDaemonGeneration(version, installed);
+  await runInstalledSeed(["--repair"], "connector repair failed");
+}
+
+async function runInstalledSeed(flags: readonly string[], failure: string): Promise<void> {
   const file = packageFile();
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(process.execPath, [join(dirname(file), "dist", "cotal.js"), "ext", "seed"], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+    const child = spawn(process.execPath, [join(dirname(file), "dist", "cotal.js"), "ext", "seed", ...flags], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "ignore", "pipe", "ipc"], windowsHide: true });
     let error = "";
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => { error = (error + chunk).slice(-1500); });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => { error = (error + chunk).slice(-1500); });
     // A cold home reconciles every built-in before Manager readiness is bounded.
     const timeoutMs = 10 * 60_000;
     let timedOut = false;
@@ -64,28 +95,30 @@ async function reconcileInstalledGeneration(): Promise<void> {
       else {
         const cause = timedOut ? `timed out after ${timeoutMs}ms, signal ${signal ?? "unknown"}` : signal ? `signal ${signal}` : `exit ${code}`;
         const detail = error.trim().split(/\r?\n/).at(-1)?.replace(/\s+/g, " ").trim();
-        reject(new Error(`replacement connector reconciliation failed (${cause})${detail ? `: ${detail}` : ""}; run \`cotal ext seed --repair\` with the installed CLI`));
+        reject(new Error(`${failure} (${cause})${detail ? `: ${detail}` : ""}`));
       }
     });
   });
 }
 
 /** Poll cheap package metadata. Expensive validation and activation attempts back off on failure. */
-export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string) => void = () => {}, activate = true): () => void {
+export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string) => void = () => {}, activate = true, workflowWait?: () => Promise<string | undefined>): () => void {
   const file = packageFile();
   const entry = join(dirname(file), "dist", "cotal.js");
   const initialProbeMs = 5000, maxProbeMs = 60_000;
   let busy = false, closed = false, candidate: string | undefined;
   let retryAt = 0, delay = 5000, lastReport = "";
   let probeMs = initialProbeMs;
+  let nextWorkflowRead = 0;
   const announce = (line: string) => { if (line !== lastReport) { lastReport = line; report(line); } };
   const failed = (next: string, reason: string) => {
     pending(next, reason);
-    announce(`daemon: installed CLI ${next} activation pending: ${reason}; current generation remains loaded and will retry automatically`);
-    retryAt = Date.now() + delay;
-    delay = Math.min(300_000, delay * 2);
+    announce(isWorkflowUpdateWait(reason) ? reason : `daemon: installed CLI ${next} activation pending: ${reason}; current generation remains loaded and will retry automatically`);
+    retryAt = Date.now() + (isWorkflowUpdateWait(reason) ? 5_000 : delay);
+    if (!isWorkflowUpdateWait(reason)) delay = Math.min(300_000, delay * 2);
     busy = false;
   };
+  const deferral = (next: string) => (process.platform === "win32" ? windowsActivationDeferral(next) : undefined) ?? deferredUpdateActivation(entry, next);
   const timer = setInterval(() => {
     if (busy || closed) return;
     try { if (updateActivationBlocked()) return; } catch { return; }
@@ -93,10 +126,31 @@ export function watchDaemonGeneration(version: string, changed: (version: string
     try {
       next = observeExecutionVersion(dirname(file));
     } catch { return; }
-    if (next === version) { candidate = undefined; retryAt = 0; delay = 5000; probeMs = initialProbeMs; pending(undefined); return; }
+    if (next === version) {
+      candidate = undefined; retryAt = 0; delay = 5000; probeMs = initialProbeMs; pending(undefined);
+      try {
+        if (!installationWriter() && isWorkflowUpdateWait(deferredUpdateActivation(entry, next))) {
+          const release = claimUpdateClosureAccess();
+          try { if (isWorkflowUpdateWait(deferredUpdateActivation(entry, next))) recordUpdateActivation(entry, next); }
+          finally { release(); }
+        }
+      }
+      catch { /* Leave unreadable or inaccessible activation authority untouched. */ }
+      return;
+    }
     try {
-      const deferred = deferredUpdateActivation(entry, next);
-      if (deferred) { pending(next, deferred); announce(`daemon: installed CLI ${next} activation deferred: ${deferred}; current generation remains loaded`); return; }
+      const deferred = deferral(next);
+      if (deferred && (!isWorkflowUpdateWait(deferred) || installationWriter())) {
+        announce(`daemon: installed CLI ${next} activation deferred: ${deferred}; current generation remains loaded`);
+        if (!workflowWait) { pending(next, deferred); return; }
+        if (Date.now() < nextWorkflowRead) return;
+        nextWorkflowRead = Date.now() + 5000;
+        busy = true;
+        void workflowWait().then(reason => { if (!closed) pending(next, reason ?? deferred); }).catch(() => {
+          if (!closed) pending(next, deferred);
+        }).finally(() => { busy = false; });
+        return;
+      }
     } catch { pending(next, "activation authority is unreadable; current generation remains loaded"); return; }
     if (candidate !== next) {
       candidate = next; retryAt = 0; delay = 5000; probeMs = initialProbeMs;
@@ -125,8 +179,10 @@ export function watchDaemonGeneration(version: string, changed: (version: string
         return;
       }
       if (code !== 0 || output.split(/\r?\n/, 1)[0] !== `cotal-ai ${next}`) { failed(next, `entry verification did not confirm its version (exit ${code})`); return; }
-      try { if (updateActivationBlocked()) { busy = false; return; } } catch { busy = false; return; }
-      try { if (deferredUpdateActivation(entry, next)) { busy = false; return; } } catch { busy = false; return; }
+      try {
+        const deferred = deferral(next);
+        if (updateActivationBlocked() || deferred && (!isWorkflowUpdateWait(deferred) || installationWriter())) { busy = false; return; }
+      } catch { busy = false; return; }
       void changed(next).catch((error: unknown) => { if (!closed) failed(next, error instanceof Error ? error.message : "the replacement could not be activated"); });
     });
   }, 1000);

@@ -8,6 +8,7 @@
 // SLOW → hold the turn open ~1.2s (a steer window); HANG → hold until an interrupt
 // arrives, else self-interrupt after ~1s; FAIL → fail in the same frame the turn started in;
 // THINK → stream a reasoning summary as summary deltas before saving it;
+// STEERME → hold the turn open until a turn/steer lands in it (~10s at most);
 // PLAN → set a plan from a code-mode exec script, which clients see only as turn/plan/updated;
 // NESTED → run a command from a code-mode exec script for ~1s, which the rollout records once it ends;
 // STREAM → stream the reply as agent-message deltas before saving it;
@@ -17,9 +18,10 @@
 // websocket at all, they are fetched over the loopback HTTP endpoint named in its own
 // `-c mcp_servers.cotal.url` with the bearer token from its env. That is what makes the
 // smoke exercise the same path a TUI-initiated turn takes.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { WebSocketServer } from "ws";
 
 const logPath = process.env.FAKE_CODEX_LOG;
@@ -31,7 +33,59 @@ const journal = (entry) => {
   if (logPath) appendFileSync(logPath, JSON.stringify(entry) + "\n");
 };
 const argv = process.argv.slice(2);
+
+if (argv.length === 1 && argv[0] === "app-server") {
+  // The installed CLI checks persona model/effort over stdio before spawning a WS host.
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method } = JSON.parse(line);
+    if (id === undefined) continue;
+    const result = method === "initialize" ? { userAgent: "fake-codex" } : method === "model/list" ? { data: [{
+      id: "fake-model", model: "fake-model", isDefault: true, defaultReasoningEffort: "high",
+      supportedReasoningEfforts: [{ reasoningEffort: "high", description: "High" }],
+    }] } : undefined;
+    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...(result ? { result } : { error: { code: -32601, message: `unhandled: ${method}` } }) })}\n`);
+  }
+  process.exit(0);
+}
 journal({ ev: "argv", argv, pid: process.pid });
+
+/** Model the marketplace registration and the cache Codex exposes to later plugin commands. */
+async function pluginCommand() {
+  const home = process.env.CODEX_HOME;
+  const registration = join(home, "fixture-marketplace");
+  const market = existsSync(registration) ? readFileSync(registration, "utf8") : undefined;
+  const cache = join(home, "plugins/cache/cotal-mesh/cotal");
+  journal({ ev: "plugin-route", source: process.env.FAKE_CODEX_SOURCE, argv });
+  const command = argv.join(" ");
+  if (command === "plugin marketplace list") {
+    if (market) console.log("cotal-mesh");
+  } else if (command === "plugin marketplace list --json") {
+    console.log(JSON.stringify({ marketplaces: market ? [{ name: "cotal-mesh", root: market }] : [] }));
+  } else if (command.startsWith("plugin marketplace add ")) {
+    writeFileSync(registration, argv[3]);
+  } else if (command === "plugin add cotal@cotal-mesh" && market) {
+    const plugin = join(market, "plugins/cotal");
+    const { version } = JSON.parse(readFileSync(join(plugin, ".codex-plugin/plugin.json"), "utf8"));
+    mkdirSync(cache, { recursive: true });
+    cpSync(plugin, join(cache, version), { recursive: true });
+  } else if (command === "plugin list --marketplace cotal-mesh") {
+    const version = existsSync(cache) ? readdirSync(cache).sort().at(-1) : undefined;
+    const output = process.env.FAKE_CODEX_LARGE_PLUGIN_LIST === "1"
+      ? "noise\n".repeat(700_000) + "cotal@cotal-mesh  installed, enabled  0.164.0+fixture\n"
+      : version ? `cotal@cotal-mesh  installed, enabled  ${version}\n` : "No plugins found in marketplace `cotal-mesh`.\n";
+    await new Promise((resolve) => process.stdout.write(output, resolve));
+  } else {
+    console.error("Unexpected Codex plugin command: " + command);
+    process.exitCode = 1;
+  }
+}
+
+if (argv[0] === "plugin") {
+  await pluginCommand();
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  await new Promise((resolve) => process.stderr.write("", resolve));
+  process.exit(process.exitCode ?? 0);
+}
 
 // `codex resume --remote …` is the TUI, not the app-server. Journal how the host invoked it (the
 // smoke asserts the url / token-env / thread-id wiring, and that the token really is passed by
@@ -62,6 +116,14 @@ if (argv[0] === "resume") {
   // process level except for the CODE, which is the whole point — read as a quit, an operator is
   // returned to a shell prompt with a clean exit and nothing to go on.
   if (process.env.FAKE_CODEX_TUI_CRASH === "1") setTimeout(() => process.exit(3), 300);
+  if (process.env.FAKE_CODEX_TUI_TERM) {
+    process.on("SIGTERM", () => {
+      journal({ ev: "tuiTerm", pid: process.pid });
+      if (process.env.FAKE_CODEX_TUI_TERM !== "ignore") {
+        setTimeout(() => process.exit(0), Number(process.env.FAKE_CODEX_TUI_TERM));
+      }
+    });
+  }
   // FAKE_CODEX_TUI_ATTACH=1 behaves like the real TUI: it holds a websocket to the listener and
   // DIES when that listener goes away. That is what makes an app-server crash with a UI attached
   // testable — the host must read that exit as "the transport died", not "the operator quit".
@@ -69,7 +131,7 @@ if (argv[0] === "resume") {
     const remote = argv[argv.indexOf("--remote") + 1];
     const { WebSocket } = await import("ws");
     const sock = new WebSocket(remote, { headers: { Authorization: `Bearer ${process.env[tokenEnv] ?? ""}` } });
-    sock.on("open", () => journal({ ev: "tuiAttached" }));
+    sock.on("open", () => journal({ ev: "tuiAttached", threadId: argv.at(-1), pid: process.pid }));
     sock.on("close", () => {
       journal({ ev: "tuiTransportGone" });
       process.exit(0);
@@ -205,18 +267,9 @@ const serverRequest = (method, params) =>
 // is precisely what made the existing crash cell blind to the emitter defect, so the id has to move
 // for the same reason the real one does.
 const ROLLOUT = process.env.FAKE_CODEX_ROLLOUT ?? "";
-const THREAD = ROLLOUT === "" ? "t_fake" : randomUUID();
-/** `late` withholds the file until the SECOND turn, so the host's bounded first look misses it and
- *  only a later retry can bind. A seat whose file appeared late must still publish what it wrote
- *  before the bind, which is why turn one's records are appended to the file when it is created.
- *
- *  `restart-late` is the same withholding, but ONLY in the incarnation that follows a crash: the
- *  first one writes its file at the primer inject like the real app-server does, and the SUCCESSOR
- *  is the one whose file is slow. That combination is a state neither `1` nor `late` reaches, and
- *  it is the one where a plane already bound to the dead thread has to notice that the thread it is
- *  publishing is not the thread the seat is on. The marker file is written by the incarnation that
- *  dies, so a successor reads it at load and a first incarnation never does. */
-const ROLLOUT_LATE = ROLLOUT === "late" || (ROLLOUT === "restart-late" && existsSync(DIED_MARK));
+let THREAD = ROLLOUT === "" ? "t_fake" : randomUUID();
+/** Withhold the file until the second turn so a later bind reads the first turn's records too. */
+const ROLLOUT_LATE = ROLLOUT === "late";
 let rolloutPath;
 const pendingRecords = [];
 const stamp = () => new Date().toISOString();
@@ -244,6 +297,19 @@ function materializeRollout() {
   journal({ ev: "rollout", path: p, thread: THREAD });
   for (const line of pendingRecords.splice(0)) appendFileSync(p, line);
 }
+
+function resumeRollout(threadId) {
+  if (ROLLOUT === "") return threadId === THREAD;
+  const dir = join(process.env.CODEX_HOME, "sessions", "2026", "08", "19");
+  const file = join(dir, `rollout-2026-08-19T00-00-00-${threadId}.jsonl`);
+  if (!existsSync(file)) return false;
+  THREAD = threadId;
+  rolloutPath = file;
+  for (const match of readFileSync(file, "utf8").matchAll(/"turn_id":"turn_(\d+)"/g)) {
+    turnSeq = Math.max(turnSeq, Number(match[1]));
+  }
+  return true;
+}
 /** A TURN THE SUITE HAS TO ORDER AGAINST SOMETHING THIS PROCESS CANNOT SEE.
  *
  *  `FAKE_CODEX_GO` names a file that does not exist yet, and the first turn writes not one record
@@ -267,6 +333,7 @@ async function waitForGo() {
 let turnSeq = 0;
 let activeTurn;
 let interruptWaiter;
+let steerWaiter; // STEERME: released by the steer that lands in the turn
 let hangUsed = false; // HANG is one-shot: its REDELIVERED batch must complete normally
 let unknownStatusUsed = false; // UNKNOWNSTATUS is one-shot: its REDELIVERED batch must complete normally
 let failUsed = false; // FAIL is one-shot: its RETRIED batch must complete normally
@@ -512,6 +579,14 @@ async function runTurn(text) {
     journal({ ev: "ownEnd", turnId });
   }
   if (text.includes("SLOW")) await new Promise((r) => setTimeout(r, 1200));
+  if (text.includes("STEERME")) {
+    // Hold the turn open until a steer lands in it, else ~10s, so a smoke steers a turn that runs.
+    await new Promise((r) => {
+      steerWaiter = r;
+      setTimeout(r, 10_000);
+    });
+    steerWaiter = undefined;
+  }
   if (text.includes("HANG") && !hangUsed) {
     hangUsed = true;
     await new Promise((r) => {
@@ -587,6 +662,9 @@ function onChunk(d) {
       continue;
     }
     journal({ ev: "recv", method, params });
+    // FAKE_CODEX_SILENT_METHODS (comma-separated) names methods this fake never answers, as an
+    // app-server does while it waits on a slow MCP startup or the network.
+    if (id !== undefined && (process.env.FAKE_CODEX_SILENT_METHODS ?? "").split(",").includes(method)) continue;
     switch (method) {
       case "initialize":
         if (params?.capabilities?.experimentalApi !== true) {
@@ -597,6 +675,28 @@ function onChunk(d) {
         break;
       case "initialized":
         break; // notification
+      case "thread/resume":
+        if (!resumeRollout(params?.threadId)) {
+          write({ jsonrpc: "2.0", id, error: { code: -32600, message: `no rollout found for thread ${params?.threadId}` } });
+          break;
+        }
+        if (process.env.FAKE_CODEX_WRONG_RESUME === "1") {
+          reply(id, { thread: { id: randomUUID() }, model: "fake-model" });
+          break;
+        }
+        // A resumed thread starts its MCP servers with the new app-server's configuration.
+        reply(id, { thread: { id: THREAD }, model: "fake-model" });
+        notify("mcpServer/startupStatus/updated", { threadId: THREAD, name: "cotal", status: "ready", error: null });
+        if (process.env.FAKE_CODEX_DIE_ALWAYS === "1") setTimeout(() => process.exit(4), 150);
+        break;
+      case "thread/read":
+        if (process.env.FAKE_CODEX_SLEEP_TEST === "1") {
+          const lateTurn = process.env.FAKE_CODEX_LATE_TURN && existsSync(process.env.FAKE_CODEX_LATE_TURN);
+          reply(id, { thread: { id: THREAD, status: { type: activeTurn || lateTurn ? "active" : "idle" } } });
+        } else {
+          write({ jsonrpc: "2.0", id, error: { code: -32601, message: `unhandled: ${method}` } });
+        }
+        break;
       case "thread/start":
         reply(id, { thread: { id: THREAD }, model: "fake-model" });
         notify("thread/started", { thread: { id: THREAD } });
@@ -635,9 +735,19 @@ function onChunk(d) {
         // The host primes the thread at start so a rollout exists for the TUI to resume. That is
         // also when the REAL app-server first writes the file: `thread/start` alone writes nothing.
         if (!ROLLOUT_LATE) materializeRollout();
+        if (process.env.FAKE_CODEX_DIE_ON_PRIMER && !existsSync(process.env.FAKE_CODEX_DIE_ON_PRIMER)) {
+          writeFileSync(process.env.FAKE_CODEX_DIE_ON_PRIMER, THREAD);
+          journal({ ev: "diedDuringPrimer", thread: THREAD });
+          process.exit(7);
+        }
         reply(id, {});
         break;
       case "account/read":
+        if (process.env.FAKE_CODEX_DIE_ON_ACCOUNT && !existsSync(process.env.FAKE_CODEX_DIE_ON_ACCOUNT)) {
+          writeFileSync(process.env.FAKE_CODEX_DIE_ON_ACCOUNT, THREAD);
+          journal({ ev: "diedBeforeReady", thread: THREAD });
+          process.exit(7);
+        }
         // FAKE_CODEX_NOAUTH=1 simulates a logged-out codex (auth-honesty smoke case).
         reply(id, {
           account: process.env.FAKE_CODEX_NOAUTH === "1" ? null : { type: "fake", planType: "test" },
@@ -768,7 +878,15 @@ function onChunk(d) {
       }
       case "turn/steer": {
         if (params?.expectedTurnId !== activeTurn) {
-          write({ jsonrpc: "2.0", id, error: { code: -32600, message: "turn already completed" } });
+          // As codex-cli 0.170.0 answers: -32600, worded by whether a turn is running at all.
+          const message = activeTurn === undefined ? "no active turn to steer" : `expected active turn id \`${params?.expectedTurnId}\` but found \`${activeTurn}\``;
+          journal({ ev: "steerRefused", expected: params?.expectedTurnId, active: activeTurn });
+          write({ jsonrpc: "2.0", id, error: { code: -32600, message } });
+          break;
+        }
+        if (process.env.FAKE_CODEX_STEER_SILENT === "1") {
+          // A steer Codex never answers: the words may or may not be in the turn.
+          journal({ ev: "steerUnanswered", turnId: activeTurn });
           break;
         }
         if (activeTurnIsRace) {
@@ -779,7 +897,7 @@ function onChunk(d) {
           activeTurn = undefined;
           activeTurnIsRace = false;
           raw(
-            JSON.stringify({ jsonrpc: "2.0", id, result: {} }) +
+            JSON.stringify({ jsonrpc: "2.0", id, result: { turnId } }) +
               "\n" +
               JSON.stringify({
                 jsonrpc: "2.0",
@@ -790,7 +908,10 @@ function onChunk(d) {
           );
           break;
         }
-        reply(id, {});
+        // Codex answers with the turn the words went into (TurnSteerResponse).
+        journal({ ev: "steered", turnId: activeTurn, input: params?.input });
+        reply(id, { turnId: activeTurn });
+        if (steerWaiter) setTimeout(steerWaiter, 50);
         break;
       }
       case "turn/interrupt":
@@ -802,6 +923,10 @@ function onChunk(d) {
         if (process.env.FAKE_CODEX_DIE_ON_INTERRUPT === "1") {
           journal({ ev: "died", turnId: activeTurn });
           process.exit(7);
+        }
+        if (process.env.FAKE_CODEX_INTERRUPT_DELAY) {
+          setTimeout(() => reply(id, {}), Number(process.env.FAKE_CODEX_INTERRUPT_DELAY));
+          break;
         }
         reply(id, {});
         if (interruptWaiter) interruptWaiter();

@@ -74,7 +74,7 @@ export function sessionRecoveryDeps(m: Manager): SessionRecoveryDeps {
 
 /** Session-state proof, transcript provenance, continuity assignments and bounded crash recovery. */
 export class SessionRecovery {
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: SessionRecoveryDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "seatStop">) {}
+  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: SessionRecoveryDeps, private readonly state: ManagerStartState, private readonly parts: Pick<ManagerParts, "connectorInventory" | "harnessResolution" | "seatStop">) {}
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }
 
   readSessionStatePath(path: string):
@@ -106,10 +106,32 @@ export class SessionRecovery {
   }
 
   /** Upgrade bridge: inventories written before sessionId existed can still resume exactly after
-   *  the old Pi seat has loaded the new extension once and written its lifecycle-keyed state file. */
+   *  the old Pi seat has loaded the new extension once and written its lifecycle-keyed state file.
+   *  It is Pi's bridge, keyed on the connector's own name: a continuation-capable connector that
+   *  keeps no pointer of its own has no session to prove, so it refuses rather than resume fresh.
+   *  A connector's recorded pointer file is consulted first, because it is the seat's own proof
+   *  of the session it ran. */
   retainedSessionId(entry: ManagerResumeAgent, connector: Connector): string | undefined {
     if (entry.launch.sessionId) return entry.launch.sessionId;
     if (!connector.supportsSessionContinuation) return undefined;
+    const statePath = entry.launch.sessionStatePath;
+    if (statePath) {
+      try {
+        const state = this.readSessionStatePath(statePath);
+        if (state.status === "prompt")
+          throw new Error(`${state.connector} is waiting at prompt ${JSON.stringify(state.prompt)} for directory ${JSON.stringify(state.cwd)}`);
+        return state.sessionId;
+      } catch (error) {
+        throw new Error(
+          `retained ${connector.name} agent ${entry.name} recorded session state ${statePath} that cannot be read ` +
+            `(${rejectionText(error)}); refusing to resume fresh and lose its context`,
+        );
+      }
+    }
+    if (connector.name !== "pi" && connector.name !== "smoke-pi-recovery")
+      throw new Error(
+        `retained ${connector.name} agent ${entry.name} has no sessionId in its older inventory; refusing to resume fresh and lose its context`,
+      );
     const path = join(this.config.workspaceRoot, ".cotal", "pi-sessions", `${entry.name}-${entry.identity.lifecycleUid}.json`);
     try {
       const state = this.readSessionStatePath(path);
@@ -317,11 +339,15 @@ export class SessionRecovery {
         if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") return;
         const unavailable = connector.launchUnavailable?.({ cwd: a.launch.cwd });
         if (unavailable !== undefined) throw new Error(unavailable);
+        await this.parts.connectorInventory.refreshConnectors(connector.name, true);
+        if (this.deps.agentFor(a.name) !== a || a.terminalizing || this.deps.maintenanceState() !== "active") return;
+        const harness = this.parts.harnessResolution.launchHarness(connector);
+        if ("refusal" in harness) throw new Error(harness.refusal);
         const continueSession = connector.supportsSessionContinuation ? this.readManagedSession(a) : undefined;
         // The seat starts again under the name it last showed, which `set-name` may have changed since
         // launch, and on the model it runs, which `set-model` may have switched. A seat labels itself
         // at its first launch only.
-        const named = { ...restart.opts, displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
+        const named = { ...restart.opts, ...(harness.binaries ? { resolvedBinaries: harness.binaries } : {}), displayName: a.displayName, model: a.launch.model, variant: a.launch.variant, resume: undefined, reopenSession: undefined, prompt: undefined, firstCommand: undefined, autoName: undefined };
         const opts: LaunchOpts = continueSession !== undefined ? { ...named, continueSession } : named;
         const policyEnv = modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot, isTrustedProject), a.role);
         const spec = connector.buildLaunch(opts);

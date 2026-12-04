@@ -20,10 +20,12 @@ import { lstatSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensureDirNoSymlink, realDirNoSymlink } from "@cotal-ai/core";
+import { ensureDirNoSymlink, realDirNoSymlink, writeSecretFileAtomic } from "@cotal-ai/core";
 import { darwinLaunchdJob, type DarwinLaunchdLookup } from "@cotal-ai/seat";
 import { CommandFailure, logicalExecutionEntry } from "@cotal-ai/workspace";
 import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli";
+import type { DaemonPaths } from "./endpoint.js";
+import { writeReceipt } from "./install-receipt.js";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
 
 const LAUNCHCTL = "/bin/launchctl";
@@ -35,6 +37,23 @@ const NOT_LOADED = 113;
 export function launchAgentLabel(daemonHome: string | undefined): string {
   if (daemonHome === undefined) return "ai.cotal.daemon";
   return `ai.cotal.daemon.${createHash("sha256").update(daemonHome).digest("hex").slice(0, 16)}`;
+}
+
+/** A native marker or orphaned parent alone does not establish launchd custody. */
+export function isDarwinNativeDaemon(daemonHome: string | undefined): boolean {
+  if (process.platform !== "darwin" || process.env.COTAL_DAEMON_NATIVE_SERVICE !== "1" || process.ppid !== 1) return false;
+  const label = launchAgentLabel(daemonHome);
+  const result = darwinLaunchdJob(label);
+  return result.state === "loaded" && result.job.label === label && result.job.pid === process.pid;
+}
+
+/** Restore the previous plist if committing its matching receipt fails. The caller holds the service repair lock. */
+export function publishLaunchAgentPath(paths: DaemonPaths, receipt: UnitReceipt, previous: string, next: string): void {
+  const unitSha256 = createHash("sha256").update(next).digest("hex");
+  writeSecretFileAtomic(receipt.unitPath, next);
+  try { writeReceipt(paths, { ...receipt, unitSha256 }); }
+  catch (error) { writeSecretFileAtomic(receipt.unitPath, previous); throw error; }
+  assertSystemdSource(receipt.unitPath, unitSha256);
 }
 
 /** Read only an installer-verified plist. An unreadable program is never a missing program. */
@@ -64,7 +83,6 @@ interface LaunchAgentInput {
   readonly logPath: string;
 }
 
-/** The plist this install writes. launchd execs `ProgramArguments` directly, with no shell. */
 export function renderLaunchAgent(input: LaunchAgentInput): { text: string; sha256: string } {
   if ([input.argv[0] ?? "", input.workingDirectory, input.logPath].some((path) => !isAbsolute(path))) throw new CommandFailure("refused", "USAGE_INVALID", "the LaunchAgent needs absolute executable, working and log paths");
   const str = (value: string) => `<string>${xmlText(value)}</string>`;
@@ -209,6 +227,7 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
     check(receipt: UnitReceipt) {
       owned(receipt);
     },
+    stopped(receipt) { return !owned(receipt); },
     isEnabled(receipt: UnitReceipt): boolean {
       const id = uid();
       owned(receipt);
@@ -234,10 +253,22 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
       const token = matches[0] ?? "false";
       return token === "false" || token === "enabled";
     },
-    start(receipt: UnitReceipt) {
+    start(receipt: UnitReceipt, resume = false) {
       const id = uid();
+      if (resume && !this.isEnabled!(receipt)) step(["enable", `gui/${id}/${receipt.unit}`]);
       if (owned(receipt)) step(["kickstart", `gui/${id}/${receipt.unit}`]);
       else step(["bootstrap", `gui/${id}`, receipt.unitPath]);
+    },
+    async stop(receipt: UnitReceipt) {
+      const id = uid();
+      owned(receipt);
+      step(["disable", `gui/${id}/${receipt.unit}`]);
+      if (!this.isEnabled!(receipt)) {
+        try { if (owned(receipt)) step(["bootout", `gui/${id}/${receipt.unit}`]); }
+        catch (error) { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `automatic start is already off for ${receipt.unit}, and the job did not unload. Start it again with \`cotal daemon start\` to turn automatic start back on.`, { cause: error }); }
+        return;
+      }
+      throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `launchd did not confirm ${receipt.unit} disabled; the job was not unloaded`);
     },
     restart(receipt: UnitReceipt, reload = false) {
       const id = uid();

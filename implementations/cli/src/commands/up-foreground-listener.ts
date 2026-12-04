@@ -3,27 +3,39 @@ import { clearCurrent, codeSpan, exitCode, findMesh, getCurrent, keepsRegistrati
 import { stopAuthService } from "../lib/auth-proc.js";
 import { stopDelivery } from "../lib/delivery-proc.js";
 import { shellWord } from "../lib/endpoint-errors.js";
+import { displayCmd } from "../lib/self-exec.js";
 import { foregroundBrokerStopped } from "../lib/foreground-broker-stop.js";
 import { exitInterrupted } from "../lib/interrupt-notice.js";
 import { clearManagerArtifacts, stopManager } from "../lib/manager-proc.js";
 import type { NatsServer } from "../lib/nats-bin.js";
 import { cotalPath, cotalRoot } from "../lib/paths.js";
 import { restoreInterruptNotice, type PreparedRestore } from "../lib/restore.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { failedListeners, listenerExitRemedy } from "./up-detach.js";
+import { machineHomeRoot } from "./up-args.js";
 
 type StopSignal = "SIGINT" | "SIGTERM";
 
-export function holdForegroundListener({ child, server, space, executable, log, resuming, restored, releaseStartupLock }: {
+export function recordForegroundUpStop(signal: StopSignal): void {
+  recordTelemetryError(`foreground up ended after ${signal}`);
+}
+
+type ForegroundLaunch = {
   child: ChildProcess;
   server: string;
   space: string;
+  root: string;
+  noManager: boolean;
   executable: NatsServer;
   log: string;
   resuming: boolean;
   restored: PreparedRestore | undefined;
   releaseStartupLock: () => void;
-}) {
+};
+
+export function holdForegroundListener(launch: ForegroundLaunch) {
+  const { child, server, space, resuming, restored, releaseStartupLock } = launch;
   const pidPath = cotalPath(NATS_PIDFILE);
   const foregroundPin = process.platform === "win32" ? verifyIdentityPin(pidPath) : undefined;
   let listenerReady = false;
@@ -93,13 +105,19 @@ export function holdForegroundListener({ child, server, space, executable, log, 
       }
       if (launchStoppedListener) return;
       if (stopSignal) {
-        if (activationFinished) process.exit(stopSignal === "SIGTERM" ? 143 : 130);
+        if (activationFinished) {
+          recordForegroundUpStop(stopSignal);
+          process.exit(stopSignal === "SIGTERM" ? 143 : 130);
+        }
       } else if (code === 0 || stoppedByDown) {
         // External `down` owns its own registry cleanup. Startup reports an early exit itself.
         if (listenerReady && activationFinished) process.exit(0);
       } else {
-        reportListenerCrash(space, server, executable, log, code, signal);
-        if (activationFinished) process.exit(exitCode("failed", "OPERATION_FAILED"));
+        reportListenerCrash(launch, code, signal);
+        if (activationFinished) {
+          recordTelemetryFailure("failed", "OPERATION_FAILED", "the foreground broker exited unexpectedly");
+          process.exit(exitCode("failed", "OPERATION_FAILED"));
+        }
       }
     })();
   });
@@ -138,14 +156,17 @@ function unrecordListener(space: string, server: string): void {
   }
 }
 
-function reportListenerCrash(space: string, server: string, executable: NatsServer, log: string, code: number | null, signal: NodeJS.Signals | null): void {
+function reportListenerCrash({ space, server, root, noManager, executable, log }: ForegroundLaunch, code: number | null, signal: NodeJS.Signals | null): void {
   const detail = signal ? `signal ${signal}` : `code ${code}`;
-  const repair = `log: see ${log}; repair: ${codeSpan(`cotal up --server ${shellWord(server)} --space ${shellWord(space)}`)}`;
+  const home = machineHomeRoot(root);
+  const project = home ? "" : ` --root ${shellWord(root)}`;
+  const cli = displayCmd({ fromAnyFolder: true });
+  const repair = `log: see ${log}; repair: ${home ? `from ${shellWord(home)}, run ` : ""}${codeSpan(`${cli} up --foreground${noManager ? " --no-manager" : ""} --server ${shellWord(server)} --space ${shellWord(space)}${project}`)}`;
   let outcome: string;
   try {
     const mine = findMesh(space);
     outcome = mine && mine.server === server && mine.root === cotalRoot()
-      ? `; the mesh "${space}" stays recorded (\`cotal meshes\` lists it offline); ${repair}`
+      ? `; the mesh "${space}" stays recorded (${codeSpan(`${cli} meshes`)} lists it offline); ${repair}`
       : ` before the mesh "${space}" was recorded; next: ${listenerExitRemedy(executable, log)}`;
   } catch {
     outcome = `; whether the mesh "${space}" stays recorded could not be read; ${repair}`;

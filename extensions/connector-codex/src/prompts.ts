@@ -69,6 +69,8 @@ const NO_ANSWER = { action: "cancel", content: null, _meta: null };
 
 /** The module's inputs, from the driver and the thread's item stream. */
 export interface CodexPrompts {
+  /** Whether Codex still has a request open at the desk. */
+  readonly pending?: boolean;
   /** Open a prompt for `request`. False when it is not one the module takes, or no desk serves it:
    *  the driver then declines it. */
   hold(request: ServerRequest): boolean;
@@ -326,6 +328,7 @@ export function createCodexPrompts(opts: {
     h.hold?.settle({ kind: "withdrawn" });
   };
   return {
+    get pending() { return held.size > 0; },
     hold(request) {
       const desk = opts.desk();
       const content = desk ? contentFor(request, changes, calls) : undefined;

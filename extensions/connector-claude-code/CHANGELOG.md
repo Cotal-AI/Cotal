@@ -1,5 +1,137 @@
 # @cotal-ai/connector-claude-code
 
+## 0.194.0
+
+### Patch Changes
+
+- 8eb4613: Claude Code can receive a once task on a main-agent tool call when the turn starts without a prompt hook. The task is still confirmed only when its hook handoff is acknowledged.
+
+## 0.193.1
+
+### Patch Changes
+
+- e7e058f: Serve native Session instructions in a bound noninteractive Claude Code conversation without starting a command reader in an unconnected one-shot run.
+
+## 0.193.0
+
+### Minor Changes
+
+- bb3bc7f: Show a structured Claude Code seat's reported auto memory, turn duration, spinner tips and update channel in the owner's read-only settings view. Do not return the source configuration or start a turn.
+- 6ec83fd: Show a structured Claude Code seat's running background tasks to its owner. Use the same-process native snapshot and omit task descriptions, commands, outputs and stop controls.
+- 8e93317: List saved Claude Code sessions for one folder and fork them into interactive seats without editing the originals.
+- bf52b38: Offer the native Compact command on structured Claude Code seats that list it. Return private confirmation only after Claude Code reports manual compaction and completes the command.
+- 7135ec7: Let owners read the plugin and skill names Claude Code reports when a structured session initializes.
+- ad7af9d: Show structured Claude Code permission effects, including launch rules, and hook events to the session owner. Rule details, hook handlers, and paths stay private.
+- 91027ac: Let owners list and read saved conversations from a running structured Claude Code seat's local folder and profile.
+
+### Patch Changes
+
+- 2a0bbf9: Use the bounded Compact deadline for both replay and completion. Claude Code can summarize before acknowledging the command, so the ordinary turn replay deadline must not stop it early.
+- 9133943: Show read-only conversation points for saved inputs of completed turns on the current idle structured Claude Code seat.
+- 56de717: Let owners run Claude Code's session-wide `/reload-plugins` when the structured seat offers it. Hold changes that would invalidate the prompt cache and wait for a fresh Extensions inventory after reload.
+- c638306: Fork the approved Claude Code saved-session snapshot instead of reopening the live transcript by ID. The local picker lists transcripts up to 4 MiB and refuses a source that changed before it could be copied. Explicit ID and carried resumes are unchanged.
+- 5c14138: Correct the refresh message for Claude Code. Reloading plugins can leave an existing session on the previous Cotal connector; a new Claude Code process loads the updated connector.
+- ab23d80: Clarify Claude saved-session reader failures and fork provenance, and report when the optional Claude smoke checks are skipped.
+- 570b63d: Claude Code and Codex can finish an approved connection without repeating the mesh name and permissions from the pending request. The connector keeps the original choices for that conversation and still uses the permissions the person approved.
+- 54fcad4: Let the owner stop one live Bash command in structured Claude Code. The stop targets the selected background run and confirms only when Claude Code reports that run stopped. Other tasks, the foreground turn, and the command text stay out of the action.
+- fb8b555: Report failed personal Claude Code and Codex connections without closing their tool servers, clean up the managed Codex app-server on startup refusal, and return model presence errors to OpenCode 2.x.
+- a85c081: Create Claude picker forks before the first turn and keep an opaque reference to the new copy. Manager recovery reopens the existing fork and refuses a missing or replaced copy instead of forking the original again. Explicit ID and carried resumes are unchanged.
+- e518eae: Search live model aliases and effort choices on structured Claude Code 2.1.332 seats. Apply explicit effort changes using the native flag Claude Code recognizes.
+
+## 0.192.0
+
+### Minor Changes
+
+- 5d55e9d: Let owners of structured Claude Code sessions read native MCP status and selected applied settings without starting a model turn.
+- 80e3722: Add an opt-in structured Claude Code seat with session turns, images, approvals and events, while keeping the interactive terminal as the default.
+- 88aee3d: Retry stalled Claude Code hook delivery at the next main tool batch and show unread queue details in Claude's tool results and to peers in the roster.
+
+### Patch Changes
+
+- 7d64339: Tell the person and agent once when a running Claude Code conversation needs a restart to load a newer Cotal plugin.
+- 32eb7a8: Show the reason when `cotal_connect` fails during CLI startup or the account service rejects the computer's sign-in.
+- cfecdb5: Keep signed-in native conversation grants across restarts and fresh approval requests, and tell agents when a missing spawner grant prevents renewal.
+- f837976: Start the structured Claude version probe and the headless runtime's process without opening a console window on Windows.
+
+## 0.191.0
+
+### Patch Changes
+
+- d147eb7: A hosted Manager can find agent applications installed after Setup, including in a new folder on your account’s PATH. The next status check or agent launch looks again without restarting the background service or Manager. If the account PATH read fails or takes longer than 1.5 seconds, Cotal keeps the last known PATH and explains the failed read when it can’t find an app. A pinned executable on the original service PATH remains usable after a profile change. If the pinned file disappears, or a profile-only pin leaves PATH, Cotal refuses to launch a different copy. For Claude, an explicit status check starts wake setup in the background with the executable the Manager found. Claude stays unavailable until setup succeeds.
+
+## 0.190.0
+
+No changes in this release.
+
+## 0.189.0
+
+### Patch Changes
+
+- 7eefa52: Fixes to the revision 8 read-back (`sent`, `sent-item`) found by its review:
+  
+  - An agent endpoint opened again in the same process now starts its read-back counter above the old one, so a client that already read the old list takes the new one instead of dropping it as stale.
+  - A sleeping agent's presence no longer shows a read-back counter, and `spec/cotal.schema.json` gives that counter as a non-negative integer.
+  - The owner session now reads the seat's read-back list whenever presence shows it changed, and checks every list and detail it receives. The same checks run on the agent before it replies.
+  - A Claude Code turn that also appears in the transcript is now marked as such in the read-back list.
+  - The auth callout now caps a sign-in response at the broker's own message size limit as well. If the broker refuses to send a response, the client gets a prompt signed denial instead of waiting out its connect timeout.
+  - Late reports can no longer use up the counter space a kept item still needs to finish.
+- 155feae: Claude Code event recovery reuses its transcript position so retries do not reread the whole conversation.
+
+## 0.188.0
+
+### Patch Changes
+
+- 51b005f: `cotal update` succeeds when a file blocks the Claude Code or Codex plugin marketplace and tells you how to finish the deferred plugin refresh.
+- 826c8e6: Cotal chats get connection and roster instructions up front, and Codex still asks before sending messages or starting agents.
+
+## 0.187.0
+
+### Patch Changes
+
+- 552493e: A Claude Code seat now publishes a view with the arguments of its file, shell, search and web tool calls (`Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`, `LS`, `WebFetch`, `WebSearch`, `ExitPlanMode`), so a client shows the command, the file and the edit's diff without knowing Claude Code's tools. To-do and task tools and MCP tools carry no view.
+- 96cce48: Let `cotal update` finish when it cannot find `claude` and show how to refresh a stale Claude Code plugin in `cotal status`.
+
+## 0.186.0
+
+No changes in this release.
+
+## 0.185.4
+
+No changes in this release.
+
+## 0.185.3
+
+No changes in this release.
+
+## 0.185.2
+
+No changes in this release.
+
+## 0.185.1
+
+### Patch Changes
+
+- 7f88b3b: On Linux, `cotal update` refreshes integrations without asking to stop agents when the installation and its background service are current, even when Claude Code has generated TypeScript files for the installed connector.
+
+## 0.185.0
+
+No changes in this release.
+
+## 0.184.1
+
+No changes in this release.
+
+## 0.184.0
+
+### Minor Changes
+
+- d4caddc: Claude Code agents can now be launched with fast mode or ultracode, and the Claude model list names each model's default effort and the model Claude runs by default. `cotal models --harness claude` reads them from one headless `claude` session: each model's `get_settings` answer gives its default effort and whether it can run ultracode, and `fast` is listed on models that support it. When Claude reports fast mode off, such as when the login's organization turns it off, `fast` is listed as unavailable with Claude's reason and a launch that turns it on is refused, while `--mode fast=false` still launches. The catalog reads that state 2 seconds after Claude's first answer, because Claude gives no signal that its organization check finished. `--mode fast=true` and `--mode ultracode=true` render one `--settings` flag beside `--effort`, shared with the thinking summaries `reasoningEvents` turns on, a mode set to false is written as off, and a launch with a mode or `reasoningEvents` refuses `--opt settings=`, because Claude keeps only the last `--settings` flag. A launch with a variant and no `--model` is now checked against the default model and starts.
+
+### Patch Changes
+
+- ecc1de0: Interrupting a Claude Code seat now also stops a foreground command when a prompt sent during the turn was still waiting. Before, that command kept running in the background.
+- fcf78b1: Cotal updates finish when the local Claude or Codex plugin marketplace directory is read-only or a broken symbolic link, deferring that plugin refresh and naming the repair command.
+
 ## 0.183.1
 
 ### Patch Changes

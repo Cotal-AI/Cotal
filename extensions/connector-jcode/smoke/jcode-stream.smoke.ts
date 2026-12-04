@@ -38,9 +38,10 @@ let n = 0;
 
 /** One seat's files, its delta stream watching a stand-in client, and an emitter that `boot` starts
  *  again from its WAL, as a restart does. */
-function seat() {
+function seat(capturePayloads = false) {
   const dir = mkdtempSync(join(root, `s${n++}-`));
   mkdirSync(join(dir, "sessions"));
+  mkdirSync(join(dir, "events"));
   const journalPath = join(dir, "sessions", `${SID}.journal.jsonl`);
   writeFileSync(journalPath, "");
   const deltaPath = join(dir, "deltas.jsonl");
@@ -53,10 +54,16 @@ function seat() {
   const say = (ev: string, extra: Record<string, unknown> = {}) => client.emit(ev, { ev, session_id: SID, ...extra });
   const save = (...messages: unknown[]) => appendFileSync(journalPath, `${JSON.stringify({ append_messages: messages })}\n`);
   const published: AguiEvent[] = [];
+  const payload: AguiEvent[] = [];
   const ep: EmitterEndpoint = {
     principal: { owner: "local", actor: "seat" }, actorIsEphemeral: false, maxPayload: 1_000_000,
     assertExpectationSemantics: async () => {},
     encodedSize: (o) => Buffer.byteLength(JSON.stringify(o)) + 100,
+    eventPayloadLimit: async () => capturePayloads ? 1_000_000 : null,
+    publishEventPayload: async (o) => {
+      for (const p of o.parts as Part[]) payload.push(...((p as unknown as { events?: AguiEvent[] }).events ?? []));
+      return { ack: { seq: payload.length, duplicate: false } };
+    },
     multicastExpecting: async (o) => {
       for (const p of o.parts as Part[]) published.push(...((p as unknown as { events?: AguiEvent[] }).events ?? []));
       return { ack: { seq: published.length, duplicate: false } };
@@ -66,7 +73,7 @@ function seat() {
   let runs = 0;
   let mapper: JcodeMapper | undefined;
   const boot = async (): Promise<AguiEmitter<Merged<PositionedJcodeJournalRecord>>> => {
-    const wal = await EventWal.open(join(dir, "wal.json"), { space: "s", threadId: SID, principal: "local.seat", subjectMayExist: false });
+    const wal = await EventWal.open(join(dir, "events", "wal.json"), { space: "s", threadId: SID, principal: "local.seat", subjectMayExist: false });
     await initializeJcodeEventBoundary(journalPath, wal, merged);
     const seed = await streamSeed(deltaPath, wal.frontier.sourceCursor, wal.brackets);
     mapper = createJcodeMapper({ threadId: SID, mintRunId: () => `run-${++runs}`, resumeRunId: wal.brackets?.run, resumeTools: wal.brackets?.tools, seed });
@@ -82,7 +89,7 @@ function seat() {
     return runId;
   };
   const snapshot = () => writeFileSync(join(dir, "sessions", `${SID}.json`), JSON.stringify({ id: SID, messages: [] }));
-  return { dir, journalPath, deltaPath, harness, stream, say, save, published, boot, endTurn, snapshot };
+  return { dir, journalPath, deltaPath, harness, stream, say, save, published, payload, boot, endTurn, snapshot };
 }
 
 type Ev = AguiEvent & { messageId?: string; delta?: string };
@@ -154,6 +161,37 @@ try {
       textOf(s.published, retried) === "abandoned attempt then retried" && typesOf(s.published, retried).at(-1) === AGUI_EVENT_TYPE.TEXT_MESSAGE_END &&
         of(s.published).some((e) => e.delta === "Retried." && !e.messageId!.includes(":stream:")));
     check("and the run still closes", (await s.endTurn(em)) === "run-1");
+  }
+
+  console.log("deferred MCP tool payloads");
+  for (const name of ["mcp_call", "mcp"]) {
+    for (const tool of ["cotal_inbox", "read"]) {
+      const s = seat(true);
+      const em = await s.boot();
+      const server = tool === "cotal_inbox" ? "cotal" : "files";
+      const input = { ...(name === "mcp" ? { action: "call" } : {}), server, tool, arguments: {} };
+      s.save(reply({ type: "tool_use", id: "wrapped", name, input }));
+      await em.pump();
+      s.save({ role: "user", content: [{ type: "tool_result", tool_use_id: "wrapped", content: "fixture result" }] });
+      await em.pump();
+      const start = s.published.find((e) => e.type === AGUI_EVENT_TYPE.TOOL_CALL_START);
+      check(`${name} publishes the qualified ${tool} name as public metadata`, start?.toolCallName === `mcp__${server}__${tool}`, start?.toolCallName);
+      const args = s.payload.find((e) => e.type === AGUI_EVENT_TYPE.TOOL_CALL_ARGS);
+      const result = s.payload.find((e) => e.type === AGUI_EVENT_TYPE.TOOL_CALL_RESULT);
+      if (tool === "cotal_inbox") {
+        check(`${name} omits registered Cotal tool payloads`, s.payload.length === 0, s.payload.map((e) => e.type));
+      } else {
+        check(`${name} retains other MCP tool payloads`, args?.delta === JSON.stringify(input) && result?.content === "fixture result");
+      }
+    }
+  }
+  {
+    const s = seat(true);
+    const em = await s.boot();
+    s.save(reply({ type: "tool_use", id: "list", name: "mcp", input: { action: "list", server: "cotal", tool: "cotal_inbox" } }));
+    await em.pump();
+    const start = s.published.find((e) => e.type === AGUI_EVENT_TYPE.TOOL_CALL_START);
+    check("a non-call MCP action retains its wrapper name and payload", start?.toolCallName === "mcp" && s.payload.some((e) => e.type === AGUI_EVENT_TYPE.TOOL_CALL_ARGS));
   }
 
   console.log("a provider call that fails after it streamed");

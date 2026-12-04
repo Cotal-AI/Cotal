@@ -23,6 +23,24 @@ const managerPreset: ServicePreset = {
   defaults: { root: { space: "root" }, runtime: { value: "pty" } },
 };
 
+/** Refuse occupied or unreadable PID records before launch. Only a proven dead PID may be retired. */
+function deadManagerPid(path: string): number | undefined {
+  let raw: string | undefined, state: ReturnType<typeof readProcessRecord>;
+  try {
+    raw = readPidfile(path);
+    state = readProcessRecord(path, commandIsCotalSupervisor);
+  } catch (error) {
+    const code = error instanceof Error ? (error.cause as NodeJS.ErrnoException | undefined)?.code : undefined;
+    if (code === "EACCES" || code === "EPERM") throw new CommandFailure("refused", "PERMISSION_DENIED", "the Manager PID record cannot be read by this account", { remedy: "ask the record owner to restore read access before retrying" });
+    if (code === "EISDIR") throw new CommandFailure("refused", "SCHEMA_INVALID", "the Manager PID record is a directory", { remedy: "check the PID record with the original Manager operator; do not remove the directory or start another Manager while ownership is unknown" });
+    throw error;
+  }
+  if (raw !== "" && (state.state === "absent" || state.state === "dead")) return state.state === "dead" ? state.pid : undefined;
+  const reason = raw === "" ? "is empty" : state.state === "unattributable" ? "does not contain a valid PID"
+    : state.state === "foreign" ? "names a live process that is not the Manager" : state.state === "alive" ? "names a live process" : "has unresolved process liveness";
+  throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `the Manager PID record ${reason}; no Manager was adopted, stopped or replaced`, { remedy: "check the original Manager launch before retrying; leave the record and any running process in place until ownership is known" });
+}
+
 /** Journal states in which a controller attempt starts or relaunches its manager. */
 const ATTEMPT_LAUNCH_STATES: readonly string[] = ["resume-intent", "commit-intent", "resume-committed", "manager-committed"];
 
@@ -230,12 +248,12 @@ export const managerService: LocalProcess = {
     }
     const root = String(context.options.root), target = resolveNativeServiceTarget(root, context.space, context.options.server as string | undefined);
     const path = localProcessPath(MANAGER_PIDFILE, { root: target.root, space: context.space });
-    const raw = readPidfile(path), state = readProcessRecord(path, commandIsCotalSupervisor);
-    if (raw === "" || !["absent", "dead"].includes(state.state)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "a native manager record is live, foreign or unresolved; no legacy manager was adopted, stopped or replaced");
+    const deadPid = deadManagerPid(path);
     if (typeof context.options["console-host"] === "string" && /[\u0000- \u007f]/u.test(context.options["console-host"])) throw new CommandFailure("refused", "USAGE_INVALID", "the declared console host contains whitespace or controls; no native child was launched");
     const extra: string[] = [];
     for (const name of ["console-port", "console-host", "ws-port", "max-sessions"] as const) if (context.options[name] !== undefined) extra.push(`--${name}`, String(context.options[name]));
     if (context.managerSeatCap !== undefined) extra.push("--seat-cap", seatCapText(context.managerSeatCap));
+    if (context.managerMaxAgents !== undefined) extra.push("--max-agents", String(context.managerMaxAgents));
     if (context.managerIdleExit !== undefined) extra.push("--idle-exit", String(context.managerIdleExit));
     // A controller resume passes only its attempt and, when present, the protected token handoff
     // path and digest. Never the token, and never with a launch spec.
@@ -254,7 +272,7 @@ export const managerService: LocalProcess = {
     // A killed child leaves its custody record, and the next child claims the slot create-only and
     // never reclaims. A record whose pid is dead is retired here, under the controller's definition
     // lock, after every refusal above; a live, foreign or unreadable one refused there.
-    if (state.state === "dead") removePidPair(path, String(state.pid));
+    if (deadPid !== undefined) removePidPair(path, String(deadPid));
     // A root that only `space add --root` registered has no `.cotal` until a command writes there,
     // and the child requires one. It is made here after every refusal above, in the root registered
     // for this space and only once that root is protected, as a 0700 directory through no link.

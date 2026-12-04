@@ -1,12 +1,12 @@
 import { join } from "node:path";
 import { JetStreamApiError } from "@nats-io/jetstream";
 import { CotalEndpoint, mintCreds, newIdentity } from "@cotal-ai/core";
-import { CommandFailure, boundedValue, isCommandFailure, loadMeshes, localProcessPath, NATS_PIDFILE, oneLine, type MeshTarget } from "@cotal-ai/workspace";
+import { CommandFailure, boundedValue, brokerUrlKey, isCommandFailure, loadMeshes, localProcessPath, NATS_PIDFILE, oneLine, type MeshTarget } from "@cotal-ai/workspace";
 import { pidfileState } from "../commands/down.js";
 import { shellWord } from "./endpoint-errors.js";
 import { readOwnedLogTail, readServiceLog } from "./service-process.js";
 import { serviceInstances, instanceProjection } from "./service-instances.js";
-import { readStackJournal, STACK_DEFINITION } from "./stack-journal.js";
+import { readStackJournal, STACK_DEFINITION, stackStartedWithoutManager } from "./stack-journal.js";
 
 /** What the running local broker's own log says about its JetStream store: a write it could not
  *  make, or damage it found in a stored file. nats-server reports a stream's write error natively
@@ -27,6 +27,22 @@ export type StoreWriteObservation =
 export function recordedStore(root: string, space: string): { path: string; cap?: number } {
   const stack = readStackJournal(root)?.journal;
   const recorded = stack?.space === space && stack.broker ? stack.broker : loadMeshes().find((mesh) => mesh.space === space && mesh.root === root);
+  return storeLocation(root, recorded);
+}
+
+/** Local store details only when the journal or a local start record names this broker. */
+export function recordedStoreAtBroker(root: string, space: string, server: string): ReturnType<typeof recordedStore> | undefined {
+  const inputs = localBrokerInputs(root, space, server, readStackJournal(root));
+  return inputs && storeLocation(root, inputs);
+}
+
+function localBrokerInputs(root: string, space: string, server: string, record: ReturnType<typeof readStackJournal>) {
+  const stack = record?.journal;
+  if (stack) return stack.space === space && brokerUrlKey(stack.server) === brokerUrlKey(server) ? stack.broker : undefined;
+  return loadMeshes().find(mesh => mesh.space === space && mesh.root === root && mesh.origin === "up" && brokerUrlKey(mesh.server) === brokerUrlKey(server));
+}
+
+function storeLocation(root: string, recorded: { storeDir?: string; maxFileStore?: number } | undefined): { path: string; cap?: number } {
   return { path: recorded?.storeDir ?? join(root, ".cotal", "nats"), ...(recorded?.maxFileStore !== undefined ? { cap: recorded.maxFileStore } : {}) };
 }
 
@@ -96,6 +112,16 @@ export function storeWriteRepair(failed: Extract<StoreWriteObservation, { state:
   return `fix what failed the write to ${where}: ${failed.cause}`;
 }
 
+/** Keep a deliberately omitted manager out of the restart of the broker named by the journal. */
+export function storeWriteRestart(root: string | undefined, space: string, server: string): string {
+  try {
+    const journal = root === undefined ? undefined : readStackJournal(root)?.journal;
+    if (journal?.space === space && brokerUrlKey(journal.server) === brokerUrlKey(server) && stackStartedWithoutManager(journal))
+      return "cotal up --no-manager";
+  } catch { /* an unreadable journal cannot attribute a launch option */ }
+  return "cotal up";
+}
+
 /** The warnings nats-server logs for damage it finds in a stored file: a message block whose records
  *  do not parse, which it rebuilds without the messages from the damage on; a stream whose recovery
  *  rolled back past what a consumer had delivered; and a stream metafile that fails its checksum,
@@ -104,10 +130,12 @@ const STORE_DAMAGE = /^\[\d+\] (\S+ \S+) \[WRN\] +((?:Filestore \[[^\]]+\] index
 
 /** The newest native store write failure the running broker logged since it started, else the newest
  *  damage it logged in a stored file. */
-export function brokerStoreWrite(root: string, space: string): StoreWriteObservation {
+export function brokerStoreWrite(root: string, space: string, server?: string): StoreWriteObservation {
   let broker: { pid: number; read: () => { lines: string[]; path: string | null } } | undefined;
   try {
-    if (readStackJournal(root)?.journal.space === space) {
+    const record = readStackJournal(root);
+    if (server !== undefined && !localBrokerInputs(root, space, server, record)) return { state: "not-checked", reason: "no local start record matches the selected broker" };
+    if (record?.journal.space === space) {
       const row = serviceInstances(space).map(instanceProjection).find((item) => item.definition === STACK_DEFINITION.broker && item.observedProcess === "running");
       if (row?.pid) broker = { pid: row.pid, read: () => readServiceLog(space, row.instanceId, 20_000) };
     } else {

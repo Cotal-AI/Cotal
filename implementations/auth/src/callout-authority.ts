@@ -117,7 +117,7 @@ interface CalloutAuthorityDeps {
   /** The registry the issuance rows are written on and endpoint caller rights are read from. */
   registry: LifecycleRegistry;
   /** The proved connect-credential reader. Throws while it is not bound. */
-  reader: () => ConnectReader;
+  reader: () => ConnectReader | Promise<ConnectReader>;
   chat: Pick<ChatSessionAuthority, "isChatPrincipal" | "authorizeConnect">;
   gate: ManagerGateReads;
   /** Leader reads of the sessions store, for session redemption. */
@@ -126,6 +126,16 @@ interface CalloutAuthorityDeps {
   checkCallerPayload?: () => Promise<void>;
   /** Throws once this process must authorize nothing more: a fenced plane, a stopping replica. */
   refuse: () => void;
+}
+
+export function pluginChannelStateResolver(recordsJsm: JetStreamManager, space: string, refuse: () => void = () => {}): CalloutAuthority["resolvePluginChannelState"] {
+  return async (requestedSpace) => {
+    refuse();
+    if (requestedSpace !== space) throw new EpEnvelopeError("permission-denied", "channel routing state belongs to a different space");
+    const { state } = await readPluginChannelSpaceState(recordsJsm, space);
+    refuse();
+    return state;
+  };
 }
 
 export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
@@ -143,7 +153,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
   const recordIssuance = makeNativeIssuanceRecorder(registry, async (t) => {
     refuse();
     await connectArm(t);
-    await authorizeConnectCredential(deps.reader(), t, Date.now);
+    await authorizeConnectCredential(await deps.reader(), t, Date.now);
     if (t.act.view === "session-caller") {
       await verifySessionRedemption({
         jsm: deps.recordsJsm, space,
@@ -156,11 +166,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
     }
   });
   return {
-    resolvePluginChannelState: async (requestedSpace) => {
-      refuse();
-      if (requestedSpace !== space) throw new EpEnvelopeError("permission-denied", "channel routing state belongs to a different space");
-      return (await readPluginChannelSpaceState(deps.recordsJsm, space)).state;
-    },
+    resolvePluginChannelState: pluginChannelStateResolver(deps.recordsJsm, space, refuse),
     resolveEndpointCaller: async (t) => {
       refuse();
       // A chat session is not an actor grant, so no caller policy can name it: it is minted no
@@ -184,7 +190,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
     authorizeConnect: async (t) => {
       refuse();
       await connectArm(t);
-      await authorizeConnectCredential(deps.reader(), t, Date.now);
+      await authorizeConnectCredential(await deps.reader(), t, Date.now);
     },
     recordIssuance: async (i) => {
       refuse();
@@ -279,12 +285,13 @@ export function serveCallout(nc: CalloutConnection, args: {
   dataAccount: ServiceKeys["dataAccount"];
   issuer: UserTokenIssuer;
   hooks: CalloutAuthority;
+  beforeRelease?: () => void;
   serviceAuthority?: NativeServiceCalloutAuthority;
   limits?: AuthCalloutLimits;
   /** The connect limits, shared with the exchange in the full service. Absent: the callout keeps
    *  its own at the defaults, as a replica does. */
   connectLimiter?: ConnectLimiter;
-}): { done: Promise<void> } {
+}): { done: Promise<void>; drain(): Promise<void> } {
   const { space, dir, callout, issuer, hooks } = args;
   const resolveLedgerAcl = ledgerAclResolver(dir);
   const resolveAcl = chatAwareAclResolver(dir, resolveLedgerAcl);
@@ -298,6 +305,7 @@ export function serveCallout(nc: CalloutConnection, args: {
     token: { key: issuer.localKeySet(), issuer: issuer.issuer },
     authorizeActor: hooks.authorizeConnect,
     recordIssuance: hooks.recordIssuance,
+    ...(args.beforeRelease ? { beforeRelease: args.beforeRelease } : {}),
     // A chat principal resolves from its closed row (the agent leaf, no role); every other
     // principal from the grant ledger.
     permissionsFor: calloutPermissions(

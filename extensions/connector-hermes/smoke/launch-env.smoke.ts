@@ -53,7 +53,7 @@ const assert: typeof nodeAssert = new Proxy(nodeAssert, {
  * guarantee is the false-green shape this package keeps being bitten by. Pinning the floor turns a
  * smaller green into a red. Raise it deliberately when you add a cell; a drop means one vanished.
  */
-const EXPECTED_CELLS = 193;
+const EXPECTED_CELLS = process.platform === "linux" ? 205 : 195;
 const EXPECTED_WINDOWS_CELLS = 29;
 
 if (process.platform === "win32") {
@@ -171,7 +171,7 @@ const HOST_MARKERS = [
 const PER_SESSION = [
   "COTAL_CREDS", "COTAL_SERVERS", "COTAL_CONTROL_KEY",
   "COTAL_OWNER", "COTAL_ACTOR", "COTAL_SENTINEL_CREDS", "COTAL_BEARER_CMD",
-  "COTAL_HERMES_UV_BIN",
+  "COTAL_HERMES_UV_BIN", "COTAL_HERMES_RESUME_SOURCE",
   "COTAL_LIFECYCLE_UID", "COTAL_ID", "COTAL_ROLE", "COTAL_MODEL", "COTAL_VARIANT",
   "COTAL_AGENT_FILE", "COTAL_LINK", "COTAL_SUBSCRIBE", "COTAL_ALLOW_SUBSCRIBE",
   "COTAL_ALLOW_PUBLISH", "COTAL_CAPABILITIES", "COTAL_EVENTS", "COTAL_WORKSPACE_ROOT",
@@ -198,6 +198,23 @@ function buildLaunch(opts: LaunchOpts) {
 // ── Default allow-list (no operator extras declared) ─────────────────────────────────────────────
 const spec = buildLaunch({ space: "smoke", name: "hermes-1" });
 const env = spec.env!;
+if (process.platform === "linux") {
+  const launch = { space: "smoke", name: "hermes-bound-fork", cwd: "/srv/smoke-root", resume: "20261202_040000_111111" };
+  const approved = { cwd: launch.cwd, store: "a".repeat(64), revision: "b".repeat(64) };
+  assert.throws(() => buildLaunch({ ...launch, resumeFromHandle: true }), /approved local directory, store and revision/);
+  assert.throws(() => buildLaunch({ ...launch, resumeSource: approved }), /approved local directory, store and revision/);
+  assert.throws(() => buildLaunch({ ...launch, cwd: "/srv/other", resumeFromHandle: true, resumeSource: approved }), /approved local directory, store and revision/);
+  const bound = buildLaunch({ ...launch, resumeFromHandle: true, resumeSource: approved });
+  const reference = bound.resumeRecordSource!;
+  assert.match(reference, /^hfr1_[A-Za-z0-9_-]{24}$/);
+  assert.deepEqual(JSON.parse(bound.env!.COTAL_HERMES_RESUME_SOURCE!), { ...approved, reference });
+  assert.equal(buildLaunch(launch).env!.COTAL_HERMES_RESUME_SOURCE, undefined);
+  const restored = buildLaunch({ ...launch, resume: reference });
+  assert.equal(restored.env!.COTAL_HERMES_RESUME, reference);
+  assert.equal(restored.env!.COTAL_HERMES_RESUME_HOME, undefined);
+  assert.equal(restored.env!.COTAL_HERMES_RESUME_SOURCE, undefined);
+  assert.throws(() => buildLaunch({ space: launch.space, name: launch.name, resume: reference }), /original local launch directory/);
+}
 assert.notEqual(env.COTAL_CONTROL_SOCKET, process.env.COTAL_CONTROL_SOCKET, "the child receives its own socket");
 assert.notEqual(env.COTAL_LAUNCH_MATERIAL, process.env.COTAL_LAUNCH_MATERIAL, "the child receives its own carrier");
 assert.ok(spec.artifacts?.includes(dirname(env.COTAL_CONTROL_SOCKET!)), "the socket directory is tracked");
@@ -547,7 +564,7 @@ writeFileSync(
 writeFileSync(join(noPs, "ps"), "#!/bin/sh\necho 'ps: unavailable' >&2\nexit 1\n", { mode: 0o755 });
 writeFileSync(join(home, "config.yaml"), "plugins:\n  enabled: [cotal]\ngateway:\n  platforms:\n    cotal:\n      enabled: true\n");
 writeFileSync(join(home, "SOUL.md"), OP_SOUL);
-const guide = readFileSync(new URL("../../../docs/connect-hermes.mdx", import.meta.url), "utf8");
+const guide = readFileSync(new URL("../../../docs/hermes-connector-reference.mdx", import.meta.url), "utf8");
 const example = /`\.cotal\/agents\/([\w-]+\.md)`[^\n]*\n\n```markdown\n([\s\S]+?)\n```[\s\S]+?^cotal spawn --foreground --harness hermes --file \.cotal\/agents\/\1$/m.exec(guide);
 if (!example) throw new Error("The Hermes guide must show the agent file selected by its adopted-profile launch");
 const agentFile = join(stopRoot, example[1]);

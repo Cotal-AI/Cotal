@@ -1,1 +1,21 @@
-{ "bundle": { "targets": ["deb", "rpm"] } }
+{
+  "bundle": {
+    "targets": ["deb", "rpm"],
+    "resources": {
+      "runtime/": "runtime/",
+      "installers/command-line/cotal-linux": "bin/cotal"
+    },
+    "linux": {
+      "deb": {
+        "postInstallScript": "installers/command-line/linux-postinst",
+        "postRemoveScript": "installers/command-line/linux-postrm",
+        "files": { "/usr/lib/Cotal/package-format": "installers/package-format/deb" }
+      },
+      "rpm": {
+        "postInstallScript": "installers/command-line/linux-postinst",
+        "postRemoveScript": "installers/command-line/linux-postrm",
+        "files": { "/usr/lib/Cotal/package-format": "installers/package-format/rpm" }
+      }
+    }
+  }
+}

@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, chmodSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { homedir, userInfo } from 'node:os';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -98,6 +99,8 @@ const quitApp = async name => {
   await until(name, () => { try { process.kill(current.pid, 0); return false; } catch { return true; } }, Boolean, 30_000);
 };
 const installed = () => JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version;
+// A new Terminal window: the account's login shell with launchd's PATH. The app puts its cotal command on it.
+const terminalCotal = async () => (await execute(userInfo().shell, ['-l', '-i', '-c', 'cotal --version'], { env: { HOME: homedir(), USER: userInfo().username, TERM: 'xterm-256color', PATH: '/usr/bin:/bin:/usr/sbin:/sbin' }, timeout: 60_000 })).stdout.trim();
 let fixture, seat, manager;
 let serviceInstalled = false;
 let cleanupError;
@@ -132,11 +135,12 @@ try {
   await run('/usr/bin/open', ['-n', app]);
   const firstApp = await until('visible N app', () => ax('describe'), value => value.visible);
   record('app N kernel lifetime', { ...firstApp, birth: lifetime.processBirth(firstApp.pid) });
+  await until('cotal command N in a new login shell', terminalCotal, text => text.includes('0.164.8'), 30_000);
   await ax('settings');
   await until('initial publication gap', () => ax('text', 'settings-update-summary'), text => text.includes('still being prepared'));
   mode = 'valid';
   await ax('click', 'check-updates');
-  await until('visible candidate remains uninstalled', () => ax('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Restart to update'));
+  await until('visible candidate remains uninstalled', () => ax('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
   assert.equal(installed(), '0.164.8');
   assert.equal(requests.filter(item => item.path === '/update.tar.gz').length, 0, 'A visible app does not repeatedly download');
   // Exercise shared preference through the actual public CLI, not a private settings fixture.
@@ -155,7 +159,7 @@ try {
   await ax('settings');
   mode = 'slow';
   await ax('click', 'check-updates');
-  await until('slow candidate', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('slow candidate', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   let count = requests.filter(item => item.path === '/update.tar.gz').length;
   await ax('close');
   await until('hidden slow download started', async () => requests.filter(item => item.path === '/update.tar.gz').length, value => value > count);
@@ -172,7 +176,7 @@ try {
   await until('N visible before Quit download control', () => ax('describe'), value => value.visible);
   await ax('settings');
   mode = 'slow'; await ax('click', 'check-updates');
-  await until('second slow candidate', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('second slow candidate', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   count = requests.filter(item => item.path === '/update.tar.gz').length;
   await ax('close');
   await until('second hidden slow download started', async () => requests.filter(item => item.path === '/update.tar.gz').length, value => value > count);
@@ -183,7 +187,7 @@ try {
   mode = 'publication'; await run('/usr/bin/open', ['-n', app]);
   await until('N reopened after cancelled download', () => ax('describe'), value => value.visible);
   await ax('settings'); mode = 'valid'; await ax('click', 'check-updates');
-  await until('candidate for permission control', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('candidate for permission control', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   async function bridgeStarts(seconds) {
     const owned = await ax('describe');
     const seen = new Set();
@@ -223,20 +227,34 @@ try {
     await until(`${control} manifest requested`, async () => requests.filter(item => item.path === '/latest.json').length, count => count > priorRequests);
     if (control !== 'missing-signature') {
       await ax('settings');
-      await until(`${control} candidate`, () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+      await until(`${control} candidate`, () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
       const priorDownloads = requests.filter(item => item.path === '/update.tar.gz').length;
       await ax('click', 'restart-update');
       await until(`${control} native download requested`, async () => requests.filter(item => item.path === '/update.tar.gz').length, count => count > priorDownloads);
     }
-    await until(`${control} native refusal`, () => ax('text', 'settings-update-summary'), text => text.includes('failed:'));
+    if (control === 'install-error') {
+      await until('signed invalid installer is ready', () => ax('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+      await ax('click', 'restart-update');
+    }
+    const refusal = control === 'interrupted' ? 'The download was interrupted.' : control === 'bad-signature' ? 'The downloaded update could not be verified.' : 'failed:';
+    await until(`${control} native refusal`, () => ax('text', 'settings-update-summary'), text => text.includes(refusal));
     assert.equal(installed(), '0.164.8');
     const healthy = await call('daemon', 'status');
     assert.equal(healthy.ok, true); assert.equal(healthy.result.version, '0.164.8');
     record(`${control} preserves running N`, { version: installed(), daemon: healthy.result.pid });
+    if (control === 'bad-signature' || control === 'interrupted') {
+      // The failed download offers Retry download. Restart the test app to check a different manifest.
+      await quitApp(`N exited after ${control}`);
+      mode = 'publication';
+      await run('/usr/bin/open', ['-n', app]);
+      await until(`N visible after ${control}`, () => ax('describe'), value => value.visible);
+      await ax('settings');
+      await until(`manifest reset after ${control}`, () => ax('text', 'settings-update-summary'), text => text.includes('still being prepared'));
+    }
   }
   mode = 'valid';
   await ax('click', 'check-updates');
-  await until('valid manifest after controls', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('valid manifest after controls', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   const started = await seat.spawn(manager.instanceId); // A refusal here is a prerequisite failure, never a substituted seat.
   const seatBirth = lifetime.processBirth(started.pid);
   assert.ok(seatBirth, 'Actual PTY child birth must be readable');
@@ -244,9 +262,16 @@ try {
   const occupiedDaemon = (await call('daemon', 'status')).result;
   const preApplyApp = await ax('describe');
   await ax('settings');
-  await until('Restart action', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('Download action', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   if (hiddenApply) await ax('close');
-  else await ax('click', 'restart-update');
+  else {
+    assert.ok((await run(node, [cli, 'update', '--auto', 'off'])).includes('Automatic updates: off'));
+    await ax('click', 'check-updates');
+    await until('manual update available with automatic updates off', () => ax('text', 'settings-update-summary'), text => text.includes('Automatic updates are off. Choose Download update.'));
+    await ax('click', 'restart-update');
+    await until('verified manual update', () => ax('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+    await ax('click', 'restart-update');
+  }
   await until('target app bundle replaced', async () => installed(), version => version === '0.164.9');
   const held = await until('real launchd watcher holds old occupied service', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.8' && reply.result.generation?.waiting?.includes('seat'));
   assert.equal(held.result.pid, occupiedDaemon.pid);
@@ -257,6 +282,12 @@ try {
   await seat.stop(manager.instanceId); seat = undefined;
   await until('target service and ready Manager', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.managers?.every(item => item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')));
   await until('app confirms updated target', () => ax('text', 'applied-update'), text => text === 'Updated to Cotal 0.164.9.');
+  if (!hiddenApply) {
+    await ax('settings');
+    await ax('click', 'check-updates');
+    await until('updated app still reports automatic updates are off', () => ax('text', 'settings-update-summary'), text => text === 'Automatic updates are off. You are up to date.');
+    record('explicit replacement with automatic updates off', { version: installed() });
+  }
   await quitApp('first target app exited');
   await run('/usr/bin/open', ['-n', app]);
   await until('second target start visible', () => ax('describe'), value => value.visible);
@@ -264,6 +295,8 @@ try {
   assert.ok(!secondResult.nodes.some(item => item.text.includes('Updated to Cotal 0.164.9.')), 'The result line is first-session only');
   record('second start result retired', { version: installed() });
   assert.equal((await run(node, [cli, '--version'])).trim().includes('0.164.9'), true);
+  record('cotal command after the update in a new login shell', await terminalCotal());
+  assert.equal((await terminalCotal()).includes('0.164.9'), true);
   const inventory = JSON.parse(readFileSync(join(runtime, 'desktop-runtime.json'), 'utf8'));
   for (const file of inventory.files) assert.equal(createHash('sha256').update(readFileSync(join(runtime, file.path))).digest('hex'), file.sha256);
   const seeded = join(runtime, 'seeded-connectors');

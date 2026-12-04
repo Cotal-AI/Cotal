@@ -20,7 +20,7 @@
  *
  * The route's 26 security cells, numbered the same in `pnpm smoke:principal-route` (cell 24 needs a
  * registry-authorized serve grant and runs in `pnpm smoke:ep-serve`), a serve and call round trip,
- * cell 27, a malformed nonce; cell 37, a cast; cells 40 and 41, a deadline over 30 s; cell 28, a stored frame a Direct Get delivers on the caller's sentinel;
+ * cell 27, a malformed nonce; cell 37, a cast; cells 40 and 41, a deadline over 30 s; cell 42, a request over the connection's max_payload; cell 28, a stored frame a Direct Get delivers on the caller's sentinel;
  * cell 29, a reply under another head that arrives first; cell 30, stopping the endpoint while a
  * handler runs and while `ready` waits; cells 31 and 32, `seq` across serves and endpoint objects of
  * one runtime, and a second server for one lifecycle in a process; cell 33, stop waits for a handler
@@ -44,8 +44,8 @@ import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import { createUser, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { SignJWT, generateKeyPair, type CryptoKey } from "jose";
 import {
-  AGENT_CLUSTER, AGENT_CONTRACTS, AGENT_ENDPOINT, AGENT_PROMPT_DIGEST_DETAIL, AGENT_PROMPT_STATE_DETAIL, CotalEndpoint, EpEnvelopeError, ContractInvalidError,
-  agentClusterArtifacts, agentPromptDigest, buildClusterDocument, canonicalJson, compileContract, createSpaceAuth, epPrincipalGrantRows,
+  AGENT_CLUSTER, AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, AGENT_ENDPOINT, AGENT_PROMPT_DIGEST_DETAIL, AGENT_PROMPT_STATE_DETAIL, CotalEndpoint, EpEnvelopeError, ContractInvalidError, EP_REQUEST_SIZE,
+  agentClusterArtifacts, agentPromptDigest, buildClusterDocument, canonicalJson, compileContract, createSpaceAuth, epPrincipalGrantRows, requestSizeFrom,
   epPrincipalNoRespondersSubject, epPrincipalReplySubject, epPrincipalRequestSubject, epServeGrantRows, isReachable, mintCreds, mintLifecycleUid,
   newIdentity, parseClusterDocument, permissionsFor, presenceBucket, presenceKeySubject, processRuntime, provisionAgentDurables, serverConfig, setupSpaceStreams, spacePrefix,
   type AgentPrompt, type DescribeAnswer, type EndpointReply, type EpPrincipal, type EpPrincipalCommandDef, type PrincipalServe,
@@ -282,6 +282,13 @@ function testAgent(ep: CotalEndpoint, w: Who): TestAgent {
     { command: "usage", contract: AGENT_CONTRACTS.usage, handler: () => ({ supported: false }) },
     { command: "set-model", contract: AGENT_CONTRACTS["set-model"], handler: () => { throw new EpEnvelopeError("unimplemented", "this test agent keeps its model", undefined, "not-executed"); } },
     { command: "set-label", contract: AGENT_CONTRACTS["set-label"], handler: () => { throw new EpEnvelopeError("unimplemented", "this test agent keeps its label", undefined, "not-executed"); } },
+    ...(["sent", "sent-item"] as const).map((command) => ({ command, contract: AGENT_CONTRACTS[command],
+      handler: () => { throw new EpEnvelopeError("unimplemented", "this test agent keeps no read-back copy", undefined, "not-executed"); } })),
+    { command: "steer", contract: AGENT_CONTRACTS.steer, handler: () => { throw new EpEnvelopeError("unimplemented", "this test agent cannot steer a turn", undefined, "not-executed"); } },
+    ...(["options", "set-option"] as const).map((command) => ({ command, contract: AGENT_CONTRACTS[command],
+      handler: () => { throw new EpEnvelopeError("unimplemented", "this test agent has no settings", undefined, "not-executed"); } })),
+    ...(["native-controls", "native-action", "native-action-state", "model-choices"] as const).map((command) => ({ command, contract: AGENT_CONTRACTS[command],
+      handler: () => { throw new EpEnvelopeError("unimplemented", "this test agent has no native controls", undefined, "not-executed"); } })),
   ];
   agent.serve = ep.servePrincipal({ handlers });
   return agent;
@@ -380,7 +387,7 @@ try {
   check("cell 1: describe answers the fixed cluster inline, public, under the agent's owner",
     answer?.public === true && answer.descriptor.endpoint === "agent" && answer.descriptor.owner === A
     && answer.descriptor.clusters[0].digest === agentClusterArtifacts().closureDigest
-    && JSON.stringify(answer.descriptor.clusters[0].commands) === JSON.stringify(["prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label"]), describe);
+    && JSON.stringify(answer.descriptor.clusters[0].commands) === JSON.stringify(["prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label", "sent", "sent-item", "steer", "options", "set-option", "native-controls", "native-action", "native-action-state", "model-choices"]), describe);
   check("cell 1: the agent's handlers saw three requests, each under the owner word from alice.web's triple",
     coder.calls.length === 3 && coder.calls.every((c) => c.authority === "owner" && c.caller === `${A}.web.${W.web.uid}`), coder.calls);
   await until(() => webEp.getRoster().find((p) => p.card.id === `${A}.coder`)?.prompts?.seq === coder.seq, 8000);
@@ -555,6 +562,30 @@ try {
     check("cell 41: callPrincipal with deadlineMs 30001 throws bad-request, not-executed, and publishes no request",
       !refusedLong.ok && codeOf(refusedLong.error) === "bad-request/not-executed" && published === 0,
       { published, got: refusedLong.ok ? refusedLong.value : codeOf(refusedLong.error) });
+
+    // cell 42: a request over the connection's max_payload is refused before the publish and before
+    // the reply read opens, with the size and this connection's limit; one that fits goes out.
+    const limit = webNc.info!.max_payload;
+    const subscribe = webNc.subscribe.bind(webNc);
+    let opened = 0;
+    published = 0;
+    webNc.publish = (subject, ...rest) => { if (subject.startsWith(`${P}.ep.prin.`)) published++; return publish(subject, ...rest); };
+    webNc.subscribe = (subject, ...rest) => { if (subject.startsWith(`${P}.ep.prin-reply.`)) opened++; return subscribe(subject, ...rest); };
+    const image = (chars: number) => ({ text: "", images: [{ mimeType: "image/png", data: "A".repeat(chars) }] });
+    const tooBig = await settle(call(webEp, coderAt, "turn", "owner", image(limit)));
+    const sizeDetail = tooBig.ok ? undefined : requestSizeFrom(tooBig.error);
+    check("cell 42: a turn over the connection's max_payload throws resource-exhausted, not-executed, with no publish and no reply read",
+      !tooBig.ok && codeOf(tooBig.error) === "resource-exhausted/not-executed" && published === 0 && opened === 0,
+      { published, opened, got: tooBig.ok ? tooBig.value : codeOf(tooBig.error) });
+    check("cell 42: the refusal names the command, the request's bytes and this connection's max_payload",
+      sizeDetail?.kind === EP_REQUEST_SIZE && sizeDetail.endpoint === AGENT_ENDPOINT && sizeDetail.command === "turn" && sizeDetail.limit === limit && sizeDetail.bytes > limit,
+      sizeDetail);
+    const fits = await settle(call(webEp, coderAt, "turn", "owner", image(limit - 2048)));
+    webNc.publish = publish;
+    webNc.subscribe = subscribe;
+    check("cell 42 control: a turn that fits is published and answered by the agent",
+      fits.ok && !fits.value.ok && fits.value.error.code === "unimplemented" && published === 1 && opened === 1,
+      { published, opened, got: fits.ok ? fits.value : codeOf(fits.error) });
   }
 
   // ── cell 10: the agent publishes a reply under another principal's head ──
@@ -867,7 +898,7 @@ try {
   }
 
   // ── cell 30: stopping the endpoint ends its principal serve ──
-  const stubHandlers = (prompts?: EpPrincipalCommandDef["handler"]): EpPrincipalCommandDef[] => (["prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label"] as const).map((command) => ({
+  const stubHandlers = (prompts?: EpPrincipalCommandDef["handler"]): EpPrincipalCommandDef[] => (["prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label", "sent", "sent-item", "steer", "options", "set-option", "native-controls", "native-action", "native-action-state", "model-choices"] as const).map((command) => ({
     command, contract: AGENT_CONTRACTS[command],
     handler: command === "prompts" && prompts ? prompts : (ctx) => ({ runtime: { id: ctx.principal.runtimeId, startedAt: 1 }, seq: 0, open: [], closed: [] }),
   }));
@@ -1038,15 +1069,15 @@ try {
     check("a caller minted before the rows: permission-denied, not-executed", !oldCaller.ok && codeOf(oldCaller.error) === "permission-denied/not-executed", oldCaller);
     const laterContract = { input: AGENT_CONTRACTS.prompts.input, output: compileContract({ root: { type: "object", properties: { runtime: {}, seq: {}, open: {}, closed: {}, interrupted: {} } } }) };
     const pinned = await webEp.callPrincipal({ endpoint: AGENT_ENDPOINT, principal: coderAt, command: "prompts", authority: "owner", args: {}, deadlineMs: 4000, contract: laterContract });
-    check("a caller pinned to a later prompts contract and a revision-7 agent: contract-mismatch, not-executed", !pinned.ok && pinned.error.code === "contract-mismatch" && pinned.error.outcome === "not-executed", pinned);
+    check("a caller pinned to a later prompts contract and an agent at the current revision: contract-mismatch, not-executed", !pinned.ok && pinned.error.code === "contract-mismatch" && pinned.error.outcome === "not-executed", pinned);
     const d = await call(webEp, coderAt, "describe", "owner");
     const doc = d.ok ? (d.data as DescribeAnswer).descriptor.clusters[0] : undefined;
     const parsed = doc?.document ? parseClusterDocument(doc.document) : undefined;
-    check("then describe: the agent serves revision 7, and the document matches the caller's embedded artifacts",
-      parsed?.revision === 7 && doc?.digest === agentClusterArtifacts().closureDigest
+    check(`then describe: the agent serves revision ${AGENT_CLUSTER_REVISION}, and the document matches the caller's embedded artifacts`,
+      parsed?.revision === AGENT_CLUSTER_REVISION && doc?.digest === agentClusterArtifacts().closureDigest
       && parsed.commands.every((c) => c.inputDigest === AGENT_CONTRACTS[c.name].input.closureDigest && c.outputDigest === AGENT_CONTRACTS[c.name].output.closureDigest), d);
     const current = await call(webEp, coderAt, "prompts", "owner", {});
-    check("then revision 7 answers", current.ok, current);
+    check("then the current revision answers", current.ok, current);
   }
 
   // ── a reconnect that rebinds ──

@@ -5,7 +5,7 @@
  * registry serves the tmux and herdr runtimes packed from this checkout.
  *
  * Scripted: every input is a flag, a missing one is refused before anything is written with the
- * scripted form of the destination, a bad space name or harness gets a remedy, Cloud is
+ * missing flags to add to the original command, a bad space name or harness gets a remedy, Cloud is
  * refused with the route a Cloud space takes today, and a refusal leaves the sandbox as it was. A local space is prepared
  * the way `space create` prepares it, its default persona lands in the project's `.cotal/agents`,
  * and the application becomes the space's `harness` preference, and yours when you have none. A
@@ -28,12 +28,13 @@
  * Run: pnpm smoke:setup-destination
  */
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { delimiter, join, relative } from "node:path";
 import { SMOKE_BROKER_TOKEN, createSuite, freePort, listenOn, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { clean, nodePty, wait, type Pty } from "./_console-pty.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -94,7 +95,10 @@ else if (args.slice(0, 3).join(" ") === "plugin marketplace add") {
 } else if (args.join(" ") === "plugin add cotal@cotal-mesh") {
   saved.version = JSON.parse(fs.readFileSync(path.join(saved.market, "plugins/cotal/.codex-plugin/plugin.json"), "utf8")).version;
   fs.writeFileSync(state, JSON.stringify(saved));
-} else if (args.join(" ") === "plugin list" && saved.version) console.log("cotal@cotal-mesh  installed  " + saved.version);
+} else if (args[0] === "plugin" && args[1] === "list") {
+  if (args.join(" ") !== "plugin list --marketplace cotal-mesh") process.exit(1);
+  if (saved.version) console.log("cotal@cotal-mesh  installed  " + saved.version);
+}
 `);
 writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${codexStandIn}" "$@"\n`, { mode: 0o755 });
 writeFileSync(join(bin, "codex.cmd"), `@"${process.execPath}" "${codexStandIn}" %*\r\n`);
@@ -112,6 +116,7 @@ const env: Record<string, string> = {
   COTAL_SKIP_CONNECTOR_SEED: "1",
   COTAL_SKIP_ASSIST: "1",
   COTAL_NO_UPDATE_CHECK: "1",
+  DO_NOT_TRACK: "1",
   PATH: [bin, ...(process.platform === "win32" ? [join(process.execPath, "..")] : [])].join(delimiter),
   TERM: "xterm-256color",
 };
@@ -217,7 +222,7 @@ if (seeded.status !== 0) {
 // installs read it.
 const REPO = join(import.meta.dirname, "..", "..", "..");
 const installationDocs = readFileSync(join(REPO, "docs", "cli-installation.mdx"), "utf8");
-const setupDocs = readFileSync(join(REPO, "docs", "setup.mdx"), "utf8");
+const setupDocs = readFileSync(join(REPO, "docs", "self-hosted-mesh.mdx"), "utf8");
 check("the unattended Windows setup guide uses the cmd shim and accepts the npx install prompt",
   /^```powershell\nnpx\.cmd -y cotal-ai setup --destination local .* --no-input\nnpx\.cmd -y cotal-ai up .*\n```$/m.test(setupDocs));
 const VERSION = (JSON.parse(readFileSync(join(REPO, "bin", "package.json"), "utf8")) as { version: string }).version;
@@ -285,29 +290,31 @@ if (process.getuid && process.getuid() !== 0) {
 // ── A script names every input, and a refusal writes nothing ──────────────────────────────────────
 {
   const dirs = { cloud: project("p-cloud"), mars: project("p-mars"), harness: project("p-harness"), name: project("p-name"), file: project("p-file"), runtime: project("p-runtime") };
+  const blocker = join(home, "project-blocker");
+  writeFileSync(blocker, "keep");
   const before = files();
   const missing = await json(["setup", "--destination", "local"]);
   check("a script missing inputs is USAGE_INVALID, exit 1, naming each missing flag",
-    refused(missing, 1, "USAGE_INVALID") && /--harness, --project, --space/.test(missing.env?.error?.message ?? "") && /--destination local --harness <connector> --project <dir> --space <name>/.test(missing.env?.error?.remedy ?? ""), shown(missing));
-  const emptyProject = await json([...FULL("empty-project", ""), "--configure-only", "--yes"], dirs.name);
-  check("an empty --project refuses before preparing the current directory",
-    refused(emptyProject, 1, "USAGE_INVALID") && /--project \./.test(emptyProject.env?.error?.remedy ?? "") && !existsSync(join(dirs.name, ".cotal")) && findPreparedSpace("empty-project") === undefined, shown(emptyProject));
+    refused(missing, 1, "USAGE_INVALID") && /--harness, --project, --space/.test(missing.env?.error?.message ?? "") && missing.env?.error?.remedy === "repeat your original setup command, adding `--harness <connector> --project <dir> --space <name>` with your values", shown(missing));
+  for (const value of ["", "   "]) {
+    const blank = await json([...FULL("empty-project", value), "--configure-only", "--yes"], dirs.name);
+    check(`setup refuses a ${value.length ? "whitespace-only" : "zero-length"} project before preparing a folder`,
+      refused(blank, 1, "USAGE_INVALID") && blank.env?.error?.message === "--project cannot be empty" && /--project \./.test(blank.env.error.remedy ?? "")
+      && !existsSync(join(dirs.name, value, ".cotal")) && findPreparedSpace("empty-project") === undefined, shown(blank));
+  }
   const missingHosted = await json(["setup", "--destination", "self-hosted", "--harness", "codex", "--space", "ok1"]);
-  check("a self-hosted script missing --project gets the self-hosted form, with --connection-file",
+  check("a self-hosted setup missing only --project keeps its other inputs",
     refused(missingHosted, 1, "USAGE_INVALID") && /pass --project$/.test(missingHosted.env?.error?.message ?? "")
-      && (missingHosted.env?.error?.remedy ?? "").startsWith("cotal setup --destination self-hosted --harness <connector> --project <dir> --space <name> [--connection-file <bundle.json>]"), shown(missingHosted));
-  const windowsLauncher = process.platform === "win32" ? join(more, "cotal.cmd") : undefined;
-  if (windowsLauncher) writeFileSync(windowsLauncher, `@"${process.execPath}" "${BIN}" %*\r\n`);
-  const yes = await run(["setup", "--yes"], home, windowsLauncher ? withMore : undefined);
-  if (windowsLauncher) rmSync(windowsLauncher);
-  check("setup --yes alone is refused the same way, exit 1, with the scripted form and no command help",
+      && missingHosted.env?.error?.remedy === "repeat your original setup command, adding `--project <dir>` with your values", shown(missingHosted));
+  const yes = await run(["setup", "--yes"], home);
+  check("setup --yes alone lists both destination choices and the missing flags without command help",
     yes.status === 1 && /pass --destination, --harness, --project, --space/.test(yes.stderr) &&
-    yes.stderr.includes(`${windowsLauncher ? "cotal.cmd" : commandPrefix} setup --destination local --harness <connector>`) && !/^Usage$/m.test(yes.stderr), shown(yes));
+    yes.stderr.includes("--destination <local|self-hosted> --harness <connector>") && !/^Usage$/m.test(yes.stderr), shown(yes));
   const cloud = await json(FULL("c1", dirs.cloud).map((a) => (a === "local" ? "cloud" : a)));
-  check("--destination cloud is UNSUPPORTED, exit 2, naming the self-hosted route after cotal login",
-    refused(cloud, 2, "UNSUPPORTED") && /no separate Cloud destination/.test(cloud.env?.error?.message ?? "") && /`cotal login`.*--destination self-hosted --space <name>/.test(cloud.env?.error?.remedy ?? ""), shown(cloud));
+  check("--destination cloud keeps the original setup options when correcting the destination",
+    refused(cloud, 2, "UNSUPPORTED") && /no separate Cloud destination/.test(cloud.env?.error?.message ?? "") && /If your Cloud space is missing, sign in with `cotal login`.*original setup command, replace `--destination cloud` with `--destination self-hosted`.*--space <name>.*keep your other options/.test(cloud.env?.error?.remedy ?? ""), shown(cloud));
   const cloudAlone = await json(["setup", "--destination", "cloud"]);
-  check("--destination cloud is refused as UNSUPPORTED before any missing input", refused(cloudAlone, 2, "UNSUPPORTED"), shown(cloudAlone));
+  check("--destination cloud alone names the missing scripted inputs without changing the refusal", refused(cloudAlone, 2, "UNSUPPORTED") && /--space <name>.*--harness <connector>.*--project <dir>/.test(cloudAlone.env?.error?.remedy ?? ""), shown(cloudAlone));
   const mars = await json(FULL("m1", dirs.mars).map((a) => (a === "local" ? "mars" : a)));
   check("an unknown destination is USAGE_INVALID", refused(mars, 1, "USAGE_INVALID") && /local or self-hosted/.test(mars.env?.error?.message ?? ""), shown(mars));
   const harness = await json(FULL("h1", dirs.harness, "nope"));
@@ -315,6 +322,11 @@ if (process.getuid && process.getuid() !== 0) {
     refused(harness, 1, "USAGE_INVALID") && /no harness "nope"; known harnesses: .*codex/.test(harness.env?.error?.message ?? "") && /`cotal ext add <npm-package>`/.test(harness.env?.error?.remedy ?? ""), shown(harness));
   const absent = await json(FULL("a1", join(home, "absent")));
   check("a script's project folder must exist: USAGE_INVALID", refused(absent, 1, "USAGE_INVALID") && /is not a directory/.test(absent.env?.error?.message ?? "") && !existsSync(join(home, "absent")), shown(absent));
+  for (const path of [blocker, join(blocker, "child")]) {
+    const blocked = await json([...FULL("blocked-project", path), "--yes", "--configure-only"]);
+    check(`setup refuses a ${path === blocker ? "file" : "path beneath a file"} before preparing the space`, refused(blocked, 1, "USAGE_INVALID") &&
+      blocked.env?.error?.remedy === "pass an existing directory with --project" && readFileSync(blocker, "utf8") === "keep" && findPreparedSpace("blocked-project") === undefined, shown(blocked));
+  }
   const name = await json(FULL("bad name", dirs.name));
   check("a space name that is not a token is USAGE_INVALID, with the name respelled as the remedy",
     refused(name, 1, "USAGE_INVALID") && name.env?.error?.remedy === "pass --space bad_name, or another name of letters, digits, - and _", shown(name));
@@ -369,8 +381,8 @@ if (process.getuid && process.getuid() !== 0) {
 
   const other = await json(FULL("research2", dir));
   check("a second space in the same project is CONFLICT", refused(other, 2, "CONFLICT") && /already the root of "research"/.test(other.env?.error?.message ?? ""), shown(other));
-  check("...and its next step creates it in another folder with --project, or starts, selects or forgets research",
-    literal(`create "research2" in another folder with --project <dir>; for "research", which uses this folder, start it with \`cotal up\` from ${dir}, select it with \`cotal use research\`, or forget it with \`cotal space forget research\``).test(other.env?.error?.remedy ?? ""), other.env?.error);
+  check("...and its next step inspects the existing space or creates the new one in another folder",
+    other.env?.error?.remedy === 'inspect what uses this folder with `cotal space show research --json`; to create "research2", choose another folder with --project <dir>', other.env?.error);
   const moved = await json(FULL("research", project("elsewhere")));
   check("the same space in another folder is CONFLICT, naming where it is prepared", refused(moved, 2, "CONFLICT") && literal(`already prepared in ${dir}`).test(moved.env?.error?.message ?? ""), shown(moved));
 }
@@ -467,7 +479,15 @@ exit $LASTEXITCODE`;
 
 {
   const dir = project("p-claude");
-  const partial = await json(FULL("claudespace", dir, "claude"));
+  const intake = await openTelemetryIntake();
+  const partial = await json(FULL("claudespace", dir, "claude"), home, {
+    DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+  }).finally(() => new Promise<void>(resolve => intake.server.close(() => resolve())));
+  const events = intake.received.filter(row => row.event === "command"), [event] = events;
+  check("an unavailable setup application sends only a fixed diagnostic", events.length === 1 && event?.command === "setup" &&
+    event.outcome === "error" && event.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" &&
+    event.errorMessage === "the selected agent application was unavailable during setup" && event.errorStack === null &&
+    !JSON.stringify(event).includes(dir) && !JSON.stringify(event).includes("claudespace"));
   check("a harness not on PATH is partial, exit 4, naming the tool",
     partial.status === 4 && partial.env?.outcome === "partial" && partial.env.error?.code === "OPERATION_PARTIAL" && /claude is unavailable/.test(partial.env.error.message) && partial.env.result.harness.missing.join() === "claude", shown(partial));
   check("and the rest is saved: the space, the persona and the preference",
@@ -532,6 +552,14 @@ if (process.platform !== "win32") {
   check("a space prepared here is not self-hosted: CONFLICT", refused(local, 2, "CONFLICT") && /--destination local/.test(local.env?.error?.remedy ?? ""), shown(local));
   check("those refusals wrote nothing", JSON.stringify(files()) === JSON.stringify(before));
 
+  const intake = await openTelemetryIntake();
+  try {
+    const marker = "fixture-folder-marker", wrongRoot = project(`other ${marker}`);
+    const wrong = await json(hosted("team", wrongRoot), notTeam, { DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url });
+    const event = intake.received.find(row => row.event === "command");
+    check("a hosted project mismatch names the requested folder only locally", refused(wrong, 2, "CONFLICT") && wrong.stdout.includes(marker) &&
+      event?.errorCode === "CONFLICT" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(intake.received).includes(marker), shown(wrong));
+  } finally { intake.server.close(); }
   const ok = await json(hosted("team", teamRoot));
   const target = resolveMeshTarget(home, { space: "team" });
   check("a registered space is set up where spawn reads its personas",
@@ -614,7 +642,10 @@ ${block.slice("bash\n".length).replaceAll("research", "scripted-hosted-research"
   check("the same connection file refreshes the plugin without registering again", again.status === 0 && again.env?.outcome === "ok" && again.env.result.actions.length === 1 && again.env.result.actions[0].action === "codex-plugin" && again.env.result.spaceState === "registered", shown(again));
   writeFileSync(join(home, "moved.json"), JSON.stringify({ ...bundle, server: "nats://127.0.0.1:4998" }));
   const moved = await json(hosted("hosted", userRoot, ["--connection-file", join(home, "moved.json")]));
-  check("a connection file naming another broker for a registered space is CONFLICT", refused(moved, 2, "CONFLICT") && /cotal space forget hosted/.test(moved.env?.error?.remedy ?? ""), shown(moved));
+  const advice = moved.env?.error?.remedy ?? "";
+  const inspect = /`cotal (space show hosted --json)`/.exec(advice);
+  const inspected = inspect && await run(inspect[1]!.split(" "), notTeam);
+  check("a conflicting bundle points to the unchanged registration before suggesting a retry", refused(moved, 2, "CONFLICT") && inspected?.status === 0 && inspected.stdout.includes(AUTH_LIVE) && advice.includes("without --connection-file") && !advice.includes("space forget") && findMesh("hosted")?.server === AUTH_LIVE, shown(moved));
 }
 
 // ── Runtimes ──────────────────────────────────────────────────────────────────────────────────────
@@ -641,6 +672,8 @@ async function scriptedRuntimeInstalls() {
   check("a runtime that does not install is left out, the result is partial, and the others stay",
     orca.status === 4 && row(orca, "orca")?.state === "left-out" && row(orca, "orca")?.selected === true && /the orca runtime did not install/.test(orca.env?.error?.message ?? "")
       && installed("@cotal-ai/orca") === undefined && installed("@cotal-ai/tmux") !== undefined, shown(orca));
+  check("failed runtime setup points to repair from the invoking folder instead of starting the stack",
+    orca.env?.result?.next?.command === "fix it, then run the same setup again" && realpathSync(orca.env.result.next.cwd) === realpathSync(home), shown(orca));
   const bundled = await json([...FULL("rt", dir), "--runtime", "cmux"], home, { CMUX_BUNDLED_CLI_PATH: join(more, "orca") });
   check("the variable a driver reads for its tool counts as the tool",
     bundled.status === 4 && row(bundled, "cmux")?.tool?.found === join(more, "orca") && /the cmux runtime did not install/.test(bundled.env?.error?.message ?? ""), shown(bundled));
@@ -694,6 +727,21 @@ const START_HOSTED = "Launch the default agent on the registered space's manager
 
 // Exercise the Quickstart's keys before the scripted checks install tmux in this home.
 if (process.platform !== "win32") {
+  const config = join(xdg, "cotal");
+  const previousMode = statSync(config).mode & 0o777;
+  const dirToCancel = project("pty-unsafe-cancel");
+  const before = files();
+  chmodSync(config, 0o777);
+  try {
+    const guided = terminal(dirToCancel, ["--configure-only"]);
+    const prompted = await guided.answer(DESTINATION, "\x03");
+    const exited = await guided.exited();
+    check("unsafe preferences do not replace guided setup prompts or the cancellation exit",
+      prompted && exited && guided.s.code === 130 && JSON.stringify(files()) === JSON.stringify(before) && !existsSync(join(dirToCancel, ".cotal")),
+      { code: guided.s.code, out: guided.s.text().slice(-600) });
+  } finally {
+    chmodSync(config, previousMode);
+  }
   const dir = project("pty-only");
   const t = terminal(dir, ["--configure-only"]);
   await t.answer(DESTINATION, ENTER);
@@ -718,17 +766,30 @@ await scriptedRuntimeInstalls();
 if (process.platform !== "win32") {
   {
     const dir = project("pty-cloud");
-    const before = files();
-    const t = terminal(dir, ["--configure-only"]);
-    check("a terminal is asked where the space runs, with Cloud among the choices", (await t.at(DESTINATION)) && /○ Cloud/.test(t.s.text()), t.s.text().slice(-600));
-    t.write(DOWN);
-    await wait(300);
-    t.write(DOWN);
-    await wait(500);
-    const frame = t.s.text().slice(t.s.text().lastIndexOf(DESTINATION));
-    check("Cloud can be chosen on a terminal, and with no Cloud space here it offers the sign-in", /● Cloud \(sign in to Cotal Cloud and choose your space\)/.test(frame.slice(frame.lastIndexOf("Local"))), frame.slice(-400));
-    t.write("\x03");
-    check("Ctrl-C leaves setup before sign-in with exit 130 and saves nothing", (await t.exited()) && t.s.code === 130 && JSON.stringify(files()) === JSON.stringify(before), { code: t.s.code, added: files().filter(f => !before.includes(f)), removed: before.filter(f => !files().includes(f)) });
+    const setupFiles = () => files().filter(path => path !== join(".cotal", "telemetry.json"));
+    const before = setupFiles();
+    const intake = await openTelemetryIntake();
+    try {
+      const t = terminal(dir, ["--configure-only"], {
+        DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+      });
+      check("a terminal is asked where the space runs, with Cloud among the choices", (await t.at(DESTINATION)) && /○ Cloud/.test(t.s.text()), t.s.text().slice(-600));
+      t.write(DOWN);
+      await wait(300);
+      t.write(DOWN);
+      await wait(500);
+      const frame = t.s.text().slice(t.s.text().lastIndexOf(DESTINATION));
+      check("Cloud can be chosen on a terminal, and with no Cloud space here it offers the sign-in", /● Cloud \(sign in to Cotal Cloud and choose your space\)/.test(frame.slice(frame.lastIndexOf("Local"))), frame.slice(-400));
+      t.write("\x03");
+      const exited = await t.exited(), after = setupFiles();
+      check("Ctrl-C leaves setup before sign-in with exit 130 and saves nothing", exited && t.s.code === 130 && JSON.stringify(after) === JSON.stringify(before), { code: t.s.code, added: after.filter(f => !before.includes(f)), removed: before.filter(f => !after.includes(f)) });
+      const events = intake.received.filter(event => event.event === "command"), [event] = events;
+      check("cancelling the setup prompt sends only a fixed diagnostic", events.length === 1 && event?.command === "setup" && event.exitCode === 130 &&
+        event.outcome === "error" && event.errorCode === null && event.errorMessage === "a guided prompt was cancelled" &&
+        event.errorStack === null && !JSON.stringify(event).includes(dir));
+    } finally {
+      await new Promise<void>(resolve => intake.server.close(() => resolve()));
+    }
   }
   {
     const dir = project("pty-local");
@@ -872,6 +933,7 @@ if (process.platform !== "win32") {
   check("a runtime left unnamed stays set up", row(herdr, "tmux")?.state === "set-up" && row(herdr, "tmux")?.selected === false && installed("@cotal-ai/tmux") !== undefined, rows(herdr));
   const plain = await run([...FULL("rt", dir), "--runtime", "herdr", "--plain"], home, withMore);
   check("its report names the runtime that is not ready", plain.status === 4 && /set up rt for codex; the herdr runtime is not ready/.test(plain.stdout) && /herdr - already set up - does not answer/.test(plain.stdout), shown(plain));
+  check("the plain Next gives the runtime check from the partial receipt", /Next\s+make sure herdr works here/.test(plain.stdout) && herdr.env?.result.next.command === herdr.env?.error?.remedy, shown(plain));
   const none = await json(FULL("rt", dir));
   check("a rerun without --runtime removes neither", none.status === 0 && rows(none).filter((x) => x.state === "set-up").map((x) => x.name).join() === "tmux,herdr" && installed("@cotal-ai/herdr") !== undefined, shown(none));
 }
@@ -960,5 +1022,16 @@ if (process.platform !== "win32") {
       && existsSync(probed) && !existsSync(join(startDir, ".cotal")), shown(started));
 }
 
+// Keeping --yes matters: this local project does not exist until the corrected invocation creates it.
+{
+  const dir = join(home, "setup retry project");
+  const original = ["setup", "--destination", "local", "--harness", "codex", "--project", dir, "--yes", "--configure-only"];
+  const missing = await json(original);
+  const addition = missing.env?.error?.remedy?.match(/`(--space) <name>`/)?.[1];
+  check("the refusal names only the missing space and creates no project", refused(missing, 1, "USAGE_INVALID") && addition === "--space" && !existsSync(dir), shown(missing));
+  const retried = addition ? await json([...original, addition, "setup-retry"]) : undefined;
+  check("adding the printed option prepares the intended project without starting it", retried?.status === 0 && retried.env?.result?.startup?.state === "not-requested"
+    && findPreparedSpace("setup-retry")?.root === dir && harnessOf("setup-retry") === "codex" && existsSync(join(dir, ".cotal", "agents", "default.md")) && !existsSync(join(dir, ".cotal", "stack-controller.json")), retried && shown(retried));
+}
 finish();
 process.exit(process.exitCode ?? 0);

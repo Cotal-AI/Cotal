@@ -1,0 +1,153 @@
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import {
+  MeshAgent, briefing, configFromEnv, controlFromEnv, eventPlaneArmed, scrubLaunchMaterial, startControlServer,
+  type AgentCommand, type AgentTurn, type CommandDispatcher, type NativeDispatcher,
+} from "@cotal-ai/connector-core";
+import { PERMISSION_MODE_ID, STRUCTURED_PLAN_ENV, structuredChildEnv, type StructuredLaunchPlan } from "./structured-launch.js";
+import { ClaudeStructuredTransport, STRUCTURED_VERSION, record } from "./structured-transport.js";
+import { StructuredEvents } from "./structured-events.js";
+import { structuredExtensions } from "./structured-extensions.js";
+import { structuredNative } from "./structured-native.js";
+import { StructuredPrompts } from "./structured-prompts.js";
+import { StructuredSeat } from "./structured-seat.js";
+import { bindStructuredSessionReads } from "./structured-session-reads.js";
+import { structuredTasks } from "./structured-tasks.js";
+import { runStructuredToolsProxy, startStructuredTools } from "./structured-tools.js";
+
+function diagnostic(message: string): void {
+  process.stderr.write(`[cotal-claude/structured] ${message}\n`);
+}
+
+function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, native: NativeDispatcher): CommandDispatcher {
+  return {
+    targets: new Set(["command"]), images: true,
+    native,
+    list: () => read().list(),
+    dispatch: (command: AgentCommand) => read().dispatch(command),
+    turn: (turn: AgentTurn) => read().turn(turn),
+    interrupt: () => read().interrupt(),
+    usage: () => read().usage(),
+    setModel: (model, variant) => read().setModel(model, variant),
+    listModelChoices: signal => read().listModelChoices(signal),
+    options: {
+      options: () => read().options.options(),
+      ...(canSwitchMode ? { setOption: (id, value) => read().changeOption(id, value) } : {}),
+      watchOptions: (changed) => read().options.watchOptions(changed),
+    },
+  };
+}
+
+function checkInitialization(reply: Record<string, unknown>, plan: StructuredLaunchPlan): void {
+  if (reply.claude_code_version !== STRUCTURED_VERSION) throw new Error("Claude Code did not identify as the qualified version.");
+  if (reply.current_permission_mode !== plan.permissionMode) throw new Error("Claude Code did not confirm its starting permission mode.");
+  const account = record(reply.account);
+  if (account?.tokenSource === "none" && (!account.apiKeySource || account.apiKeySource === "none")) {
+    throw new Error("Claude Code has no configured provider credential for this seat.");
+  }
+}
+
+async function waitForCotalTools(transport: ClaudeStructuredTransport): Promise<void> {
+  const end = Date.now() + 5_000;
+  do {
+    const { mcpServers } = await transport.ask({ subtype: "mcp_status" });
+    if (!Array.isArray(mcpServers)) break;
+    if (mcpServers.some((server) => {
+      const row = record(server);
+      return row?.name === "cotal" && row.status === "connected";
+    })) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < end);
+  throw new Error("Claude Code did not connect its Cotal tool server.");
+}
+
+async function runStructuredHost(): Promise<void> {
+  const path = process.env[STRUCTURED_PLAN_ENV];
+  if (!path) throw new Error("Structured Claude Code did not receive launch material.");
+  const plan = JSON.parse(readFileSync(path, "utf8")) as StructuredLaunchPlan;
+  delete process.env[STRUCTURED_PLAN_ENV];
+  const control = controlFromEnv();
+  if (!control) throw new Error("Structured Claude Code did not receive its Manager control endpoint.");
+  const config = { ...configFromEnv(), connector: "claude" };
+  scrubLaunchMaterial();
+  let seat: StructuredSeat | undefined;
+  const threadId = randomUUID();
+  const extensions = structuredExtensions(threadId, process.cwd());
+  const tasks = structuredTasks(threadId);
+  const childEnv = structuredChildEnv(plan);
+  const sessions = await bindStructuredSessionReads(process.cwd(), childEnv,
+    join(import.meta.dirname, "structured-session-reader.mjs"), threadId, () => seat?.checkpointInputs()).catch(() => undefined);
+  let transport: ClaudeStructuredTransport | undefined;
+  const native = structuredNative(async (request) => {
+    if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
+    return transport.ask(request);
+  }, () => seat?.options.permissionMode, sessions, extensions, tasks);
+  const commands = dispatcherFor(() => seat!, (config.fixedOptions?.[PERMISSION_MODE_ID]?.length ?? 0) > 1, native);
+  const agent = new MeshAgent(config, undefined, { commands, withholdProcessCwd: true });
+  let events: StructuredEvents | undefined;
+  let tools: Awaited<ReturnType<typeof startStructuredTools>> | undefined;
+  let controlServer: ReturnType<typeof startControlServer> | undefined;
+  let stopping = false;
+  let settle!: () => void;
+  const stopped = new Promise<void>((resolve) => { settle = resolve; });
+  const close = (reason?: string): void => {
+    if (stopping) return;
+    stopping = true;
+    if (reason) { diagnostic(reason); process.exitCode = 1; }
+    seat?.close();
+    controlServer?.close();
+    tools?.close();
+    void (async () => {
+      try {
+        await transport?.close();
+        if (events) {
+          let timeout: NodeJS.Timeout | undefined;
+          await Promise.race([events.drain(), new Promise<void>((resolve) => { timeout = setTimeout(resolve, 2_000); })]);
+          clearTimeout(timeout);
+        }
+      } finally {
+        await agent.stop().catch(() => {});
+        settle();
+      }
+    })().catch(() => { process.exitCode = 1; settle(); });
+  };
+  const stop = (): void => close();
+  const fatal = (): void => close("The structured session could not settle its native work.");
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+  agent.on("error", () => {});
+  try {
+    controlServer = startControlServer(agent, control, async () => ({}), { onShutdown: stop });
+    await once(controlServer, "listening");
+    tools = await startStructuredTools(agent, config, dirname(path), plan);
+    if (stopping) { tools.close(); return; }
+    transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, "--session-id", threadId, "--mcp-config", tools.path], childEnv,
+      (frame) => { extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
+    const reply = await transport.ask({ subtype: "initialize", appendSystemPrompt: briefing(config, "claude-code") });
+    checkInitialization(reply, plan);
+    await waitForCotalTools(transport);
+    if (stopping) return;
+    if (eventPlaneArmed(config)) events = new StructuredEvents(agent, config, threadId, () => diagnostic("The structured event stream could not publish its next frame."));
+    const prompts = new StructuredPrompts(agent, transport, fatal);
+    seat = new StructuredSeat(agent, transport, prompts, threadId, events, fatal, native.changed, extensions.invalidate);
+    seat.open(reply);
+    void agent.start().catch(fatal);
+    await agent.waitUntilConnected();
+    await stopped;
+  } catch (error) {
+    close(error instanceof Error && ["Claude Code did not identify as the qualified version.", "Claude Code did not confirm its starting permission mode.", "Claude Code has no configured provider credential for this seat.", "Claude Code did not connect its Cotal tool server."].includes(error.message)
+      ? error.message : "Could not start the structured Claude Code session.");
+  } finally {
+    await stopped;
+    process.off("SIGTERM", stop);
+    process.off("SIGINT", stop);
+  }
+}
+
+const [mode, path] = process.argv.slice(2);
+void (mode === "--tool-bridge" && path ? runStructuredToolsProxy(path) : runStructuredHost()).catch(() => {
+  diagnostic("Could not start the structured Claude Code session.");
+  process.exitCode = 1;
+});

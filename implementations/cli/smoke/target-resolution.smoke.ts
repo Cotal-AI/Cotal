@@ -30,7 +30,7 @@
  * Run: pnpm smoke:target-resolution
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -110,6 +110,42 @@ async function until(done: () => boolean, ms = 60_000): Promise<boolean> {
 }
 const QUESTION = "Which one?";
 
+{
+  const legacy = "--help", sharedRoot = join(home, "alpha");
+  recordMesh({ space: legacy, server: A, root: sharedRoot, mode: "open", origin: "manual", ts: new Date(0).toISOString() });
+  try {
+    for (const [command, args, cwd] of [["who", ["who", "--all", "--server", A, "--json"], work], ["space", ["space", "show", "--json"], sharedRoot]] as const) {
+      const refused = run([...args], cwd), error = envelope(refused)?.error;
+      const choices = Array.from(String(error?.remedy ?? "").matchAll(/`([^`]+)`/g), m => execWords(m[1]!));
+      check(`${command} offers two reads for the shared target`, refused.status === 2 && error?.code === "TARGET_AMBIGUOUS" && choices.length === 2, { status: refused.status, code: error?.code });
+      for (const space of [legacy, "alpha"]) {
+        const choice = choices.find(words => words.some(word => word === space || word === `--space=${space}`));
+        const result = choice ? run(choice.slice(choice.indexOf(command)), cwd) : undefined;
+        check(`the printed ${command} choice for ${space} reads it without changing selection`, result?.status === 0 && envelope(result)?.target?.space === space && getCurrent() === undefined, { status: result?.status, readTarget: result && envelope(result)?.target?.space });
+      }
+    }
+  } finally { removeMesh(legacy); }
+}
+
+{
+  const legacy = "--clear", sharedRoot = join(home, "alpha");
+  recordMesh({ space: legacy, server: A, root: sharedRoot, mode: "open", origin: "manual", ts: new Date(0).toISOString() });
+  try {
+    const problem = run(["whoami", "--json"], sharedRoot), error = envelope(problem)?.error;
+    const choices = Array.from(String(error?.remedy ?? "").matchAll(/`([^`]+)`/g), m => execWords(m[1]!));
+    check("generic ambiguity offers both a one-read option and a default for each registration", problem.status === 2 && error?.code === "TARGET_AMBIGUOUS" && choices.length === 4, { code: error?.code, count: choices.length });
+    for (const name of [legacy, "alpha"]) {
+      const option = choices.find(words => words[0]?.startsWith("--space") && words.some(word => word === name || word === `--space=${name}`));
+      const select = choices.find(words => words.includes("use") && words.at(-1) === name);
+      setCurrent("beta");
+      const read = option && run(["whoami", "--json", ...option], work);
+      check(`the suggested one-read option reads ${name} without changing the saved selection`, read?.status === 0 && envelope(read)?.target?.space === name && getCurrent() === "beta", { status: read?.status, current: getCurrent() });
+      const selected = select && run(select.slice(select.indexOf("use")), work);
+      check(`the suggested default command selects ${name} instead of clearing the selection`, selected?.status === 0 && getCurrent() === name, { status: selected?.status, current: getCurrent() });
+    }
+  } finally { clearCurrent(); removeMesh(legacy); }
+}
+
 // ── A script, --json and --no-input refuse an ambiguous target ─────────────────────────────────────────
 {
   const script = run(["who", "--json"]);
@@ -174,6 +210,14 @@ const QUESTION = "Which one?";
           inventory.stdout.includes("example.beta") && !inventory.stdout.includes("example.gamma") && inventory.stdout.includes("not-checked"), shown(inventory));
       }
     }
+    const ambiguous = run(["endpoint", "show", "--json", "--", "probe"], root);
+    const choices = Array.from(String(envelope(ambiguous)?.error?.remedy ?? "").matchAll(/`([^`]+)`/g), m => execWords(m[1]!));
+    check("a reference after -- still needs a space", ambiguous.status === 2 && choices.length === 2);
+    for (const space of ["beta", "gamma"]) {
+      const choice = choices.find(words => words.includes(space));
+      const read = choice && run(choice.slice(choice.indexOf("endpoint")), root);
+      check(`the printed retry keeps the reference after -- and reads it in ${space}`, read?.status === 0 && envelope(read)?.result?.reference?.endpoint === `example.${space}` && getCurrent() === undefined);
+    }
     const betaRef = join(home, "beta-ref.json");
     const alphaRef = join(home, "alpha-ref.json");
     writeFileSync(alphaRef, JSON.stringify({ schemaVersion: 1, space: "alpha", endpoint: "example.alpha" }));
@@ -230,8 +274,8 @@ const QUESTION = "Which one?";
     }
     const typo = run(["endpoint", "describe", "manager", "--space", "space-typo", "--json"], root);
     const typoError = envelope(typo)?.error;
-    check("endpoint describe names an unknown explicit space and points to the space list",
-      typo.status === 2 && typoError?.code === "TARGET_NOT_FOUND" && typoError.message.includes('"space-typo"') && typoError.remedy?.includes("`cotal space`"), shown(typo));
+    check("endpoint describe names an unknown explicit space and keeps JSON on the space-list retry",
+      typo.status === 2 && typoError?.code === "TARGET_NOT_FOUND" && typoError.message.includes('"space-typo"') && typoError.remedy?.endsWith(" space --json`"), shown(typo));
     for (const space of ["beta", "gamma"]) {
       const picked = run(["who", "--plain", "--space", space], root);
       check(`the exact roster read for ${space} succeeds without choosing a default`, picked.status === 0 && picked.stdout.startsWith(`Mesh: ${space}\n`) && getCurrent() === undefined, shown(picked));
@@ -449,11 +493,28 @@ const QUESTION = "Which one?";
     check("an intact selection names the prepared space and refuses instead of reading the running one",
       selected.status === 0 && stopped.status === 2 && envelope(stopped)?.error?.code === "TARGET_UNAVAILABLE" && envelope(stopped)?.target?.space === "planned", shown(stopped));
 
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const adopted = `${pointer}.adopted`;
+      for (const file of [pointer, adopted]) {
+        if (file === adopted) writeFileSync(adopted, "planned", { mode: 0o600, flag: "wx" });
+        chmodSync(file, 0);
+        try {
+          const denied = run(["who", "--json"]), error = envelope(denied)?.error;
+          check(`permission denial on the ${file === pointer ? "selection" : "adoption marker"} preserves the target instead of offering to clear it`, denied.status === 2 && error?.code === "PERMISSION_DENIED" && error.remedy?.includes("read access") && error.remedy.includes(file) && !error.remedy.includes("--clear") && envelope(denied)?.target?.file === file, shown(denied));
+          const pinned = run(["models", "--on", "fixture-host", "--harness", "pi", "--json"]), pinError = envelope(pinned)?.error;
+          check("a named Manager reports the unreadable selection before judging the pin", pinned.status === 2 && pinError?.code === "PERMISSION_DENIED" && pinError.remedy === error?.remedy && envelope(pinned)?.target?.file === file, shown(pinned));
+        } finally { chmodSync(file, 0o600); }
+        check("restoring selection access recovers the intended space", readFileSync(file, "utf8").trim() === "planned" && getCurrent() === "planned");
+      }
+      rmSync(adopted);
+    }
     writeFileSync(pointer, "");
     const use = run(["use", "--plain"]), who = run(["who", "--plain"]);
     check("bare who and use give the same refusal for an empty selection, without a roster",
       use.status === 1 && who.status === 1 && who.stdout === "" && who.stderr === use.stderr &&
       who.stderr.includes(`${pointer} is empty`) && who.stderr.includes("SCHEMA_INVALID") && who.stderr.includes("`cotal use --clear`"), shown(who));
+    const pinnedEmpty = run(["models", "--on", "fixture-host", "--json"]);
+    check("a named Manager lookup reports an empty selection as damaged", pinnedEmpty.status === 1 && envelope(pinnedEmpty)?.error?.code === "SCHEMA_INVALID" && envelope(pinnedEmpty)?.target?.file === pointer, shown(pinnedEmpty));
     const show = run(["space", "show", "--plain"]);
     check("bare space show outside a project gives the same refusal as use for an empty selection",
       show.status === 1 && show.stdout === "" && show.stderr === use.stderr, shown(show));

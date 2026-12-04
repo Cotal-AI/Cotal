@@ -98,7 +98,10 @@ fn remove_windows_service() -> Result<String, String> {
         .find(|frame| frame["event"] == "result")
         .ok_or("the runtime gave no answer, so removal of the background service is unconfirmed")?;
     if frame["ok"] == true {
-        Ok(frame["result"]["state"].as_str().unwrap_or("removed").to_string())
+        match frame["result"]["state"].as_str() {
+            Some(state @ ("removed" | "absent" | "kept")) => Ok(state.to_owned()),
+            _ => Err("removal of the background service is unconfirmed".into()),
+        }
     } else {
         Err(frame["error"]["message"].as_str().unwrap_or("the background service could not be removed").to_string())
     }
@@ -191,6 +194,16 @@ fn main() {
         match close_windows_app() {
             Ok(count) => { println!("closed {count}"); std::process::exit(0) }
             Err(message) => { println!("{message}"); std::process::exit(1) }
+        }
+    }
+    #[cfg(windows)]
+    for (flag, present) in [("--add-command-line", true), ("--remove-command-line", false)] {
+        if std::env::args().nth(1).as_deref() == Some(flag) {
+            // The installers read this line: what changed on success, the reason otherwise.
+            match cotal_desktop::command_line::set_on_user_path(present) {
+                Ok(state) => { println!("{state}"); std::process::exit(0) }
+                Err(message) => { println!("{message}"); std::process::exit(1) }
+            }
         }
     }
     #[cfg(windows)]

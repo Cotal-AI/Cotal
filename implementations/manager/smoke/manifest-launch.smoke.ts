@@ -38,7 +38,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Manager } from "../src/manager.js";
 import { loadLaunchSpec, materializePersona, launchAgentToStartOpts, launchSpecForRun } from "../src/launch.js";
-import { createSpaceAuth, mintCreds, newIdentity, principalKey, setupSpaceStreams, registry, DEV_OWNER, type Connector, type LaunchSpec, type AgentHandle, type MeshLaunchAgent, type MeshLaunchSpec } from "@cotal-ai/core";
+import { createSpaceAuth, loadAgentFile, mintCreds, newIdentity, principalKey, setupSpaceStreams, registry, DEV_OWNER, type Connector, type LaunchSpec, type AgentHandle, type MeshLaunchAgent, type MeshLaunchSpec } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths } from "@cotal-ai/workspace";
 import { bootBroker } from "./_boot-broker.js";
 import { credAcl } from "./_cred-acl.js";
@@ -87,12 +87,27 @@ const resolved: MeshLaunchAgent = {
 const personaPath = materializePersona(root, runId, resolved);
 {
   const md = readFileSync(personaPath, "utf8");
+  const loaded = loadAgentFile(personaPath);
   check("transient persona lives under .cotal/run/<runId>/agents", personaPath.includes(join(".cotal", "run", runId, "agents")));
   check("not under .cotal/agents", !personaPath.includes(join(".cotal", "agents", "scout")));
-  check("carries identity/role/model/variant", /name: scout/.test(md) && /role: researcher/.test(md) && /model: opus/.test(md) && /variant: high/.test(md));
+  check("carries identity/role/model/variant", (["name", "role", "model", "variant"] as const).every((key) => loaded[key] === resolved[key]));
   check("carries the persona body", md.includes("Research the web"));
   check("has a generated-artifact header", /Generated runtime artifact/.test(md));
   check("NO authoritative ACL frontmatter", !/^(subscribe|allowSubscribe|allowPublish|capabilities):/m.test(md), md);
+}
+{
+  for (const description of [
+    String.raw`C:\Users\me`, String.raw`see #1 at C\Users`, "Quick web researcher.", 'Say "hello".',
+    "first\nsecond", String.raw`see: a\nb`, "", "false", "  keep spaces  ", "first\r\n---\nlast\n\n",
+    "control: \u0000\u0085\u2028", "surrogate: \uD800",
+  ]) {
+    const loaded = loadAgentFile(materializePersona(root, "scalars", { ...resolved, description }));
+    check(`description round-trips: ${JSON.stringify(description)}`, loaded.description === description, JSON.stringify(loaded.description));
+  }
+  const fields = { role: "false", model: String.raw`family: C:\Users\me`, variant: "1.0" };
+  const loaded = loadAgentFile(materializePersona(root, "scalars", { ...resolved, ...fields, description: undefined }));
+  check("role/model/variant round-trip as strings", (["role", "model", "variant"] as const).every((key) => loaded[key] === fields[key]));
+  check("omitted description stays absent", loaded.description === undefined);
 }
 
 // --- startAgent({ resolved }): creds minted from the resolved policy, no file authority ----------
@@ -211,6 +226,10 @@ function writeSpec(name: string, body: unknown): string {
   // must not mint an authority-root agent.
   const roleCap = loadLaunchSpec(writeSpec("c1.json", agent1({ capabilities: ["spawn", "role:worker"] })));
   check("role:<r> capability accepted", roleCap.agents[0].capabilities?.includes("role:worker") === true, roleCap.agents[0].capabilities);
+  // The `artifacts` capability token (A1, draft) is a known manifest capability, so a persona or
+  // spawn that asks for it reaches the mint instead of being refused at the manager boundary.
+  const artifactsCap = loadLaunchSpec(writeSpec("c5.json", agent1({ capabilities: ["artifacts"] })));
+  check("artifacts capability accepted", artifactsCap.agents[0].capabilities?.includes("artifacts") === true, artifactsCap.agents[0].capabilities);
   throws("unsafe role capability rejected", () => loadLaunchSpec(writeSpec("c2.json", agent1({ capabilities: ["role:a b"] }))));
   throws("nested role capability rejected", () => loadLaunchSpec(writeSpec("c3.json", agent1({ capabilities: ["role:a:b"] }))));
   throws("unknown namespaced capability rejected", () => loadLaunchSpec(writeSpec("c4.json", agent1({ capabilities: ["teleport:x"] }))));

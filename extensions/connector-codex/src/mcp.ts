@@ -137,7 +137,7 @@ export async function startCotalMcp(
       // has nothing for the host to check against and forwards whatever the model sent.
       server.registerTool(
         spec.name,
-        { title: spec.title, description: spec.description, inputSchema: spec.schema },
+        { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
         async (args: Record<string, unknown>, extra) => run(args, extra._meta),
       );
     }

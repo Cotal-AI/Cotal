@@ -107,6 +107,11 @@ It exposes only the documented methods for `/health`, `/jwks`, `/exchange`, `/ma
 It accepts a signed IdP JWT or managed-agent actor token, not a local file capability.
 The existing local exchange remains capability-gated.
 
+The [Manager authority route](auth-api.mdx#auth-manager-service-authority) can issue a short-lived
+presence keeper to a registered remote Manager for a same-owner active lifecycle. This is an
+issuance capability. It does not expose a sleep or wake command or enable either one on its own.
+Hosts that do not serve `keepPresence` refuse the operation.
+
 Use `--exchange-trusted-proxy` only if the public listener is reachable exclusively through that trusted proxy.
 It attributes throttling to the final `X-Forwarded-For` hop instead of the socket peer.
 
@@ -117,7 +122,7 @@ Participants dial the advertised `--server`, unless `--advertised-server` suppli
 Advertise `--agent-provisioning-url <https://…>` when the host operates an endpoint that provisions participants' agents.
 Without it, a participant on another machine needs a one-time enrollment.
 Stop and restart the service to change these listener flags; refreshing a running service does not change its bind or proxy policy.
-See [Per-user authentication](identity-and-auth.mdx#per-user-authentication) for the trust boundary.
+See [Per-user authentication](identity-authority.mdx) for the trust boundary.
 
 ## Enroll a remote agent [#remote-supervised-seats-by-enrollment]
 
@@ -139,7 +144,7 @@ The enrollment URL and file path do not enter preflight or the agent application
 A failed or reused enrollment leaves no actor material on disk; request a fresh one.
 When the agent exits, its local credential files are removed.
 The mesh-side grant remains until the operator revokes it, as the launch report explains.
-See [Enrollment redeem](identity-and-auth.mdx#enrollment-redeem) for the server contract.
+See [Enrollment redeem](identity-authority.mdx) for the server contract.
 
 ## Run a participant manager [#remote-supervised-agents]
 
@@ -151,7 +156,10 @@ Register the hosted user-auth mesh first, then run its manager through the regis
 The entry determines the broker URL, including websocket transport for `wss://`, and the TLS requirement for the authority exchange.
 Every authority request carries fresh login proof and refuses redirects.
 A non-JSON response also fails, naming the endpoint and HTTP status.
-Credential exchange, agent provisioning, and interactive actor retirement report unreadable JSON the same way.
+For an ordinary remote credential exchange, HTTP 502, 503 or 504 reports `DEPENDENCY_UNAVAILABLE`
+with the space and status, without printing the gateway body. Check the auth service and gateway
+before retrying. `cotal send` does not publish a message or retry the exchange in this case.
+Other unreadable exchange replies, agent provisioning, and interactive actor retirement keep the JSON error.
 An unreadable retirement reply leaves the outcome unknown and the actor row unchanged.
 
 The host issues a restricted `manager-service` view for the participant's derived owner, a server-selected manager actor, and one manager instance.
@@ -214,4 +222,4 @@ See the [user-auth run design](design/user-auth-run-start.md) for the detailed p
 If authority, login, or renewal becomes unavailable, the remote manager refuses new agents, restarts, and credential replacement.
 Existing agents remain live only while their own credentials are valid.
 Restore the service and complete renewal before attempting agent recovery.
-See [Remote manager authority](identity-and-auth.mdx#remote-manager-authority) and the [supervise reference](cli-processes.mdx#supervise).
+See [Remote manager authority](identity-user-auth.mdx#remote-manager-authority) and the [supervise reference](cli-processes.mdx#supervise).

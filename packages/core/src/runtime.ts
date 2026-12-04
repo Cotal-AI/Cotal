@@ -8,6 +8,11 @@ import { assertLifecycleToken } from "./subjects.js";
  *  name is contributed by a {@link RuntimeProvider}. */
 export type RuntimeKind = string;
 
+/** How a runtime sleeps a seat: `"stop"` ends the process and starts a fresh one on wake, while
+ *  `"pause"` freezes the seat in place and resumes it on wake. Absent means the runtime cannot
+ *  sleep seats. */
+export type RuntimeSleepPolicy = "stop" | "pause";
+
 /**
  * A runtime-owned durable handle reference. Its contents are intentionally opaque to the manager
  * and to the mesh protocol: a runtime may use a local socket name, a provider resource id, or
@@ -43,6 +48,8 @@ export interface AttachSession {
 export interface AgentHandle {
   readonly name: string;
   readonly kind: RuntimeKind;
+  /** This launch has no terminal even when its runtime can stream other seats' terminals. */
+  readonly headless?: true;
   /** A local durable reference for a runtime that can later adopt this handle. */
   readonly reference?: RuntimeReference;
   /** OS pid of the spawned child, when the backend owns a real process (pty/host); absent for
@@ -141,6 +148,9 @@ export interface Runtime {
   /** True when every handle this runtime spawns reports {@link AgentHandle.startupOutcome}. A `once`
    *  spawn on a connector with {@link Connector.onceNeedsConfirmed} is refused without it. */
   readonly reportsStartupOutcome?: boolean;
+  /** How this runtime puts a seat to sleep (`"stop"` or `"pause"`). Absent means this runtime
+   *  does not support sleeping seats, and the manager refuses `sleep` by runtime name. */
+  readonly sleepPolicy?: RuntimeSleepPolicy;
   /**
    * Mint the durable custody reference for a seat this runtime is ABOUT to spawn, before any
    * process exists. The caller records it durably and then hands the SAME reference back to

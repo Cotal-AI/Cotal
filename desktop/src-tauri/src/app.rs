@@ -16,9 +16,64 @@ use tokio::sync::Semaphore;
 const MAX_FRAME: usize = 64 * 1024;
 pub(crate) struct RequestSlots(Arc<Semaphore>);
 struct TrayStatus(MenuItem<tauri::Wry>);
+struct TrayStop(MenuItem<tauri::Wry>);
+struct SurfaceWord(std::sync::Mutex<String>);
+struct AgentCount(std::sync::Mutex<String>);
 struct TrayUpdate(MenuItem<tauri::Wry>);
 struct PaintState(std::sync::Mutex<FirstPaint>);
 struct ActiveWatch(std::sync::Mutex<Option<(u32, tauri_plugin_shell::process::CommandChild)>>);
+
+/// Ending the app must end its bridges. `kill_on_drop` runs only when the app exits on its own, and an
+/// update ends it from outside (the updater exits it; setup's running-app check terminates it), so a
+/// bridge would keep running the installation's own Node and hold its files while setup replaces them.
+/// Each bridge joins one job that ends when the app's last handle to it closes, however the app ends.
+/// Silent breakaway keeps anything a bridge starts out of the job, as the service launcher's job does.
+#[cfg(windows)]
+mod bridge_job {
+    use std::sync::OnceLock;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    struct Job(HANDLE);
+    // The handle is only ever passed to AssignProcessToJobObject, and it is never closed: the app
+    // holds it until the app itself ends, which is what closes the job.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    fn job() -> Option<&'static Job> {
+        static JOB: OnceLock<Option<Job>> = OnceLock::new();
+        JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            if SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits as *const _ as *const std::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32).is_err() {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Job(job))
+        }).as_ref()
+    }
+
+    /// A bridge that cannot join still answers its request. Setup then waits for it to exit before it
+    /// replaces any file, so a failure here costs time, never a half-replaced installation.
+    pub(super) fn adopt(pid: u32) {
+        let Some(job) = job() else { return };
+        unsafe {
+            let Ok(process) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) else { return };
+            let _ = AssignProcessToJobObject(job.0, process);
+            let _ = CloseHandle(process);
+        }
+    }
+}
+
+/// The system this app runs on, from the app itself. The bridge's `about` answers it too, but every bridge
+/// request is refused while setup is incomplete, and the updater, which fixes that state, needs it.
+#[tauri::command]
+fn app_platform() -> &'static str {
+    match std::env::consts::OS { "windows" => "win32", "macos" => "darwin", other => other }
+}
 
 pub(crate) fn stop_watch(app: &AppHandle) {
     if let Ok(mut active) = app.state::<ActiveWatch>().0.lock() {
@@ -74,6 +129,10 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
         Err(_) => return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":"SETUP_INTERRUPTED","message":"Run the installer again to finish updating Cotal."}})),
     };
     if setup_interrupted {
+        // The handover is open while every setup runs. Only one that is no longer running was interrupted.
+        if crate::setup_state::running() {
+            return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":"SETUP_RUNNING","message":"Cotal is being updated. This window updates when it finishes."}}));
+        }
         return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":"SETUP_INTERRUPTED","message":"Run the installer again to finish updating Cotal."}}));
     }
     let entry = runtime.join("dist").join("cotal.js");
@@ -98,6 +157,8 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
         .spawn()
         .map_err(|_| "The packaged daemon client could not start.")?;
     let watch_pid = child.pid();
+    #[cfg(windows)]
+    bridge_job::adopt(watch_pid);
     let mut input =
         serde_json::to_vec(&request).map_err(|_| "The request could not be encoded.")?;
     input.push(b'\n');
@@ -129,12 +190,11 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
                     let mut frame: Value = serde_json::from_slice(&line).map_err(|_| "The daemon client returned an invalid JSON frame.")?;
                     if frame.get("v").and_then(Value::as_u64) != Some(1) { return Err("The daemon client protocol is unsupported.".into()); }
                     match frame.get("event").and_then(Value::as_str) {
-                        Some("login-prompt" | "setup-progress" | "agent-app-progress") => on_event.as_ref().ok_or("Unexpected progress from the update preference reader.")?.send(frame).map_err(|_| "The application closed its progress view.")?,
+                        Some("login-prompt" | "setup-progress" | "agent-app-progress" | "repair-progress") => on_event.as_ref().ok_or("Unexpected progress from the update preference reader.")?.send(frame).map_err(|_| "The application closed its progress view.")?,
                         Some("status") if is_watch => {
                             if agent_terminal.is_none() { agent_terminal = Some(terminal_available().await); }
                             frame["result"]["agentTerminal"] = Value::Bool(agent_terminal.unwrap_or(false));
-                            let status = crate::presence::tray_status(&frame);
-                            app.state::<TrayStatus>().0.set_text(&status).map_err(|e| e.to_string())?;
+                            write_tray(app, &frame)?;
                             if let Err(message) = native_presence::observe(app, "status", &frame) {
                                 app.emit("desktop-presence-error", message).map_err(|e| e.to_string())?;
                             }
@@ -205,8 +265,7 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
     if (!is_watch && matches!(operation, "status" | "setup"))
         || (is_watch && frame.get("ok").and_then(Value::as_bool) == Some(false))
     {
-        let status = crate::presence::tray_status(&frame);
-        app.state::<TrayStatus>().0.set_text(&status).map_err(|e| e.to_string())?;
+        write_tray(app, &frame)?;
     }
     // An OS integration refusal does not conceal the completed daemon operation.
     if !is_watch {
@@ -244,16 +303,29 @@ fn set_update_notice(app: AppHandle, version: Option<String>) -> Result<(), Stri
     item.set_enabled(version.is_some()).map_err(|e| e.to_string())
 }
 
+fn write_tray(app: &AppHandle, frame: &Value) -> Result<(), String> {
+    app.state::<TrayStop>().0.set_enabled(frame["ok"] == true && frame["result"]["state"] == "ready")
+        .map_err(|error| error.to_string())?;
+    let agents = crate::presence::agent_count(frame);
+    *app.state::<AgentCount>().0.lock().map_err(|_| "The tray state was poisoned.")? = agents.clone();
+    let word = app.state::<SurfaceWord>().0.lock().map_err(|_| "The tray state was poisoned.")?.clone();
+    let menu = crate::presence::tray_menu(&word, &agents);
+    app.state::<TrayStatus>().0.set_text(&menu).map_err(|error| error.to_string())
+}
+
 #[tauri::command]
-fn set_connection_state(app: AppHandle, connected: bool) -> Result<(), String> {
+fn set_connection_state(app: AppHandle, connected: bool, label: String) -> Result<(), String> {
+    // Keep the connection argument in the command contract. The label alone drives the tray copy.
+    let _ = connected;
+    let word = crate::presence::tray_word(&label);
+    *app.state::<SurfaceWord>().0.lock().map_err(|_| "The tray state was poisoned.")? = word.to_string();
+    let agents = app.state::<AgentCount>().0.lock().map_err(|_| "The tray state was poisoned.")?.clone();
+    let menu = crate::presence::tray_menu(word, &agents);
+    app.state::<TrayStatus>().0.set_text(&menu).map_err(|error| error.to_string())?;
     let tray = app
         .tray_by_id("machine")
         .ok_or("The system tray is unavailable.")?;
-    tray.set_tooltip(Some(if connected {
-        "Cotal: connected"
-    } else {
-        "Cotal: not connected"
-    }))
+    tray.set_tooltip(Some(format!("Cotal: {word}")))
     .map_err(|_| "The tray status could not be updated.".into())
 }
 
@@ -335,6 +407,7 @@ pub fn run() {
         .plugin(autostart.build())
         .invoke_handler(tauri::generate_handler![
             daemon_request,
+            app_platform,
             open_browser,
             set_connection_state,
             first_paint,
@@ -342,12 +415,15 @@ pub fn run() {
             crate::native_presence::set_login_preference,
             crate::native_presence::dismiss_presence_offer,
             crate::native_presence::move_to_applications,
+            crate::native_presence::take_relocated_setup,
+            crate::native_presence::open_installed_app,
             set_update_notice,
             crate::native_presence::pin_to_taskbar,
             crate::updater::app_update_check,
             crate::updater::app_update_download,
             crate::updater::app_update_apply,
-            crate::updater::app_update_receipt
+            crate::updater::app_update_receipt,
+            crate::linux_package::linux_package_format
         ])
         .setup(|app| {
             #[cfg(all(cotal_updater, not(target_os = "linux")))]
@@ -360,9 +436,17 @@ pub fn run() {
             window.set_background_color(Some(tauri::window::Color(255, 252, 238, 255)))?;
             #[cfg(target_os = "macos")]
             app.handle().set_activation_policy(tauri::ActivationPolicy::Accessory)?;
-            app.manage(native_presence::load(app.handle())?);
-            let status = MenuItem::with_id(app, "status", "Checking connection…", false, None::<&str>)?;
+            #[allow(unused_mut)]
+            let mut presence = native_presence::load(app.handle())?;
+            #[cfg(target_os = "macos")]
+            if let Err(reason) = crate::command_line::ensure_on_shell_path(app.handle()) {
+                presence.1 = Some(match presence.1.take() { Some(notice) => format!("{notice}\n{reason}"), None => reason });
+            }
+            app.manage(presence);
+            let status = MenuItem::with_id(app, "status", "Starting", false, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
+            let repair = MenuItem::with_id(app, "repair", "Repair…", true, None::<&str>)?;
+            let stop = MenuItem::with_id(app, "stop-service", "Stop background service", false, None::<&str>)?;
             let dashboard = MenuItem::with_id(app, "dashboard", "Open dashboard", true, None::<&str>)?;
             let quit = MenuItem::with_id(
                 app,
@@ -372,9 +456,12 @@ pub fn run() {
                 None::<&str>,
             )?;
             let update = MenuItem::with_id(app, "update", "No desktop update", false, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&status, &update, &settings, &dashboard, &quit])?;
+            let menu = Menu::with_items(app, &[&status, &update, &settings, &repair, &stop, &dashboard, &quit])?;
+            app.manage(TrayStop(stop));
             app.manage(TrayUpdate(update));
             app.manage(TrayStatus(status));
+            app.manage(SurfaceWord(std::sync::Mutex::new(String::new())));
+            app.manage(AgentCount(std::sync::Mutex::new(String::new())));
             let icon = app
                 .default_window_icon()
                 .ok_or("The packaged application icon is missing.")?
@@ -382,7 +469,7 @@ pub fn run() {
             TrayIconBuilder::with_id("machine")
                 .icon(icon)
                 .menu(&menu)
-                .tooltip("Cotal: not connected")
+                .tooltip("Cotal: Starting")
                 .show_menu_on_left_click(true)
                 .on_tray_icon_event(|tray, event| {
                     if matches!(
@@ -396,6 +483,8 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "update" => { show(app); let _ = app.emit("desktop-open-settings", ()); }
                     "settings" => { show(app); let _ = app.emit("desktop-open-settings", ()); }
+                    "repair" => { show(app); let _ = app.emit("desktop-open-repair", ()); }
+                    "stop-service" => { show(app); let _ = app.emit("desktop-stop-service", ()); }
                     "dashboard" => { show(app); let _ = app.emit("desktop-open-dashboard", ()); }
                     "quit" => { if app.state::<crate::app_activity::Activity>().request_exit() { stop_watch(app); app.exit(0); } },
                     _ => {}

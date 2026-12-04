@@ -62,9 +62,9 @@ jobs:
           $versionPr = ('${{ github.event_name }}' -eq 'pull_request') -and ('${{ github.head_ref }}' -eq 'changeset-release/main')
           $repeats = ('${{ github.event_name }}' -eq 'workflow_dispatch') -and ('${{ inputs.repeats }}' -eq 'true')
           $cells = if ($versionPr) {
-            @('running','app-installed-0.164.9','app-installed-latest','app-installed','app-update-mode','installed-candidate-to-next')
+            @('running','app-installed-0.164.9','app-installed-latest','app-installed','app-update-mode','app-update-bridge','drain-unrelated','drain-reopen','copy-exe-held','copy-held','copy-reopen','recover-drain-unrelated','installed-candidate-to-next')
           } else {
-            @('running','occupied','stopped','absent','locker','locker-filtered','locker-short','early','interactive','occupied-ui','interrupted','app-open','app-tray','foreign','fresh','cannot-start','installed-candidate-to-next','app-installed','app-update-mode','app-installed-0.164.9','app-installed-latest','path-probe','external-node-exiting','external-node-exiting-filtered','external-node-elevated','external-node-elevated-filtered','external-node-system','external-node-system-filtered')
+            @('running','occupied','stopped','absent','locker','locker-filtered','locker-short','early','interactive','occupied-ui','interrupted','app-open','app-tray','foreign','fresh','cannot-start','installed-candidate-to-next','app-installed','app-update-mode','app-update-bridge','drain-unrelated','drain-reopen','copy-exe-held','copy-held','copy-reopen','recover-drain-unrelated','app-installed-0.164.9','app-installed-latest','path-probe','external-node-exiting','external-node-exiting-filtered','external-node-elevated','external-node-elevated-filtered','external-node-system','external-node-system-filtered')
           }
           $include = @($cells | ForEach-Object { @{ repeat = 0; cell = $_ } })
           if ($repeats) {
@@ -202,7 +202,7 @@ jobs:
           name: setup-candidate
           path: candidate
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: matrix.cell == 'installed-candidate-to-next' || matrix.cell == 'app-installed' || matrix.cell == 'app-update-mode'
+        if: matrix.cell == 'installed-candidate-to-next' || matrix.cell == 'app-installed' || matrix.cell == 'app-update-mode' || matrix.cell == 'app-update-bridge' || matrix.cell == 'drain-unrelated' || matrix.cell == 'drain-reopen' || matrix.cell == 'copy-exe-held' || matrix.cell == 'copy-held' || matrix.cell == 'copy-reopen' || matrix.cell == 'recover-drain-unrelated'
         with:
           name: setup-synthetic-next
           path: next-candidate
@@ -243,7 +243,7 @@ jobs:
             $versions+=,'0.164.9'
           } elseif($cell -eq 'early') {
             $versions+=,'0.157.0'
-          } elseif($cell -notin @('installed-candidate-to-next','app-installed','app-update-mode','fresh','path-probe')) {
+          } elseif($cell -notin @('installed-candidate-to-next','app-installed','app-update-mode','app-update-bridge','drain-unrelated','drain-reopen','copy-exe-held','copy-held','copy-reopen','recover-drain-unrelated','fresh','path-probe')) {
             $versions+=,'0.164.7'
           }
           foreach($version in $versions) {
@@ -271,7 +271,7 @@ jobs:
           $candidate=@(Get-ChildItem "$folder/*-setup.exe")
           if($candidate.Count -ne 1){throw 'Candidate not singular'}
           "COTAL_SETUP_CANDIDATE=$($candidate[0].FullName)" >> $env:GITHUB_ENV
-          if($cell -in @('installed-candidate-to-next','app-installed','app-update-mode')) {
+          if($cell -in @('installed-candidate-to-next','app-installed','app-update-mode','app-update-bridge','drain-unrelated','drain-reopen','copy-exe-held','copy-held','copy-reopen','recover-drain-unrelated')) {
             $next=@(Get-ChildItem 'next-candidate/*-setup.exe')
             if($next.Count -ne 1){throw 'Synthetic next candidate not singular'}
             "COTAL_SETUP_NEXT=$($next[0].FullName)" >> $env:GITHUB_ENV

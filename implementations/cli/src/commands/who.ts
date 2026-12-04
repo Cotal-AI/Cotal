@@ -2,6 +2,7 @@ import { peerLabel, sharedNameIds, type FlagSpec, type FlagValues, type ParsedAr
 import { CommandFailure, recordOperationSpace, isCommandFailure, isConnectRefusal, isMeshRegistryError, jsonFlag, plainFlag, presentationOf, targetFlags, writeResult, type Cell, type Column, type OutputWarning, type Report, type Styled } from "@cotal-ai/workspace";
 import { openTransient } from "../lib/transient.js";
 import { registryFailure } from "../lib/registry-errors.js";
+import { recordTelemetryError } from "../telemetry.js";
 import { activityAge, c, presenceFacts } from "../ui.js";
 import { readSeats, type SeatCensus } from "./agents.js";
 import { managerLabel } from "@cotal-ai/workspace/control";
@@ -34,8 +35,8 @@ export interface WhoRow {
   readonly lifecycleUid: string | null;
 }
 
-/** What `cotal who` read. `managers` says how `managed` was decided: no manager on the roster, every
- *  manager answered, only some did, this identity may not ask them, or the census could not be read. */
+/** What `cotal who` read. `managers` says how `managed` was decided: a complete roster had no manager,
+ *  every manager answered, only some did, this identity may not ask them, or the census was unread. */
 export interface WhoResult {
   readonly kind: "roster";
   readonly view: "current" | "stale" | "unpopulated";
@@ -92,9 +93,10 @@ export async function who(args: ParsedArgs): Promise<void> {
   const errors: string[] = [];
   const { ep, space } = await openTransient(v, "who", {
     throwOnRefusal: true,
-    // Keep the watch states and permission diagnostics on credentialed meshes. On an open mesh,
-    // the transient endpoint reads once without creating the roster or channel registry.
+    // Keep the presence watch states and permission diagnostics on credentialed meshes. On an open
+    // mesh, the transient endpoint reads presence once without creating its bucket.
     watch: true,
+    presenceOnly: true,
     report: (level, e) => (level === "error" ? errors.push(e.message) : console.error(c.yellow(`! ${e.message}`))),
   }).catch((e: unknown) => {
     if (isMeshRegistryError(e)) throw registryFailure(e);
@@ -122,11 +124,12 @@ export async function who(args: ParsedArgs): Promise<void> {
     await ep.stop();
   }
 
-  // Whether a manager runs a seat is the managers' answer, matched on the seat's incarnation. With no
-  // manager on the roster none can be running one, so nothing is asked.
-  let managers: WhoResult["managers"] = "none-present";
+  // Only a complete roster can rule out a manager without asking one. Keep this separate from
+  // the census warnings below: a manager that fails to answer does not invalidate the roster.
+  const rosterComplete = warnings.length === 0;
+  let managers: WhoResult["managers"] = rosterComplete ? "none-present" : "unread";
   let remedy: string | undefined;
-  let runs = (_p: Presence): boolean | null => false;
+  let runs = (_p: Presence): boolean | null => rosterComplete ? false : null;
   if (roster.some(isManager) && v.creds !== undefined) {
     // A credential passed with --creds carries no endpoint-caller triple, and this command cannot
     // mint one for it, so the managers are not asked. That is how far this identity reaches, as for
@@ -151,11 +154,13 @@ export async function who(args: ParsedArgs): Promise<void> {
         labels.push({ code: "MANAGERS_DENIED", target, message: "this identity may not ask the managers which seats they run, so every seat shows managed as unknown" });
       } else {
         managers = "unread";
+        recordTelemetryError("the Manager census could not be read during the roster check");
         warnings.push({ code: "MANAGERS_UNREAD", target, message: `could not ask the managers which seats they run: ${failure.message}` });
       }
     }
   }
 
+  if (!rosterComplete) recordTelemetryError("the presence roster could not be read completely");
   const shared = sharedNameIds(roster);
   const listed = roster.filter((p) => v.all || p.card.kind !== "endpoint" || isChatSession(p));
   const items = listed
@@ -191,7 +196,7 @@ export async function who(args: ParsedArgs): Promise<void> {
       warnings: [...warnings, ...labels],
       ...(unread ? { partial: { message: `who could not read ${unread === 1 ? "one part" : `${unread} parts`} of what it reports; the warnings name ${unread === 1 ? "it" : "each"}`, ...(remedy ? { remedy } : {}) } } : {}),
     },
-    (r) => whoView(r, space, scope, shared, roster, Boolean(v.waiting)),
+    (r) => whoView(r, space, scope, shared, roster, { waiting: Boolean(v.waiting), rosterComplete }),
   );
 }
 
@@ -200,10 +205,10 @@ export function whoLabel(name: string, id: string, role?: string | null): string
   return peerLabel({ name: name.trim() ? name : id, ...(role ? { role } : {}) });
 }
 
-const STATUS_TONE: Record<Presence["status"], Styled["tone"]> = { working: "ok", waiting: "waiting", idle: undefined, offline: "hint" };
-const STATUS_MARK: Record<Presence["status"], string> = { working: "●", waiting: "◐", idle: "○", offline: "⨯" };
+const STATUS_TONE: Record<Presence["status"], Styled["tone"]> = { working: "ok", waiting: "waiting", idle: undefined, asleep: "hint", offline: "hint" };
+const STATUS_MARK: Record<Presence["status"], string> = { working: "●", waiting: "◐", idle: "○", asleep: "☾", offline: "⨯" };
 
-function whoView(r: WhoResult, space: string, scope: "all" | "waiting" | "agents", shared: ReadonlySet<string>, roster: readonly Presence[], waiting: boolean): Report {
+function whoView(r: WhoResult, space: string, scope: "all" | "waiting" | "agents", shared: ReadonlySet<string>, roster: readonly Presence[], { waiting, rosterComplete }: { waiting: boolean; rosterComplete: boolean }): Report {
   const all = scope === "all";
   const now = Date.now();
   const byId = new Map(roster.map((p) => [p.card.id, p]));
@@ -236,7 +241,11 @@ function whoView(r: WhoResult, space: string, scope: "all" | "waiting" | "agents
     };
   });
   const notes: Cell[] = [];
-  if (!r.items.length) notes.push({ text: `no ${all ? "participants" : "agents"} ${waiting ? "match --waiting" : "present"} in ${space}`, tone: "hint" });
+  if (!r.items.length) {
+    const text = rosterComplete ? `no ${all ? "participants" : "agents"} ${waiting ? "match --waiting" : "present"} in ${space}`
+      : `the partial roster has no ${all ? "participant" : "agent"} rows${waiting ? " matching --waiting" : ""} to show in ${space}`;
+    notes.push({ text, tone: "hint" });
+  }
   if (r.hidden && !all) {
     const change = scope === "waiting" ? "`--all` instead of `--waiting`" : "`--all`";
     notes.push({ text: `${r.hidden} infrastructure ${r.hidden === 1 ? "endpoint is" : "endpoints are"} not listed; repeat this command with ${change} to list them`, tone: "hint" });

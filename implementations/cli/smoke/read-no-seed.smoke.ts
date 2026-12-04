@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { resolveComspec, resolveOnPath } from "@cotal-ai/workspace";
+import { recoveryProcessStartToken, resolveComspec, resolveOnPath } from "@cotal-ai/workspace";
 import { displayCmd } from "../src/lib/self-exec.js";
 import { shellWord } from "../src/lib/endpoint-errors.js";
 
@@ -27,6 +27,7 @@ if (!existsSync(BIN)) {
 const VERSION = (JSON.parse(readFileSync(join(import.meta.dirname, "..", "..", "..", "bin", "package.json"), "utf8")) as { version: string }).version;
 const { check, finish } = createSuite();
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
+HOST_ENV.DO_NOT_TRACK = "1";
 const roots: string[] = [];
 process.on("exit", () => {
   for (const dir of roots) rmSync(dir, { recursive: true, force: true });
@@ -48,6 +49,52 @@ function sandbox() {
     return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
   };
   return { home, xdg, run };
+}
+
+{
+  const { home, run } = sandbox();
+  const cache = join(home, ".cotal", "update-check.json");
+  const malformed = JSON.stringify({ v: 1, attemptedAt: 1, latest: [VERSION] });
+  writeFileSync(cache, malformed);
+  const unknown = run(["version", "--json"]);
+  const result = JSON.parse(unknown.stdout).result;
+  check("a non-string cached version leaves the update unknown and the running version readable", unknown.status === 0 && result?.version === VERSION && result.update === "update status unknown");
+  const text = run(["--version"]);
+  check("the binary version probe leaves a malformed update cache untouched", text.status === 0 && text.stdout.split("\n")[0] === `cotal-ai ${VERSION}` && readFileSync(cache, "utf8") === malformed);
+}
+
+{
+  const { home, run } = sandbox();
+  const receipt = join(home, ".cotal", "update-recovery.json");
+  const json = () => { const r = run(["version", "--json"]); return { ...r, doc: JSON.parse(r.stdout) }; };
+  check("version without a recovery receipt is complete", json().doc.completeness === "complete");
+  writeFileSync(receipt, "{}");
+  const partial = json();
+  check("unreadable update recovery makes the version envelope partial", partial.status === 4 && partial.stderr === "" && partial.doc.outcome === "partial"
+    && partial.doc.completeness === "partial" && partial.doc.error?.code === "OPERATION_PARTIAL" && partial.doc.warnings.some((w: { code: string }) => w.code === "RECONCILIATION_UNREADABLE"));
+  check("version retains the readable inventory and the recovery instruction", partial.doc.result.version === VERSION && Array.isArray(partial.doc.result.extensions)
+    && partial.doc.result.reconciliation.source === "receipt" && partial.doc.error?.remedy === partial.doc.result.reconciliation.instruction);
+  const probe = run(["--version"]);
+  check("a receipt read failure does not invalidate the updater's binary version probe", probe.status === 0 && probe.stdout.split("\n")[0] === `cotal-ai ${VERSION}`);
+  check("reporting leaves the damaged receipt untouched", readFileSync(receipt, "utf8") === "{}");
+  writeFileSync(receipt, "null");
+  const cleared = json();
+  check("a cleared recovery receipt is a complete read", cleared.status === 0 && cleared.doc.outcome === "ok" && cleared.doc.result.reconciliation.kind === "none");
+
+  const manifest = join(home, ".config", "cotal", "extensions", "extensions.json");
+  mkdirSync(dirname(manifest), { recursive: true });
+  writeFileSync(manifest, "{}");
+  const inventoryOnly = json().doc.error.remedy;
+  const owner = { pid: process.pid, start: recoveryProcessStartToken(process.pid), nonce: "fixture" };
+  const active = { v: 1, phase: "replacing", previous: "1.0.0", installed: "2.0.0", target: "2.0.0", recordedAt: new Date().toISOString(), reason: "fixture", owner };
+  for (const [label, body] of [["active", JSON.stringify(active)], ["unreadable", "{}"]] as const) {
+    writeFileSync(receipt, body);
+    const { status, doc } = json();
+    const first = doc.result.reconciliation.instruction;
+    check(`version gives ${label} recovery before extension repair`, status === 4 && first.includes(label === "active" ? "Wait for it to finish" : "update --self")
+      && inventoryOnly.includes("ext seed --repair") && doc.error.remedy === `${first} If the inventory is still unreadable after update recovery: ${inventoryOnly}`
+      && readFileSync(receipt, "utf8") === body && readFileSync(manifest, "utf8") === "{}");
+  }
 }
 
 if (process.platform === "win32") {
@@ -201,6 +248,73 @@ channels:
     corrupt.stderr.includes("cotal ext seed --repair") && readFileSync(inventory, "utf8") === "invalid manifest\n", shown(corrupt));
 }
 
+if (process.platform !== "win32") {
+  const { home, xdg, run } = sandbox();
+  const dir = join(xdg, "cotal", "extensions"), stored = join(home, "retained-inventory");
+  const version = () => { const r = run(["version", "--json"]); return { status: r.status, doc: JSON.parse(r.stdout) }; };
+  mkdirSync(dirname(dir), { recursive: true });
+  symlinkSync(stored, dir);
+  const ino = lstatSync(dir).ino;
+  for (const kind of ["absent destination", "file destination", "link loop"]) {
+    if (kind === "file destination") writeFileSync(stored, "fixture");
+    if (kind === "link loop") { rmSync(stored); symlinkSync(dir, stored); }
+    const v = version(), list = run(["ext", "list", "--json"]), refusal = JSON.parse(list.stdout);
+    check(`version is partial for a linked inventory with ${kind}`, v.status === 4 && v.doc.completeness === "partial" &&
+      v.doc.result.version === VERSION && v.doc.warnings.some((w: { code: string }) => w.code === "EXTENSIONS_UNREADABLE") &&
+      v.doc.error.remedy.includes(dir) && !v.doc.error.remedy.includes("ext seed --repair"));
+    check(`ext list names the blocked link with ${kind}`, list.status === 2 && refusal.error?.code === "CONFLICT" &&
+      refusal.error.remedy.includes(dir) && lstatSync(dir).ino === ino);
+  }
+  rmSync(stored);
+  mkdirSync(stored);
+  const empty = version();
+  check("a linked directory without a manifest still has an empty readable inventory", empty.status === 0 && empty.doc.result.extensions.length === 0);
+  const manifest = join(stored, "extensions.json");
+  symlinkSync(manifest, manifest);
+  const manifestLoop = version();
+  check("a loop in the manifest alone keeps the manifest repair remedy", manifestLoop.status === 4 && manifestLoop.doc.error.remedy.includes("ext seed --repair") && lstatSync(manifest).isSymbolicLink());
+  rmSync(manifest);
+  writeFileSync(manifest, JSON.stringify({ extensions: [{ pkg: "fixture-version", version: "1.0.0", commands: [] }] }));
+  const restored = version();
+  check("restoring the linked directory restores its extension rows", restored.status === 0 && restored.doc.result.extensions[0]?.package === "fixture-version" && lstatSync(dir).ino === ino);
+}
+
+{
+  const { xdg, run } = sandbox();
+  const dir = join(xdg, "cotal", "extensions");
+  mkdirSync(dirname(dir), { recursive: true });
+  writeFileSync(dir, "blocking file");
+  const ino = lstatSync(dir).ino;
+  for (const [args, status, code] of [[["ext", "list", "--json"], 2, "CONFLICT"], [["version", "--json"], 4, "OPERATION_PARTIAL"], [["space", "--json"], 2, "CONFLICT"], [["persona", "--json"], 2, "CONFLICT"]] as const) {
+    const r = run([...args]);
+    const receipt = JSON.parse(r.stdout);
+    const diagnosis = receipt.warnings?.[0]?.message ?? receipt.error?.message;
+    check(`${args[0]} identifies a file occupying the extensions folder without treating the manifest as corrupt`,
+      r.status === status && receipt.error?.code === code && diagnosis?.includes("a file occupies the extensions folder") &&
+      receipt.error.remedy.includes(`move ${dir} aside to an unused name`) && receipt.error.remedy.includes("restore the original extensions folder") && !r.stdout.includes("ext seed --repair") &&
+      r.stderr === "" && lstatSync(dir).ino === ino && readFileSync(dir, "utf8") === "blocking file", shown(r));
+  }
+  const watch = run(["watch", "--space", "absent", "--json"]);
+  const records = watch.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+  check("a blocked inventory returns the watch setup error and end records", watch.status === 2 && watch.stderr === "" && records.length === 2 &&
+    records[0]?.type === "error" && records[0].data?.code === "CONFLICT" && records[0].data?.remedy?.includes(dir) &&
+    records[1]?.type === "end" && records[1].data?.reason === "setup-failed", shown(watch));
+  for (const args of [["space", "--plain"], ["help", "space"], ["missing-fixture-command"]]) {
+    const r = run(args);
+    check(`${args[0]} keeps the inventory conflict and recovery advice on stderr`, r.status === 2 && r.stdout === "" && r.stderr.includes("CONFLICT") && r.stderr.includes(dir), shown(r));
+  }
+  for (const args of [["config", "get", "harness", "--json"], ["completion", "--json"]]) {
+    const r = run(args);
+    check(`${args[0]} can read independent settings despite a blocked inventory`, r.status === 0 && r.stderr === "" && JSON.parse(r.stdout).outcome === "ok", shown(r));
+  }
+  const override = run(["config", "get", "harness", "--json"], { COTAL_DEFAULT_AGENT: "fixture-harness" });
+  check("a setting that needs the inventory still refuses", override.status === 2 && JSON.parse(override.stdout).error?.code === "CONFLICT", shown(override));
+  const status = run(["status", "--json"]);
+  check("status keeps its infrastructure report and names the inventory gap", status.status === 4 && status.stderr === "" &&
+    JSON.parse(status.stdout).warnings.some((w: { code: string; message: string }) => w.code === "EXTENSIONS_UNREADABLE" && w.message.includes(dir)), shown(status));
+  check("dispatch never replaces the blocking file or seeds connectors", lstatSync(dir).ino === ino && readFileSync(dir, "utf8") === "blocking file" && !existsSync(join(xdg, "cotal", "seed")));
+}
+
 {
   const { home, xdg, run } = sandbox();
   const root = join(xdg, "cotal", "extensions");
@@ -317,6 +431,16 @@ channels:
       check(`space ${label} names the unreadable manifest and its read-access remedy`,
         r.status === 2 && r.stdout === "" && r.stderr.includes("PERMISSION_DENIED") && r.stderr.includes(manifest) && r.stderr.includes(remedy) && locked(), shown(r));
     }
+    const receipt = join(home, ".cotal", "update-recovery.json");
+    const pending = JSON.stringify({ v: 1, previous: "0.1.0", target: VERSION, installed: VERSION, phase: "replacing", reason: "fixture", recordedAt: "2026-11-23T08:00:00.000Z" });
+    writeFileSync(receipt, pending, { flag: "wx", mode: 0o600 });
+    for (const arg of ["version", "--version", "-V"]) {
+      const r = run([arg], offline);
+      check(`${arg} keeps update recovery and the separate inventory read-access remedy`,
+        r.status === 4 && r.stdout.startsWith(`cotal-ai ${VERSION}\n`) && r.stdout.includes("cotal update --self") &&
+        r.stderr.includes(remedy) && !r.stderr.includes("ext seed --repair") && locked() && readFileSync(receipt, "utf8") === pending, shown(r));
+    }
+    rmSync(receipt);
     chmodUnreadable(manifest, 0o600);
     const readableAgain = run(["space", "--json"], offline);
     check("space --json succeeds again once the manifest is readable",
@@ -328,7 +452,31 @@ channels:
   const repair = "run `cotal ext seed --repair` to preserve the damaged file and rebuild the built-in inventory";
   const entryFailure = (error: { code?: string; message?: string; remedy?: string } | undefined) =>
     error?.code === "SCHEMA_INVALID" && error.message?.includes(`corrupt extensions manifest ${manifest}: invalid extension inventory entry at index 0`) === true && error.remedy === repair;
-  for (const body of ['{"extensions":[null]}\n', '{"extensions":[{}]}\n', '{"extensions":[{"pkg":"example-extension"}]}\n', '{"extensions":[{"pkg":"example-extension","commands":[null]}]}\n']) {
+  const pkg = { pkg: "example-extension", version: "1.0.0" };
+  const row = { ...pkg, commands: [] };
+  const unicode = Buffer.from(JSON.stringify({ extensions: [{ ...row, commands: [{ name: "démo�" }] }] }));
+  writeFileSync(manifest, unicode);
+  const valid = run(["version"], offline);
+  check("version preserves a correctly encoded replacement character in a label", valid.status === 0 && valid.stdout.includes("démo�"), shown(valid));
+  for (const [label, bytes] of [
+    ["invalid UTF-8 in a package name", Buffer.from('{"extensions":[{"pkg":"tool-\xff","version":"1.0.0","commands":[]}]}', "latin1")],
+    ["invalid JSON syntax", Buffer.from("PRIVATE_FIXTURE invalid JSON")],
+    ["leading byte order mark", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), unicode])],
+  ] as const) {
+    writeFileSync(manifest, bytes);
+    const r = run(["version", "--json"], offline);
+    const receipt = JSON.parse(r.stdout);
+    check(`version reports ${label} as unreadable without quoting the inventory`, r.status === 4 && r.stderr === "" && receipt.outcome === "partial" &&
+      receipt.result.extensions.length === 0 && receipt.error.remedy === repair && receipt.warnings[0]?.message.endsWith(": not valid UTF-8 JSON") &&
+      !r.stdout.includes("PRIVATE_FIXTURE") && readFileSync(manifest).equals(bytes), shown(r));
+  }
+  for (const entry of [
+    null, {}, pkg, { ...pkg, commands: [null] }, { pkg: pkg.pkg, commands: [] }, { ...row, version: "" }, { ...row, version: 1 },
+    { ...row, provides: {} }, { ...row, provides: [null] }, { ...row, provides: [{ kind: "command" }] },
+    { ...row, provides: [{ name: "inspect" }] }, { ...pkg, commands: [{ name: "" }] },
+    { ...row, version: " \t" }, { ...row, provides: [{ kind: "command", name: "  " }] },
+  ]) {
+    const body = `${JSON.stringify({ extensions: [entry] })}\n`;
     writeFileSync(manifest, body);
     for (const [command, args] of [["space", ["space", "--json"]], ["ext", ["ext", "list", "--json"]]] as const) {
       const r = run([...args], offline);

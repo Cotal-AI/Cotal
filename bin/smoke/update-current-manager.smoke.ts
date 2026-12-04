@@ -65,7 +65,10 @@ async function reclaimPreviousStages(prefix: string, entry: string, version: str
     };
   });
   const publishSnapshot = (snapshot: string) => {
-    const data = JSON.stringify({ v: 1, entry, version, root: selected, snapshot });
+    // A connector write publishes a new copy beside the old one and frees the old one, so name the selected copy.
+    const recorded = join(sets, "current.json");
+    const root = existsSync(recorded) ? JSON.parse(readFileSync(recorded, "utf8")).root as string : selected;
+    const data = JSON.stringify({ v: 1, entry, version, root, snapshot });
     for (const path of [join(sets, "current.json"), join(sets, version, "selection.json")]) writeFileSync(path, data, { mode: 0o600 });
   };
   const publish = (root: string) => publishSnapshot(join(root, ".update-snapshot-Kl1234"));
@@ -140,16 +143,23 @@ async function reclaimPreviousStages(prefix: string, entry: string, version: str
     await current();
     assert.ok(!existsSync(ordinary) && !existsSync(ready), "current self-update removes previous unpublished stages");
     assert.equal(readFileSync(join(root, "extensions", "package.json"), "utf8"), "{}", "cleanup keeps the previous installed extensions");
-    assert.ok(existsSync(join(selected, "seed/stamp.json")), "cleanup keeps the selected seed inventory");
+    const selectedNow = JSON.parse(readFileSync(join(sets, "current.json"), "utf8")).root as string;
+    assert.ok(existsSync(join(selectedNow, "seed/stamp.json")), "cleanup keeps the selected seed inventory");
     plantStages(root);
     await runUpdate();
     assert.ok(!existsSync(ordinary) && !existsSync(ready), "plain update also removes previous unpublished stages");
     assert.equal(readFileSync(join(root, "extensions", "package.json"), "utf8"), "{}");
   }
-  const selectedStages = plantStages(selected);
-  publish(selected);
+  const activeRoot = JSON.parse(readFileSync(join(sets, "current.json"), "utf8")).root as string;
+  const selectedStages = plantStages(activeRoot);
+  publish(activeRoot);
   await runUpdate();
-  assert.ok(existsSync(selectedStages.ordinary) && existsSync(selectedStages.ready), "previous-stage scan skips the active selected root");
+  // An update that writes connectors publishes a new copy (seed and extensions only) and retires the old one whole
+  // once nothing holds it. Either way the stage scan must not strip stages from the copy while it is selected.
+  const activeAfter = JSON.parse(readFileSync(join(sets, "current.json"), "utf8")).root as string;
+  const intact = existsSync(selectedStages.ordinary) && existsSync(selectedStages.ready);
+  if (activeAfter === activeRoot) assert.ok(intact, "previous-stage scan skips the active selected root");
+  else assert.ok(intact || !existsSync(activeRoot), "a retired copy goes whole, never with only its stages removed");
   rmSync(selectedStages.ordinary, { recursive: true, force: true });
   rmSync(selectedStages.ready, { recursive: true, force: true });
 }
@@ -280,8 +290,8 @@ console.log('LEGACY_READS=' + legacyReads);
       seedCurrent(config);
       const registry = createRegistry((_request, response) => response.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: version }, versions: { [version]: { name: "cotal-ai", version } } })));
       await new Promise<void>(resolve => registry.listen(0, "127.0.0.1", resolve));
-      const updateOther = async (cwd: string, updateEnv: NodeJS.ProcessEnv, ...args: string[]) => {
-        const child = spawn(process.execPath, [join(other, "dist/cotal.js"), "update", ...args], {
+      const updateAt = async (cliEntry: string, cwd: string, updateEnv: NodeJS.ProcessEnv, ...args: string[]) => {
+        const child = spawn(process.execPath, [cliEntry, "update", ...args], {
           cwd, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000,
           env: { ...updateEnv, npm_config_registry: `http://127.0.0.1:${(registry.address() as AddressInfo).port}` },
         });
@@ -292,8 +302,26 @@ console.log('LEGACY_READS=' + legacyReads);
         assert.equal(code, 0, output);
         return output;
       };
+      const updateOther = (cwd: string, updateEnv: NodeJS.ProcessEnv, ...args: string[]) => updateAt(join(other, "dist/cotal.js"), cwd, updateEnv, ...args);
       try {
         const cleanEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("COTAL_")));
+        // A Manager answering in another Cotal home cannot attest its version to this update.
+        const sharedSets = join(env.XDG_CONFIG_HOME!, "cotal/installs", createHash("sha256").update(entry).digest("hex"), "sets");
+        const olderVersion = "0.0.0-other-home", olderSet = join(sharedSets, olderVersion);
+        const olderRoot = join(olderSet, "cotal");
+        for (const dir of [olderRoot, join(olderSet, "holders")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeFileSync(join(olderSet, "holders-v1.json"), '{"v":1}\n', { mode: 0o600 });
+        writeFileSync(join(olderSet, "selection.json"), JSON.stringify({ v: 1, entry, version: olderVersion, root: olderRoot }), { mode: 0o600 });
+        const selected = JSON.parse(readFileSync(join(sharedSets, "current.json"), "utf8")).root as string;
+        writeFileSync(join(selected, "seed/stamp.json"), JSON.stringify({ generation: "0.0.0" }));
+        const otherOutput = await updateAt(entry, otherHome, { ...env, COTAL_HOME: join(otherHome, "state") });
+        assert.match(otherOutput, /its root is not registered in this home/);
+        assert.match(otherOutput, /connectors reconciled/);
+        assert.match(otherOutput, /Connector set 0\.0\.0-other-home kept: a running process did not report a valid version\./);
+        assert.doesNotMatch(otherOutput, /Run `(?:pnpm )?cotal ext seed`/i);
+        assert.ok(existsSync(olderRoot), "same-installation Manager in another home keeps sets that could be its generation");
+        console.log("another home on the same installation keeps the live Manager's possible connector sets");
+
         const runUpdate = (home: string, ...args: string[]) => updateOther(home, { ...cleanEnv, HOME: home, COTAL_HOME: join(home, "state"),
           XDG_CONFIG_HOME: join(home, "config"), XDG_RUNTIME_DIR: join(home, "runtime"), TMPDIR: home }, ...args);
         // Keep the live Manager's launch entry unavailable, as during a concurrent npm replacement.
@@ -389,7 +417,7 @@ console.log('LEGACY_READS=' + legacyReads);
       const sets = join(env.XDG_CONFIG_HOME!, "cotal", "installs", createHash("sha256").update(entry).digest("hex"), "sets");
       const selection = join(sets, version, "selection.json");
       const current = join(sets, "current.json");
-      const saved = readFileSync(selection), savedCurrent = readFileSync(current);
+      let saved = readFileSync(selection), savedCurrent = readFileSync(current);
       const unknown = '{"v":2,"futureSelection":true}\n';
       writeFileSync(selection, unknown);
       try {
@@ -425,12 +453,18 @@ console.log('LEGACY_READS=' + legacyReads);
           const backup = join(folder, backups[0]!);
           assert.equal(readFileSync(backup, "utf8"), unknown);
           assert.equal(statSync(backup).mode & 0o777, 0o400);
-          assert.equal(JSON.parse(readFileSync(record, "utf8")).root, JSON.parse(saved.toString()).root);
+          // Repair writes on a new copy beside the selected one and switches to it, so the record names a copy in
+          // this set with the connector graph, and both pointers agree.
+          const repairedRoot = JSON.parse(readFileSync(record, "utf8")).root as string;
+          assert.equal(dirname(repairedRoot), join(sets, version));
+          assert.ok(existsSync(join(repairedRoot, "extensions", "extensions.json")), repairedRoot);
+          assert.equal(JSON.parse(readFileSync(selection, "utf8")).root, JSON.parse(readFileSync(current, "utf8")).root);
           const after = cli("status");
           assert.match(after.stdout, /This machine/);
           assert.doesNotMatch(after.stderr, /connector retention selection.*unreadable/);
         }
         console.log("connector selection repair: kept unreadable bytes and mode and restored clean status without replacing the graph");
+        saved = readFileSync(selection); savedCurrent = readFileSync(current);
 
         const registry = createRegistry((_request, response) => response.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: version }, versions: { [version]: { name: "cotal-ai", version } } })));
         await new Promise<void>(resolve => registry.listen(0, "127.0.0.1", resolve));

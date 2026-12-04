@@ -11,6 +11,8 @@ import {
   cachedPreferences, codeSpan, CommandFailure, ConfirmationRequired, cotalDirLink, explicitNoInputFlag, findCotalRoot, isCommandFailure, isGenuineSpace, isWorkspaceTargetError, legacyStackOtherHome, loadMeshes, meshesForRoot, movedProject,
   localWriteFailure, personaDefinitionProblem, preparedNeverStarted, preparedSpaceAt, resolveMeshTarget, resolvePreference, retainedLegacyBroker, retainedOpenSpace, stackJournalPath, targetErrorCode, workspaceErrorParts, type Presentation,
 } from "@cotal-ai/workspace";
+import { localDiagnostic } from "../telemetry.js";
+import { spaceInventoryCommand } from "./choose-target.js";
 import { DEFAULT_AGENT_NAME } from "./default-persona.js";
 import { shellWord } from "./endpoint-errors.js";
 import { execWords } from "./exec-words.js";
@@ -25,7 +27,7 @@ export function personaCatalog(values: { space?: string; server?: string }): Per
   return personaCatalogContext(values).catalog;
 }
 
-export function personaCatalogContext(values: { space?: string; server?: string }): { catalog: PersonaCatalog; userMode: boolean; prepared?: boolean } {
+export function personaCatalogContext(values: { space?: string; server?: string }, presentation?: Presentation): { catalog: PersonaCatalog; userMode: boolean; prepared?: boolean } {
   try {
     const target = resolveMeshTarget(process.cwd(), { ...values, readOnly: true });
     // A `--server` that no registration names resolves to this folder's project, as launch does.
@@ -54,7 +56,9 @@ export function personaCatalogContext(values: { space?: string; server?: string 
     // Every other no-mesh refusal is a machine with nothing selected: the catalog is read offline,
     // and some callers take no --server, so the shared remedy's `--server` would name a flag they refuse.
     const none = error.code === "no-meshes" && error.details.root === undefined;
-    const next = none ? "run `cotal up` in a project, or name a prepared or registered space with `--space <name>`" : remedy;
+    const next = none ? "run `cotal up` in a project, or name a prepared or registered space with `--space <name>`"
+      : presentation !== undefined && error.code === "unknown-space" && values.space !== undefined && !error.details.selected
+        ? `see ${spaceInventoryCommand(presentation)}` : remedy;
     throw new CommandFailure("refused", targetErrorCode(error.code), none ? "no space is selected, and this folder is not a space's project" : message, next ? { remedy: next } : {});
   }
 }
@@ -373,39 +377,47 @@ export async function editPersona(path: string, name: string, catalog: PersonaCa
   const retry = `cotal persona edit${personaNameWords(name, target + output)}`;
   // A draft the editor may have changed and that was not saved is kept, and the failure names it.
   let keep = false;
-  const edit = await withDraft(name, async (draft): Promise<PersonaEdit | { action: "interrupted"; signal: InterruptSignal; draft?: string }> => {
+  const edit = await withDraft(name, async (draft): Promise<PersonaEdit | { action: "interrupted"; signal: InterruptSignal; notice: string }> => {
     writeSecretFile(draft, source.bytes);
     const program = editorProgram(editor);
     const result = await runEditor(editor, program, draft, presentation === "json");
     // SIGTERM or SIGHUP stops the edit. Ctrl-C reaches the editor too, and stops the edit only when
     // it ends the editor, since an editor such as vim takes Ctrl-C as a key.
-    if (result.received && (result.received !== "SIGINT" || result.signal)) {
-      keep = readPersonaSource(draft)?.bytes.equals(source.bytes) === false;
-      return { action: "interrupted", signal: result.received, ...(keep ? { draft } : {}) };
-    }
-    // A POSIX shell uses 127 for a missing command and 126 for one it cannot run.
-    // A directly launched editor can return either status to cancel the edit.
+    const interrupted = result.received !== "SIGINT" || result.signal ? result.received : undefined;
     if (result.error?.code === "EACCES")
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the editor ${JSON.stringify(editor)} could not be run - not saved`, { remedy: `make ${editor} executable, or set VISUAL or EDITOR to an installed editor` });
-    if (process.platform !== "win32" && !program && (result.status === 127 || result.status === 126))
-      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the editor ${JSON.stringify(editor)} ${result.status === 127 ? "was not found" : "could not be run"} - not saved`, {
-        remedy: "set VISUAL or EDITOR to an installed editor, or run `cotal config set editor vim`; a value that is not the path of an existing file runs as a shell command, so quote a path that holds spaces",
-      });
     if (result.error) throw new CommandFailure("failed", "OPERATION_FAILED", "the editor could not be started - not saved");
-    if (result.signal) {
-      keep = true;
+    // Once the editor ran, keep its folder until readback proves cleanup is safe.
+    keep = true;
+    if (result.signal && !interrupted) {
       throw new CommandFailure("failed", "OPERATION_FAILED", `editor ended on ${result.signal} - not saved`, {
         remedy: `your draft is kept in ${draft}; remove ${dirname(draft)} when you are done`,
       });
     }
-    if (result.status !== 0) {
-      keep = readPersonaSource(draft)?.bytes.equals(source.bytes) === false;
-      return { action: "cancelled", status: result.status ?? 1, ...(keep ? { draft } : {}) };
+    let edited: Buffer;
+    try {
+      const file = readPersonaSource(draft);
+      if (!file) throw new CommandFailure("refused", "TARGET_NOT_FOUND", `the editor left no draft at ${draft} - not saved`, {
+        remedy: `check where the editor saved your file, including ${dirname(draft)}, then retry`,
+      });
+      edited = file.bytes;
+    } catch (error) {
+      if (!isCommandFailure(error)) throw error;
+      if (interrupted) return { action: "interrupted", signal: interrupted, notice: `. ${error.message}. ${error.remedy ?? ""}`.trimEnd() };
+      throw localDiagnostic(error);
     }
-    const edited = requirePersonaSource(draft).bytes;
-    if (edited.equals(source.bytes)) return { action: "unchanged" };
+    keep = !edited.equals(source.bytes);
+    if (interrupted) return { action: "interrupted", signal: interrupted, notice: keep
+      ? `. Your draft is kept in ${draft}; remove ${dirname(draft)} when you are done.` : ` and ${name} is unchanged.` };
+    // A changed draft proves the shell ran more than a failed editor lookup.
+    if (!keep && process.platform !== "win32" && !program && (result.status === 127 || result.status === 126))
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the editor ${JSON.stringify(editor)} ${result.status === 127 ? "was not found" : "could not be run"} - not saved`, {
+        remedy: "set VISUAL or EDITOR to an installed editor, or run `cotal config set editor vim`; a value that is not the path of an existing file runs as a shell command, so quote a path that holds spaces",
+      });
+    if (result.status !== 0) return { action: "cancelled", status: result.status ?? 1, ...(keep ? { draft } : {}) };
+    if (!keep) return { action: "unchanged" };
     const oversized = tooLarge(edited, `your edit is kept in ${draft}; shorten it to 1 MiB or less, run \`${retry}\` again and paste it in, then remove ${dirname(draft)}`);
-    if (oversized) { keep = true; throw oversized; }
+    if (oversized) throw oversized;
     let displayName: string;
     try {
       displayName = validatePersona(edited, draft).name;
@@ -414,15 +426,13 @@ export async function editPersona(path: string, name: string, catalog: PersonaCa
     }
     catch (error) {
       if (!isCommandFailure(error)) throw error;
-      keep = true;
       throw new CommandFailure("refused", "SCHEMA_INVALID", `${error.message} - not saved`, {
         remedy: `your edit is kept in ${draft}; correct it, run \`${retry}\` again and paste it in, then remove ${dirname(draft)}`,
       });
     }
     try { commitPersona(path, source, edited); }
     catch (error) {
-      // The edit was not saved, so the draft stays and the failure says where it is.
-      keep = true;
+      // The edit was not saved, so the failure says where the draft is.
       if (isCommandFailure(error) && error.code === "CONFLICT") {
         const removed = readPersonaSource(path) === undefined;
         const next = removed
@@ -440,12 +450,9 @@ export async function editPersona(path: string, name: string, catalog: PersonaCa
         remedy: failure.remedy ? `${failure.remedy}; ${kept}` : kept, target: failure.target, changed: failure.changed, native: failure.native, cause: error,
       });
     }
+    keep = false;
     return { action: "saved", displayName };
   }, () => keep);
-  if (edit.action === "interrupted") {
-    exitInterrupted(edit.signal, edit.draft
-      ? `Interrupted while the editor was open, so nothing was saved. Your draft is kept in ${edit.draft}; remove ${dirname(edit.draft)} when you are done.`
-      : `Interrupted while the editor was open, so nothing was saved and ${name} is unchanged.`);
-  }
+  if (edit.action === "interrupted") exitInterrupted(edit.signal, `Interrupted while the editor was open, so nothing was saved${edit.notice}`);
   return edit;
 }

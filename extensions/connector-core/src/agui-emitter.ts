@@ -26,15 +26,18 @@ import {
   runError,
   runFinished,
   parseAguiFrame,
+  payloadToolView,
+  withoutToolView,
   type AguiEvent,
   type AguiFrame,
   type CotalMeta,
 } from "./agui.js";
 import type { DurableSource, SourceGap, SourceRead } from "./durable-source.js";
-import type { EventWal } from "./event-wal.js";
+import { WalCorruptError, type EventWal } from "./event-wal.js";
 import { eventChannelForSession } from "./launch.js";
 import { isCotalPayloadExcludedTool } from "./event-payload-policy.js";
 import { FileSubjectFrontier, type SubjectFrontier } from "./subject-frontier.js";
+import { haltCause } from "./agui-halt-cause.js";
 
 /**
  * The endpoint surface the emitter needs, declared STRUCTURALLY rather than as `CotalEndpoint`.
@@ -49,7 +52,7 @@ export interface EmitterEndpoint {
   readonly principal: { owner: string; actor: string };
   readonly actorIsEphemeral: boolean;
   eventPayloadLimit?(): Promise<number | null>;
-  publishEventPayload?(o: { parts: Part[]; id: string; expectedLastSubjectSeq: number }): Promise<{ ack: { seq: number; duplicate: boolean } }>;
+  publishEventPayload?(o: { parts: Part[]; id: string; expectedLastSubjectSeq: number }, retry?: boolean): Promise<{ ack: { seq: number; duplicate: boolean } }>;
   /** The broker's live `max_payload`. Throws when not connected — never guesses a default. */
   readonly maxPayload: number;
   /** The single-replica preflight. The emitter calls this at startup, before anything can publish. */
@@ -511,6 +514,9 @@ export class AguiEmitter<T> {
   private async recover(): Promise<void> {
     const p = this.wal.pending;
     if (!p) return;
+    const tip = this.wal.expectedTip;
+    if (p.E > tip)
+      throw new WalCorruptError(this.wal.path, "pending.E <= shared subject tip", `pending.E=${p.E} is ahead of the shared subject tip ${tip}`);
     if (p.state === "acked") {
       await this.wal.fold();
       this.brackets = AguiBrackets.restore(p.brackets);
@@ -615,7 +621,7 @@ export class AguiEmitter<T> {
         if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_START) payloadCalls[event.toolCallId] = !isCotalPayloadExcludedTool(event.toolCallName);
         if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_ARGS || event.type === AGUI_EVENT_TYPE.TOOL_CALL_RESULT) {
           if (payloadCalls[event.toolCallId] === undefined) throw new Error(`tool payload ${event.toolCallId} has no persisted start classification`);
-          if (payloadCalls[event.toolCallId] && this.payloadFrontier) payloadEvents.push(event);
+          if (payloadCalls[event.toolCallId] && this.payloadFrontier) payloadEvents.push(payloadToolView(event));
           if (event.type === AGUI_EVENT_TYPE.TOOL_CALL_RESULT) delete payloadCalls[event.toolCallId];
         }
       }
@@ -1077,15 +1083,22 @@ export class AguiEmitter<T> {
     });
   }
 
-  /** Preserve whole payloads or replace the whole value with a digest-bearing cut marker. */
+  /**
+   * Preserve whole payloads or replace the whole value with a digest-bearing cut marker. The
+   * arguments and a call's view share one budget, the frame's. A frame that does not fit first
+   * loses its views, which repeat what the arguments say. If it still does not fit, every value is
+   * cut and no view comes back, so a view never sits beside cut arguments and never keeps a frame
+   * off the rail. Runs before the frame is frozen, so a replay publishes what was cut here.
+   */
   private preparePayload(frame: AguiFrame, events: AguiEvent[]) {
     const frontier = this.payloadFrontier;
     const limit = this.payloadLimit;
     if (!frontier || limit === undefined) throw new Error("sibling payload rail is unavailable");
     const sibling = { ...frame, events };
     const measure = () => this.ep.encodedSize({ channel: this.channel, parts: [sibling as unknown as Part], id: SIZING_ID, expectedLastSubjectSeq: SIZING_EXPECTATION });
+    if (measure() > limit) sibling.events = events.map(withoutToolView);
     if (measure() > limit) {
-      sibling.events = events.map(event => {
+      sibling.events = sibling.events.map(event => {
         if (event.type !== AGUI_EVENT_TYPE.TOOL_CALL_ARGS && event.type !== AGUI_EVENT_TYPE.TOOL_CALL_RESULT) return event;
         const field = event.type === AGUI_EVENT_TYPE.TOOL_CALL_ARGS ? "delta" : "content";
         const content = String((event as unknown as Record<string, unknown>)[field]);
@@ -1162,8 +1175,11 @@ export class AguiEmitter<T> {
       const bytes = this.ep.encodedSize({ channel: this.channel, parts: payload.body, id: payload.id, expectedLastSubjectSeq: payload.E });
       if (bytes > this.payloadLimit) throw new Error("frozen sibling payload exceeds current broker or stream limit");
       if (payload.ackSeq === undefined) {
-        const { ack } = await publish({ parts: payload.body, id: payload.id, expectedLastSubjectSeq: payload.E });
-        if (ack.duplicate) throw this.halt("duplicate-ack", "event payload duplicate ack cannot advance the cursor");
+        const { ack } = await publish({ parts: payload.body, id: payload.id, expectedLastSubjectSeq: payload.E }, o.retry);
+        if (ack.duplicate) throw this.halt(
+          "duplicate-ack", "event payload duplicate ack cannot advance the cursor",
+          JSON.stringify([this.channel, "payload", payload.id]),
+        );
         await this.wal.recordPayloadAck(ack.seq);
         await frontier.advance(ack.seq);
       } else if (frontier.tip < payload.ackSeq) {
@@ -1182,6 +1198,7 @@ export class AguiEmitter<T> {
           `disk and wire would break the recovery machine. An upgrade across a pending pre-fix ` +
           `frame therefore HALTS rather than leaks. Clear the pending frame only as an explicit ` +
           `abandonment of this epoch.`,
+        this.channel,
       );
     }
     if (egress === "unreadable") {
@@ -1196,6 +1213,7 @@ export class AguiEmitter<T> {
           `with a different read ACL. \`aguiFrame\` enforces a non-empty events ARRAY at ` +
           `construction, so no frame this version writes can land here; one that does was frozen by ` +
           `something else. Clear the pending frame only as an explicit abandonment of this epoch.`,
+        this.channel,
       );
     }
     if (egress === "run-error-content") {
@@ -1208,6 +1226,7 @@ export class AguiEmitter<T> {
           `has a different read ACL. The body is not rewritten: the WAL froze it at beginSend, so an ` +
           `upgrade across a pending pre-fix frame HALTS rather than leaks. Clear the pending frame ` +
           `only as an explicit abandonment of this epoch.`,
+        this.channel,
       );
     }
     if (egress === "extra-property") {
@@ -1228,6 +1247,7 @@ export class AguiEmitter<T> {
           `that bypasses the event-kind check. The body is not rewritten: the WAL froze it at ` +
           `beginSend, and mutating it between disk and wire would break the recovery machine. ` +
           `Clear the pending frame only as an explicit abandonment of this epoch.`,
+        JSON.stringify([this.channel, path]),
       );
     }
     let ack: { seq: number; duplicate: boolean };
@@ -1280,6 +1300,8 @@ export class AguiEmitter<T> {
             `the subject really is back to 0, no command performs the abandonment, so by hand it ` +
             `means removing ${dirname(dirname(this.wal.path))} whole, and removing less than that ` +
             `leaves a mixed state the next start refuses.`,
+          // The observed tip can move on every retry of the same frozen expectation.
+          JSON.stringify([this.channel, o.E, (e as { code: number }).code]),
         );
       }
       throw e;
@@ -1298,6 +1320,7 @@ export class AguiEmitter<T> {
             : `We have never published this id, so a body we did not write holds it. `) +
           `Folding this ack would advance the frontier and the source cursor past events that were ` +
           `never published: silent loss of real events. The frontier and cursor are unchanged.`,
+        JSON.stringify([this.channel, o.id]),
       );
 
     await this.wal.recordAck(ack.seq);
@@ -1381,8 +1404,9 @@ export class AguiEmitter<T> {
     );
   }
 
-  private halt(reason: "duplicate-ack" | "cas-loss" | "egress-policy" | "egress-unreadable" | "egress-extra-property" | "egress-run-error", message: string): AguiEmitterHalted {
+  private halt(reason: AguiEmitterHalted["reason"], message: string, cause?: string): AguiEmitterHalted {
     this.halted = new AguiEmitterHalted(reason, message);
+    if (cause !== undefined) haltCause.set(this.halted, cause);
     return this.halted;
   }
 }

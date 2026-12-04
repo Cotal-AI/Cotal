@@ -10,7 +10,7 @@ import { Card, Cards } from 'fumadocs-ui/components/card';
 
 Run [Jcode](https://github.com/1jehuang/jcode) as a Cotal peer with its own session and MCP configuration.
 The connector is included with the Cotal CLI.
-First [start the mesh](run-a-mesh.mdx).
+First [start the mesh](self-hosted-mesh.mdx#start-the-mesh).
 
 <Callout type="warn" title="Check the workspace before launch">
 
@@ -84,7 +84,7 @@ Set this variable in the process that builds the launch, which is the manager fo
 Invalid boolean values are refused.
 
 To prefer Jcode when no flag or persona chooses another connector, set `COTAL_DEFAULT_AGENT=jcode`.
-See [Launch agents](launch-agents.mdx) for persona and manager selection.
+See [Launch agents from the CLI](launch-agents.mdx) for persona and manager selection.
 
 ### Choose a model
 
@@ -110,7 +110,9 @@ cotal spawn --harness jcode --model <model> --variant high
 The model and effort flags override the persona's `model:` and `variant:` fields.
 Omit the effort to keep Jcode's configured default.
 Cotal verifies the provider route and refuses an unsupported or rejected effort before the first turn.
-The Harness API cannot report the effective effort, so Cotal records the accepted request rather than an observed value.
+The Harness API cannot report the effective effort at launch, so Cotal records the accepted request rather than an observed value.
+
+On Jcode 0.99.0 and 1.3.2, the owner can search an idle seat's running catalog with `model-choices`. It lists available bare model IDs on the seat's current provider and omits IDs that also have an available route on another provider. This read does not switch models or start a turn. Jcode does not report the supported effort levels for each model, so the search does not list efforts.
 
 ### Fork an existing session
 
@@ -186,7 +188,7 @@ The current deployment image does not include Jcode.
   <Card title="Jcode connector reference" href="jcode-connector-reference.mdx">
     Look up private state, delivery acknowledgements, recovery, and model diagnostics.
   </Card>
-  <Card title="Connector comparison" href="connectors.mdx">
+  <Card title="Connector comparison" href="connect-apps.mdx">
     Compare supported launch features and platform limits.
   </Card>
 </Cards>

@@ -1,8 +1,13 @@
 /** Real HTTP proof reads: one advertised 429 retry shares the original timeout and cancellation.
  * No exchange or manager mutation is represented by this fixture. */
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { EpEnvelopeError } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { fetchIdpJwt, IdpLoginCancelled, IdpRateLimitedError, IdpSessionRejectedError, IdpUnreachableError } from "@cotal-ai/auth";
+import { cotalAuthProvider, fetchIdpJwt, IdpLoginCancelled, IdpRateLimitedError, IdpSessionRejectedError, IdpUnreachableError, saveIdpSession } from "@cotal-ai/auth";
+import { homeCotalDir, recordMesh, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 
 const { check, finish } = createSuite();
 const priorTimeout = process.env.COTAL_IDP_TIMEOUT_MS;
@@ -93,7 +98,7 @@ try {
       const error = await failure(fetchIdpJwt(url, String(status)));
       check(`${status}: remains a refusal`, error instanceof Error);
       check(`${status}: not a rate limit`, !(error instanceof IdpRateLimitedError));
-      if (status === 401) check("401: session rejection stays typed", error instanceof IdpSessionRejectedError);
+      if (status === 401) check("401: the provider distinguishes a rejected session from a missing one", error instanceof IdpSessionRejectedError && error.code === "session-rejected");
       check(`${status}: never retried`, times.length === 1, times.length);
     }, (res) => send(res, status, { "retry-after": "1" }));
   }
@@ -126,6 +131,8 @@ try {
       const elapsed = Date.now() - start;
       check(`${body ? "body" : "headers"}: retry shares one timeout`, elapsed >= 1200 && elapsed < 2500, elapsed);
       check(`${body ? "body" : "headers"}: timeout is not caller cancellation`, error instanceof IdpUnreachableError && !(error instanceof IdpLoginCancelled), String(error));
+      check(`${body ? "body" : "headers"}: proof outage carries a retry remedy`, error instanceof IdpUnreachableError &&
+        error.code === "unavailable" && error.remedy.includes("reach the identity provider") && error.remedy.includes("retry the original command"));
       check(`${body ? "body" : "headers"}: exactly two requests`, times.length === 2, times.length);
     }, (res, count) => {
       if (count === 1) send(res, 429, { "x-retry-after": "1" });
@@ -139,6 +146,77 @@ try {
 } catch (e) {
   check("HTTP proof fixture completes", false, String(e));
 } finally {
+  if (priorTimeout === undefined) delete process.env.COTAL_IDP_TIMEOUT_MS;
+  else process.env.COTAL_IDP_TIMEOUT_MS = priorTimeout;
+}
+
+const previousHome = process.env.COTAL_HOME;
+const home = mkdtempSync(join(tmpdir(), "reply-codes-"));
+process.env.COTAL_HOME = home;
+process.env.COTAL_IDP_TIMEOUT_MS = "8000";
+let idpMode: "deny" | "token" = "deny";
+let authorityStatus = 429;
+const idpServer = createServer((_req, res) => {
+  if (idpMode === "deny") {
+    res.writeHead(429, { "retry-after": "0" }).end("plain");
+    return;
+  }
+  res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token: jwt }));
+});
+const authority = createServer((_req, res) => {
+  res.writeHead(authorityStatus, { "content-type": "application/json", ...(authorityStatus === 429 ? { "retry-after": "2" } : {}) });
+  res.end(JSON.stringify({ error: authorityStatus === 429 ? "too many requests" : "not implemented" }));
+});
+const wireCode = (error: unknown): string => error instanceof EpEnvelopeError ? error.code : "internal";
+try {
+  await new Promise<void>((resolve) => idpServer.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>((resolve) => authority.listen(0, "127.0.0.1", resolve));
+  const idpPort = (idpServer.address() as { port: number }).port;
+  const authorityPort = (authority.address() as { port: number }).port;
+  const origin = `http://127.0.0.1:${idpPort}`;
+  const root = join(home, "project");
+  const space = "reply-codes";
+  const dir = userAuthStateDir(root, space);
+  mkdirSync(dir, { recursive: true });
+  const sentinel = join(dir, "sentinel.creds");
+  writeFileSync(sentinel, "sentinel\n", { mode: 0o600 });
+  const store = workspaceSecretStore(root);
+  void store.identity;
+  recordMesh({
+    space, server: "nats://127.0.0.1:1", root, mode: "user", origin: "manual",
+    userAuth: { provider: "cotal", remote: true, idp: { url: `${origin}/api/auth`, issuer: origin, audience: origin }, endpoints: { url: `http://127.0.0.1:${authorityPort}` }, sentinelCredsPath: sentinel },
+    ts: new Date().toISOString(),
+  });
+  saveIdpSession(homeCotalDir(), `${origin}/api/auth`, { token: "fixture-session", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "person" });
+  const attempt = { v: 1, kind: "manager-run-attempt", space, actor: "cli", instanceId: "instance", managerLifecycleUid: "life", requestId: "request", registrationProof: "proof", accountPublicKey: "account", processEpoch: 1, identities: {}, attempt: { runId: "run-1", takeoverId: "take", epoch: 1, fencingToken: 1, driverId: "driver", mediatorId: "mediator" } };
+  const refused = async (request: object) => {
+    try {
+      await cotalAuthProvider.requestRemoteRunAttempt!({ store, dir, request: request as never });
+      return undefined;
+    } catch (error) { return error; }
+  };
+  const rate = await refused(attempt);
+  check("an identity-provider HTTP 429 keeps main's code", rate instanceof IdpRateLimitedError && wireCode(rate) === "internal", String(rate));
+  idpMode = "token";
+  for (const [label, status, request] of [
+    ["an authority HTTP 429", 429, attempt],
+    ["an authority HTTP 501", 501, attempt],
+    ["an authority HTTP 429 on a read", 429, { ...attempt, attempt: undefined, operator: { id: "op", takeoverId: "take", runId: "run-1" } }],
+    ["an authority HTTP 501 on a read", 501, { ...attempt, attempt: undefined, operator: { id: "op", takeoverId: "take", runId: "run-1" } }],
+  ] as const) {
+    authorityStatus = status;
+    const error = await refused(request);
+    check(`${label} keeps main's code`, wireCode(error) === "internal" && (error as { status?: number }).status === status, String(error));
+  }
+} catch (error) {
+  check("reply codes match main", false, String(error));
+} finally {
+  idpServer.closeAllConnections();
+  authority.closeAllConnections();
+  await new Promise<void>((resolve) => idpServer.close(() => resolve()));
+  await new Promise<void>((resolve) => authority.close(() => resolve()));
+  if (previousHome === undefined) delete process.env.COTAL_HOME;
+  else process.env.COTAL_HOME = previousHome;
   if (priorTimeout === undefined) delete process.env.COTAL_IDP_TIMEOUT_MS;
   else process.env.COTAL_IDP_TIMEOUT_MS = priorTimeout;
 }

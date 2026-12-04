@@ -1,12 +1,17 @@
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { readFileSync, rmSync } from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
 import { readUpdateRecovery, type UpdateRecovery } from "./updates.js";
 import { acquireLock, inspectLock, processStartToken, type HeldLock } from "./advisory-lock.js";
 import { nativeWin32CreationToken } from "./win32-process.js";
 import { liveWindowsUpdateClosureOwner } from "./update-closure-win32.js";
+import { foreignUpdateInstallation } from "./connector-retention.js";
+import { probeLiveness } from "./liveness.js";
+import { readLocalRecordSource } from "./local-record-source.js";
+import { protectedLocalDirectory } from "./protected-records.js";
 
 const ownerStart = (pid: number) => {
   if (process.platform !== "win32") return processStartToken(pid);
@@ -22,20 +27,64 @@ let held: HeldLock | undefined;
 let references = 0;
 const lockPath = () => join(homeCotalDir(), ".update-closure.lock");
 
+const interruptedUpdate = () => new Error("an interrupted update needs restoration; run `cotal update --self`");
+
+function abandonedForeignUpdate(record: UpdateRecovery): boolean {
+  try {
+    if (process.platform !== "linux" && process.platform !== "darwin") return false;
+    const owner = record.owner;
+    if (!owner?.start || !owner.nonce || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return false;
+    if (probeLiveness(owner.pid) !== "dead") {
+      const start = processStartToken(owner.pid);
+      if (!start || start === owner.start) return false;
+    }
+    protectedLocalDirectory(homeCotalDir());
+    const bytes = readLocalRecordSource(join(homeCotalDir(), "update-recovery.json"), 256 * 1024, true);
+    return !!bytes && JSON.stringify(JSON.parse(bytes.toString("utf8"))) === JSON.stringify(record) && foreignUpdateInstallation(record);
+  } catch { return false; }
+}
+
 /** Wait without acquiring on read-only boot gates. A wait on another command's installation change
  *  says so after one second, so a command that prints nothing yet is not mistaken for a hang. */
 export function waitForUpdateClosure(): boolean {
+  return waitForClosure();
+}
+
+/** A local launch can pass foreign recovery only when its own connectors need no writes. */
+export function waitForLocalLaunchClosure(ready: () => boolean): boolean {
+  return waitForClosure(ready);
+}
+
+function waitForClosure(ready?: () => boolean): boolean {
+  const wait = closureWait(ready);
+  let step = wait.next();
+  while (!step.done) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, step.value);
+    step = wait.next();
+  }
+  return step.value;
+}
+
+const CLOSURE_POLL_MS = 25;
+const CLOSURE_LOCK_OPTIONS = { label: "a closure writer", waitMs: 300_000 };
+
+function* closureWait(ready?: () => boolean): Generator<number, boolean> {
   let waitedForUpdate = false;
   const started = Date.now();
-  const deadline = started + 300_000;
+  const deadline = started + CLOSURE_LOCK_OPTIONS.waitMs;
   let updateDeadline: number | undefined;
+  let restoreDeadline: number | undefined;
   let announced = false;
   let announcedWriter = false;
   for (;;) {
     const current = inspectLock(lockPath());
     const record = readUpdateRecovery();
     if (current.state !== "active") {
-      if (record && record.phase !== "verified-ready") throw new Error("an interrupted update needs restoration; run `cotal update --self`");
+      if (record && record.phase !== "verified-ready") {
+        if (!ready || !abandonedForeignUpdate(record) || !ready()) throw interruptedUpdate();
+        if (inspectLock(lockPath()).state === "active") continue;
+        if (JSON.stringify(readUpdateRecovery()) !== JSON.stringify(record)) throw interruptedUpdate();
+      }
       return waitedForUpdate;
     }
     if (String(current.owner.pid) === process.env[OWNER] && current.owner.nonce === process.env[NONCE]) return false;
@@ -44,12 +93,18 @@ export function waitForUpdateClosure(): boolean {
       waitedForUpdate = true;
       updateDeadline ??= Date.now() + 120_000;
       if (!announced) { console.error("waiting for a Cotal update to finish"); announced = true; }
+      // The restoring writer may be waiting for this caller's Manager lifecycle to drain.
+      // Refuse before the Manager's ten-second fence expires, without borrowing the writer's lock.
+      if (record?.phase === "restoring") {
+        restoreDeadline ??= Date.now() + 2_000;
+        if (Date.now() >= restoreDeadline) throw new Error("an update is in progress, retry in a minute");
+      } else restoreDeadline = undefined;
     } else if (!announcedWriter && Date.now() - started >= 1_000) {
       console.error(`waiting for another cotal command (pid ${current.owner.pid}) to finish changing this installation`);
       announcedWriter = true;
     }
     if (Date.now() >= (updating ? updateDeadline! : deadline)) throw new Error(updating ? "Cotal update did not finish within 120 seconds; retry once it finishes" : `closure writer pid ${current.owner.pid} did not finish within 300 seconds`);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    yield CLOSURE_POLL_MS;
   }
 }
 
@@ -64,13 +119,57 @@ export function installationWriter(): { pid: number } | undefined {
 
 /** Reserve the outer closure barrier before taking seed or extension writer locks. */
 export function claimUpdateClosureAccess(recover = false): () => void {
+  return claimClosure(recover);
+}
+
+/** Internal async claim for extension materialization and service adapter validation. */
+export async function claimUpdateClosureAccessAsync(): Promise<() => void> {
+  const wait = closureWait();
+  for (;;) {
+    const borrowed = borrowClosure();
+    if (borrowed) return borrowed;
+    if (held) return referenceClosure();
+    const step = wait.next();
+    if (step.done) break;
+    await sleep(step.value);
+  }
+  const start = ownerStart(process.pid) ?? "";
+  const path = lockPath();
+  const deadline = Date.now() + CLOSURE_LOCK_OPTIONS.waitMs;
+  const retry = new Error();
+  for (;;) {
+    if (held) return referenceClosure();
+    // Publish the in-process owner in the same turn as taking the file lock, so another
+    // caller in this process can share it instead of waiting on its own PID.
+    try {
+      const lock = acquireLock(path, {
+        ...CLOSURE_LOCK_OPTIONS, waitMs: 0,
+        onTimeout: ({ pid }) => Date.now() < deadline ? retry : new Error(
+          `a closure writer is held by a live process (pid ${pid}) and did not release within 300s - retry, or if it is wedged, remove ${path}`,
+        ),
+      });
+      ownClosure(lock, start);
+      return referenceClosure();
+    } catch (error) {
+      if (error !== retry) throw error;
+      await sleep(CLOSURE_POLL_MS);
+    }
+  }
+}
+
+/** A seat reservation writes only its own selected connector set, under the ordinary barrier. */
+export function claimLocalLaunchClosure(): () => void {
+  return claimClosure(false, true);
+}
+
+function borrowClosure(): (() => void) | undefined {
   const owner = process.env[OWNER];
   const nonce = process.env[NONCE];
   if (!held && (owner !== undefined || nonce !== undefined)) {
     const record = readUpdateRecovery();
     if (!record && process.env.COTAL_UPDATE_CLOSURE_TRANSACTION === "1") {
       delete process.env[OWNER]; delete process.env[NONCE]; delete process.env[START]; delete process.env.COTAL_UPDATE_CLOSURE_TRANSACTION;
-      return claimUpdateClosureAccess();
+      return undefined;
     }
     const current = inspectLock(lockPath());
     const matchesStart = process.platform === "win32" && process.env[START] === "" && record
@@ -81,14 +180,35 @@ export function claimUpdateClosureAccess(recover = false): () => void {
     if (record?.owner && (record.owner.nonce !== nonce || String(record.owner.pid) !== owner || record.owner.start !== (process.env[START] ?? ""))) throw new Error("the update closure capability does not match its recovery journal");
     return () => {};
   }
+}
+
+function claimClosure(recover: boolean, localLaunch = false): () => void {
+  const inherited = process.env[OWNER] !== undefined || process.env[NONCE] !== undefined;
+  const borrowed = borrowClosure();
+  if (borrowed) return borrowed;
   if (!held) {
-    if (!recover) waitForUpdateClosure();
+    if (!recover || inherited) waitForClosure(localLaunch ? () => true : undefined);
     const start = ownerStart(process.pid) ?? "";
-    held = acquireLock(lockPath(), { label: "a closure writer", waitMs: 300_000 });
-    process.env[OWNER] = String(process.pid);
-    process.env[NONCE] = held.nonce;
-    process.env[START] = start;
+    const lock = acquireLock(lockPath(), CLOSURE_LOCK_OPTIONS);
+    if (localLaunch) {
+      try {
+        const record = readUpdateRecovery();
+        if (record && record.phase !== "verified-ready" && !abandonedForeignUpdate(record)) throw interruptedUpdate();
+      } catch (error) { lock.release(); throw error; }
+    }
+    ownClosure(lock, start);
   }
+  return referenceClosure();
+}
+
+function ownClosure(lock: HeldLock, start: string): void {
+  held = lock;
+  process.env[OWNER] = String(process.pid);
+  process.env[NONCE] = lock.nonce;
+  process.env[START] = start;
+}
+
+function referenceClosure(): () => void {
   references++;
   let released = false;
   return () => {

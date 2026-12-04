@@ -55,6 +55,12 @@ pub fn clear_failed(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Setup stopped partway through replacing files (code 25): the background service is off until the
+/// update is finished, so the app must never stay hidden in this state.
+pub fn stopped_partway(receipt: &Receipt) -> bool {
+    receipt.reason.as_deref().is_some_and(|reason| reason.starts_with("Setup code 25:"))
+}
+
 /// Reconciles an out-of-process Windows NSIS setup result with the pending session receipt.
 pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Result<Option<&serde_json::Value>, &str>) -> (Receipt, Option<String>) {
     if receipt.phase != "installing" { return (receipt, None); }
@@ -109,7 +115,7 @@ pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>,
     let mut all_running = true;
     for row in rows {
         if row["state"].as_str() != Some("read") {
-            return Ok(Some("Automatic update is waiting because running agents could not be verified. Use Restart to update or stop running agents.".into()));
+            return Ok(Some("Automatic update is waiting because running agents could not be verified. Update from Settings or stop running agents.".into()));
         }
         let agents = row["agents"].as_array().ok_or("The background service agent list is invalid.")?;
         for agent in agents {
@@ -122,7 +128,7 @@ pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>,
         Ok(None)
     } else {
         let state = if all_running { "running" } else { "held" };
-        Ok(Some(format!("{} agent(s) are {state} ({}). Automatic update will wait until they finish, or choose Restart to update.", names.len(), names.join(", "))))
+        Ok(Some(format!("{} agent(s) are {state} ({}). Automatic update will wait until they finish. You can also update from Settings.", names.len(), names.join(", "))))
     }
 }
 pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
@@ -193,9 +199,20 @@ mod tests {
         let (mismatched, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&wrong_target)));
         assert_eq!(mismatched.phase, "failed");
         assert_eq!(reason.as_deref(), Some("The installer did not report a result for 0.164.9"));
-        let (parse_err, reason) = reconcile_setup(base, "0.164.9", Err("Setup result is invalid JSON: expected value at line 1 column 1"));
+        let (parse_err, reason) = reconcile_setup(base.clone(), "0.164.9", Err("Setup result is invalid JSON: expected value at line 1 column 1"));
         assert_eq!(parse_err.phase, "failed");
         assert_eq!(reason.as_deref(), Some("Setup result is invalid JSON: expected value at line 1 column 1"));
+        // Cotal was still closing when setup was ready to replace files: nothing changed, and the
+        // previous version relaunched. The app turns this code into one Try again.
+        let closing = serde_json::json!({"schema":1,"outcome":"refused","code":24,"message":"Programs from this installation were still running when setup was ready to replace its files: node.exe (5724). No files were replaced. The previous version is still installed and its background service is running.","toVersion":"0.164.9"});
+        let (still_closing, reason) = reconcile_setup(base.clone(), "0.164.8", Ok(Some(&closing)));
+        assert_eq!(still_closing.phase, "failed");
+        assert!(reason.as_deref().is_some_and(|reason| reason.starts_with("Setup code 24: ")));
+        // A copy that stopped partway is never reported as installed.
+        let partway = serde_json::json!({"schema":1,"outcome":"refused","code":25,"message":"Setup could not replace a file and stopped partway. Run the installer again to finish.","toVersion":"0.164.9"});
+        let (stopped, reason) = reconcile_setup(base, "0.164.9", Ok(Some(&partway)));
+        assert_eq!(stopped.phase, "failed");
+        assert!(reason.as_deref().is_some_and(|reason| reason.starts_with("Setup code 25: ")));
     }
     #[test]
     fn active_agents_reason_blocks_automatic_handoff_when_agents_run_or_are_unreadable() {
@@ -204,10 +221,10 @@ mod tests {
         let idle = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[]}]}});
         assert_eq!(active_agents_reason(&idle).unwrap(), None);
         let exited_still_held = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[{"name":"held_seat","state":"exited"}]}]}});
-        assert_eq!(active_agents_reason(&exited_still_held).unwrap().as_deref(), Some("1 agent(s) are held (held_seat). Automatic update will wait until they finish, or choose Restart to update."));
+        assert_eq!(active_agents_reason(&exited_still_held).unwrap().as_deref(), Some("1 agent(s) are held (held_seat). Automatic update will wait until they finish. You can also update from Settings."));
         let busy = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[{"name":"upgrade_fixture","state":"running"}]}]}});
-        assert_eq!(active_agents_reason(&busy).unwrap().as_deref(), Some("1 agent(s) are running (upgrade_fixture). Automatic update will wait until they finish, or choose Restart to update."));
+        assert_eq!(active_agents_reason(&busy).unwrap().as_deref(), Some("1 agent(s) are running (upgrade_fixture). Automatic update will wait until they finish. You can also update from Settings."));
         let unreadable = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"unreadable"}]}});
-        assert_eq!(active_agents_reason(&unreadable).unwrap().as_deref(), Some("Automatic update is waiting because running agents could not be verified. Use Restart to update or stop running agents."));
+        assert_eq!(active_agents_reason(&unreadable).unwrap().as_deref(), Some("Automatic update is waiting because running agents could not be verified. Update from Settings or stop running agents."));
     }
 }

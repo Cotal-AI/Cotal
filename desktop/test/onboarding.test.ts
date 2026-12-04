@@ -6,30 +6,35 @@ import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import type { AppUpdate, AppUpdateReceipt } from "../src/app-update";
 import type { UpdateStatus } from "../src/updates";
-import { COTAL_CLOUD_IDP, type Frame, type Request } from "../src/model.ts";
+import { COTAL_CLOUD_IDP, refusalView, type Frame, type Request } from "../src/model.ts";
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
+// The Manager reason 0.184.1 records, word for word, on a computer with no npm.
+const SEED_REASON = "hosted connector reconciliation failed: replacement connector reconciliation failed (exit 1): × a previous connector seed failed (package \"claude\", phase add): failed to seed connector \"claude\" from /home/person/.config/cotal/seed/store/0.177.0/claude: @cotal-ai/connector-claude-code npm install failed: npm is not on PATH - fix that, then run `cotal ext seed --repair`; run `cotal ext seed --repair` with the installed CLI";
 const settle = async () => { for (let i = 0; i < 25; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
 const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logLevel: "silent", build: { write: false } }).then(output => {
   assert.ok(!Array.isArray(output) && "output" in output);
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
+async function app(options: { serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
-  const calls: Request[] = [], urls: string[] = [], nativeCalls: string[] = [], checkArgs: { manual?: boolean }[] = [], applyArgs: { explicit?: boolean }[] = [];
+  const calls: Request[] = [], urls: string[] = [], nativeCalls: string[] = [], checkArgs: { manual?: boolean }[] = [], applyArgs: { explicit?: boolean }[] = [], moveArgs: Record<string, unknown>[] = [];
   const realTimeout = setTimeout;
   let update = options.update;
   let autoUpdates = options.autoUpdates ?? true;
   const callbacks = new Map<number, (frame: unknown) => void>(); let next = 0;
   const listeners = new Map<string, number>();
-  let installed = options.installed ?? false, stopped = false, connected = options.connected ?? false;
+  let installed = options.installed ?? false, stopped = false, stoppedByYou = false;
   let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined;
+  let holdManualCheck = false;
+  let releaseManualCheck: (() => void) | undefined;
   let closeWatch: ((frame: Frame) => void) | undefined;
   let pushWatchStatus: (() => void) | undefined;
   const manager = { space: "team", state: "answering", instanceId: "instance", connectors: [{ state: "available" }] };
+  const managers = new Map(options.connected ? [[manager.space, manager]] : []);
   let tick: (() => Promise<void>) | undefined;
   let clock: (() => void) | undefined;
   let now = Date.now();
@@ -37,7 +42,7 @@ async function app(options: { appReceipt?: AppUpdateReceipt; platform?: string; 
   win.setTimeout = (fn: () => Promise<void>) => { tick = fn; return 1; }; win.clearTimeout = () => {};
   win.setInterval = (fn: () => void) => { clock = fn; return 2; }; win.clearInterval = () => { clock = undefined; };
   let copied = "";
-  Object.defineProperty(win.navigator, "clipboard", { value: { writeText: async (value: string) => { copied = value; } } });
+  Object.defineProperty(win.navigator, "clipboard", { value: { writeText: async (value: string) => { if (options.copyFailure) throw new Error("Clipboard unavailable"); copied = value; } } });
   win.HTMLImageElement.prototype.decode = async () => {};
   win.isTauri = true;
   win.__TAURI_INTERNALS__ = {
@@ -46,6 +51,8 @@ async function app(options: { appReceipt?: AppUpdateReceipt; platform?: string; 
       if (cmd === "plugin:deep-link|get_current") return options.link ? [options.link] : null;
       if (cmd === "plugin:event|listen") { listeners.set(args.event!, args.handler!); return ++next; }
       if (cmd === "desktop_presence") return { loginEnabled: false, relocationOffer: false, pinOffer: false, pinMessage: "" };
+      // The one-shot record setup's move writes; absent for the launch offer's move or a hand-typed --relocated.
+      if (cmd === "take_relocated_setup") return options.relocated ?? null;
       if (cmd === "first_paint") return;
       if (cmd === "set_connection_state") return;
       nativeCalls.push(cmd);
@@ -53,37 +60,104 @@ async function app(options: { appReceipt?: AppUpdateReceipt; platform?: string; 
         checkArgs.push({ manual: args.manual });
         if (options.nativeCheckError) throw new Error("Native check unavailable");
         if (options.nativeCheckPending) await new Promise(() => {});
+        if (args.manual && holdManualCheck) await new Promise<void>(resolve => { releaseManualCheck = resolve; });
         return options.appUpdate ?? { phase: "unconfigured" };
       }
       if (cmd === "app_update_receipt") return options.appReceipt;
       if (cmd === "app_update_apply") { applyArgs.push({ explicit: args.explicit }); return options.appUpdate ?? { phase: "unconfigured" }; }
-      if (cmd === "app_update_download") return { phase: "ready", version: options.appUpdate?.version };
-      if (cmd === "open_browser") { urls.push(args.url!); return; }
+      if (cmd === "move_to_applications") { moveArgs.push(args as Record<string, unknown>); if (options.moveFails) throw options.moveFails; return; }
+      if (cmd === "open_installed_app") { if (options.openFails) throw options.openFails; return; }
+      if (cmd === "app_update_download") return options.appUpdate = { phase: "ready", version: options.appUpdate?.version };
+      if (cmd === "open_browser") {
+        urls.push(args.url!);
+        if (urls.length === options.browserFailureAt) throw "The browser could not be opened.";
+        return;
+      }
       assert.equal(cmd, "daemon_request"); const r = args.request!; calls.push(r);
       const ok = (result: Record<string, unknown>): Frame => ({ v: 1, event: "result", ok: true, result });
+      const serviceControl = options.serviceControl?.(r);
+      if (serviceControl) return ok(serviceControl);
       const send = (frame: Frame, index: number) => callbacks.get(args.onEvent!.id)!({ message: frame, index });
-      if (r.op === "update-policy") { if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; return ok({ auto: autoUpdates }); }
+      if (r.op === "update-policy") { if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; if (r.notify !== undefined) update = { ...update!, notify: r.notify }; return ok({ auto: autoUpdates, notify: update?.notify !== false }); }
       if (r.op === "update-settings") { update = { ...update!, ...(r.notify !== undefined ? { notify: r.notify } : {}), ...(r.auto !== undefined ? { automatic: r.auto } : {}) }; return ok({ update }); }
-      if (r.op === "update-check") return ok({ update });
+      if (r.op === "update-latest") return ok({ version: update?.latest ?? options.appVersion ?? "0.0.0", checkedAt: now });
       if (r.op === "update-release") return ok({ assets: [] });
+      if (r.op === "command-line") return ok({ launchers: [] });
       if (r.op === "about") {
         if (options.interruptedAbout) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
+        if (options.runningAbout) return { v: 1, event: "result", ok: false, error: { code: "SETUP_RUNNING", message: "Cotal is being updated. This window updates when it finishes." } };
         if (options.loading) await new Promise(() => {});
         return ok({ version: options.appVersion ?? "test", machine: "My computer", platform: options.platform ?? "darwin", arch: "arm64", memoryBytes: 36 * 1024 ** 3 });
       }
+      if (r.op === "start") {
+        if (options.installNotAnswering) {
+          const reason = typeof options.installNotAnswering === "string" ? ` It refused to start: ${options.installNotAnswering}` : "";
+          return { v: 1, event: "result", ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: `Cotal asked the background service on this computer to start, and it did not answer within 15 seconds.${reason}`, remedy: "choose Repair.", native: { code: "NOT_ANSWERING" } } } satisfies Frame;
+        }
+        stopped = false; return ok({ state: "start-requested", unit: "test-service" });
+      }
       if (r.op === "install") {
+        if (options.installCode) return { v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: "this copy is on a disk image or in an App Translocation folder, so its background service was not registered", native: { code: options.installCode } } } satisfies Frame;
         installed = true;
         if (options.installNotAnswering) {
           stopped = true;
           const reason = typeof options.installNotAnswering === "string" ? ` It refused to start: ${options.installNotAnswering}` : "";
-          return { v: 1, event: "result", ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: `Cotal asked the background service on this computer to start, and it did not answer within 15 seconds.${reason}`, remedy: "choose Check status.", native: { code: "NOT_ANSWERING" } } } satisfies Frame;
+          return { v: 1, event: "result", ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: `Cotal asked the background service on this computer to start, and it did not answer within 15 seconds.${reason}`, remedy: "choose Repair.", native: { code: "NOT_ANSWERING" } } } satisfies Frame;
         }
         stopped = false;
         return ok({ installed: true });
       }
-      if (!installed) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The daemon is not running. Install its background service first." } } satisfies Frame;
-      if (stopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it." } } satisfies Frame;
-      const statusPayload = () => ({ account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: connected ? [manager] : [] });
+      if (r.op === "repair-plan" && options.repairPlan) return ok(options.repairPlan);
+      if (r.op === "repair-apply" && options.repairApply) return ok(options.repairApply);
+      // A space stopped because its connectors could not be set up (what 0.184.1 records with no npm).
+      if (r.op === "repair-plan" && options.seedFailed) return ok({ digest: "c".repeat(64), steps: [
+        { step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." },
+        { step: "connectors", outcome: "fix", found: "Cotal couldn't set up the agent app connectors on this computer.", change: "Set up the agent app connectors again." },
+        { step: "spaces", outcome: "fix", spaces: ["team"], found: "1 space has stopped on this computer.", change: "Start those spaces again." },
+      ] });
+      if (r.op === "repair-apply" && options.seedFailed) {
+        if (options.seedRepairFails) return ok({ repaired: false, steps: [
+          { step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." },
+          { step: "connectors", outcome: "fix", found: "Cotal couldn't set up the agent app connectors on this computer.", failed: "Cotal couldn't set up the agent app connectors. Details shows what the background service said.", detail: SEED_REASON },
+          { step: "spaces", outcome: "fix", spaces: ["team"], found: "1 space has stopped on this computer.", change: "Start those spaces again." },
+        ] });
+        options.seedFailed = false; managers.set(manager.space, manager);
+        return ok({ repaired: true, remaining: [], steps: [
+          { step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." },
+          { step: "connectors", outcome: "fix", found: "Cotal couldn't set up the agent app connectors on this computer.", changed: "The agent app connectors were set up again." },
+          { step: "spaces", outcome: "fix", spaces: ["team"], found: "1 space has stopped on this computer.", changed: "Those spaces were started again." },
+        ] });
+      }
+      if (r.op === "repair-plan") return ok({ digest: "d".repeat(64), steps: options.removedAccount ? [
+        { step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." },
+        { step: "account", outcome: "needs-you", space: COTAL_CLOUD_IDP, found: "This computer was removed from your account. Sign in to add it back." },
+      ] : options.recovery ? [
+        { step: "service-owner", outcome: "fix", consent: "takeover", owner: { kind: "cli" }, agents: [{ space: "team", name: "reviewer", application: "Claude Code" }], found: "A command-line install of Cotal runs the background service.", change: "Use this app for the background service. 1 agent stops." },
+        { step: "service-running", outcome: "ok", found: "Checked after the service is set up." },
+      ] : [
+        { step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." },
+        stopped ? { step: "service-running", outcome: "fix", found: "The background service is not running.", change: "Start the background service." } : { step: "service-running", outcome: "ok", found: "The background service is running." },
+      ] });
+      if (r.op === "repair-apply") {
+        if (options.recovery) { options.recovery = false; return ok({ repaired: true, steps: [{ step: "service-owner", outcome: "fix", found: "A command-line install of Cotal runs the background service.", changed: "This app now runs the background service. 1 space was kept." }] }); }
+        const wasStopped = stopped; stopped = false;
+        return ok({ repaired: true, steps: [
+          { step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." },
+          wasStopped ? { step: "service-running", outcome: "fix", found: "The background service is not running.", changed: "The background service was started." } : { step: "service-running", outcome: "ok", found: "The background service is running." },
+        ] });
+      }
+      if (!installed) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is not running on this computer. Choose Start service to set it up and start it." } } satisfies Frame;
+      if (r.op === "logout") {
+        if (options.logoutError) {
+          const out = typeof options.logoutError === "function" ? options.logoutError(r) : options.logoutError;
+          if (out) return { v: 1, event: "result", ok: false, error: out } satisfies Frame;
+        }
+        managers.clear();
+        options.account = { idpUrl: r.idp ?? COTAL_CLOUD_IDP, mode: "signed-out", hostSupport: "unknown", spaces: [] };
+        return ok({ idp: r.idp ?? COTAL_CLOUD_IDP, localLoginCleared: true, idpSessionRevoked: !(r as Record<string, unknown>).localOnly, disconnectedSpaces: ["team"] });
+      }
+      if (stopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", ...(stoppedByYou ? { detail: { installed: true, stopped: "by-you", ...(options.account?.mode !== "signed-out" ? { account: { idpUrl: String(options.account?.idpUrl ?? COTAL_CLOUD_IDP) } } : {}) } } : {}) } } satisfies Frame;
+      const statusPayload = () => ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : [...managers.values()] });
       if (r.op === "status-watch") {
         if (options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
         if (options.statusError) return { v: 1, event: "result", ok: false, error: { code: "NOT_ANSWERING", message: "The service did not answer." } };
@@ -113,7 +187,12 @@ async function app(options: { appReceipt?: AppUpdateReceipt; platform?: string; 
       if (r.op === "spaces") return ok({ ...((options.otherProviderFailed || options.ownProviderFailed || options.oldDaemon) && r.refresh ? { refresh: "partial", ...(options.oldDaemon ? {} : { failedProviders: [options.ownProviderFailed ? COTAL_CLOUD_IDP : "https://hack.cotal.ai/api/auth"] }) } : {}), spaces: Array.from({ length: options.count ?? 1 }, (_, i) => ({ space: i ? "other" : "team", catalogId: i ? "sp_other" : "sp_team", label: i ? "Other team" : options.label ?? "My team", kind: !i && options.kind !== undefined ? options.kind : options.personal && !i ? "personal" : "team", role: "owner", mode: "user", idp: options.provider ?? COTAL_CLOUD_IDP })) });
       if (r.op === "name") return ok({ computer: r.name ?? "My computer" });
       if (r.op === "service-status") return ok({ state: options.serviceState ?? "disconnected" });
-      if (r.op === "service-disconnect") { connected = false; return ok({ state: "disconnected" }); }
+      if (options.account?.spaces && Array.isArray(options.account.spaces) && options.account.spaces.some(row => row.windowsActivationDeferred === true)) {
+        const line = { id: "agent-reviewer", label: "reviewer", kind: "agent" };
+        if (r.op === "service") return ok({ availability: "running", version: "test", kind: "app", own: true, identityKnown: true, agents: [line.label], lines: [line] });
+        if (r.op === "restart") return ok(r.confirm === true ? { state: "restarted" } : { state: "needs-confirm", agents: [line.label], lines: [line] });
+      }
+      if (r.op === "service-disconnect") { managers.delete(String(r.space)); return ok({ state: "disconnected" }); }
       if (r.op === "login") {
         send({ v: 1, event: "login-prompt", prompt: { verificationUriComplete: "https://example.com/device?user_code=ABCD", userCode: "ABCD", expiresAt: new Date(now + 581000).toISOString() } }, 0);
         await new Promise<void>(resolve => { releaseLogin = resolve; }); return options.loginReason ? ok({ outcome: "failed", reason: options.loginReason, message: `Exact sign-in reason: ${options.loginReason}` }) : ok({ outcome: "signed-in", ...(options.switched || options.credentialsKept ? { previousSub: "previous-account" } : {}), ...(options.credentialsKept ? { credentialsKept: options.credentialsKept } : {}) });
@@ -128,7 +207,13 @@ async function app(options: { appReceipt?: AppUpdateReceipt; platform?: string; 
         metadata.forEach((progress, i) => send({ v: 1, event: "setup-progress", line: `opaque diagnostic ${i}`, progress }, i));
         await new Promise<void>(resolve => { releaseSetup = resolve; });
         if (options.setupCode) return { v: 1, event: "result", ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: `Exact setup reason: ${options.setupCode}`, native: { code: options.setupCode } } };
-        connected = true; return ok({ launchReady: true, manager });
+        assert.ok(r.space);
+        const added = r.space === manager.space ? manager : { ...manager, space: r.space, instanceId: `instance-${r.space}` };
+        managers.set(added.space, added);
+        if (options.account?.hostSupport === "supported" && Array.isArray(options.account.spaces)) {
+          options.account.spaces = [...options.account.spaces.filter(row => row.space !== added.space), { space: added.space, desired: true, observed: "connected" }];
+        }
+        return ok({ launchReady: true, manager: added });
       }
       throw new Error(`Unexpected ${r.op}`);
     },
@@ -143,7 +228,9 @@ async function app(options: { appReceipt?: AppUpdateReceipt; platform?: string; 
   win.eval(await bundle); await settle();
   const node = <T extends HTMLElement = HTMLElement>(id: string) => doc.getElementById(id) as T;
   const click = async (id: string) => { node<HTMLButtonElement>(id).click(); await settle(); };
-  return { dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, options, arm: () => { installed = true; stopped = false; }, stop: () => { stopped = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { const handler = listeners.get(event); assert.ok(handler); callbacks.get(handler)!({ event, payload }); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
+  const pauseCheck = () => { holdManualCheck = true; };
+  const finishCheck = async () => { assert.ok(releaseManualCheck); holdManualCheck = false; releaseManualCheck(); await settle(); };
+  return { pauseCheck, finishCheck, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { const handler = listeners.get(event); assert.ok(handler); callbacks.get(handler)!({ event, payload }); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
 }
 
 const installerStatus: UpdateStatus = { channel: "desktop", current: "0.164.7", latest: "0.165.0", lastCheck: "2026-11-14T07:00:00Z", lastResult: "available", automatic: false, notify: true };
@@ -172,26 +259,271 @@ test("unconfigured notifications can be restored without changing shared auto", 
     assert.equal(a.node<HTMLInputElement>("update-preference").checked, false);
     a.node<HTMLInputElement>("update-preference").checked = true;
     a.node("update-preference").dispatchEvent(new a.dom.window.Event("change")); await settle();
-    assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "update-settings").at(-1))), { op: "update-settings", notify: true });
+    assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "update-policy").at(-1))), { op: "update-policy", notify: true });
     assert.ok(!a.calls.some(call => call.op === "update-policy" && call.auto !== undefined));
-    await a.click("settings-back");
+    await a.click("view-connection");
     assert.equal(a.node("update-banner").hidden, false);
   } finally { a.dom.window.close(); }
 });
+for (const outcome of ["preparing", "failed", "invoke-error", "current"] as const) {
+  const delay = (outcome === "current" ? 60 : 5) * 60_000;
+  test(`automatic update check retries ${outcome} and finds the published manifest`, async () => {
+    const a = await app({ installed: true, connected: true, autoUpdates: false,
+      appUpdate: { phase: outcome === "invoke-error" ? "failed" : outcome }, nativeCheckError: outcome === "invoke-error" });
+    try {
+      assert.deepEqual(a.checkArgs, [{ manual: false }], "checks at launch");
+      a.options.appUpdate = { phase: "available", version: "0.999.0" };
+      a.options.nativeCheckError = false;
+      a.advance(delay - 1);
+      await a.tick();
+      assert.equal(a.checkArgs.length, 1, "does not poll per status frame before its deadline");
+      a.advance(1);
+      await a.tick();
+      assert.deepEqual(a.checkArgs, [{ manual: false }, { manual: false }], `rechecks after ${delay / 60_000} minutes`);
+      await a.emit("desktop-open-settings");
+      assert.match(a.node("settings-update-summary").textContent!, /Version 0\.999\.0 is available/);
+      await a.tick();
+      assert.equal(a.checkArgs.length, 2, "the available result ends the short retry");
+    } finally { a.dom.window.close(); }
+  });
+}
+
 for (const phase of ["current", "failed"] as const) {
   test(`configured Check now dispatches a manual native request after automatic ${phase}`, async () => {
     const a = await app({ installed: true, connected: true, autoUpdates: false, appUpdate: { phase, reason: "Network unavailable", checkedAt: Date.now() } });
     try {
       await a.emit("desktop-open-settings");
       await a.click("check-updates");
-      assert.equal(a.checkArgs.length, 2, "manual check must bypass the app day timer");
-      assert.equal(a.checkArgs[1]!.manual, true, "native side must be asked to bypass its day gate");
-      assert.ok(!a.calls.some(call => call.op === "update-check"), "configured manifest checks do not depend on the registry request");
+      assert.equal(a.checkArgs.length, 2, "manual check must bypass the automatic timer");
+      assert.equal(a.checkArgs[1]!.manual, true, "the manual request is unchanged");
+      assert.ok(!a.calls.some(call => call.op === "update-latest"), "configured manifest checks do not use the installer release feed");
       await a.tick();
-      assert.equal(a.checkArgs.length, 2, "automatic polling remains daily");
+      assert.equal(a.checkArgs.length, 2, "manual checks do not trigger another immediate automatic check");
     } finally { a.dom.window.close(); }
   });
 }
+
+test("manual updater explains why a busy app cannot check", async () => {
+  const a = await app({ installed: true, appUpdate: { phase: "current" } });
+  try {
+    await a.click("connect");
+    assert.equal(a.calls.filter(call => call.op === "setup").length, 1);
+    await a.emit("desktop-open-settings");
+    await a.click("check-updates");
+    assert.match(a.node("settings-message").textContent!, /Finish the current operation.*check for updates/, "busy Check now is not silent");
+    assert.equal(a.checkArgs.length, 1, "does not start a second operation while busy");
+    await a.setup();
+    assert.equal(a.node("settings-message").textContent, "", "the refusal clears after the operation finishes");
+    await a.click("check-updates");
+    assert.deepEqual(a.checkArgs, [{ manual: false }, { manual: true }]);
+    assert.match(a.node("settings-update-summary").textContent!, /up to date/);
+  } finally { a.dom.window.close(); }
+});
+
+test("manual updater visibly repeats a check for the same version in the same minute", async () => {
+  const checkedAt = Date.UTC(2026, 10, 28, 22, 14, 1);
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "available", version: "0.165.0", checkedAt } });
+  try {
+    await a.emit("desktop-open-settings");
+    const previous = a.node("settings-last-check").textContent;
+    const summary = a.node("settings-update-summary");
+    assert.match(summary.textContent!, /0\.165\.0/);
+    a.pauseCheck();
+    a.advance(2000);
+    a.options.appUpdate = { phase: "available", version: "0.165.0", checkedAt: checkedAt + 2000 };
+    await a.click("check-updates");
+    assert.deepEqual(a.checkArgs, [{ manual: false }, { manual: true }]);
+    assert.match(summary.textContent!, /Checking.*updates/, "the old summary gives way to a visible check before IPC returns");
+    assert.equal(a.node<HTMLButtonElement>("check-updates").disabled, false, "another click can get a visible already-checking answer");
+    await a.click("check-updates");
+    assert.match(summary.textContent!, /Already checking.*updates/i);
+    assert.equal(a.checkArgs.length, 2, "does not duplicate an in-flight check");
+    await a.finishCheck();
+    assert.match(summary.textContent!, /0\.165\.0/);
+    assert.notEqual(a.node("settings-last-check").textContent, previous, "a same-minute refresh visibly updates the check time");
+  } finally { a.dom.window.close(); }
+});
+
+test("manual updater offers one explicit install even when automatic updates are off", async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "current" } });
+  try {
+    await a.emit("desktop-open-settings");
+    a.options.appUpdate = { phase: "available", version: "0.165.0" };
+    await a.click("check-updates");
+    assert.match(a.node("settings-update-summary").textContent!, /0\.165\.0/);
+    assert.equal(a.node("restart-update").textContent, "Download update");
+    assert.equal(a.node("settings-download-row").hidden, true, "there is no competing installer button");
+    await a.emit("desktop-hidden");
+    assert.deepEqual(a.applyArgs, [], "the off setting still blocks automatic installation");
+    await a.click("restart-update");
+    assert.deepEqual(a.applyArgs, [], "downloading does not install");
+    assert.equal(a.node("restart-update").textContent, "Restart to update");
+    await a.click("restart-update");
+    assert.deepEqual(a.applyArgs, [{ explicit: true }]);
+    assert.equal(a.node<HTMLInputElement>("update-preference").checked, false);
+  } finally { a.dom.window.close(); }
+});
+
+test("an unreadable automatic update preference is not off and does not block explicit installation", async () => {
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "available", version: "0.165.0" }, policyError: true });
+  try {
+    await a.emit("desktop-open-settings");
+    const summary = a.node("settings-update-summary");
+    assert.match(summary.textContent!, /Version 0\.165\.0 is available/);
+    assert.doesNotMatch(summary.textContent!, /Automatic updates are off/, "an unreadable setting is being presented as off");
+    assert.match(summary.textContent!, /Could not read the automatic update preference/);
+    assert.equal(a.node("check-updates").textContent, "Check again");
+    assert.ok(a.node("update-preference").closest("label")?.hidden, "the unavailable switch does not display a value");
+    assert.equal(a.node("restart-update").hidden, false);
+    await a.emit("desktop-hidden");
+    assert.deepEqual(a.applyArgs, [], "unknown never grants unattended consent");
+    await a.click("restart-update");
+    assert.equal(a.node("restart-update").textContent, "Restart to update");
+    await a.click("restart-update");
+    assert.deepEqual(a.applyArgs, [{ explicit: true }]);
+
+    a.options.policyError = false;
+    await a.click("check-updates");
+    assert.equal(a.checkArgs.at(-1)?.manual, true);
+    assert.doesNotMatch(summary.textContent!, /Could not read/);
+    assert.match(summary.textContent!, /close the window to update automatically/);
+    assert.equal(a.node("check-updates").textContent, "Check now");
+    assert.equal(a.node<HTMLInputElement>("update-preference").checked, true);
+    assert.equal(a.node("update-preference").closest("label")?.hidden, false);
+  } finally { a.dom.window.close(); }
+});
+
+test("manual updater puts a failed check beside the check button and recovers on retry", async () => {
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "current" } });
+  try {
+    await a.emit("desktop-open-settings");
+    a.options.nativeCheckError = true;
+    await a.click("check-updates");
+    assert.match(a.node("settings-message").textContent!, /Could not check for updates.*Native check unavailable/);
+    assert.ok(a.node("settings-message").closest('section[aria-labelledby="updates-heading"]'));
+    a.options.nativeCheckError = false;
+    await a.click("check-updates");
+    assert.equal(a.node("settings-message").textContent, "");
+    assert.match(a.node("settings-update-summary").textContent!, /up to date/);
+  } finally { a.dom.window.close(); }
+});
+
+test("manual updater offers Move to Applications for a disk-image copy", async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "current" } });
+  const update = { phase: "available", version: "0.165.0", moveRequired: true,
+    reason: "This copy is running from a disk image or a temporary App Translocation folder. Move it to Applications to update it." } satisfies AppUpdate & { moveRequired: boolean };
+  try {
+    await a.emit("desktop-open-settings");
+    a.options.appUpdate = update;
+    await a.click("check-updates");
+    const move = [...a.doc.querySelectorAll<HTMLButtonElement>('section[aria-labelledby="updates-heading"] button')].filter(button => !button.hidden && button.textContent === "Move to Applications");
+    assert.equal(move.length, 1, "a disk-image check offers a Settings move action even without a launch offer");
+    assert.equal(a.node("restart-update").hidden, true);
+    assert.equal(a.node("settings-download-row").hidden, true);
+    await a.click(move[0]!.id);
+    assert.equal(a.nativeCalls.filter(call => call === "move_to_applications").length, 1);
+    assert.match(a.node("settings-update-summary").textContent ?? "", /This copy is running from a disk image or a temporary App Translocation folder\. Move it to Applications to update it\./, "the same sentence family as setup's refusal");
+    assert.deepEqual(a.applyArgs, []);
+    assert.ok(!a.calls.some(call => ["login", "install", "setup"].includes(call.op)));
+  } finally { a.dom.window.close(); }
+});
+
+for (const [code, button] of [["MOVE_DESTINATION_EXISTS", "Open Cotal from Applications"], ["MOVE_NOT_PERMITTED", undefined], ["MOVE_REOPEN_FAILED", "Open Cotal from Applications"], ["MOVE_COPY_FAILED", "Move to Applications"], ["MOVE_COPY_INCOMPLETE", "Move to Applications"], ["MOVE_QUARANTINE_KEPT", "Move to Applications"]] as const) test(`a Settings move that fails with ${code} shows its own sentence and ${button ?? "no button"}`, async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "current" }, moveFails: `${code}: native sentence` });
+  try {
+    await a.emit("desktop-open-settings");
+    a.options.appUpdate = { phase: "available", version: "0.165.0", moveRequired: true } as AppUpdate;
+    await a.click("check-updates");
+    await a.click("move-update");
+    assert.equal(a.node("settings-message").textContent, refusalView(code).description, "the code's own sentence, not the native text");
+    assert.equal(a.node("move-update").hidden, !button, button ? "one step that can work" : "no button that cannot work");
+    if (button) {
+      assert.equal(a.node("move-update").textContent, button);
+      await a.click("move-update");
+      assert.equal(a.nativeCalls.filter(call => call === "open_installed_app").length, button === "Open Cotal from Applications" ? 1 : 0);
+    }
+  } finally { a.dom.window.close(); }
+});
+// The banner's move is the same step as Settings: the same refusal sentence (on the main screen, where it was
+// chosen), the same next button, and no button when the refusal has no step this window can take.
+for (const [code, button] of [["MOVE_DESTINATION_EXISTS", "Open Cotal from Applications"], ["MOVE_NOT_PERMITTED", undefined], ["MOVE_COPY_FAILED", "Move to Applications"]] as const) test(`a banner move that fails with ${code} says why on the main screen and offers ${button ?? "no button"}`, async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "available", version: "0.165.0", moveRequired: true }, moveFails: `${code}: native sentence` });
+  try {
+    assert.equal(a.node("update-banner").hidden, false);
+    assert.equal(a.node("update-move").hidden, false);
+    assert.equal(a.node("update-download").hidden, true, "no installer where the app updates itself");
+    await a.click("update-move");
+    assert.equal(a.node("notice").textContent, refusalView(code).description, "the code's own sentence on the main screen");
+    assert.equal(a.node("update-move").hidden, !button, button ? "one step that can work" : "no button that cannot work");
+    assert.equal(a.node("update-download").hidden, true);
+    if (button) {
+      assert.equal(a.node("update-move").textContent, button);
+      await a.click("update-move");
+      assert.equal(a.nativeCalls.filter(call => call === "open_installed_app").length, button === "Open Cotal from Applications" ? 1 : 0);
+    }
+  } finally { a.dom.window.close(); }
+});
+// A move that fails with no step this window can take never leaves the banner on a bare version line: the
+// refusal's sentence stays there while the move is still required, and the next completed check offers the
+// move again.
+for (const code of ["MOVE_NOT_PERMITTED", "MOVE_OPEN_FAILED"] as const) test(`after a banner move fails with ${code}, the banner keeps the reason until the next check offers Move again`, async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "available", version: "0.165.0", moveRequired: true }, moveFails: `${code}: native sentence` });
+  try {
+    await a.click("update-move");
+    assert.equal(a.node("update-move").hidden, true, "no button that cannot work");
+    assert.equal(a.node("update-banner").hidden, false);
+    assert.equal(a.node("update-banner-copy").textContent, `Cotal 0.165.0 is available. ${refusalView(code).description}`, "the reason stays on the banner");
+    a.options.moveFails = undefined;
+    await a.emit("desktop-open-settings");
+    await a.click("check-updates");
+    assert.equal(a.node("move-update").hidden, false, "a completed check offers the move again");
+    assert.equal(a.node("move-update").textContent, "Move to Applications");
+  } finally { a.dom.window.close(); }
+});
+test("a move that answers MOVE_NOT_NEEDED keeps one Check again button, which checks for the update again", async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "available", version: "0.165.0", moveRequired: true }, moveFails: "MOVE_NOT_NEEDED: native sentence" });
+  try {
+    await a.click("update-move");
+    assert.equal(a.node("update-move").hidden, false, "one step that can work");
+    assert.equal(a.node("update-move").textContent, "Check again");
+    assert.equal(a.node("update-banner-copy").textContent, `Cotal 0.165.0 is available. ${refusalView("MOVE_NOT_NEEDED").description}`);
+    const checks = a.checkArgs.length;
+    a.options.appUpdate = { phase: "available", version: "0.165.0" } as AppUpdate;
+    await a.click("update-move");
+    assert.equal(a.checkArgs.length, checks + 1, "Check again runs one update check");
+    assert.equal(a.nativeCalls.filter(call => call === "move_to_applications").length, 1, "and no second move");
+    assert.equal(a.node("update-move").hidden, true, "the copy no longer needs moving");
+  } finally { a.dom.window.close(); }
+});
+// A copy that twice could not be confirmed won't be fixed by moving it a third time: the second refusal names
+// a fresh download, and its one button opens the installer.
+test("a second MOVE_QUARANTINE_KEPT offers Download installer instead of another move", async () => {
+  const a = await app({ installed: true, connected: true, platform: "darwin", autoUpdates: false, appUpdate: { phase: "available", version: "0.165.0", moveRequired: true }, moveFails: "MOVE_QUARANTINE_KEPT: native sentence" });
+  try {
+    await a.click("update-move");
+    assert.equal(a.node("notice").textContent, refusalView("MOVE_QUARANTINE_KEPT").description);
+    assert.equal(a.node("update-move").textContent, "Move to Applications", "the first failure may be passing");
+    await a.click("update-move");
+    assert.equal(a.node("notice").textContent, refusalView("MOVE_QUARANTINE_REPEATED").description, "the second says what to do instead");
+    assert.equal(a.node("update-move").textContent, "Download installer");
+    const moves = a.nativeCalls.filter(call => call === "move_to_applications").length;
+    await a.click("update-move");
+    assert.equal(a.nativeCalls.filter(call => call === "move_to_applications").length, moves, "no third move");
+    assert.equal(a.urls.length, 1, "the installer opens");
+  } finally { a.dom.window.close(); }
+});
+test("in setup, a second MOVE_QUARANTINE_KEPT offers Download installer instead of another Try again", async () => {
+  const a = await app({ installed: false, installCode: "TRANSIENT_LOCATION", moveFails: "MOVE_QUARANTINE_KEPT: native sentence" });
+  try {
+    await a.click("login");
+    assert.equal(a.node("recover").dataset.action, "move");
+    await a.click("recover");
+    assert.equal(a.node("recover").dataset.action, "move", "the first failure may be passing");
+    await a.click("recover");
+    assert.equal(a.node("recover").dataset.action, "installer", "the second names a fresh download");
+    assert.equal(a.node("recover").textContent, "Download installer");
+  } finally { a.dom.window.close(); }
+});
 
 test("desktop updates wait while visible and use the manifest answer", async () => {
   const a = await app({ installed: true, connected: true, registryLatest: "0.166.0", appUpdate: { phase: "available", version: "0.165.0" } });
@@ -209,7 +541,7 @@ test("desktop updates wait while visible and use the manifest answer", async () 
 
 test("Mac and Windows restart are explicit native admission requests and hidden notification is automatic", async () => {
   for (const platform of ["darwin", "win32"] as const) {
-    const a = await app({ installed: true, connected: true, platform, appUpdate: { phase: "available", version: "0.165.0" } });
+    const a = await app({ installed: true, connected: true, platform, appUpdate: { phase: "ready", version: "0.165.0" } });
     try {
       await a.emit("desktop-open-settings");
       assert.equal(a.node("restart-update").hidden, false);
@@ -234,9 +566,9 @@ test("automatic tick retries wait ten minutes but hide, fresh check and button a
     await a.click("check-updates");
     assert.equal(a.applyArgs.length, initial + 2, "fresh check bypasses tick cooldown");
     await a.click("restart-update");
-    assert.equal(a.applyArgs.length, initial + 3, "explicit button bypasses tick cooldown");
+    assert.equal(a.applyArgs.length, initial + 2, "manual download does not invoke apply");
     a.advance(600_001); await a.tick();
-    assert.equal(a.applyArgs.length, initial + 4, "tick retries after ten minutes");
+    assert.equal(a.applyArgs.length, initial + 3, "tick retries after ten minutes");
   } finally { a.dom.window.close(); }
 });
 
@@ -258,21 +590,21 @@ test("relaunch after a refused Windows setup shows code 20 in Settings without i
     assert.match(a.node("settings-update-summary").textContent!, /Version 0\.165\.0 is available\. Setup code 20: 1 agent\(s\) are running/);
     assert.equal(a.node("restart-update").hidden, false);
     await a.click("restart-update");
+    assert.equal(a.node("restart-update").textContent, "Restart to update");
+    await a.click("restart-update");
     assert.equal(a.applyArgs.length, 1);
     assert.equal(a.applyArgs[0]!.explicit, true);
   } finally { a.dom.window.close(); }
 });
 
-test("auto off and Linux deb/rpm builds never request app replacement", async () => {
-  for (const options of [{ autoUpdates: false }, { platform: "linux" }]) {
-    const a = await app({ installed: true, connected: true, appUpdate: { phase: "available", version: "0.165.0" }, ...options });
-    try {
-      await a.emit("desktop-open-settings");
-      await a.emit("desktop-hidden");
-      assert.equal(a.node("restart-update").hidden, true);
-      assert.equal(a.applyArgs.length, 0);
-    } finally { a.dom.window.close(); }
-  }
+test("Linux deb/rpm builds never request app replacement", async () => {
+  const a = await app({ installed: true, connected: true, platform: "linux", appUpdate: { phase: "available", version: "0.165.0" } });
+  try {
+    await a.emit("desktop-open-settings");
+    await a.emit("desktop-hidden");
+    assert.equal(a.node("restart-update").hidden, true);
+    assert.equal(a.applyArgs.length, 0);
+  } finally { a.dom.window.close(); }
 });
 
 test("desktop auto off reports the manifest version and does not download", async () => {
@@ -314,11 +646,10 @@ test("interrupted setup shows installer recovery without offering Start service"
   const a = await app({ installed: true, interrupted: true });
   try {
     assert.equal(a.node("connection-title").textContent, "Setup was interrupted");
-    assert.equal(a.node("connection-description").textContent, "Run the installer again to finish updating Cotal.");
-    assert.equal(a.node("recover").textContent, "Check again");
-    assert.equal(a.node("setup-installer").hidden, false);
-    assert.match(a.node<HTMLAnchorElement>("setup-installer").href, /github.com\/Cotal-AI\/Cotal\/releases\/latest/);
-    await a.click("setup-installer");
+    assert.equal(a.node("connection-description").textContent, "This copy of Cotal did not finish installing. Download the installer and run it again.");
+    assert.equal(a.node("recover").textContent, "Download installer");
+    assert.equal(a.node("setup-installer").hidden, true, "one button: the installer link is the recovery button itself");
+    await a.click("recover");
     assert.equal(a.urls.at(-1), "https://github.com/Cotal-AI/Cotal/releases/latest");
     assert.equal(a.calls.some(call => call.op === "install"), false);
   } finally { a.dom.window.close(); }
@@ -334,20 +665,34 @@ test("interrupted about shows truthful unavailable computer details", async () =
   } finally { a.dom.window.close(); }
 });
 
+// A window opened while setup still runs: the same refusal of every request, but an update in progress.
+test("a window opened during a running setup says the update is in progress, not interrupted", async () => {
+  const a = await app({ runningAbout: true });
+  try {
+    assert.equal(a.node("connection-title").textContent, "Cotal is being updated");
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Setup was interrupted/);
+    assert.equal(a.node("recover").textContent, "Check again");
+    assert.equal(a.node("machine-details").textContent, "Computer information is unavailable while setup is incomplete.");
+    assert.equal(a.calls.some(call => call.op === "install" || call.op === "status"), false);
+  } finally { a.dom.window.close(); }
+});
+
 test("computer name edits save, cancel and reject invalid input before request", async () => {
   const a = await app({ installed: true });
   try {
-    await a.click("login"); await a.login(); await a.click("edit-computer-name");
+    await a.click("login"); await a.login();
+    await a.click("view-settings"); await a.click("settings-name");
     a.node<HTMLInputElement>("computer-name-input").value = "  Named laptop  ";
     a.node<HTMLFormElement>("computer-name-form").requestSubmit(); await settle();
     assert.equal(a.node("machine-name").textContent, "Named laptop");
+    assert.equal(a.node("settings-computer").textContent, "Named laptop");
     assert.equal(a.calls.filter(r => r.op === "name").length, 1);
-    await a.click("edit-computer-name"); a.node<HTMLInputElement>("computer-name-input").value = "";
+    await a.click("settings-name"); a.node<HTMLInputElement>("computer-name-input").value = "";
     a.node<HTMLFormElement>("computer-name-form").requestSubmit(); await settle();
     assert.match(a.node("computer-name-error").textContent ?? "", /1 to 128/);
     assert.equal(a.calls.filter(r => r.op === "name").length, 1);
     await a.click("cancel-computer-name"); assert.equal(a.node("machine-name").textContent, "Named laptop");
-    await a.click("edit-computer-name");
+    await a.click("settings-name");
     a.node("computer-name-input").dispatchEvent(new a.dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     assert.equal(a.node("computer-name-form").hidden, true);
   } finally { a.dom.window.close(); }
@@ -358,10 +703,10 @@ test("a later status check clears a daemon-not-running error", async () => {
   try {
     await a.click("login"); await a.login();
     const before = a.node("connection-title").textContent;
-    await a.stop();
+    await a.stopByYou();
     await a.tick();
-    assert.equal(a.node("connection-title").textContent, "The background service is not running");
-    assert.equal(a.node("details").hidden, false);
+    assert.equal(a.node("connection-title").textContent, "The background service is stopped");
+    assert.equal(a.node("details").hidden, true);
     a.arm();
     await a.tick();
     assert.equal(a.node("connection-title").textContent, before);
@@ -374,14 +719,14 @@ test("a later status check keeps an error the status check did not raise", async
   const a = await app({ installed: true });
   try {
     await a.click("login"); await a.login();
-    await a.stop();
+    await a.emit("deep-link://new-url", ["cotal://one", "cotal://two"]);
+    assert.equal(a.node("connection-title").textContent, "That didn't finish");
+    await a.stopByYou();
     await a.tick();
     a.arm();
-    await a.emit("deep-link://new-url", ["cotal://one", "cotal://two"]);
-    assert.equal(a.node("connection-title").textContent, "This operation could not finish");
     assert.equal(a.node("refusal-detail").textContent, "Open one computer-connection link at a time.");
     await a.tick();
-    assert.equal(a.node("connection-title").textContent, "This operation could not finish");
+    assert.equal(a.node("connection-title").textContent, "That didn't finish");
     assert.equal(a.node("refusal-detail").textContent, "Open one computer-connection link at a time.");
   } finally { a.dom.window.close(); }
 });
@@ -391,15 +736,15 @@ test("Start service starts a stopped background service and leaves no notice", a
   try {
     await a.click("login"); await a.login();
     const before = a.node("connection-title").textContent;
-    await a.stop();
+    await a.stopByYou();
     await a.tick();
     assert.equal(a.node("recover").textContent, "Start service");
-    assert.equal(a.node("connection-description").textContent, "Start it again to continue.");
-    assert.equal(a.node("refusal-detail").textContent, "NOT_RUNNING\nThe background service is installed but stopped. Choose Start service to start it.");
+    assert.equal(a.node("connection-description").textContent, "You stopped the background service. Start it to run agents on this computer again.");
+    assert.equal(a.node("details").hidden, true);
     assert.equal(a.node<HTMLButtonElement>("connect").disabled, true);
     const from = a.calls.length;
     await a.click("recover");
-    assert.deepEqual(a.calls.slice(from).map(call => call.op).filter(op => op === "install"), ["install"]);
+    assert.deepEqual(a.calls.slice(from).map(call => call.op).filter(op => op === "start"), ["start"]);
     assert.equal(a.node("connection-title").textContent, before);
     assert.equal(a.node("notice").textContent, "");
     assert.equal(a.node("notice").hidden, true);
@@ -408,46 +753,382 @@ test("Start service starts a stopped background service and leaves no notice", a
   } finally { a.dom.window.close(); }
 });
 
-test("a service start that does not answer within 15 seconds keeps its refusal across NOT_RUNNING checks and clears when the service answers", async () => {
+test("a stop the person made reads Service stopped in the window and the tray", async () => {
+  const a = await app({ installed: true, connected: true, account: { hostSupport: "supported", spaces: [{ space: "s", desired: true, observed: "connected" }] } });
+  try {
+    await a.click("login"); await a.login();
+    await a.stopByYou();
+    await a.tick();
+    assert.equal(a.node("connection-title").textContent, "The background service is stopped");
+    assert.equal(a.node("connection-description").textContent, "You stopped the background service. Start it to run agents on this computer again.");
+    assert.equal(a.node("sidebar-status-word").textContent, "Service stopped");
+    assert.equal(a.node("recover").textContent, "Start service");
+  } finally { a.dom.window.close(); }
+});
+
+test("Repair for a computer removed from the account says so and offers Sign in, without applying anything", async () => {
+  const a = await app({ installed: true, connected: true, removedAccount: true });
+  try {
+    await a.click("login"); await a.login();
+    await a.emit("desktop-open-repair");
+    assert.match(a.node("repair-steps").textContent ?? "", /This computer was removed from your account\. Sign in to add it back\./);
+    assert.equal(a.node("repair-apply").textContent, "Sign in");
+    const before = a.calls.length;
+    await a.click("repair-apply");
+    assert.equal(a.calls.slice(before).filter(call => call.op === "repair-apply").length, 0, "nothing is applied for a sign-in only the person can give");
+    assert.ok(a.calls.slice(before).some(call => call.op === "login"), "the button starts sign-in");
+    assert.equal(a.node("repair-panel").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
+test("the tray's Repair item opens the Repair panel with a fresh plan and changes nothing", async () => {
+  const a = await app({ installed: true, connected: true });
+  try {
+    await a.click("login"); await a.login();
+    const before = a.calls.length;
+    await a.emit("desktop-open-repair");
+    assert.deepEqual(a.calls.slice(before).map(call => call.op), ["repair-plan"]);
+    assert.equal(a.node("repair-panel").hidden, false);
+    assert.equal(a.node("repair-apply").textContent, "Done", "nothing to fix, so the only button closes the panel");
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings › Advanced has Repair this computer, which opens the same Repair on Connection", async () => {
+  const a = await app({ installed: true, connected: true });
+  try {
+    await a.click("login"); await a.login();
+    await a.click("view-settings");
+    const before = a.calls.length;
+    await a.click("settings-repair");
+    assert.deepEqual(a.calls.slice(before).map(call => call.op), ["repair-plan"], "it reads a plan and changes nothing");
+    assert.equal(a.node("view-connection").getAttribute("aria-selected"), "true");
+    assert.equal(a.node("repair-panel").hidden, false);
+  } finally { a.dom.window.close(); }
+});
+
+test("a pushed status frame that reports another installation offers Repair without a manual refresh", async () => {
+  const a = await app({ installed: true, connected: true });
+  try {
+    await a.click("login"); await a.login();
+    assert.equal(a.node("recovery-panel").hidden, true);
+    const reads = a.calls.filter(call => call.op === "status").length;
+    a.options.recovery = true;
+    await a.push();
+    assert.equal(a.calls.filter(call => call.op === "status").length, reads, "the watch frame alone carries it");
+    assert.equal(a.node("connection-title").textContent, "Another copy of Cotal runs the background service");
+    assert.equal(a.node("recover").textContent, "Repair");
+    a.options.recovery = false;
+    await a.push();
+    assert.equal(a.node("recovery-panel").hidden, true, "it clears by itself once the next frame no longer reports it");
+  } finally { a.dom.window.close(); }
+});
+
+test("a refused hosted Manager shows its reason without the command it names, and offers Repair", async () => {
+  const a = await app({ installed: true, managerRefused: true });
+  try {
+    await a.click("login"); await a.login();
+    // A status read during sign-in never replaces the selected space; the next one shows the refused agent host.
+    await a.tick();
+    assert.equal(a.node("recover").textContent, "Repair");
+    assert.equal(a.node("connection-title").textContent, "The agent host for this space stopped", "finding 10: the card names the agent host, not a generic problem");
+    const detail = a.node("refusal-detail").textContent ?? "";
+    assert.match(detail, /The agent host for this space stopped\. The background service said: Manager cleanup identity differs from its recorded instance/, "Details keeps the reason after a plain sentence");
+    assert.doesNotMatch(detail, /`|cotal\s|deregister/, "the terminal next step stays out of Details");
+  } finally { a.dom.window.close(); }
+});
+
+test("a Manager that is still starting shows the Starting card and no Repair", async () => {
+  const a = await app({ installed: true, managerStarting: { reason: "waiting for the hosted Manager to initialize and register", startedAgoMs: 1_000 } });
+  try {
+    await a.click("login"); await a.login();
+    await a.tick();
+    assert.equal(a.node("sidebar-status-word").textContent, "Starting");
+    assert.equal(a.node("connection-title").textContent, "This computer is starting");
+    assert.equal(a.node("recovery-panel").hidden, true, "a start still inside its bound is not a failure");
+    assert.match(a.node("refusal-detail").textContent ?? "", /waiting for the hosted Manager to initialize and register/, "Details keeps the reason while the card stays Starting");
+    a.options.managerStarting = undefined;
+    await a.push();
+    assert.equal(a.node("refusal-detail").textContent, "", "the next status that no longer reports the reason clears it");
+  } finally { a.dom.window.close(); }
+});
+
+test("a start that outlasts its bound becomes the failure card with Repair", async () => {
+  const a = await app({ installed: true, managerStarting: { reason: "waiting for the hosted Manager to initialize and register", startedAgoMs: 90_000 } });
+  try {
+    await a.click("login"); await a.login();
+    await a.tick();
+    assert.equal(a.node("recover").textContent, "Repair");
+    assert.equal(a.node("connection-title").textContent, "The agent host for this space stopped");
+  } finally { a.dom.window.close(); }
+});
+
+const DIGEST = "e".repeat(64);
+const COMMAND_LINE = /`|\bcotal\s|\bnpm\b|\/home\/|seed --repair/;
+
+test("a space stopped on its connector setup offers one Repair, which sets the connectors up again and returns to connected", async () => {
+  const a = await app({ installed: true, seedFailed: true });
+  try {
+    await a.click("login"); await a.login();
+    // A status read during sign-in never replaces the selected space; the next one shows the refused agent host.
+    await a.tick();
+    assert.equal(a.node("connection-title").textContent, "The agent host for this space stopped");
+    const buttons = [...a.doc.querySelectorAll<HTMLButtonElement>("button")].filter(button => !button.hidden && !button.closest("[hidden]") && button.textContent === "Repair");
+    assert.equal(buttons.length, 1, "exactly 1 Repair button on the screen");
+    assert.equal(a.node("recover").textContent, "Repair");
+    assert.doesNotMatch(a.node("refusal-detail").textContent ?? "", COMMAND_LINE, "Details names no command, no npm and no path");
+    const before = a.calls.length;
+    await a.click("recover");
+    assert.deepEqual(a.calls.slice(before).map(call => call.op), ["repair-plan"], "opening Repair changes nothing");
+    const rows = [...a.node("repair-steps").children].map(li => li.textContent);
+    assert.ok(rows.includes("Cotal couldn't set up the agent app connectors on this computer.Set up the agent app connectors again."), "the panel names the connector fix");
+    assert.equal(a.node("repair-consent").hidden, true, "it stops nothing, so it asks nothing");
+    assert.equal(a.node("repair-apply").textContent, "Repair");
+    await a.click("repair-apply");
+    const applied = a.calls.filter(call => call.op === "repair-apply");
+    assert.equal(applied.length, 1, "1 apply");
+    assert.deepEqual(JSON.parse(JSON.stringify(applied[0])), { op: "repair-apply", digest: "c".repeat(64), consent: [] });
+    assert.equal(a.node("repair-title").textContent, "The agent app connectors were set up again. Those spaces were started again.", "one line says what was fixed");
+    assert.deepEqual([...a.node("repair-steps").children].map(li => li.textContent), [], "done steps aren't listed");
+    await a.click("repair-apply");
+    await a.tick();
+    assert.equal(a.node("repair-panel").hidden, true);
+    assert.equal(a.node("connection-title").textContent, "This computer is connected", "the screen returns to connected");
+    assert.equal(a.node("sidebar-status-word").textContent, "Connected", "the sidebar word says Connected");
+    assert.equal(a.node("recovery-panel").hidden, true, "no recovery button is left to press");
+    assert.equal(a.node("details").hidden, true, "nothing is left in Details");
+  } finally { a.dom.window.close(); }
+});
+
+test("a connector repair that fails says so in plain words, and Details shows no command line", async () => {
+  const a = await app({ installed: true, seedFailed: true, seedRepairFails: true });
+  try {
+    await a.click("login"); await a.login();
+    await a.tick();
+    await a.click("recover");
+    await a.click("repair-apply");
+    const rows = [...a.node("repair-steps").children];
+    assert.equal(rows.length, 1, "the spaces step after it did not run");
+    assert.equal(rows[0]!.getAttribute("data-outcome"), "failed");
+    assert.match(rows[0]!.textContent ?? "", /Cotal couldn't set up the agent app connectors\. Details shows what the background service said\./);
+    const detail = a.node("refusal-detail").textContent ?? "";
+    assert.doesNotMatch(detail, COMMAND_LINE, "the service's reason names commands and paths, so Details keeps only the plain words");
+    assert.match(detail, /Cotal couldn't set up the agent app connectors\./);
+  } finally { a.dom.window.close(); }
+});
+const stoppedService = { step: "service-running", outcome: "fix", consent: "start-stopped", found: "The background service is not running.", change: "Start the background service." };
+
+test("finding 4: starting a stopped service asks first and sends the start-stopped consent", async () => {
+  const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [stoppedService] }, repairApply: { repaired: true, remaining: [], steps: [{ ...stoppedService, changed: "The background service was started." }] } });
+  try {
+    await a.click("login"); await a.login();
+    await a.emit("desktop-open-repair");
+    assert.equal(a.node("repair-consent").textContent, "The background service was stopped on this computer. Repair starts it again.");
+    await a.click("repair-apply");
+    assert.deepEqual(JSON.parse(JSON.stringify(a.calls.find(call => call.op === "repair-apply"))), { op: "repair-apply", digest: DIGEST, consent: ["start-stopped"] });
+  } finally { a.dom.window.close(); }
+});
+
+test("finding 5: a newer copy of Cotal is not replaced; the one button checks for an update to this app", async () => {
+  const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [{ step: "service-owner", outcome: "cannot", action: "update", owner: { kind: "app" }, found: "A newer copy of Cotal runs the background service. Update this app, then repair again." }] } });
+  try {
+    await a.click("login"); await a.login();
+    await a.emit("desktop-open-repair");
+    assert.equal(a.node("repair-apply").textContent, "Check for updates");
+    const before = a.calls.length;
+    await a.click("repair-apply");
+    assert.equal(a.calls.slice(before).filter(call => call.op === "repair-apply").length, 0, "nothing is applied");
+    assert.ok(a.calls.slice(before).some(call => call.op === "update-latest"), "the button checks for an update");
+  } finally { a.dom.window.close(); }
+});
+
+test("finding 6: a move whose agents cannot be read says any agents it runs stop", async () => {
+  const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [{ step: "service-owner", outcome: "fix", consent: "takeover", agentsUnknown: true, agents: [], owner: { kind: "cli" }, found: "A command-line install of Cotal runs the background service.", change: "Use this app for the background service. Any agents it runs stop." }] } });
+  try {
+    await a.click("login"); await a.login();
+    await a.emit("desktop-open-repair");
+    assert.equal(a.node("repair-consent").textContent, "The background service is now run by a command-line install of Cotal. Repair moves it to this app, so that copy stops running it. Your spaces and sign-in stay as they are. Cotal could not list the agents it runs, so any agents it runs stop and don't start again by themselves.");
+  } finally { a.dom.window.close(); }
+});
+
+test("finding 8: after applying, one line says what was fixed and only what still needs the person is listed, each with its button", async () => {
+  const left = { step: "spaces", outcome: "fix", spaces: ["team"], found: "1 space has stopped on this computer.", change: "Start those spaces again." };
+  const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [stoppedService] }, repairApply: { repaired: false, remaining: [left], steps: [{ step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." }, { ...stoppedService, changed: "The background service was started." }] } });
+  try {
+    await a.click("login"); await a.login();
+    await a.emit("desktop-open-repair");
+    await a.click("repair-apply");
+    assert.equal(a.node("repair-title").textContent, "The background service was started.");
+    const rows = [...a.node("repair-steps").children].map(li => li.textContent);
+    assert.deepEqual(rows, ["1 space has stopped on this computer.Repair again"], "no done step, no step that was already fine, no grey sentence");
+    assert.equal(a.node("notice").hidden, true, "no boxed sentence repeats the line");
+    assert.equal(a.node("repair-cancel").hidden, true, "no Cancel once finished");
+    assert.equal(a.node("repair-apply").textContent, "Done");
+  } finally { a.dom.window.close(); }
+});
+
+test("finding 9: a step that fails shows where Repair stopped, keeps the service's words in Details, and does not offer the same plan as new", async () => {
+  const move = { step: "service-owner", outcome: "fix", consent: "takeover", agents: [], owner: { kind: "cli" }, found: "A command-line install of Cotal runs the background service.", change: "Use this app for the background service." };
+  const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [move, stoppedService] }, repairApply: { repaired: false, steps: [{ ...move, failed: "This app's service did not start, so the other copy of Cotal runs the background service again. The agents it ran stopped and do not start again by themselves.", detail: "this installation's background service did not start (it did not answer within 60s)" }, stoppedService] } });
+  try {
+    await a.click("login"); await a.login();
+    await a.emit("desktop-open-repair");
+    await a.click("repair-apply");
+    const rows = [...a.node("repair-steps").children];
+    assert.equal(rows.length, 1, "steps after the failure did not run and are not listed as done");
+    assert.equal(rows[0]!.getAttribute("data-outcome"), "failed");
+    assert.match(rows[0]!.textContent ?? "", /The agents it ran stopped and do not start again by themselves\./);
+    assert.equal(a.node("repair-title").textContent, "Repair stopped at a step it couldn't finish.");
+    assert.equal(a.node("repair-cancel").hidden, true, "no Cancel once finished");
+    assert.match(a.node("refusal-detail").textContent ?? "", /did not answer within 60s/);
+    await a.click("repair-apply");
+    await a.emit("desktop-open-repair");
+    assert.equal(a.node("notice").textContent, "Repair tried this and could not finish. Details shows what the background service said.");
+  } finally { a.dom.window.close(); }
+});
+
+test("W3: a service Repair can't verify offers one button that downloads the installer, never Repair again", async () => {
+  const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [{ step: "service-owner", outcome: "cannot", action: "reinstall", found: "Cotal can't confirm the background service on this computer is the one it set up, so Repair won't change it. Download Cotal and install it again to replace the service." }] } });
+  try {
+    await a.click("login"); await a.login();
+    await a.emit("desktop-open-repair");
+    assert.equal(a.node("repair-apply").textContent, "Download installer");
+    const before = a.calls.length, opened = a.urls.length;
+    await a.click("repair-apply");
+    assert.equal(a.calls.slice(before).filter(call => call.op === "repair-plan" || call.op === "repair-apply").length, 0, "no Repair loop");
+    assert.equal(a.urls.length - opened, 1, "the installer page opens");
+  } finally { a.dom.window.close(); }
+});
+
+test("Repair from a temporary copy offers one Move to Applications button, never Repair or a takeover", async () => {
+  const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [{ step: "service-owner", outcome: "cannot", action: "move", found: "This copy is running from a disk image or a temporary App Translocation folder, so Repair won't set up its background service. Move Cotal to Applications, then repair again from there." }] } });
+  try {
+    await a.click("login"); await a.login();
+    await a.emit("desktop-open-repair");
+    assert.equal(a.node("repair-apply").textContent, "Move to Applications");
+    const before = a.calls.length;
+    await a.click("repair-apply");
+    assert.equal(a.calls.slice(before).filter(call => call.op === "repair-plan" || call.op === "repair-apply").length, 0, "no Repair loop, nothing applied");
+    assert.equal(a.nativeCalls.filter(call => call === "move_to_applications").length, 1, "the one move command");
+  } finally { a.dom.window.close(); }
+});
+
+test("Repair from a temporary copy with other steps to fix applies them, then leaves Move to Applications as the row's one button", async () => {
+  const move = { step: "service-owner", outcome: "cannot", action: "move", found: "This copy is running from a disk image or a temporary App Translocation folder, so Repair won't set up its background service. Move Cotal to Applications, then repair again from there." };
+  const apps = { step: "agent-apps", outcome: "fix", found: "The background service has not found your agent apps.", change: "Let the background service find your agent apps." };
+  const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [move, apps] }, repairApply: { steps: [move, { ...apps, changed: "The background service found your agent apps." }], repaired: false, remaining: [move] } });
+  try {
+    await a.click("login"); await a.login();
+    await a.emit("desktop-open-repair");
+    assert.equal(a.node("repair-apply").textContent, "Repair", "the other step is fixed first");
+    await a.click("repair-apply");
+    const rows = [...a.node("repair-steps").querySelectorAll("li")];
+    assert.equal(rows.length, 1, "only the move is left");
+    const button = rows[0]!.querySelector("button")!;
+    assert.equal(button.textContent, "Move to Applications", "after applying, the move is still the one step");
+    button.click(); await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(a.nativeCalls.filter(call => call === "move_to_applications").length, 1);
+  } finally { a.dom.window.close(); }
+});
+
+test("W6: one approval names every change it approves", async () => {
+  const move = { step: "service-owner", outcome: "fix", consent: "takeover", agents: [], owner: { kind: "app" }, found: "Another copy of the Cotal app runs the background service.", change: "Use this app for the background service." };
+  const left = { step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: "research", disconnected: true, found: "An old copy of this computer's agent host is still registered in research.", change: "Remove the old registration. This space stays disconnected from this computer." };
+  const hosted = { step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: "team", found: "An old copy of this computer's agent host is still registered in team.", change: "Remove the old registration and start the agent host again." };
+  const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [move, left, hosted] } });
+  try {
+    await a.click("login"); await a.login();
+    await a.emit("desktop-open-repair");
+    assert.equal(a.node("repair-consent").textContent, "The background service is now run by another copy of the Cotal app. Repair moves it to this app, so that copy stops running it. Your spaces and sign-in stay as they are. Repair also removes this computer's old agent host registration in team and starts its agent host again, and in research, which stays disconnected from this computer. If an older copy still answers there, Repair leaves it alone.");
+  } finally { a.dom.window.close(); }
+});
+
+test("W8: after a move rolls back, the same plan is not offered again; the button is Done", async () => {
+  const move = { step: "service-owner", outcome: "fix", consent: "takeover", agents: [], owner: { kind: "cli" }, found: "A command-line install of Cotal runs the background service.", change: "Use this app for the background service." };
+  const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [move] }, repairApply: { repaired: false, steps: [{ ...move, failed: "This app's service didn't start, so the other copy of Cotal runs the background service again. The agents it ran stopped and don't start again by themselves. Keep using the other copy for now, and update this app before trying again.", detail: "x" }] } });
+  try {
+    await a.click("login"); await a.login();
+    await a.emit("desktop-open-repair");
+    await a.click("repair-apply");
+    await a.click("repair-apply");
+    await a.emit("desktop-open-repair");
+    assert.equal(a.node("repair-apply").textContent, "Done", "the failed plan's apply button is not offered again unchanged");
+    const before = a.calls.length;
+    await a.click("repair-apply");
+    assert.equal(a.calls.slice(before).filter(call => call.op === "repair-apply").length, 0);
+  } finally { a.dom.window.close(); }
+});
+
+test("another installation's service offers Repair, which names the agent that stops and moves the service after one approval", async () => {
+  const a = await app({ installed: true, recovery: true });
+  try {
+    await a.click("login"); await a.login();
+    assert.equal(a.node("connection-title").textContent, "Another copy of Cotal runs the background service");
+    assert.equal(a.node("connection-description").textContent, "Repair can move it to this app. Your spaces and sign-in stay as they are.");
+    assert.equal(a.node("recover").textContent, "Repair");
+    assert.doesNotMatch(a.node("refusal-detail").textContent ?? "", /`|cotal\s|\/usr\//, "Details names no command and no path");
+    const before = a.calls.length;
+    await a.click("recover");
+    assert.deepEqual(a.calls.slice(before).map(call => call.op), ["repair-plan"], "opening Repair changes nothing");
+    assert.equal(a.node("repair-consent").textContent, "The background service is now run by a command-line install of Cotal. Repair moves it to this app, so that copy stops running it. Your spaces and sign-in stay as they are. This agent stops and doesn't start again by itself:");
+    assert.equal(a.node("repair-agents").textContent, "reviewer (Claude Code) in team");
+    assert.equal(a.node("repair-apply").textContent, "Use this app");
+    await a.click("repair-apply");
+    const applied = a.calls.filter(call => call.op === "repair-apply");
+    assert.equal(applied.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(applied[0])), { op: "repair-apply", digest: "d".repeat(64), consent: ["takeover"] });
+    assert.equal(a.node("repair-title").textContent, "This app now runs the background service. 1 space was kept.");
+    assert.equal(a.node("repair-steps").children.length, 0, "nothing is left, so nothing is listed");
+    await a.click("repair-apply");
+    assert.equal(a.node("repair-panel").hidden, true);
+    assert.equal(a.node("recovery-panel").hidden, true, "the next status read no longer reports another installation");
+  } finally { a.dom.window.close(); }
+});
+
+test("a service start that does not answer within 15 seconds offers Repair, which starts it, and the card clears when the service answers", async () => {
   const reason = "the native daemon source names another installation; startup refused";
-  const expectedDetail = `DEPENDENCY_UNAVAILABLE (NOT_ANSWERING)\nCotal asked the background service on this computer to start, and it did not answer within 15 seconds. It refused to start: ${reason}\nNext: choose Check status.`;
+  const expectedDetail = `DEPENDENCY_UNAVAILABLE (NOT_ANSWERING)\nCotal asked the background service on this computer to start, and it did not answer within 15 seconds. It refused to start: ${reason}\nNext: choose Repair.`;
   const a = await app({ installed: true });
   try {
     await a.click("login"); await a.login();
     const before = a.node("connection-title").textContent;
-    await a.stop();
+    await a.stopByYou();
     await a.tick();
-    assert.equal(a.node("connection-title").textContent, "The background service is not running");
+    assert.equal(a.node("connection-title").textContent, "The background service is stopped");
     assert.equal(a.node("recover").textContent, "Start service");
     a.options.installNotAnswering = reason;
     await a.click("recover");
     assert.equal(a.node("connection-title").textContent, "The background service has not started");
-    assert.equal(a.node("connection-description").textContent, "Cotal asked the background service on this computer to start, and it has not answered. Details shows the reason it gave, if it gave one.");
-    assert.equal(a.node("recover").textContent, "Check status");
+    assert.equal(a.node("connection-description").textContent, "Cotal asked the background service on this computer to start, and it has not answered. Repair checks why and fixes what it can.");
+    assert.equal(a.node("recover").textContent, "Repair");
     assert.equal(a.node("details").hidden, false);
     assert.equal(a.node("refusal-detail").textContent, expectedDetail);
 
-    // A background poll that still observes NOT_RUNNING keeps the NOT_ANSWERING card and Details.
+    // A background poll that still observes NOT_RUNNING keeps the card and Details.
     await a.tick();
     assert.equal(a.node("connection-title").textContent, "The background service has not started");
-    assert.equal(a.node("recover").textContent, "Check status");
+    assert.equal(a.node("recover").textContent, "Repair");
     assert.equal(a.node("refusal-detail").textContent, expectedDetail);
 
-    // Clicking Check status while the service is still stopped checks status without offering Start service.
-    const beforeCheck = a.calls.length;
+    // Repair reads its plan first and changes nothing until the person approves it.
+    const beforeRepair = a.calls.length;
     await a.click("recover");
-    assert.deepEqual(a.calls.slice(beforeCheck).map(call => call.op), ["status"]);
-    assert.equal(a.node("connection-title").textContent, "The background service has not started");
-    assert.equal(a.node("recover").textContent, "Check status");
-    assert.equal(a.node("refusal-detail").textContent, expectedDetail);
+    assert.deepEqual(a.calls.slice(beforeRepair).map(call => call.op), ["repair-plan"]);
+    assert.equal(a.node("repair-panel").hidden, false);
+    assert.equal(a.node("recovery-panel").hidden, true);
+    assert.equal(a.node("repair-apply").textContent, "Repair");
+    assert.match(a.node("repair-steps").textContent ?? "", /The background service is not running\.Start the background service\./);
 
-    // Once the service answers after 15s, the next poll clears the card and Details.
-    a.arm();
-    await a.tick();
+    // Approving runs exactly that plan; the service answers and the window returns to normal.
+    await a.click("repair-apply");
+    const applied = a.calls.filter(call => call.op === "repair-apply");
+    assert.equal(applied.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(applied[0])), { op: "repair-apply", digest: "d".repeat(64), consent: [] });
+    assert.equal(a.node("repair-apply").textContent, "Done");
+    await a.click("repair-apply");
+    assert.equal(a.node("repair-panel").hidden, true);
     assert.equal(a.node("connection-title").textContent, before);
     assert.equal(a.node("recovery-panel").hidden, true);
     assert.equal(a.node("details").hidden, true);
-    assert.equal(a.node("refusal-detail").textContent, "");
   } finally { a.dom.window.close(); }
 });
 
@@ -455,7 +1136,7 @@ test("another provider failure does not block successful sign-in", async () => {
   const a = await app({ installed: true, otherProviderFailed: true });
   try {
     await a.click("login"); await a.login();
-    assert.notEqual(a.node("connection-title").textContent, "This operation could not finish");
+    assert.notEqual(a.node("connection-title").textContent, "That didn't finish");
     assert.match(a.node("notice").textContent ?? "", /hack\.cotal\.ai/);
   } finally { a.dom.window.close(); }
 });
@@ -464,7 +1145,7 @@ test("an account switch signs in without a notice when every previous credential
   const a = await app({ installed: true, switched: true });
   try {
     await a.click("login"); await a.login();
-    assert.notEqual(a.node("connection-title").textContent, "This operation could not finish");
+    assert.notEqual(a.node("connection-title").textContent, "That didn't finish");
     assert.equal(a.node("notice").textContent, "");
   } finally { a.dom.window.close(); }
 });
@@ -474,7 +1155,7 @@ test("an account switch that kept credential files stays signed in and names eac
   const a = await app({ installed: true, credentialsKept: kept });
   try {
     await a.click("login"); await a.login();
-    assert.notEqual(a.node("connection-title").textContent, "This operation could not finish", "the switched account is kept");
+    assert.notEqual(a.node("connection-title").textContent, "That didn't finish", "the switched account is kept");
     assert.equal(a.calls.filter(r => r.op === "spaces").length > 0, true, "it continues to the new account's spaces");
     const shown = a.node("notice").textContent ?? "";
     assert.match(shown, /could not be deleted/);
@@ -488,16 +1169,21 @@ for (const option of ["ownProviderFailed", "oldDaemon"] as const) test(`${option
   const a = await app({ installed: true, [option]: true });
   try {
     await a.click("login"); await a.login();
-    assert.equal(a.node("connection-title").textContent, "This operation could not finish");
+    assert.equal(a.node("connection-title").textContent, "That didn't finish");
     assert.match(a.node("refusal-detail").textContent ?? "", option === "ownProviderFailed" ? /cotal\.cloud/ : /Some space catalogs/);
   } finally { a.dom.window.close(); }
 });
 
-test("tray Settings returns to Ready and dashboard retains the verified target while hidden polling continues", async () => {
+test("tray Settings preserves the chooser and dashboard retains the verified target while hidden polling continues", async () => {
   const a = await app({ installed: true, connected: true });
   try {
     await a.click("another-space");
     await a.emit("desktop-open-settings");
+    assert.equal(a.node("view-settings").getAttribute("aria-selected"), "true");
+    assert.equal(a.node("settings-panel").hidden, false);
+    await a.click("view-connection");
+    assert.equal(a.node("connection-view").hidden, false);
+    assert.equal(a.node("space-panel").hidden, false);
     assert.equal(a.node("connected-spaces").hidden, false);
     assert.equal(a.node("connection-title").textContent, "This computer is connected");
     await a.emit("desktop-open-dashboard");
@@ -532,6 +1218,16 @@ test("first open is a neutral Cloud-default welcome and sign-in is an explicit a
     assert.equal(a.node("machine-details").textContent, "macOS · Apple silicon · 36 GB");
     await a.click("other-host"); assert.equal(a.node("custom-host").hidden, false);
     assert.equal(a.node<HTMLInputElement>("provider").value, "");
+  } finally { a.dom.window.close(); }
+});
+
+test("returning to Cotal Cloud sends Continue to the Cloud sign-in", async () => {
+  const a = await app();
+  try {
+    await a.click("other-host");
+    await a.click("cloud-host");
+    await a.click("login");
+    assert.equal(a.calls.find(request => request.op === "login")?.idp, COTAL_CLOUD_IDP, "Continue sends the Cloud sign-in after returning from another host");
   } finally { a.dom.window.close(); }
 });
 
@@ -588,6 +1284,49 @@ for (const provider of [COTAL_CLOUD_IDP, "https://cloud.cotal.ai/api/auth"]) {
     } finally { a.dom.window.close(); }
   });
 }
+
+for (const browserFailureAt of [1, 2]) {
+  test(`browser open failure on attempt ${browserFailureAt} keeps device approval usable`, async () => {
+    const a = await app({ installed: true, browserFailureAt });
+    try {
+      await a.click("login");
+      if (browserFailureAt === 2) await a.click("open-approval");
+      assert.equal(a.urls.length, browserFailureAt);
+      assert.equal(a.node("sign-in-panel").hidden, false, "browser failure must not hide the pending approval");
+      assert.equal(a.node("approval").hidden, false);
+      assert.equal(a.node("approval-code").textContent, "ABCD");
+      assert.match(a.node("approval-expiry").textContent!, /^Expires in /);
+      assert.equal(a.node("approval-browser-help").hidden, false);
+      assert.equal(a.node("approval-link").textContent, a.urls[0]);
+      assert.equal(a.node("recovery-panel").hidden, true);
+      await a.click("copy-link");
+      assert.equal(a.copied(), a.urls[0]);
+      assert.equal(a.node("copy-link-status").textContent, "Approval link copied.");
+      a.advance(1000);
+      assert.equal(a.node("approval-expiry").textContent, "Expires in 9:40");
+      await a.login();
+      assert.equal(a.node("connect-panel").hidden, false);
+      assert.equal(a.node("approval").hidden, true);
+      assert.equal(a.calls.filter(r => r.op === "login").length, 1);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("a clipboard failure leaves the approval link selectable until its code expires", async () => {
+  const a = await app({ installed: true, browserFailureAt: 1, copyFailure: true, loginReason: "expired" });
+  try {
+    await a.click("login"); await a.click("copy-link");
+    assert.equal(a.node("copy-link-status").textContent, "The link could not be copied. Select the link and copy it manually.");
+    assert.equal(a.node("approval-link").textContent, a.urls[0]);
+    assert.equal(a.node("sign-in-panel").hidden, false);
+    a.advance(581000);
+    assert.equal(a.node("connection-title").textContent, "Your code has expired");
+    assert.equal(a.node<HTMLButtonElement>("copy-link").disabled, true);
+    assert.equal(a.node<HTMLButtonElement>("open-approval").disabled, true);
+    await a.login();
+    assert.equal(a.node("approval-link").textContent, "");
+  } finally { a.dom.window.close(); }
+});
 
 test("linked first run needs sign-in approval then connect, with one panel and structured progress", async () => {
   const a = await app({ link: `cotal://connect?idp=${encodeURIComponent(COTAL_CLOUD_IDP)}&space=sp_team`, count: 2 });
@@ -651,23 +1390,23 @@ test("a blank space label shows the space id", async () => {
   } finally { kept.dom.window.close(); }
   const chip = await app({ installed: true, connected: true, kind: " " });
   try {
-    assert.equal(chip.doc.querySelector('[data-testid="connected-space-row"] .application-chip')?.textContent, "Space");
+    assert.equal(chip.doc.querySelector('[data-testid="connected-space-row"] .space-kind')?.textContent, "Space");
   } finally { chip.dom.window.close(); }
   const named = await app({ installed: true, connected: true, kind: " ada" });
   try {
-    assert.equal(named.doc.querySelector('[data-testid="connected-space-row"] .application-chip')?.textContent, " ada");
+    assert.equal(named.doc.querySelector('[data-testid="connected-space-row"] .space-kind')?.textContent, "Ada");
   } finally { named.dom.window.close(); }
 });
 
 test("a blank account label shows the subject", async () => {
   const a = await app({ installed: true, connected: true, account: { label: " ", sub: "user-1" } });
   try {
-    await a.click("open-settings");
+    await a.click("view-settings");
     assert.equal(a.node("settings-account").textContent, "Cotal Cloud, cotal.cloud · user-1");
   } finally { a.dom.window.close(); }
   const kept = await app({ installed: true, connected: true, account: { label: " ada", sub: "user-1" } });
   try {
-    await kept.click("open-settings");
+    await kept.click("view-settings");
     assert.equal(kept.node("settings-account").textContent, "Cotal Cloud, cotal.cloud ·  ada");
   } finally { kept.dom.window.close(); }
 });
@@ -675,11 +1414,16 @@ test("a blank account label shows the subject", async () => {
 test("later open shows connection and secondary controls, never sign-in or space forms", async () => {
   const a = await app({ installed: true, connected: true, count: 2 });
   try {
+    const startup = a.node("autostart");
     assert.equal(a.node("connection-title").textContent, "This computer is connected");
-    assert.equal(a.node("connected-panel").hidden, false); assert.equal(a.node("preferences").hidden, true);
-    await a.click("open-settings");
-    assert.equal(a.node("settings-panel").hidden, false); assert.equal(a.node("preferences").hidden, false);
-    await a.click("open-settings"); assert.equal(a.node("preferences").hidden, true);
+    assert.equal(a.node("connected-panel").hidden, false);
+    assert.ok(startup.closest("[hidden]"));
+    await a.click("view-settings");
+    assert.equal(a.node("settings-panel").hidden, false);
+    assert.equal(startup.closest("#settings-startup"), a.node("settings-startup"));
+    assert.equal(startup.closest("[hidden]"), null);
+    await a.click("view-connection");
+    assert.ok(startup.closest("[hidden]"));
     assert.equal(a.node("sign-in-panel").hidden, true); assert.equal(a.node("space-panel").hidden, true);
     assert.ok(a.doc.querySelector(".app.later-open"));
     await a.click("another-space"); assert.equal(a.node("space-panel").hidden, false);
@@ -706,7 +1450,8 @@ test("Ready removes a space and adds another only after confirmation", async () 
     (a.doc.querySelector('#connected-spaces button') as HTMLButtonElement).click(); await settle();
     assert.equal(JSON.stringify(a.calls.filter(r => r.op === "service-disconnect")), JSON.stringify([{ op: "service-disconnect", space: "team" }]));
     assert.equal(a.doc.querySelectorAll('[data-testid="connected-space-row"]').length, 0);
-    assert.equal(a.node("tray-label").textContent, "Not connected");
+    assert.equal(a.node("sidebar-status-word").textContent, "Not set up");
+    assert.equal(a.node("sidebar-status-dot").dataset.tone, "waiting");
     await a.click("another-space");
     a.node<HTMLSelectElement>("space").value = "other";
     a.node("space").dispatchEvent(new a.dom.window.Event("change")); await settle();
@@ -718,11 +1463,114 @@ test("Ready removes a space and adds another only after confirmation", async () 
   } finally { a.dom.window.close(); }
 });
 
+test("Open dashboard keeps the explicitly added account space without retargeting the tray", async () => {
+  const a = await app({ installed: true, count: 2, connected: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] } });
+  const destination = () => new URL(a.urls.at(-1)!);
+  try {
+    await a.click("dashboard"); assert.equal(destination().search, "");
+    await a.click("another-space");
+    const select = a.node<HTMLSelectElement>("space");
+    assert.equal(select.querySelector<HTMLOptionElement>('[value="team"]')?.disabled, true);
+    select.value = "other"; select.dispatchEvent(new a.dom.window.Event("change")); await settle();
+    await a.click("connect"); await a.setup(); await a.push();
+    assert.deepEqual(a.calls.filter(r => r.op === "setup").map(r => r.space), ["other"]);
+    assert.equal(a.calls.some(r => r.op === "service-disconnect"), false);
+    assert.deepEqual([...a.doc.querySelectorAll<HTMLElement>('[data-testid="connected-space-row"]')].filter(row => row.querySelector(".dot.connected")).map(row => row.dataset.space).sort(), ["other", "team"]);
+    await a.click("dashboard"); assert.equal(destination().href, new URL("/machines?space=sp_other", COTAL_CLOUD_IDP).href);
+    await a.emit("desktop-open-dashboard"); assert.equal(destination().search, "");
+  } finally { a.dom.window.close(); }
+});
+
+test("deferred Windows space Restart uses the existing agent confirmation", async () => {
+  const a = await app({ installed: true, platform: "win32", account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "refused", lastRefusal: "private diagnostic", windowsActivationDeferred: true },
+  ] } });
+  try {
+    const button = a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] button');
+    assert.equal(button?.textContent, "Restart background service");
+    button!.click(); await settle();
+    assert.equal(a.node("settings-panel").hidden, false);
+    assert.equal(a.node("service-manage-confirmation").hidden, false);
+    assert.equal(a.node("service-manage-agents").textContent, "reviewer");
+    assert.equal(a.calls.some(r => r.op === "restart" && r.confirm === true), false);
+    await a.click("service-manage-confirm");
+    assert.equal(JSON.stringify(a.calls.filter(r => r.op === "restart" && r.confirm === true)), JSON.stringify([{ op: "restart", confirm: true, agents: ["agent-reviewer"] }]));
+  } finally { a.dom.window.close(); }
+});
+
+const runningService = { availability: "running", version: "0.192.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
+const reviewer = { id: "agent:team:reviewer-1", label: "reviewer in My team", kind: "agent" };
+
+for (const [platform, location] of [
+  ["darwin", "/Applications/Cotal.app/Contents/Resources/runtime/dist/cotal.js"],
+  ["win32", "C:\\Program Files\\Cotal\\runtime\\dist\\cotal.js"],
+  ["linux", "/usr/lib/cotal/runtime/dist/cotal.js"],
+] as const) {
+  test(`Settings shows the service location on ${platform}`, async () => {
+    const a = await app({ installed: true, connected: true, platform, serviceControl: r => r.op === "service" ? { ...runningService, location, agents: [reviewer.label], lines: [reviewer] } : undefined });
+    try {
+      await a.click("view-settings");
+      assert.match(a.node("service-portrait").textContent!, /Running.*version 0\.192\.0/);
+      assert.equal(a.node("service-agent-names").textContent, reviewer.label);
+      assert.ok(a.node("service-manage-row").textContent!.includes(location), "Settings shows the recorded runtime location");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+for (const [op, panel] of [["stop", "service-confirmation"], ["restart", "service-manage-confirmation"]] as const) {
+  test(`Settings still asks before ${op} when no agents are running`, async () => {
+    const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? runningService : r.op === op ? r.confirm === true ? { state: op === "stop" ? "stopped" : "restarted" } : { state: "needs-confirm", agents: [], lines: [] } : undefined });
+    try {
+      await a.click("view-settings");
+      assert.equal(a.node(`${op}-service`).hidden, false);
+      await a.click(`${op}-service`);
+      assert.equal(a.node(panel).hidden, false, `show an explicit ${op} confirmation even for an empty list`);
+      assert.match(a.node(panel).textContent!, /No agents are running\./);
+      assert.equal(a.calls.some(r => r.op === op && r.confirm === true), false);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("Settings re-prompts when the Remove agent list becomes empty", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: [reviewer.label], lines: [reviewer] } : r.op === "remove-service" ? { state: "needs-confirm", agents: [], lines: [] } : undefined });
+  try {
+    await a.click("view-settings");
+    await a.click("remove-service");
+    assert.equal(a.node("service-manage-agents").textContent, reviewer.label);
+    await a.click("service-manage-confirm");
+    assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(r => r.op === "remove-service"))), [{ op: "remove-service", confirm: true, agents: [reviewer.id] }]);
+    assert.equal(a.node("service-manage-confirmation").hidden, false, "keep confirmation open for the new empty list");
+    assert.equal(a.node("service-manage-agents").textContent, "");
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings Remove warning names what keeps running", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: [reviewer.label], lines: [reviewer] } : undefined });
+  try {
+    await a.click("view-settings");
+    await a.click("remove-service");
+    assert.equal(a.node("service-manage-agents").textContent, reviewer.label);
+    assert.match(a.node("service-manage-copy").textContent!, /agents on other computers.*keep running/i);
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings keeps the service state, version and agent list visible after Restart", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: [reviewer.label], lines: [reviewer] } : r.op === "restart" ? { state: "restarted" } : undefined });
+  try {
+    await a.click("view-settings");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    assert.equal(a.calls.filter(r => r.op === "service").length, 2, "the service was re-read after Restart");
+    assert.match(a.node("service-portrait").textContent!, /Running.*version 0\.192\.0/);
+    assert.equal(a.node("service-agent-names").textContent, reviewer.label);
+  } finally { a.dom.window.close(); }
+});
+
 test("connected and pending spaces retain the connected view and waiting row", async () => {
   const a = await app({ installed: true, connected: true, count: 2, serviceState: "approval-pending" });
   try {
     assert.equal(a.node("connection-title").textContent, "This computer is connected");
-    assert.equal(a.node("connection-icon").dataset.icon, "check");
+    assert.equal(a.node("sidebar-status-dot").dataset.tone, "ok");
     assert.equal(a.node("dashboard").hidden, false);
     assert.equal(a.doc.querySelectorAll('[data-testid="connected-space-row"]').length, 2);
     assert.match(a.node("connected-spaces").textContent!, /Other team.*Waiting for owner approval/);
@@ -731,7 +1579,12 @@ test("connected and pending spaces retain the connected view and waiting row", a
 
 test("loading stays neutral until the native service answers", async () => {
   const a = await app({ loading: true });
-  try { assert.ok(a.doc.querySelector(".app.loading")); assert.equal(a.node("tray-label").textContent, "Checking connection"); assert.equal(a.calls.length, 1); }
+  try {
+    assert.ok(a.doc.querySelector(".app.loading"));
+    assert.equal(a.node("sidebar-status-word").textContent, "Starting");
+    assert.equal(a.node("sidebar-status-dot").dataset.tone, "waiting");
+    assert.equal(a.calls.length, 1);
+  }
   finally { a.dom.window.close(); }
 });
 
@@ -803,7 +1656,88 @@ for (const reason of ["denied", "expired", "unreachable"]) test(`sign-in ${reaso
   } finally { a.dom.window.close(); }
 });
 
-for (const setupCode of ["NO_AVAILABLE_CONNECTOR", "SEATS_ACTIVE"]) test(`${setupCode} retains diagnostics and retries setup`, async () => {
+test("a temporary location offers Move to Applications and does not install", async () => {
+  const a = await app({ installed: true, setupCode: "TRANSIENT_LOCATION" });
+  try {
+    await a.click("connect");
+    await a.setup();
+    assert.equal(a.node("recovery-panel").hidden, false);
+    assert.equal(a.node("recover").textContent, "Move to Applications");
+    assert.equal(a.node("recover").dataset.action, "move");
+    await a.click("recover");
+    assert.ok(a.nativeCalls.includes("move_to_applications"));
+    assert.deepEqual(a.moveArgs.map(args => ({ ...args })), [{ forSetup: "team" }], "the move carries the space the person chose Connect for");
+    assert.equal(a.calls.filter(call => call.op === "install").length, 0);
+    // One sentence family with the update path's move (app-update.ts), one native command.
+    assert.match(a.node("connection-description").textContent ?? "", /^This copy is running from a disk image or a temporary App Translocation folder\. Move it to Applications to set it up\./);
+  } finally { a.dom.window.close(); }
+});
+test("on a fresh machine the refusal comes at sign-in, and its Move carries no space, so the reopened copy starts at sign-in", async () => {
+  const a = await app({ installed: false, installCode: "TRANSIENT_LOCATION" });
+  try {
+    await a.click("login");
+    assert.equal(a.calls.filter(call => call.op === "login").length, 0, "sign-in stops before asking the browser");
+    assert.equal(a.node("recover").textContent, "Move to Applications");
+    await a.click("recover");
+    assert.equal(a.moveArgs.length, 1);
+    assert.equal(a.moveArgs[0]!.forSetup, undefined, "no space is chosen yet, so no setup record is written");
+  } finally { a.dom.window.close(); }
+});
+test("a relocated reopen continues the setup the person chose", async () => {
+  const a = await app({ installed: false, relocated: "team" });
+  try {
+    assert.equal(a.calls.filter(call => call.op === "install").length, 1);
+    assert.equal(a.calls.filter(call => call.op === "setup").length, 1);
+    await a.setup();
+    assert.equal(a.node("connection-title").textContent, "This computer is connected");
+  } finally { a.dom.window.close(); }
+});
+for (const code of ["MOVE_DESTINATION_EXISTS", "MOVE_REOPEN_FAILED"]) test(`a move that fails with ${code} offers one Open Cotal from Applications, which opens that copy once`, async () => {
+  const a = await app({ installed: true, setupCode: "TRANSIENT_LOCATION", moveFails: `${code}: native sentence` });
+  try {
+    await a.click("connect");
+    await a.setup();
+    await a.click("recover");
+    assert.equal(a.node("connection-title").textContent, refusalView(code).title, "the code's own screen, not the generic retry");
+    assert.equal(a.node("recover").hidden, false);
+    assert.equal(a.node("recover").textContent, "Open Cotal from Applications");
+    const moves = a.nativeCalls.filter(call => call === "move_to_applications").length;
+    await a.click("recover");
+    assert.equal(a.nativeCalls.filter(call => call === "open_installed_app").length, 1, "the copy in Applications is opened once");
+    assert.equal(a.nativeCalls.filter(call => call === "move_to_applications").length, moves, "nothing is copied or replaced");
+  } finally { a.dom.window.close(); }
+});
+test("Open Cotal from Applications with nothing there says so and offers Move, never Open again", async () => {
+  const a = await app({ installed: true, setupCode: "TRANSIENT_LOCATION", moveFails: "MOVE_REOPEN_FAILED: x", openFails: "MOVE_INSTALLED_MISSING: x" });
+  try {
+    await a.click("connect"); await a.setup();
+    await a.click("recover");
+    await a.click("recover");
+    assert.equal(a.node("connection-title").textContent, "Cotal isn't in Applications");
+    assert.equal(a.node("recover").textContent, "Move to Applications");
+  } finally { a.dom.window.close(); }
+  const stuck = await app({ installed: true, setupCode: "TRANSIENT_LOCATION", moveFails: "MOVE_DESTINATION_EXISTS: x", openFails: "MOVE_OPEN_FAILED: x" });
+  try {
+    await stuck.click("connect"); await stuck.setup();
+    await stuck.click("recover");
+    await stuck.click("recover");
+    assert.match(stuck.node("connection-description").textContent ?? "", /Open it from Applications in Finder\./);
+    assert.equal(stuck.node("recover").hidden, true, "no button that cannot work");
+  } finally { stuck.dom.window.close(); }
+});
+test("a reopen without setup's record (the launch offer's move, or --relocated typed by hand) waits for Connect", async () => {
+  const a = await app({ installed: false });
+  try {
+    assert.equal(a.calls.filter(call => call.op === "install").length, 0, "no service is set up by itself");
+    assert.equal(a.calls.filter(call => call.op === "setup").length, 0, "no space is connected by itself");
+  } finally { a.dom.window.close(); }
+  // A record for another space restarts the service the person chose to set up, but connects only that space.
+  const other = await app({ installed: false, relocated: "another-space" });
+  try { assert.equal(other.calls.filter(call => call.op === "setup").length, 0, "a space the person didn't choose is not connected"); }
+  finally { other.dom.window.close(); }
+});
+test("SEATS_ACTIVE retains diagnostics and retries setup", async () => {
+  const setupCode = "SEATS_ACTIVE";
   const a = await app({ installed: true, setupCode });
   try {
     await a.click("connect"); await a.setup();
@@ -822,9 +1756,8 @@ test("empty catalog, pending approval, offline and version mismatch expose recov
       if (options.count === 0) { await a.click("login"); await a.login(); }
       if (options.serviceState === "approval-pending") {
         assert.equal(a.node("connection-title").textContent, "Waiting for owner approval");
-        assert.equal(a.node("connection-icon").dataset.icon, "clock");
-        assert.equal(a.node("connection-icon").dataset.tone, "waiting");
-        assert.equal(a.node("apps-strip-wrap").hidden, true);
+        assert.ok(a.doc.querySelector('[data-testid="approval-pending"]'));
+        assert.equal(a.node("apps-panel").hidden, true);
         assert.equal(a.node("dashboard").hidden, true);
         assert.equal(a.node("recovery-panel").hidden, true);
         assert.match(a.node("connected-spaces").textContent!, /Waiting for owner approval/);
@@ -838,11 +1771,11 @@ test("empty catalog, pending approval, offline and version mismatch expose recov
   }
 });
 
-test("reduced motion removes spin and travel with an opacity-only change", () => {
+test("reduced motion turns off the loading spinner and app progress animation", () => {
   const css = readFileSync(new URL("../src/style.css", import.meta.url), "utf8");
-  assert.match(css, /prefers-reduced-motion: reduce/);
-  assert.match(css, /animation: none !important/);
-  assert.match(css, /@keyframes reduced-enter \{ from \{ opacity:/);
+  const components = readFileSync(new URL("../src/components.css", import.meta.url), "utf8");
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.icon-spinner\s*\{\s*animation: none;/);
+  assert.match(components, /@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.app-bar::before\s*\{\s*animation: none;/);
 });
 test("unknown and service-only states cannot claim launch readiness", async () => {
   for (const serviceState of ["connected", "unknown-new-state"]) {
@@ -859,4 +1792,199 @@ test("linked space missing from discovered spaces shows an unavailable notice an
     assert.equal(a.node("space-panel").hidden, false);
     assert.match(a.node("notice").textContent ?? "", /The requested space is not available to this account/);
   } finally { a.dom.window.close(); }
+});
+
+for (const idpUrl of [COTAL_CLOUD_IDP, "https://example.com/api/auth"]) {
+  test(`signed-out computer account signs back in to ${idpUrl} and restores enabled spaces`, async () => {
+    const a = await app({
+      installed: true,
+      count: 0,
+      provider: idpUrl,
+      account: { idpUrl, sub: undefined, mode: "signed-out", hostSupport: "unknown", spaces: [] },
+    });
+    try {
+      assert.equal(a.node("connection-title").textContent, "You signed out");
+      assert.equal(a.node("connection-description").textContent, "Sign in to use this computer from your spaces again.");
+      assert.equal(a.node("sign-in-again").hidden, false);
+      assert.equal(a.node("sign-in-again").textContent, "Sign in");
+      assert.equal(a.node("dashboard").hidden, true);
+      assert.equal(a.node("another-space").hidden, true);
+      assert.equal(a.node("sidebar-status-word").textContent, "Not set up");
+      assert.equal(a.node("sidebar-status-dot").dataset.tone, "waiting");
+      a.options.account = {
+        idpUrl,
+        sub: "user-1",
+        mode: "account",
+        hostSupport: "supported",
+        spaces: [{ space: "team", label: "My team", desired: true, observed: "connected" }],
+      };
+      a.connect();
+      a.options.count = 1;
+      await a.click("sign-in-again");
+      const logins = a.calls.filter(r => r.op === "login");
+      assert.equal(logins.length, 1);
+      assert.equal(logins[0]?.idp, idpUrl);
+      await a.login();
+      assert.equal(a.node("connection-title").textContent, "This computer is connected");
+      assert.equal(a.node("sidebar-status-word").textContent, "Connected");
+      assert.equal(a.node("sidebar-status-dot").dataset.tone, "ok");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("signing out while the background service was stopped by the user leaves the service stopped and clears sign-in", async () => {
+  const a = await app({
+    installed: true,
+    connected: true,
+    account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", label: "My team", desired: true, observed: "connected" }] },
+  });
+  try {
+    await a.stopByYou();
+    await a.tick();
+    assert.equal(a.node("sidebar-status-word").textContent, "Service stopped");
+    assert.equal(a.node("connection-title").textContent, "The background service is stopped");
+    await a.click("view-settings");
+    assert.equal(a.node<HTMLButtonElement>("settings-signout").disabled, false);
+    await a.click("settings-signout");
+    await a.click("account-confirm");
+    assert.equal(a.calls.some(r => r.op === "start" || r.op === "install"), false);
+    assert.equal(a.calls.some(r => r.op === "logout"), true);
+    assert.equal(a.node("sidebar-status-word").textContent, "Service stopped");
+    await a.click("view-settings");
+    assert.equal(a.node<HTMLButtonElement>("settings-signout").disabled, true);
+    await a.click("view-connection");
+    await a.click("recover");
+    assert.equal(a.node("connection-title").textContent, "You signed out");
+    assert.equal(a.node("sidebar-status-word").textContent, "Not set up");
+    assert.equal(a.node("sign-in-again").hidden, false);
+  } finally { a.dom.window.close(); }
+});
+
+test("sign-out permissions refusal offers Fix and sign out, succeeds on one press, and shows a non-looping screen if the fix fails", async () => {
+  for (const file of ["account-spaces", "meshes", "daemon", "session"] as const) {
+    const a = await app({
+      installed: true,
+      connected: true,
+      account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", label: "My team", desired: true, observed: "connected" }] },
+      logoutError: r => r.fixPermissions ? undefined : { code: "DEPENDENCY_UNAVAILABLE", message: "Cotal can't read one of its files on this computer, so it couldn't sign out.", detail: { file, fix: "permissions" } },
+    });
+    try {
+      await a.click("view-settings");
+      await a.click("settings-signout");
+      await a.click("account-confirm");
+      assert.equal(a.node("account-outcome").textContent, "Cotal can't read one of its files on this computer, so it couldn't sign out.");
+      assert.equal(a.node("account-outcome-retry").hidden, false);
+      assert.equal(a.node("account-outcome-retry").textContent, "Fix and sign out");
+      assert.equal(a.node("account-outcome-details").hidden, true);
+      await a.click("account-outcome-retry");
+      const logouts = a.calls.filter(r => r.op === "logout") as (Request & Record<string, unknown>)[];
+      assert.equal(logouts.length, 2);
+      assert.equal(logouts[1]?.fixPermissions, true);
+      assert.equal(a.node("connection-title").textContent, "You signed out");
+    } finally { a.dom.window.close(); }
+  }
+  const failFix = await app({
+    installed: true,
+    connected: true,
+    account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", label: "My team", desired: true, observed: "connected" }] },
+    logoutError: r => r.fixPermissions
+      ? { code: "DEPENDENCY_UNAVAILABLE", message: "Cotal couldn't restore access to Cotal's list of your spaces on this computer, so you're still signed in.", detail: { file: "account-spaces", fixFailed: true } }
+      : { code: "DEPENDENCY_UNAVAILABLE", message: "Cotal can't read one of its files on this computer, so it couldn't sign out.", detail: { file: "account-spaces", fix: "permissions" } },
+  });
+  try {
+    await failFix.click("view-settings");
+    await failFix.click("settings-signout");
+    await failFix.click("account-confirm");
+    await failFix.click("account-outcome-retry");
+    assert.equal(failFix.node("account-outcome").textContent, "Cotal couldn't restore access to Cotal's list of your spaces on this computer, so you're still signed in.");
+    assert.equal(failFix.node("account-outcome-retry").hidden, true);
+    assert.equal(failFix.node("account-outcome-back").hidden, false);
+    assert.equal(failFix.node("account-outcome-back").textContent, "Done");
+  } finally { failFix.dom.window.close(); }
+});
+
+test("sign-out damaged local files offer Sign out on this computer only with explicit confirmation and never move files", async () => {
+  for (const [file, expectedSummary, expectedConfirm] of [
+    ["account-spaces", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud."],
+    ["meshes", "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them.", "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud."],
+    ["daemon", "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces.", "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud."],
+    ["session", "Cotal's saved sign-in on this computer is damaged, so it can't sign you out of your account.", "This disconnects your spaces on this computer and stops any agents running in them. It does not revoke your sign-in at Cotal Cloud."],
+  ] as const) {
+    const a = await app({
+      installed: true,
+      connected: true,
+      account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", label: "My team", desired: true, observed: "connected" }] },
+      logoutError: r => r.localOnly ? undefined : { code: file === "session" ? "SCHEMA_INVALID" : "DEPENDENCY_UNAVAILABLE", message: expectedSummary, detail: { file, fix: "damaged" } },
+    });
+    try {
+      await a.click("view-settings");
+      await a.click("settings-signout");
+      await a.click("account-confirm");
+      assert.equal(a.node("account-outcome").textContent, expectedSummary);
+      assert.equal(a.node("account-outcome-retry").hidden, false);
+      assert.equal(a.node("account-outcome-retry").textContent, "Sign out on this computer only");
+      await a.click("account-outcome-retry");
+      assert.equal(a.node("account-confirmation").hidden, false);
+      assert.equal(a.node("account-confirm-copy").textContent, expectedConfirm);
+      assert.equal(a.node("account-confirm").textContent, "Sign out on this computer only");
+      await a.click("account-confirm");
+      const logouts = a.calls.filter(r => r.op === "logout") as (Request & Record<string, unknown>)[];
+      assert.equal(logouts.length, 2);
+      assert.equal(logouts[1]?.localOnly, true);
+      assert.equal(a.node("connection-title").textContent, "You signed out");
+      assert.equal(a.node("notice").textContent, "Signed out on this computer. Your provider session was not revoked.");
+    } finally { a.dom.window.close(); }
+  }
+  const unknownPairApp = await app({
+    installed: true,
+    connected: true,
+    account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", label: "My team", desired: true, observed: "connected" }] },
+    logoutError: () => ({ code: "UNSUPPORTED", message: "Cotal received an unsupported local-state recovery response, so you're still signed in.", detail: { file: "unknown-file", fix: "unknown-fix" } }),
+  });
+  try {
+    await unknownPairApp.click("view-settings");
+    await unknownPairApp.click("settings-signout");
+    await unknownPairApp.click("account-confirm");
+    assert.equal(unknownPairApp.node("account-outcome").textContent, "Cotal received an unsupported local-state recovery response, so you're still signed in.");
+    assert.equal(unknownPairApp.node("account-outcome-retry").hidden, true);
+    assert.equal(unknownPairApp.node("account-outcome-back").hidden, false);
+    assert.equal(unknownPairApp.node("account-outcome-back").textContent, "Done");
+  } finally { unknownPairApp.dom.window.close(); }
+});
+
+test("on Windows, unreadable local files never offer Fix and sign out and offer Sign out on this computer only", async () => {
+  for (const [file, expectedSummary, expectedConfirm] of [
+    ["account-spaces", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out.", "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud."],
+    ["meshes", "Cotal can't read Cotal's saved space records on this computer, so it couldn't sign out.", "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud."],
+    ["daemon", "Cotal can't read Cotal's background service folder on this computer, so it couldn't sign out.", "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud."],
+    ["session", "Cotal can't read Cotal's saved sign-in on this computer, so it couldn't sign out.", "This disconnects your spaces on this computer and stops any agents running in them. It does not revoke your sign-in at Cotal Cloud."],
+  ] as const) {
+    const a = await app({
+      platform: "win32",
+      installed: true,
+      connected: true,
+      account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "account", hostSupport: "supported", spaces: [{ space: "team", label: "My team", desired: true, observed: "connected" }] },
+      logoutError: r => r.localOnly ? undefined : { code: file === "session" ? "SCHEMA_INVALID" : "DEPENDENCY_UNAVAILABLE", message: expectedSummary, detail: { file, fix: "permissions" } },
+    });
+    try {
+      await a.click("view-settings");
+      await a.click("settings-signout");
+      await a.click("account-confirm");
+      assert.equal(a.node("account-outcome").textContent, expectedSummary);
+      assert.equal(a.node("account-outcome-retry").hidden, false);
+      assert.equal(a.node("account-outcome-retry").textContent, "Sign out on this computer only");
+      assert.ok(!a.dom.window.document.body.textContent?.includes("Fix and sign out"), "Windows never shows Fix and sign out");
+      await a.click("account-outcome-retry");
+      assert.equal(a.node("account-confirmation").hidden, false);
+      assert.equal(a.node("account-confirm-title").textContent, "Sign out on this computer only?");
+      assert.equal(a.node("account-confirm-copy").textContent, expectedConfirm);
+      assert.equal(a.node("account-confirm").textContent, "Sign out on this computer only");
+      await a.click("account-confirm");
+      const logouts = a.calls.filter(r => r.op === "logout") as (Request & Record<string, unknown>)[];
+      assert.equal(logouts.length, 2);
+      assert.equal(logouts[1]?.fixPermissions, undefined);
+      assert.equal(logouts[1]?.localOnly, true);
+      assert.equal(a.node("connection-title").textContent, "You signed out");
+    } finally { a.dom.window.close(); }
+  }
 });

@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { displayCmd } from "../lib/self-exec.js";
+import { showSpaceCommand } from "../lib/space-show-command.js";
 import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { type CompletionResult, type ParsedArgs } from "@cotal-ai/core";
@@ -34,6 +35,7 @@ import {
   retainedOpenSpace,
   soleSpaceOf,
   writeResult,
+  type Presentation,
   type Report,
   readMaintenanceJournal,
   readMaintenanceLockHolder,
@@ -77,7 +79,8 @@ import { assertEndpointUnreachable } from "../lib/endpoint-cut.js";
 import { processRecorded, stopInFlight, stopLocalProcess, UnattributableRecord, unattributableRecordSteps } from "../lib/local-process-stop.js";
 import { stopManager } from "../lib/manager-proc.js";
 import { removeDeliveryCredentials, stopDelivery } from "../lib/delivery-proc.js";
-import { controllerStackRecorded, deliveryLeaseAfterStop, nothingRunning, sameDown, stackDown, stackRootElsewhere, validateStackDownArguments } from "./stack-down.js";
+import { localDiagnostic, recordTelemetryError } from "../telemetry.js";
+import { controllerStackRecorded, downInOwningRoot, deliveryLeaseAfterStop, nothingRunning, sameDown, stackDown, stackRootElsewhere, validateStackDownArguments } from "./stack-down.js";
 import { noticeBetweenSteps } from "../lib/interrupt-notice.js";
 import { blockedDownRootRemedy, goneRootDown, goneRootStackDown, refuseInaccessibleDownRoot, validateGoneRootDownArguments } from "./stack-gone.js";
 import { readStackJournal, recordedProcessLine, recordedProcessesUnder } from "../lib/stack-journal.js";
@@ -143,11 +146,17 @@ export function validateDownArguments(args: ParsedArgs): void {
   for (const flag of ["file", "run"] as const) {
     const value = args.values[flag];
     if (typeof value === "string" && !value.trim())
-      throw new CommandFailure("refused", "USAGE_INVALID", `--${flag} is empty, so it names no ${flag === "file" ? "manifest" : "deployment run"}; nothing was stopped or written`, { remedy: `name a ${flag === "file" ? "manifest with --file <cotal.yaml>" : "deployment with --run <id>"}, or omit --${flag} to stop the folder's stack` });
+      throw new CommandFailure("refused", "USAGE_INVALID", `--${flag} is empty, so it names no ${flag === "file" ? "manifest" : "deployment run"}; nothing was stopped or written`, {
+        remedy: `name a ${flag === "file" ? "manifest with --file <cotal.yaml>" : "deployment with --run <id>"}${args.values["dry-run"] === true ? "; keep --dry-run to preview it" : ""}`,
+      });
   }
   if (args.positionals.length) {
     for (const name of args.positionals) localRecordName(name);
-    if (args.values["with-agents"] !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "named down does not accept --with-agents; no flag was dropped", { remedy: "use `cotal service stop <manager-name> --instance <full-id> --with-agents` for the exact owned manager and its native impact review" });
+    if (args.values["with-agents"] !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "named down does not accept --with-agents; no flag was dropped", {
+      remedy: args.values["dry-run"] === true
+        ? "preview one owned manager at a time: replace `down` with `service stop` in the original command, keeping --dry-run, --with-agents and the same selection and output options"
+        : "use `cotal service stop <manager-name> --instance <full-id> --with-agents` for the exact owned manager and its native impact review",
+    });
     if (args.values.instance !== undefined && args.positionals.length !== 1) throw new CommandFailure("refused", "USAGE_INVALID", "--instance qualifies one service name, never a multi-service set");
     const allowed = new Set(["space", "instance", "yes", "dry-run", "json", "plain"]);
     if (Object.keys(args.values).some((name) => !allowed.has(name))) throw new CommandFailure("refused", "USAGE_INVALID", "named down accepts only space, instance, confirmation, preview and presentation flags; no whole-stack or manifest option was ignored");
@@ -169,6 +178,10 @@ export function validateDownArguments(args: ParsedArgs): void {
     if (args.values["with-agents"]) throw new CommandFailure("refused", "USAGE_INVALID", "--preserve-state cannot be combined with --with-agents");
     if (args.values.file || args.values.run || args.values["dry-run"] || args.values.space)
       throw new CommandFailure("refused", "USAGE_INVALID", "--preserve-state is bare-whole-stack only and cannot be combined with components, --space, --file, --run, or --dry-run");
+  } else {
+    if (args.values["store-dir"] !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "--store-dir is only valid with down --preserve-state");
+    const stores = args.values["session-store"];
+    if (Array.isArray(stores) && stores.length) throw new CommandFailure("refused", "USAGE_INVALID", "--session-store is only valid with down --preserve-state");
   }
   if (typeof args.values.file === "string" && args.values.run === undefined && recordedStackPreview()) {
     if (args.values["dry-run"] === true) {
@@ -226,7 +239,7 @@ function refuseStackElsewhere(values: ParsedArgs["values"]): void {
   } catch { return; }
   if (root === undefined || space === undefined) return;
   refuseInaccessibleDownRoot(root, space);
-  throw new CommandFailure("refused", "TARGET_NOT_FOUND", `${values.space === undefined ? `the selected space "${space}" is` : `--space ${space} names`} a stack rooted at ${root}, and \`cotal down\` stops only the stack of the folder it runs in; this folder has none, so nothing was stopped`, { target: { root: here, space, stackRoot: root }, remedy: blockedDownRootRemedy(root, sameDown(values)) ?? `run \`${sameDown(values)}\` from ${root}` });
+  throw localDiagnostic(new CommandFailure("refused", "TARGET_NOT_FOUND", `${values.space === undefined ? `the selected space "${space}" is` : `--space ${space} names`} a stack rooted at ${root}, and \`cotal down\` stops only the stack of the folder it runs in; this folder has none, so nothing was stopped`, { target: { root: here, space, stackRoot: root }, remedy: downInOwningRoot(root, values) }));
 }
 
 /** The one route that stops the stack `up` starts from the machine home. */
@@ -248,7 +261,7 @@ function previewWholeStack(args: ParsedArgs): void {
   let otherBrokerRegistrations: Array<{ space: string; root: string; origin: string }>;
   // A root with no control directory, or with no stack registered at it, holds no stack. That is a
   // plain miss, not records that could not be read.
-  const noStack = () => noStackHere(target, "preview");
+  const noStack = () => noStackHere(target, "preview", presentationOf(args.values));
   try {
     try { lstatSync(join(root, ".cotal")); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") throw noStack(); throw error; }
@@ -312,6 +325,7 @@ function previewWholeStack(args: ParsedArgs): void {
       ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: "cotal down --preserve-state", description: "Stop the machine-home stack and keep its state for the next `cotal up`" }] }] }]
       : [{ title: "Next", blocks: [{ kind: "lines" as const, lines: ["No process of the machine-home stack is running, so there is nothing to stop."] }] }]),
   ] }));
+  recordTelemetryError("the legacy shutdown preview inspected local records only; no stop was attempted");
 }
 
 /** Read the manifest before previewing a recorded stack without an additive ledger. */
@@ -383,16 +397,18 @@ function stoppedLegacyStack(values: ParsedArgs["values"]): { root: string; space
   return { root, ...(space === undefined ? {} : { space }), started, retired };
 }
 
-/** The refusal for a folder with no stack. Its next step is the folder that holds one, or, when this
- *  machine has started or registered no stack at all, starting one, as `cotal status` says. A
- *  registry this cannot read may hold one. */
-function noStackHere(target: { root: string; space?: string }, action: "stop" | "preview"): CommandFailure {
+/** Explain a missing local stack without assuming an unreadable registry is empty. */
+function noStackHere(target: { root: string; space?: string }, action: "stop" | "preview", presentation: Presentation = "rich"): CommandFailure {
   const records = recordsElsewhere(target.root, action);
   if (records) return records;
   let elsewhere: boolean;
   try { elsewhere = loadMeshes().some((mesh) => mesh.origin !== "manual" && mesh.origin !== "catalog"); } catch { elsewhere = true; }
-  if (!elsewhere) return new CommandFailure("refused", "TARGET_NOT_FOUND", `there is no stack at this folder's root, and this machine has no stack started or registered, so there is nothing to ${action}`, { target, remedy: `run \`${displayCmd()} up\` in a project` });
-  return new CommandFailure("refused", "TARGET_NOT_FOUND", `there is no stack at this folder's root, so there is nothing to ${action}`, { target, remedy: `run \`${displayCmd()} down${action === "preview" ? " --dry-run" : ""}\` from the folder where \`${displayCmd()} up\` started the stack` });
+  if (!elsewhere) return new CommandFailure("refused", "TARGET_NOT_FOUND", `there is no stack at this folder's root, and this machine has no stack started or registered, so there is nothing to ${action}`, {
+    target, remedy: action === "preview" && target.space !== undefined
+      ? `check the requested space with ${showSpaceCommand(target.space, presentation)}`
+      : `run \`${displayCmd()} up\` in a project`,
+  });
+  return new CommandFailure("refused", "TARGET_NOT_FOUND", `there is no stack at this folder's root, so there is nothing to ${action}`, { target, remedy: `repeat your original command from the folder where \`${displayCmd()} up\` started the stack, keeping the same options` });
 }
 
 /** Why bare down found no stack of its own at this root, with the one step that moves it on. */
@@ -566,18 +582,17 @@ function refuseSpaceElsewhere(root: string, space: string, values: ParsedArgs["v
     connection = mesh?.origin === "manual" || mesh?.origin === "catalog";
   } catch { return; }
   if (at === undefined || at === root || existsSync(at) && canonicalRoot(at) === canonicalRoot(root)) return;
-  if (connection) throw new CommandFailure("refused", "TARGET_NOT_FOUND", `the connection to space "${space}" is registered at ${at}; its registration does not identify the folder that started the stack`, {
-    target: { root, space, registeredRoot: at },
-    remedy: `run ${codeSpan(sameDown(values))} in the project that started the stack`,
-  });
+  if (connection) throw localDiagnostic(new CommandFailure("refused", "TARGET_NOT_FOUND", `the connection to space "${space}" is registered at ${at}; its registration does not identify the folder that started the stack`, {
+    target: { root, space, registeredRoot: at }, remedy: downInOwningRoot(undefined, values),
+  }));
   refuseInaccessibleDownRoot(at, space);
   let controller = false;
   try { controller = readStackJournal(at)?.journal.space === space; } catch { /* named with the legacy stop */ }
-  const stop = values["dry-run"] ? "cotal down --dry-run" : controller ? "cotal down --yes" : "cotal down";
-  throw new CommandFailure("refused", "TARGET_NOT_FOUND", `the stack of space "${space}" is recorded at ${at}, not at this folder's root, and \`cotal down\` stops only the stack recorded where it runs`, {
+  const stop = controller ? "cotal down --yes" : "cotal down";
+  throw localDiagnostic(new CommandFailure("refused", "TARGET_NOT_FOUND", `the stack of space "${space}" is recorded at ${at}, not at this folder's root, and \`cotal down\` stops only the stack recorded where it runs`, {
     target: { root, space, spaceRoot: at },
-    remedy: blockedDownRootRemedy(at, stop) ?? `run \`${stop}\` in ${at}; to stop one saved service, run \`cotal service stop <service-name> --space ${space}\``,
-  });
+    remedy: values["dry-run"] ? downInOwningRoot(at, values) : blockedDownRootRemedy(at, stop) ?? `run \`${stop}\` in ${at}; to stop one saved service, run \`cotal service stop <service-name> --space ${space}\``,
+  }));
 }
 
 /** `cotal down`. It owns stdout's errors for its whole run, so a reader that goes away, as with
@@ -653,8 +668,6 @@ async function downCommand(args: ParsedArgs): Promise<void> {
     await preserveStateDown(values["store-dir"], assertSessionStores(values["session-store"] ?? []));
     return;
   }
-  if (values["store-dir"]) throw new CommandFailure("refused", "USAGE_INVALID", "--store-dir is only valid with down --preserve-state");
-  if (values["session-store"]?.length) throw new CommandFailure("refused", "USAGE_INVALID", "--session-store is only valid with down --preserve-state");
   if ((values.file || values.run) && values.space) {
     throw new CommandFailure("refused", "USAGE_INVALID", "component names and --space cannot be combined with --file or --run");
   }

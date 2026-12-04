@@ -26,10 +26,12 @@ pub struct UpdateView {
     pub total: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub move_required: Option<bool>,
 }
 impl UpdateView {
     pub fn disabled() -> Self {
-        Self { phase: "unconfigured", version: None, checked_at: None, downloaded: None, total: None,
+        Self { phase: "unconfigured", version: None, checked_at: None, downloaded: None, total: None, move_required: None,
             reason: Some(if cfg!(target_os = "linux") { "This Linux build cannot update itself because installing a deb or rpm requires administrator rights. Use the matching package installer." } else { "This build cannot update itself. Use the installer to update Cotal." }.into()) }
     }
 }
@@ -72,15 +74,21 @@ mod disabled_tests {
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 mod configured {
     use super::UpdateView;
+    use crate::update_check_time::{cached_success, last_success};
     use crate::{app::RequestSlots, app_activity::Activity, DesktopRequest};
     use std::{fs, io::{Read, Write}, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
     use serde::{Deserialize, Serialize};
     use tauri::{AppHandle, Emitter, Manager};
-    use tauri_plugin_updater::{Update, UpdaterExt};
+    use tauri_plugin_updater::{Error, Update, UpdaterBuilder, UpdaterExt};
     use tokio::sync::Mutex as AsyncMutex;
 
     use super::ENDPOINT;
-    const DAY: u64 = 86_400_000;
+    const DOWNLOAD_STALL_LIMIT: Duration = Duration::from_secs(30);
+
+    fn updater_builder(app: &AppHandle) -> Result<UpdaterBuilder, Error> {
+        Ok(app.updater_builder().endpoints(vec![ENDPOINT.parse()?])?
+            .configure_client(|client| client.connect_timeout(DOWNLOAD_STALL_LIMIT).read_timeout(DOWNLOAD_STALL_LIMIT)))
+    }
     struct Pending { view: UpdateView, update: Option<Update>, bytes: Option<Vec<u8>> }
     pub struct Updates { gate: AsyncMutex<()>, pending: Mutex<Pending>, receipt: Mutex<Option<Result<Receipt, String>>> }
     impl Default for Updates {
@@ -105,9 +113,8 @@ mod configured {
         file.take(262_145).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
         if bytes.len() > 262_144 { return Err("Desktop update cache is too large.".into()); }
         let cache: Cache = serde_json::from_slice(&bytes).map_err(|_| "Desktop update cache is invalid.")?;
-        if cache.v != 1 || cache.checked_at > now() { return Err("Desktop update cache is unsupported.".into()); }
-        let updater = app.updater_builder().endpoints(vec![ENDPOINT.parse().map_err(|_| "Invalid compiled updater endpoint.")?])
-            .map_err(|error| error.to_string())?.build().map_err(|error| error.to_string())?;
+        if !matches!(cache.v, 1 | 2) || cache.checked_at > now() { return Err("Desktop update cache is unsupported.".into()); }
+        let updater = updater_builder(app).and_then(|builder| builder.build()).map_err(|error| error.to_string())?;
         let restored = cache.release.map(|release| updater.restore_update(release)).transpose().map_err(|error| error.to_string())?.flatten();
         with_pending(&state, |pending| {
             pending.view.phase = match cache.phase.as_str() {
@@ -119,7 +126,7 @@ mod configured {
             };
             pending.view.reason = cache.reason;
             pending.view.version = restored.as_ref().map(|update| update.version.clone());
-            pending.view.checked_at = Some(cache.checked_at);
+            pending.view.checked_at = cached_success(cache.v, &cache.phase, cache.checked_at);
             pending.update = restored;
         })?;
         Ok(state)
@@ -137,7 +144,16 @@ mod configured {
                 state
             }
         };
-        let saved = match receipt_path(app).and_then(|path| crate::update_receipt::take_session(&path)) {
+        // The executable cannot change location during this process. This is
+        // independent of a dismissed move offer and never grants admission. It is the updater's own
+        // location rule, so the gate in updater_location and this mark always agree.
+        if matches!(crate::native_presence::update_needs_move(app), Ok(true)) {
+            if let Ok(mut pending) = state.pending.lock() { pending.view.move_required = Some(true); }
+        }
+        // A window opened while setup still runs must not read the update result: setup has not written it
+        // yet, so it would be recorded as failed. The receipt stays for the app setup opens when it ends.
+        let saved = if crate::setup_state::running() { Ok(None) } else { receipt_path(app).and_then(|path| crate::update_receipt::take_session(&path)) };
+        let saved = match saved {
             Ok(Some(receipt)) => {
                 #[cfg(target_os = "windows")]
                 let receipt = {
@@ -152,7 +168,6 @@ mod configured {
                             if receipt.phase == "installed" {
                                 pending.view.phase = "current";
                                 pending.view.version = None;
-                                pending.view.checked_at = Some(now());
                                 pending.update = None;
                                 pending.bytes = None;
                             }
@@ -176,7 +191,7 @@ mod configured {
         state
     }
     fn save(app: &AppHandle, state: &Updates) -> Result<(), String> {
-        let cache = with_pending(state, |pending| Cache { v: 1, checked_at: pending.view.checked_at.unwrap_or(0), phase: pending.view.phase.into(), reason: pending.view.reason.clone(), release: pending.update.as_ref().map(|update| update.raw_json.clone()) })?;
+        let cache = with_pending(state, |pending| Cache { v: 2, checked_at: pending.view.checked_at.unwrap_or(0), phase: pending.view.phase.into(), reason: pending.view.reason.clone(), release: pending.update.as_ref().map(|update| update.raw_json.clone()) })?;
         let path = app.path().app_config_dir().map_err(|error| error.to_string())?.join("desktop-update.json");
         fs::create_dir_all(path.parent().ok_or("Desktop update cache directory is unavailable.")?).map_err(|error| error.to_string())?;
         let temporary = path.with_extension(format!("{}.{}.new", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos()));
@@ -201,21 +216,16 @@ mod configured {
         Ok(view)
     }
 
-    pub async fn check(app: AppHandle, state: &Updates, manual: bool) -> Result<UpdateView, String> {
+    pub async fn check(app: AppHandle, state: &Updates) -> Result<UpdateView, String> {
         let _guard = state.gate.try_lock().map_err(|_| "A desktop update check or download is already running.")?;
-        let previous = with_pending(&state, |pending| pending.view.clone())?;
-        if !manual && previous.checked_at.is_some_and(|checked| now().saturating_sub(checked) < DAY) { return Ok(previous); }
         with_pending(&state, |pending| { pending.view.phase = "checking"; pending.view.reason = None; })?;
         publish(&app, &state)?;
-        let result = match app.updater_builder().endpoints(vec![ENDPOINT.parse().map_err(|_| "Invalid compiled updater endpoint.")?]) {
-            Ok(builder) => match builder.timeout(Duration::from_secs(30)).build() {
-                Ok(updater) => updater.check().await,
-                Err(error) => Err(error),
-            },
+        let result = match updater_builder(&app).and_then(|builder| builder.timeout(Duration::from_secs(30)).build()) {
+            Ok(updater) => updater.check().await,
             Err(error) => Err(error),
         };
         with_pending(&state, |pending| {
-            pending.view.checked_at = Some(now());
+            pending.view.checked_at = last_success(pending.view.checked_at, result.is_ok().then(now));
             match result {
                 Ok(Some(update)) => {
                     let same = pending.update.as_ref().is_some_and(|held| held.version == update.version && held.signature == update.signature && held.download_url == update.download_url);
@@ -254,7 +264,8 @@ mod configured {
         let mut update = with_pending(&state, |pending| {
             pending.update.clone().ok_or_else(|| "No manifest-verified desktop update is available.".to_string())
         })??;
-        update.timeout = Some(Duration::from_secs(120));
+        // The manifest has a total deadline; the archive uses only the client's connect/read limits.
+        update.timeout = None;
         with_pending(&state, |pending| { pending.view.phase = "downloading"; pending.view.downloaded = Some(0); pending.view.total = None; pending.view.reason = None; pending.bytes = None; })?;
         publish(&app, &state)?;
         let result = update.download(|chunk, total| {
@@ -266,12 +277,26 @@ mod configured {
         }, || {}).await;
         with_pending(&state, |pending| match result {
             Ok(bytes) => { pending.bytes = Some(bytes); pending.view.phase = "ready"; pending.view.reason = None; }
-            Err(error) => { pending.view.phase = "failed"; pending.view.reason = Some(error.to_string()); }
+            Err(error) => {
+                eprintln!("Desktop update download failed: {error}");
+                pending.view.phase = "download-failed";
+                pending.view.reason = Some(match error {
+                    Error::Reqwest(_) | Error::Network(_) => "The download was interrupted.",
+                    _ => "The downloaded update could not be verified.",
+                }.into());
+            }
         })?;
         publish(&app, &state)
     }
 
     pub use crate::update_receipt::Receipt;
+
+    pub async fn download_only(app: &AppHandle, state: &Updates) -> Result<UpdateView, String> {
+        let _gate = state.gate.try_lock().map_err(|_| "A desktop update check or download is already running.")?;
+        crate::native_presence::updater_location(app)?;
+        if with_pending(state, |pending| pending.bytes.is_some())? { return publish(app, state); }
+        download(app, state).await
+    }
 
     fn receipt_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
         Ok(app.path().app_config_dir().map_err(|error| error.to_string())?.join("desktop-apply.json"))
@@ -314,6 +339,9 @@ mod configured {
         let saved = state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")?;
         let version = app.package_info().version.to_string();
         match saved.as_ref() {
+            // Setup stopped partway: the background service stays off until the update finishes, so the
+            // window always opens to say so and offer the fix, even after an automatic update.
+            Some(Ok(receipt)) if receipt.phase == "failed" && crate::update_receipt::stopped_partway(receipt) => Ok(Some(true)),
             Some(Ok(receipt)) if receipt.relaunch_pending && (receipt.target == version || (cfg!(target_os = "windows") && receipt.phase == "failed" && receipt.from == version)) => Ok(Some(receipt.reopen)),
             _ => Ok(None),
         }
@@ -324,7 +352,7 @@ mod configured {
 
     async fn automatic(app: &AppHandle) -> Result<bool, String> {
         let slots = app.state::<RequestSlots>();
-        let frame = crate::app::run_request(app, &slots, DesktopRequest::UpdatePolicy { auto: None }, None).await?;
+        let frame = crate::app::run_request(app, &slots, DesktopRequest::UpdatePolicy { auto: None, notify: None }, None).await?;
         if frame["ok"].as_bool() != Some(true) { return Err("The automatic update preference could not be read.".into()); }
         frame["result"]["auto"].as_bool().ok_or_else(|| "The automatic update preference is unavailable.".into())
     }
@@ -381,15 +409,15 @@ mod configured {
         let _gate = match state.gate.try_lock() {
             Ok(guard) => guard,
             Err(_) if !explicit => return with_pending(state, |pending| pending.view.clone()),
-            Err(_) => return waiting(&app, state, "A desktop update check or download is running. Try Restart to update when it finishes."),
+            Err(_) => return waiting(&app, state, "A desktop update check or download is already running."),
         };
         if !with_pending(state, |pending| pending.update.is_some())? { return with_pending(state, |pending| pending.view.clone()); }
         if !explicit && windows(&app, false).await? { return with_pending(state, |pending| pending.view.clone()); }
         if let Err(reason) = crate::native_presence::updater_location(&app) { return waiting(&app, state, &reason); }
         if !explicit && !unprivileged_replacement(&app)? {
-            return waiting(&app, state, "This app needs administrator permission to update. Use Restart to update or the installer.");
+            return waiting(&app, state, "This app needs administrator permission to update. Update from Settings or use the installer.");
         }
-        if !automatic(&app).await? { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
+        if !explicit && !automatic(&app).await? { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
         #[cfg(target_os = "windows")]
         if !explicit {
             if let Some(reason) = windows_active_agents(&app).await? {
@@ -419,9 +447,11 @@ mod configured {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             if !explicit && windows(&app, false).await? { return publish(&app, state); }
-            let enabled = tokio::time::timeout(Duration::from_secs(5), automatic(&app)).await
-                .map_err(|_| "The automatic update preference did not answer within five seconds. No app files were changed.".to_string())??;
-            if !enabled { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
+            if !explicit {
+                let enabled = tokio::time::timeout(Duration::from_secs(5), automatic(&app)).await
+                    .map_err(|_| "The automatic update preference did not answer within five seconds. No app files were changed.".to_string())??;
+                if !enabled { return waiting(&app, state, "Automatic updates are off. No app files were changed."); }
+            }
             #[cfg(target_os = "windows")]
             if !explicit {
                 let reason = tokio::time::timeout(Duration::from_secs(5), windows_active_agents(&app)).await
@@ -486,13 +516,15 @@ pub use configured::{load, reopen};
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 #[tauri::command]
 pub async fn app_update_check(app: tauri::AppHandle, state: tauri::State<'_, configured::Updates>, manual: bool) -> Result<UpdateView, String> {
-    configured::check(app, &state, manual).await
+    // The renderer schedules automatic requests. Both request kinds check the manifest here.
+    let _ = manual;
+    configured::check(app, &state).await
 }
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 #[tauri::command]
 pub async fn app_update_download(app: tauri::AppHandle, state: tauri::State<'_, configured::Updates>) -> Result<UpdateView, String> {
-    configured::apply(app, &state, false).await
+    configured::download_only(&app, &state).await
 }
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]

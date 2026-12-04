@@ -1,13 +1,18 @@
 import strictAssert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import dns from "node:dns";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
+import { createServer as createTcpServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { killAndAwaitExit } from "@cotal-ai/smoke-kit";
-import { claimUpdateClosureAccess, clearUpdateRecovery, readUpdateRecovery, SEEDED_EXTENSIONS, updateClosureOwner, writeUpdateRecovery } from "@cotal-ai/workspace";
+import { freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
+import { claimUpdateClosureAccess, clearUpdateRecovery, readUpdateRecovery, recordMesh, removeMesh, SEEDED_EXTENSIONS, updateClosureOwner, writeUpdateRecovery } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
+import { brokerUnavailable } from "../daemon/broker-reachability.js";
 import { managerViaDaemon, queryDaemon } from "../daemon/client.js";
 import { daemonPaths, EndpointRefusal } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
@@ -49,6 +54,114 @@ function scripted(steps: (Reply | Error)[]) {
   ]);
   await waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 20_000 });
   assert.equal(run.calls(), 6, "the wait continued through two status refusals, an endpoint gap, the old generation and a starting Manager");
+}
+
+// A confirmed broker outage settles only the affected space, not another Manager that is starting.
+{
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  recordMesh({ space: "alpha", server, root, ts: new Date().toISOString(), origin: "manual", mode: "open" });
+  const withManagers = (state: "restarting" | "answering"): Reply => ({
+    ok: true, v: 1, id: null,
+    result: { state: "ready", protocol: 1, version: "2.0.0", pid: 1, startedAt: new Date().toISOString(), uptimeMs: 0,
+      managers: [
+        { space: "alpha", state: "restarting", pid: 2, restarts: 1, connection: { state: "offline", reason: "broker lookup failed" } },
+        { space: "beta", state, pid: 3, restarts: 1 },
+      ] },
+  });
+  const run = scripted([withManagers("restarting"), withManagers("answering")]);
+  await waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 5_000 });
+  assert.equal(run.calls(), 2, "the unrelated startup must still settle");
+  removeMesh("alpha");
+  await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 4000 }), /hosted Manager alpha: restarting/, "missing registration cannot confirm an outage");
+}
+
+// Probe only a registered endpoint. HTTP refusals and redirects, TLS errors, and a connected
+// socket that never answers are all evidence against calling the broker offline.
+{
+  const requests: { url?: string; auth?: string }[] = [];
+  const edge = createServer((req, res) => {
+    requests.push({ url: req.url, auth: req.headers.authorization });
+    if (req.url === "/hang") return;
+    if (req.url === "/redirect") res.writeHead(302, { location: "/never-follow" }).end();
+    else res.writeHead(403).end();
+  });
+  await new Promise<void>(resolve => edge.listen(0, "127.0.0.1", resolve));
+  const port = (edge.address() as AddressInfo).port;
+  const refused = `ws://127.0.0.1:${await freePort()}`;
+  const probe = (server: string) => brokerUnavailable(server, false);
+  try {
+    const [closed, unsupported, forbidden, redirect, tls, stalled, list] = await Promise.all([
+      probe(refused), probe(`ftp://127.0.0.1:${port}`),
+      probe(`ws://fake:secret@127.0.0.1:${port}/refuse?token=secret#fragment`),
+      probe(`ws://127.0.0.1:${port}/redirect`), probe(`wss://127.0.0.1:${port}`),
+      probe(`ws://127.0.0.1:${port}/hang`), probe(`${refused},ws://127.0.0.1:${port}/list`),
+    ]);
+    assert.deepEqual([closed, unsupported, forbidden, redirect, tls, stalled, list], [true, false, false, false, false, false, false]);
+    assert.equal(await probe(`${refused},nats://127.0.0.1:${await freePort()}`), true, "every broker in the list is down");
+    assert.ok(requests.some(request => request.url === "/refuse" && request.auth === undefined));
+    assert.ok(!requests.some(request => request.url === "/never-follow"));
+    const originalLookup = dns.lookup;
+    dns.lookup = ((host: string, options: unknown, callback: (...args: unknown[]) => void) => {
+      if (host === "missing.invalid") queueMicrotask(() => callback(Object.assign(new Error("fixture lookup failed"), { code: "ENOTFOUND" })));
+    }) as typeof dns.lookup;
+    syncBuiltinESMExports();
+    try {
+      assert.deepEqual(await Promise.all([probe("nats://missing.invalid"), probe("nats://stall.invalid")]), [true, true]);
+    } finally { dns.lookup = originalLookup; syncBuiltinESMExports(); }
+    for (const variable of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
+      const saved = process.env[variable];
+      process.env[variable] = `http://fake:secret@127.0.0.1:${port}`;
+      try { assert.equal(await probe(refused), false, `${variable} makes a direct refusal indeterminate`); }
+      finally { if (saved === undefined) delete process.env[variable]; else process.env[variable] = saved; }
+    }
+  } finally { edge.closeAllConnections(); await new Promise<void>(resolve => edge.close(() => resolve())); }
+}
+
+// NATS can greet a plain socket or require a TLS ClientHello before sending any bytes.
+{
+  const sockets = new Set<Socket>();
+  let clientHello = false;
+  const hold = (socket: Socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.on("error", () => socket.destroy());
+  };
+  const plain = createTcpServer(socket => {
+    hold(socket);
+    socket.write('INFO {"server_id":"fixture"}\r\n');
+  });
+  const tlsFirst = createTcpServer(socket => {
+    hold(socket);
+    socket.once("data", bytes => {
+      clientHello ||= bytes[0] === 0x16; // TLS handshake record
+      socket.end();
+    });
+  });
+  const servers = [plain, tlsFirst];
+  try {
+    await Promise.all(servers.map(server => new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))));
+    const [plainPort, tlsPort] = servers.map(server => (server.address() as AddressInfo).port);
+    const [plainDown, tlsDown] = await Promise.all([
+      brokerUnavailable(`nats://127.0.0.1:${plainPort}`, false),
+      brokerUnavailable(`tls://127.0.0.1:${tlsPort}`, false),
+    ]);
+    assert.equal(plainDown, false, "a NATS INFO greeting rules out an outage");
+    assert.equal(tlsDown, false, "the TLS-first endpoint accepted the connection");
+    assert.ok(clientHello, "a tls: endpoint is probed with a TLS handshake, not just a passive TCP read");
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
+  }
+}
+
+// An old daemon's outage and a new Manager that starts and then crashes do not settle continuity.
+{
+  const old = status("1.0.0", "restarting");
+  assert.ok(old.ok);
+  Object.assign(old.result.managers![0], { connection: { state: "offline", reason: "broker lookup failed" } });
+  const run = scripted([old, status("2.0.0", "starting"), status("2.0.0", "restarting")]);
+  await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 1200 }), /hosted Manager alpha: restarting/);
+  assert.ok(run.calls() >= 3);
 }
 
 // A refusal that never clears ends at the bound and names the daemon's own reason.
@@ -298,7 +411,7 @@ for (const self of [true, false]) {
   const paths = { state, lock: join(state, "lock"), socket: join(state, "socket") };
   assert.equal(preflightInstalledDaemon({ state }), false);
   writeFileSync(unitReceiptFile(paths), "not json");
-  assert.throws(() => preflightInstalledDaemon(paths), /no installed unit recorded/);
+  assert.throws(() => preflightInstalledDaemon(paths), /couldn't read its background service record/);
   if (process.platform === "linux") {
     const native = join(root, "native"), config = join(root, "config"), directory = join(config, "systemd", "user");
     mkdirSync(native, { mode: 0o700 });

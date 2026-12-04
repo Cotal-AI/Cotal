@@ -211,7 +211,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     }
     check("setup installs the Cotal plugin through Codex's own plugin commands", /^cotal@cotal-mesh \d/.test(installed));
-    check("refresh replaces the installed plugin when its launcher digest changes", /^cotal@cotal-mesh \d/.test(refreshed) && refreshed.split(";")[0] !== installed);
+    check("refresh replaces the installed plugin when its launcher digest changes", /^cotal@cotal-mesh \d/.test(refreshed) && refreshed.split(";")[0] !== installed.split(" using Codex from ")[0]);
     // The fixture model, and the person's standing approval of this plugin's tool calls.
     writeFileSync(join(codexHome, "config.toml"), `model = "gpt-6.2-sol"
 model_provider = "fixture"

@@ -36,8 +36,10 @@ import { recordedStackRemedy, type RecordedStackRemedy } from "../lib/recorded-s
 import { askManager } from "@cotal-ai/workspace/control";
 import { cliControl } from "../lib/control.js";
 import { managerPin } from "../lib/manager-choice.js";
-import { localUpdateManagers, recordedUpdateManagers, skipUpdateStack, type UpdateManager } from "../lib/update-managers.js";
+import { isMappedInstallManager, localUpdateManagers, recordedUpdateManagers, skipUpdateStack, type UpdateManager } from "../lib/update-managers.js";
 import { assertRecordIdentity, brokerAddressKey, brokerUrlKey } from "@cotal-ai/workspace";
+import { registryFailure } from "../lib/registry-errors.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { message } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
@@ -60,6 +62,12 @@ function isNoMeshRefusal(e: unknown): boolean {
 export async function isStoppedLocalMesh(target: MeshTarget): Promise<boolean> {
   const registered = localMeshesForRoot(target.root).some((m) => m.space === target.space && m.server === target.server);
   if (!registered && target.source !== "local-space") return false;
+  if (process.platform === "win32") {
+    // A broker not proven stopped cannot use this shortcut. Read Manager custody normally;
+    // ordinary Windows users cannot inspect every other account's process command lines.
+    const brokerStopped = await assertEndpointUnreachable(target.server).then(() => true, () => false);
+    return brokerStopped && !supervisorMayServe(target.space);
+  }
   if (supervisorMayServe(target.space)) return false;
   return assertEndpointUnreachable(target.server).then(() => true, () => false);
 }
@@ -132,6 +140,14 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
   } catch (e) {
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for agents to stop");
     rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));
+    if (isMeshRegistryError(e)) {
+      const { outcome, code } = registryFailure(e);
+      recordTelemetryFailure(outcome, code, "the mesh registry could not be read during the Manager continuity check");
+    } else if (isConnectRefusal(e)) {
+      recordTelemetryFailure("refused", e.code, "the Manager continuity check could not access its target");
+    } else if (isCommandFailure(e)) {
+      recordTelemetryFailure(e.outcome, e.code, "the Manager continuity check stopped the update");
+    }
     return false;
   }
 
@@ -210,6 +226,16 @@ export async function reportRunningManagers(
   }
 }
 
+// The update's original flags object is shared by admission and reporting, not by other invocations.
+const unreadMapped = new WeakMap<Record<string, unknown>, Map<number, string>>();
+
+/** Internal update handoff: don't suggest a restart or prune connectors after an incomplete read. */
+export function hasUnreadMappedUpdateManager(flags: Record<string, unknown>, manager?: UpdateManager): boolean {
+  const unread = unreadMapped.get(flags);
+  if (!unread) return false;
+  return manager ? manager.process !== undefined && unread.get(manager.pid) === manager.process.token : unread.size > 0;
+}
+
 /** Read one known local Manager without requiring another home's credentials. */
 export async function readUpdateManagerContinuity(
   manager: UpdateManager,
@@ -227,14 +253,26 @@ export async function readUpdateManagerContinuity(
     pin();
     return "none";
   }
+  const token = manager.process?.token;
+  const optionalMappedRead = isMappedInstallManager(manager) && token !== undefined && flags.on === undefined;
+  if (optionalMappedRead && hasUnreadMappedUpdateManager(flags, manager)) return "none";
+  const selected = { ...flags, space: manager.space, server: manager.server, on: manager.instanceId };
   try {
-    const verdict = await readOne({ ...flags, space: manager.space, server: manager.server, on: manager.instanceId });
+    const verdict = optionalMappedRead && readOne === readManagerContinuity
+      ? await readManagerContinuity(selected, { readOnly: true, retainGraph: true }) : await readOne(selected);
     pin();
-    return verdict;
+    return optionalMappedRead ? "none" : verdict;
   } catch (error) {
     pin();
+    if (optionalMappedRead) {
+      let unread = unreadMapped.get(flags);
+      if (!unread) unreadMapped.set(flags, unread = new Map());
+      unread.set(manager.pid, token);
+      console.log(`Check the connection to Manager ${manager.instanceId} because update could not read its custody and is keeping its loaded connectors.`);
+      return "none";
+    }
     const cause = isConnectRefusal(error) ? error.cause as { code?: unknown } | undefined : undefined;
-    if (!options.retainGraph || !manager.process || typeof flags.creds === "string" || !isConnectRefusal(error) || error.code !== "AUTH_REQUIRED" ||
+    if (!options.retainGraph || !manager.process || !isConnectRefusal(error) || error.code !== "AUTH_REQUIRED" ||
         (error.native?.code !== "CREDENTIALS_MISSING" && cause?.code !== "signed-out")) throw error;
     console.log(`Manager ${manager.instanceId} in space ${JSON.stringify(manager.space)} at ${JSON.stringify(manager.root)} keeps running the version it loaded until it is restarted from its own home; this home has no credentials for its space.`);
     return "none";

@@ -175,3 +175,4 @@ export function completeRemoteRetainedAgentValidation(
     authority,
   };
 }
+export const LOCAL_RETAINED_EXPIRY_PATH = "/managed-lifecycle/retained-expiry";

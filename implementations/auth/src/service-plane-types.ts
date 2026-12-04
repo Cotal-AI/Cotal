@@ -20,6 +20,8 @@ export interface AuthAuthorityPlane extends CalloutAuthority {
   deregisterEndpoint: (request: unknown, granter: EndpointDeregisterGranter) => Promise<import("@cotal-ai/core").RemoteEndpointDeregisterResult>;
   recordToolResultConsent: ToolResultConsentRecorder;
   mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<string>;
+  /** The current root credential expiry for one incarnation, or absent when no root row exists. Reads only. */
+  readRetainedRootExpiresAt: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<number | undefined>;
   /** Admit one user-mode chat session for an owner the route derived from a verified IdP proof
    *  (the chat-only minting authority, SPEC 13.1). Same-holder retries converge on one session. */
   openChatSession: (args: ChatAdmissionRequest) => Promise<ChatSessionAdmitted>;

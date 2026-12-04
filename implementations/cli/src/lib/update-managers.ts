@@ -12,7 +12,7 @@ import { STACK_ADAPTER, STACK_DEFINITION } from "./stack-journal.js";
 import { entryScript } from "../seed/paths.js";
 import { observeServiceProcess, serviceInstances } from "./service-instances.js";
 import { isCliEntry, supervisorInstallScope, supervisorProcessUid } from "./manager-proc.js";
-import { managerOutsideInstall } from "./update-manager-install-linux.js";
+import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
 import { serviceDefinitionStore } from "./service-definitions.js";
 
 /** Read-only update admission: skip roots that do not stat, or saved broker definitions
@@ -50,6 +50,13 @@ export interface ForeignUpdateManager {
 }
 
 export type UpdateManager = OwnUpdateManager | ForeignUpdateManager;
+
+const mappedInstallManagers = new WeakSet<UpdateManager>();
+
+/** Whether the install census proved custody through the native mapping alone. */
+export function isMappedInstallManager(manager: UpdateManager): boolean {
+  return mappedInstallManagers.has(manager);
+}
 
 function blocked(detail: string): never {
   throw new Error(`local Manager continuity cannot be established: ${detail}; inspect the named local process and restore its identity record before retrying; no Manager instance was guessed`);
@@ -181,6 +188,7 @@ export function recordedUpdateManagers(
 export function localUpdateManagers(
   flags: { space?: unknown; server?: unknown; on?: unknown } = {},
   installedEntry: string = entryScript(),
+  onSkippedLiveManager?: () => void,
 ): UpdateManager[] {
   if (process.platform !== "linux") return recordedUpdateManagers(flags, installedEntry);
   const registry = readMeshRegistry();
@@ -296,8 +304,10 @@ export function localUpdateManagers(
         try { const path = realpathSync(cwd ? resolve(cwd, arg) : arg); return path !== ownEntry && isCliEntry(path); }
         catch { return false; }
       });
-      if (other || managerOutsideInstall(pin, argv, ownEntry, env)) continue;
-      unprovenManagerEntry(pid, uid, pin);
+      if (other) continue;
+      const mapped = process.platform === "linux" ? mappedManagerInstallScope(pin, argv, ownEntry) : "unknown";
+      if (mapped === "foreign") continue;
+      if (mapped !== "local") unprovenManagerEntry(pid, uid, pin);
     }
     const recorded = known.get(pid);
     const hostedHome = argv.includes("__machine-manager") ? option(argv, "session-directory") : undefined;
@@ -337,7 +347,7 @@ export function localUpdateManagers(
       result.set(JSON.stringify([pid, pin.token]), { ownership: "foreign", pid, root: canonicalRoot, space, process: pin });
       continue;
     }
-    if (skipUpdateStack(root, space)) continue;
+    if (skipUpdateStack(root, space)) { onSkippedLiveManager?.(); continue; }
     const entry = entries.find(value => value.space === space);
     const server = option(argv, "server") ?? env.COTAL_SERVER ?? recorded?.server ?? entry?.server;
     if (!server) blocked(`Manager pid ${pid}, root ${root}, space ${space} has no broker address`);
@@ -346,7 +356,8 @@ export function localUpdateManagers(
     if (!("token" in pin) || assertRecordIdentity(pin).kind !== "match") blocked(`Manager pid ${pid} changed or has no process creation identity`);
     const instanceId = readUpdateManagerIdentity(root, space);
     if (typeof flags.on === "string" && instanceId !== flags.on) continue;
-    const candidate = { pid, root, space, server, instanceId, process: pin };
+    const candidate: OwnUpdateManager = { pid, root, space, server, instanceId, process: pin };
+    if (!loaded) mappedInstallManagers.add(candidate);
     result.set(JSON.stringify([pid, pin.token]), candidate);
   }
   return [...result.values()];

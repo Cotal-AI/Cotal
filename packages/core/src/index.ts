@@ -1,10 +1,13 @@
 /** @module index */
-export { requestSafeReconnect } from "./request-safe-reconnect.js";
+export { ReconnectBusyError, requestSafeReconnect } from "./request-safe-reconnect.js";
 export * from "./types.js";
 export { decodeNatsJwt, nativeNkeySigner } from "./nkey-signer.js";
+export { nativeCredsAuthenticator } from "./creds-authenticator.js";
+export { retryAfterSeconds } from "./deadline.js";
 export * from "./advisory-lock.js";
 export * from "./local-consumer-custody.js";
 export * from "./subjects.js";
+export * from "./dm-address-fence.js";
 export * from "./endpoint-subjects.js";
 export * from "./digest-id.js";
 export * from "./endpoint-auth-digest.js";
@@ -73,7 +76,7 @@ export * from "./safe-pattern.js";
 export * from "./resolve.js";
 export * from "./presence-ages.js";
 export * from "./process-runtime.js";
-export * from "./presence-text.js";
+export { AGENT_ASLEEP_CODE, AGENT_ASLEEP_DETAIL, freshRelaySleepRefusal, presenceText, sleepingDmNotice } from "./presence-text.js";
 export * from "./one-line.js";
 export * from "./cleanup.js";
 export * from "./connection-cleanup.js";
@@ -107,6 +110,7 @@ export * from "./fs-safe.js";
 export {
   createPrivateRecord,
   hardenPrivate,
+  hardenPrivateAsync,
   mkSecretDir,
   openPrivateAppend,
   writePrivateRecord,
@@ -115,6 +119,7 @@ export {
   writeSecretFileCreateOnly,
 } from "./secret-fs.js";
 export * from "./launch-material.js";
+export * from "./fixed-options.js";
 export * from "./control-exchange.js";
 export * from "./launch-artifacts.js";
 export * from "./connector-config.js";
@@ -130,6 +135,7 @@ export * from "./runtime.js";
 export * from "./startup-confirm.js";
 export * from "./loopback.js";
 export * from "./managed-handoff.js";
+export * from "./agent-identity.js";
 export * from "./environment.js";
 export * from "./registry.js";
 export * from "./auth-provider.js";
@@ -142,8 +148,12 @@ export * from "./endpoint-capability-policy.js";
 export * from "./delegated-recovery.js";
 export * from "./canonical.js";
 export * from "./artifact.js";
+export * from "./artifact-index-stores.js";
+export * from "./artifacts-contract.js";
+export * from "./artifacts-client.js";
 export * from "./parts.js";
 export * from "./agui-kind.js";
+export * from "./tool-view.js";
 export * from "./event-channel.js";
 export * from "./event-state.js";
 export * from "./schema-profile.js";
@@ -190,7 +200,6 @@ export {
   readPluginChannelSpaceState,
   type PluginChannelSpaceSnapshot,
 } from "./plugin-channel-space-state.js";
-
 export {
   decodeChannelGrantClaims, projectChannelGrants,
   type ChannelGrantClaim, type ChannelGrantClaims, type ChannelGrantFilter, type ChannelGrantHistory, type ChannelGrantHistoryClaim,

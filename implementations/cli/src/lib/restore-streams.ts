@@ -27,6 +27,7 @@ import {
   type PersistentConsumerCheckpoint,
   createEndpointStreams,
   ensureArtifactStore,
+  ensureArtifactIndexStores,
   hardenedAuthorityStreamNames,
   setHistoryLimit,
   type HistoryLimit,
@@ -296,6 +297,7 @@ async function createOmittedInfrastructure(
     // refuse rather than adopt it, which matters more here than at setup - a restore is exactly when
     // an operator is least able to tell an inherited config from a fresh one.
     await ensureArtifactStore(nc, space);
+    await ensureArtifactIndexStores(jsm, kvm, space);
     for (const stream of [...create, ...excluded]) await jsm.streams.info(stream);
     // The normal listener is exposed only over a complete space: assert the exact stream inventory
     // (restored + created + excluded transient) before the coordinator may write commit intent.
@@ -342,7 +344,7 @@ export async function restoreAndValidate(
   }
 }
 
-/** Read the restored records store with a separate read-only phase before listener exposure. */
+/** Read the isolated records store with a separate read-only phase before listener exposure. */
 export async function restoredPluginState(broker: IsolatedBroker, space: string): ReturnType<typeof readPluginMaintenanceState> {
   const login = await broker.addLogin({ profile: "backup", scope: { operation: "plugin-state" } });
   const nc = await connectIsolatedBroker(broker, login);

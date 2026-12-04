@@ -3,7 +3,8 @@ import strictAssert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, rmSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
 import { daemonPaths } from "../daemon/endpoint.js";
@@ -21,9 +22,11 @@ const missing = join(root, "missing");
 for (const dir of [home, config, runtime, native, missing, join(root, "tmp")]) mkdirSync(dir, { mode: 0o700 });
 const nativeLog = join(root, "native.log");
 const platform = join(root, "platform.mjs");
+const ownershipDelayMs = 12_000;
 writeFileSync(platform, `
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import workers from 'node:worker_threads';
 const { existsSync, lstatSync } = fs;
 fs.existsSync = (file) => file === '/run/systemd/system' ? process.env.SMOKE_SYSTEMD !== 'absent' : existsSync(file);
 fs.lstatSync = (file, ...args) => {
@@ -31,11 +34,20 @@ fs.lstatSync = (file, ...args) => {
     throw Object.assign(new Error('missing default runtime directory'), { code: 'ENOENT' });
   return lstatSync(file, ...args);
 };
+if (process.env.SMOKE_DELAY_OWNERSHIP === '1') {
+  const Worker = workers.Worker;
+  workers.Worker = class extends Worker {
+    constructor(source, options) {
+      const ownership = options?.eval && options.workerData?.module?.endsWith('/daemon/install.js');
+      super(ownership ? 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${ownershipDelayMs});\\n' + source : source, options);
+    }
+  };
+}
 syncBuiltinESMExports();
 process.execArgv = [];
 `);
 const env: NodeJS.ProcessEnv = {
-  PATH: `${native}:${process.env.PATH}`, HOME: home, USER: "smoke", LOGNAME: "smoke",
+  PATH: [native, ...(process.env.PATH ?? "").split(":").filter(isAbsolute)].join(":"), HOME: home, USER: "smoke", LOGNAME: "smoke",
   XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, XDG_DATA_HOME: join(root, "data"),
   XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"),
   COTAL_HOME: home, TMPDIR: join(root, "tmp"), COTAL_ALLOW_CHECKOUT_SEED: "1", COTAL_SKIP_CONNECTOR_SEED: "1",
@@ -77,15 +89,19 @@ console.log("PASS off/read and notify preserve preferences without native servic
 const enabled = preference(["--auto", "on"]);
 const read = preference(["--auto"]);
 assert.equal(saved().auto, true);
-const absent = run(["daemon", "status", "--json"]);
-assert.equal(absent.code, 2, absent.text);
-assert.match(absent.text, /NOT_RUNNING/);
-console.log("OBSERVED no daemon endpoint, saved auto=true, and successful preference write/read");
 for (const text of [enabled, read]) {
   assert.match(text, /^Automatic updates: on\n/);
   assert.match(text, /cotal daemon install/, "missing schedule must name the installation command");
 }
 assert.equal(existsSync(nativeLog), false, "missing daemon guidance must not call a service manager");
+const absent = run(["daemon", "status", "--json"]);
+assert.equal(absent.code, 2, absent.text);
+assert.match(absent.text, /NOT_RUNNING/);
+// Status asks the user manager whether it answers so it can name setup or start; that read changes nothing.
+const statusCalls = existsSync(nativeLog) ? readFileSync(nativeLog, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+assert.deepEqual(statusCalls, [{ tool: "systemctl", args: ["--user", "show-environment"] }], "status with no daemon only probes the user manager");
+rmSync(nativeLog);
+console.log("OBSERVED no daemon endpoint, saved auto=true, and successful preference write/read");
 assert.match(preference(["--auto"], { XDG_RUNTIME_DIR: undefined }), /cotal daemon install/);
 for (const overrides of [{ PATH: missing }, { SMOKE_SYSTEMD: "absent", XDG_RUNTIME_DIR: undefined }]) {
   for (const args of [["install", "--dry-run"], ["setup", "--no-input"]]) {
@@ -183,17 +199,25 @@ let child: ChildProcess | undefined;
 async function stop() {
   if (child) { await killAndAwaitExit(child); child = undefined; }
 }
-async function start(owned: boolean) {
-  child = spawn(process.execPath, [cli, "daemon", "serve"], { cwd: root, env: { ...env, ...(owned ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}) }, stdio: ["ignore", "pipe", "pipe"] });
+async function start(owned: boolean, slowOwnership = false) {
+  const readyDeadline = performance.now() + 10_000;
+  const daemon = child = spawn(process.execPath, [...(slowOwnership ? ["--import", platform] : []), cli, "daemon", "serve"], {
+    cwd: root, env: { ...env, ...(owned ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}), ...(slowOwnership ? { SMOKE_DELAY_OWNERSHIP: "1" } : {}) }, stdio: ["ignore", "pipe", "pipe"],
+  });
   let output = "";
-  child.stdout!.on("data", chunk => { output += String(chunk); });
-  child.stderr!.on("data", chunk => { output += String(chunk); });
-  for (let i = 0; i < 100; i++) {
-    if (output.includes("daemon ready at") && output.includes(`native ownership ${owned ? "owned: verified" : "not-owned: marker-absent"}`)) return;
-    if (child.exitCode !== null) throw new Error(`daemon exited: ${output}`);
-    await new Promise(resolve => setTimeout(resolve, 100));
+  daemon.stdout!.on("data", chunk => { output += String(chunk); });
+  daemon.stderr!.on("data", chunk => { output += String(chunk); });
+  async function waitForLog(line: string, deadline: number) {
+    while (!output.includes(line)) {
+      if (daemon.exitCode !== null || daemon.signalCode !== null) throw new Error(`daemon exited: ${output}`);
+      if (performance.now() >= deadline) throw new Error(`daemon did not log ${line}: ${output}`);
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
   }
-  throw new Error(`daemon not ready: ${output}`);
+  await waitForLog("daemon ready at", readyDeadline);
+  // The native ownership worker has a 65-second timeout and starts after readiness.
+  await waitForLog(`native ownership ${owned ? "owned: verified" : "not-owned: marker-absent"}`,
+    owned ? performance.now() + 70_000 : readyDeadline);
 }
 try {
   await start(false);
@@ -241,9 +265,21 @@ try {
   assert.equal(preference(["--auto", "on"]), "Automatic updates: on");
   assert.equal(preference(["--auto"]), "Automatic updates: on");
   assert.equal(preference(["--auto"], { PATH: missing, SMOKE_SYSTEMD: "absent" }), "Automatic updates: on");
+  const nextRelease = "99.0.0";
+  const stopReason = `version ${nextRelease} failed twice; waiting for a newer version or manual update`;
+  const now = Date.now();
+  writeFileSync(join(home, "update-check.json"), JSON.stringify({ v: 1, latest: nextRelease, attemptedAt: now, checkedAt: now, firstSeenAt: now }), { mode: 0o600 });
+  writeFileSync(join(home, "update-attempt.json"), JSON.stringify({ version: nextRelease, failures: 2, result: stopReason, next: Date.now() + 3600_000 }), { mode: 0o600 });
+  const stopped = JSON.parse(run(["daemon", "status", "--json"]).text).result.update;
+  assert.equal(stopped.lastResult, stopReason);
+  assert.equal(stopped.nextAttempt, undefined);
+  assert.equal(preference(["--auto"]), `Automatic updates: on\n${stopReason}`);
+  assert.equal(JSON.parse(preference(["--auto", "--json"])).result.advice, stopReason);
   await stop();
   writeFileSync(join(home, "update-attempt.json"), "{unreadable", { mode: 0o600 });
-  await start(true);
+  const slowStart = performance.now();
+  await start(true, true);
+  assert.ok(performance.now() - slowStart >= ownershipDelayMs, "live ownership verification waited for the delayed worker");
   const paused = JSON.parse(run(["daemon", "status", "--json"]).text).result.update;
   assert.equal(paused.automatic, true, "eligibility alone does not prove an active schedule");
   assert.equal(paused.nextAttempt, undefined);
@@ -262,8 +298,11 @@ try {
   assert.equal(JSON.parse(busDown.text).error.code, "DEPENDENCY_UNAVAILABLE");
   assert.match(JSON.parse(busDown.text).error.remedy, /logged-in session/);
   const calls = readFileSync(nativeLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
-  assert.ok(calls.length > 0);
-  assert.ok(calls.every(call => call.tool === "systemctl" && call.args.join(" ") === "--user show-environment"), "only read-only ownership observation is allowed");
+  const managerProbe = { tool: "systemctl", args: ["--user", "show-environment"] };
+  const lingerProbe = { tool: "loginctl", args: ["show-user", env.USER, "--property=Linger", "--no-ask-password", "--no-pager"] };
+  assert.ok(calls.some(call => isDeepStrictEqual(call, managerProbe)), "dry run must check the user manager");
+  const unexpected = calls.filter(call => ![managerProbe, lingerProbe].some(probe => isDeepStrictEqual(call, probe)));
+  assert.deepEqual(unexpected, [], "only read-only user manager and autostart probes are allowed");
   console.log("PASS only an active verified native schedule suppresses advisory, and no native mutation occurred");
 } finally { await stop(); }
 emitSentinel({ passed: counted.cells(), failed: 0 });

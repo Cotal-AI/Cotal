@@ -8,16 +8,21 @@
  * connector takes each queued one with {@link CommandQueue.dispatchNext}.
  */
 import { randomBytes } from "node:crypto";
+import type { SentAdmission } from "./sent-store.js";
+import type { SteerDispatcher } from "./steer-lane.js";
+import type { OptionDispatcher } from "./option-lane.js";
+import type { NativeDispatcher } from "./native-lane.js";
 import {
   AGENT_COMMAND_MESSAGE_MAX, AGENT_COMMAND_STATE_DETAIL, AGENT_CONTRACTS, EpEnvelopeError, fitCommandEntries,
   type CommandEntry, type CommandIdInput, type CommandInput, type CommandOutput, type CommandState, type CommandStateOutput, type CommandTarget,
   type CommandsOutput, type EpErrorCode, type EpPrincipalCommandDef, type EpPrincipalServeContext, type FirstCommand, type InterruptOutput,
-  type PresenceAgentEndpoint, type SetModelOutput, type TurnImage, type TurnInput, type UsageOutput,
+  type ModelChoice, type PresenceAgentEndpoint, type SetModelOutput, type TurnImage, type TurnInput, type UsageOutput,
 } from "@cotal-ai/core";
 
 /** A `commands` or `usage` reply waits at most this long for the harness. */
 export const COMMAND_LIST_MS = 10_000;
-/** How many commands and turns may be queued at once. */
+/** How many commands and turns may wait at once. The first command a launch handed the agent counts
+ *  while it is held, so at most this many plus the one taken are not ended. */
 export const MAX_QUEUED_COMMANDS = 8;
 /** How many ended commands the agent remembers. An older id is `not-found`. */
 export const ENDED_COMMANDS_KEPT = 32;
@@ -33,10 +38,13 @@ export interface AgentCommand {
   readonly args: string;
 }
 
-/** A turn the agent's owner asked for: their own words and the images they attached. */
+/** A turn the agent's owner asked for: their own words and the images they attached. `id` is the id
+ *  `turn` answered with, which the read-back store keeps the turn under (SPEC 13.22): a connector that
+ *  can tie it to the run its mapper displays reports that run with {@link MeshAgent.reportSentRun}. */
 export interface AgentTurn {
   readonly text: string;
   readonly images: readonly TurnImage[];
+  readonly id?: string;
 }
 
 /** What a harness reports about its context window and cost. */
@@ -59,10 +67,15 @@ export interface CommandDispatcher {
    *  rejection is the caller's error reply. */
   list(): Promise<CommandEntry[]>;
   /** Start the command, resolving once the harness accepted it. A command that runs the model runs as
-   *  a turn of its own, and some, such as OpenCode's `goal clear`, run no turn. Throw
+   *  a turn of its own, and some, such as OpenCode's `goal clear`, run no turn. Resolve with `output`
+   *  when the harness answered text the owner should read; the agent keeps it on `sent-item`, which
+   *  only the owner reads, and never on the event channel (SPEC 13.22). Throw
    *  {@link CommandRefused} when the harness refused it and nothing started; any other throw leaves
    *  the outcome unknown. */
-  dispatch(command: AgentCommand): Promise<void>;
+  dispatch(command: AgentCommand): Promise<void | { readonly output?: string }>;
+  /** The connector publishes an owner's turn as a user message on the seat's event channel, as
+   *  Claude Code does. The agent's read-back store marks such turns `published` (SPEC 13.22). */
+  readonly publishesTurns?: boolean;
   /** Stop the turn the harness is running, resolving once the harness answered: `interrupted` when it
    *  stopped one, `idle` when none ran. The connector then ends that turn as it ends one its user
    *  stopped, so the next queued command can start. Without it, `interrupt` is `unimplemented`. A
@@ -84,6 +97,22 @@ export interface CommandDispatcher {
    *  nothing changed; any other throw leaves the model unknown. Without it, `set-model` is
    *  `unimplemented`. */
   setModel?(model: string | undefined, variant: string | undefined): Promise<SetModelOutput>;
+  /** Selectable model and variant IDs from this live harness, without provider configuration. */
+  listModelChoices?(signal: AbortSignal): Promise<ModelChoice[]>;
+  /** What the connector provides to serve `steer` (SPEC 13.22): its map from a displayed run to the
+   *  native turn and the harness's own guarded hand-over. A connector serves it only with a native
+   *  expected-turn guard and native evidence that a success means the words were enqueued and that a
+   *  refusal means they were not. Without it, `steer` is `unimplemented`. */
+  readonly steer?: SteerDispatcher;
+  /** What the connector provides to serve `options` and `set-option` (SPEC 13.22): fresh reads of the
+   *  harness's settings, and writes it checks against its own state when it sends. Without it, both
+   *  are `unimplemented`. */
+  readonly options?: OptionDispatcher;
+  /** What the connector provides to serve `native-controls`, `native-action` and
+   *  `native-action-state` (SPEC 13.22, revision 11): the kinds it reads as closed typed rows, the
+   *  actions it carries out on them, and its change signal. Served only where the mesh authenticates
+   *  the owner. Without it, all three are `unimplemented`. */
+  readonly native?: NativeDispatcher;
 }
 
 /** The harness refused a command, and nothing started. */
@@ -95,15 +124,17 @@ export class CommandRefused extends Error {
 }
 
 /** What {@link CommandQueue.dispatchNext} did: nothing was queued, the harness accepted the command,
- *  or it did not. */
-export type CommandDispatch = "empty" | "dispatched" | "failed";
+ *  it did not, or another call's take was in flight, so this call took nothing. */
+export type CommandDispatch = "empty" | "dispatched" | "failed" | "busy";
 
 /** The connector's side of the queue. */
 export interface CommandQueue {
   /** How many commands are queued. */
   readonly queued: number;
-  /** Take the oldest queued command and hand it to the dispatcher. It is taken before the dispatch is
-   *  awaited, so two calls never take one command. */
+  /** Take the oldest queued command and hand it to the dispatcher. At most one is taken at a time. A
+   *  call made while another call's take is in flight takes nothing: it answers when that take settles,
+   *  `empty` if nothing is queued then, else `busy`, and the connector checks the harness is free
+   *  before it calls again. With nothing queued it answers `empty` at once. */
   dispatchNext(): Promise<CommandDispatch>;
 }
 
@@ -127,6 +158,62 @@ const what = (e: Entry) => ("turn" in e.job ? "the turn" : `the ${e.job.command.
 function cut(text: string, max: number): string {
   const chars = [...text];
   return chars.length <= max ? text : `${chars.slice(0, max - 1).join("")}…`;
+}
+
+/** Mark `e` taken, hand it to the dispatcher, and end it with what the harness did: started when it
+ *  accepted, refused when it refused, unknown when it failed in another way. A command's answer goes
+ *  to `answered` before the entry ends, so a reader that sees `started` can already read it. */
+async function runEntry(e: Entry | undefined, dispatcher: CommandDispatcher | undefined, end: (e: Entry, state: CommandState) => void, taken: (e: Entry) => void, answered: (e: Entry, output: string) => void = () => {}): Promise<CommandDispatch> {
+  if (!e) return "empty";
+  taken(e);
+  try {
+    if ("turn" in e.job) await dispatcher!.turn!({ ...e.job.turn, id: e.id });
+    else {
+      const out = await dispatcher!.dispatch(e.job.command);
+      if (out && typeof out.output === "string" && out.output !== "") answered(e, out.output);
+    }
+    end(e, { kind: "started" });
+    return "dispatched";
+  } catch (err) {
+    const message = String((err as Error)?.message ?? err);
+    end(e, err instanceof CommandRefused
+      ? { kind: "refused", code: err.code, message: cut(message, AGENT_COMMAND_MESSAGE_MAX) }
+      : { kind: "unknown", code: "internal", message: cut(`the harness failed, so ${what(e)} may have started: ${message}`, AGENT_COMMAND_MESSAGE_MAX) });
+    return "failed";
+  }
+}
+
+/**
+ * The lane's one-take rule. A call made while a take is in flight takes nothing, whatever is queued.
+ * It answers once that take settles, so a connector that calls again in a loop waits on the harness
+ * and does not spin: `empty` if nothing was queued when the take settled, else `busy`, so the
+ * connector checks again that the harness is free before the next take. The answer is the queue at
+ * settlement, sampled before any code that runs after the take, so a take started from the first
+ * call's continuation does not change it. `closed` answers it too, with `empty` once close has
+ * refused everything queued. The guard is set before `take` enters the dispatcher, so a dispatcher
+ * that calls back from inside its own dispatch is an overlapping call too.
+ */
+function takeGate(queuedCount: () => number, take: () => Promise<CommandDispatch>, closed: Promise<void>): () => Promise<CommandDispatch> {
+  // The take in flight, which resolves with the queue length at the moment the take settled.
+  let inFlight: Promise<number> | undefined;
+  let closedNow = false;
+  void closed.then(() => { closedNow = true; });
+  return async () => {
+    if (inFlight) {
+      const atSettlement = await Promise.race([inFlight, closed.then(() => 0)]);
+      return closedNow || atSettlement === 0 ? "empty" : "busy";
+    }
+    if (queuedCount() === 0) return "empty";
+    let settle!: (queued: number) => void;
+    inFlight = new Promise<number>((resolve) => { settle = resolve; });
+    try {
+      // The entry is taken before this returns, as a connector closing the lane right after expects.
+      return await take();
+    } finally {
+      inFlight = undefined;
+      settle(queuedCount());
+    }
+  };
 }
 
 function within<T>(work: () => Promise<T>, ms: number): Promise<T> {
@@ -179,9 +266,19 @@ async function readUsage(dispatcher: CommandDispatcher | undefined): Promise<Usa
   return { supported: true, ...(got?.context ? { context: got.context } : {}), ...(got?.cost ? { cost: got.cost } : {}) };
 }
 
+/** What the lane tells an observer, the read-back store: each item it accepted, before the reply that
+ *  names its id, and each state change after. `admit` answers false when the observer can take no
+ *  more, and the lane then refuses the request. */
+export interface LaneObserver {
+  admit(item: SentAdmission): boolean;
+  state(id: string, state: CommandState): void;
+  /** A command answered with `output`. */
+  output?(id: string, output: string): void;
+}
+
 /** `first` is the command the launch handed this agent. It is queued before any other, under the
  *  id its spawn named, and waits until the harness runs commands. */
-export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQueued: () => void, first?: FirstCommand): CommandLane {
+export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQueued: () => void, first?: FirstCommand, observer?: LaneObserver): CommandLane {
   // Every command not yet forgotten, in the order it was queued, so the first queued entry is the oldest.
   const entries = new Map<string, Entry>();
   const ended: string[] = [];
@@ -191,6 +288,8 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   let held: Entry | undefined;
 
   const queued = (): Entry[] => [...entries.values()].filter((e) => e.state.kind === "queued" && e !== held);
+  // What the cap counts: every entry waiting, the held first command included.
+  const waiting = (): number => [...entries.values()].filter((e) => e.state.kind === "queued").length;
   const known = (id: string): Entry => {
     const e = entries.get(id);
     if (!e) throw refused("not-found", `command ${id} is not known to this agent`);
@@ -198,13 +297,23 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
   };
   function end(e: Entry, state: CommandState): void {
     e.state = state;
+    observer?.state(e.id, state);
     ended.push(e.id);
     while (ended.length > ENDED_COMMANDS_KEPT) entries.delete(ended.shift()!);
   }
+  function taken(e: Entry): void {
+    e.state = { kind: "taken" };
+    observer?.state(e.id, e.state);
+  }
+  const admission = (id: string, job: Entry["job"]): SentAdmission => ("turn" in job
+    ? { kind: "turn", id, text: job.turn.text, images: job.turn.images.length, published: dispatcher?.publishesTurns === true }
+    : { kind: "command", id, target: job.command.target, name: job.command.name, args: job.command.args });
 
   function seed(f: FirstCommand): void {
     const e: Entry = { id: f.id, job: { command: { target: f.target, name: f.name, args: f.args ?? "" } }, state: { kind: "queued" } };
     entries.set(e.id, e);
+    // The seeded command is item 1 of the store, also when it is refused at once.
+    observer?.admit(admission(e.id, e.job));
     const refuse = (message: string): void => end(e, { kind: "refused", code: "failed-precondition", message: cut(message, AGENT_COMMAND_MESSAGE_MAX) });
     if (!dispatcher || dispatcher.targets.size === 0) return refuse("this agent's connector runs no commands or skills");
     if (!dispatcher.targets.has(f.target)) return refuse(`this agent's connector runs no ${f.target}s`);
@@ -226,9 +335,13 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
 
   function enqueue(job: Entry["job"]): CommandOutput {
     if (closed) throw refused("unavailable", "this agent is stopping");
-    if (queued().length >= MAX_QUEUED_COMMANDS) throw refused("resource-exhausted", `${MAX_QUEUED_COMMANDS} commands and turns are already queued`);
+    if (waiting() >= MAX_QUEUED_COMMANDS) throw refused("resource-exhausted", `${MAX_QUEUED_COMMANDS} commands and turns are already queued`);
     let id: string;
     do id = Array.from(randomBytes(26), (b) => B32[b & 31]).join(""); while (entries.has(id));
+    // The store gives the item its `n` before the reply names the id, so an item the caller never
+    // heard about is still listed.
+    if (observer && !observer.admit(admission(id, job)))
+      throw refused("resource-exhausted", "this agent's read-back store has used its sequence numbers; it takes nothing more until it restarts");
     entries.set(id, { id, job, state: { kind: "queued" } });
     onQueued();
     return { id };
@@ -269,6 +382,13 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     }
   }
 
+  /** Take the oldest queued entry, hand it to the dispatcher, and end it with what the harness did. */
+  const take = (): Promise<CommandDispatch> => runEntry(queued()[0], dispatcher, end, taken, (e, output) => observer?.output?.(e.id, output));
+  // Settles on close, so a call waiting on a take that never settles still answers.
+  let closing!: () => void;
+  const closed$ = new Promise<void>((resolve) => { closing = resolve; });
+  const gate = takeGate(() => queued().length, take, closed$);
+
   function cancel({ id }: CommandIdInput): CommandStateOutput {
     const e = known(id);
     if (e.state.kind === "queued") end(e, { kind: "cancelled" });
@@ -291,27 +411,12 @@ export function createCommandLane(dispatcher: CommandDispatcher | undefined, onQ
     get queued() {
       return queued().length;
     },
-    async dispatchNext() {
-      const e = queued()[0];
-      if (!e) return "empty";
-      e.state = { kind: "taken" };
-      try {
-        if ("turn" in e.job) await dispatcher!.turn!(e.job.turn);
-        else await dispatcher!.dispatch(e.job.command);
-        end(e, { kind: "started" });
-        return "dispatched";
-      } catch (err) {
-        const message = String((err as Error)?.message ?? err);
-        end(e, err instanceof CommandRefused
-          ? { kind: "refused", code: err.code, message: cut(message, AGENT_COMMAND_MESSAGE_MAX) }
-          : { kind: "unknown", code: "internal", message: cut(`the harness failed, so ${what(e)} may have started: ${message}`, AGENT_COMMAND_MESSAGE_MAX) });
-        return "failed";
-      }
-    },
+    dispatchNext: gate,
     close() {
       closed = true;
       for (const e of entries.values())
         if (e.state.kind === "queued") end(e, { kind: "refused", code: "unavailable", message: `the agent stopped before ${what(e)} started` });
+      closing();
     },
   };
 }

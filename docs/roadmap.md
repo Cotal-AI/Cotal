@@ -26,7 +26,7 @@ The core runs today. It includes:
 - Approval-based connections for personal Claude Code sessions, on supported user-auth
   deployments.
 
-[Choose a workflow](using-cotal.mdx) links each supported path and its limits.
+[Connect your AI apps](connect-apps.mdx) lists each supported path and its limits.
 
 The stock Linear adapter serves under static auth, and under user auth once a deployment approves
 it. A hosted installation still configures its own authority, registration, and caller grants.
@@ -41,7 +41,7 @@ Each item below says which parts exist and what remains.
 
 - **Auth-callout onboarding.** Shipped for per-user-auth spaces. The auth service mints scoped
   credentials when a client connects, using the data-account signing key, which a running manager
-  also holds ([identity & auth](identity-and-auth.mdx)). Remaining: the join-link variant with a
+  also holds ([credential authority](identity-authority.mdx)). Remaining: the join-link variant with a
   bootstrap token, for static meshes.
 - **Credential revocation and TTL.** User-auth spaces have short bearer tokens, ledger revocation,
   and eviction of live connections. Command and daemon credentials are bounded and renewed in
@@ -70,7 +70,7 @@ Each item describes the planned design. None of it runs yet.
 - **Sessions with a moderator.** Managed group membership, where a moderator admits and removes
   members. Today a channel has no presence roster of its own. A `durable` channel's membership
   list decides only backstop delivery, and any agent that the channel's read ACL admits can join
-  it ([channels & permissions](channels-and-permissions.mdx#membership-changes)).
+  it ([channels & permissions](channels-and-permissions.mdx)).
 - **Instant offline from `$SYS`.** The manager watches disconnect events and marks an agent
   `offline` at once, instead of after the presence heartbeat window. The heartbeat sweep keeps
   running as the fallback.
@@ -84,8 +84,7 @@ Each item describes the planned design. None of it runs yet.
 
 ## Connecting spaces
 
-Federation never merges trust roots. [Spaces & channels](spaces.mdx) describes the path in four
-stages:
+Federation never merges trust roots. The path has four stages:
 
 - **v0: origin-qualified identity.** An additive `name@space` qualifier on the envelope and the
   card makes a remote peer unambiguous. It is cheap, breaks nothing, and every bridge needs it.

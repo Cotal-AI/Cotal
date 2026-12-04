@@ -3,36 +3,63 @@ import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, statSyn
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { execFileSync } from "node:child_process";
-import { registry, type Command } from "@cotal-ai/core";
+import { globalConfigDir, registry, type Command } from "@cotal-ai/core";
 import { claimGlobalNpmUpdateLock } from "@cotal-ai/workspace";
 import { submitSystemdUnitControl } from "@cotal-ai/cli";
 import { update, updateRuntime, installedCliVersion, localUpdateManagers, readManagerContinuity, readUpdateManagerContinuity, updateManagerPin, repairInstallModes, verifyGlobalEntry } from "@cotal-ai/cli/update";
 import { withIdpSessionDir, withRemoteExchangeRetry } from "@cotal-ai/auth";
-import { brokerAddressKey, assertRecordIdentity, CommandFailure, homeCotalDir, readUpdateRecovery, claimUpdateClosureAccess, recordUpdateActivation, writeUpdateRecovery, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
+import { brokerAddressKey, assertRecordIdentity, CommandFailure, homeCotalDir, isWaitingRestore, readUpdateRecovery, claimUpdateClosureAccess, recordUpdateActivation, writeUpdateRecovery, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
-import { managerViaDaemon, queryDaemon } from "./client.js";
+import { managerViaDaemon, pendingHostedWorkflow, queryDaemon } from "./client.js";
 import { installedDaemonIdentity, linuxMissingProgram, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
-import { isDaemonStatusInterrupted, waitForInstalledDaemonGeneration } from "./update-generation.js";
+import { hostedContinuitySettled, isDaemonStatusInterrupted, waitForInstalledDaemonGeneration } from "./update-generation.js";
 import { cleanupExecutionStore } from "../execution-store.js";
 import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
 import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
-import { findMesh, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath } from "@cotal-ai/workspace";
-import { reportRunningManagers } from "@cotal-ai/cli/update";
+import { connectorConfigDir, findMesh, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath } from "@cotal-ai/workspace";
+import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
+import { releaseWatcherActivation, usesHostedGenerationWatcher, waitForLegacySeats } from "./update-watcher-admission.js";
 import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLifecycle } from "./update-generation-win32.js";
-import { hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
+import { assertUpdateDaemon, hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { reclaimInterruptedUpdateSnapshots } from "./update-snapshot-cleanup.js";
-import { daemonServiceRequirement, foreignDaemonUpdateReport } from "./guidance.js";
+import { daemonEndpointFailure, daemonServiceRequirement, foreignDaemonUpdateReport } from "./guidance.js";
+import { finishNativeStartupRollback, hasParkedNativeStartupRollback, withStartupReceiptForUpdate } from "./startup-recovery.js";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
+import { activateDeferredUpdate, declinedAgentStop } from "./update-deferred-activation.js";
+import { prepareRestoreFence } from "./update-restore-fence.js";
+import { windowsActivationDeferred } from "./update-windows-result.js";
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
  *  from before that marker never waits there, so its child keeps the line. */
 export function currentParentWaits(env: NodeJS.ProcessEnv, parentPid: number, journaled: boolean): boolean {
   const parent = env.COTAL_UPDATE_PARENT;
   return env.COTAL_UPDATE_PARENT_WAITS === "1" && parent !== undefined && /^\d+$/.test(parent) && Number(parent) === parentPid && journaled;
+}
+
+function parentOwnsConnectorSnapshot(recovery: ReturnType<typeof readUpdateRecovery>): boolean {
+  return Boolean(recovery?.snapshot && recovery.owner?.pid === process.ppid && process.env.COTAL_UPDATE_PARENT === String(process.ppid));
+}
+
+function generationWaitOwnership(journaled: boolean) {
+  const currentParent = currentParentWaits(process.env, process.ppid, journaled);
+  const linuxAutomaticChild = process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1" &&
+    process.env.COTAL_UPDATE_PARENT === String(process.ppid) && journaled;
+  return { currentParent, parentConfirmsBroker: currentParent || linuxAutomaticChild };
+}
+
+function reconcileGenerationWait(version: string, journaled: boolean, restartPrepared: boolean): Promise<void> {
+  const { currentParent, parentConfirmsBroker } = generationWaitOwnership(journaled);
+  return waitForInstalledDaemonGeneration(version, {
+    lifecycle: (paths, deadline) => process.platform === "win32" ? windowsGenerationLifecycle(paths, deadline, currentParent) : posixGenerationLifecycle(paths, currentParent),
+    quiet: currentParent,
+    reportConnection: !parentConfirmsBroker,
+    parentConfirmsBroker,
+    restartPrepared,
+  });
 }
 
 async function posixGenerationLifecycle(paths: DaemonPaths, quiet = false): Promise<{ poll(): Promise<boolean | void>; close(): void }> {
@@ -106,16 +133,19 @@ async function reconcileDaemonStatus(paths: DaemonPaths, expected = false): Retu
   }
 }
 
-async function collectConnectorSets(): Promise<void> {
+async function collectConnectorSets(flags: Record<string, unknown>, verifiedVersion?: string): Promise<void> {
+  let collected = false;
   try {
+    if (hasUnreadMappedUpdateManager(flags)) return;
     const entry = logicalExecutionEntry();
     if (!entry || updateRuntime.checkout()) return;
     const release = claimUpdateClosureAccess();
     try {
       const holders: (string | undefined)[] = [];
-      const managers = localUpdateManagers({}, entry);
+      const managers = localUpdateManagers({}, entry, () => holders.push(undefined));
       for (const manager of managers) {
-        if (manager.ownership === "foreign" || !manager.instanceId) return;
+        if (manager.ownership === "foreign") { holders.push(undefined); continue; }
+        if (!manager.instanceId) return;
         if (!manager.process || assertRecordIdentity(manager.process).kind !== "match") return;
         const target = await resolveControlTarget({ space: manager.space, server: manager.server }, "control-caller-admin", manager.instanceId, { onRefusal: "throw", readOnly: true });
         const reply = await askManager({ versionSkew: text => text, roster: async () => [] }, manager.space, target.server, "managerStatus", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId });
@@ -135,15 +165,75 @@ async function collectConnectorSets(): Promise<void> {
         holders.push(reply.result.version);
       }
       if (managers.some(manager => !manager.process || assertRecordIdentity(manager.process).kind !== "match")) return;
-      pruneRetainedConnectorConfig(holders);
+      pruneRetainedConnectorConfig(holders, true, verifiedVersion);
+      collected = true;
     } finally { release(); }
-  } catch { /* An incomplete inventory or failed collection never fails the update. */ }
+  } catch { /* An incomplete inventory never fails the update. */ }
+  finally { if (!collected) pruneRetainedConnectorConfig(undefined, true, verifiedVersion); }
+}
+
+/** Keep the same-generation package proof stable through the integration refresh. */
+function claimCurrentReconciliation(daemonVersion: string | undefined): (() => void) | undefined {
+  const current = () => {
+    try { return daemonVersion === updateRuntime.version() && daemonVersion === installedCliVersion() && updateRuntime.isCurrent?.(); }
+    catch { return false; }
+  };
+  if (!current()) return;
+  let release: () => void;
+  try { release = claimUpdateClosureAccess(); }
+  catch { return; }
+  if (current()) return release;
+  release();
+}
+
+async function readHostedUpdateStatus(standalone: boolean, expected: boolean) {
+  try {
+    const paths = daemonPaths();
+    const reply = standalone ? await reconcileDaemonStatus(paths, expected) : await queryDaemon({ paths });
+    if (!reply.ok) throw new Error(`machine daemon custody is unreadable: ${reply.error.message}`);
+    if (process.platform === "win32") await captureWindowsGeneration(paths);
+    return reply.result;
+  } catch (error) {
+    if (!(error instanceof EndpointRefusal)) throw error;
+    if (expected || !["NOT_RUNNING", "NO_RUNTIME_DIR"].includes(error.code)) throw daemonEndpointFailure(error);
+    if (error.code === "NOT_RUNNING" && process.platform === "win32") await captureWindowsGeneration(daemonPaths());
+  }
 }
 
 function reconcileInstalledLinuxPolicy(): void {
   if (process.platform !== "linux" || process.env.COTAL_UPDATE_PARENT || process.env.COTAL_UPDATE_CLOSURE_TRANSACTION || readUpdateRecovery()) return;
   try { reconcileInstalledSystemdOomPolicy({ state: join(homeCotalDir(), "daemon") }, undefined, line => console.log(line)); }
   catch { /* Unreachable or modified units retain their existing policy without failing update. */ }
+}
+
+function hostedUpdateStatus(reply: { ok: boolean; error?: string; data?: unknown }) {
+  if (!reply.ok) throw new Error(reply.error ?? "hosted Manager status did not answer");
+  return reply.data as { agentCount?: number; custody?: string; version?: unknown };
+}
+
+async function reportWindowsIndependentHost(flags: Record<string, unknown>, spaces: readonly string[], reconcileChild: boolean, readOther: (flags: Record<string, unknown>) => Promise<"none" | "legacy">): Promise<"none" | "legacy"> {
+  if (reconcileChild) { const release = claimUpdateClosureAccess(); release(); }
+  else retainConnectorConfig();
+  if (typeof flags.creds === "string" || typeof flags.space === "string" && !spaces.includes(flags.space)) return readOther(flags);
+  const { readMeshRegistry } = await import("@cotal-ai/workspace");
+  for (const entry of readMeshRegistry().entries) {
+    if (!spaces.includes(entry.space) && await updateRuntime.reportRunningManager({ ...flags, space: entry.space }) === "legacy") return "legacy";
+  }
+  return "none";
+}
+
+function olderHostedManagerSharesPrefix(manager: { instanceId?: string; space: string }, running: unknown, current: string): boolean {
+  if (connectorConfigDir() !== globalConfigDir() || running === current) return false;
+  const version = typeof running === "string" ? running : "at an unidentified version";
+  console.log(`Hosted Manager ${manager.instanceId} in ${manager.space} still runs Cotal ${version} on the shared prefix. Restart it after its agents finish their work, then run \`cotal update --self\` again.`);
+  return true;
+}
+
+function reportOfflineHostedAgents(blocked: readonly { space: string; describe: string }[]): boolean {
+  if (!blocked.length) return false;
+  const summary = blocked.map(row => `${row.space}: ${row.describe}`).join("; ");
+  console.log(`Leaving running agents on their existing Cotal version (${summary}). Retry the update once their work is finished and they have exited.`);
+  return true;
 }
 
 function refreshPinnedLauncher(): void {
@@ -165,15 +255,140 @@ function preflightExecutionWithCleanup(): boolean {
   return repaired;
 }
 
+function journaledAdmission(recovery: ReturnType<typeof readUpdateRecovery>, version: string): UpdateAdmission | undefined {
+  if (!recovery?.admission) return;
+  if (recovery.phase !== "restoring") return recovery.target === version ? recovery.admission : undefined;
+  // A deferred staged publication did not authorize activation. Only the restored version may
+  // use that decision in place of a fresh empty restart fence.
+  if (recovery.execution && !recovery.preparedRestart && recovery.previous === version && (recovery.admission.disposition === "deferred" || recovery.admission.disposition === "retain-hosted")) return recovery.admission;
+}
+
+function canDeferConnectorBootstrap(): boolean {
+  const state = join(homeCotalDir(), "daemon");
+  try {
+    if ([unitReceiptFile({ state }), join(state, "daemon.lock")].some(path => lstatSync(path, { throwIfNoEntry: false }))) return false;
+  } catch { return false; }
+  return updateRuntime.canDeferConnectorBootstrap?.() === true;
+}
+
+async function repairUpdateDaemonProgram(): Promise<void> {
+  let paths: DaemonPaths | undefined;
+  try { paths = daemonPaths(); }
+  catch (error) {
+    if (process.platform !== "linux" || !(error instanceof EndpointRefusal) || error.code !== "NO_RUNTIME_DIR") throw error;
+    if (linuxMissingProgram({ state: join(homeCotalDir(), "daemon") })) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the recorded daemon program is missing and this session cannot reach the user service", { remedy: "run `cotal daemon install` from a logged-in session using the working Cotal installation" });
+  }
+  if (paths && await repairMissingInstalledProgram(paths, undefined, line => console.log(line))) console.log("The recorded service's missing program was replaced with this Cotal installation. An operator-disabled service remains stopped.");
+}
+
+async function preflightUpdateReplacement(): Promise<void> {
+  await updateRuntime.preflightReplacement?.();
+  const paths = { state: join(homeCotalDir(), "daemon") };
+  await withStartupReceiptForUpdate(paths, () => preflightInstalledDaemon(paths));
+}
+
+async function restartHostedGeneration(paths: DaemonPaths, expectedVersion: string, hosted: boolean): Promise<boolean> {
+  if (hosted) {
+    try { await managerViaDaemon({ paths }, { op: "managers-prepare-restart" }); }
+    catch (error) {
+      if (!(error instanceof CommandFailure) || error.native?.code !== "GENERATION_PENDING") throw error;
+      console.log(error.remedy ?? error.message);
+      return false;
+    }
+  }
+  try { await restartInstalled(paths, undefined, false, expectedVersion, detail => console.log(`machine daemon: ${detail}`)); }
+  catch (error) {
+    if (hosted && process.platform !== "win32") {
+      try { await managerViaDaemon({ paths }, { op: "managers-abort-restart" }); }
+      catch { /* The native restart failure remains the primary outcome. */ }
+    }
+    throw error;
+  }
+  return true;
+}
+
+function deferForWorkflow(reason: string, standalone: boolean, defer: (reason: string) => void): "none" {
+  if (!standalone) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", reason, { native: { code: "GENERATION_PENDING" }, remedy: reason });
+  defer(reason);
+  return "none";
+}
+
+function updateStopConsent() {
+  let asked = false;
+  return async (flags: Record<string, unknown>, describe: () => string): Promise<boolean> => {
+    if (process.env.COTAL_AUTO_UPDATE === "1") return false;
+    if (flags["stop-agents"] === true) return true;
+    if (asked || process.env.COTAL_UPDATE_PARENT || !process.stdin.isTTY || !process.stdout.isTTY) return false;
+    asked = true;
+    console.log(`These agents cannot survive this update: ${describe()}`);
+    const input = createInterface({ input: process.stdin, output: process.stdout });
+    try { return /^(y|yes)$/i.test((await input.question("Stop these agents and continue the update? [y/N] ")).trim()); }
+    finally { input.close(); }
+  };
+}
+
+async function releaseConsentHold(paths: DaemonPaths, daemon: Awaited<ReturnType<typeof observeUpdateDaemon>>): Promise<void> {
+  try {
+    if (daemon && sameUpdateDaemon(daemon, await observeUpdateDaemon(paths))) await managerViaDaemon({ paths }, { op: "managers-abort-restart" });
+  } catch (error) {
+    if (!(error instanceof EndpointRefusal) || !["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code)) throw error;
+  }
+}
+
+async function stopConsentInventory(plan: Extract<UpdateAdmission, { disposition: "consent-stop" }>): Promise<void> {
+  for (const manager of plan.inventory) await withIdpSessionDir(homeCotalDir(), async () => {
+    const target = await resolveControlTarget({ space: manager.space }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
+    const client = { versionSkew: (text: string) => text, roster: async () => [] };
+    const fresh = await askManager(client, manager.space, target.server, "ps", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId });
+    const rows = fresh.data as { name: string; id: string; lifecycleUid: string }[];
+    if (!fresh.ok || !Array.isArray(rows) || rows.length !== manager.agents.length || manager.agents.some(agent => !rows.some(row => row.name === agent.name && row.id === agent.id && row.lifecycleUid === agent.lifecycleUid))) throw new Error("target-issued agent inventory changed after consent; no further stops authorized");
+    for (const agent of manager.agents) {
+      const result = await askManager(client, manager.space, target.server, "stop", { name: agent.name }, target.auth, "owner", 20_000, { instanceId: manager.instanceId, expectedTarget: { id: agent.id, lifecycleUid: agent.lifecycleUid } });
+      if (!result.ok) throw new Error(result.error ?? `could not stop ${agent.name}`);
+    }
+  });
+}
+
+async function waitForHostedGeneration(paths: DaemonPaths, expectedVersion: string, hostedSpaces: readonly string[], reportConnection: boolean, parentConfirmsBroker: boolean): Promise<void> {
+  const deadline = Date.now() + 120_000;
+  for (;;) {
+    try {
+      const reply = await queryDaemon({ paths, timeoutMs: Math.min(20_000, Math.max(1, deadline - Date.now())) });
+      if (reply.ok && reply.result.version === expectedVersion && await hostedContinuitySettled(reply.result.managers, hostedSpaces, reportConnection, deadline, parentConfirmsBroker)) return;
+    } catch (error) {
+      if (!isDaemonStatusInterrupted(error) && !(error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code))) throw error;
+    }
+    if (Date.now() >= deadline) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the updated daemon did not restore its hosted Managers before the deadline", { remedy: "read \`cotal daemon status\` and the recorded daemon user service" });
+    await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(0, deadline - Date.now()))));
+  }
+}
+
+const spawnWithWindowsDeferral: typeof updateRuntime.spawnGlobal = (...args) => {
+  if (process.platform === "win32" && process.env.COTAL_AUTO_UPDATE === "1" && args[1] === "reconcile" && readUpdateRecovery()) {
+    const entry = logicalExecutionEntry();
+    const target = args[4].COTAL_UPDATE_TARGET_VERSION;
+    if (!entry || !target) throw new Error("the Windows automatic update has no verified CLI entry and version");
+    // The recovery journal blocks old watchers during replacement. Publish their durable
+    // deferral before that journal can clear, including after rollback or reconcile retry.
+    recordUpdateActivation(entry, target, windowsActivationDeferred);
+  }
+  return updateRuntime.spawnGlobal(...args);
+};
+
 const command = registry.resolve<Command>("command", "update");
 registry.unregister("command", "update");
 const composed: Command = { ...command, async run(args) {
+  const finishRollback = args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT;
+  if (finishRollback) finishNativeStartupRollback();
   let hostedSpaces: string[] = [];
   let daemonObserved = false;
   let preparedRestart = false;
   let packageCheck: "current" | "offline" | undefined;
+  let connectorSetsCollected = false;
+  let releaseCurrentReconciliation: (() => void) | undefined;
+  let releaseWorkflowHold: (() => Promise<void>) | undefined;
   let retainedReconciliation = false;
-  let askedToStop = false;
+  const consentToStop = updateStopConsent();
   let targetReceipt: ExecutionPreinstallReceipt | undefined;
   let replacementVersion: string | undefined;
   let targetAdmissionChecked = false;
@@ -186,45 +401,50 @@ const composed: Command = { ...command, async run(args) {
   let admission: UpdateAdmission | undefined;
   const staged = Boolean(logicalExecutionEntry() && !updateRuntime.checkout() && (process.platform === "linux" || process.platform === "darwin"));
   const standaloneReconcile = args.values.self !== true && !process.env.COTAL_UPDATE_PARENT;
-  const recoveryAdmission = readUpdateRecovery();
-  if (recoveryAdmission?.admission && process.env.COTAL_UPDATE_PARENT === String(process.ppid) && recoveryAdmission.owner?.pid === process.ppid && recoveryAdmission.phase !== "restoring" && recoveryAdmission.target === updateRuntime.version()) {
+  const recoveryAdmission = readUpdateRecovery(), inheritedAdmission = journaledAdmission(recoveryAdmission, updateRuntime.version());
+  if (inheritedAdmission && process.env.COTAL_UPDATE_PARENT === String(process.ppid) && recoveryAdmission?.owner?.pid === process.ppid) {
     const release = claimUpdateClosureAccess(); release();
-    admission = recoveryAdmission.admission;
+    admission = inheritedAdmission;
   }
+  const windowsReconcileChild = process.platform === "win32" && process.env.COTAL_UPDATE_PARENT === String(process.ppid) &&
+    process.env.COTAL_UPDATE_TARGET_VERSION === updateRuntime.version() && recoveryAdmission?.owner?.pid === process.ppid;
   const systemdActivationDeferred = () => process.platform === "linux" && admission?.disposition === "deferred" &&
     admission.reason.startsWith("the systemd user manager did not answer `systemctl --user show-environment`");
   const deferActivation = (reason: string, occupied: number | null = null) => {
     admission = { disposition: "deferred", occupied, hostedSpaces: admission?.hostedSpaces ?? [], reason: reason.slice(0, 2000) };
   };
-  const consumeAdmission = async (flags: Record<string, unknown>): Promise<void> => {
-    if (admission?.disposition !== "consent-stop") return;
-    const plan = admission;
-    let consent = flags["stop-agents"] === true && process.env.COTAL_AUTO_UPDATE !== "1";
-    if (!consent && !askedToStop && !process.env.COTAL_UPDATE_PARENT && process.env.COTAL_AUTO_UPDATE !== "1" && process.stdin.isTTY && process.stdout.isTTY) {
-      askedToStop = true;
-      console.log(`These agents cannot survive this update: ${plan.inventory.flatMap(manager => manager.agents.map(agent => `${manager.space}: ${agent.name}`)).join(", ")}`);
-      const input = createInterface({ input: process.stdin, output: process.stdout });
-      try { consent = /^(y|yes)$/i.test((await input.question("Stop these agents and continue the update? [y/N] ")).trim()); }
-      finally { input.close(); }
+  const consentWorkflow = async (hold = false): Promise<string | undefined> => {
+    const paths = daemonPaths();
+    const daemon = hold ? await observeUpdateDaemon(paths) : undefined;
+    if (hold) releaseWorkflowHold = () => releaseConsentHold(paths, daemon);
+    const reason = await pendingHostedWorkflow(paths, hold);
+    if (hold) assertUpdateDaemon(daemon, paths);
+    if (reason) deferActivation(reason);
+    return reason;
+  };
+  const consumeAdmission = async (flags: Record<string, unknown>): Promise<boolean | string> => {
+    if (admission?.disposition !== "consent-stop") return false;
+    if (usesHostedGenerationWatcher()) {
+      const reason = waitForLegacySeats;
+      deferActivation(reason, admission.occupied);
+      return reason;
     }
-    if (!consent) { deferActivation("running agents were not stopped; save their work and run `cotal update --self --stop-agents` to activate", plan.occupied); return; }
-    for (const manager of plan.inventory) await withIdpSessionDir(homeCotalDir(), async () => {
-      const target = await resolveControlTarget({ space: manager.space }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
-      const client = { versionSkew: (text: string) => text, roster: async () => [] };
-      const fresh = await askManager(client, manager.space, target.server, "ps", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId });
-      const rows = fresh.data as { name: string; id: string; lifecycleUid: string }[];
-      if (!fresh.ok || !Array.isArray(rows) || rows.length !== manager.agents.length || manager.agents.some(agent => !rows.some(row => row.name === agent.name && row.id === agent.id && row.lifecycleUid === agent.lifecycleUid))) throw new Error("target-issued agent inventory changed after consent; no further stops authorized");
-      for (const agent of manager.agents) {
-        const result = await askManager(client, manager.space, target.server, "stop", { name: agent.name }, target.auth, "owner", 20_000, { instanceId: manager.instanceId, expectedTarget: { id: agent.id, lifecycleUid: agent.lifecycleUid } });
-        if (!result.ok) throw new Error(result.error ?? `could not stop ${agent.name}`);
-      }
-    });
+    const plan = admission;
+    const workflow = await consentWorkflow();
+    if (workflow) return workflow;
+    const consent = await consentToStop(flags, () => plan.inventory.flatMap(manager => manager.agents.map(agent => `${manager.space}: ${agent.name}`)).join(", "));
+    if (!consent) { deferActivation(declinedAgentStop, plan.occupied); return false; }
+    const afterConsent = await consentWorkflow(true);
+    if (afterConsent) return afterConsent;
+    await stopConsentInventory(plan);
     admission = { disposition: "restart-empty", occupied: 0, hostedSpaces: plan.hostedSpaces };
+    return true;
   };
   const retainsExecution = () => targetReceipt !== undefined || readUpdateRecovery()?.execution !== undefined;
   const reportsRetainedExecution = () => retainedReconciliation || retainsExecution();
   const retainedReads = (flags: Record<string, unknown>) => readManagerContinuity(flags, { readOnly: true, retainGraph: true, installedEntry: logicalExecutionEntry() });
-  const retainedReport = (flags: Record<string, unknown>) => reportRunningManagers(flags, retainedReads, selected => localUpdateManagers(selected, logicalExecutionEntry()), { retainGraph: true });
+  const reconcileCustody = { retainGraph: true };
+  const retainedReport = (flags: Record<string, unknown>) => reportRunningManagers(flags, retainedReads, selected => localUpdateManagers(selected, logicalExecutionEntry()), reconcileCustody);
   /** Target admission covers the daemon and the Managers it hosts. Every other local Manager keeps
    *  the generation it loaded, so it is named here and a failed read never refuses the update. */
   const nameRetainedManagers = async (flags: Record<string, unknown>): Promise<void> => {
@@ -246,13 +466,7 @@ const composed: Command = { ...command, async run(args) {
   };
   try {
   if (args.values.self === true && args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_AUTO_UPDATE && !process.env.COTAL_UPDATE_PARENT && (process.platform === "darwin" || process.platform === "linux")) {
-    let paths: DaemonPaths | undefined;
-    try { paths = daemonPaths(); }
-    catch (error) {
-      if (process.platform !== "linux" || !(error instanceof EndpointRefusal) || error.code !== "NO_RUNTIME_DIR") throw error;
-      if (linuxMissingProgram({ state: join(homeCotalDir(), "daemon") })) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the recorded daemon program is missing and this session cannot reach the user service", { remedy: "run `cotal daemon install` from a logged-in session using the working Cotal installation" });
-    }
-    if (paths && await repairMissingInstalledProgram(paths, undefined, line => console.log(line))) console.log("The recorded service's missing program was replaced with this Cotal installation. An operator-disabled service remains stopped.");
+    await repairUpdateDaemonProgram();
   }
   if (process.platform === "linux" && args.values.self === true && process.env.COTAL_AUTO_UPDATE !== "1" && !process.env.COTAL_UPDATE_PARENT) {
     const prefix = updateRuntime.installPrefix();
@@ -278,7 +492,12 @@ const composed: Command = { ...command, async run(args) {
       }
     }
   }
-  const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux",
+  const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux", spawnGlobal: spawnWithWindowsDeferral,
+    finishDeferredActivation(version: string) {
+      const entry = logicalExecutionEntry();
+      if (usesHostedGenerationWatcher() && entry) releaseWatcherActivation(entry, version);
+    },
+    async collectCompletedConnectorSets(version: string) { connectorSetsCollected = true; await collectConnectorSets(args.values, version); },
     claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => {
       const ancestors = new Set<number>();
       const unavailable = () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The interrupted update cannot be recovered until the systemd user manager answers on the user bus. Run `cotal update --self` again when it is available.", {
@@ -327,7 +546,7 @@ const composed: Command = { ...command, async run(args) {
     } } : {}) }),
     ...(staged ? {
       preflightExecution: preflightExecutionWithCleanup,
-      repairInstallModes: (root: string) => repairExecutionInstallModes(executionInstallRoot(), () => repairInstallModes(root)),
+      repairInstallModes: (root: string, onError?: (error: NodeJS.ErrnoException) => void) => repairExecutionInstallModes(executionInstallRoot(), () => repairInstallModes(root, onError)),
       executionGlobalRoot: () => dirname(executionInstallRoot()),
       globalVersion: () => observeExecutionVersion(executionInstallRoot()),
       verifyUpdatedEntry: (root: string, version: string) => {
@@ -370,13 +589,13 @@ const composed: Command = { ...command, async run(args) {
     if (!managers.length) return;
     for (const manager of managers) {
       if (!manager.process || assertRecordIdentity(manager.process).kind !== "match") throw new Error(`local Manager ${manager.instanceId} changed before reconciliation admission`);
-      await readUpdateManagerContinuity(manager, flags, retainedReads, { retainGraph: true });
+      await readUpdateManagerContinuity(manager, flags, retainedReads, reconcileCustody);
       if (assertRecordIdentity(manager.process).kind !== "match") throw new Error(`local Manager ${manager.instanceId} changed during reconciliation admission`);
     }
     retainConnectorConfig();
     retainedReconciliation = true;
     for (const manager of managers) {
-      if (manager.ownership === "foreign") continue;
+      if (manager.ownership === "foreign" || hasUnreadMappedUpdateManager(flags, manager)) continue;
       const command = findMesh(manager.space)?.userAuth?.remote
         ? `\`cd ${shellPath(manager.root)} && cotal manager restart --with-agents --yes --space ${shellPath(manager.space)}\``
         : `\`cd ${shellPath(manager.root)} && cotal down --with-agents --yes --space ${shellPath(manager.space)} && cotal up --space ${shellPath(manager.space)}\``;
@@ -385,6 +604,10 @@ const composed: Command = { ...command, async run(args) {
   }, onOfflineVersionCheckSkipped() { packageCheck = "offline"; }, isCurrent() {
     packageCheck = updateRuntime.isCurrent?.() ? "current" : undefined;
     return packageCheck === "current";
+  }, canDeferConnectorBootstrap() {
+    if (!canDeferConnectorBootstrap()) return false;
+    packageCheck = "current";
+    return true;
   }, async automaticUpdateAdvice() {
     const systemdAdvice = () => {
       const requirement = daemonServiceRequirement();
@@ -394,7 +617,7 @@ const composed: Command = { ...command, async run(args) {
       const reply = await queryDaemon({ paths: daemonPaths() });
       if (!reply.ok) throw new Error(`machine daemon update schedule is unreadable: ${reply.error.message}`);
       if (!reply.result.update) throw new Error("machine daemon returned no update schedule; run `cotal daemon status` to inspect it");
-      if (reply.result.update.automatic && typeof reply.result.update.nextAttempt === "string") return undefined;
+      if (reply.result.update.automatic && (typeof reply.result.update.nextAttempt === "string" || reply.result.update.failures >= 2)) return reply.result.update.nextAttempt ? undefined : reply.result.update.lastResult;
       const inactive = "The daemon is not scheduling automatic installation. Run `cotal daemon status` to inspect it.";
       const unsupported = systemdAdvice();
       return `${inactive} ${unsupported ?? "If no daemon service is installed, run `cotal daemon install`."}`;
@@ -409,10 +632,11 @@ const composed: Command = { ...command, async run(args) {
     }
   }, async preflightReplacement() {
     if (staged && args.values.self === true || admission) return;
-    await updateRuntime.preflightReplacement?.();
-    preflightInstalledDaemon({ state: join(homeCotalDir(), "daemon") });
+    await preflightUpdateReplacement();
   }, adoptUpdateChild: adoptAutomaticUpdateChild, preparedRestart: () => preparedRestart, async prepareReplacement() {
-    if (readUpdateRecovery()?.phase === "restoring") admission = undefined;
+    const recovery = readUpdateRecovery(), restoring = recovery?.phase === "restoring";
+    if (restoring) { preparedRestart = false; if (admission?.disposition !== "deferred" && admission?.disposition !== "retain-hosted") admission = undefined; }
+    if (isWaitingRestore(recovery)) daemonObserved = await observeUpdateDaemon() !== undefined;
     let paths: DaemonPaths | undefined;
     try { if (process.platform !== "win32" || daemonObserved) paths = daemonPaths(); }
     catch (error) { if (!(error instanceof EndpointRefusal) || error.code !== "NO_RUNTIME_DIR") throw error; }
@@ -422,20 +646,25 @@ const composed: Command = { ...command, async run(args) {
         throw new Error("machine daemon lifetime changed after target pre-install checks; retry the update");
       retainConnectorConfig();
     }
-    if (admission?.disposition === "deferred") { targetAdmissionChecked = true; return async () => {}; }
+    if (admission?.disposition === "deferred" || admission?.disposition === "retain-hosted") {
+      if (process.platform === "win32" && paths && admission.disposition === "retain-hosted")
+        await managerViaDaemon({ paths }, { op: "managers-prepare-restart", checkHostedHandoff: true });
+      targetAdmissionChecked = true;
+      return async () => {};
+    }
     if (!daemonObserved || !paths) {
       targetAdmissionChecked = true;
       return async () => {};
     }
-    try { await managerViaDaemon({ paths }, { op: "managers-prepare-restart" }); }
+    try {
+      if (restoring) { if (!await prepareRestoreFence(paths)) return async () => {}; }
+      else await managerViaDaemon({ paths }, { op: "managers-prepare-restart" });
+    }
     catch (error) {
-      if (readUpdateRecovery()?.phase === "restoring" && error instanceof EndpointRefusal && error.code === "NOT_RUNNING") {
-        const exclusion = excludeLifetime(paths.lock);
-        exclusion.release();
-        return async () => {};
-      }
+      if (restoring) throw error;
+      if (!admission && error instanceof CommandFailure && error.native?.code === "GENERATION_PENDING") throw error;
       if (!admission) throw new Error(`daemon unavailable or refused update preparation: ${error instanceof Error ? error.message : String(error)}`);
-      deferActivation(`restart preparation was not confirmed: ${error instanceof Error ? error.message : String(error)}`);
+      deferActivation(error instanceof CommandFailure && error.native?.code === "GENERATION_PENDING" && error.remedy ? error.remedy : `restart preparation was not confirmed: ${error instanceof Error ? error.message : String(error)}`);
       return async () => {};
     }
     preparedRestart = true;
@@ -450,8 +679,14 @@ const composed: Command = { ...command, async run(args) {
         if (!(error instanceof EndpointRefusal) || !["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code)) throw error;
       }
     };
-  }, waitForInstalledGeneration: async (version: string) => {
+  }, waitForInstalledGeneration: async (version: string, verifyOnly = false) => {
+    // A daemon doing guarded recovery cannot exit for the restored generation until this child exits.
+    if (recoveryAdmission?.phase === "restoring" && admission?.disposition === "retain-hosted" && inheritedAdmission === admission && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") return;
+    if (verifyOnly) return waitForInstalledDaemonGeneration(version, { installed: () => true, quiet: true });
+    if (hasParkedNativeStartupRollback(version)) return;
     if (admission?.disposition === "deferred") {
+      const entry = logicalExecutionEntry();
+      if (usesHostedGenerationWatcher() && entry && (!recoveryAdmission || recoveryAdmission.phase !== "restoring")) releaseWatcherActivation(entry, version);
       // The reconcile child must finish successfully. The publishing parent owns the final outcome.
       if (!systemdActivationDeferred() || !targetReceipt?.daemon) return;
       const pid = targetReceipt.daemon.pid;
@@ -464,7 +699,7 @@ const composed: Command = { ...command, async run(args) {
         : `could not confirm activation of the machine daemon (previous PID ${pid})`;
       return `machine daemon activation deferred: cotal-ai@${version} was installed and reconciled, but ${daemon}. The systemd user manager did not answer. Run \`cotal update\` from a session where \`systemctl --user show-environment\` answers.`;
     }
-    if (process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1") {
+    if (process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1" && admission?.disposition !== "retain-hosted") {
       const paths = daemonPaths();
       if (existsSync(unitReceiptFile(paths)) && installedDaemonIdentity(paths).same) {
         const current = await queryDaemon({ paths }).catch(error => {
@@ -477,23 +712,18 @@ const composed: Command = { ...command, async run(args) {
     // A current parent waits after this child and prints the line. An older parent prints nothing,
     // so this child keeps the line. The wait itself runs either way.
     const recovery = readUpdateRecovery();
-    const currentParent = currentParentWaits(process.env, process.ppid, recovery !== undefined);
     const restartPrepared = process.platform === "linux" && process.env.COTAL_AUTO_UPDATE !== "1" &&
       process.env.COTAL_UPDATE_PARENT === String(process.ppid) && process.env.COTAL_UPDATE_TARGET_VERSION === version &&
       recovery?.phase === "verified-ready" && recovery.installed === version && recovery.preparedRestart === true &&
       recovery.owner?.pid === process.ppid && recovery.owner.nonce === process.env.COTAL_UPDATE_CLOSURE_NONCE &&
       recovery.owner.start === process.env.COTAL_UPDATE_CLOSURE_START;
     if (restartPrepared) { const release = claimUpdateClosureAccess(); release(); }
-    await waitForInstalledDaemonGeneration(version, {
-      lifecycle: (paths: DaemonPaths, deadline: number) => process.platform === "win32" ? windowsGenerationLifecycle(paths, deadline, currentParent) : posixGenerationLifecycle(paths, currentParent),
-      quiet: currentParent,
-      restartPrepared,
-    });
+    await reconcileGenerationWait(version, recovery !== undefined, restartPrepared);
   }, reportRunningManager: (flags: Record<string, unknown>) => withRemoteExchangeRetry(async () => {
     if (admission) {
       await consumeAdmission(flags);
       if (targetReceipt) await nameRetainedManagers(flags);
-      if (admission.disposition === "deferred" || targetReceipt) return "none";
+      if (admission.disposition === "deferred" || admission.disposition === "retain-hosted" || targetReceipt) return "none";
       // No daemon runs: nothing is hosted, so there is no fence to confirm.
       if (!await observeUpdateDaemon()) return "none";
       const observed = await queryDaemon({ paths: daemonPaths() });
@@ -536,30 +766,31 @@ const composed: Command = { ...command, async run(args) {
     const installedChild = process.env.COTAL_UPDATE_PARENT === String(process.ppid) && process.env.COTAL_UPDATE_TARGET_VERSION === updateRuntime.version();
     if ((process.platform === "win32" && hasNoWindowsUpdateDaemon()) || (staged && (args.values.self === true || installedChild || standaloneReconcile) && !reconcileDaemonObserved && !hasUpdateDaemonLifetime()))
       return reportsRetainedExecution() ? retainedReport(flags) : updateRuntime.reportRunningManager(flags);
-    let managers;
-    try {
-      const paths = daemonPaths();
-      const reply = standaloneReconcile ? await reconcileDaemonStatus(paths, reconcileDaemonObserved) : await queryDaemon({ paths });
-      if (!reply.ok) throw new Error(`machine daemon custody is unreadable: ${reply.error.message}`);
-      daemonObserved = true;
-      if (process.platform === "win32") await captureWindowsGeneration(daemonPaths());
-      managers = reply.result.managers ?? [];
-    } catch (error) {
-      if (!reconcileDaemonObserved && error instanceof EndpointRefusal && ["NOT_RUNNING", "NO_RUNTIME_DIR"].includes(error.code)) {
-        if (error.code === "NOT_RUNNING" && process.platform === "win32") await captureWindowsGeneration(daemonPaths());
-        return reportsRetainedExecution() ? retainedReport(flags) : updateRuntime.reportRunningManager(flags);
-      }
-      throw error;
+    const daemon = await readHostedUpdateStatus(standaloneReconcile, reconcileDaemonObserved);
+    if (!daemon) return reportsRetainedExecution() ? retainedReport(flags) : updateRuntime.reportRunningManager(flags);
+    daemonObserved = true;
+    if (process.platform === "win32" && daemon.hostedHandoff === true && !standaloneReconcile) {
+      const spaces = (daemon.managers ?? []).filter(manager => manager.pid !== undefined).map(manager => manager.space);
+      hostedSpaces = spaces;
+      admission = { disposition: "retain-hosted", occupied: null, hostedSpaces: spaces };
+      return reportWindowsIndependentHost(flags, spaces, windowsReconcileChild, retainedReport);
     }
-    // Updating this installation restarts the machine daemon, including spaces not selected by flags.
+    // Restarting this installation affects hosted Managers even outside the selected space.
+    const managers = daemon.managers ?? [];
     for (const manager of managers) {
       if (manager.pid === undefined) console.log(`hosted Manager ${manager.space}: ${manager.state}; no live child, skipped`);
     }
     const active = managers.filter((manager) => manager.pid !== undefined);
     hostedSpaces = active.map((manager) => manager.space);
     if (!active.length) return reportsRetainedExecution() ? retainedReport(flags) : updateRuntime.reportRunningManager(flags);
+    const workflow = await pendingHostedWorkflow(daemonPaths());
+    if (workflow) return deferForWorkflow(workflow, standaloneReconcile, deferActivation);
     const blockedAgents: { space: string; describe: string; stop(): Promise<void> }[] = [];
-    for (const manager of active) {
+    if (standaloneReconcile && process.env.COTAL_INSTALL_RECONCILE !== "1" &&
+        active.every(manager => manager.state === "answering" && manager.instanceId)) {
+      releaseCurrentReconciliation = claimCurrentReconciliation(daemon.version);
+    }
+    for (const manager of releaseCurrentReconciliation ? [] : active) {
       // A failed earlier observation is not proof that a retained child's endpoint cannot answer.
       // Keep the fresh, instance-pinned custody check below as the authority for update admission.
       if (!manager.instanceId) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `hosted Manager for ${manager.space} is ${manager.state}; its custody must answer before update`, { remedy: `run \`cotal daemon service-disconnect --space ${manager.space}\`, correct its sign-in or connection, then run \`cotal update\` again` });
@@ -567,8 +798,8 @@ const composed: Command = { ...command, async run(args) {
         const target = await resolveControlTarget({ space: manager.space }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
         return askManager({ versionSkew: (text: string) => text, roster: async () => [] }, manager.space, target.server, "managerStatus", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId });
       });
-      if (!reply.ok) throw new Error(reply.error ?? "hosted Manager status did not answer");
-      const status = reply.data as { agentCount?: number; custody?: string };
+      const status = hostedUpdateStatus(reply);
+      if (packageCheck === "offline" && !staged && olderHostedManagerSharesPrefix(manager, status.version, updateRuntime.version())) return "legacy";
       if (status.custody === "legacy" && status.agentCount !== 0) {
         const instanceId = manager.instanceId;
         const inventory = await withIdpSessionDir(homeCotalDir(), async () => {
@@ -613,7 +844,7 @@ const composed: Command = { ...command, async run(args) {
         if (typeof flags.space === "string" && flags.space !== manager.space) continue;
         if (typeof flags.server === "string" && brokerAddressKey(flags.server) !== brokerAddressKey(manager.server)) continue;
         if (on !== undefined && on !== manager.instanceId) continue;
-        if (await readUpdateManagerContinuity(manager, flags, reportsRetainedExecution() ? retainedReads : readManagerContinuity, { retainGraph: reportsRetainedExecution() }) === "legacy") localVerdict = "legacy";
+        if (await readUpdateManagerContinuity(manager, flags, reportsRetainedExecution() ? retainedReads : readManagerContinuity, reportsRetainedExecution() ? reconcileCustody : {}) === "legacy") localVerdict = "legacy";
       }
     }
     if (process.platform !== "linux" && typeof flags.space !== "string") {
@@ -623,18 +854,14 @@ const composed: Command = { ...command, async run(args) {
         if (await updateRuntime.reportRunningManager({ ...flags, space: entry.space }) === "legacy") return "legacy";
       }
     }
-    if (localVerdict === "legacy" || (packageCheck === "offline" && blockedAgents.length > 0)) return "legacy";
+    if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
     if (blockedAgents.length) {
+      if (usesHostedGenerationWatcher()) return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
-      let consent = flags["stop-agents"] === true && process.env.COTAL_AUTO_UPDATE !== "1";
-      if (!consent && !askedToStop && process.env.COTAL_AUTO_UPDATE !== "1" && !process.env.COTAL_UPDATE_PARENT && process.stdin.isTTY && process.stdout.isTTY) {
-        askedToStop = true;
-        console.log(`These agents cannot survive this update: ${summary}`);
-        const input = createInterface({ input: process.stdin, output: process.stdout });
-        try { consent = /^(y|yes)$/i.test((await input.question("Stop these agents and continue the update? [y/N] ")).trim()); }
-        finally { input.close(); }
-      }
+      const consent = await consentToStop(flags, () => summary);
       if (!consent) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `cannot preserve running agents on this computer during update (${summary}); restarting would end them`, { remedy: "save their work, then run `cotal update --self --stop-agents` to stop them and finish the update" });
+      const afterConsent = await consentWorkflow(true);
+      if (afterConsent) return deferForWorkflow(afterConsent, standaloneReconcile, deferActivation);
       for (const row of blockedAgents) await row.stop();
     }
     return localVerdict;
@@ -645,23 +872,27 @@ const composed: Command = { ...command, async run(args) {
   }
   if (!(staged && args.values.self === true) && logicalExecutionEntry() && !updateRuntime.checkout() && args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT) cleanupExecutionStore(executionInstallRoot());
   await update(args, runtime);
+  if (finishRollback && finishNativeStartupRollback()) return;
   if (args.values.check === true || args.values.auto || args.values.notify || process.exitCode || packageCheck === "offline") return;
   reconcileInstalledLinuxPolicy();
-  if (packageCheck !== "current") await collectConnectorSets();
+  if (packageCheck !== "current" && !connectorSetsCollected && !parentOwnsConnectorSnapshot(recoveryAdmission)) await collectConnectorSets(args.values);
   if (admission && recoveryAdmission?.execution && recoveryAdmission.phase !== "restoring" && process.env.COTAL_UPDATE_PARENT === String(process.ppid)) refreshPinnedLauncher();
   // The daemon started this update and restarts itself once this process has exited. A restart
   // asked for from here would stop this process with the rest of the service.
   if (admission?.disposition === "deferred") {
+    if (recoveryAdmission?.phase === "restoring") return;
     if (systemdActivationDeferred()) {
       console.log(`machine daemon: ${admission.reason}. Activation was not attempted.`);
       return;
     }
-    console.log(`machine daemon activation deferred: ${admission.reason}; software update finished`);
+    console.log(isWorkflowUpdateWait(admission.reason) ? admission.reason : `machine daemon activation deferred: ${admission.reason}; software update finished`);
     return;
   }
   if (process.env.COTAL_AUTO_UPDATE === "1") return;
-  // Current packages need no Manager census or restart. Keep the guarded start of a stopped native service.
+  // Only an explicitly deferred activation needs a Manager census. Keep the guarded service start.
   if (packageCheck === "current") {
+    const entry = logicalExecutionEntry();
+    if (staged && entry && !process.env.COTAL_UPDATE_PARENT && await activateDeferredUpdate(entry, updateRuntime.version(), args.values, plan => { admission = plan; return consumeAdmission(args.values); }, args.values.self !== true)) return;
     const state = join(homeCotalDir(), "daemon");
     if (daemonObserved || !existsSync(unitReceiptFile({ state })) || await observeUpdateDaemon()) return;
   }
@@ -691,31 +922,17 @@ const composed: Command = { ...command, async run(args) {
     console.log(`${foreignDaemonUpdateReport(installation.installedEntry)} The daemon is running Cotal ${current.result.version}.`);
     return;
   }
+  if (releaseCurrentReconciliation) return;
   if (current.result.version !== expectedVersion) {
     const hosted = (current.result.managers ?? []).some((manager) => manager.pid !== undefined);
-    if (hosted) await managerViaDaemon({ paths }, { op: "managers-prepare-restart" });
-    try { await restartInstalled(paths, undefined, false, expectedVersion, detail => console.log(`machine daemon: ${detail}`)); }
-    catch (error) {
-      if (hosted && process.platform !== "win32") {
-        try { await managerViaDaemon({ paths }, { op: "managers-abort-restart" }); }
-        catch { /* The native restart failure remains the primary outcome. */ }
-      }
-      throw error;
-    }
+    if (!await restartHostedGeneration(paths, expectedVersion, hosted)) return;
   }
-  const deadline = Date.now() + 120_000;
-  for (;;) {
-    try {
-      const reply = await queryDaemon({ paths, timeoutMs: Math.min(20_000, Math.max(1, deadline - Date.now())) });
-      if (reply.ok && reply.result.version === expectedVersion && hostedSpaces.every((space) => reply.result.managers?.some((manager) => manager.space === space && manager.state === "answering"))) return;
-    } catch (error) {
-      if (!isDaemonStatusInterrupted(error) && !(error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code))) throw error;
-    }
-    if (Date.now() >= deadline) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the updated daemon did not restore its hosted Managers before the deadline", { remedy: "read \`cotal daemon status\` and the recorded daemon user service" });
-    await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(0, deadline - Date.now()))));
-  }
+  const parentConfirmsBroker = runtime.generationWaited === true || currentParentWaits(process.env, process.ppid, readUpdateRecovery() !== undefined);
+  await waitForHostedGeneration(paths, expectedVersion, hostedSpaces, standaloneReconcile && !runtime.generationWaited, parentConfirmsBroker);
   } finally {
+    releaseCurrentReconciliation?.();
     closeWindowsGeneration();
+    await releaseWorkflowHold?.();
     if (repairService) {
       if (repairServiceStopped) await startEnabledInstalled(repairService, undefined);
       try { await managerViaDaemon({ paths: repairService }, { op: "managers-abort-restart" }); }

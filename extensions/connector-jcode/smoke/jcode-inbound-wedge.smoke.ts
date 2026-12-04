@@ -27,6 +27,9 @@ import { fileURLToPath } from "node:url";
 import { CotalEndpoint, isReachable, mintLifecycleUid, seedChannelRegistry } from "@cotal-ai/core";
 import { freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
+import { inboundQueueActivity } from "../src/host-support.js";
+
+const queueSince = /^inbound: 1 automatic queued, oldest since (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)$/;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitFor<T>(name: string, read: () => T | undefined, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -203,11 +206,13 @@ try {
   let peerStatus = "";
   let peerActivity = "";
   let peerPresenceAt = 0;
-  operator.on("presence", (event: { type: string; presence: { card: { id: string; name: string }; status?: string; activity?: string } }) => {
+  let peerCondition: string | undefined;
+  operator.on("presence", (event: { type: string; presence: { card: { id: string; name: string }; status?: string; activity?: string; condition?: { code: string } } }) => {
     if (event.type !== "offline" && event.presence.card.name === "jcodepeer") {
       peerId = event.presence.card.id;
       peerStatus = event.presence.status ?? "";
       peerActivity = event.presence.activity ?? "";
+      peerCondition = event.presence.condition?.code;
       peerPresenceAt = Date.now();
     }
   });
@@ -216,7 +221,8 @@ try {
   const busyMs = 8_000;
 
   // --- Cell A: the initial automatic batch stays visible while its Cotal-owned run() is open ---
-  child = await spawnHost({ FAKE_JCODE_TURN_DELAY_MS: String(busyMs) }, join(sockRoot, "ci.sock"));
+  const initialMarker = "OPEN_LONG_TURN_INITIAL_1075";
+  child = await spawnHost({ FAKE_JCODE_TURN_DELAY_MS: String(busyMs), FAKE_JCODE_FAIL_ONCE_ON_CONTENT: initialMarker }, join(sockRoot, "ci.sock"));
   // The post-join notice turn (#2001) must complete before Cell A probes, else presence can interleave (#2055).
   await waitFor("the post-join notice turn completes before the initial-drive cell (#2001, #2055)", () =>
     entries().find(
@@ -228,20 +234,38 @@ try {
   );
 
   const initialSentAt = Date.now();
-  await operator.unicast(peerId!, "OPEN_LONG_TURN_INITIAL_1075");
+  await operator.unicast(peerId!, initialMarker);
+  const initialRequests = () => turnRequests().filter((entry) => String(entry.frame?.content).includes(initialMarker));
   await waitFor("the recipient's initial long Harness turn", () =>
-    turnRequests().find((entry) => String(entry.frame?.content).includes("OPEN_LONG_TURN_INITIAL_1075")),
+    initialRequests()[0],
   );
   const initialActivity = await waitFor(
     "presence activity names the initial automatic inbound batch while its run is open (#1075)",
-    () => (peerPresenceAt >= initialSentAt && /^inbound: 1 automatic queued, oldest \d+s$/.test(peerActivity) ? peerActivity : undefined),
+    () => (peerPresenceAt >= initialSentAt && queueSince.test(peerActivity) ? peerActivity : undefined),
     3_000,
   );
   check(
     "presence activity names the initial automatic inbound batch while its run is open (#1075)",
-    Date.now() - initialSentAt < busyMs && /^inbound: 1 automatic queued, oldest \d+s$/.test(initialActivity),
+    Date.now() - initialSentAt < busyMs && queueSince.test(initialActivity),
     { elapsedMs: Date.now() - initialSentAt, peerActivity: initialActivity },
   );
+  const sinceMs = Date.parse(queueSince.exec(initialActivity)![1]!);
+  check(
+    "the queue line names the receive instant of the oldest item, not an age that stays on screen",
+    sinceMs >= initialSentAt - 1_000 && sinceMs <= Date.now(),
+    { sinceMs, initialSentAt },
+  );
+  check(
+    "the queue line leaves the time out when the receive time is unknown, never a zero age",
+    inboundQueueActivity(2, undefined) === "inbound: 2 automatic queued" && inboundQueueActivity(1, 0) === "inbound: 1 automatic queued, oldest since 1970-01-01T00:00:00.000Z",
+  );
+  await waitFor("the initial turn reports a failure", () => peerCondition === "failed" ? true : undefined);
+  await waitFor("the same delivery reaches the Harness a second time", () => initialRequests()[1]);
+  const retryActivity = await waitFor("working retry with prior failure and no current condition", () =>
+    peerStatus === "working" && !peerCondition && peerActivity.includes("previous Cotal turn failed") ? peerActivity : undefined);
+  check("the retry keeps the original queue timestamp", retryActivity === `${initialActivity}, previous Cotal turn failed`, retryActivity);
+  await waitFor("the successful retry clears queue activity and returns to idle", () =>
+    peerStatus === "idle" && !peerCondition && !peerActivity ? true : undefined);
 
   await stopChild(child);
   child = undefined;

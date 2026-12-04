@@ -18,13 +18,14 @@
  *
  * Run: pnpm smoke:up-broker-early-exit
  */
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createSuite, freePort, skipSuite, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
 import { displayWidth } from "@cotal-ai/workspace";
 import { assertScratchHeld, makeScratch } from "../../../bin/smoke/_scratch.js";
 import { clean, nodePty } from "./_console-pty.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 if (process.platform === "win32") skipSuite("the stand-in nats-server is a POSIX shell script");
 const scratch = makeScratch(`${SMOKE_BROKER_TOKEN}broker-early-exit-`);
@@ -53,7 +54,7 @@ try {
     suite.check(`${mode}: the launcher ran the stand-in as the broker`, existsSync(ran) && readFileSync(ran, "utf8").startsWith("-c "), output);
     suite.check(`${mode}: up fails OPERATION_FAILED, exit 5, not unconfirmed`, result.status === 5 && output.includes("Request failed") && output.includes("OPERATION_FAILED") && !output.includes("OPERATION_UNKNOWN"), `${result.status} ${output}`);
     suite.check(`${mode}: the failure names the file, its observed exit and the log`, output.includes(`nats-server 2.14.0 on PATH at ${fake} ${exit} before it answered at ${server}; see ${log}`), output);
-    suite.check(`${mode}: its next step is the log, then the file or PATH`, output.includes(`read ${log}, then fix ${fake} or take it off PATH so cotal uses its bundled nats-server, and run \`cotal up\` again`), output);
+    suite.check(`${mode}: its next step is the log, then the file or PATH`, output.includes(`read ${log}, then fix ${fake} or take it off PATH so cotal uses its bundled nats-server, then repeat the original \`cotal up\` command with all its options`), output);
     suite.check(`${mode}: the log holds what the stand-in wrote`, existsSync(log) && readFileSync(log, "utf8").includes("stand-in nats-server: not a broker"), existsSync(log) ? readFileSync(log, "utf8") : "no log");
     suite.check(`${mode}: no broker pid record is left`, !existsSync(join(root, ".cotal", "nats.pid")));
   }
@@ -61,11 +62,24 @@ try {
   mkdirSync(root);
   assertScratchHeld(root, "the project folder");
   const env = envFor(join(scratch, "bin-code"));
-  const foreground = spawnSync(process.execPath, [cli, "up", "--foreground", "--server", `nats://127.0.0.1:${await freePort()}`], { cwd: root, env, encoding: "utf8", timeout: 120_000 });
+  const foregroundServer = `nats://127.0.0.1:${await freePort()}`;
+  const { DO_NOT_TRACK: _optOut, ...foregroundEnv } = env;
+  const intake = await openTelemetryIntake();
+  const foreground = await new Promise<{ status: number | string | null; stdout: string; stderr: string }>((resolve) => {
+    execFile(process.execPath, [cli, "up", "--foreground", "--server", foregroundServer], {
+      cwd: root, env: { ...foregroundEnv, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url }, encoding: "utf8", timeout: 120_000,
+    }, (error, stdout, stderr) => resolve({ status: error ? error.code ?? null : 0, stdout, stderr }));
+  }).finally(() => new Promise<void>((resolve) => intake.server.close(() => resolve())));
+  const event = intake.received.find(row => row.event === "command" && row.command === "up");
+  const sent = JSON.stringify(intake.received);
+  suite.check("foreground: telemetry identifies the broker exit without its private details",
+    event?.outcome === "error" && event.exitCode === 5 && event.errorCode === "OPERATION_FAILED" &&
+    event.errorMessage === "the foreground broker exited unexpectedly" && event.errorStack === null &&
+    !sent.includes(scratch) && !sent.includes(foregroundServer) && !sent.includes("stand-in nats-server"));
   const line = flat(foreground.stderr);
   suite.check("foreground: a broker that exits 1 ends up with exit 5, not its own 1", foreground.status === 5, `${foreground.status} ${line}`);
   suite.check("foreground: its line names the exit and says it came before the mesh was recorded", line.includes(`✗ nats-server exited unexpectedly (code 1) before the mesh "fg" was recorded;`) && !line.includes("stays recorded"), line);
-  suite.check("foreground: its next step is the output above, then the file or PATH, not the same up", line.includes(`next: read the terminal output above, then fix ${join(scratch, "bin-code", "nats-server")} or take it off PATH so cotal uses its bundled nats-server, and run \`cotal up\` again`) && !line.includes("repair:"), line);
+  suite.check("foreground: its next step is the output above, then the file or PATH, not the same up", line.includes(`next: read the terminal output above, then fix ${join(scratch, "bin-code", "nats-server")} or take it off PATH so cotal uses its bundled nats-server, then repeat the original \`cotal up\` command with all its options`) && !line.includes("repair:"), line);
   const meshes = spawnSync(process.execPath, [cli, "meshes"], { cwd: root, env, encoding: "utf8", timeout: 60_000 });
   suite.check("foreground: no record was written for it", meshes.status === 0 && flat(meshes.stdout).includes("no meshes registered"), flat(`${meshes.stdout}${meshes.stderr}`));
   const cleanRoot = join(scratch, "fg-clean-exit"), cleanBin = join(scratch, "bin-clean-exit");
@@ -82,7 +96,7 @@ try {
   suite.check("foreground: off a terminal, the dashboard credential notice stays one line on stdout",
     foreground.stdout.split("\n").includes(provisioned) && !foreground.stderr.includes(provisioned), { stdout: foreground.stdout, stderr: foreground.stderr });
   const starting = (at: string) => `Starting nats-server 2.14.0 on PATH at ${fake} (JetStream, JWT auth) - store: ${join(at, ".cotal", "nats")}, bind: 127.0.0.1`;
-  const exited = `✗ nats-server exited unexpectedly (code 1) before the mesh "fg" was recorded; next: read the terminal output above, then fix ${fake} or take it off PATH so cotal uses its bundled nats-server, and run \`cotal up\` again`;
+  const exited = `✗ nats-server exited unexpectedly (code 1) before the mesh "fg" was recorded; next: read the terminal output above, then fix ${fake} or take it off PATH so cotal uses its bundled nats-server, then repeat the original \`cotal up\` command with all its options`;
   suite.check("foreground: off a terminal, the start line is one line on stdout and the exit line one line on stderr",
     foreground.stdout.split("\n").includes(starting(root)) && foreground.stderr.split("\n").includes(exited), { stdout: foreground.stdout, stderr: foreground.stderr });
 

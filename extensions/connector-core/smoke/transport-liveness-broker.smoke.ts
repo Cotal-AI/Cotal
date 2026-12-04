@@ -955,6 +955,28 @@ try {
     check("an accepted status whose REAL acknowledgement times out reports outcome unknown", accepted && reply.isError === true && JSON.stringify(reply).includes("presence write outcome is unknown") && JSON.stringify(reply).includes("Read the roster before retrying"), reply);
     await ackAgent.setActivity("recovery control");
     check("ack-loss fixture can store presence again after the proxy releases replies", (await observer.readRoster()).roster.some((p) => p.card.name === "ack-loss-agent" && p.activity === "recovery control"));
+
+    // Drop the sender's roster response and first publish acknowledgement. Bob receives while
+    // replies are dropped; the second same-id publish can be acknowledged once replies resume.
+    const dmMarker = `ack-lost-dm-${ackPort}`;
+    await ackAgent.readRoster();
+    const auditNc = await connect({ servers });
+    const dmInfo = async () => (await jetstreamManager(auditNc)).streams.info(dmStream(ackSpace));
+    const before = await dmInfo().finally(() => auditNc.close());
+    check("the DM duplicate window covers the entire bounded retry", before.config.duplicate_window === 120_000_000_000);
+    holdAck = true;
+    const sending = ackClient.callTool({ name: "cotal_dm", arguments: { to: observer.ep.card.name, text: dmMarker } });
+    const arrived = await until(() => observer.inboxSnapshot(8).items.some((item) => item.text === dmMarker), 7_000);
+    holdAck = false;
+    const dmReply = await sending;
+    const dmResult = JSON.stringify(dmReply);
+    const copies = observer.inboxSnapshot(8).items.filter((item) => item.text === dmMarker);
+    const storedNc = await connect({ servers });
+    const after = await (await jetstreamManager(storedNc)).streams.info(dmStream(ackSpace)).finally(() => storedNc.close());
+    check("a DM already delivered during reply loss resolves as sent with a duplicate acknowledgement",
+      arrived && dmReply.isError !== true && dmResult.includes("duplicate publication") && copies.length === 1 && dmResult.includes(copies[0]!.id),
+      { arrived, copies: copies.length, reply: dmResult });
+    check("the retry stores exactly one DM in JetStream", after.state.last_seq === before.state.last_seq + 1);
   } finally {
     holdAck = false;
     await ackAgent.stop(); await observer.stop(); await ackClient.close(); await ackServer.close();
@@ -1006,10 +1028,11 @@ try {
     const stored = await manager.streams.getMessage(dmName, { last_by_subj: dmSubject });
     if (stored === null) throw new Error("the timed-out DM was not stored by the owned broker");
     check(
-      "a REAL DM publish timeout names its subject and unknown outcome while the message is stored",
+      "a REAL DM with no acknowledgement reports unconfirmed delivery and the stored message ID",
       dmError?.message.includes(JSON.stringify(dmSubject)) === true &&
-        dmError.message.includes("The send outcome is unknown") && dmError.cause instanceof Error &&
-        dmError.cause.name === "TimeoutError" && stored.json<{ parts: Array<{ text?: string }> }>().parts[0]?.text === dmText,
+        dmError.message.includes("Delivery is not confirmed") && dmError.cause instanceof AggregateError &&
+        dmError.cause.errors.length === 2 && dmError.message.includes(`message_id: ${stored.json<{ id: string }>().id}`) &&
+        stored.json<{ parts: Array<{ text?: string }> }>().parts[0]?.text === dmText,
       { error: dmError?.message, cause: (dmError?.cause as Error | undefined)?.name, stored: stored.seq },
     );
     await manager.streams.update(dmName, { no_ack: false });
@@ -1139,7 +1162,7 @@ try {
   for (const release of releases) release();
 }
 
-const EXPECTED_CELLS = 54;
+const EXPECTED_CELLS = 57;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);

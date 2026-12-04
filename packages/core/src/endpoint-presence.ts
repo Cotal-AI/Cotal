@@ -4,13 +4,14 @@ import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import type { ConsumerInfo } from "@nats-io/jetstream";
 import type { KV, KvEntry } from "@nats-io/kv";
-import { TimeoutError } from "@nats-io/transport-node";
+import { RequestError, TimeoutError } from "@nats-io/transport-node";
 import type { Presence, PresenceAgentEndpoint, PresenceStatus, PresenceCondition, AttentionMode, ChannelMode } from "./types.js";
 import { processRuntime } from "./process-runtime.js";
 import { lastKvEntries } from "./kv-scan.js";
+import { isStreamNotFound } from "./jetstream-missing.js";
 import { TTL_RECONCILE_CANARY_KEY } from "./streams.js";
-import { presenceBucket } from "./subjects.js";
-import { isPresenceRow, assertPresenceRow } from "./subjects.js";
+import { presenceBucket, isPresenceRow, assertPresenceRow, unknownPresenceStatus } from "./subjects.js";
+import { validSleepAt } from "./presence-text.js";
 import { assertValidName } from "./resolve.js";
 import { AGENT_LABEL_META_KEY, AGENT_MODEL_SET_META_KEY, AGENT_NAMING_META_KEY } from "./agent-endpoint.js";
 
@@ -66,6 +67,8 @@ export class EndpointPresence {
 
   /** Consecutive latest-evidence refusals on the current connection epoch. A success resets it. */
   private presenceWriteFailures = 0;
+  private presenceRecoveryAfter?: number;
+  private presenceRecovery?: { epoch: number; work: Promise<boolean> };
 
   /** One named non-transient warning per failed run. A success re-arms it. */
   private presenceWriteEscalated = false;
@@ -118,7 +121,7 @@ export class EndpointPresence {
    *  broker that keeps refusing the consumer create) is retried once per TTL, not per sweep tick. */
   private presenceRebindAt = 0;
 
-  private status: PresenceStatus = "idle";
+  private status: Exclude<PresenceStatus, "asleep"> = "idle";
 
   private activity?: string;
 
@@ -135,6 +138,7 @@ export class EndpointPresence {
 
   /** Advances on every condition change so an older in-flight put cannot be the final KV state. */
   private conditionRevision = 0;
+  private bearerCondition?: PresenceCondition;
 
   /** Read once at construction. Core publishes this opaque provider reference and never parses it. */
   private environment?: string;
@@ -149,6 +153,10 @@ export class EndpointPresence {
    *  a field the observer computes with was malformed. */
   private presenceBindingDrops = 0;
 
+  /** Bound the diagnostic memory held for unrecognized wire values. */
+  private readonly warnedPresenceStatuses = new Set<string>();
+  private warnedPresenceLength = 0;
+
   /** The presence/channel-registry watches' own handles. Each is an ORDERED push consumer: its idle
    *  heartbeat monitor lives on a JS timer independent of the connection, so a drain that doesn't
    *  `.stop()` it first leaves the monitor to fire into a closing connection every 30s, throwing
@@ -160,6 +168,9 @@ export class EndpointPresence {
   private notLiveMsg() { return this.deps.notLiveMsg(); }
   private emit(event: string, value: unknown) { return this.deps.emit(event, value); }
   private emitRecoverable(error: Error) { this.deps.recoverable(error); }
+
+  /** A restarted broker may have lost its memory bucket. A successful new put rules this out. */
+  presenceTransportReconnected(): void { this.presenceRecoveryAfter = this.presencePutGeneration; }
 
   configureEnvironment(environment: string | undefined): void { this.environment = environment; }
   seedChannelModes(modes: Record<string, ChannelMode> | undefined): void {
@@ -178,6 +189,8 @@ export class EndpointPresence {
   }
   resetConnection(): void {
     this.roster.clear();
+    this.presenceRecoveryAfter = undefined;
+    this.presenceRecovery = undefined;
     // A read in flight on the old connection must not land in the new connection's roster.
     this.presenceRead = undefined;
     this.presenceReadGeneration++;
@@ -225,6 +238,13 @@ export class EndpointPresence {
       let entries: KvEntry[];
       try {
         entries = await lastKvEntries(kv);
+        const recovery = this.presenceRecovery;
+        if (entries.length === 0 && recovery?.epoch === this.lifecycle.presenceEpoch && await recovery.work) {
+          entries = await lastKvEntries(kv);
+        }
+        if (entries.length === 0 && this.identity.doRegister && this.presenceRecoveryAfter !== undefined && this.roster.size > 0) {
+          throw new Error("presence has not been republished after reconnect");
+        }
       } catch (e) {
         if (!this.deps.isPublishPermissionDenied(e)) throw e;
         throw new Error(
@@ -299,6 +319,7 @@ export class EndpointPresence {
   /** Set the status, and with `activity` the activity line too, in one presence write, so no peer sees
    *  the new activity beside the old status. */
   async setStatus(status: PresenceStatus, activity?: string): Promise<void> {
+    if (status === "asleep") throw new TypeError("invalid presence status");
     this.assertPresenceUpdate({ status, ...(activity === undefined ? {} : { activity }) });
     if (activity !== undefined && activity !== this.activity) this.statusSince = this.activitySince = Date.now();
     if (activity !== undefined) this.activity = activity;
@@ -319,6 +340,15 @@ export class EndpointPresence {
     this.condition = condition ?? undefined;
     this.conditionRevision++;
     await this.publishPresence();
+  }
+
+  /** The last conclusive bearer refusal, separate from any condition reported by the harness. */
+  setBearerCondition(message: string | undefined): void {
+    if (message === this.bearerCondition?.message) return;
+    this.bearerCondition = message === undefined ? undefined : { code: "auth", message, since: Date.now() };
+    this.conditionRevision++;
+    if (message !== undefined) this.emitRecoverable(new Error(message));
+    void this.publishPresence().catch((error: Error) => this.emitRecoverable(error));
   }
 
   /** Publish the agent's global attention mode into presence (advisory observability). Mirror only -
@@ -410,6 +440,10 @@ export class EndpointPresence {
   }
 
   async publishPresence(): Promise<void> {
+    await this.writePresence(true);
+  }
+
+  private async writePresence(retryMissing: boolean): Promise<void> {
     if (!this.identity.doRegister || !this.conn.kv) return; // observers watch but never publish their own record
     const p: Presence = {
       card: this.identity.card,
@@ -418,7 +452,7 @@ export class EndpointPresence {
       ...(this.identity.ownLifecycleUid !== undefined ? { lifecycleUid: this.identity.ownLifecycleUid } : {}),
       runtime: processRuntime(this.identity.ownLifecycleUid),
       status: this.status,
-      condition: this.condition,
+      condition: this.bearerCondition ?? this.condition,
       environment: this.environment,
       activity: this.activity,
       statusSince: this.statusSince,
@@ -428,6 +462,9 @@ export class EndpointPresence {
       channelModes: this.channelModes,
       prompts: this.parts.principalServe.servedPrompts(),
       agentEndpoint: this.parts.principalServe.servedAgentEndpoint(),
+      sent: this.parts.principalServe.servedSent(),
+      options: this.parts.principalServe.servedOptions(),
+      nativeControls: this.parts.principalServe.servedNativeControls(),
       ts: Date.now(),
     };
     // Wire contract (SPEC §6): an OFFLINE record must not carry the advisory attention fields or
@@ -469,6 +506,11 @@ export class EndpointPresence {
         this.presenceWriteFailures++;
         this.escalatePresenceWriteFailureIfStuck();
       }
+      if (retryMissing && this.presenceRecoveryAfter !== undefined && generation > this.presenceRecoveryAfter &&
+        (isStreamNotFound(e) ||
+        (e instanceof Error && e.cause instanceof RequestError && e.cause.isNoResponders()))) {
+        if (await this.restorePresence(epoch)) return;
+      }
       if (e instanceof TimeoutError)
         throw new Error(
           `${e.message}. The presence write outcome is unknown: the broker may have stored the update. Read the roster before retrying.`,
@@ -489,6 +531,7 @@ export class EndpointPresence {
     const superseded = (this.presencePutSettled ?? 0) > generation;
     this.presencePutSettled = Math.max(this.presencePutSettled ?? 0, generation);
     if (epoch !== this.lifecycle.presenceEpoch || this.lifecycle.stopped || superseded) return;
+    if (this.presenceRecoveryAfter !== undefined && generation > this.presenceRecoveryAfter) this.presenceRecoveryAfter = undefined;
     // Presence writes may overlap. If this put carried an older condition, repair the KV with the
     // latest local state before returning so a late failure publish cannot resurrect after a new
     // turn cleared it. The revision is condition-specific; unrelated heartbeat overlap is unchanged.
@@ -497,6 +540,21 @@ export class EndpointPresence {
       return;
     }
     this.clearPresenceWriteFailure();
+  }
+
+  private async restorePresence(epoch: number): Promise<boolean> {
+    const kv = this.conn.kv;
+    if (!kv || epoch !== this.lifecycle.presenceEpoch || this.lifecycle.stopped) return false;
+    if (this.presenceRecovery?.epoch === epoch) return this.presenceRecovery.work;
+    const work = (async () => {
+      if (!await this.parts.connection.restorePresenceBucket(kv, epoch)) return false;
+      // Rebuild the record after the probe/create so its timestamp and status are current.
+      await this.writePresence(false);
+      return true;
+    })();
+    this.presenceRecovery = { epoch, work };
+    try { return await work; }
+    finally { if (this.presenceRecovery?.work === work) this.presenceRecovery = undefined; }
   }
 
   /** #1356: drop the presence-refusal record when the connection that OBSERVED those refusals goes
@@ -749,13 +807,41 @@ export class EndpointPresence {
     }
     if (!isPresenceRow(p, e.key)) {
       this.presenceBindingDrops++;
-      this.emitRecoverable(new Error(`dropped presence entry for key ${JSON.stringify(e.key)}: not a usable presence row (a record with card.id equal to its KV key, a non-blank string card.name, a known status, a finite ts, string display fields and a condition with a string code)`));
+      if (this.shouldWarnPresenceStatus(e.key, unknownPresenceStatus(p, e.key))) {
+        this.emitRecoverable(new Error(`dropped presence entry for key ${JSON.stringify(e.key)}: not a usable presence row (a record with card.id equal to its KV key, a non-blank string card.name, a known status, a finite ts, string display fields and a condition with a string code)`));
+      }
       return undefined;
     }
     // isPresenceRow is the one gate: it refuses a row whose card.id disagrees with the KV key, so a
     // forged or mis-keyed record never surfaces a spoofed roster identity. The write-side scoping
     // ($KV.<presenceBucket>.<own-id>) is the primary guard.
-    return p;
+    // The native controls counter is a hint and nothing more (SPEC §6): only its `seq`, and only beside
+    // an `agentEndpoint.nativeControls` that is true.
+    if (p.nativeControls !== undefined) {
+      const { nativeControls, ...rest } = p;
+      p = p.agentEndpoint?.nativeControls === true ? { ...rest, nativeControls: { seq: nativeControls.seq } } : rest;
+    }
+    const q = p as Presence;
+    if (q.status !== "asleep" && q.sleep === undefined) return q;
+    const { sleep, ...row } = q;
+    if (row.status !== "asleep") return row;
+    const { runtime, statusSince, activity, activitySince, activeAt, condition, environment, attention, channelModes, prompts, agentEndpoint, sent, options, nativeControls, ...asleep } = row;
+    const at = sleep?.at;
+    return validSleepAt(at) ? { ...asleep, sleep: { at } } : asleep;
+  }
+
+  private shouldWarnPresenceStatus(key: string, status: string | undefined): boolean {
+    if (status === undefined) return true;
+    const diagnostic = JSON.stringify([key, status]);
+    if (this.warnedPresenceStatuses.has(diagnostic)) return false;
+    this.warnedPresenceStatuses.add(diagnostic);
+    this.warnedPresenceLength += diagnostic.length;
+    for (const oldest of this.warnedPresenceStatuses) {
+      if (this.warnedPresenceLength <= 512 * 1024 || this.warnedPresenceStatuses.size === 1) break;
+      this.warnedPresenceStatuses.delete(oldest);
+      this.warnedPresenceLength -= oldest.length;
+    }
+    return true;
   }
 
   private applyPresence(id: string, raw: Presence): void {
@@ -808,6 +894,7 @@ export class EndpointPresence {
       prev.lifecycleUid === p.lifecycleUid &&
       sameRuntime(prev.runtime, p.runtime) &&
       prev.status === p.status &&
+      prev.sleep?.at === p.sleep?.at &&
       prev.activity === p.activity &&
       sameCondition(prev.condition, p.condition) &&
       prev.environment === p.environment &&
@@ -815,6 +902,10 @@ export class EndpointPresence {
       sameChannelModes(prev.channelModes, p.channelModes) &&
       prev.prompts?.open === p.prompts?.open &&
       prev.prompts?.seq === p.prompts?.seq &&
+      prev.sent?.waiting === p.sent?.waiting &&
+      prev.sent?.seq === p.sent?.seq &&
+      prev.options?.seq === p.options?.seq &&
+      prev.nativeControls?.seq === p.nativeControls?.seq &&
       sameAgentEndpoint(prev.agentEndpoint, p.agentEndpoint)
     ) {
       this.roster.set(id, p);
@@ -825,7 +916,7 @@ export class EndpointPresence {
     const type: "join" | "update" | "offline" =
       p.status === "offline"
         ? "offline"
-        : !prev || prev.status === "offline"
+        : p.status !== "asleep" && (!prev || prev.status === "offline")
           ? "join"
           : "update";
     this.emit("presence", { type, presence: p });
@@ -836,9 +927,10 @@ export class EndpointPresence {
    *  not show a stale `[focus]` or "locally muted #x" hint - SPEC: attention removed on offline sweep,
    *  channel modes reset on restart. `statusSince` goes too: it dated the live status, and an observer
    *  that derives offline from a stale heartbeat does not know when the peer left. `prompts` goes as
-   *  well, with `agentEndpoint`: an offline process serves nothing. card/activity/ts are kept. */
+   *  well, with `agentEndpoint` and `sent`: an offline process serves nothing. card/activity/ts are kept. */
   private toOffline(p: Presence): Presence {
-    return { ...p, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined };
+    const { sleep, ...row } = p;
+    return { ...row, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined, sent: undefined, options: undefined, nativeControls: undefined };
   }
 
   /** Mark a known peer offline (on KV delete/purge), keeping it in the roster. */
@@ -932,5 +1024,6 @@ function sameMetaValue(a: unknown, b: unknown): boolean {
 }
 
 function sameAgentEndpoint(a: PresenceAgentEndpoint | undefined, b: PresenceAgentEndpoint | undefined): boolean {
-  return a?.interrupt === b?.interrupt && a?.turn === b?.turn && a?.images === b?.images && a?.usage === b?.usage && a?.setModel === b?.setModel;
+  return a?.interrupt === b?.interrupt && a?.turn === b?.turn && a?.images === b?.images && a?.usage === b?.usage && a?.setModel === b?.setModel && a?.sent === b?.sent && a?.steer === b?.steer && a?.options === b?.options && a?.setOption === b?.setOption
+    && a?.nativeControls === b?.nativeControls && a?.nativeActions === b?.nativeActions;
 }

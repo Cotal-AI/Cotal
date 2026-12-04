@@ -1,0 +1,2 @@
+# Structured Claude native reads: closed projections, paging, privacy, and typed lack of writes.
+smoke:claude-native-reads

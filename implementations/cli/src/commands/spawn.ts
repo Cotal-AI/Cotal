@@ -71,6 +71,7 @@ import {
   retireTerminalSeat,
   seatExpiryAt,
 } from "@cotal-ai/workspace";
+import { localDiagnostic, recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { c, stderrLine } from "../ui.js";
 import { parseChannelFlag, spawnReadAcl } from "../lib/channel-flags.js";
 import { withProvisioner } from "../lib/provisioner.js";
@@ -79,7 +80,7 @@ import { displayCmd, displayProjectTrustFailure } from "../lib/self-exec.js";
 import { completedFlagValue, completingFlagValue, hasCompletedFlagValue, positionalsForCompletion } from "../lib/completion.js";
 import { preflightOrExit, resolveTargetOrExit } from "../lib/connect.js";
 import { onInstance } from "../lib/control.js";
-import { askSpawnPlace } from "../lib/manager-choice.js";
+import { askSpawnPlace, managerRosterHint } from "../lib/manager-choice.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { listDeclaredChannels, listDeclaredRoles, listPersonaNames } from "../lib/personas.js";
 import { personaCatalog, unreadablePersona } from "../lib/persona-files.js";
@@ -104,7 +105,7 @@ import {
   registerEnrollmentMesh,
   noExchangeEndpoint,
 } from "./spawn-enrollment.js";
-import { refuseDirectSpawnName, spawnFlags, spawnRerun, unsupportedVariantRemedy } from "./spawn-flags.js";
+import { checkPromptSupport, refuseDirectSpawnName, spawnFlags, spawnRerun, unsupportedVariantRemedy } from "./spawn-flags.js";
 import { connectorListed, launchManagedPersona, reportAlreadyRunning } from "./spawn-managed-launch.js";
 import { uniqueMeshName, provisionFreshForeground, provisionRemoteUserForeground, provisionUserForeground } from "./spawn-foreground.js";
 export { runBearerPreflight } from "./spawn-foreground.js";
@@ -224,9 +225,12 @@ export function validateSpawnArguments(args: ParsedArgs) {
   if (values.detach && direct) throw new CommandFailure("refused", "USAGE_INVALID", "--detach and direct foreground execution are different launch modes");
   if (direct && ((!values["dry-run"] && (values.json || values.plain)) || values.creds !== undefined || values.on !== undefined)) {
     const without = [...(!values["dry-run"] && values.json ? ["--json"] : []), ...(!values["dry-run"] && values.plain ? ["--plain"] : []), ...(values.creds !== undefined ? ["--creds"] : []), ...(values.on !== undefined ? ["--on"] : [])];
-    const foreground = `omit ${without.join(", ")} to launch in this terminal`;
+    const preview = values["dry-run"];
+    const foreground = `omit ${without.join(", ")} to ${preview ? "preview a launch in this terminal" : "launch in this terminal"}`;
     const managed = values.foreground ? "replace --foreground with -d" : "add -d";
-    throw new CommandFailure("refused", "USAGE_INVALID", "a spawn in this terminal takes no structured receipt, manager credential or manager pin", { remedy: directOnly ? foreground : `${foreground}, or ${managedCaller}${managed} to launch through a manager and get a receipt once the agent joins`, selfContained: true });
+    const action = preview ? "preview a managed launch" : "launch through a manager and get a receipt once the agent joins";
+    const message = preview ? "a foreground spawn preview takes no manager credential or manager pin" : "a spawn in this terminal takes no structured receipt, manager credential or manager pin";
+    throw new CommandFailure("refused", "USAGE_INVALID", message, { remedy: directOnly ? foreground : `${foreground}, or ${managedCaller}${managed} to ${action}`, selfContained: true });
   }
   if ((values.restarts === undefined) !== (values["restart-window"] === undefined)) throw new CommandFailure("refused", "USAGE_INVALID", "--restarts and --restart-window must be supplied together");
   if (values.restarts !== undefined) {
@@ -243,9 +247,9 @@ export function validateSpawnArguments(args: ParsedArgs) {
   if (!direct && !values.detach && needsDetach)
     throw new CommandFailure("refused", "USAGE_INVALID", "attaching to a manager's launch needs usable input and output terminals before an identity is allocated", { remedy: values.json || values.plain ? "add -d to wait for readiness without attaching" : "add -d to wait for readiness without attaching, or drop --on to run it in this terminal", selfContained: true });
   for (const field of ["harness", "agent", "model", "variant", "name", "cwd"] as const) if (values[field] !== undefined && !values[field]!.trim())
-    throw new CommandFailure("refused", "USAGE_INVALID", `--${field} cannot be empty`);
+    throw new CommandFailure("refused", "USAGE_INVALID", `--${field} cannot be empty`, field === "model" ? { remedy: "supply a model name, or remove the model option and its value to launch without a model override" } : undefined);
   if (values.events && values["no-events"]) throw new CommandFailure("refused", "USAGE_INVALID", "choose --events or --no-events, not both");
-  if (values.on !== undefined) onInstance(values.on, spawnRerun(values, args.positionals));
+  if (values.on !== undefined) onInstance(values.on, spawnRerun(values, args.positionals), managerRosterHint(values));
   try {
     parseLaunchOptions(values.opt);
     if (values.role !== undefined) assertValidRole(values.role);
@@ -287,6 +291,7 @@ function reportDirectPersonaReadFailure(path: string, code: string | undefined, 
   const target = { space, path };
   if (code === "ENOTDIR") {
     const failure = nonDirectoryPersonaPath(path, target);
+    recordTelemetryFailure(failure.outcome, failure.code);
     stderrLine("✗ ", failure.message, c.red);
     stderrLine("  ", failure.remedy!, c.dim);
     return;
@@ -303,7 +308,7 @@ function readDirectPersona(target: PersonaSite, path: string, ref: string, from:
   catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
     if (!(implicitDefault && code === "ENOENT")) {
-      if (e instanceof PersonaSourceError) throw new CommandFailure("refused", "SCHEMA_INVALID", e.message, { target: { space, path }, ...(e.remedy ? { remedy: e.remedy } : {}) });
+      if (e instanceof PersonaSourceError) throw localDiagnostic(new CommandFailure("refused", "SCHEMA_INVALID", e.message, { target: { space, path }, ...(e.remedy ? { remedy: e.remedy } : {}) }));
       if (handoff) stderrLine("✗ ", `cannot load the managed handoff persona: ${(e as Error).message}`, c.red);
       else if (code === "ENOENT") throw missingPersonaFailure(target, ref, from, path);
       else if (code === "ELOOP") {
@@ -581,6 +586,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       launchOptions,
     });
     if (refusal) {
+      recordTelemetryFailure("refused", "USAGE_INVALID", "the local model policy refused the foreground launch");
       stderrLine("✗ ", `${refusal}`, c.red);
       process.exit(1);
     }
@@ -603,7 +609,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   // That numbering is uncapped: static and open mode key the actor on the minted nkey, so the name
   // has no length to fit. The user-mode numbering, which stops at the actor bound, happens inside the
   // guarded provisioning below.
-  let name = target.mode === "user" ? requested : await uniqueMeshName(requested, { space, server, auth });
+  let name = target.mode === "user" ? requested : await uniqueMeshName(requested, { space, server, tls: target.tlsRequired, auth });
 
   const agentType = resolveAgentType({ flag: values.agent, pin: def.agent, callerDefault: callerHarness(space) });
   // Materialize the connector HERE, after the authoritative persona load (#869): the harness choice
@@ -660,9 +666,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       target: { space, path }, remedy: unsupportedVariantRemedy(values.variant, def.variant, path),
     });
   }
-  if (values.prompt !== undefined && !connector.supportsPrompt) {
-    throw new CommandFailure("refused", "USAGE_INVALID", `${agentType} connector does not support an initial prompt (prompt)`, { target: { space, path } });
-  }
+  checkPromptSupport(connector, values.prompt, { space, path });
   const modes = launchModes(connector, values.mode, { space, path });
   // Which of the operator's personal MCP servers to share with this agent: declared in the cotal
   // config (global ~/.config/cotal + the target mesh's .cotal), narrowed by an optional
@@ -776,7 +780,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     await attemptCleanup(failed, "creds file", () => rmSync(credsFile, { force: true }));
     await attemptCleanup(failed, "broker teardown", () =>
       mintCreds(auth, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: targetId, lifecycleUid } })
-        .then((dc) => deprovisionAgent({ servers: server, space, targetId, lifecycleUid, creds: dc })));
+        .then((dc) => deprovisionAgent({ servers: server, space, tls: target.tlsRequired, targetId, lifecycleUid, creds: dc })));
     if (failed.length) stderrLine("✗ ", `cleaning up after ${name}: ${describeCleanupFailures(failed)}`, c.red);
     else console.error(`  ↩ retired creds for ${name} (${why})`);
   };
@@ -956,7 +960,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       });
     } catch (error) {
       if (error instanceof CommandFailure) throw error;
-      throw new CommandFailure("refused", "USAGE_INVALID", rejectionText(error), { target: { space, path } });
+      throw localDiagnostic(new CommandFailure("refused", "USAGE_INVALID", rejectionText(error), { target: { space, path } }));
     }
     applyHandoffManagerInstance(spec, handoffManagerInstanceId);
     spec.env = { ...spec.env, ...modelPolicyEnv(cotalConfig, role) };
@@ -1013,6 +1017,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
         // The exec never started, so the just-provisioned static-auth identity is orphaned; roll it
         // back. (User-mode revoke runs unconditionally once this promise settles, below.)
         stderrLine("✗ ", `failed to launch ${spec.command}: ${e.message}`, (line) => line);
+        recordTelemetryFailure("failed", "OPERATION_FAILED", "the foreground agent could not be started");
         void retireProvision("exec failed").finally(() => {
           process.exitCode = 1;
           resolve();
@@ -1021,6 +1026,8 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       child.on("exit", (code, signal) => {
         signals.clearTimer();
         const exitSignal = signals.received() ?? signal;
+        if (exitSignal) recordTelemetryError("the foreground spawn was interrupted");
+        else if (code) recordTelemetryFailure("failed", "OPERATION_FAILED", "the foreground agent exited unsuccessfully");
         process.exitCode = exitSignal ? 128 + osConstants.signals[exitSignal] : (code ?? 0);
         resolve();
       });

@@ -65,7 +65,7 @@ function readFile(): TelemetrySettings | undefined {
   const s = parsed as Record<string, unknown>;
   if (s.v !== 1) throw invalid("v must be 1");
   if (!isLevel(s.level)) throw invalid("level must be off, minimal or regular");
-  if (typeof s.installId !== "string" || !/^[0-9a-f-]{36}$/.test(s.installId)) throw invalid("installId must be a uuid");
+  if (typeof s.installId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(s.installId)) throw invalid("installId must be a lowercase UUID v4");
   if (!isIso(s.createdAt)) throw invalid("createdAt must be a date");
   if (s.noticeShownAt !== undefined && !isIso(s.noticeShownAt)) throw invalid("noticeShownAt must be a date");
   if (s.lastInstallEventAt !== undefined && !isIso(s.lastInstallEventAt)) throw invalid("lastInstallEventAt must be a date");
@@ -136,6 +136,19 @@ export function telemetryLevelFromEnv(env: NodeJS.ProcessEnv): { level: Telemetr
   if (named === undefined || named === "") return undefined;
   if (!isLevel(named)) throw new CommandFailure("refused", "USAGE_INVALID", "COTAL_TELEMETRY must be off, minimal or regular", { remedy: "unset it, or set it to one of those levels" });
   return { level: named, source: "COTAL_TELEMETRY" };
+}
+
+/** Record an environment opt-out in the settings file, for a background service this process
+ *  installs or repairs. The service starts with its own unit's environment, not this process's, so
+ *  the file is the setting it reads. Only `off` is recorded, and a recorded `off` is never switched
+ *  back on. Returns whether the file changed. */
+export function recordEnvironmentOptOut(env: NodeJS.ProcessEnv): boolean {
+  if (telemetryLevelFromEnv(env)?.level !== "off") return false;
+  return withLockedSettings((current) => {
+    if (current?.level === "off") return false;
+    write({ ...(current ?? freshSettings()), level: "off" });
+    return true;
+  });
 }
 
 /** The level in force and where it comes from, with the settings file that holds the install id

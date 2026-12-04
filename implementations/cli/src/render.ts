@@ -48,6 +48,8 @@ function feedLine(e: FeedEntry, ascii: boolean): string {
 }
 
 function presenceLine(ev: PresenceEvent, ascii: boolean): string {
+  if (ev.presence.status === "asleep")
+    return `${ts(Date.now())} ${c.dim("status ")} ${who(ev.presence.card)} is asleep (${statusBadge(ev.presence.status, !ascii)})`;
   const label =
     ev.type === "join"
       ? c.green("join   ")

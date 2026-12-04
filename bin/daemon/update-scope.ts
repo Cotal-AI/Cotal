@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
-import { claimUpdateClosureAccess, inspectGlobalUpdateChild, readUpdateRecovery } from "@cotal-ai/workspace";
+import { claimUpdateClosureAccess, inspectGlobalUpdateChild, isWaitingRestore, readUpdateRecovery } from "@cotal-ai/workspace";
 import { updateRuntime } from "@cotal-ai/cli/update";
 import { queryDaemon } from "./client.js";
 import { daemonPaths } from "./endpoint.js";
@@ -60,6 +60,11 @@ export async function adoptAutomaticUpdateChild(): Promise<boolean | void> {
     await pause();
   }
   const paths = daemonPaths();
+  if (isWaitingRestore(readUpdateRecovery())) {
+    const current = await queryDaemon({ paths });
+    // This branch never requests a restart. The parent still verifies daemon readiness.
+    if (current.ok && current.result.version === updateRuntime.version() && authenticate()) return false;
+  }
   const receipt = readFileSync(unitReceiptFile(paths), "utf8");
   const plan = planUninstall(paths, process.env.COTAL_DAEMON_HOME);
   if (plan.mechanism !== "systemd-user" || !installedDaemonIdentity(paths, process.env.COTAL_DAEMON_HOME).same) throw new Error("automatic update does not own this systemd installation");
@@ -104,4 +109,19 @@ export async function adoptAutomaticUpdateChild(): Promise<boolean | void> {
     if (Date.now() >= deadline) throw new Error("scope job completion and stable updater membership were not established");
     await pause();
   }
+}
+
+/** Activation may retire the daemon while the updater is still awaiting the next generation. */
+export function automaticUpdateOutsideDaemon(): boolean {
+  try {
+    const recovery = readUpdateRecovery();
+    const owner = recovery?.owner;
+    if (recovery?.admission?.disposition !== "retain-hosted" || recovery.phase !== "verified-ready" || !owner || processBirth(owner.pid) !== owner.start) return false;
+    const receipt = readFileSync(unitReceiptFile(daemonPaths()), "utf8");
+    const token = createHash("sha256").update(`${receipt}\0${owner.pid}\0${owner.start}\0${owner.nonce}`).digest("hex");
+    const scope = `cotal-update-${token.slice(0, 32)}.scope`;
+    const controlGroup = group(owner.pid);
+    return controlGroup.endsWith(`/${scope}`) && controlGroup !== group(process.pid) && property(scope, "Description") === `Cotal update ${token}`
+      && property(scope, "Transient") === "yes" && property(scope, "ControlGroup") === controlGroup;
+  } catch { return false; }
 }

@@ -94,6 +94,18 @@ console.log("profile isolation");
 {
   const pr = { owner: caller.owner, actor: caller.actor, connId: caller.actor, lifecycleUid: caller.uid };
   const pluginStream = pluginChannelStream(space);
+  for (const [direction, rows] of [
+    ["pub", { sub: { allow: ["probe.allowed"] } }],
+    ["sub", { pub: { allow: ["probe.allowed"] }, sub: { allow: [] } }],
+    ["pub", { pub: { deny: [">"] }, sub: { allow: ["probe.allowed"] } }],
+  ] as const) {
+    let reason = "";
+    try { withLegacyPluginChannelDeny(space, rows, true); } catch (e) { reason = String(e); }
+    ok(`routed wrapper refuses implicit ${direction} allow`, reason.includes(`explicit nonempty ${direction}.allow`));
+    ok(`off wrapper leaves ${direction} bytes alone`, withLegacyPluginChannelDeny(space, rows, false) === rows);
+  }
+  const routedProbe = importNativeSubjectPermissions(permissionsFor("probe", space, pr, { pluginChannelsEnabled: true }));
+  ok("the routed probe still denies all publishes", !issuedPermitsSubject(routedProbe.publish, "probe.allowed"));
   const reserved = legacyPluginChannelFilters(space);
   const offName = `${PLUGIN_CHANNEL_ROOT}.*.>`;
   const disabledAgent = permissionsFor("agent", space, pr, { pluginChannelsEnabled: false, allowSubscribe: [offName], allowPublish: [offName] });
@@ -278,6 +290,11 @@ console.log("capabilities");
   ok("admin from a non-admin spawner is refused", same(a, ["capabilities:admin"]), a);
   const u = names(over(evidence({ capabilities: ["spawn"] }), { capabilities: ["superuser"] }));
   ok("an unknown token is refused, never read as an empty grant", same(u, ["capabilities:superuser"]), u);
+  // The `artifacts` token (A1, draft) delegates like spawn: only a spawner that holds it hands it on,
+  // and holding spawn or run does not imply it.
+  const art = names(over(evidence({ capabilities: ["spawn", "run"] }), { capabilities: ["artifacts"] }));
+  ok("artifacts from a spawner without it is refused, even one holding spawn and run", same(art, ["capabilities:artifacts"]), art);
+  ok("artifacts from an artifacts holder is within", over(evidence({ capabilities: ["artifacts"] }), { capabilities: ["artifacts"] }).length === 0);
 }
 
 console.log("ceiling modes");

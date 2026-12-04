@@ -31,8 +31,7 @@ writes anything. **Change an answer** asks every question again with the answers
 **Cancel** saves nothing.
 
 Without a terminal, or with `--yes`, `--no-input`, or `--json`, `scriptedInputs` takes the inputs
-from the flags and refuses a missing one. That refusal (`MissingFlags`) prints the scripted form
-without the command help.
+from the flags and refuses a missing one. That refusal (`MissingFlags`) names the options to add to the original command, using the value placeholders from `setupFlags`.
 
 On a terminal the destination question also offers Cloud. `askCloud` lists the registered spaces
 whose catalog came from the Cotal Cloud sign-in. With none it runs the registered `login` command
@@ -41,8 +40,7 @@ the project folder when the space is not bound to one. The answer is saved as a 
 destination, so the rest of setup is the same as for any registered space.
 
 Setup refuses the flag value `--destination cloud` before anything else, because a script cannot
-approve a sign-in. The refusal gives the scripted route. `cotal login` registers the space, and
-setup then runs with `--destination self-hosted`.
+approve a sign-in. The refusal directs the operator to sign in if the space is not registered, then change the destination to `self-hosted` in the original command. The other setup options still apply.
 
 `runtimeChoices` lists `pty`, every official runtime with its host tools from
 `OFFICIAL_RUNTIME_TOOLS`, and each installed third-party runtime. A script's runtimes are its
@@ -294,7 +292,7 @@ daemon, the durable backstop, in auth mode only. Open mode has none. They re-exe
 detached with a pre-minted scoped `delivery.creds`.
 
 The starter writes `.cotal/delivery.<key>.pid` and `.cotal/delivery.<key>.log`, where `<key>` is
-the space key ([Config](config.mdx#project-files)). Because the names carry the key, one root can run
+the space key ([Config](config-reference.mdx#project-files)). Because the names carry the key, one root can run
 one daemon per space.
 
 ### The manager writes its own pidfile
@@ -308,7 +306,7 @@ The starter writes `.cotal/manager.<key>.log`, and `managerUp(space)` checks tha
 record. The manager itself writes `.cotal/manager.<key>.pid`. That way, a supervisor started by a
 container entrypoint, by cron, or by hand is recorded the same way as a detached `cotal up`. Readers
 verify that the recorded pid is alive and is a supervisor before they trust it
-([Config](config.mdx#project-files)).
+([Config](config-reference.mdx#project-files)).
 
 ### The web dashboard is not started by `cotal up`
 
@@ -389,7 +387,12 @@ self-registers only when imported, and the CLI imports it only once it is instal
 
 The CLI seeds the connectors before the first command of each boot that is not a read. It uses the
 same `cotal ext add` path a third party uses, so the connectors are ordinary extensions you can
-`cotal ext remove`. A command or subcommand that declares `reads` installs and refreshes nothing.
+`cotal ext remove`. The first `cotal ext remove` on a machine that has not seeded still seeds,
+because that command is what installs the built-ins. Once a seed has failed and no installer is
+still writing, `cotal ext remove` leaves that seed alone, so taking the recorded extension out is
+not refused before it runs. Ordinary startup still refuses an interrupted seed or a recovery journal.
+A child that may still be installing also refuses removal under the extension writer lock, even if
+startup seeding was skipped. A command or subcommand that declares `reads` installs and refreshes nothing.
 The CLI never imports a built-in whose installed version differs from the binary's. Its error names
 the package and the `cotal ext seed` remedy instead.
 
@@ -470,9 +473,11 @@ record:
 - It compares the prefix tree with its lock once. An optional entry can leave this host out through
   its `os`, `cpu`, or `libc` list, under npm's own `checkPlatform` rule with negations and `any`
   included. Such an entry is absent by design, and verify mode does not count it as missing.
-- Extension installs and removals explicitly include optional dependencies, even when npm configuration
-  sets `omit=optional`. Host-compatible native packages are installed, and npm still excludes packages
-  for other platforms. The operator's npm configuration is not rewritten.
+- Extension installs and removals explicitly include optional dependencies and enable the prefix
+  lockfile, even when npm configuration sets `omit=optional` or `package-lock=false`. Host-compatible
+  native packages are installed, npm still excludes packages for other platforms, and
+  `package-lock.json` stays current in the extensions prefix. The operator's npm configuration is
+  not rewritten.
 - It reinstalls a built-in only when something differs, so a current install pays no reinstall. An
   operator-managed entry always counts as a difference.
 
@@ -520,13 +525,18 @@ Before an upgraded generation commits, the reconcile also refreshes the harness 
 installed, through each connector's setup provider. The first ordinary command after an npm upgrade
 therefore takes the same harness-refresh path as `cotal update`.
 
-The provider runs even when its native executable is unavailable. An installed integration that
-cannot be updated then fails, and it stays in the upgrade checks. A refresh failure leaves the older
-stamp and the recovery cursor intact.
+The provider runs even when its native executable is unavailable. If neither `claude` on `PATH`
+nor Desktop's bundled Code executable is available, the Claude provider reports the deferral and
+leaves the installed plugins unchanged. The next `cotal update` checks them again. An executable
+that fails to run still produces an error. A refresh failure leaves the older stamp and the
+recovery cursor intact.
 
 When Claude's update does not reach a plugin installation at local or project scope, the refresh
-warns and lets the generation commit. That way, one project's record cannot block every command. A
-user-scope installation that does not update still fails.
+warns and lets the generation commit. That way, one project's record cannot block every command.
+The Claude Code and Codex refresh providers also defer when a file occupies the marketplace path.
+They leave the file untouched and tell the user to move it aside. Explicit setup still fails at that path.
+Other failures to refresh a Claude user-scope installation prevent the generation from committing
+unless the provider defers the refresh.
 
 The reconcile lock stays held while the reconcile releases the extension writer lock for provider
 loading and native refresh. The reconcile then reacquires the writer lock. A manifest change during
@@ -563,10 +573,25 @@ inspection does not invoke `ps`. Each inspection reads the owner record once and
 with the observed inode. Reclaim checks both again under its sentinel before it removes the lock
 file it judged.
 
-The reconcile journals a crash cursor before each connector mutation. On a setup retry, reconcile
-checks the staged add and the seed records under both locks. When those records identify an
-interrupted first install and no installer is active or ambiguous, setup uses the same verified
-reinstall as `cotal ext seed --repair`. A missing generation stamp alone is not enough.
+The reconcile journals a crash cursor before each connector mutation. A verify pass installs the
+built-ins and the optional extensions together, into one stage, and promotes that stage once.
+A missing first-party operator package does not void the proof of a built-in that is already
+identical. The check still includes hoisted dependencies. If only the operator reinstall fails,
+`cotal update` names the package, exits non-zero and leaves no seed cursor. If the same update
+also needed to reinstall a built-in, the failed cursor stays. For automatic operator reconciliation,
+npm uses its configured request timeout (five minutes per request by default) and fetch retries. If
+the stopped installer reports no route, a DNS failure, a refused connection or an offline cache miss,
+the CLI warns and runs the command without advancing the seed stamp. It defers another automatic
+attempt for 60 seconds using the `seed/operator-fetch.retry` file. Each command that defers an attempt
+prints a one-line reminder on stderr. If npm times out or exhausts its retries on a transient registry
+error, the CLI warns and continues without creating a retry hint. `cotal update` retries immediately.
+Explicit `cotal ext seed` still reports the failure and exits non-zero. When npm is offline with an
+empty cache, Cotal refuses to remove a missing optional extension from a packed install if a required
+registry dependency of a retained built-in is missing from disk. The refusal runs no npm command and
+prints the command to retry online. On a setup retry, reconcile checks the staged add and the seed
+records under both locks. When those records identify an interrupted first install and no
+installer is active or ambiguous, setup uses the same verified reinstall as `cotal ext seed
+--repair`. A missing generation stamp alone is not enough.
 When reconcile cannot establish safe recovery, it keeps the cursor and reports the repair command.
 A SIGTERM to the seed command lets the current transaction finish, then stops
 before another starts. If an ordinary install verified, cancellation clears the cursor without

@@ -4,10 +4,10 @@ import type { PresenceView, RosterEntry } from "../api/types.js";
 import { visibleName } from "./names.js";
 import type { StaleMark } from "./snapshot.js";
 
-export type Status = "working" | "waiting" | "idle" | "offline";
+export type Status = RosterEntry["status"];
 
 /** Waiting first: the Agents view leads with who needs a human. */
-export const STATUS_ORDER: Status[] = ["waiting", "working", "idle", "offline"];
+export const STATUS_ORDER = Object.keys({ waiting: true, working: true, idle: true, asleep: true, offline: true } satisfies Record<Status, true>) as Status[];
 
 export interface RosterRow {
   id: string;
@@ -45,14 +45,14 @@ const eventsFlag = (meta: Record<string, unknown> | undefined): Pick<RosterRow, 
   return v === "on" || v === "off" ? { events: v } : {};
 };
 
-/** A status's place in `STATUS_ORDER`. The wire can carry a status outside the four, which sorts
+/** A status's place in `STATUS_ORDER`. A status outside the list sorts
  *  after all of them rather than before them. */
 const rank = (status: string): number => {
   const i = STATUS_ORDER.indexOf(status as Status);
   return i === -1 ? STATUS_ORDER.length : i;
 };
 
-/** The roster shaped for a list: online only unless asked, sorted by status then name. */
+/** The roster shaped for a list: hide offline peers unless asked, sorted by status then name. */
 export function rosterRows(roster: RosterEntry[], opts: { includeOffline?: boolean } = {}): RosterRow[] {
   return roster
     .filter((p) => opts.includeOffline || p.status !== "offline")
@@ -76,10 +76,10 @@ export function rosterRows(roster: RosterEntry[], opts: { includeOffline?: boole
     }));
 }
 
-/** How many rows hold each of the four statuses. A row whose status is none of them counts toward
+/** How many rows hold each known status. A row whose status is none of them counts toward
  *  none, so no count becomes `NaN`. */
 export function statusCounts(rows: RosterRow[]): Record<Status, number> {
-  const counts: Record<Status, number> = { working: 0, waiting: 0, idle: 0, offline: 0 };
+  const counts: Record<Status, number> = { working: 0, waiting: 0, idle: 0, asleep: 0, offline: 0 };
   for (const r of rows) if (STATUS_ORDER.includes(r.status)) counts[r.status] += 1;
   return counts;
 }
@@ -89,7 +89,7 @@ export const waiting = (rows: RosterRow[]): RosterRow[] => rows.filter((r) => r.
 /** Stalest heartbeat among LIVE rows only. Offline ages grow forever and are pure noise in a
  *  golden-signal slot; among live rows this catches a lapsed heartbeat before the offline flip. */
 export function oldestLiveBeat(rows: RosterRow[]): number | undefined {
-  const beats = rows.filter((r) => r.status !== "offline" && typeof r.ts === "number").map((r) => r.ts);
+  const beats = rows.filter((r) => r.status !== "offline" && r.status !== "asleep" && typeof r.ts === "number").map((r) => r.ts);
   return beats.length ? Math.min(...beats) : undefined;
 }
 

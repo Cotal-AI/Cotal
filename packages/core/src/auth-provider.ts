@@ -483,6 +483,8 @@ export interface AuthProvider extends Extension {
     store: SecretStore;
     dir: string;
     space: string;
+    /** Explicit trusted broker target for delegation. If omitted, the provider can use the space's bound registration. */
+    broker?: { server: string; tlsRequired?: boolean };
     owner: string;
     actor: string;
     scope: string[];
@@ -557,6 +559,8 @@ export interface AuthProvider extends Extension {
     actor: string;
     actorToken: string;
     sentinelCreds: string;
+    /** Include the current root's expiry from the local auth service, when supported. */
+    includeRootExpiry?: boolean;
   }): Promise<RetainedAgentAuthority>;
   /**
    * Registry name of the provider's self-registered {@link Command} that prints ONE fresh agent
@@ -652,6 +656,8 @@ export interface AuthSpaceCatalogResult {
   snapshot?: unknown;
   fetchedAt?: string;
   error?: string;
+  /** On `failed`: the provider explicitly rejected the cached session used for this refresh. */
+  sessionRejected?: true;
   /** On `failed`: the previous refresh of this account failed too, with no success since, so this
    *  failure continues an outage an earlier preparation already returned. */
   ongoing?: boolean;
@@ -695,6 +701,8 @@ export interface RetainedAgentAuthority {
   allowPublish: string[];
   role?: string;
   parent?: string;
+  /** Epoch milliseconds of this incarnation's root credential. Absent when that credential does not exist yet. */
+  rootExpiresAt?: number;
 }
 
 /** The ONE registered auth provider, or a thrown sentence naming the fix. More than one registered

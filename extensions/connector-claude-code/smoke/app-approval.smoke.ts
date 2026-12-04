@@ -62,6 +62,16 @@ process.exitCode = 1;
     await assert.rejects(oldHost.open("local", "old_cli"), /Update Cotal.*cotal setup/);
     console.log("  ✓ an older recorded CLI is refused with an upgrade remedy, not a permission fallback");
   } finally { await oldHost.closeAll(); }
+  const refusal = "the connector config folder is not protected against other local writers";
+  try {
+    writeFileSync(cli, `process.stderr.write(${JSON.stringify(`earlier note\n\x1b[31m✗ ${refusal}\x1b[0m\r\n`)}); process.exitCode = 1;`);
+    await assert.rejects(host.open("local", "startup_refusal"), (e: unknown) => e instanceof Error && e.message === refusal);
+    writeFileSync(cli, `console.error("unrelated stderr"); console.log(JSON.stringify({ok:false,error:"structured refusal"})); process.exitCode = 1;`);
+    await assert.rejects(host.open("local", "startup_refusal"), (e: unknown) => e instanceof Error && e.message === "structured refusal");
+    writeFileSync(cli, "process.exitCode = 1;");
+    await assert.rejects(host.open("local", "startup_refusal"), /did not return an identity result/);
+    console.log("  ✓ startup failure reports the final CLI diagnostic, while JSON and empty-stderr failures keep their own results");
+  } finally { await host.closeAll(); }
 } finally {
   await host.closeAll();
   rmSync(root, { recursive: true, force: true });
