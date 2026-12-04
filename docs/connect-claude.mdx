@@ -102,10 +102,10 @@ the Manager starts. You do not need to prepare a local space. If registration fa
 reported cause and retry the launch. If you installed `claude` in a directory not on the daemon's
 `PATH`, let any seats on that Manager stop and run `cotal daemon setup --space <space>` on that computer.
 
-For a computer where you prepare the space yourself, run:
+For a computer where you prepare the space yourself, run `cotal setup --configure-only` in an interactive terminal and answer the prompts. In a script, name the destination, harness, project folder and space explicitly. For example, from your project folder:
 
 ```bash
-cotal setup --configure-only
+cotal setup --destination local --harness claude --project . --space main --configure-only
 ```
 
 Setup installs the `cotal` plugin at user scope and seeds a `default` persona.
