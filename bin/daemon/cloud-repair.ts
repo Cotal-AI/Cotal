@@ -87,6 +87,7 @@ export interface RepairAck {
   readonly repaired?: boolean;
   readonly reason?: "plan-changed" | "needs-this-computer" | "needs-consent";
   readonly steps?: readonly AckStep[];
+  readonly trimmed?: true;
 }
 
 /** Read the request Cloud wrote. Undefined when there is none or it has no usable revision. Only the
@@ -164,13 +165,32 @@ export function ackStep(step: RepairStep | AppliedStep, spaceId: (slug: string) 
   };
 }
 
-/** Keep the ack within its share of the heartbeat: at most 32 steps, then no change words, then fewer steps. */
-export function boundedAck(ack: RepairAck): RepairAck {
-  const size = (value: RepairAck) => Buffer.byteLength(JSON.stringify(value), "utf8");
-  let steps = ack.steps?.slice(0, ACK_MAX_STEPS);
-  let bounded: RepairAck = steps ? { ...ack, steps } : ack;
-  if (steps && size(bounded) > ACK_MAX_BYTES) { steps = steps.map(({ change: _change, ...rest }) => rest); bounded = { ...ack, steps }; }
-  while (steps?.length && size(bounded) > ACK_MAX_BYTES) { steps = steps.slice(0, -1); bounded = { ...ack, steps }; }
+const ackBytes = (ack: RepairAck) => Buffer.byteLength(JSON.stringify(ack));
+
+/** Take at most 32 steps, then remove change text and trailing steps to reduce the size. */
+function boundedAck(ack: RepairAck, maxBytes: number): RepairAck {
+  const steps = ack.steps?.slice(0, ACK_MAX_STEPS);
+  const bounded = steps ? { ...ack, steps } : ack;
+  if (!steps || ackBytes(bounded) <= maxBytes) return bounded;
+  const compact: AckStep[] = [];
+  for (const step of steps) {
+    if (!step || typeof step !== "object" || Array.isArray(step)) break;
+    const { change: _, ...rest } = step;
+    compact.push(rest);
+  }
+  const result = { ...ack, steps: compact };
+  while (compact.length && ackBytes(result) > maxBytes) compact.pop();
+  return result;
+}
+
+export function fitRepairAck(ack: RepairAck, maxBytes: number): RepairAck | undefined {
+  // Cloud discards the trim marker. Never show an incomplete plan as one a person can approve.
+  if (!Array.isArray(ack.steps) || (ack.state !== "applied" && ack.state !== "failed")) return;
+  const bounded = boundedAck({ ...ack, trimmed: true }, maxBytes);
+  const kept = bounded.steps?.length ?? 0;
+  // Keep the outcome of every step that ran, including the failed step.
+  if (!kept || ackBytes(bounded) > maxBytes || ack.steps.slice(kept).some(step => step?.changed === true || step?.failed === true)) return;
+  if (ack.state === "failed" && !bounded.steps?.some(step => step?.failed === true)) return;
   return bounded;
 }
 
@@ -270,7 +290,7 @@ export function createCloudRepair(runner: CloudRepairRunner, opts: {
     const current = records.get(key)!;
     // A waiting apply that is still waiting sends nothing new.
     if (ack.state === "waiting" && current.ack?.state === "waiting" && current.ack.revision === ack.revision) return;
-    save(key, { handled: ack.state === "waiting" ? current.handled : Math.max(current.handled, ack.revision), ack: boundedAck(ack) });
+    save(key, { handled: ack.state === "waiting" ? current.handled : Math.max(current.handled, ack.revision), ack: boundedAck(ack, ACK_MAX_BYTES) });
     for (const listener of listeners) { try { listener(key); } catch { /* a listener never stops an ack */ } }
   };
   const ackSteps = (key: string, items: readonly (RepairStep | AppliedStep)[]) => {
@@ -385,7 +405,7 @@ export function createCloudRepair(runner: CloudRepairRunner, opts: {
       }
       if (pending.size) kick();
     },
-    /** The latest ack for this account. Once it has handled any revision, every heartbeat carries it. */
+    /** The latest saved ack for this account, before fitting it into a heartbeat. */
     ack(account: RepairAccount): RepairAck | undefined { return record(account).ack; },
     /** Called with an account's key when it has a new ack to send. */
     onAck(listener: (key: string) => void) { listeners.add(listener); },

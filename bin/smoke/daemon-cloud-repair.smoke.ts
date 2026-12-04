@@ -20,6 +20,7 @@
  *  C10 an apply waiting on the gate is withdrawn by a newer plan: the plan is answered and the apply never runs;
  *  C11 once an ack exists, every heartbeat after it carries an ack;
  *  C12 an unknown request kind is answered unsupported and runs nothing.
+ *  C13 a large saved ack is shortened or omitted so a registration can still be followed by a desired-spaces read.
  * Then the repair door alone, with a recording runner:
  *  U1  one read of the computer answers two accounts, each for its own spaces only, and an apply runs
  *      bound to the requesting account's spaces;
@@ -44,17 +45,21 @@
  * Run: tsx bin/smoke/daemon-cloud-repair.smoke.ts   (Linux and macOS)
  */
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { closeSync, constants, mkdirSync, mkdtempSync, openSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { lockExclusiveNb } from "@cotal-ai/seat";
-import { saveIdpSession } from "@cotal-ai/auth";
+import { saveIdpSession, signedInMachineAccounts } from "@cotal-ai/auth";
 import { skipSuite } from "@cotal-ai/smoke-kit";
+import { accountRecordDir } from "../daemon/account-identity.js";
+import { pollAccountComputer, type AccountPollContext } from "../daemon/account-retry.js";
 import { daemonPathsFor, ensureStateDir } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { ACK_MAX_BYTES, ACK_MAX_CHARS, createCloudRepair, parseRepairRequest, remoteRefusal, type CloudRepairRunner, type RepairAck } from "../daemon/cloud-repair.js";
+import { managerStartFailure } from "../daemon/manager-start-failure.js";
 import { planFrom, runSteps, scopePlan, type RepairPlan, type RepairStep } from "../daemon/repair.js";
 import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
 
@@ -77,14 +82,18 @@ type Ack = { revision: number; state: string; completedAt: string; digest?: stri
 const heartbeats: Record<string, unknown>[] = [];
 let request: Record<string, unknown> | undefined;
 let gets = 0;
+let lastHeartbeatBytes = 0;
 const fixture = createServer((req, res) => {
   res.setHeader("content-type", "application/json");
   const machine = req.url?.match(/^\/api\/cli\/machines\/([0-9a-f-]+)(\/spaces)?$/);
   if (!machine) { res.writeHead(404); res.end("{}"); return; }
   if (req.method === "PUT") {
     let body = "";
-    req.on("data", chunk => { body += String(chunk); });
+    req.setEncoding("utf8");
+    req.on("data", chunk => { body += chunk; });
     req.on("end", () => {
+      lastHeartbeatBytes = Buffer.byteLength(body);
+      if (lastHeartbeatBytes > 16_384) { res.writeHead(413); res.end(); return; }
       heartbeats.push(JSON.parse(body) as Record<string, unknown>);
       res.end(JSON.stringify({ v: 1, machine: { id: machine[1], lastSeenAt: new Date().toISOString() } }));
     });
@@ -123,6 +132,71 @@ async function cell(name: string, body: () => Promise<void>) {
   try { await body(); passed++; console.log(`PASS ${name}`); }
   catch (error) { failures.push(name); console.log(`FAIL ${name}: ${error instanceof Error ? error.message : String(error)}`); }
 }
+
+async function checkHeartbeatBudget() {
+  const [account] = signedInMachineAccounts(machineHome);
+  assert.ok(account);
+  const record = { key: account.ownerKey, dir: accountRecordDir(machineHome, { issuer, sub: SUB }) };
+  const header = { revision: 8, state: "planned" as const, completedAt: new Date().toISOString(), digest: "a".repeat(64) };
+  const savedAck = { ...header, steps: Array.from({ length: 15 }, (_, i) => ({
+    step: "spaces", outcome: "fix", found: `${i + 1} spaces have stopped.`, spaces: ["界".repeat(42)], change: "Start those spaces again. ".repeat(4),
+  })) };
+  assert.ok(Buffer.byteLength(JSON.stringify(savedAck)) <= ACK_MAX_BYTES);
+  const capacityManagers = Array.from({ length: 90 }, (_, i) => ({ spaceId: `sp_${i}_${"x".repeat(90)}`, instanceId: String(i).padStart(36, "0") }));
+  let managers = capacityManagers;
+  const report = [managerStartFailure("failed-space", "start-failed")];
+  const reconciler = { hostedManagers: () => managers, managerStartFailures: () => report, apply: async () => {} };
+  const machineId = randomUUID();
+  const context: AccountPollContext = { state: { mode: "account", hostSupport: "unknown", spaces: [] }, abort: new AbortController(), lastHeartbeat: 0, failures: 0, retryAt: 0 };
+  const poll = async (repair?: ReturnType<typeof createCloudRepair>, name = "near capacity") => {
+    const before = gets, beforePuts = heartbeats.length;
+    const refuse = () => assert.fail("the local host should answer both requests");
+    await pollAccountComputer(machineHome, account, machineId, name, "test", undefined, undefined, reconciler, context,
+      context.abort.signal, { beginRetry: refuse, finishRetry: () => {}, requireSignIn: refuse, log: line => { log.push(line); } }, repair);
+    assert.equal(gets, before + 1, "the heartbeat is followed by a desired-spaces GET");
+    assert.equal(heartbeats.length, beforePuts + 1);
+    assert.equal(context.state.desiredRevision, 1);
+    assert.ok(lastHeartbeatBytes <= 16_384);
+    return heartbeats.at(-1)!;
+  };
+  const withSaved = async (ack: RepairAck, check: (repair: ReturnType<typeof createCloudRepair>) => Promise<void>) => {
+    writeFileSync(join(record.dir, "repair.json"), JSON.stringify({ v: 1, handled: ack.revision, ack }), { mode: 0o600 });
+    const repair = createCloudRepair({ plan: async () => assert.fail("no repair requested"), apply: async () => assert.fail("no repair requested"), busy: () => false }, {
+      scope: () => ({ spaces: new Set<string>(), spaceId: () => undefined }),
+    });
+    try { await check(repair); assert.deepEqual(repair.ack(record), ack); }
+    finally { await repair.close(); }
+  };
+  const original = await poll();
+  const compact = { ...original, capabilities: ["repair-v1"], managerStartFailures: report.map(({ message: _, ...row }) => row) };
+  await withSaved(savedAck, async repair => {
+    assert.deepEqual(await poll(repair), compact, "an oversized plan is never shown with incomplete steps");
+    assert.match(log.at(-1) ?? "", /revision 8 ack did not fit safely/);
+  });
+  const { digest: _, ...result } = header;
+  const applied = { ...result, revision: 9, state: "applied" as const, repaired: true, steps: [{ ...savedAck.steps[0]!, changed: true as const }, ...savedAck.steps.slice(1)] };
+  await withSaved(applied, async repair => {
+    const beat = await poll(repair);
+    const steps = (beat.repair as RepairAck).steps ?? [];
+    const compactSteps = applied.steps.map(({ change: _, ...step }) => step);
+    assert.ok(steps.length > 0 && steps.length < applied.steps.length);
+    assert.deepEqual(beat, { ...compact, repair: { ...applied, trimmed: true, steps: compactSteps.slice(0, steps.length) } });
+    assert.ok(Buffer.byteLength(JSON.stringify({ ...beat, repair: { ...applied, trimmed: true, steps: compactSteps.slice(0, steps.length + 1) } })) > 16_384);
+    assert.match(log.at(-1) ?? "", /revision 9 ack was trimmed/);
+  });
+  const failed = { ...applied, revision: 10, state: "failed" as const, repaired: false, steps: [...applied.steps.slice(0, -1), { ...savedAck.steps.at(-1)!, failed: true as const }] };
+  await withSaved(failed, async repair => {
+    assert.deepEqual(await poll(repair), compact, "an oversized failure is omitted when its failed step cannot fit");
+    const { managerStartFailures: _, ...base } = compact;
+    const atLimit = "x".repeat(16_384 - Buffer.byteLength(JSON.stringify({ ...base, name: "" })));
+    context.lastHeartbeat = 0;
+    assert.deepEqual(await poll(repair, atLimit), { ...base, name: atLimit });
+    assert.equal(lastHeartbeatBytes, 16_384);
+    managers = [];
+    assert.deepEqual(await poll(repair), { ...compact, managers, managerStartFailures: report, repair: failed });
+  });
+}
+
 try {
   await until(() => heartbeats.length > 0 && gets > 0, "the service registered and polled");
   await cell("C1 the heartbeat says the service takes repair requests", async () => {
@@ -236,6 +310,9 @@ try {
     await until(() => ackAfter(from, 8, "unsupported") !== undefined, "an unsupported ack for revision 8");
     assert.equal(log.filter(line => / revision 8$/.test(line) && !/unsupported/.test(line)).length, 0, "no plan or apply ran for it");
   });
+  await daemon.close();
+  request = undefined;
+  await cell("C13 a saved ack cannot crowd out a desired-spaces read", checkHeartbeatBudget);
 } finally {
   await daemon.close();
   fixture.closeAllConnections();
