@@ -171,6 +171,24 @@ if (process.getuid && process.getuid() !== 0) {
     await updateInterruptedRunRecovery(dir, addThird);
     check(`after restoring ${blocked} access, an update keeps the original notes`, ids(dir).join() === "run-one,run-two,run-three", ids(dir));
   }
+
+  for (const change of ["replace", "remove"] as const) {
+    const dir = join(root, `access-lost-${change}`);
+    const path = join(dir, "interrupted-run-recovery.json");
+    writeInterruptedRunRecovery(dir, [note("run-one"), note("run-two")]);
+    const before = readFileSync(path, "utf8");
+    try {
+      const error = await updateInterruptedRunRecovery(dir, (read) => {
+        chmodSync(dir, 0o000);
+        return change === "remove" ? [] : [...read.notes, note("run-three")];
+      }).then(() => undefined, (e: NodeJS.ErrnoException) => e);
+      check(`cannot ${change} notes after losing directory access`, error?.code === "EACCES", error);
+      check(`failed ${change} leaves directory permissions unchanged`, (statSync(dir).mode & 0o777) === 0);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    check(`failed ${change} leaves the original notes intact`, readFileSync(path, "utf8") === before, ids(dir));
+  }
 }
 
 {
