@@ -350,7 +350,17 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
     const code = canReplace && ran.tail.at(-1)?.startsWith(codexReplaceBlocked) ? "CODEX_REPLACE_REQUIRED" : "INSTALLER_FAILED";
     throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code, detail: ran.tail.join("\n") } });
   }
-  if (replace) download("Checking that Windows can find Codex…");
+  if (replace) {
+    download("Checking that Windows can find Codex…");
+    const path = await accountPath();
+    const installed = win32.join(folder(installer.binDir), "codex.exe");
+    const selected = resolveOnPath("codex", { ...process.env, PATH: path });
+    let updatedIsOnPath = false;
+    try { updatedIsOnPath = !!selected && realpathSync.native(selected).toLowerCase() === realpathSync.native(installed).toLowerCase(); }
+    catch { throw codexReplacementFailure("Choose Check again because Cotal could not verify which Codex Windows will run.", ran.tail.join("\n")); }
+    if (!updatedIsOnPath) throw codexReplacementFailure("Put the updated standalone Codex first on your Windows PATH so Windows can find it.", ran.tail.join("\n"));
+    return { app: await row(app, path) };
+  }
   let path = await accountPath();
   let pathAdded: string | undefined;
   const unresolved = () => app.requires.filter(command => !resolveOnPath(command, { ...process.env, PATH: path }));
@@ -362,14 +372,6 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
     emit?.(`Added ${dir} to PATH in ${pathAdded}`);
     path = await accountPath();
     if (unresolved().length) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install.title} is installed in ${dir} and Cotal added it to PATH in ${pathAdded}, but your login shell still does not find it`, { remedy: `add ${dir} to PATH in the startup file your login shell reads, then choose Check again` });
-  }
-  if (replace) {
-    const installed = win32.join(folder(installer.binDir), "codex.exe");
-    const selected = resolveOnPath("codex", { ...process.env, PATH: path });
-    let updatedIsOnPath = false;
-    try { updatedIsOnPath = !!selected && realpathSync.native(selected).toLowerCase() === realpathSync.native(installed).toLowerCase(); }
-    catch { throw codexReplacementFailure("Choose Check again because Cotal could not verify which Codex Windows will run.", ran.tail.join("\n")); }
-    if (!updatedIsOnPath) throw codexReplacementFailure("Put the updated standalone Codex first on your Windows PATH because Windows is finding a different copy.", ran.tail.join("\n"));
   }
   return { app: await row(app, path), ...(pathAdded ? { pathAdded } : {}) };
 }
