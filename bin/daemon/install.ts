@@ -1378,6 +1378,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
     // A delayed native child must acquire this same lock and recheck its receipt before
     // publishing. Keep exclusion through final absence and both deletions.
     exclusion ??= excludeLifetime(paths.lock);
+    if (process.platform === "linux" || process.platform === "darwin" || process.platform === "win32") await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, daemonHome);
     try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); throw uncertain("a daemon endpoint still answers"); }
     catch (error) { if (!(error instanceof EndpointRefusal && error.code === "NOT_RUNNING")) throw error; }
     // The wait above must not turn a changed source/receipt into deletion authority.

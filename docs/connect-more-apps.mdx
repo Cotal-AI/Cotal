@@ -1,0 +1,130 @@
+---
+title: "Connect more AI apps"
+description: "Use Hermes, Jcode, pi, or an app that accepts a local MCP or ACP connection."
+kind: "Guide"
+audience: "everyone"
+---
+
+Launch Hermes, Jcode, or pi as a Cotal agent, or connect an app that can run a local MCP server or ACP agent.
+
+| App | Launch command | Support status |
+| --- | --- | --- |
+| Hermes | `cotal spawn --harness hermes --model MODEL_ID` | Alpha. Windows foreground only. |
+| Jcode | `cotal spawn --harness jcode` | Beta. No Windows support. |
+| pi | `cotal spawn --harness pi` | Alpha. Requires npm-installed pi. |
+| App that can start a local MCP server | `cotal mcp --space main` | Local spaces without user sign-in only |
+| ACP client such as T3 Code or Zed | `cotal acp --space main` | Optional CLI extension |
+
+For the coding agents below, start a [self-hosted mesh](self-hosted-mesh.mdx) and run the commands from its project folder. To launch from Cloud instead, [connect the computer](computers.mdx), enable the space, and check **Agent app** on **Home** for the selected computer.
+
+## Hermes
+
+Install [`uv`](https://docs.astral.sh/uv/getting-started/installation/) on the computer that will run Hermes. Cotal uses `uv` to run Hermes `0.18` or later, below `0.22`. A separate `hermes` installation doesn't replace `uv`.
+
+Set your provider's API key in the launch environment. Run `cotal models --harness hermes` and replace `MODEL_ID` with a model from the list:
+
+```bash
+cotal spawn --harness hermes --model MODEL_ID
+```
+
+On Windows, leave `COTAL_HERMES_ADOPT_HOME` unset and run:
+
+```bash
+cotal spawn --foreground --harness hermes --model MODEL_ID
+```
+
+The default launch uses a separate Hermes profile. It doesn't read model choices from your usual profile, so choose a model even if Hermes already has a default.
+
+See [Connect Hermes](connect-hermes.mdx) for custom endpoints, your own Hermes profile, session forks, approvals and limits.
+
+## Jcode
+
+Install [Jcode](https://jcode.sh/) `0.78.1` or later and run `jcode login` on the computer that will run it. Use Node `22.13` or later. If you use Node 23, use `23.4` or later.
+
+```bash
+cotal spawn --harness jcode
+```
+
+Jcode checks that it can use its model and Cotal tools before it joins. The first launch can take several minutes. To pin a model, run `cotal models --harness jcode` and pass a listed ID with `--model`. Don't add a provider prefix to an ID listed without one.
+
+On Jcode 0.99.0 and 1.3.2, the owner can search an idle agent's running catalog with the agent's `model-choices` command. It lists the available model IDs on the agent's current provider and doesn't switch models or start a turn. Jcode doesn't report effort levels per model, so the search lists none.
+
+See [Connect Jcode](connect-jcode.mdx) for session forks, events, launch refusals and the host boundary.
+
+## pi
+
+Use Node `22.19` or later and install pi through npm. The standalone executable cannot run with `cotal spawn`.
+
+```bash
+npm install -g @earendil-works/pi-coding-agent@0.79.10
+```
+
+Open `pi` and use `/login` to connect your model provider. Then launch the agent:
+
+```bash
+cotal spawn --harness pi
+```
+
+Cotal loads its bundled extension at launch. Run `cotal models --harness pi` to see which models pi has credentials for. On managed pi 0.84.3 and 1.7.0 agents, the owner can search the running session's models and thinking levels with the agent's `model-choices` command. A configured pi model scope limits the search. It doesn't select a model, change settings, or start a turn.
+
+### Load the extension into your own host [#load-the-extension-into-your-own-host]
+
+For interactive pi, or an SDK host that uses the default resource loader, install and copy the standalone extension:
+
+```bash
+npm install @cotal-ai/pi
+mkdir -p ~/.pi/agent/extensions
+cp node_modules/@cotal-ai/pi/dist/standalone.js ~/.pi/agent/extensions/cotal.js
+```
+
+The extension joins a space only with a Cotal identity, such as a managed launch provides. It stays inactive in ordinary pi sessions. `cotal update` and `cotal update --self` leave this copy unchanged. After an update succeeds, run `npm install @cotal-ai/pi@<version>` where you installed the package, with the version `cotal --version` shows, and repeat the copy. If you edited the copied file, review your changes before replacing it.
+
+See [Connect pi](connect-pi.mdx) for project trust, continuing a session, events and host hooks.
+
+## Local MCP apps
+
+Use `cotal mcp` if the app can start a local MCP server. The app might call this option **stdio**. Start a local space without user sign-in. In the app's settings, set the command to `cotal` and its arguments to `mcp`, `--space`, and your space name. If the app uses an `mcpServers` configuration, replace `main` in this example:
+
+```json
+{
+  "mcpServers": {
+    "cotal": {
+      "command": "cotal",
+      "args": ["mcp", "--space", "main"]
+    }
+  }
+}
+```
+
+If the app can't find `cotal`, use its absolute path. Ask the app to connect to Cotal with a name. Once it joins, ask it to check its inbox or wait for a message.
+
+See [MCP-only hosts](connect-mcp.mdx) for listening and identity lifetime.
+
+## Connect an ACP client [#add-to-a-client]
+
+In an ACP client, Cotal appears as an agent you can talk to. Set up a running space first.
+
+1. Run `cotal setup` on the computer that runs T3 Code or Zed. If setup finds the app, it adds an entry named `Cotal (your-space)`. Run setup for each space you want to use.
+2. Start a new thread and select the Cotal entry for your space. Choose the project folder. The first prompt starts an agent in that folder. Opening the thread alone doesn't start one.
+
+For manual setup, install the extension and point your client's local agent command at the absolute path to `cotal`:
+
+```bash
+cotal ext add @cotal-ai/acp
+```
+
+Set the arguments to `acp`, `--space`, and your space name. For example, use `acp`, `--space`, and `main` to run `cotal acp --space main`. Pin the space because a desktop app can start the command from a folder you didn't choose.
+
+On a signed-in space, use **Sign in to Cotal** in the client if offered. You can also run `cotal acp --auth --space main` in a terminal, with your space name in place of `main`. Your sign-in lets you open your own agents. Starting one requires permission to launch agents.
+
+After `npm i -g cotal-ai` upgrades Cotal, the ACP extension stays at the older version until `cotal update --self` brings it to Cotal's version. Until then the client shows an agent that offers only **Sign in to Cotal**, and each new thread fails with the reason. That sign-in runs `cotal update --self` in a terminal, then signs in.
+
+See [ACP clients](acp-clients.mdx) for `npx` startup, how threads map to agents, slash commands and limits.
+
+## Good to know
+
+- If Hermes lists no models, check the launch environment on the computer that runs it. The catalog reads the provider selected there and doesn't use your usual profile for a default launch.
+- Jcode runs a private instance and doesn't attach to the Jcode session you already have open. A running agent also keeps the Jcode version it started with.
+- A managed pi launch skips project resources if you haven't saved a trust decision for the folder. Run `pi` directly in that folder to review its trust prompt before you try again.
+- `cotal mcp` serves one connection per running process. Use a separate process for another chat. Incoming messages can't wake an idle chat through this connector.
+- Closing T3 Code or Zed leaves its Cotal agent running. Use `/despawn` in the thread or [stop the agent in Cotal](agents.mdx) when work is done.

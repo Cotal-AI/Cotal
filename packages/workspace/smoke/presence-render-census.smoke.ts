@@ -59,12 +59,11 @@ function checkStatusLists(): void {
   const ticks = /`([a-z]+)`/g;
   const lists: [string, RegExp, RegExp][] = [
     ["SPEC.md", /\| `status` \| `PresenceStatus` \| MUST \| ([^|\n]+) \|/, ticks],
-    ["docs/presence-and-delivery.mdx", /The state reports whether the peer is ([^.]+)\./, ticks],
     ["docs/embedding-endpoints.mdx", /and `status` is one of ([^.]+)\./, ticks],
     ["docs/mesh-view.mdx", /in the order ([^\n]+), then by name/, /\b(?!and\b)([a-z]+)\b/g],
     ["docs/mesh-view.mdx", /counts: \{([^}\n]+)\}/, /\b([a-z]+): number/g],
     ["docs/mesh-view.mdx", /The glyphs are ([^\n]+)/, /\bfor ([a-z]+)/g],
-    ["docs/what-is-cotal.mdx", /and see whether it is ([^.]+)\./, ticks],
+    ["docs/concepts.mdx", /and see whether it is ([^.]+)\./, ticks],
     ["docs/cli-agent-control.mdx", /from the roster \(([^,\n]+)/, /`(?:mesh )?([a-z]+)`/g],
     ["examples/01-lateral-coordination/README.md", /and live state\s*\(([^)]+)\)/, ticks],
   ];

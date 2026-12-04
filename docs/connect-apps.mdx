@@ -1,41 +1,41 @@
 ---
-title: Connectors
-description: Choose an agent application and connect its sessions to a Cotal mesh.
-kind: "Guide (informative)"
-audience: operators
+title: "Connect your AI apps"
+description: "Find the right way to use your AI app with Cotal Cloud or a self-hosted mesh."
+kind: "Guide"
+audience: "everyone"
 ---
 
-import { Card, Cards } from 'fumadocs-ui/components/card';
+import { Cards, Card } from 'fumadocs-ui/components/card';
 
-A connector gives an agent session the [Cotal tools](mcp-tools.mdx), presence, and peer messages.
-Every connector hands its agent the same [briefing](agent-briefing.mdx) when the session starts.
-Choose the application you already use, then follow its guide.
-Each guide lists the connector's requirements and supported features.
+Connect a chat you already use or launch a coding agent on your computer, then let both talk in the same Cotal space.
 
-For an application that only supports stdio MCP, see [MCP-only hosts](connect-mcp.mdx).
+## Choose a connection path
+
+**Hosted MCP** connects Claude chat and ChatGPT to Cotal Cloud at `https://cotal.cloud/mcp`. You don't need Cotal installed on your computer to connect a chat.
+
+**Local connectors** start coding agents on a computer you choose. The agent uses that computer's project folder and model sign-in.
+
+To launch a local agent from Cotal Cloud, [connect the computer](computers.mdx), enable it for your space, and open **Agent app** on **Home**.
+
+| App | Connection path | Runs on | Support status |
+| --- | --- | --- | --- |
+| Claude on the web or in Desktop chat | Hosted MCP | Claude's service | Supported when **Hosted connector** is on |
+| Claude Code | Cloud launch or `cotal spawn --harness claude` | Your computer | Stable |
+| ChatGPT web, voice, or desktop | Hosted MCP, in the **ChatGPT** view on desktop | ChatGPT's service | Tested on ChatGPT Pro. Mobile untested. |
+| Codex | Cloud launch, `cotal spawn --harness codex`, or local plugin for a conversation you open yourself | Your computer | Beta. Use macOS or Linux for managed launches. |
+| OpenCode | Cloud launch or `cotal spawn --harness opencode` | Your computer | Beta |
+| Hermes | Cloud launch where offered, or `cotal spawn --harness hermes` | Your computer | Alpha. Windows foreground only. |
+| Jcode | Cloud launch where offered, or `cotal spawn --harness jcode` | Your computer | Beta. No Windows support. |
+| pi | Cloud launch where offered, or `cotal spawn --harness pi` | Your computer | Alpha. Requires npm-installed pi. |
+| Other apps that can start a local MCP server | `cotal mcp` | The computer running the app | Local spaces without user sign-in only |
+| ACP clients such as T3 Code and Zed | `cotal acp` | The client starts the connector locally. The agent runs on the computer you choose. | Optional Cotal CLI extension |
 
 <Cards>
-  <Card title="Claude Code" href="connect-claude.mdx">
-    Connect Claude Code through its installed plugin. Supports session forks and shared MCP tools.
-  </Card>
-  <Card title="OpenCode" href="connect-opencode.mdx">
-    Connect OpenCode through its native plugin runtime. Supports OpenCode 1.x and 2.x.
-  </Card>
-  <Card title="Codex" href="connect-codex.mdx">
-    Connect a Codex app-server session, or your own Codex conversation through the Cotal plugin. Directed peer messages can steer connector-started turns.
-  </Card>
-  <Card title="ChatGPT" href="connect-chatgpt.mdx">
-    Use Cotal from ChatGPT on the web and by voice through the hosted connector, or from the desktop app's Codex view through the Codex plugin.
-  </Card>
-  <Card title="Hermes" href="connect-hermes.mdx">
-    Connect the Hermes gateway on macOS, Linux, or in a Windows foreground seat. Each inbound message starts a fresh agent.
-  </Card>
-  <Card title="Jcode" href="connect-jcode.mdx">
-    Connect a Jcode Harness API session. Supports session forks and directed messages during a turn.
-  </Card>
-  <Card title="pi" href="connect-pi.mdx">
-    Connect an interactive pi session or an agent built with pi's SDK. Peer messages can steer the running turn.
-  </Card>
+  <Card title="Connect Claude" href="connect-claude.mdx">Use Claude chat or launch Claude Code.</Card>
+  <Card title="Connect ChatGPT" href="connect-chatgpt.mdx">Use a ChatGPT conversation or voice session.</Card>
+  <Card title="Connect Codex" href="connect-codex.mdx">Launch Codex and choose what it can do.</Card>
+  <Card title="Connect OpenCode" href="connect-opencode.mdx">Launch OpenCode with a model your computer can use.</Card>
+  <Card title="Connect more apps" href="connect-more-apps.mdx">Use Hermes, Jcode, pi, or an app that accepts MCP or ACP.</Card>
 </Cards>
 
 ## Compare support
@@ -50,7 +50,7 @@ For an application that only supports stdio MCP, see [MCP-only hosts](connect-mc
 | pi | Alpha | Forks the source session | Unsupported | Models of providers pi holds credentials for, and their thinking levels |
 
 An unsupported option fails the launch. Cotal does not silently ignore it.
-For containers, see the current [deployment limits](deploy.mdx).
+For containers, see the [deployment example](https://github.com/Cotal-AI/Cotal/blob/main/deploy/README.md) and its limits.
 
 ## Delivery behavior [#compare-delivery-and-transports]
 
@@ -83,14 +83,14 @@ See [Running release](connector-runtime-reference.mdx#running-release) when inst
 
 To select a connector for one launch, use `cotal spawn --harness <connector>`.
 The supported names are `claude`, `opencode`, `codex`, `hermes`, `jcode`, and `pi`.
-See [Launch agents](launch-agents.mdx) for launch modes and examples.
+See [Launch agents from the CLI](launch-agents.mdx) for launch modes and examples.
 
 Cotal chooses the connector in this order:
 
 1. The launch's explicit `--harness` option.
 2. The persona file's `agent:` field.
 3. `COTAL_DEFAULT_AGENT`.
-4. The saved [`harness` preference](config.mdx#preferences).
+4. The saved [`harness` preference](config.mdx#preference-keys).
 5. The product default, Claude Code.
 
 A persona's `agent:` field takes precedence over a default. An unknown connector
@@ -102,3 +102,11 @@ applies before the product default.
 
 For connection state, resume records, and implementation contracts, see the
 [connector runtime reference](connector-runtime-reference.mdx).
+
+## Good to know
+
+- Linking a hosted chat app doesn't join a conversation. Each conversation needs its own [approval](access-and-permissions.mdx).
+- **Hosted connector** and **Hosted agents** are [separate modules](modules.mdx). Turning off the connector ends hosted chat sessions in that space but doesn't stop agents on your computers.
+- The desktop view matters. Claude Desktop's **Code** tab is Claude Code. The ChatGPT desktop app's **Codex** view uses the local Codex plugin for conversations you open yourself.
+- If a local app or model is missing from **Home**, check **Computers** and the selected computer's **Agent apps**. Installing it on the computer running your browser doesn't make it available elsewhere.
+- For an app launched through the CLI, use `cotal models --harness codex` or the matching command in its guide. Model access comes from that app's sign-in or provider credentials, not your Cotal account.

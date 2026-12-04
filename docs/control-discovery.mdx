@@ -48,7 +48,7 @@ epoch of the process currently animating it, advanced on every restart or takeov
 one live epoch owns an identity, and a superseded epoch must stop serving. Durables and
 credentials key on the lifecycle uid, not the reusable name, which is what lets a
 supervised restart recover the same lifecycle instead of minting a new one. See
-[SPEC §13.1](../SPEC.md#131-lifecycle-identity) and [identity & auth](identity-and-auth.mdx).
+[SPEC §13.1](../SPEC.md#131-lifecycle-identity) and [identity & auth](identity-authority.mdx).
 
 ## Service discovery [#service-discovery]
 
@@ -202,7 +202,7 @@ requests that name one handle at once launch one seat. A Manager restart forgets
 plain `resume` value is unchanged on connectors that accept native IDs.
 
 Manager revision 62 accepts an optional `source: { actor, uid, runtimeId }` instead of a cursor.
-On Linux, this can select the current idle source of an OpenCode 2.0.20 or 2.4.3 seat owned by the
+On Linux, this can select the current idle source of an OpenCode 2.4.3 seat owned by the
 same Manager and caller. The source must still be in its launch directory. A successful read
 returns one opaque handle. Pass it as `spawn`'s `resume` to start a separate seat in the same
 directory. If the source process, location or export changes before capture, list again. This path
@@ -398,7 +398,7 @@ cancellation does not revoke or resubmit the accepted operation.
 
 "Only one manager per space" is not the current invariant. A split topology that keeps the
 broker host manager-free is still a topology choice: `cotal up --no-manager` on that host starts no
-manager, and `cotal supervise --server` runs the manager elsewhere ([Run a mesh](run-a-mesh.mdx)).
+manager, and `cotal supervise --server` runs the manager elsewhere ([Run a mesh](self-hosted-mesh.mdx)).
 A broker host that already runs a manager stops it only after `✓ manager up` in
 `.cotal/manager.<spaceKey>.log` (detach stdout listing `manager` is pidfile liveness, not a
 teardown boundary). A controller stack stops it with
@@ -549,7 +549,7 @@ and exits without deregistering, leaving the successor's registration alone.
 A restart that died *mid-registration* is a different residue: the issuance gate stays frozen under
 that op. The successor completes the dead registration on boot when the freeze-holder is
 affirmatively gone under a complete CONNZ sweep (the same composition as
-[`cotal reconcile-gate`](cli.mdx#reconcile-gate)). A committed spec write is finished under that
+[`cotal reconcile-gate`](cli-reference.mdx#reconcile-gate)). A committed spec write is finished under that
 same freeze; only a definite no-commit abort-reopens and then runs the normal takeover.
 Once that reopen commits, the registration has completed: a governance slot it then fails to release
 is left behind the live generation, as on a normal registration, and does not fail the restart.
@@ -573,7 +573,7 @@ an ordinary start and needs no operator step.
 A slot whose holder's gate is still at the stamped generation is a registration that is genuinely in
 flight, and it keeps refusing. The two states read differently only in the holder's gate coordinate,
 so reopening that gate is what separates them: the holder's own restart heals it on boot, and
-[`cotal reconcile-gate`](cli.mdx#reconcile-gate) is the operator's route when the boot path cannot
+[`cotal reconcile-gate`](cli-reference.mdx#reconcile-gate) is the operator's route when the boot path cannot
 run. The registration path is the slot's only writer, and neither repair command writes it.
 A registration that cannot read the holder's gate at all refuses, because an unreadable gate does
 not distinguish the two states either. Each of these refusals carries
@@ -587,7 +587,7 @@ definite governance-slot CAS loss still reports a conflict.
 
 For the instance that cannot cooperate, an operator names it:
 `cotal endpoint deregister <endpoint> <full-instance-id>`
-([cli.md](cli.mdx#endpoint-deregister)). It removes the
+([CLI reference](cli-reference.mdx#endpoint-deregister)). It removes the
 record only on the same evidence `cotal ps` acts on: the broker reporting nothing subscribed on
 that instance's own rail. It refuses if the instance answers a describe, refuses if the probe could
 not run at all, and refuses if the instance is merely quiet, because a hung process still holds its

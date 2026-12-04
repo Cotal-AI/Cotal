@@ -355,36 +355,37 @@ function recordIdleExit(service: ManagerServiceChild): void {
 }
 
 /** The machine daemon's parent-channel question: is this Manager's serve connection up? */
-function answerConnectionQuestion(frame: { kind?: unknown; attemptId?: unknown }, mgr: { serveBound(): boolean }): boolean {
+function answerConnectionQuestion(frame: { kind?: unknown; attemptId?: unknown }, mgr: { serveBound(): boolean }, send: (frame: object) => void): boolean {
   if (frame.kind !== "machine-connection" || typeof frame.attemptId !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(frame.attemptId)) return false;
-  process.send?.({ kind: "machine-connection-result", attemptId: frame.attemptId, ok: true, bound: mgr.serveBound() });
+  send({ kind: "machine-connection-result", attemptId: frame.attemptId, ok: true, bound: mgr.serveBound() });
   return true;
 }
 
 /** Answer only on the owning daemon's private parent channel. */
-function serveParentGeneration(mgr: Manager): void {
-  const generation = parentGenerationHandler(mgr, frame => { process.send?.(frame); });
-  process.on("message", (raw: unknown) => {
+function serveParentGeneration(mgr: Manager, control: MachineManagerControl): void {
+  const generation = parentGenerationHandler(mgr, control.send);
+  control.receive((raw: unknown) => {
     if (!raw || typeof raw !== "object") return;
     const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown };
     if (frame.kind === "machine-agents" && typeof frame.attemptId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(frame.attemptId)) {
-      try { process.send?.({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: true, agents: mgr.hostedAgents() }); }
-      catch { process.send?.({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: false }); }
+      try { control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: true, agents: mgr.hostedAgents() }); }
+      catch { control.send({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: false }); }
       return;
     }
-    if (answerConnectionQuestion(frame, mgr) || answerConnectorQuestion(frame, mgr)) return;
+    if (answerConnectionQuestion(frame, mgr, control.send) || answerConnectorQuestion(frame, mgr, control.send)) return;
     void generation(frame);
   });
 }
 
-async function reportManagerBrokerUnavailable(): Promise<void> {
-  if (!process.connected || !process.send) return;
-  await new Promise<void>(resolve => process.send!({ kind: "manager-start-failure", code: "space-unavailable" }, () => resolve()));
+export interface MachineManagerControl {
+  readonly send: (frame: object) => void;
+  readonly receive: (handler: (frame: unknown) => void) => void;
+  readonly localWithdrawal?: () => boolean;
 }
 
 /** The machine daemon's private composition path can supply its same-user PATH reader. */
-export function runMachineManager(args: ParsedArgs, readApplicationPath: () => Promise<ApplicationPathRead>): Promise<void> {
-  return runManager(args, "auto", undefined, readApplicationPath);
+export function runMachineManager(args: ParsedArgs, readApplicationPath: () => Promise<ApplicationPathRead>, control: MachineManagerControl): Promise<void> {
+  return runManager(args, "auto", undefined, readApplicationPath, control);
 }
 
 function recordManagerStartSettings(context: { root: string; space: string }, flags: Values, name: string | undefined, seatCap: SeatCap | undefined): void {
@@ -416,7 +417,7 @@ function saveManagerStartLimit(mgr: Manager, context: { root: string; space: str
   }
 }
 
-async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service?: ManagerServiceChild, readApplicationPath?: () => Promise<ApplicationPathRead>): Promise<void> {
+async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service?: ManagerServiceChild, readApplicationPath?: () => Promise<ApplicationPathRead>, control?: MachineManagerControl): Promise<void> {
   stampConsole();
   const { values: v, root: managerRoot } = service ? { values: args.values as Values, root: service.root } : superviseSelection(args.values as Values);
   const execution = superviseExecution(v);
@@ -497,7 +498,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
           material = refreshed;
           return creds;
         },
-        tlsRequired: target.tlsRequired, onBrokerUnavailable: args.values["machine-parent"] === true ? reportManagerBrokerUnavailable : undefined,
+        tlsRequired: target.tlsRequired, onBrokerUnavailable: control && (async () => { control.send({ kind: "manager-start-failure", code: "space-unavailable" }); }),
         evict: async (principals) => (await maintain("evict-family-principal", state.instanceId, [...principals])).evictions!.map((e) => e.verifiedGone),
         reconcileForeignRegistration: async (instanceId) => { await maintain("reconcile-registration", instanceId); },
       });
@@ -798,7 +799,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
       ...(readApplicationPath ? { readApplicationPath } : {}),
-      ...(args.values["machine-parent"] === true && process.connected === true ? { machineSetupCommand: v["machine-setup-command"] } : {}),
+      ...(control ? { machineSetupCommand: v["machine-setup-command"] } : {}),
       ...(typeof v["expected-connector-generation"] === "string" ? { expectedConnectorGeneration: v["expected-connector-generation"] } : {}),
       resumeAttemptId: v["resume-attempt"],
       resumeDurableCommitToken,
@@ -813,7 +814,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     console.error(c.red(`✗ ${rejectionText(e)}`));
     process.exit(1);
   }
-  if (args.values["machine-parent"] === true && process.connected) serveParentGeneration(mgr);
+  if (control) serveParentGeneration(mgr, control);
   const managerContext = { root: managerRoot, space };
   // Until the settled record exists, a release only drops a managed child's exact starting slot.
   // A failed start or a stop that wins the start leaves no settled legacy record behind.
@@ -850,7 +851,10 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     }
     shuttingDown = true;
     disposeObserver?.();
-    stopped = mgr.stop({ withAgents })
+    let local = false;
+    try { local = control?.localWithdrawal?.() === true; }
+    catch { local = true; } // An unreadable withdrawal cannot authorize remote retirement.
+    stopped = mgr.stop({ withAgents, local })
     .then(() => {
       publishManagerSpareCapability(managerContext, false);
       releasePidRecord();
@@ -909,8 +913,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // managed child already owns its exact starting PID slot; it settles that same process here.
   releaseSettledRecord = recordManagerPid(managerRoot, space);
   publishManagerSpareCapability(managerContext, mgr.spareSeats);
-  if (args.values["machine-parent"] === true && remoteAuthority && process.connected)
-    process.send?.({ kind: "manager-ready", instanceId: remoteAuthority.instanceId }, () => { /* The parent can disconnect while this observation is in flight. */ });
+  if (remoteAuthority) control?.send({ kind: "manager-ready", instanceId: remoteAuthority.instanceId });
   recordManagerStartSettings(managerContext, v, name, seatCap);
   if (!service) console.log(
     c.green("✓ manager up") +

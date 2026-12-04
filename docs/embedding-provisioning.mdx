@@ -101,7 +101,7 @@ the broker trusting its siblings, and it refuses to render at all while any acco
 unreadable. The rest of the CLI lifecycle is still broker-wide: `down`, `clean` and `backup` refuse
 on a multi-space root rather than scoping to one tenant, and the per-space lifecycle is the
 remaining multi-space operator layer. See
-[Known gaps](embedding.mdx#hosted-composition-gaps).
+[Known gaps](embedding-reference.mdx#hosted-composition-gaps).
 
 #### Space accounts without a reload
 
@@ -268,7 +268,7 @@ issuer and scope at 75% of its lifetime.
    self-registers on import (colliding with a host-owned provider under `resolveAuthProvider`), and
    the login flow speaks Better Auth's device-code endpoints. A different IdP is a host-built auth
    composition on the low-level primitives, not a configuration change (see
-   [the IdP callout contract](identity-and-auth.mdx#the-idp-callout-contract)).
+   [the IdP callout contract](identity-authority.mdx)).
 
 ## Hosted durability [#hosted-durability]
 

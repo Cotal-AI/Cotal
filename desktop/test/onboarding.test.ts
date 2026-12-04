@@ -17,7 +17,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
+async function app(options: { serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -67,7 +67,7 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
       if (cmd === "app_update_apply") { applyArgs.push({ explicit: args.explicit }); return options.appUpdate ?? { phase: "unconfigured" }; }
       if (cmd === "move_to_applications") { moveArgs.push(args as Record<string, unknown>); if (options.moveFails) throw options.moveFails; return; }
       if (cmd === "open_installed_app") { if (options.openFails) throw options.openFails; return; }
-      if (cmd === "app_update_download") return { phase: "ready", version: options.appUpdate?.version };
+      if (cmd === "app_update_download") return options.appUpdate = { phase: "ready", version: options.appUpdate?.version };
       if (cmd === "open_browser") {
         urls.push(args.url!);
         if (urls.length === options.browserFailureAt) throw "The browser could not be opened.";
@@ -78,13 +78,14 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
       const serviceControl = options.serviceControl?.(r);
       if (serviceControl) return ok(serviceControl);
       const send = (frame: Frame, index: number) => callbacks.get(args.onEvent!.id)!({ message: frame, index });
-      if (r.op === "update-policy") { if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; return ok({ auto: autoUpdates }); }
+      if (r.op === "update-policy") { if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; if (r.notify !== undefined) update = { ...update!, notify: r.notify }; return ok({ auto: autoUpdates, notify: update?.notify !== false }); }
       if (r.op === "update-settings") { update = { ...update!, ...(r.notify !== undefined ? { notify: r.notify } : {}), ...(r.auto !== undefined ? { automatic: r.auto } : {}) }; return ok({ update }); }
-      if (r.op === "update-check") return ok({ update });
+      if (r.op === "update-latest") return ok({ version: update?.latest ?? options.appVersion ?? "0.0.0", checkedAt: now });
       if (r.op === "update-release") return ok({ assets: [] });
       if (r.op === "command-line") return ok({ launchers: [] });
       if (r.op === "about") {
         if (options.interruptedAbout) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
+        if (options.runningAbout) return { v: 1, event: "result", ok: false, error: { code: "SETUP_RUNNING", message: "Cotal is being updated. This window updates when it finishes." } };
         if (options.loading) await new Promise(() => {});
         return ok({ version: options.appVersion ?? "test", machine: "My computer", platform: options.platform ?? "darwin", arch: "arm64", memoryBytes: 36 * 1024 ** 3 });
       }
@@ -258,7 +259,7 @@ test("unconfigured notifications can be restored without changing shared auto", 
     assert.equal(a.node<HTMLInputElement>("update-preference").checked, false);
     a.node<HTMLInputElement>("update-preference").checked = true;
     a.node("update-preference").dispatchEvent(new a.dom.window.Event("change")); await settle();
-    assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "update-settings").at(-1))), { op: "update-settings", notify: true });
+    assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(call => call.op === "update-policy").at(-1))), { op: "update-policy", notify: true });
     assert.ok(!a.calls.some(call => call.op === "update-policy" && call.auto !== undefined));
     await a.click("view-connection");
     assert.equal(a.node("update-banner").hidden, false);
@@ -295,7 +296,7 @@ for (const phase of ["current", "failed"] as const) {
       await a.click("check-updates");
       assert.equal(a.checkArgs.length, 2, "manual check must bypass the automatic timer");
       assert.equal(a.checkArgs[1]!.manual, true, "the manual request is unchanged");
-      assert.ok(!a.calls.some(call => call.op === "update-check"), "configured manifest checks do not depend on the registry request");
+      assert.ok(!a.calls.some(call => call.op === "update-latest"), "configured manifest checks do not use the installer release feed");
       await a.tick();
       assert.equal(a.checkArgs.length, 2, "manual checks do not trigger another immediate automatic check");
     } finally { a.dom.window.close(); }
@@ -350,10 +351,13 @@ test("manual updater offers one explicit install even when automatic updates are
     a.options.appUpdate = { phase: "available", version: "0.165.0" };
     await a.click("check-updates");
     assert.match(a.node("settings-update-summary").textContent!, /0\.165\.0/);
-    assert.equal(a.node("restart-update").hidden, false, "the found update has a manual install button");
+    assert.equal(a.node("restart-update").textContent, "Download update");
     assert.equal(a.node("settings-download-row").hidden, true, "there is no competing installer button");
     await a.emit("desktop-hidden");
     assert.deepEqual(a.applyArgs, [], "the off setting still blocks automatic installation");
+    await a.click("restart-update");
+    assert.deepEqual(a.applyArgs, [], "downloading does not install");
+    assert.equal(a.node("restart-update").textContent, "Restart to update");
     await a.click("restart-update");
     assert.deepEqual(a.applyArgs, [{ explicit: true }]);
     assert.equal(a.node<HTMLInputElement>("update-preference").checked, false);
@@ -373,6 +377,8 @@ test("an unreadable automatic update preference is not off and does not block ex
     assert.equal(a.node("restart-update").hidden, false);
     await a.emit("desktop-hidden");
     assert.deepEqual(a.applyArgs, [], "unknown never grants unattended consent");
+    await a.click("restart-update");
+    assert.equal(a.node("restart-update").textContent, "Restart to update");
     await a.click("restart-update");
     assert.deepEqual(a.applyArgs, [{ explicit: true }]);
 
@@ -535,7 +541,7 @@ test("desktop updates wait while visible and use the manifest answer", async () 
 
 test("Mac and Windows restart are explicit native admission requests and hidden notification is automatic", async () => {
   for (const platform of ["darwin", "win32"] as const) {
-    const a = await app({ installed: true, connected: true, platform, appUpdate: { phase: "available", version: "0.165.0" } });
+    const a = await app({ installed: true, connected: true, platform, appUpdate: { phase: "ready", version: "0.165.0" } });
     try {
       await a.emit("desktop-open-settings");
       assert.equal(a.node("restart-update").hidden, false);
@@ -560,9 +566,9 @@ test("automatic tick retries wait ten minutes but hide, fresh check and button a
     await a.click("check-updates");
     assert.equal(a.applyArgs.length, initial + 2, "fresh check bypasses tick cooldown");
     await a.click("restart-update");
-    assert.equal(a.applyArgs.length, initial + 3, "explicit button bypasses tick cooldown");
+    assert.equal(a.applyArgs.length, initial + 2, "manual download does not invoke apply");
     a.advance(600_001); await a.tick();
-    assert.equal(a.applyArgs.length, initial + 4, "tick retries after ten minutes");
+    assert.equal(a.applyArgs.length, initial + 3, "tick retries after ten minutes");
   } finally { a.dom.window.close(); }
 });
 
@@ -583,6 +589,8 @@ test("relaunch after a refused Windows setup shows code 20 in Settings without i
     await a.emit("desktop-open-settings");
     assert.match(a.node("settings-update-summary").textContent!, /Version 0\.165\.0 is available\. Setup code 20: 1 agent\(s\) are running/);
     assert.equal(a.node("restart-update").hidden, false);
+    await a.click("restart-update");
+    assert.equal(a.node("restart-update").textContent, "Restart to update");
     await a.click("restart-update");
     assert.equal(a.applyArgs.length, 1);
     assert.equal(a.applyArgs[0]!.explicit, true);
@@ -653,6 +661,18 @@ test("interrupted about shows truthful unavailable computer details", async () =
     assert.equal(a.node("connection-title").textContent, "Setup was interrupted");
     assert.equal(a.node("machine-details").textContent, "Computer information is unavailable while setup is incomplete.");
     assert.ok(!/undefined|NaN/.test(a.doc.body.textContent ?? ""));
+    assert.equal(a.calls.some(call => call.op === "install" || call.op === "status"), false);
+  } finally { a.dom.window.close(); }
+});
+
+// A window opened while setup still runs: the same refusal of every request, but an update in progress.
+test("a window opened during a running setup says the update is in progress, not interrupted", async () => {
+  const a = await app({ runningAbout: true });
+  try {
+    assert.equal(a.node("connection-title").textContent, "Cotal is being updated");
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Setup was interrupted/);
+    assert.equal(a.node("recover").textContent, "Check again");
+    assert.equal(a.node("machine-details").textContent, "Computer information is unavailable while setup is incomplete.");
     assert.equal(a.calls.some(call => call.op === "install" || call.op === "status"), false);
   } finally { a.dom.window.close(); }
 });
@@ -917,7 +937,7 @@ test("finding 5: a newer copy of Cotal is not replaced; the one button checks fo
     const before = a.calls.length;
     await a.click("repair-apply");
     assert.equal(a.calls.slice(before).filter(call => call.op === "repair-apply").length, 0, "nothing is applied");
-    assert.ok(a.calls.slice(before).some(call => call.op === "update-check"), "the button checks for an update");
+    assert.ok(a.calls.slice(before).some(call => call.op === "update-latest"), "the button checks for an update");
   } finally { a.dom.window.close(); }
 });
 

@@ -60,7 +60,7 @@ A spawner hands on a role it was given as its own or as a `role:<r>` token. A wo
 
 Launch options are passed through without an allow-list or deny-list. A `capabilities: [spawn]` persona can use the connector's full launch options on the manager host, including Claude `--mcp-config`, `--add-dir`, and permission flags, or OpenCode agent-configuration keys.
 
-The capability authenticates who may launch. It does not restrict which connector flags that caller may pass. [Launch agents](launch-agents.mdx#spawning-agents) describes the launch surface.
+The capability authenticates who may launch. It does not restrict which connector flags that caller may pass. [Launch agents](agents.mdx) describes the launch surface.
 
 ## Filesystem access [#filesystem-access]
 
@@ -70,7 +70,7 @@ Managed spawn filters inherited environment variables.
 | --- | --- |
 | Fixed OS execution allow-list | Includes `PATH`, allowing connector binaries in `~/.local/bin` to resolve. |
 | Machine-wide `COTAL_*` operator settings | Passed to the child. |
-| Connector-declared provider inputs | Includes documented credential variables. Claude receives `CLAUDE_CODE_OAUTH_TOKEN` and its other declared authentication inputs so containers without Keychain can sign in. This is the forwarding promised by [Deploy](deploy.mdx). |
+| Connector-declared provider inputs | Includes documented credential variables. Claude receives `CLAUDE_CODE_OAUTH_TOKEN` and its other declared authentication inputs so containers without Keychain can sign in. This is the forwarding promised by [Deploy](operate-and-upgrade.mdx). |
 | Shared-MCP references | Passed to the child. |
 | Explicit `spawn.env` names | Added through the [configuration file](config.mdx). |
 

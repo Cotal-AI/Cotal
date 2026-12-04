@@ -35,6 +35,8 @@ import { createDiskFullState, daemonStatusFrame, diskFullRefusal, updateDaemonSe
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { serviceRequest } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
+import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
+import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
 import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { runDaemonLogout } from "./logout-computer.js";
@@ -135,8 +137,10 @@ export interface RunningDaemon {
   generationSeats(): Promise<{ space: string; seats: number }[]>;
   generationPending(installed: string | undefined, waiting?: string): void;
   prepareGenerationRestart(): Promise<void>;
+  prepareHostedHandoff(): Promise<boolean>;
+  abortHostedHandoff(): void;
   abortGenerationRestart(): Promise<void>;
-  close(): Promise<void>;
+  close(retainManagers?: boolean): Promise<void>;
   readonly stopped: Promise<void>;
 }
 
@@ -160,6 +164,7 @@ export interface ServeOptions {
   readonly stopAllowed?: (peer?: DaemonPeerLifetime) => Promise<boolean | { state: "owned" | "not-owned" | "unknown" }>;
   /** Native startup admission, checked under the lifetime lock before publishing an endpoint. */
   readonly admit?: () => void;
+  readonly independentManagerUnits?: boolean;
 }
 
 /** A published endpoint: closing it stops new connections and removes only what it published. */
@@ -219,6 +224,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   const counters: ServerCounters = { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0, connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0 };
   const machineHome = opts.sessionDir ?? homeCotalDir();
   const records = join(machineHome, "daemon");
+  const remoteWithdrawals = opts.independentManagerUnits ? await resumeIndependentWithdrawals(paths, machineHome, log) : [];
   const diskFull = createDiskFullState(() => notifyStatusWatchers());
   const observeDiskFull = diskFull.observe;
   const observeRequest = (error: unknown, space?: string) => {
@@ -239,17 +245,17 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   let notifyStatusWatchers = (): void => {};
   let restoreLifetime: (() => boolean) | undefined;
   const services = createServiceConnections(machineHome, observeDiskFull);
-  const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote });
+  const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined);
   const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull);
   const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
   const serviceDeps = { home: machineHome, services, managers, account, reconciler, observeDiskFull };
   const startedAt = new Date();
   let generation: DaemonStatus["generation"];
-  const status = (): DaemonStatus => daemonStatusFrame({
+  const status = (): DaemonStatus => ({ ...daemonStatusFrame({
     diskFull: diskFull.full(), update: opts.updateStatus, version: opts.version, startedAt, generation,
     vitals: account.vitals(), vitalsError: account.vitalsError(), computer: account.name(), computerNameWarning: account.nameWarning(),
     managers: managers.all(), account: account.status(),
-  });
+  }), ...(opts.independentManagerUnits ? { hostedHandoff: true as const } : {}) });
   const statusWatchKey = (s: DaemonStatus): string => {
     const normAccount = (a: DaemonStatus["account"]) => a ? {
       ...a,
@@ -402,6 +408,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
           // Only an explicit commit on this prepared connection follows native removal.
           // A dropped connection or failed native step must leave the daemon running.
           stopPrepared = true;
+          if (req.commit) explicitShutdown = true;
           await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result: status() });
           if (req.commit) await close();
         })().catch(error => log(`daemon: shutdown failed: ${String(error)}`));
@@ -431,15 +438,23 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         return;
       }
       if (req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-repair-cleanup") {
-        managerResult(() => req.op === "manager-start" ? managers.start(req.space) : req.op === "manager-repair-cleanup" ? managers.repairCleanup(req.space) : managers.refresh(req.space));
+        managerResult(() => req.op === "manager-start" ? reconciler.serial(() => {
+          clearCompletedLocalWithdrawal(machineHome, req.space);
+          return managers.start(req.space);
+        }) : req.op === "manager-repair-cleanup" ? managers.repairCleanup(req.space) : managers.refresh(req.space));
         return;
       }
       if (req.op === "managers-stop" || req.op === "connectors-repair") {
-        managerResult(async () => { if (req.op === "connectors-repair") await managers.repairConnectors(); else await Promise.all(managers.all().map((manager) => managers.disconnect(manager.space))); return status(); });
+        managerResult(async () => { if (req.op === "connectors-repair") await (req.spaces ? managers.repairConnectorsFor(req.spaces) : managers.repairConnectors()); else await Promise.all(managers.all().map((manager) => managers.disconnect(manager.space))); return status(); });
         return;
       }
       if (req.op === "managers-prepare-restart" || req.op === "managers-abort-restart") {
         managerResult(async () => {
+          if (req.op === "managers-prepare-restart" && req.checkHostedHandoff) {
+            await resumed;
+            if (!await managers.prepareHandoff()) throw new Error("This service cannot retain all of its hosted Managers");
+            try { return status(); } finally { managers.abortHandoff(); }
+          }
           if (req.op === "managers-prepare-restart" && req.checkWorkflowsOnly) {
             await managers.generationSeats().catch(error => {
               if (error instanceof HostedWorkflowsActive) throw new HostedManagerRefusal("GENERATION_PENDING", error.message, error.message);
@@ -673,26 +688,32 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   }
 
   let closed: Promise<void> | undefined;
+  let explicitShutdown = false;
   // Read current account intent before resuming saved hosting. A successful reconciliation
   // removes withdrawn intents; an unavailable account leaves them intact for offline recovery.
   // The endpoint is already published, so account or space latency never delays local readiness.
-  const resumed = account.start().then(() => reconciler.serial(async () => {
+  const attached = managers.attachUnits();
+  const resumed = attached.then(() => account.start()).then(() => reconciler.serial(async () => {
     if (closed) return;
     await Promise.all([
-      managers.resume().catch(() => { log("daemon: hosted Manager records could not be resumed; inspect daemon status and the hosting records"); }),
+      managers.resume(remoteWithdrawals).catch(() => { log("daemon: hosted Manager records could not be resumed; inspect daemon status and the hosting records"); }),
       withIdpSessionDir(machineHome, () => services.resume()).then((spaces) => {
         counters.connectionsResumed = spaces.length;
         if (spaces.length) log(`daemon: resumed ${spaces.length} recorded service connection(s)`);
       }, () => {}),
     ]);
+    if (process.platform === "win32" && opts.independentManagerUnits && managers.all().every(manager => !manager.hostingIntent || manager.state === "answering"))
+      (await import("./update-windows-result.js")).confirmWindowsActivation(opts.version);
   }));
   const stopDiskFullRecheck = diskFull.startRecheck();
 
-  const close = (): Promise<void> => {
+  const close = (retainManagers = false): Promise<void> => {
+    if (!retainManagers) explicitShutdown = true;
     closed ??= (async () => {
       stopDiskFullRecheck();
       const servicesClosed = services.close();
-      const managersClosed = managers.close();
+      await attached;
+      const managersClosed = managers.close(() => !explicitShutdown);
       await account.close();
       // In-flight account work observes service cancellation before shutdown waits for it.
       // An in-flight sign-in is cancelled through the stock fence before the listener goes away.
@@ -701,6 +722,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       // Every service connection, its endpoint and its renewal source close before the socket does.
       await servicesClosed;
       await resumed;
+      if (opts.independentManagerUnits && explicitShutdown) await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, opts.sessionDir);
       for (const s of sockets) s.destroy();
       await endpoint.close();
       // The lock is released only once this daemon's own endpoint is gone. If its socket is still
@@ -714,6 +736,8 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
 
   return { paths, counters, dirOutcome, status, close, stopped, observeDiskFull,
     generationSeats: () => managers.generationSeats(),
+    async prepareHostedHandoff() { await resumed; return managers.prepareHandoff(); },
+    abortHostedHandoff: managers.abortHandoff,
     generationPending(installed, waiting = "preparing activation") { generation = installed ? { installed, running: opts.version, waiting } : undefined; notifyStatusWatchers(); },
     async prepareGenerationRestart() { await resumed; await managers.prepareGenerationRestart(daemonRestartOwner); notifyStatusWatchers(); }, abortGenerationRestart: () => managers.abortGenerationRestart(daemonRestartOwner).finally(() => notifyStatusWatchers()) };
 }

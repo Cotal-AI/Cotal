@@ -6,7 +6,7 @@ audience: "integrators"
 ---
 
 The Jcode connector drives one private session through the protocol-v1 NDJSON Harness API over a Unix socket.
-[Connect Jcode](connect-jcode.mdx) contains operator procedures.
+[Connect Jcode](connect-more-apps.mdx) contains operator procedures.
 
 ## Private instance ownership
 
@@ -509,7 +509,7 @@ none.
 See the [payload rules](claude-connector-reference.mdx#event-plane) for admission, cut markers,
 limits, recovery and the connector coverage still deferred.
 The channel and grant rules are the same as the other connectors; see
-[Connect Claude Code](connect-claude.mdx#event-plane) for how to grant and read one.
+[Claude connector reference](claude-connector-reference.mdx) for how to grant and read one.
 
 The connector reads Jcode's native append-only session journal under the seat's private home. The
 journal supplies a durable byte cursor and is keyed by

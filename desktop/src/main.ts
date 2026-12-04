@@ -1,9 +1,9 @@
-import { renderAppUpdate, appUpdateNotice, appliedUpdateSummary, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
+import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
 import { computerName } from "./computer-name";
-import { updateNotice, updatePolicy, updateSummary, linuxUpdateRow, newerVersion, releaseUrl, installerLink, lastChecked, accountHost, type UpdateStatus } from "./updates";
+import { updateNotice, updatePolicy, updateSummary, releaseUpdateRow, newerVersion, releaseUrl, installerLink, lastChecked, accountHost, type ReleaseCheck, type UpdateStatus } from "./updates";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
@@ -82,6 +82,7 @@ const agentApps = new AgentApps({
 let updateStatus: UpdateStatus | undefined;
 let appUpdate: AppUpdate | undefined;
 let autoUpdates: AutomaticUpdatePreference;
+let notifyUpdates: boolean | undefined;
 const APP_CHECK_INTERVAL = 60 * 60_000;
 const APP_CHECK_RETRY = 5 * 60_000;
 let nextAppCheck = 0;
@@ -89,6 +90,11 @@ let appCheckRunning = false;
 let manualCheckRunning = false;
 let acknowledgedCheck = false;
 let appApplyRunning = false;
+// Install again after setup stopped partway: it may check first, so the card stays on its progress.
+let reinstallRunning = false;
+// The code-25 receipt this session started with. Applying clears appliedUpdate, and the card must keep
+// its Install again until the update replaces this app, so the card reads this copy.
+let stoppedUpdate: AppUpdateReceipt | undefined;
 let appMoveRunning = false;
 /** After a move for an update fails, the one step Settings and the banner offer: Move again, Open the
  *  copy in Applications, Check again, Download installer, or nothing when only the person or an
@@ -159,6 +165,7 @@ function renderConnectionTitle(title: string, surface: SurfaceState): void {
 async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   if (tick && Date.now() < nextAppApplyTick) return;
   if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || (!explicit && autoUpdates !== true) || !appUpdate?.version || appUpdate.moveRequired) return;
+  if (!explicit && !["available", "ready"].includes(appUpdate.phase)) return;
   appApplyRunning = true;
   if (explicit) { appliedUpdate = undefined; text("settings-message", ""); }
   renderSettings();
@@ -166,22 +173,65 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   const fromBanner = explicit && !settingsOpen;
   try {
     appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit });
-    // A failed update keeps Restart to update in the banner, so its reason ends with that step.
-    if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `Desktop update failed: ${appUpdate.reason}. Choose Restart to update to try again.` : appUpdate.reason, true);
+    if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `Desktop update failed: ${appUpdate.reason}. Choose Try again.` : appUpdate.reason, true);
   }
   catch (error) { const message = error instanceof Error ? error.message : String(error); text("settings-message", message); if (fromBanner) notice(message, true); }
   finally { if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; renderSettings(); }
 }
-async function readAutoUpdates(): Promise<void> {
+async function chooseAppUpdate(): Promise<void> {
+  if (appUpdate?.phase !== "download-failed" && (appUpdate?.phase !== "available" || updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate))) {
+    await applyAppUpdate(true);
+    return;
+  }
+  if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !appUpdate.version || appUpdate.moveRequired) return;
+  appApplyRunning = true;
+  installerMessage = undefined;
+  text("settings-message", "");
+  renderSettings();
+  try { appUpdate = await invoke<AppUpdate>("app_update_download"); }
+  catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (settingsOpen) text("settings-message", message); else notice(message, true);
+  } finally { appApplyRunning = false; renderSettings(); }
+}
+/** Install again after setup stopped partway. Checks for an update when the updater holds none (right
+ *  after launch, or before the first check), then applies whatever verified version it offers: the
+ *  stopped one or a newer one. The card shows the progress until the app is replaced. */
+async function reinstallAfterStop(): Promise<void> {
+  if (reinstallRunning) return;
+  reinstallRunning = true;
+  showStage(stage);
+  try {
+    // A check or another app operation already running answers first; starting now would be refused.
+    for (let waited = 0; (appCheckRunning || manualCheckRunning || appApplyRunning || busy || !appPlatform) && waited < 60_000; waited += 250) await new Promise(resolve => setTimeout(resolve, 250));
+    if (!appUpdate?.version || !["available", "ready", "failed"].includes(appUpdate.phase)) {
+      appUpdate = await invoke<AppUpdate>("app_update_check", { manual: true });
+      showStage(stage);
+    }
+    if (appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase)) {
+      // The check may have overlapped a status read that holds `busy`; wait it out again before applying.
+      for (let waited = 0; (appCheckRunning || manualCheckRunning || appApplyRunning || busy || loginActive || setupActive) && waited < 60_000; waited += 250) await new Promise(resolve => setTimeout(resolve, 250));
+      await applyAppUpdate(true);
+      // Still here with nothing installing: the apply did not start or was refused. Say so; never a silent press.
+      if (!["installing"].includes(appUpdate?.phase ?? "")) notice(appUpdate?.reason ?? "The update could not start. Choose Install again.", true);
+    }
+    // Nothing offered: the card turns into the installer download by itself. A failed check keeps Install again.
+    else if (appUpdate?.phase !== "current") notice("The update could not be checked. Try again.", true);
+  } catch (error) { notice(error instanceof Error ? error.message : String(error), true); }
+  finally { reinstallRunning = false; showStage(stage); }
+}
+async function readUpdatePolicy(): Promise<void> {
   try {
     const policy = await request({ op: "update-policy" });
     if (typeof policy.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
     autoUpdates = policy.auto;
+    notifyUpdates = typeof policy.notify === "boolean" ? policy.notify : undefined;
   } catch {
     autoUpdates = "unreadable";
   }
 }
 function appUpdaterConfigured(): boolean { return appUpdate !== undefined && appUpdate.phase !== "unconfigured"; }
+function installerOnly(): boolean { return appUpdate?.phase === "unconfigured" && ["darwin", "win32"].includes(appPlatform); }
 async function checkAppUpdates(manual = false): Promise<void> {
   if (appCheckRunning || appApplyRunning || appMoveRunning || (!manual && (manualCheckRunning || Date.now() < nextAppCheck))) return;
   appCheckRunning = true;
@@ -191,10 +241,14 @@ async function checkAppUpdates(manual = false): Promise<void> {
     appUpdate = await invoke<AppUpdate>("app_update_check", { manual });
     // A completed check starts the move over: whatever stopped the last one may be fixed now.
     moveNext = "move"; moveReason = "";
-    if (appUpdate.phase === "unconfigured") interval = 86_400_000;
+    if (installerOnly() && appVersion) {
+      await readUpdatePolicy();
+      await checkRelease();
+      if (!releaseCheck?.failure) interval = APP_CHECK_INTERVAL;
+    } else if (appUpdate.phase === "unconfigured") interval = 86_400_000;
     else if (["current", "available", "ready"].includes(appUpdate.phase)) interval = APP_CHECK_INTERVAL;
     if (appUpdate.phase === "current" && (appliedUpdate?.phase === "failed" || appliedUpdate?.target !== appVersion)) appliedUpdate = undefined;
-    if (appUpdaterConfigured()) await readAutoUpdates();
+    if (appUpdaterConfigured()) await readUpdatePolicy();
   } catch (error) {
     if (manual) throw error;
     text("settings-message", error instanceof Error ? error.message : String(error));
@@ -215,9 +269,7 @@ let releaseVersion: string | undefined;
 let releaseLoading: string | undefined;
 let releaseFailed: string | undefined;
 let installerMessage: string | undefined;
-/** Linux has no built-in updater, so Check now reads the release feed directly: the newest version
- *  and the failure or the time of the last check. The background service is never asked. */
-let linuxRelease: { version?: string; failure?: string; checkedAt: number } | undefined;
+let releaseCheck: ReleaseCheck | undefined;
 /** How this Linux copy was installed, from the marker its own package carries, read once at startup. Undefined
  *  when it can't be told; linuxPackageRead says the read has happened. */
 let linuxPackage: "deb" | "rpm" | undefined;
@@ -227,21 +279,11 @@ async function readLinuxPackage(): Promise<void> {
   linuxPackage = format === "deb" || format === "rpm" ? format : undefined;
   linuxPackageRead = true;
 }
-async function linuxReleaseCheck(): Promise<void> {
-  // A bridge that can't answer at all is still a failed check, shown in the Updates row like any other.
-  linuxRelease = await request({ op: "update-latest" }).catch((error: unknown) => ({ failure: `Cotal could not check for updates. ${error instanceof Error ? error.message : String(error)}`, checkedAt: Date.now() })) as NonNullable<typeof linuxRelease>;
-  if (!linuxPackageRead) await readLinuxPackage();
+async function checkRelease(): Promise<void> {
+  const result = await request({ op: "update-latest" }).catch((error: unknown) => ({ failure: `Cotal could not check for updates. ${error instanceof Error ? error.message : String(error)}`, checkedAt: Date.now() })) as ReleaseCheck;
+  releaseCheck = result.failure && installerOnly() ? { ...result, version: releaseCheck?.version } : result;
+  releaseFailed = undefined;
 }
-/** The time of the service's own last check on this computer, or none. */
-function serviceCheckedAt(): number { const at = Date.parse(updateStatus?.lastCheck ?? ""); return Number.isFinite(at) ? at : -Infinity; }
-/** Linux without the built-in updater: the newer of the two checks wins. Check now's feed read counts while it is
- *  at least as new as the service's own check, and a later check by the service replaces it. */
-function linuxFeedCurrent(): boolean { return appPlatform === "linux" && !appUpdaterConfigured() && linuxRelease !== undefined && linuxRelease.checkedAt >= serviceCheckedAt(); }
-/** A failed feed read does not hide a newer version the service has already found: that version stays offered,
- *  and the failure is said on the last-check line beside Check now. */
-function linuxFailureBesideService(): boolean { return linuxFeedCurrent() && linuxRelease!.failure !== undefined && newerVersion(updateStatus?.latest, appVersion ?? ""); }
-/** Every update surface reads the app's own feed read while this holds, and the service's result otherwise. */
-function linuxOwnCheck(): boolean { return linuxFeedCurrent() && !linuxFailureBesideService(); }
 /** A Linux copy whose package format can't be told is never offered a guessed file. */
 const UNKNOWN_INSTALL = "Cotal couldn't tell how it was installed";
 function linuxFormatUnknown(): boolean { return appPlatform === "linux" && !appUpdaterConfigured() && linuxPackageRead && !linuxPackage; }
@@ -252,21 +294,22 @@ async function loadRelease(version: string): Promise<void> {
   catch (error) { releaseFailed = version; text("settings-message", error instanceof Error ? error.message : String(error)); }
   finally { releaseLoading = undefined; renderSettings(); }
 }
-function offeredVersion(): string | undefined {
-  if (linuxOwnCheck()) return linuxRelease!.version;
-  return appUpdaterConfigured() ? appUpdate?.version : updateStatus?.latest;
+function currentReleaseCheck(): ReleaseCheck | undefined {
+  if (!releaseCheck || appUpdaterConfigured() || (appPlatform === "linux" && releaseCheck.checkedAt < Date.parse(updateStatus?.lastCheck ?? ""))) return;
+  return releaseCheck;
 }
+function offeredVersion(): string | undefined { return appUpdaterConfigured() ? appUpdate?.version : currentReleaseCheck()?.version ?? updateStatus?.latest; }
 async function openInstaller(): Promise<void> {
   const version = offeredVersion();
   if (!version) return;
   try {
-    if (releaseVersion !== version) {
+    if (releaseVersion !== version && releaseFailed !== version) {
       const result = await request({ op: "update-release", version });
       releaseAssets = result.assets as { name: string; url: string }[];
       releaseVersion = version;
     }
-    const link = installerLink(version, appPlatform, appArch, releaseAssets, linuxPackage);
-    installerMessage = link.available ? "Install the downloaded version, then reopen Cotal." : linuxFormatUnknown() ? `${UNKNOWN_INSTALL}, so it opened the release page. Choose the .deb or .rpm there.` : "No installer for this platform is on this release. Opening its release page.";
+    const link = installerLink(version, appPlatform, appArch, releaseVersion === version ? releaseAssets : [], linuxPackage);
+    installerMessage = link.available ? "Opening the installer download in your browser." : linuxFormatUnknown() ? `${UNKNOWN_INSTALL}, so it opened the release page. Choose the .deb or .rpm there.` : releaseFailed === version ? "Cotal couldn't confirm the installer. Opening the release page." : "No installer for this platform is on this release. Opening its release page.";
     text("settings-last-check", installerMessage); announce(installerMessage);
     await invoke("open_browser", { url: link.url });
   } catch (error) { installerMessage = error instanceof Error ? error.message : String(error); text("settings-last-check", installerMessage); announce(installerMessage); notice("The release could not be checked. Try again.", true); }
@@ -310,20 +353,37 @@ function renderSettings(): void {
   renderApps();
   renderServiceControls();
   renderServiceManagement(settingsOpen);
-  const ownLinux = linuxOwnCheck() && linuxRelease!.version && newerVersion(linuxRelease!.version, appVersion ?? "") && updateStatus?.notify !== false && linuxRelease!.version !== dismissedUpdate ? linuxRelease!.version : undefined;
-  const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate) : linuxOwnCheck() ? ownLinux : updateNotice(updateStatus, appVersion, dismissedUpdate) : undefined;
-  const nextTray = configured ? latest : undefined;
+  const offered = offeredVersion();
+  const release = currentReleaseCheck();
+  const notify = installerOnly() ? notifyUpdates ?? updateStatus?.notify ?? false : updateStatus?.notify;
+  const channel = release?.version || installerOnly() ? "desktop" : updateStatus?.channel;
+  const releaseRow = release && releaseUpdateRow(release, appVersion ?? "", offered);
+  const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate) : updateNotice({ notify, channel, latest: offered }, appVersion, dismissedUpdate) : undefined;
+  const noticeAllowed = configured || (initialized && installerOnly() && !setupActive && Boolean(release?.version));
+  const nextTray = noticeAllowed ? latest : undefined;
   if (isTauri() && nextTray !== trayUpdate) { trayUpdate = nextTray; void invoke("set_update_notice", { version: nextTray ?? null }).catch(error => notice(String(error), true)); }
-  el("update-banner").hidden = !configured || settingsOpen || !latest;
+  el("update-banner").hidden = !noticeAllowed || settingsOpen || !latest;
   text("settings-computer", savedComputerName);
   text("settings-versions", `App ${appVersion ?? "Unavailable"} · Service ${daemonVersion}`);
   const applied = appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus);
-  el("applied-update").hidden = !applied;
+  // While setup is interrupted after it stopped partway, the recovery card says this with its button.
+  const onCard = problem === "SETUP_INTERRUPTED" && stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) !== undefined;
+  el("applied-update").hidden = !applied || onCard;
   text("applied-update", applied ?? "");
+  // The code-24 row carries its one action with it, on the screen that shows it (rule 0).
+  el("applied-update-retry").hidden = !applied || onCard || !updateStillClosing(appliedUpdate) || !(appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase));
   const checking = manualCheckRunning || (appCheckRunning && acknowledgedCheck);
   const moveRequired = appPlatform === "darwin" && appUpdaterConfigured() && appUpdate?.moveRequired === true;
-  const canRestart = !moveRequired && ["darwin", "win32"].includes(appPlatform) && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
-  el("restart-update").hidden = !canRestart;
+  const selfUpdating = appUpdaterConfigured() && ["darwin", "win32"].includes(appPlatform);
+  const phase = appUpdate?.phase;
+  const downloadFailure = appUpdate?.phase === "download-failed" ? appUpdateSummary(appUpdate, autoUpdates) : undefined;
+  const downloadFailed = downloadFailure !== undefined;
+  const canUpdate = !moveRequired && selfUpdating && appUpdate?.version && ["available", "ready", "failed", "download-failed"].includes(appUpdate.phase);
+  el("restart-update").hidden = !canUpdate;
+  // After setup found Cotal still closing, or stopped partway, running the same update again is the one fix (rule 0).
+  const restartLabel = downloadFailed ? "Retry download" : updateStillClosing(appliedUpdate) || phase === "failed" ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : phase === "ready" ? "Restart to update" : "Download update";
+  text("restart-update", restartLabel);
+  text("update-restart", restartLabel);
   // Settings and the banner offer the same move step: Move to Applications, then Open Cotal from Applications once
   // a copy is already there, Check again or Download installer when that is the step, and nothing when the refusal
   // has no step this window can take. Its reason stays on the banner in every case.
@@ -331,55 +391,48 @@ function renderSettings(): void {
   const moveLabel = MOVE_LABELS[moveNext];
   el("move-update").hidden = !moveShown;
   text("move-update", moveLabel);
-  // The banner offers the same action as Settings. Where the built-in updater runs (macOS and Windows) the
-  // installer is offered only while the newest release is still being prepared: otherwise it is Restart to
-  // update, Move to Applications for a temporary copy, or no action while the verified download is still
-  // arriving. A build that cannot update itself always downloads.
-  const selfUpdating = appUpdaterConfigured() && ["darwin", "win32"].includes(appPlatform);
   // While the newest release is still being prepared the updater has nothing to install yet, so the banner
   // says what Settings says and offers the installer Settings offers.
   const preparing = selfUpdating && appUpdate?.phase === "preparing";
-  const bannerAction = moveRequired ? moveShown ? "move" : undefined : canRestart ? "restart" : selfUpdating && !preparing ? undefined : "download";
-  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : selfUpdating && appUpdate?.phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired && moveReason ? `Cotal ${latest} is available. ${moveReason}` : moveShown ? `Cotal ${latest} is available. ${moveNext === "open" ? "Open Cotal from Applications" : "Move Cotal to Applications"} to update it.` : `Cotal ${latest} is available.`);
+  const bannerAction = moveRequired ? moveShown ? "move" : undefined : canUpdate ? "restart" : selfUpdating && !preparing ? undefined : "download";
+  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : downloadFailure ?? (selfUpdating && phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired && moveReason ? `Cotal ${latest} is available. ${moveReason}` : moveShown ? `Cotal ${latest} is available. ${moveNext === "open" ? "Open Cotal from Applications" : "Move Cotal to Applications"} to update it.` : `Cotal ${latest} is available.`));
   el("update-restart").hidden = bannerAction !== "restart";
   el("update-move").hidden = bannerAction !== "move";
   text("update-move", moveLabel);
   el("update-download").hidden = bannerAction !== "download";
   const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
-  for (const id of ["restart-update", "move-update", "update-restart", "update-move"]) el<HTMLButtonElement>(id).disabled = updateActionBusy;
+  for (const id of ["restart-update", "move-update", "update-restart", "update-move", "applied-update-retry"]) el<HTMLButtonElement>(id).disabled = updateActionBusy;
   if (checking) {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
   } else if (appUpdaterConfigured()) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
-  else if (linuxOwnCheck()) {
-    text("settings-update-summary", linuxUpdateRow(linuxRelease, appVersion ?? "").summary);
-    delete el("settings-update-summary").dataset.updateState;
-  }
   else {
-    text("settings-update-summary", updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : "");
+    text("settings-update-summary", releaseRow?.summary ?? (updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : ""));
     delete el("settings-update-summary").dataset.updateState;
   }
   const checkedAt = appUpdaterConfigured() ? appUpdate?.checkedAt === undefined ? undefined : new Date(appUpdate.checkedAt).toISOString() : updateStatus?.lastCheck;
-  text("settings-last-check", installerMessage ?? (linuxOwnCheck() ? linuxUpdateRow(linuxRelease, appVersion ?? "").lastCheck : linuxFailureBesideService() ? linuxRelease!.failure! : lastChecked(checkedAt)));
+  text("settings-last-check", (downloadFailed ? undefined : installerMessage) ?? releaseRow?.lastCheck ?? lastChecked(checkedAt));
   const settingsMessage = el("settings-message").textContent;
   if ((!busy && !loginActive && !setupActive && settingsMessage === busyCheckMessage) ||
       (!appApplyRunning && !appMoveRunning && settingsMessage === updatingCheckMessage)) text("settings-message", "");
-  const policy = updatePolicy(updateStatus?.channel, appPlatform, appUpdaterConfigured());
+  const policy = updatePolicy(installerOnly() ? "desktop" : updateStatus?.channel, appPlatform, appUpdaterConfigured());
   text("update-preference-label", policy.label);
   text("update-policy", appUpdate?.phase === "unconfigured" ? updateStatus?.channel === "npm" ? `${policy.description} This build updates through the installer.` : "Cotal tells you here when a new version is out. This build updates through the installer." : policy.description);
   const preference = el<HTMLInputElement>("update-preference");
-  const unknownPreference = appUpdaterConfigured() && typeof autoUpdates !== "boolean";
-  preference.checked = appUpdaterConfigured() ? autoUpdates === true : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : updateStatus?.notify !== false;
-  preference.disabled = busy || unknownPreference;
+  const notifyUnknown = installerOnly() && notifyUpdates === undefined && updateStatus?.notify === undefined;
+  const unknownPreference = (appUpdaterConfigured() && typeof autoUpdates !== "boolean") || notifyUnknown;
+  preference.checked = appUpdaterConfigured() ? autoUpdates === true : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : notify !== false;
+  preference.disabled = busy || unknownPreference || (installerOnly() && appCheckRunning);
   el("update-preference-switch").hidden = unknownPreference;
   text("check-updates", appUpdaterConfigured() && autoUpdates === "unreadable" ? "Check again" : "Check now");
-  const offered = offeredVersion();
+  el("check-updates").hidden = downloadFailed && Boolean(canUpdate);
   const available = appVersion && newerVersion(offered, appVersion);
   // The installer list is read only where a download button can be shown.
-  if (available && offered && !moveRequired && !canRestart && releaseVersion !== offered && releaseLoading !== offered && releaseFailed !== offered) void loadRelease(offered);
-  const download = offered && releaseVersion === offered ? installerLink(offered, appPlatform, appArch, releaseAssets, linuxPackage) : undefined;
+  const showInstaller = !moveRequired && (!selfUpdating || preparing) && Boolean(available);
+  if (showInstaller && offered && releaseVersion !== offered && !releaseLoading && releaseFailed !== offered) void loadRelease(offered);
+  const download = offered && (releaseVersion === offered || releaseFailed === offered) ? installerLink(offered, appPlatform, appArch, releaseVersion === offered ? releaseAssets : [], linuxPackage) : undefined;
   for (const id of ["update-download", "settings-download"]) { text(id, download?.label ?? "Checking release…"); el<HTMLButtonElement>(id).disabled = !download; }
-  el("settings-download-row").hidden = moveRequired || !!canRestart || !available;
+  el("settings-download-row").hidden = !showInstaller;
   text("settings-download-copy", !available ? "" : linuxFormatUnknown() ? `${UNKNOWN_INSTALL}, so the release page lists every download.` : `Version ${offered}. Installer availability is checked when opened.`);
   // Only a reason the person needs is shown beside the button; the version is already in the row above.
   el("settings-download-copy").toggleAttribute("data-reason", Boolean(available) && linuxFormatUnknown());
@@ -751,7 +804,7 @@ function showStage(next: Stage, focus = false): void {
   else { title = "Ready to connect"; description = "You are signed in. Choose Connect when you are ready."; }
   const issue = problem === "NOT_ANSWERING" ? problem : surface.word === "Disk full" ? "DISK_FULL" : serviceAvailability === "stopped" && !problem ? "SERVICE_STOPPED" : problem ?? (!setupActive && applicationRefusals.get(selectedSpace()) === "missing" ? "NO_AVAILABLE_CONNECTOR" : !setupActive && upgradeNeeded && !(finished && runningAgents() !== undefined) && (selectedSpace() || computerAccount?.hostSupport === "supported" || watchMode === "refused-unknown-op" || watchMode === "version-mismatch") ? "VERSION_MISMATCH" : undefined);
   const networkLoss = surface.title === CONNECTION_COPY.offline.title || surface.title === CONNECTION_COPY.unreachable.title;
-  const recovery = issue && !networkLoss && !needsSignIn ? refusalView(issue, applications) : undefined;
+  const recovery = issue && !networkLoss && !needsSignIn ? (issue === "SETUP_INTERRUPTED" ? stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) : undefined) ?? refusalView(issue, applications) : undefined;
   if (recovery) {
     title = recovery.title;
     description = recovery.description;
@@ -764,7 +817,7 @@ function showStage(next: Stage, focus = false): void {
     for (const id of ["sign-in-panel", "space-panel", "connect-panel", "setup-progress", "connected-panel", "refresh"]) el(id).hidden = true;
     text("recover", recovery.label); el("recover").dataset.action = recovery.action;
     el("recover").hidden = recovery.action === "none";
-    el<HTMLButtonElement>("recover").disabled = busy && issue !== "EXPIRED" || retrySignIn;
+    el<HTMLButtonElement>("recover").disabled = busy && issue !== "EXPIRED" || retrySignIn || ("busy" in recovery && recovery.busy === true);
     if (retrySignIn) text("recover", "Getting a new code…");
     if (!retrySignIn && ["EXPIRED", "VERSION_MISMATCH"].includes(issue!) && !el("recover").querySelector(".icon-refresh")) el("recover").prepend(icon("refresh"));
     if (issue === "VERSION_MISMATCH") {
@@ -1050,7 +1103,7 @@ function closeRepair(): void {
 function repairFollowUp(next: RepairRowAction | "refresh"): void {
   closeRepair();
   if (next === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
-  else if (next === "update") { openSettings(); void settingsAction({ op: "update-check" }); }
+  else if (next === "update") { openSettings(); void manualUpdateCheck(); }
   else if (next === "reinstall") void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal);
   else if (next === "move") void invoke("move_to_applications").then(() => { lastMoveFailure = undefined; }, error => setupMoveFailed(error));
   else {
@@ -1161,6 +1214,10 @@ function runningAgents(): number | undefined { return runningAgentNames()?.lengt
  *  restart, only while no agent runs on this computer. While agents run it waits and says so. */
 function updateService(): void {
   const running = runningAgents();
+  if (stage === "finished" && serviceStatus?.serviceActivationPending === true && running !== undefined && running > 0) {
+    waitForAgents(runningAgentNames()!);
+    return;
+  }
   if (!upgradeNeeded || stage !== "finished" || running === undefined) {
     if (serviceUpdateWaiting) { serviceUpdateWaiting = false; notice(""); }
     return;
@@ -1186,7 +1243,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   if (stageBeforeService) { const back = stageBeforeService; stageBeforeService = undefined; if (!completedSetup) { listOpened = false; showStage(back); } }
   ready = status.state === "ready";
   daemonVersion = String(status.version);
-  upgradeNeeded = appVersion !== undefined && status.version !== appVersion;
+  upgradeNeeded = appVersion !== undefined && status.version !== appVersion && status.compatibleServiceVersion !== true;
   if ((statusProblem && !upgradeNeeded) || (ready && (problem === "NOT_ANSWERING" || problem === "DAEMON_LOST" || (!upgradeNeeded && el("refusal-detail").textContent?.startsWith("App version "))))) clearDetails();
   // A start inside its bound records its reason without becoming a problem. Only that sentence is cleared here,
   // so the next status writes it again while the read still reports it and leaves every other detail alone.
@@ -1200,6 +1257,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
     if (!agentApps.busy && Date.now() - appsLoadedAt > 30_000 && agentApps.apps === undefined) { appsLoadedAt = Date.now(); void agentApps.load(); }
   }
   updateStatus = status.update as UpdateStatus | undefined;
+  if (installerOnly() && typeof updateStatus?.notify === "boolean") notifyUpdates = updateStatus.notify;
   renderSettings();
   if (typeof status.computer === "string") renderComputerName(status.computer);
   const space = selectedSpace();
@@ -1348,6 +1406,10 @@ function startStatusWatch(): void {
   }).catch(async (error) => {
     watchStarting = false;
     watchActive = false;
+    if (error instanceof DaemonRefusal && error.code === "UNKNOWN_OP") {
+      setWatchMode("poll");
+      return;
+    }
     if (error instanceof DaemonRefusal && error.code === "VERSION_MISMATCH") {
       const mode = typeof error.detail?.watchMode === "string" ? error.detail.watchMode : "version-mismatch";
       setWatchMode(mode);
@@ -1494,11 +1556,15 @@ el("recover").addEventListener("click", () => {
   const recovery = el("recover").dataset.action;
   if (recovery === "apps") { openApps(); return; }
   const keepNotAnswering = problem === "NOT_ANSWERING" && recovery === "refresh";
-  if (!keepNotAnswering) problem = undefined;
+  // Setup stays interrupted until the reinstall replaces this app, so its card stays and shows the progress.
+  const keepInterrupted = problem === "SETUP_INTERRUPTED" && recovery === "reinstall";
+  if (!keepNotAnswering && !keepInterrupted) problem = undefined;
   notice("");
   if (recovery === "login") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
   else if (recovery === "repair") void action(openRepair);
   else if (recovery === "installer") void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal);
+  // Setup stopped partway: check for an update if none is held, then apply the verified version offered.
+  else if (recovery === "reinstall") void reinstallAfterStop();
   else if (recovery === "connect") el<HTMLButtonElement>("connect").click();
   else if (recovery === "spaces") void action(async () => { await spaces(true); nextAfterSignIn(); });
   else if (recovery === "disk") void action(async () => { clearDetails(); await refresh(); });
@@ -1723,7 +1789,7 @@ function selectView(id: typeof viewTabs[number]): void {
   if (changed) document.querySelector("main")!.scrollTop = 0;
   if (appsOpen && !agentApps.busy) void agentApps.load();
   if (changed && id === "view-connection" && !busy && (problem === "NO_AVAILABLE_CONNECTOR" || applicationRefusals.has(selectedSpace()))) void refresh();
-  if (settingsOpen && appUpdaterConfigured()) void readAutoUpdates().then(renderSettings);
+  if (settingsOpen && appUpdaterConfigured()) void readUpdatePolicy().then(renderSettings);
 }
 async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<void> {
   if (busy || loginActive || setupActive || appApplyRunning || servicePowerUnknown === "stop" || !lines && serviceStatus?.state !== "ready") return;
@@ -1811,14 +1877,9 @@ async function manualUpdateCheck(): Promise<void> {
   renderSettings();
   let completed = false;
   try {
-    if (appPlatform === "linux") await linuxReleaseCheck();
-    else if (!appUpdaterConfigured()) {
-      const result = await request({ op: "update-check" });
-      updateStatus = result.update as UpdateStatus | undefined;
-    }
-    if (appPlatform !== "linux") await checkAppUpdates(true);
+    if (appPlatform === "linux") await checkRelease();
+    else await checkAppUpdates(true);
     completed = true;
-    if (appPlatform !== "linux" && !appUpdaterConfigured()) text("settings-message", "Update check complete. Cached results may be used.");
   } catch (error) { text("settings-message", `Could not check for updates. ${error instanceof Error ? error.message : String(error)}`); }
   finally {
     manualCheckRunning = false; acknowledgedCheck = false;
@@ -1834,8 +1895,13 @@ async function settingsAction(body: Request): Promise<void> {
   try {
     const result = await request(body);
     if (body.op === "update-policy") {
-      if (typeof result.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
-      autoUpdates = result.auto;
+      if (body.notify !== undefined) {
+        if (typeof result.notify !== "boolean") throw new Error("The update notification preference is unavailable.");
+        notifyUpdates = result.notify;
+      } else {
+        if (typeof result.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
+        autoUpdates = result.auto;
+      }
     } else updateStatus = result.update as UpdateStatus | undefined;
     announce("Update preference saved.");
     text("settings-message", "");
@@ -1868,8 +1934,9 @@ async function moveForUpdate(button: string): Promise<void> {
   }
   finally { appMoveRunning = false; bannerMoving = false; renderSettings(); }
 }
-el("restart-update").addEventListener("click", () => void applyAppUpdate(true));
-el("update-restart").addEventListener("click", () => { if (!el<HTMLButtonElement>("update-restart").disabled) void applyAppUpdate(true); });
+el("restart-update").addEventListener("click", () => void chooseAppUpdate());
+el("update-restart").addEventListener("click", () => void chooseAppUpdate());
+el("applied-update-retry").addEventListener("click", () => { if (!el<HTMLButtonElement>("applied-update-retry").disabled) void applyAppUpdate(true); });
 el("move-update").addEventListener("click", () => void moveForUpdate("move-update"));
 el("update-move").addEventListener("click", () => void moveForUpdate("update-move"));
 el("check-updates").addEventListener("click", () => void manualUpdateCheck());
@@ -1878,7 +1945,7 @@ el("update-preference").addEventListener("change", () => {
   if (preference.disabled) return;
   const enabled = preference.checked;
   const policy = updatePolicy(updateStatus?.channel, appPlatform, appUpdaterConfigured());
-  void settingsAction(appUpdaterConfigured() ? { op: "update-policy", auto: enabled } : { op: "update-settings", ...(policy.label === "Install updates automatically" ? { auto: enabled } : { notify: enabled }) });
+  void settingsAction(appUpdaterConfigured() ? { op: "update-policy", auto: enabled } : installerOnly() ? { op: "update-policy", notify: enabled } : { op: "update-settings", ...(policy.label === "Install updates automatically" ? { auto: enabled } : { notify: enabled }) });
 });
 el("update-download").addEventListener("click", () => void openInstaller());
 el("setup-installer").addEventListener("click", event => { event.preventDefault(); void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal); });
@@ -1968,7 +2035,19 @@ async function start(): Promise<void> {
     // launch offer's move, or `--relocated` typed by hand, carries no record and continues nothing.
     const relocated = await invoke<string | null>("take_relocated_setup").catch(() => null) ?? undefined;
     await onOpenUrl(receiveLinks); const initialLinks = await getCurrent(); if (initialLinks?.length) receiveLinks(initialLinks);
-    const info = await request({ op: "about" }); appVersion = String(info.version);
+    // While setup is incomplete every bridge request is refused, about included. The updater does not
+    // use a bridge and is the fix there, so a refused about must not stop the update path below.
+    let interrupted: DaemonRefusal | undefined;
+    let info: Record<string, unknown> | undefined;
+    try { info = await request({ op: "about" }); }
+    catch (error) {
+      if (!(error instanceof DaemonRefusal && (error.code === "SETUP_INTERRUPTED" || error.code === "SETUP_RUNNING"))) throw error;
+      interrupted = error;
+      text("machine-details", "Computer information is unavailable while setup is incomplete.");
+      appPlatform = await invoke<string>("app_platform").catch(() => "");
+    }
+    if (info) {
+    appVersion = String(info.version);
     appPlatform = String(info.platform); appArch = String(info.arch);
     // The download button names this copy's own package from the first render, not only after Check now.
     if (appPlatform === "linux") await readLinuxPackage();
@@ -1978,10 +2057,13 @@ async function start(): Promise<void> {
     const os = ({ darwin: "macOS", win32: "Windows", linux: "Linux" } as Record<string, string>)[String(info.platform)] ?? String(info.platform);
     const arch = info.platform === "darwin" && info.arch === "arm64" ? "Apple silicon" : ({ x64: "64-bit Intel / AMD", arm64: "ARM64", ia32: "32-bit Intel" } as Record<string, string>)[String(info.arch)] ?? String(info.arch);
     text("machine-details", `${os} · ${arch} · ${Math.round(Number(info.memoryBytes) / 1024 ** 3)} GB`);
+    }
     await listen<AppUpdate>("desktop-update", event => {
       appUpdate = event.payload;
       if (appUpdate.phase === "downloading" || appUpdate.phase === "installing") appliedUpdate = undefined;
       renderSettings();
+      // Install again shows the updater's progress on its card.
+      if (reinstallRunning) showStage(stage);
     });
     await listen("desktop-hidden", () => {
       windowHidden = true;
@@ -1997,10 +2079,18 @@ async function start(): Promise<void> {
     });
     try {
       appliedUpdate = await invoke<AppUpdateReceipt | undefined>("app_update_receipt") ?? undefined;
+      if (updateStoppedPartway(appliedUpdate)) stoppedUpdate = appliedUpdate;
       if (appliedUpdate?.phase === "failed") nextAppApplyTick = Date.now() + 600_000;
+      // Setup stopped partway, so the background service is off: finish the update once by itself, with
+      // the card showing its progress. Once per stopped version, so a second stop waits for the button.
+      if (stoppedUpdate && localStorage.getItem("finished-stopped-update") !== stoppedUpdate.target) {
+        localStorage.setItem("finished-stopped-update", stoppedUpdate.target);
+        void reinstallAfterStop();
+      }
     }
     catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
     void checkAppUpdates();
+    if (interrupted) throw interrupted;
     await refresh();
     // The move reopens this app from Applications before the service exists.
     if (relocated && !ready) {
@@ -2014,7 +2104,7 @@ async function start(): Promise<void> {
       if (relocated && !linked && !isSignedOutComputerAccount(computerAccount) && selectedSpace() === relocated && !connected()) el<HTMLButtonElement>("connect").click();
     }
   } catch (error) {
-    if (error instanceof DaemonRefusal && error.code === "SETUP_INTERRUPTED") text("machine-details", "Computer information is unavailable while setup is incomplete.");
+    if (error instanceof DaemonRefusal && (error.code === "SETUP_INTERRUPTED" || error.code === "SETUP_RUNNING")) text("machine-details", "Computer information is unavailable while setup is incomplete.");
     refusal(error);
   }
   initialized = true;

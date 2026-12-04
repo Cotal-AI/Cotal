@@ -29,9 +29,8 @@ import { withAppMutation } from "./agent-app-admission.js";
 
 export type DesktopRequest =
   | AgentRowRequest
-  | { readonly op: "update-policy"; readonly auto?: boolean }
+  | { readonly op: "update-policy"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly op: "update-settings"; readonly auto?: boolean; readonly notify?: boolean }
-  | { readonly op: "update-check" }
   | { readonly op: "update-latest" }
   | { readonly op: "update-release"; readonly version: string }
   | { [K in "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "start"]: { readonly op: K } }["about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "start"]
@@ -67,22 +66,19 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
       || !Array.isArray(o.consent) || o.consent.length > REPAIR_CONSENTS.length || !o.consent.every(item => (REPAIR_CONSENTS as readonly unknown[]).includes(item))) throw new Error("invalid repair approval");
     return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])] };
   }
-  const simple = ["about", "command-line", "status", "status-watch", "install", "log", "service", "update-check", "update-latest", "start"].includes(String(o.op));
+  const simple = ["about", "command-line", "status", "status-watch", "install", "log", "service", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "service-connect", "service-disconnect", "service-status"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
-  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-policy" ? ["op", "auto"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
+  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
-  if (o.op === "update-policy") {
-    if (o.auto !== undefined && typeof o.auto !== "boolean") throw new Error("invalid update preference");
-    return { op: "update-policy", ...(o.auto !== undefined ? { auto: o.auto } : {}) };
-  }
   if (o.op === "update-release") {
     if (typeof o.version !== "string" || !/^\d+\.\d+\.\d+$/.test(o.version)) throw new Error("invalid release version");
     return { op: "update-release", version: o.version };
   }
-  if (o.op === "update-settings") {
+  if (o.op === "update-settings" || o.op === "update-policy") {
     if ([o.auto, o.notify].some(value => value !== undefined && typeof value !== "boolean")) throw new Error("invalid update setting");
-    return { op: "update-settings", ...(o.auto !== undefined ? { auto: o.auto as boolean } : {}), ...(o.notify !== undefined ? { notify: o.notify as boolean } : {}) };
+    if (o.op === "update-policy" && o.auto !== undefined && o.notify !== undefined) throw new Error("update one preference at a time");
+    return { op: o.op, ...(o.auto !== undefined ? { auto: o.auto as boolean } : {}), ...(o.notify !== undefined ? { notify: o.notify as boolean } : {}) };
   }
   if (o.op === "space-recover") {
     if (!isDaemonSpaceName(o.space) || typeof o.candidate !== "string" || !/^[0-9a-f]{64}$/.test(o.candidate) || typeof o.holder !== "string" || o.holder.length > 2048) throw new Error("invalid custody recovery");
@@ -106,7 +102,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (o.confirm !== true || !Array.isArray(o.agents) || o.agents.some((id) => typeof id !== "string" || id.length === 0 || id.length > 512)) throw new Error("invalid service confirmation");
     return { op: o.op, confirm: true, agents: o.agents as string[] };
   }
-  if (simple) return { op: o.op as "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "update-check" | "update-latest" | "start" };
+  if (simple) return { op: o.op as "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "update-latest" | "start" };
   if (scoped) {
     if (!isDaemonSpaceName(o.space)) throw new Error("invalid space");
     return { op: o.op as "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status", space: o.space };
@@ -253,13 +249,13 @@ async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" 
     const started = await startInstalled(paths, home, undefined, undefined, true);
     return { state: "start-requested", unit: started.unit };
   }
-  const asked = await runningAgentNames(paths, opts);
+  const asked = await runningAgentNames(paths, opts, home);
   if (asked === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped");
   const ids = asked.map(line => line.id);
   const named = req.agents;
   const same = named !== undefined && named.length === ids.length && named.every((id, index) => id === ids[index]);
   if (req.confirm !== true || !same) return confirmLines(asked);
-  const fresh = await runningAgentNames(paths, opts);
+  const fresh = await runningAgentNames(paths, opts, home);
   if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped");
   const freshIds = fresh.map(line => line.id);
   const unchanged = freshIds.length === ids.length && freshIds.every((id, index) => id === ids[index]);
@@ -267,7 +263,7 @@ async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" 
   let held: Awaited<ReturnType<typeof holdServiceAgents>> | undefined;
   try {
     const stopped = await withAppMutation(paths, () => stopInstalled(paths, home, freshIds, async () => {
-      held = await holdServiceAgents(paths, opts);
+      held = await holdServiceAgents(paths, opts, home);
       return held.lines.map(line => line.id);
     }));
     return { state: "stopped", unit: stopped.unit, agents: stopped.agents };
@@ -498,16 +494,47 @@ async function desktopLogout(
     throw mapped;
   }
   if (!status.ok) return { ...status, event: "result" };
-  if (status.result.version !== version) {
+  if (!desktopProtocolMatches(status.result, version)) {
     return { v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } };
   }
   const reply = await exchangeDesktopRequest(client, req);
   if (!reply.ok) {
+    if (unsupportedDesktopRequest(reply.error.code)) return desktopUnsupported();
     return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
   }
   return "result" in reply
     ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(reply.result) }
     : { ...reply, event: "result" };
+}
+
+function desktopProtocolMatches(status: import("./protocol.js").DaemonStatus, version: string): boolean {
+  return process.platform === "linux" || status.version === version;
+}
+
+function desktopUnsupported() {
+  return { v: 1, event: "result", ok: false, error: { code: "UNKNOWN_OP", message: "The running background service does not support this action." } };
+}
+
+const unsupportedDesktopRequest = (code?: string): boolean => process.platform === "linux" && code !== undefined && ["UNKNOWN_OP", "UNKNOWN_FIELD", "BAD_FIELD", "BAD_VERSION"].includes(code);
+
+function desktopReply(reply: DaemonResponse, version: string) {
+  if (reply.ok && "result" in reply && "version" in reply.result && "protocol" in reply.result) return { ...reply, event: "result", result: desktopStatus(reply.result as import("./protocol.js").DaemonStatus, version) };
+  return !reply.ok && unsupportedDesktopRequest(reply.error.code) ? desktopUnsupported() : { ...reply, event: "result" };
+}
+
+function desktopStatus(status: import("./protocol.js").DaemonStatus, version: string) {
+  return { ...status, ...desktopActivation(status, version) };
+}
+
+function desktopActivation(status: import("./protocol.js").DaemonStatus, version: string) {
+  const generation = status.generation;
+  if (process.platform !== "linux") return {};
+  const compatible = status.version !== version && status.state === "ready" && typeof status.pid === "number" && typeof status.startedAt === "string";
+  const pending = generation?.installed === version && /^(?:waiting for \d+ seat\(s\) on |The new Cotal version is waiting for the running agents to finish\.|The background service will switch to the new version after the running agents finish\.)/.test(generation.waiting);
+  return { ...(compatible ? { compatibleServiceVersion: true } : {}), ...(generation ? {
+    generation: { installed: generation.installed, running: generation.running,
+      waiting: pending ? "The background service will switch to the new version after the running agents finish." : "The background service is checking the installed version." },
+  } : {}), ...(pending ? { serviceActivationPending: true } : {}) };
 }
 
 /** Only fixed text belongs in a window. Native diagnostics can contain commands, paths and task IDs. */
@@ -557,6 +584,137 @@ async function readReleaseAssets(version: string): Promise<{ name: string; url: 
   return assets;
 }
 
+async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, home: string | undefined, version: string, emit: (frame: unknown) => void): Promise<void> {
+  const { paths } = client;
+  const sock = await openVerified({ ...client, timeoutMs: 5000 });
+  type WatchOutcome =
+    | { readonly kind: "closed" }
+    | { readonly kind: "unknown-op" }
+    | { readonly kind: "refused"; readonly frame: Extract<DaemonResponse, { readonly ok: false }> }
+    | { readonly kind: "version-mismatch"; readonly status: import("./protocol.js").DaemonStatus };
+  let outcome: WatchOutcome;
+  try {
+    const id = randomUUID().replaceAll("-", "");
+    outcome = await new Promise<WatchOutcome>((resolve, reject) => {
+      let buf = "";
+      let seenFirst = false;
+      let settled = false;
+      const finish = (err?: Error, value?: WatchOutcome) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(initialTimer);
+        sock.removeAllListeners("data");
+        sock.removeAllListeners("end");
+        sock.removeAllListeners("close");
+        sock.removeAllListeners("error");
+        if (err) reject(err);
+        else resolve(value!);
+      };
+      const initialTimer = setTimeout(() => finish(new Error("timed out waiting for the daemon's reply")), 20_000);
+      sock.setEncoding("utf8");
+      sock.on("data", (chunk: string) => {
+        buf += chunk;
+        for (;;) {
+          const nl = buf.indexOf("\n");
+          if (nl === -1) {
+            if (Buffer.byteLength(buf, "utf8") > MAX_LINE_BYTES) finish(new Error("daemon reply exceeds the line limit"));
+            return;
+          }
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          if (Buffer.byteLength(line, "utf8") + 1 > MAX_LINE_BYTES) {
+            finish(new Error("daemon reply exceeds the line limit"));
+            return;
+          }
+          let frame: DaemonResponse;
+          try { frame = JSON.parse(line) as DaemonResponse; }
+          catch (err) { finish(err as Error); return; }
+          if (frame.v !== DAEMON_PROTOCOL_VERSION || frame.id !== id) {
+            finish(new Error("mismatched daemon reply"));
+            return;
+          }
+          if (!seenFirst) {
+            seenFirst = true;
+            clearTimeout(initialTimer);
+            if (!frame.ok) {
+              if (frame.error.code === "UNKNOWN_OP" || unsupportedDesktopRequest(frame.error.code)) finish(undefined, { kind: "unknown-op" });
+              else finish(undefined, { kind: "refused", frame });
+              return;
+            }
+          }
+          if (!frame.ok || !("event" in frame) || frame.event !== "status") {
+            finish(new Error("mismatched daemon status-watch event"));
+            return;
+          }
+          if (!desktopProtocolMatches(frame.result, version)) {
+            finish(undefined, { kind: "version-mismatch", status: frame.result });
+            return;
+          }
+          emit({ v: 1, event: "status", ok: true, watchMode: "push", result: { ...frame.result, ...desktopActivation(frame.result, version), ...ownershipRecovery(paths, home) } });
+        }
+      });
+      sock.once("end", () => finish(seenFirst ? undefined : new Error("daemon closed the connection without a reply"), { kind: "closed" }));
+      sock.once("close", () => finish(seenFirst ? undefined : new Error("daemon closed the connection without a reply"), { kind: "closed" }));
+      sock.once("error", (err) => finish(err));
+      sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status-watch" }));
+    });
+  } finally {
+    sock.destroy();
+  }
+  if (outcome.kind === "unknown-op") {
+    if (process.platform === "linux") { emit(desktopUnsupported()); return; }
+    let currentStatus: Awaited<ReturnType<typeof queryDaemon>> | undefined;
+    try { currentStatus = await queryDaemon(client); } catch {}
+    const daemonVersion = currentStatus?.ok ? currentStatus.result.version : undefined;
+    emit({
+      v: 1,
+      event: "result",
+      ok: false,
+      error: {
+        code: "VERSION_MISMATCH",
+        message: "The running daemon and this app have different versions. Update them together before making changes.",
+        native: {
+          code: "UNKNOWN_OP",
+          detail: {
+            watchMode: "refused-unknown-op",
+            appVersion: version,
+            ...(daemonVersion !== undefined ? { daemonVersion } : {}),
+          },
+        },
+      },
+      ...(currentStatus?.ok ? { result: { status: currentStatus.result } } : {}),
+    });
+    return;
+  }
+  if (outcome.kind === "refused") {
+    emit({ ...outcome.frame, event: "result" });
+    return;
+  }
+  if (outcome.kind === "version-mismatch") {
+    emit({
+      v: 1,
+      event: "result",
+      ok: false,
+      error: {
+        code: "VERSION_MISMATCH",
+        message: "The running daemon and this app have different versions. Update them together before making changes.",
+        native: {
+          code: "VERSION_MISMATCH",
+          detail: {
+            watchMode: "version-mismatch",
+            appVersion: version,
+            daemonVersion: outcome.status.version,
+          },
+        },
+      },
+      result: { status: outcome.status },
+    });
+    return;
+  }
+  emit({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } });
+  return;
+}
+
 function desktopCommandLine(opts: DesktopBridgeOptions) {
   if (process.platform !== "linux") return adoptNativeInstallerCommands(homedir(), () => opts.resolveTarget().paths);
   const app = linuxAppCommand();
@@ -578,7 +736,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
   let omittedRelativePathEntries: readonly string[] = [];
   try {
     if (req.op === "update-policy") {
-      const settings = req.auto === undefined ? readUpdateSettings() : setUpdateSetting("auto", req.auto);
+      const settings = req.auto !== undefined ? setUpdateSetting("auto", req.auto) : req.notify !== undefined ? setUpdateSetting("notify", req.notify) : readUpdateSettings();
       emit({ v: 1, event: "result", ok: true, result: settings });
       return;
     }
@@ -634,7 +792,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       if (answering !== undefined) {
         if (!existing) throw new CommandFailure("refused", "CONFLICT", "an unowned daemon is already running; no service was installed");
         if (!answering.ok || answering.result.version !== opts.version) throw new CommandFailure("refused", "CONFLICT", "the installed daemon does not match this app; no service was started");
-        emit({ v: 1, event: "result", ok: true, result: { installed: true, status: answering.result, ...omittedResult } });
+        emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(answering.result, opts.version), ...omittedResult } });
         return;
       }
       startedAt = Date.now();
@@ -648,7 +806,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
           const status = await queryDaemon(client);
           if (!status.ok) throw new Error("daemon refused status");
           if (status.result.version !== expectedVersion) throw new Error("daemon version mismatch");
-          emit({ v: 1, event: "result", ok: true, result: { installed: true, status: status.result, ...omittedResult } });
+          emit({ v: 1, event: "result", ok: true, result: { installed: true, status: desktopStatus(status.result, opts.version), ...omittedResult } });
           return;
         } catch (e) {
           if (!(e instanceof EndpointRefusal) || !["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(e.code)) throw e;
@@ -657,156 +815,29 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
     });
-    if (req.op === "status-watch") {
-      const sock = await openVerified({ ...client, timeoutMs: 5000 });
-      type WatchOutcome =
-        | { readonly kind: "closed" }
-        | { readonly kind: "unknown-op" }
-        | { readonly kind: "refused"; readonly frame: Extract<DaemonResponse, { readonly ok: false }> }
-        | { readonly kind: "version-mismatch"; readonly status: import("./protocol.js").DaemonStatus };
-      let outcome: WatchOutcome;
-      try {
-        const id = randomUUID().replaceAll("-", "");
-        outcome = await new Promise<WatchOutcome>((resolve, reject) => {
-          let buf = "";
-          let seenFirst = false;
-          let settled = false;
-          const finish = (err?: Error, value?: WatchOutcome) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(initialTimer);
-            sock.removeAllListeners("data");
-            sock.removeAllListeners("end");
-            sock.removeAllListeners("close");
-            sock.removeAllListeners("error");
-            if (err) reject(err);
-            else resolve(value!);
-          };
-          const initialTimer = setTimeout(() => finish(new Error("timed out waiting for the daemon's reply")), 20_000);
-          sock.setEncoding("utf8");
-          sock.on("data", (chunk: string) => {
-            buf += chunk;
-            for (;;) {
-              const nl = buf.indexOf("\n");
-              if (nl === -1) {
-                if (Buffer.byteLength(buf, "utf8") > MAX_LINE_BYTES) finish(new Error("daemon reply exceeds the line limit"));
-                return;
-              }
-              const line = buf.slice(0, nl);
-              buf = buf.slice(nl + 1);
-              if (Buffer.byteLength(line, "utf8") + 1 > MAX_LINE_BYTES) {
-                finish(new Error("daemon reply exceeds the line limit"));
-                return;
-              }
-              let frame: DaemonResponse;
-              try { frame = JSON.parse(line) as DaemonResponse; }
-              catch (err) { finish(err as Error); return; }
-              if (frame.v !== DAEMON_PROTOCOL_VERSION || frame.id !== id) {
-                finish(new Error("mismatched daemon reply"));
-                return;
-              }
-              if (!seenFirst) {
-                seenFirst = true;
-                clearTimeout(initialTimer);
-                if (!frame.ok) {
-                  if (frame.error.code === "UNKNOWN_OP") finish(undefined, { kind: "unknown-op" });
-                  else finish(undefined, { kind: "refused", frame });
-                  return;
-                }
-              }
-              if (!frame.ok || !("event" in frame) || frame.event !== "status") {
-                finish(new Error("mismatched daemon status-watch event"));
-                return;
-              }
-              if (frame.result.version !== opts.version) {
-                finish(undefined, { kind: "version-mismatch", status: frame.result });
-                return;
-              }
-              emit({ v: 1, event: "status", ok: true, watchMode: "push", result: { ...frame.result, ...ownershipRecovery(paths, home) } });
-            }
-          });
-          sock.once("end", () => finish(seenFirst ? undefined : new Error("daemon closed the connection without a reply"), { kind: "closed" }));
-          sock.once("close", () => finish(seenFirst ? undefined : new Error("daemon closed the connection without a reply"), { kind: "closed" }));
-          sock.once("error", (err) => finish(err));
-          sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status-watch" }));
-        });
-      } finally {
-        sock.destroy();
-      }
-      if (outcome.kind === "unknown-op") {
-        let currentStatus: Awaited<ReturnType<typeof queryDaemon>> | undefined;
-        try { currentStatus = await queryDaemon(client); } catch {}
-        const daemonVersion = currentStatus?.ok ? currentStatus.result.version : undefined;
-        emit({
-          v: 1,
-          event: "result",
-          ok: false,
-          error: {
-            code: "VERSION_MISMATCH",
-            message: "The running daemon and this app have different versions. Update them together before making changes.",
-            native: {
-              code: "UNKNOWN_OP",
-              detail: {
-                watchMode: "refused-unknown-op",
-                appVersion: opts.version,
-                ...(daemonVersion !== undefined ? { daemonVersion } : {}),
-              },
-            },
-          },
-          ...(currentStatus?.ok ? { result: { status: currentStatus.result } } : {}),
-        });
-        return;
-      }
-      if (outcome.kind === "refused") {
-        emit({ ...outcome.frame, event: "result" });
-        return;
-      }
-      if (outcome.kind === "version-mismatch") {
-        emit({
-          v: 1,
-          event: "result",
-          ok: false,
-          error: {
-            code: "VERSION_MISMATCH",
-            message: "The running daemon and this app have different versions. Update them together before making changes.",
-            native: {
-              code: "VERSION_MISMATCH",
-              detail: {
-                watchMode: "version-mismatch",
-                appVersion: opts.version,
-                daemonVersion: outcome.status.version,
-              },
-            },
-          },
-          result: { status: outcome.status },
-        });
-        return;
-      }
-      emit({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } });
-      return;
-    }
+    if (req.op === "status-watch") { await watchDesktopStatus(client, home, opts.version, emit); return; }
     if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version)); return; }
     const status = await queryDaemon(client);
     if (!status.ok) { emit({ ...status, event: "result" }); return; }
-    if (req.op === "status") { emit({ ...status, event: "result", result: { ...status.result, ...ownershipRecovery(paths, home) } }); return; }
+    if (req.op === "status") { emit({ ...status, event: "result", result: { ...status.result, ...desktopActivation(status.result, opts.version), ...ownershipRecovery(paths, home) } }); return; }
     if (req.op === "spaces" && !req.refresh && status.result.protocol === DAEMON_PROTOCOL_VERSION) {
-      emit({ ...await exchangeDesktopRequest(client, req), event: "result" }); return;
+      emit(desktopReply(await exchangeDesktopRequest(client, req), opts.version)); return;
     }
-    if (status.result.version !== opts.version) {
+    if (!desktopProtocolMatches(status.result, opts.version)) {
       emit({ v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } });
       return;
     }
-    if (req.op === "update-settings" || req.op === "update-check") {
-      emit({ v: 1, event: "result", ok: true, result: await updateViaDaemon(client, req) }); return;
+    if (req.op === "update-settings") {
+      emit({ v: 1, event: "result", ok: true, result: desktopStatus(await updateViaDaemon(client, req), opts.version) }); return;
     }
     if (req.op === "login") {
       const result = await loginViaDaemon({ ...client, idp: req.idp, onPrompt: (prompt) => emit({ v: 1, event: "login-prompt", prompt }) });
-      emit({ v: 1, event: "result", ...result });
+      emit(!result.ok && unsupportedDesktopRequest(result.code) ? desktopUnsupported() : { v: 1, event: "result", ...result });
       return;
     }
-    const reply = await exchangeDesktopRequest(client, req);
-    emit({ ...reply, event: "result" });
+    emit(desktopReply(await exchangeDesktopRequest(client, req), opts.version));
   } catch (e) {
+    if (e instanceof CommandFailure && e.native && unsupportedDesktopRequest(e.native.code)) { emit(desktopUnsupported()); return; }
     // The app's Disk full screen. A service that is not running yet cannot report it in its status.
     if (isDiskFull(e)) {
       emit({ v: 1, event: "result", ok: false, error: { code: "DISK_FULL", message: "This computer's disk is full, so Cotal could not save what it needs. Free up space, then check again." } });
@@ -832,7 +863,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const waitSeconds = typeof rawWait === "number" && Number.isInteger(rawWait) && rawWait > 0 ? rawWait : undefined;
     const baseMessage = notAnswering ? `Cotal asked the background service on this computer to start, and it ${waitSeconds !== undefined ? `did not answer within ${waitSeconds} seconds.` : "has not answered."}${refusal ? ` It refused to start: ${refusal}` : ""}`
       : e instanceof CommandFailure && (e.code === "CONFLICT" || req.op === "setup" || req.op === "install" || req.op === "remove-service" || req.op === "restart" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? e.message
-      : e instanceof CommandFailure && (req.op === "update-settings" || req.op === "update-check") && e.native?.code === "OPERATION_FAILED" ? e.message
+      : e instanceof CommandFailure && req.op === "update-settings" && e.native?.code === "OPERATION_FAILED" ? e.message
       : code === "NOT_RUNNING" ? (stoppedByYou
         ? "You stopped the background service. Start it to run agents on this computer again."
         : stoppedService
@@ -855,7 +886,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
 /** Shared by the app adapter and the ordinary daemon CLI commands. */
 export async function exchangeDesktopRequest(
   opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">,
-  request: Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "update-check" } | { readonly op: "spaces" } | { readonly op: "logout" } | { readonly space: string }>, { readonly op: "setup" }>,
+  request: Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" } | { readonly space: string }>, { readonly op: "setup" }>,
 ): Promise<DaemonResponse> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });
   try {

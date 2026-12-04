@@ -22,6 +22,7 @@ import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.j
 import { connectorConfigDir, findMesh, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath } from "@cotal-ai/workspace";
 import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
+import { releaseWatcherActivation, usesHostedGenerationWatcher, waitForLegacySeats } from "./update-watcher-admission.js";
 import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLifecycle } from "./update-generation-win32.js";
 import { assertUpdateDaemon, hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { reclaimInterruptedUpdateSnapshots } from "./update-snapshot-cleanup.js";
@@ -210,6 +211,17 @@ function hostedUpdateStatus(reply: { ok: boolean; error?: string; data?: unknown
   return reply.data as { agentCount?: number; custody?: string; version?: unknown };
 }
 
+async function reportWindowsIndependentHost(flags: Record<string, unknown>, spaces: readonly string[], reconcileChild: boolean, readOther: (flags: Record<string, unknown>) => Promise<"none" | "legacy">): Promise<"none" | "legacy"> {
+  if (reconcileChild) { const release = claimUpdateClosureAccess(); release(); }
+  else retainConnectorConfig();
+  if (typeof flags.creds === "string" || typeof flags.space === "string" && !spaces.includes(flags.space)) return readOther(flags);
+  const { readMeshRegistry } = await import("@cotal-ai/workspace");
+  for (const entry of readMeshRegistry().entries) {
+    if (!spaces.includes(entry.space) && await updateRuntime.reportRunningManager({ ...flags, space: entry.space }) === "legacy") return "legacy";
+  }
+  return "none";
+}
+
 function olderHostedManagerSharesPrefix(manager: { instanceId?: string; space: string }, running: unknown, current: string): boolean {
   if (connectorConfigDir() !== globalConfigDir() || running === current) return false;
   const version = typeof running === "string" ? running : "at an unidentified version";
@@ -248,7 +260,7 @@ function journaledAdmission(recovery: ReturnType<typeof readUpdateRecovery>, ver
   if (recovery.phase !== "restoring") return recovery.target === version ? recovery.admission : undefined;
   // A deferred staged publication did not authorize activation. Only the restored version may
   // use that decision in place of a fresh empty restart fence.
-  if (recovery.execution && !recovery.preparedRestart && recovery.previous === version && recovery.admission.disposition === "deferred") return recovery.admission;
+  if (recovery.execution && !recovery.preparedRestart && recovery.previous === version && (recovery.admission.disposition === "deferred" || recovery.admission.disposition === "retain-hosted")) return recovery.admission;
 }
 
 function canDeferConnectorBootstrap(): boolean {
@@ -394,6 +406,8 @@ const composed: Command = { ...command, async run(args) {
     const release = claimUpdateClosureAccess(); release();
     admission = inheritedAdmission;
   }
+  const windowsReconcileChild = process.platform === "win32" && process.env.COTAL_UPDATE_PARENT === String(process.ppid) &&
+    process.env.COTAL_UPDATE_TARGET_VERSION === updateRuntime.version() && recoveryAdmission?.owner?.pid === process.ppid;
   const systemdActivationDeferred = () => process.platform === "linux" && admission?.disposition === "deferred" &&
     admission.reason.startsWith("the systemd user manager did not answer `systemctl --user show-environment`");
   const deferActivation = (reason: string, occupied: number | null = null) => {
@@ -410,6 +424,11 @@ const composed: Command = { ...command, async run(args) {
   };
   const consumeAdmission = async (flags: Record<string, unknown>): Promise<boolean | string> => {
     if (admission?.disposition !== "consent-stop") return false;
+    if (usesHostedGenerationWatcher()) {
+      const reason = waitForLegacySeats;
+      deferActivation(reason, admission.occupied);
+      return reason;
+    }
     const plan = admission;
     const workflow = await consentWorkflow();
     if (workflow) return workflow;
@@ -474,6 +493,10 @@ const composed: Command = { ...command, async run(args) {
     }
   }
   const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux", spawnGlobal: spawnWithWindowsDeferral,
+    finishDeferredActivation(version: string) {
+      const entry = logicalExecutionEntry();
+      if (usesHostedGenerationWatcher() && entry) releaseWatcherActivation(entry, version);
+    },
     async collectCompletedConnectorSets(version: string) { connectorSetsCollected = true; await collectConnectorSets(args.values, version); },
     claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => {
       const ancestors = new Set<number>();
@@ -612,7 +635,7 @@ const composed: Command = { ...command, async run(args) {
     await preflightUpdateReplacement();
   }, adoptUpdateChild: adoptAutomaticUpdateChild, preparedRestart: () => preparedRestart, async prepareReplacement() {
     const recovery = readUpdateRecovery(), restoring = recovery?.phase === "restoring";
-    if (restoring) { preparedRestart = false; if (admission?.disposition !== "deferred") admission = undefined; }
+    if (restoring) { preparedRestart = false; if (admission?.disposition !== "deferred" && admission?.disposition !== "retain-hosted") admission = undefined; }
     if (isWaitingRestore(recovery)) daemonObserved = await observeUpdateDaemon() !== undefined;
     let paths: DaemonPaths | undefined;
     try { if (process.platform !== "win32" || daemonObserved) paths = daemonPaths(); }
@@ -623,7 +646,12 @@ const composed: Command = { ...command, async run(args) {
         throw new Error("machine daemon lifetime changed after target pre-install checks; retry the update");
       retainConnectorConfig();
     }
-    if (admission?.disposition === "deferred") { targetAdmissionChecked = true; return async () => {}; }
+    if (admission?.disposition === "deferred" || admission?.disposition === "retain-hosted") {
+      if (process.platform === "win32" && paths && admission.disposition === "retain-hosted")
+        await managerViaDaemon({ paths }, { op: "managers-prepare-restart", checkHostedHandoff: true });
+      targetAdmissionChecked = true;
+      return async () => {};
+    }
     if (!daemonObserved || !paths) {
       targetAdmissionChecked = true;
       return async () => {};
@@ -652,9 +680,13 @@ const composed: Command = { ...command, async run(args) {
       }
     };
   }, waitForInstalledGeneration: async (version: string, verifyOnly = false) => {
+    // A daemon doing guarded recovery cannot exit for the restored generation until this child exits.
+    if (recoveryAdmission?.phase === "restoring" && admission?.disposition === "retain-hosted" && inheritedAdmission === admission && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") return;
     if (verifyOnly) return waitForInstalledDaemonGeneration(version, { installed: () => true, quiet: true });
     if (hasParkedNativeStartupRollback(version)) return;
     if (admission?.disposition === "deferred") {
+      const entry = logicalExecutionEntry();
+      if (usesHostedGenerationWatcher() && entry && (!recoveryAdmission || recoveryAdmission.phase !== "restoring")) releaseWatcherActivation(entry, version);
       // The reconcile child must finish successfully. The publishing parent owns the final outcome.
       if (!systemdActivationDeferred() || !targetReceipt?.daemon) return;
       const pid = targetReceipt.daemon.pid;
@@ -667,7 +699,7 @@ const composed: Command = { ...command, async run(args) {
         : `could not confirm activation of the machine daemon (previous PID ${pid})`;
       return `machine daemon activation deferred: cotal-ai@${version} was installed and reconciled, but ${daemon}. The systemd user manager did not answer. Run \`cotal update\` from a session where \`systemctl --user show-environment\` answers.`;
     }
-    if (process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1") {
+    if (process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1" && admission?.disposition !== "retain-hosted") {
       const paths = daemonPaths();
       if (existsSync(unitReceiptFile(paths)) && installedDaemonIdentity(paths).same) {
         const current = await queryDaemon({ paths }).catch(error => {
@@ -691,7 +723,7 @@ const composed: Command = { ...command, async run(args) {
     if (admission) {
       await consumeAdmission(flags);
       if (targetReceipt) await nameRetainedManagers(flags);
-      if (admission.disposition === "deferred" || targetReceipt) return "none";
+      if (admission.disposition === "deferred" || admission.disposition === "retain-hosted" || targetReceipt) return "none";
       // No daemon runs: nothing is hosted, so there is no fence to confirm.
       if (!await observeUpdateDaemon()) return "none";
       const observed = await queryDaemon({ paths: daemonPaths() });
@@ -737,6 +769,12 @@ const composed: Command = { ...command, async run(args) {
     const daemon = await readHostedUpdateStatus(standaloneReconcile, reconcileDaemonObserved);
     if (!daemon) return reportsRetainedExecution() ? retainedReport(flags) : updateRuntime.reportRunningManager(flags);
     daemonObserved = true;
+    if (process.platform === "win32" && daemon.hostedHandoff === true && !standaloneReconcile) {
+      const spaces = (daemon.managers ?? []).filter(manager => manager.pid !== undefined).map(manager => manager.space);
+      hostedSpaces = spaces;
+      admission = { disposition: "retain-hosted", occupied: null, hostedSpaces: spaces };
+      return reportWindowsIndependentHost(flags, spaces, windowsReconcileChild, retainedReport);
+    }
     // Restarting this installation affects hosted Managers even outside the selected space.
     const managers = daemon.managers ?? [];
     for (const manager of managers) {
@@ -818,6 +856,7 @@ const composed: Command = { ...command, async run(args) {
     }
     if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
     if (blockedAgents.length) {
+      if (usesHostedGenerationWatcher()) return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
       const consent = await consentToStop(flags, () => summary);
       if (!consent) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `cannot preserve running agents on this computer during update (${summary}); restarting would end them`, { remedy: "save their work, then run `cotal update --self --stop-agents` to stop them and finish the update" });

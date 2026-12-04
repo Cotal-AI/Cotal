@@ -292,7 +292,7 @@ daemon, the durable backstop, in auth mode only. Open mode has none. They re-exe
 detached with a pre-minted scoped `delivery.creds`.
 
 The starter writes `.cotal/delivery.<key>.pid` and `.cotal/delivery.<key>.log`, where `<key>` is
-the space key ([Config](config.mdx#project-files)). Because the names carry the key, one root can run
+the space key ([Config](config-reference.mdx#project-files)). Because the names carry the key, one root can run
 one daemon per space.
 
 ### The manager writes its own pidfile
@@ -306,7 +306,7 @@ The starter writes `.cotal/manager.<key>.log`, and `managerUp(space)` checks tha
 record. The manager itself writes `.cotal/manager.<key>.pid`. That way, a supervisor started by a
 container entrypoint, by cron, or by hand is recorded the same way as a detached `cotal up`. Readers
 verify that the recorded pid is alive and is a supervisor before they trust it
-([Config](config.mdx#project-files)).
+([Config](config-reference.mdx#project-files)).
 
 ### The web dashboard is not started by `cotal up`
 

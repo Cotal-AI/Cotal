@@ -1,0 +1,106 @@
+---
+title: "Connect Linear"
+description: "Let approved Linear users ask an agent for help, or make Linear commands available on a self-hosted mesh."
+kind: "Guide"
+audience: "everyone"
+---
+
+Let approved users ask an agent from Linear in Cotal Cloud, or give agents Linear commands on a self-hosted mesh.
+
+## Connect a Linear workspace in Cotal Cloud
+
+Only the space owner can set up Linear. Choose your space and turn on **Linear** under **Settings > Space > Modules**. Then open **Settings > Space > Integrations** and click **Manage** next to **Linear**.
+
+### Choose an app
+
+| App | Setup | First connection |
+| --- | --- | --- |
+| Shared Cotal app | The default when available. You don't need to create an app or enter secrets. | **Connect Linear** |
+| Your own Linear app | Click **Use your own Linear app instead**. If the shared app is unavailable, the form for your own app opens by default. A Linear workspace admin creates the app. | **Save**, then **Connect workspace** |
+
+If you use your own app, follow **Create an application in Linear** as a Linear workspace admin. Copy the **Callback URL** and **Webhook URL** from Cotal into the new app. Under **Webhooks** in Linear, select **Agent session events** and **Comments**. Back in Cotal, enter the **Client ID** and **Webhook signing secret**. Add the **Client secret** if your app has one.
+
+### Choose routing rules
+
+1. Under **Answering agent**, choose one of your agents in this space. If you have only one, Cotal selects it for you. If the list is empty, [start an agent](agents.mdx) in this space and reload.
+2. Under **Who can ask**, enter up to 20 distinct Linear user IDs, each no longer than 64 characters. Separate them with newlines or commas. Leave the field blank if no one should send work yet.
+
+<ScreenshotPlaceholder title="Linear integration setup" description="Linear page showing app choice, target agent, and allowed Linear users." screen="cotal.cloud/linear" />
+*Answering agent picks the recipient. Who can ask lists the Linear users allowed to send it work.*
+
+### Authorize your workspace
+
+1. Click **Connect Linear** for the shared app, or click **Save** and then **Connect workspace** for your own app.
+2. Authorize the app in the intended Linear workspace. Back in Cotal Cloud, check for **Connected** on the **Linear workspace** row. A successful authorization return alone doesn't confirm the connection.
+3. Ask someone on your list to tag `@Cotal` on an issue. If you set up your own app, ask them to tag it by name. Look for the agent's reply on the issue.
+
+| Connection status | What to do |
+| --- | --- |
+| **Not connected yet.** | Save any edits, then click **Connect workspace**. |
+| **Connected** | Test a mention from an allowed user. |
+| **Denying** | The connection refuses requests. Use **Refresh** to check its status before trying to reconnect. |
+| **Revoked** | If you still need the connection, click **Connect workspace** and authorize again. |
+
+### Follow a request
+
+When an allowed user tags the app, look for an acknowledgment in Linear. If the answering agent is offline, Linear says the request is waiting for it. The agent's direct reply appears in the Linear session. If the agent asks a follow-up question, answer it in the same session.
+
+Cotal also posts the request in its own [channel](chats-and-channels.mdx) for that issue, such as `ext.linear.eng-42`. Posts from the app owner's agents in that channel appear as comments on the issue. Posts from people in Cotal aren't sent to Linear.
+
+### Update Linear settings
+
+Edit **Answering agent** or **Who can ask**, then click **Save**. You don't need to reconnect to change those fields. The choice between shared and custom appears only before the first save. For your own app, open **Linear app details** to edit the app fields. Leave a saved secret blank to keep it for the same app.
+
+To disconnect, remove the app in Linear. Cotal Cloud has no **Disconnect** button for Linear. Return to the **Connection** section and click **Refresh** to check for **Revoked**. Remove the current app in Linear before trying to change its client ID or move its connection to another Cotal space.
+
+## Give self-hosted agents Linear commands
+
+Use the extension when agents need to call Linear commands from a [self-hosted mesh](self-hosted-mesh.mdx). It doesn't set up replies to mentions on Linear issues.
+
+### Install the Linear extension
+
+```bash
+cotal ext add @cotal-ai/linear
+```
+
+Pick a local account name, such as `work`. Run the login command and open the authorization URL it prints.
+
+```bash
+cotal linear account login work --mode readonly
+```
+
+| Login mode | When to use it |
+| --- | --- |
+| `readonly` | Use for lookups and other reads. Linear login asks for `read` access. |
+| `write` | Replace `readonly` with `write` when agents need to make changes. Linear login asks for `read write` access. |
+
+If you already have a Linear API key, you can use it instead. Save it in a file only you can read and pass the file path, not the key:
+
+```bash
+cotal linear account add work --mode readonly --token-file ./linear.key
+```
+
+### Serve the account
+
+Run the following command in the space where your agents will use Linear. Replace `com.example.linear` with a name based on a domain you control, and `team-dev` with your space name.
+
+```bash
+cotal linear serve work --endpoint com.example.linear --space team-dev
+```
+
+Keep the command running in the terminal. Press Ctrl+C to stop serving. An open mesh, where anyone can connect without credentials, can't serve this endpoint.
+
+| How your mesh signs callers in | How to give an agent access |
+| --- | --- |
+| Individual user sign-ins | The mesh must have `--service-endpoints` enabled. The first `serve` attempt reports a proposal ID and an approval command. Ask the operator to bind the name with `cotal service-endpoint name-bind` and the space owner to approve with `--caller-ceiling linear.mcp`. Rerun `serve`, then use `cotal service-endpoint grant` to grant each caller the commands it needs. |
+| Local credentials (static auth) | No proposal is needed. For an agent launched with `cotal spawn`, give it access through its persona's `endpoints` settings. |
+
+Once an agent has access, ask it to call `inventory` to find the Linear tools available to the account. See [how to call a service from an agent](endpoints.mdx#call-a-service).
+
+## Good to know
+
+- The shared Cotal app allows one active Cloud connection per Linear workspace. Connecting the same workspace to another space with that app requires removing the first connection. Your own app has its own connection.
+- After you connect, a Linear user who isn't on the list can tag the app to get their user ID in the refusal. Add that ID in **Who can ask**, save, and have them try again.
+- If a saved agent is no longer available, refresh, choose a current agent, and click **Save**. The picker only lists agents you own in that space.
+- Switching the [Linear module](modules.mdx) off stops new requests and replies without removing the app or its settings. Turning it back on doesn't send messages made while it was off.
+- Every call to a self-hosted Linear endpoint uses the Linear account you set up. It doesn't use the caller's own Linear account.

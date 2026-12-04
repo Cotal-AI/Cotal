@@ -66,6 +66,10 @@ export async function activateDeferredUpdate(entry: string, version: string, fla
     if (status.result.pid !== daemon.pid) return reportPending("the running daemon changed before activation. Retry `cotal update --self`.");
     assertUpdateDaemon(daemon, paths);
     if (status.result.version === version) return clearConfirmed();
+    if (admission.disposition === "retain-hosted") {
+      clearConfirmed();
+      return true;
+    }
     if (admission.disposition === "consent-stop") {
       stopping = true;
       const reason = await stopAgents(admission);

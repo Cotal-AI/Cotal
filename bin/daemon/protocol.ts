@@ -49,9 +49,9 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "manager-status": { required: ["space"], optional: [] },
   "manager-repair-cleanup": { required: ["space"], optional: [] },
   "managers-stop": { required: [], optional: [] },
-  "managers-prepare-restart": { required: [], optional: ["checkWorkflowsOnly", "holdWorkflowsOnly"] },
+  "managers-prepare-restart": { required: [], optional: ["checkWorkflowsOnly", "holdWorkflowsOnly", "checkHostedHandoff"] },
   "managers-abort-restart": { required: [], optional: [] },
-  "connectors-repair": { required: [], optional: [] },
+  "connectors-repair": { required: [], optional: ["spaces"] },
   spaces: { required: [], optional: ["refresh"] },
   "login-start": { required: ["idp"], optional: ["clientId", "discoveryPins"] },
   logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly"] },
@@ -98,9 +98,11 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-repair-cleanup"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-status"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-stop" }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-prepare-restart"; readonly checkWorkflowsOnly?: true; readonly holdWorkflowsOnly?: true }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-prepare-restart"; readonly checkWorkflowsOnly?: true; readonly holdWorkflowsOnly?: true; readonly checkHostedHandoff?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-abort-restart" }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "connectors-repair" }
+  /** `spaces`: a request for one account. Launches for these spaces join the repair, launches for other spaces wait
+   *  for it to end and then reconcile themselves, and it is refused only while an update is in progress. */
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "connectors-repair"; readonly spaces?: readonly string[] }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "spaces"; readonly refresh?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "status" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "status-watch" }
@@ -131,6 +133,7 @@ export interface DaemonUpdateStatus {
 }
 
 export interface DaemonStatus {
+  readonly hostedHandoff?: true;
   readonly vitals?: import("@cotal-ai/manager").ComputerVitals;
   readonly vitalsError?: string;
   readonly computer?: string;
@@ -179,6 +182,8 @@ export interface ManagerConnection {
 }
 
 export interface HostedManager {
+  readonly retained?: boolean;
+  readonly managerVersion?: string;
   readonly connectors?: readonly { readonly agent: string; readonly state: string; readonly reason?: string }[];
   readonly space: string;
   readonly state: "starting" | "answering" | "restarting" | "refused" | "stopping" | "stopped";
@@ -363,12 +368,18 @@ export function parseRequest(line: string): ParsedRequest {
     if (obj.commit !== undefined && typeof obj.commit !== "boolean") return bad(id, "commit must be a boolean");
     return { ok: true, request: { v, id, op, ...(obj.commit !== undefined ? { commit: obj.commit } : {}) } };
   }
+  if (op === "connectors-repair") {
+    if (obj.spaces === undefined) return { ok: true, request: { v, id, op } };
+    if (!Array.isArray(obj.spaces) || obj.spaces.length > 256 || !obj.spaces.every(isDaemonSpaceName)) return bad(id, "spaces must name at most 256 spaces");
+    return { ok: true, request: { v, id, op, spaces: [...new Set(obj.spaces as string[])] } };
+  }
   if (op === "managers-prepare-restart") {
     if (obj.checkWorkflowsOnly !== undefined && obj.checkWorkflowsOnly !== true) return bad(id, "checkWorkflowsOnly must be true when present");
     if (obj.holdWorkflowsOnly !== undefined && (obj.holdWorkflowsOnly !== true || obj.checkWorkflowsOnly)) return bad(id, "holdWorkflowsOnly must be true and cannot be combined with checkWorkflowsOnly");
-    return { ok: true, request: { v, id, op, ...(obj.checkWorkflowsOnly ? { checkWorkflowsOnly: true } : {}), ...(obj.holdWorkflowsOnly ? { holdWorkflowsOnly: true } : {}) } };
+    if (obj.checkHostedHandoff !== undefined && (obj.checkHostedHandoff !== true || obj.checkWorkflowsOnly || obj.holdWorkflowsOnly)) return bad(id, "checkHostedHandoff must be true and cannot be combined with workflow checks");
+    return { ok: true, request: { v, id, op, ...(obj.checkWorkflowsOnly ? { checkWorkflowsOnly: true } : {}), ...(obj.holdWorkflowsOnly ? { holdWorkflowsOnly: true } : {}), ...(obj.checkHostedHandoff ? { checkHostedHandoff: true } : {}) } };
   }
-  if (op === "status" || op === "status-watch" || op === "restore-lifetime" || op === "service-hold-admission" || op === "managers-stop" || op === "managers-abort-restart" || op === "connectors-repair") return { ok: true, request: { v, id, op } };
+  if (op === "status" || op === "status-watch" || op === "restore-lifetime" || op === "service-hold-admission" || op === "managers-stop" || op === "managers-abort-restart") return { ok: true, request: { v, id, op } };
   if (op === "login-cancel") {
     if (typeof obj.attempt !== "string" || !ATTEMPT_PATTERN.test(obj.attempt)) return bad(id, "attempt must be the 22-character attempt id from login-prompt");
     return { ok: true, request: { v, id, op, attempt: obj.attempt } };

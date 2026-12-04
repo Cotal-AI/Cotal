@@ -1174,7 +1174,7 @@ elapsed time and decoded size. The reference client uses five seconds and 64 KiB
 
 **On by default.** A space is provisioned with decentralized JWT auth. Open unauthenticated
 dev mode is available but out of scope for the security claims here. *(Informative
-operator-facing views of this section: [docs/identity-and-auth.mdx](docs/identity-and-auth.mdx),
+operator-facing views of this section: [docs/identity-authority.mdx](docs/identity-authority.mdx),
 [docs/channels-and-permissions.mdx](docs/channels-and-permissions.mdx); the threat model is
 [docs/security.mdx](docs/security.mdx).)*
 
@@ -8753,7 +8753,7 @@ The participant manager refuses a program that places a spawn on any other insta
 ## Appendix B: Profile ACLs
 
 This appendix is normative for the NATS binding. *(The operator-facing summary of these
-grants is [docs/identity-and-auth.mdx](docs/identity-and-auth.mdx).)* Names below use these
+grants is [docs/identity-authority.mdx](docs/identity-authority.mdx).)* Names below use these
 placeholders:
 
 - `P = cotal.<space>`

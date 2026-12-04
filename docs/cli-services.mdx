@@ -482,13 +482,13 @@ A component needing the invoking caller must supply its supported native handoff
 operator identity. In particular, the web service does not receive the invoking caller's
 authority.
 
-The manager service also receives the [`spawn.env`](config.mdx#launcher-variables) names that are
+The manager service also receives the [`spawn.env`](config-reference.mdx#launcher-variables) names that are
 set where it starts, read from the config the manager reads. No value is printed. A manager gives
 its seats their provider keys and `spawn.env` names from its own environment. So when
 `cotal manager start`, `cotal acp` or a controller stack's `cotal up` starts the manager, its seats
 get a provider key or harness folder from the environment only when `spawn.env` lists it. A name
 added to `spawn.env` later reaches seats once the manager starts again. A manager that `cotal up`
-starts on the [legacy launcher](cli-startup.mdx#controller-startup) inherits the whole environment
+starts on the [legacy launcher](cli-startup-reference.mdx#controller-startup) inherits the whole environment
 of `up`.
 
 
@@ -559,7 +559,7 @@ capability-gated local exchange and JWKS, and, when `--exchange-public-port` is 
 exchange/discovery face forwarded by an HTTPS reverse proxy. `--exchange-public-url` is the proxy URL
 advertised to clients; `--exchange-trusted-proxy` opts into last-hop `X-Forwarded-For` attribution.
 `--advertised-server` and `--agent-provisioning-url` set the broker address and agent-provisioning
-endpoint the public bundle advertises, as on [`up`](cli-startup.mdx#up). `--auth-timeout` is the broker's
+endpoint the public bundle advertises, as on [`up`](cli-startup-reference.mdx#up). `--auth-timeout` is the broker's
 `authorization { timeout }` in whole seconds, which the callout answers inside; give it the value the
 broker config renders, which `cotal up` passes from `--auth-timeout`.
 `cotal up --user-auth` starts and supervises the service for you, so you run it directly only to
@@ -571,7 +571,7 @@ them. It never writes `auth-service.json`, and
 it exits non-zero when it loses a store connection or the broker. Give it the same `--auth-timeout`
 as the full service, the value the broker config renders. The replica continues evicting ended
 terminal connections through delivery when the full service is down.
-See [callout replicas](identity-and-auth.mdx#per-user-authentication).
+See [callout replicas](identity-user-auth.mdx).
 
 `--callout-only --spaces` serves several spaces from one callout process, one lane each, and stands
 in for `--space`. The two are alternatives: naming both refuses. The manifest is a JSON file holding
@@ -598,7 +598,7 @@ and lists the ones it answers and the ones it retries, in manifest order:
 A refused space gets no lane in this process, so its connects are answered by its other members
 only. Open service-endpoint admission does not close, so keep such a space off this host's manifest:
 `admitsServiceEndpoints` from `@cotal-ai/auth` answers the check the lane makes
-([embedding](embedding.mdx#native-service-custody-guards)).
+([embedding](embedding-reference.mdx#native-service-custody-guards)).
 
 The host rereads the manifest when it changes on disk, on `SIGHUP`, and on a slow backstop interval,
 and opens or closes the difference. Write a replacement and rename it into place: a manifest that
@@ -681,7 +681,7 @@ authority. It is auth-mode-only and single-instance (`--shard`/`--shards` accept
 daemon serves. `--creds` can start a daemon that already looks healthy, but production renewal is
 not that file alone: the manager and the daemon must address one credential store. On a stock split host with two project roots, a
 direct `deliver` is not an independent repair; keep the daemon under `cotal up` on the broker
-host, or inject the same store into both processes ([embedding](embedding.mdx#supervisor-signing-authority)).
+host, or inject the same store into both processes ([embedding](embedding-reference.mdx#supervisor-signing-authority)).
 Typed by hand on the workstation, `deliver` dials the broker recorded for `--space` in the mesh
 registry (a mismatching `--server` is refused before any dial, and a record for a different
 workspace root is refused outright); with no record for the space it falls back to the local mesh.
@@ -765,7 +765,7 @@ The label is the sender's claim and can name another agent; control characters a
 print as spaces. A name that is only whitespace is left out. When that card still has a role, the
 label uses the subject principal in its place. A card with neither a name nor a role adds no label.
 
-With `--json`, this spelling uses the [`cotal pending`](cli-messaging.mdx#pending) reader and
+With `--json`, this spelling uses the [`cotal pending`](cli-messaging-reference.mdx#pending) reader and
 returns one versioned receipt, with facts and candidate IDs in `result`. No plain candidate
 heading or lines follow it. A missing name or lifecycle durable returns a `refused` receipt with
 `TARGET_NOT_FOUND` (exit 2). The reader accepts `--limit` from 1 to 100 and a lifecycle-keyed

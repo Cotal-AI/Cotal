@@ -110,3 +110,18 @@ export async function adoptAutomaticUpdateChild(): Promise<boolean | void> {
     await pause();
   }
 }
+
+/** Activation may retire the daemon while the updater is still awaiting the next generation. */
+export function automaticUpdateOutsideDaemon(): boolean {
+  try {
+    const recovery = readUpdateRecovery();
+    const owner = recovery?.owner;
+    if (recovery?.admission?.disposition !== "retain-hosted" || recovery.phase !== "verified-ready" || !owner || processBirth(owner.pid) !== owner.start) return false;
+    const receipt = readFileSync(unitReceiptFile(daemonPaths()), "utf8");
+    const token = createHash("sha256").update(`${receipt}\0${owner.pid}\0${owner.start}\0${owner.nonce}`).digest("hex");
+    const scope = `cotal-update-${token.slice(0, 32)}.scope`;
+    const controlGroup = group(owner.pid);
+    return controlGroup.endsWith(`/${scope}`) && controlGroup !== group(process.pid) && property(scope, "Description") === `Cotal update ${token}`
+      && property(scope, "Transient") === "yes" && property(scope, "ControlGroup") === controlGroup;
+  } catch { return false; }
+}

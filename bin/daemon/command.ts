@@ -32,9 +32,11 @@ import { cloudAuthUrl, isCotalCloudIdp, openLoginBrowser, isDiscoveryName, resol
 import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@cotal-ai/auth";
 import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, daemonUserServiceEnv, ensureStateDir, type DaemonPaths } from "./endpoint.js";
 import { serveDaemon } from "./server.js";
+import { waitForLockHolder } from "./lock-wait.js";
 import { loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, isDaemonConnectBusy, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, repairMissingInstalledProgram, startInstalled, stopInstalled } from "./install.js";
+import { isDarwinNativeDaemon } from "./install-darwin.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, listSavedSetupAccounts, runAccountSetup, runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS } from "./repair.js";
@@ -153,7 +155,7 @@ function statusView(s: DaemonStatus): Report {
       ? [{ kind: "lines" as const, lines: [inventory.message] }]
       : inventory.agents.length ? inventory.agents.map(agent => ({ kind: "fields" as const, rows: [["Name", agent.name], ["Application", agent.application], ["Model", agent.model ?? "not pinned"], ["Space", inventory.space], ["Folder", agent.cwd], ["Started", agent.startedAt], ["State", agent.state]] as [string, string][] }))
         : [{ kind: "lines" as const, lines: ["No agents running. Start agents from the dashboard."] }] })),
-    ...(s.managers ?? []).map((manager) => ({ title: `Manager: ${manager.space}`, blocks: [{ kind: "fields" as const, rows: [["Last observed state", manager.state], ...(manager.connection ? [["Connection", `${manager.connection.state}: ${manager.connection.reason}`]] : []), ["Observed at", manager.observedAt ?? "not yet probed"], ["Instance", manager.instanceId ?? "not registered"], ["PID", String(manager.pid ?? "none")], ["Restarts", String(manager.restarts)], ...(manager.registrationCleanup ? [["Registration cleanup", manager.registrationCleanup]] : []), ...(manager.lastStop ? [["Last stop", manager.lastStop]] : []), ...(manager.lastExit ? [["Last exit", manager.lastExit]] : []), ...(manager.logError ? [["Log error", manager.logError]] : []), ...(manager.lastRefusal || manager.reason ? [["Last refusal", manager.lastRefusal ?? manager.reason!]] : []), ...(manager.next ? [["Next", manager.next]] : [])] as [string, string][] }] })),
+    ...(s.managers ?? []).map((manager) => ({ title: `Manager: ${manager.space}`, blocks: [{ kind: "fields" as const, rows: [["Last observed state", manager.state], ...(manager.connection ? [["Connection", `${manager.connection.state}: ${manager.connection.reason}`]] : []), ["Observed at", manager.observedAt ?? "not yet probed"], ["Instance", manager.instanceId ?? "not registered"], ["PID", String(manager.pid ?? "none")], ["Restarts", String(manager.restarts)], ...(manager.managerVersion ? [["Version", manager.retained ? `${manager.managerVersion} (retained)` : manager.managerVersion]] : []), ...(manager.registrationCleanup ? [["Registration cleanup", manager.registrationCleanup]] : []), ...(manager.lastStop ? [["Last stop", manager.lastStop]] : []), ...(manager.lastExit ? [["Last exit", manager.lastExit]] : []), ...(manager.logError ? [["Log error", manager.logError]] : []), ...(manager.lastRefusal || manager.reason ? [["Last refusal", manager.lastRefusal ?? manager.reason!]] : []), ...(manager.next ? [["Next", manager.next]] : [])] as [string, string][] }] })),
   ] };
 }
 
@@ -179,11 +181,18 @@ function stoppedLinuxDaemonFailure(error: EndpointRefusal, paths: DaemonPaths, h
     : `Set up the background service with ${codeSpan(daemonCommandCopy("setup", home))}.`);
 }
 
-async function runningAgentNames(paths: DaemonPaths): Promise<string[] | undefined> {
+async function runningAgentNames(paths: DaemonPaths, home: string | undefined): Promise<string[] | undefined> {
   let reply;
   try { reply = await queryDaemon({ paths, peerUid, peerPid }); }
   catch (error) {
-    if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return [];
+    if (error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code)) {
+      try {
+        const { offlineHostedAgents } = await import("./manager-unit-offline.js");
+        const rows = await offlineHostedAgents(paths, home);
+        if (rows.some(row => row.state !== "read")) return undefined;
+        return rows.flatMap(row => row.state === "read" ? row.agents.filter(agent => agent.state === "running").map(agent => agent.name) : []);
+      } catch { return undefined; }
+    }
     return undefined;
   }
   if (!reply.ok) return undefined;
@@ -215,7 +224,7 @@ async function stop(args: ParsedArgs): Promise<void> {
     ] }));
     return;
   }
-  const shown = await runningAgentNames(paths);
+  const shown = await runningAgentNames(paths, home);
   if (shown === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped", { remedy: `run ${codeSpan(daemonCommandCopy("status", home))} and retry once it can be read` });
   if (values.yes !== true && (!process.stdout.isTTY || !process.stdin.isTTY)) {
     const listed = shown.length ? ` Stopping the background service also stops these: ${shown.join(", ")}.` : "";
@@ -234,10 +243,10 @@ async function stop(args: ParsedArgs): Promise<void> {
     }
   }
   if (values.yes === true && shown.length) process.stderr.write(`Stopping these: ${shown.join(", ")}.\n`);
-  const fresh = await runningAgentNames(paths);
+  const fresh = await runningAgentNames(paths, home);
   if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped", { remedy: `run ${codeSpan(daemonCommandCopy("status", home))} and retry once it can be read` });
   if (!sameNames(shown, fresh)) throw new CommandFailure("refused", "CONFLICT", `the running agents changed to: ${fresh.length ? fresh.join(", ") : "none"}. Nothing was stopped`, { remedy: "run the stop again so it names the current agents" });
-  const result = await stopInstalled(paths, home, fresh, () => runningAgentNames(paths));
+  const result = await stopInstalled(paths, home, fresh, () => runningAgentNames(paths, home));
   writeResult(presentation, { command: "daemon stop", target: { unit: result.unit }, result: { ...result, state: "stopped", agents: fresh } }, () => ({ sections: [
     { title: "Stopped", blocks: [
       { kind: "fields", rows: [["Service", result.unit]] },
@@ -687,6 +696,24 @@ async function privateServiceLog(args: ParsedArgs): Promise<void> {
   else log.captureNativeDaemonOutput(paths.state);
 }
 
+async function prepareInstalledActivation(running: Awaited<ReturnType<typeof serveDaemon>>, version: string): Promise<boolean> {
+  if (await running.prepareHostedHandoff()) {
+    process.stderr.write(`daemon: installed CLI ${version} validated; restarting native service with hosted Managers retained\n`);
+    return true;
+  }
+  const occupied = (await running.generationSeats()).filter(row => row.seats > 0);
+  if (occupied.length) throw new Error(`waiting for ${occupied.reduce((sum, row) => sum + row.seats, 0)} seat(s) on ${occupied.map(row => row.space).join(", ")}`);
+  await running.prepareGenerationRestart();
+  process.stderr.write(`daemon: installed CLI ${version} validated; stopping owned children for native service restart\n`);
+  return false;
+}
+
+function notifySystemdReady(): boolean {
+  if (process.platform !== "linux" || process.env.COTAL_DAEMON_NATIVE_SERVICE !== "1" || !process.env.NOTIFY_SOCKET) return true;
+  const notified = spawnSync("/usr/bin/systemd-notify", ["--ready"], { timeout: 5000, stdio: "pipe" });
+  return !notified.error && notified.status === 0;
+}
+
 async function serve(args: ParsedArgs): Promise<void> {
   // The app's Background service log reads a private daemon.log; set it up before anything below can fail.
   if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.platform !== "win32") await privateServiceLog(args);
@@ -753,28 +780,29 @@ async function serve(args: ParsedArgs): Promise<void> {
     stopObservation = { key, result };
     return result;
   };
+  const nativeLaunchd = isDarwinNativeDaemon(home);
   try {
     running = await serveDaemon({ paths, updateCheck: async () => { if (!updates) throw new Error("Update controller is starting."); return updates.check(); }, updateStatus: () => updates?.status() ?? { current: binVersion(), automatic: false, failures: 0, lastResult: "starting" }, version: binVersion(), peerUid, stopAllowed,
+      independentManagerUnits: nativeLaunchd || process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" || process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && !!process.env.INVOCATION_ID,
       ...(process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" ? { admit: () => admitWindowsNativeDaemon(paths, home) } : {}),
       log: (l) => process.stderr.write(`${l}\n`), ...(home !== undefined ? { sessionDir: home } : {}) });
   } catch (e) {
-    if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") process.stderr.write(`daemon startup refused: ${e instanceof Error ? e.message : String(e)}\n`);
+    if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") {
+      process.stderr.write(`daemon startup refused: ${e instanceof Error ? e.message : String(e)}\n`);
+      // launchd would restart a refused serve every ten seconds while the holder runs. Linux and Windows are unchanged.
+      if (process.platform === "darwin" && e instanceof EndpointRefusal && e.code === "LOCK_HELD") await waitForLockHolder(paths, (line) => process.stderr.write(`${line}\n`));
+    }
     throw asFailure(otherRuntimeRefusal(e, paths, home), home);
   }
   const workflowWait = async () => {
     try { await running.generationSeats(); }
     catch (error) { if (error instanceof HostedWorkflowsActive) return error.message; throw error; }
   };
-  updates = automaticUpdates({ version: binVersion(), eligible: () => home === undefined && (owned || (ownershipPending ? "pending" : false)), prepare: async () => { const seats = await running.generationSeats(); if (seats.some(row => row.seats > 0)) throw new Error("running agents remain"); }, workflowWait, abort: async () => {}, report: line => process.stderr.write(`${line}\n`) }, running.observeDiskFull);
-  if (process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.env.NOTIFY_SOCKET) {
-    // The helper stays in this unit's cgroup. NotifyAccess=all permits its readiness
-    // message, and the default notification barrier waits for systemd to consume it.
-    const notified = spawnSync("/usr/bin/systemd-notify", ["--ready"], { timeout: 5000, stdio: "pipe" });
-    if (notified.error || notified.status !== 0) {
-      await updates.close();
-      await running.close();
-      throw new Error("could not notify systemd that the daemon is ready");
-    }
+  updates = automaticUpdates({ version: binVersion(), eligible: () => home === undefined && (owned || (ownershipPending ? "pending" : false)), prepare: async () => { if (running.status().hostedHandoff && !isWaitingRestore(readUpdateRecovery())) return; const seats = await running.generationSeats(); if (seats.some(row => row.seats > 0)) throw new Error("running agents remain"); }, workflowWait, abort: async () => {}, report: line => process.stderr.write(`${line}\n`) }, running.observeDiskFull);
+  if (!notifySystemdReady()) {
+    await updates.close();
+    await running.close(true);
+    throw new Error("could not notify systemd that the daemon is ready");
   }
   process.stdout.write(`daemon ready at ${running.paths.socket}\n`);
   const ownership = observe();
@@ -793,20 +821,25 @@ async function serve(args: ParsedArgs): Promise<void> {
         recoveryBusy = true;
         clearInterval(recoveryTimer);
         process.stderr.write("daemon: observed updater ended; checking guarded interrupted-update recovery\n");
-        void running.prepareGenerationRestart().then(() => recoverInterruptedUpdate(recoveryRuntime, true)).then(async restored => {
+        let retainManagers = false;
+        void running.prepareHostedHandoff().then(async retain => {
+          retainManagers = retain;
+          if (!retain) await running.prepareGenerationRestart();
+          return recoverInterruptedUpdate(recoveryRuntime, true);
+        }).then(async restored => {
           if (restored) {
             process.stderr.write("daemon: interrupted update restored the previous installation; restarting the recorded service\n");
             await updates?.close();
-            await running.close();
+            await running.close(retainManagers);
             resolve();
           } else if (readUpdateRecovery()) {
             process.stderr.write("daemon: interrupted update remains paused; read daemon status and run `cotal update --self`\n");
           } else process.stderr.write("daemon: updater completed; no interrupted-update recovery remains\n");
         }).catch((error: unknown) => {
           process.stderr.write(`daemon: guarded interrupted-update recovery refused: ${error instanceof Error ? error.message : String(error)}; run \`cotal update --self\`\n`);
-        }).finally(() => running.abortGenerationRestart().catch((error: unknown) => {
+        }).finally(() => { if (retainManagers) { running.abortHostedHandoff(); return; } return running.abortGenerationRestart().catch((error: unknown) => {
           process.stderr.write(`daemon: interrupted-update admission release refused: ${error instanceof Error ? error.message : String(error)}\n`);
-        }));
+        }); });
       }, 1000);
       recoveryTimer.unref();
     }
@@ -816,22 +849,18 @@ async function serve(args: ParsedArgs): Promise<void> {
       stopWatching = watchDaemonGeneration(binVersion(), async (version) => {
         if (!verified) throw new Error("no verified native launch marker; automatic activation is unavailable; use the installed CLI to restart this daemon");
         // The service restart stops every process of this service, the daemon's own update included.
-        if (updates?.updating()) throw new Error("this daemon's update is still finishing");
+        if (updates?.updating() && !(await import("./update-scope.js")).automaticUpdateOutsideDaemon()) throw new Error("this daemon's update is still finishing");
         planUninstall(paths, home);
-        const seats = await running.generationSeats();
-        const occupied = seats.filter((row) => row.seats > 0);
-        if (occupied.length) throw new Error(`waiting for ${occupied.reduce((sum, row) => sum + row.seats, 0)} seat(s) on ${occupied.map((row) => row.space).join(", ")}`);
-        await running.prepareGenerationRestart();
         // The new daemon reconciles before it launches any Manager. The old generation never
         // mutates the shared connector store or reopens admission over a partial replacement.
-        process.stderr.write(`daemon: installed CLI ${version} validated; stopping owned children for native service restart\n`);
+        const retainManagers = await prepareInstalledActivation(running, version);
         stopWatching();
         await updates?.close();
-        await running.close();
+        await running.close(retainManagers);
         resolve();
       }, (line) => process.stderr.write(`${line}\n`), (version, reason) => running.generationPending(version, reason), verified, workflowWait);
     });
-    const stop = () => { closed = true; clearInterval(recoveryTimer); provenance.abort(); stopWatching(); void updates!.close().then(() => running.close()).then(resolve, reject); };
+    const stop = () => { closed = true; clearInterval(recoveryTimer); provenance.abort(); stopWatching(); void updates!.close().then(() => running.close(nativeLaunchd)).then(resolve, reject); };
     void running.stopped.then(stop, reject);
     process.once("SIGTERM", stop);
     process.once("SIGINT", stop);

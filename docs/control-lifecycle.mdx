@@ -284,7 +284,7 @@ silent loss; a late attach still repaints the full screen from a replayed termin
 snapshot. Close, expiry, target despawn, and a manager restart are distinct, surfaced end
 states: a restarted manager's successor refuses the old epoch's sessions. `cotal attach`
 reconnects when its link dies by asking the manager for a new session
-([CLI](cli.mdx#managed-seats)).
+([CLI](cli-reference.mdx#managed-seats)).
 When the manager re-dials its session ledger, it uses the replacement connection for new attach
 requests without ending existing terminal sessions.
 
@@ -327,7 +327,7 @@ from "not right now". Both refusals carry `not-executed`, because nothing was ty
 runtime rejects once delivery has started states no outcome, so a caller reads it as `unknown`.
 The manager's other control refusals follow the same rule: one raised before the command's first
 effect, such as a denied caller, a stale target or a missing persona file, carries `not-executed`.
-See [cli.md](cli.mdx#input).
+See [CLI reference](cli-reference.mdx#input).
 
 The manager's `interrupt` writes the key the seat's connector declares as `interruptKey` into the
 seat's terminal as one keypress, which stops a live turn. It takes no input and answers with the
@@ -348,7 +348,7 @@ the goal-fact writer and the session writer are separate, narrowly scoped creden
 broker fences by subject. Authorization is checked at the serving boundary, and for actions
 it linearises at acceptance: a spawn refused there mints no reservation and leaves no
 process. See [SPEC §13.9](../SPEC.md#139-authority-boundary) and
-[identity & auth](identity-and-auth.mdx).
+[identity & auth](identity-authority.mdx).
 
 A carried resume transcript never rides the rails. The operator-only `transcript-receive` command
 answers whether to upload and hands back a one-time claim for `spawn`, and the bytes travel through

@@ -28,7 +28,7 @@ See [Transport](transport.mdx) for the capabilities a binding must provide.
 ## Prepare a reference mesh [#prerequisites]
 
 Choose a NATS client library with JetStream and KV support.
-Prepare a local mesh with the [mesh setup guide](setup.mdx).
+Prepare a local mesh with the [mesh setup guide](self-hosted-mesh.mdx).
 For the credential example below, use a static-auth space whose signing authority is available on this host.
 User-auth onboarding uses a bearer and deny-all sentinel instead, as [SPEC section 10](../SPEC.md#10-connection-and-onboarding) describes.
 
@@ -61,7 +61,7 @@ A standing-renewal consumer requires an expiry.
 To keep an existing nkey, use `--identity <creds>` when re-minting, while adopting the new lifecycle UID.
 
 The credential binds the client's principal and channel grants.
-See [Identity and auth](identity-and-auth.mdx), [auth mint](cli-auth.mdx#auth-mint), and [SPEC section 2](../SPEC.md#2-identity).
+See [Identity and auth](identity-authority.mdx), [auth mint](cli-auth-reference.mdx#auth-mint), and [SPEC section 2](../SPEC.md#2-identity).
 
 Use `--no-expiry` only when an unbounded credential is intended.
 
@@ -127,7 +127,7 @@ In auth mode, include the assigned `lifecycleUid` in presence.
 Presence is advisory for display. Authority checks use the trusted lifecycle mapping.
 A peer without `protocolVersion` is treated as pre-0.4 and cannot receive endpoint control requests.
 
-Use [the console](console.mdx) to check that your endpoint appears and becomes stale after heartbeats stop.
+Use [the console](watch-a-mesh.mdx) to check that your endpoint appears and becomes stale after heartbeats stop.
 
 </Step>
 <Step>
@@ -201,7 +201,7 @@ Validate delivery messages against the draft-07 [message schema](../spec/cotal.s
 
 Then run the section's interoperability scenario against a local reference mesh.
 Connect two clients, exchange multicast, unicast, and anycast messages, and check a late joiner's replay.
-Use a reference agent as the other party through [Launch agents](launch-agents.mdx) or [Define a team](define-a-team.mdx).
+Use a reference agent as the other party through [Launch agents](agents.mdx) or [Define a team](define-a-team.mdx).
 
 The repository's `packages/core/smoke/` and `bin/smoke/` suites exercise the TypeScript reference endpoint through `tsx`.
 They are regression suites for that implementation.
@@ -215,4 +215,4 @@ For another transport, implement the [binding capability contract](transport.mdx
 
 Keep process scheduling and supervision in separate tooling.
 A wire client connects, announces itself, and exchanges messages as a peer.
-The [manager](run-a-mesh.mdx) and [MCP tools](mcp-tools.mdx) provide the reference implementation's launch and supervision features.
+The [manager](self-hosted-mesh.mdx) and [MCP tools](mcp-tools.mdx) provide the reference implementation's launch and supervision features.

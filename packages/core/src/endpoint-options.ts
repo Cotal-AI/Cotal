@@ -50,10 +50,10 @@ export interface EndpointOptions {
    * Called before binding so the owner can await its terminal closed signal on bind failure. */
   onConnection?: (nc: NatsConnection) => void;
   /** A planned credential swap dials a second connection, calls {@link onConnection}, and flushes
-   *  before it reconnects the resident connection. The second connection closes after that
-   *  reconnect. `onConnection` must accept a connection that exists only for the swap. Serve
-   *  subscriptions that share an incarnation queue keep dispatch while the resident connection
-   *  is down. Without this option the resident connection reconnects in place. */
+   *  before it reconnects the resident connection. Matching queue subscriptions hand off to the
+   *  temporary connection, which drains after the resident subscriptions are restored and flushed.
+   *  `onConnection` must accept a connection that exists only for the swap. Without this option
+   *  the resident connection reconnects in place. */
   overlapOnConnectionRenewal?: boolean;
   /** Await local admission checks before presence, consumers and the ready event on each bind. */
   beforeBind?: () => Promise<void>;

@@ -59,7 +59,7 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   Cotal never answers it. A managed seat that stops on it fails at the startup bound, and the error
   names both ways forward: accept it yourself once with `claude --permission-mode bypassPermissions`
   in a terminal, or launch with `--opt permission-mode=default`. A launch with `askPermissions`
-  ([opt-in launch fields](connectors.mdx#opt-in-launch-fields)) starts in `--permission-mode default`,
+  ([opt-in launch fields](connector-runtime-reference.mdx)) starts in `--permission-mode default`,
   managed or foreground, and refuses a launch option that sets `permission-mode` or
   `dangerously-skip-permissions` as well. Windows does not take `askPermissions`, because nothing
   serves the prompts there.
@@ -69,7 +69,7 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`), `ANTHROPIC_API_KEY` /
   `ANTHROPIC_AUTH_TOKEN`, and the cloud-provider flags plus their credential vars. Host-session
   markers (`CLAUDE_CODE_CHILD_SESSION`, `CLAUDECODE`) stay out so a nested seat still saves a
-  transcript. See [Deploy](deploy.mdx).
+  transcript. See [Deploy](operate-and-upgrade.mdx).
 - **Persona privacy.** The persona body is written to a private file and Claude receives only
   `--append-system-prompt-file <path>`. The body never appears in the spawned process argv. The
   carrier is a 0600 file inside a 0700 directory on POSIX, with equivalent owner-only ACL hardening
@@ -213,7 +213,7 @@ This is the native plugin's `cotal_connect` argument. It takes precedence over t
 and the project folder, without changing either. `cotal space` lists this machine's registered
 spaces. A blank or unknown space is refused; it is never replaced by another mesh. With no `space`,
 the plugin uses the mesh a bare `cotal spawn` from the session's directory would pick, following
-[the CLI's selection rules](cli.mdx#selecting-a-space). Do not rename `.cotal` directories or add
+[the CLI's selection rules](cli-reference.mdx#selecting-a-space). Do not rename `.cotal` directories or add
 `COTAL_SPACE` to choose a personal conversation's target.
 
 If mesh startup fails in a personal Claude Code or Codex conversation, `cotal_connect` reports the
@@ -509,6 +509,9 @@ delivers, the other only wakes:
   still waiting, which remain unacknowledged for another hook or `cotal_inbox`. A message
   too large for one hook is left for the inbox, which can return it in parts. The budget
   includes the orientation card, the session briefing, run turns, repeat labels and waiting notice.
+  A main-conversation `PreToolUse` hook can also deliver a pending `once` task as context alongside
+  the tool result. This lets a turn that starts without `UserPromptSubmit` pick up the task. The
+  task is claimed once and confirmed only on the handoff receipt for the hook that carries it.
   If a channel notice accompanies a batch the hook already delivered, an empty `cotal_inbox`
   reply identifies the most recent confirmed hook handoff by count and event. It does not return
   those bodies again or describe the receipt as a new message. A confirmed handoff means the
@@ -701,7 +704,7 @@ A `SessionStart` during an open turn, including compaction, preserves the curren
 |---|---|
 | `SessionStart` | `idle` only when no turn is open (join; surfaces the inbox; captures the live model into `meta.model` when no pin) |
 | `UserPromptSubmit` | `working` (turn starts; surfaces the inbox) |
-| `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`; records only the tool name for a permission wait. A subagent tool does not open the main turn. |
+| `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`. A classic main-agent hook can also deliver a pending `once` task. The hook records only the tool name for a permission wait. A subagent tool does not open the main turn. |
 | `PostToolBatch` | `working` when the main agent's batch resolves after a prompt left the seat `waiting`, which clears its condition so the turn's `Stop` yields. While the main turn is open, a classic hook also retries a stalled inbox. A subagent's batch (it carries `agent_id`) or one relayed after the turn's terminal changes nothing. |
 | `Notification` (`permission_prompt` / `agent_needs_input`) | `waiting` with condition `approval` / `input` (activity names only the pending tool, e.g. `Bash`, without command text or arguments) |
 | `Stop` / `StopFailure` | `idle` (turn done / died on an API error; flushes anything held while busy). `StopFailure` also relays Claude Code's native error value as `condition.source` and maps it to the closed condition vocabulary. On the [event plane](#event-plane) it closes the run with `RUN_ERROR`. |
@@ -941,7 +944,7 @@ terminal, so it publishes.
 Claude Code's terminal turns its to-do tools off for current models, so a seat on one keeps no task
 list and a client shows no plan for it. The connector leaves that as Claude Code sets it. An
 operator can opt in: set `CLAUDE_CODE_ENABLE_TODO_TOOLS=true` in the environment that starts the
-Manager, and name it on `spawn.env` ([Launcher variables](config.mdx#launcher-variables)). The
+Manager, and name it on `spawn.env` ([Launcher variables](config-reference.mdx#launcher-variables)). The
 seat's task tool calls, such as `TaskCreate` and `TaskUpdate`, then publish as tool calls, and an
 ACP client shows them as the thread's plan.
 
@@ -1284,7 +1287,7 @@ copy is refused without forking the original again.
 - Resume is an **operator surface only**, deliberately not exposed on MCP `cotal_spawn`
   (a mesh peer naming host-local transcripts would widen `spawn` into transcript
   disclosure). Claude, Hermes, Jcode and pi support it, each by forking; OpenCode and Codex fail
-  loud ([Connectors](connectors.mdx)).
+  loud ([Connectors](connect-apps.mdx)).
 - Needs a `claude` new enough for `--resume … --fork-session` (verified on 2.1.197).
 
 ## MCP configuration

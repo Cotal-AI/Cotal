@@ -8,8 +8,8 @@
  * WHAT THIS SUITE ASSERTS, against composeWirePersona + saveAgentFile + loadAgentFile (the
  * writer the manager now calls):
  *
- *   1. A frontmattered prompt writes ONE fence pair. Loaded grants, role, agent, and model
- *      match the prompt. The body does not start with `---`.
+ *   1. A frontmattered prompt writes ONE fence pair. Loaded grants, role, agent, model, and
+ *      payload opt-out match the prompt. The body does not start with `---`.
  *   2. An explicit tool model wins over the prompt's model:.
  *   3. capabilities and owner in the prompt never land (policy).
  *   4. A prose prompt still writes subscribe: [] with scope_source: wire-default.
@@ -47,6 +47,7 @@ const prompt = [
   "role: reviewer",
   "agent: jcode",
   "model: grok-from-prompt",
+  "eventPayloads: false",
   "subscribe: [review.1351]",
   "allowSubscribe: [review.1351, fix.1351]",
   "allowPublish: [review.1351, fix.1351]",
@@ -75,6 +76,7 @@ ok("loaded allowPublish survives", JSON.stringify(loaded.allowPublish) === JSON.
 ok("loaded role survives", loaded.role === "reviewer", loaded.role);
 ok("loaded agent survives", loaded.agent === "jcode", loaded.agent);
 ok("loaded model survives", loaded.model === "grok-from-prompt", loaded.model);
+ok("loaded eventPayloads preserves an explicit opt-out", loaded.eventPayloads === false, loaded.eventPayloads);
 ok("the persona body does not start with a fence", loaded.persona === "You review PRs.", loaded.persona);
 ok("prompt capabilities never land", loaded.capabilities === undefined, loaded.capabilities);
 ok("prompt owner never lands; the caller is owner", loaded.owner === "manager-example", loaded.owner);

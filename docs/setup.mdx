@@ -43,7 +43,7 @@ Choose **Change** to edit them or **Cancel** to leave without saving the project
 An approved Cloud sign-in and the spaces it registered remain on this machine.
 With `--configure-only`, setup does not start a process or check for a usable NATS server.
 Starting a local space still requires a supported NATS server.
-For a local space, continue with the [Quickstart](getting-started.mdx#2-start-a-local-mesh).
+For a local space, continue with the [Quickstart](self-hosted-mesh.mdx#start-the-mesh).
 For a Cloud or self-hosted space, see [Launch agents](launch-agents.mdx#set-launch-options). Run the launch command from the project folder shown in setup.
 
 Without `--configure-only`, successful interactive setup offers to start the space and open the default agent.
@@ -101,7 +101,7 @@ See [Agent files](agent-files.mdx) for the fields and [Workflow runs](workflows.
 
 Setup repairs only the byte-for-byte legacy default template with an empty publish ACL.
 It preserves edited personas, including an older default with wildcard publish access and only the `spawn` capability.
-If that persona lacks workflow access, follow the [capability update steps](workflows.mdx#if-cotal_run-is-missing).
+If that persona lacks workflow access, follow the [capability update steps](workflow-operations.mdx#if-cotal_run-is-missing).
 
 </Callout>
 
@@ -134,7 +134,7 @@ To create another local space, run `cotal space create <name>` in its own projec
 You do not need to repeat machine setup.
 See [Run a mesh](run-a-mesh.mdx) for defaults and space selection.
 Its [startup instructions](run-a-mesh.mdx#start-the-local-stack) also cover unauthenticated development spaces.
-For per-user sign-in and agent grants, follow [Identity](identity-and-auth.mdx#per-user-authentication).
+For per-user sign-in and agent grants, follow [Identity](identity-authority.mdx).
 
 If you use `npx` without a global installation, interactive setup can offer to install `cotal-ai` globally.
 Declining keeps subsequent command hints in `npx cotal-ai` form (`npx.cmd -y cotal-ai` on Windows).
@@ -171,7 +171,7 @@ For commands, flags, and exit codes, see the [CLI reference](cli.mdx).
 <Card title="Quickstart" href="getting-started.mdx">
 Start the prepared space and launch an agent.
 </Card>
-<Card title="Connectors" href="connectors.mdx">
+<Card title="Connectors" href="connect-apps.mdx">
 Check setup requirements for your application.
 </Card>
 <Card title="Run a mesh" href="run-a-mesh.mdx">

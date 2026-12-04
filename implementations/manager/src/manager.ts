@@ -316,6 +316,8 @@ export interface ManagerStopOptions {
    *  is recorded, so the next manager on this workspace adopts it, or retires it once its runtime
    *  proves it gone. A detachable seat that already exited is retired by this stop. */
   withAgents?: boolean;
+  /** Quit on this computer without retiring broker-side authority. */
+  local?: boolean;
 }
 
 /** Public identity selected by this manager before constructing its endpoint. Not a grant. */
@@ -644,7 +646,7 @@ export class Manager {
   /** The one stop this manager runs, with the agent policy it was asked for. A stop takes seats out
    *  of `agents` before they have exited, so a second teardown would find none and report success
    *  while the first still waits on a live seat. */
-  private stopTask?: { withAgents: boolean; done: Promise<void> };
+  private stopTask?: { withAgents: boolean; local: boolean; done: Promise<void> };
   /** Retirements holding one of the {@link RETIREMENT_CONCURRENCY} slots. */
   private retirementsRunning = 0;
   /** Retirements waiting for a slot, oldest first. */
@@ -1221,14 +1223,14 @@ export class Manager {
 
 
 
-  private async stopRetainedAgentsOnExit(): Promise<void> {
+  private async stopRetainedAgentsOnExit(local = false): Promise<void> {
     const managed = [...this.agents.values()];
     for (const a of managed) a.suppressCleanup = true;
     const failures: string[] = [];
     await Promise.all(managed.map(async (a) => {
       try {
         // No cut holds a delegated seat (runPreparation refuses one), so stopping it is its retirement.
-        if (a.handedOff) await this.deprovision(this.seatStopComponent.teardownTarget(a));
+        if (a.handedOff && !local) await this.deprovision(this.seatStopComponent.teardownTarget(a));
         else a.handle.stop({ graceful: false });
       } catch (e) {
         failures.push(`${a.name}: stop failed: ${rejectionText(e)}`);
@@ -1248,16 +1250,16 @@ export class Manager {
       throw new Error(`manager preservation shutdown incomplete: ${failures.join("; ")}`);
   }
 
-  /** Every call joins the first stop and settles with it. A call that asks for a different
-   *  `withAgents` is refused, since the running stop has already applied its own policy. */
+  /** Calls with the same policy join the first stop. */
   stop(options: ManagerStopOptions = {}): Promise<void> {
     const withAgents = options.withAgents === true;
-    this.stopTask ??= { withAgents, done: this.stopOnce(withAgents) };
-    if (this.stopTask.withAgents === withAgents) return this.stopTask.done;
-    return Promise.reject(new Error(`manager is already stopping ${this.stopTask.withAgents ? "with" : "without"} its agents`));
+    const local = options.local === true;
+    this.stopTask ??= { withAgents, local, done: this.stopOnce(withAgents, local) };
+    if (this.stopTask.withAgents === withAgents && this.stopTask.local === local) return this.stopTask.done;
+    return Promise.reject(new Error(this.stopTask.local !== local ? "manager is already stopping with a different authority policy" : `manager is already stopping ${this.stopTask.withAgents ? "with" : "without"} its agents`));
   }
 
-  private async stopOnce(withAgents: boolean): Promise<void> {
+  private async stopOnce(withAgents: boolean, local: boolean): Promise<void> {
     this.leaseStopping = true;
     this.idleExit?.disarm();
     this.config.shutdownReadiness.abort();
@@ -1285,7 +1287,10 @@ export class Manager {
     let releaseFailures: string[] = [];
     let seatFailure: string | undefined;
     try {
-      if (this.maintenanceState === "active" && !this.resumeRequired) {
+      if (local) {
+        await this.sleepComponent.stopKeepersForShutdown(false);
+        await this.stopRetainedAgentsOnExit(true);
+      } else if (this.maintenanceState === "active" && !this.resumeRequired) {
         if (withAgents) {
           await this.sleepComponent.stopKeepersForShutdown(true);
           await this.teardownManagedAgents();
@@ -1319,11 +1324,11 @@ export class Manager {
     // The expiry that would end a chat session stops with this process, and nothing can adopt one,
     // so an active stop retires every session this process admitted, under either agent policy, as
     // it does an in-process seat. A preserving stop leaves them to the next start's sweep.
-    if (this.maintenanceState === "active" && !this.resumeRequired) await step("retire chat sessions", () => this.staticLifecycle.retireChatSessionsOnStop());
+    if (!local && this.maintenanceState === "active" && !this.resumeRequired) await step("retire chat sessions", () => this.staticLifecycle.retireChatSessionsOnStop());
     else this.staticLifecycle.reportChatSessionsLeftAtStop(this.resumeRequired ? "this manager is waiting for a resume" : "this manager is preserving its state");
     // A seat that may still be alive keeps this instance's leases and registration (see
     // teardownManagedAgents): they lapse on their TTL instead of being handed to a successor.
-    if (seatFailure === undefined) {
+    if (!local && seatFailure === undefined) {
       await step("release manager lease", () => this.lease.releaseOwnManagerLease());
       // #1634: hand the renewal lease back on a clean stop so a sibling picks it up on its next pass
       // rather than waiting out the bucket TTL. A non-owner holds no revision and this is a no-op.
@@ -1337,12 +1342,12 @@ export class Manager {
     await step("stop service serve", () => this.stopServiceServe());
     // The drives AFTER the serve loop (no new `run-start` can land) and BEFORE deregistration: a
     // released run's status write is the last thing this incarnation says about it.
-    await step("stop run hosting", () => this.runHosting?.stop());
+    if (!local) await step("stop run hosting", () => this.runHosting?.stop());
     this.runHosting = undefined;
-    if (registrationRevision !== undefined && seatFailure === undefined)
+    if (!local && registrationRevision !== undefined && seatFailure === undefined)
       await step("deregister service", () => this.deregisterServiceOnStop(registrationRevision));
     await step("stop goal writer", () => this.goalWriterComponent.stopGoalWriter());
-    await step("stop session plane", () => this.servePlane.stopSessionPlane());
+    if (!local) await step("stop session plane", () => this.servePlane.stopSessionPlane());
     await step("stop endpoint", () => this.ep.stop());
     await step("stop attach endpoint", () => this.attach.stop());
     const also = failures.length ? `; teardown also failed: ${failures.join("; ")}` : "";

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequire } from "node:module";
-import { appUpdateNotice, renderAppUpdate, appliedUpdateSummary, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
+import { forTerminal } from "../src/model";
+import { appUpdateNotice, renderAppUpdate, appliedUpdateSummary, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
 for (const [state, automatic, expected] of [
@@ -9,7 +10,7 @@ for (const [state, automatic, expected] of [
   [{ phase: "idle" }, true, "Updates have not been checked yet."],
   [{ phase: "checking" }, true, "Checking for desktop updates…"],
   [{ phase: "current" }, true, "You are up to date."],
-  [{ phase: "available", version: "0.165.0" }, false, "Version 0.165.0 is available. Automatic updates are off. Choose Restart to update."],
+  [{ phase: "available", version: "0.165.0" }, false, "Version 0.165.0 is available. Automatic updates are off. Choose Download update."],
   [{ phase: "downloading", version: "0.165.0", downloaded: 25, total: 100 }, true, "Downloading Cotal 0.165.0 (25%)…"],
   [{ phase: "ready", version: "0.165.0" }, true, "Cotal 0.165.0 is downloaded and verified. Restart to update, or close the window to update automatically."],
   [{ phase: "available", version: "0.165.0", reason: "An app operation is still running. The update will wait." }, true, "Version 0.165.0 is available. An app operation is still running. The update will wait."],
@@ -49,4 +50,55 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, agents: [{ state: "unreadable", space: "team" }] })!, /readable agent inventory/);
   assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, managers: [{ state: "starting" }] })!, /agent applications to be ready/);
   assert.match(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready)!, /Permission denied/);
+});
+
+test("a program still running from the installation is named as the thing to close, with one Try again", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: false, reason: "Setup code 24: Programs from this installation were still running when setup was ready to replace its files: node.exe (5724). No files were replaced. The previous version is still installed and its background service is running again." };
+  assert.equal(updateStillClosing(receipt), true);
+  const row = appliedUpdateSummary(receipt, "0.164.8", undefined)!;
+  assert.equal(row, "Cotal 0.164.9 wasn't installed because a Cotal command or program is still running from this installation. Nothing changed. Close it, then choose Try again.");
+  // Rule 0: the row names no process, file, code or command.
+  assert.doesNotMatch(row, /\.exe|setup code|\b24\b|\(\d+\)/i);
+  assert.equal(forTerminal(row), false);
+  // Try again while that program still runs gives prepare's code 21; the row stays the same, with no process id.
+  const again = { ...receipt, reason: "Setup code 21: Close programs using this installation before retrying: node.exe (5724). No files were replaced." };
+  assert.equal(updateStillClosing(again), true);
+  assert.equal(appliedUpdateSummary(again, "0.164.8", undefined), row);
+  // "Nothing changed" only when the rollback confirmed it.
+  for (const reason of [
+    "Setup code 24: x. No files were replaced. The previous version is still installed. Its background service was started, but did not confirm it was ready.",
+    "Setup code 24: x. No files were replaced. Restoring the previous background service was not confirmed: denied. Run the installer again.",
+    "Setup code 24: x. No files were replaced by this run. The background service stays off until setup finishes, so run the update again once that program has closed.",
+  ]) assert.doesNotMatch(appliedUpdateSummary({ ...receipt, reason }, "0.164.8", undefined)!, /Nothing changed/);
+  assert.match(appliedUpdateSummary({ ...receipt, reason: "Setup code 24: x. No files were replaced. The previous version is still installed. Its background service was not running before the update, so it was left off." }, "0.164.8", undefined)!, /Nothing changed/);
+  // Prepare's code 21 says it only when its own recovery was confirmed (no "Recovery was not confirmed").
+  const unconfirmed = { ...receipt, reason: "Setup code 21: Close programs using this installation before retrying: node.exe (5724). No files were replaced. Recovery was not confirmed: The owned task could not complete enable. Run the installer again." };
+  assert.equal(updateStillClosing(unconfirmed), true);
+  assert.equal(appliedUpdateSummary(unconfirmed, "0.164.8", undefined), "Cotal 0.164.9 wasn't installed because a Cotal command or program is still running from this installation. Close it, then choose Try again.");
+  // Other code-21 refusals keep their own row.
+  assert.equal(updateStillClosing({ ...receipt, reason: "Setup code 21: Another Cotal setup is running. Wait for it to finish, then retry." }), false);
+  assert.equal(updateStillClosing({ ...receipt, phase: "installed" }), false);
+  assert.equal(updateStillClosing(undefined), false);
+  const partway = appliedUpdateSummary({ ...receipt, reason: "Setup code 25: Setup could not replace a file and stopped partway. Run the installer again to finish." }, "0.164.8", undefined)!;
+  assert.equal(partway, "Cotal 0.164.9 stopped partway through installing, so its background service is off. Choose Install again to finish.");
+  assert.equal(forTerminal(partway), false);
+  // The interrupted-setup card offers Install again whenever the updater is configured, and keeps the
+  // installer download only for a build without one.
+  const stopped = { ...receipt, reason: "Setup code 25: x" };
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "available", version: "0.164.9" })?.label, "Install again");
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "idle" })?.label, "Install again");
+  assert.equal(stoppedPartwayRecovery(stopped, undefined)?.label, "Install again");
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "available", version: "0.165.0" })?.label, "Install again");
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "unconfigured" }), undefined);
+  // A finished check that offers nothing leaves no in-app path; a failed check still offers Install again.
+  const withdrawn = stoppedPartwayRecovery(stopped, { phase: "current" })!;
+  assert.equal(withdrawn.label, "Download installer");
+  assert.equal(withdrawn.action, "installer");
+  assert.match(withdrawn.description, /^Cotal 0\.164\.9 is no longer offered as an update\./);
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "failed", reason: "offline" })?.label, "Install again");
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "current" }, true)?.label, "Install again");
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "downloading", version: "0.164.9", downloaded: 1, total: 4 })?.busy, true);
+  assert.match(stoppedPartwayRecovery(stopped, { phase: "downloading", version: "0.164.9", downloaded: 1, total: 4 })!.description, /Downloading Cotal 0\.164\.9 \(25%\)/);
+  assert.equal(stoppedPartwayRecovery(stopped, { phase: "available", version: "0.164.9" }, true)?.busy, true);
+  assert.equal(stoppedPartwayRecovery(receipt, { phase: "available", version: "0.164.9" }), undefined);
 });

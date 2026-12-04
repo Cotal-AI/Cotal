@@ -11,7 +11,7 @@ An attached OpenCode TUI uses the session that the plugin drives.
 
 ## Native controls [#native-controls]
 
-On OpenCode 2.0.20 and 2.4.3, an authenticated owner can read these kinds through `native-controls`. Other builds do not advertise these views.
+On OpenCode 2.4.3, an authenticated owner can read these kinds through `native-controls`. Other builds do not advertise these views.
 
 | Kind | What the seat returns |
 | --- | --- |
@@ -40,11 +40,9 @@ This dispatcher does not serve limits or hooks. Stop for a running background co
 The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
 OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
 
-On both supported versions, changes to the launch session's title, rules or revert state and
-changes to skills or MCP connection status in the launch directory advance the native controls
-counter. OpenCode 2.0.20 can send more than one notice for a skill addition. The first can arrive
-before the new row is readable. On 2.4.3, configuration changes in the launch directory and
-changes to goals, listed jobs or archive state on the launch session also advance the counter.
+Changes to the launch session's title, rules, revert state, goal, listed jobs or archive state
+advance the native controls counter. Changes to skills, MCP connection status or configuration in
+the launch directory also advance the counter.
 The counter tells the client to read again and carries no row data. Cotal does not offer archive
 or restore actions.
 
@@ -52,6 +50,9 @@ OpenCode 2.4.3 can reload a repaired local plugin without restarting its server.
 refreshes. A managed Cotal seat reattaches to its original native session and history without
 replaying the launch prompt. If the original session is missing, Cotal refuses to create a
 replacement. Cotal does not offer a plugin reload action.
+
+The private server keeps the seat's location loaded while idle. If OpenCode unloads the Cotal plugin
+and does not reload it within a short grace period, the seat exits so the Manager can report the failure.
 
 Session Rules stay read-only. The native update replaces the entire session ruleset without
 checking its revision. A stale edit can discard another client's changes.
@@ -115,7 +116,7 @@ execution ran. A stopped execution ends as `session.execution.interrupted`, whic
 as a Stop at the terminal: the messages the turn carried count as delivered, and the next queued
 command runs.
 
-On 2.0.20 and 2.4.3 the command list includes Compact. It takes no arguments and queues native compaction of
+On 2.4.3 the command list includes Compact. It takes no arguments and queues native compaction of
 only this seat's session, without interrupting an active turn. If OpenCode already has a Compact
 request pending, the command refuses rather than count it as a new request. An accepted request stays
 pending until OpenCode records the outcome for its ID. Read the result through `sent-item`; the
@@ -273,7 +274,7 @@ The generic tool surface and the inbound-message model are shared across connect
 ## Prompts
 
 A seat launches with OpenCode's `permission` set to `allow`, so it asks nothing. A launch with
-[`askPermissions`](connectors.mdx#opt-in-launch-fields) sets T3 Code's approval-required rules
+[`askPermissions`](connector-runtime-reference.mdx) sets T3 Code's approval-required rules
 instead: every tool asks except question, read, glob, grep, lsp, todowrite, task, skill and the
 agent's own `cotal_*` tools, and reading an `.env` file other than `.env.example` asks. Such a
 launch refuses a `permission` launch option, which would override those rules. A persona whose
@@ -353,7 +354,7 @@ the connector declares a two-minute readiness window for this check and the mesh
 
 ### Switching the model
 
-On OpenCode 2.0.20 and 2.4.3, the owner can search the running seat's model and effort IDs with
+On OpenCode 2.4.3, the owner can search the running seat's model and effort IDs with
 `model-choices`. It reads from the private server after its plugins load and checks that the result
 belongs to the launch session's directory. It starts no turn and returns no provider configuration.
 Use `set-model` separately to apply a choice.
@@ -414,7 +415,7 @@ A spawned session publishes a structured account of what it did: run
 boundaries per turn, assistant text, and each tool call with its start and its end. Tool
 arguments and tool results are not republished onto this channel.
 The channel is `events.<owner>.<actor>`, named after the session's principal, and the rules for it
-are the same on every connector: see [connect-claude.md](connect-claude.mdx#event-plane) for the
+are the same on every connector: see [Claude connector reference](claude-connector-reference.mdx) for the
 channel, the grant, and how to read it. The launcher sets `COTAL_EVENTS` by default; pass
 `--no-events` to opt out on an unrestricted space. A required registration carries
 `eventsRequired` in launch material, or `COTAL_EVENTS_REQUIRED=1` on the direct env fallback, so a
@@ -512,19 +513,19 @@ Four things are specific to OpenCode and worth knowing before you read a stream:
   ends with `RUN_ERROR`.
 
 Reasoning is off by default. A seat launched with the
-[`reasoningEvents` field](connectors.mdx#opt-in-launch-fields) publishes each saved reasoning part,
+[`reasoningEvents` field](connector-runtime-reference.mdx) publishes each saved reasoning part,
 on 1.x and 2.x, as one `REASONING_*` message with its text, ahead of the text that follows it.
 
 ## Session lifecycle
 
 - **No operator session resume.** `cotal spawn --resume <id>` does not accept a raw OpenCode
-  session ID. Connectors that offer a saved-session picker are listed in [the matrix](connectors.mdx).
+  session ID. Connectors that offer a saved-session picker are listed in [the matrix](connect-apps.mdx).
 - **Session continuation and delivery controls.** Both lines save a checkpoint at `<workspace>/.cotal/opencode-sessions/<name>-<lifecycleUid>.json`. On 1.x a `/new` cutover updates the checkpoint. Reopen and continuation require the recorded session to exist and never rerun the boot prompt. If the lookup cannot confirm the recorded session, startup exits with an error without creating a session. Before pausing delivery, the connector detaches the viewer and asks OpenCode to confirm the session is idle. If OpenCode cannot confirm, delivery stays active. Stopping and restarting the seat process require a manager with sleep and wake support. A clean shutdown records `quit`.
 - **No tool-sharing.** `connectors.opencode.mcpServers` is not implemented and throws if set.
   OpenCode agents currently inherit the operator's MCP servers wholesale through the config merge
   layer; narrowing that to a chosen subset is a separate feature.
 
-OpenCode versions 2.0.20 and 2.4.3 can export a session from a running server, import it into a
+OpenCode 2.4.3 can export a session from a running server, import it into a
 separate store, and fork it there. The fork keeps the exported history when the imported source is
 removed. In idle test sessions, authenticated list and export requests left the source database and
 its sidecars unchanged. Standalone list and export can make the source database writable.
@@ -533,7 +534,7 @@ The native list filters by exact directory, but export reads the session by ID a
 in the same store. Export returns the current transcript and does not honor `If-Match` as a revision
 condition. An earlier export can still be forked without including later turns.
 
-On these two builds, a managed seat can prepare an export revision over its authenticated local
+A managed OpenCode 2.4.3 seat can prepare an export revision over its authenticated local
 control socket. The revision is a SHA-256 digest of the export bytes. A capture returns the bytes
 only when the digest still matches, the launch session is idle, and it remains in its original
 directory. Exports larger than 2 MiB are refused. This operation does not expose transcripts on the

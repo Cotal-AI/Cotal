@@ -7,7 +7,7 @@ audience: "first-time users"
 
 import { Card, Cards } from 'fumadocs-ui/components/card';
 
-Install the `cotal` command on your machine, then use the Quickstart to create your first space.
+Install the `cotal` command on your machine. Then [connect it to Cotal Cloud](headless-cli.mdx) or [start a self-hosted mesh](self-hosted-mesh.mdx).
 Choose the shell installer on macOS or Linux, or use npm if you already have Node.js.
 For the `.deb` and `.rpm` desktop packages, see [Install the desktop app on Linux](#install-the-desktop-app-on-linux).
 
@@ -85,8 +85,7 @@ To install and open guided setup in one command instead, omit `--no-setup`:
 curl -fsSL https://get.cotal.ai | sh
 ```
 
-For the manual Quickstart, choose not to start a session at the end of setup.
-The Quickstart starts the prepared space separately.
+To start the stack yourself, choose not to start a session at the end of setup. Follow [Start the mesh](self-hosted-mesh.mdx#start-the-mesh) to bring up the prepared space.
 
 ## Install with npm
 
@@ -129,7 +128,7 @@ If you put your own `nats-server` on PATH, Cotal uses it when its folder is not 
 Otherwise it uses the bundled binary. `cotal up` refuses a selected broker older than 2.12 and names its path and version.
 `cotal status --verbose` shows which binary Cotal will run in the `NATS` row of the `Machine` section.
 An older deployment with a file-backed presence bucket needs 2.14.5 or newer to avoid a known write failure.
-See [Run a mesh](run-a-mesh.mdx#the-stack) before reusing an existing broker.
+See [Diagnose an unresponsive agent](operate-and-upgrade.mdx#diagnose-an-unresponsive-agent) before reusing an existing broker.
 
 The CLI sends usage telemetry by default. Run `cotal telemetry off` to disable it (`cotal.cmd telemetry off` on Windows).
 [Telemetry](telemetry.mdx) lists the fields and other opt-outs.
@@ -320,7 +319,7 @@ If you want setup to forget that location, run this in PowerShell or Command Pro
 reg.exe delete "HKCU\Software\Cotal\Cotal" /f
 ```
 
-Removal leaves your project files, the [operator configuration directory](config.mdx#configuration-files), and systemd linger in place.
+Removal leaves your project files, the [operator configuration directory](config-reference.mdx#configuration-files), and systemd linger in place.
 The configuration directory holds settings, installed extensions, and the built-in connector seed store.
 The directory is `$XDG_CONFIG_HOME/cotal` when `XDG_CONFIG_HOME` is non-empty. Otherwise it is `%APPDATA%\Cotal` on Windows when `APPDATA` is set, or `~/.config/cotal`.
 For complete removal, back up any settings you want to keep, then delete that directory only if no other Cotal installation or running Cotal process uses it.
@@ -335,11 +334,11 @@ This removes the systemd service only. See [Daemon commands](cli-processes.mdx#d
 ## Next steps
 
 <Cards>
-<Card title="Quickstart" href="getting-started.mdx">
-Start a local space and launch an agent.
+<Card title="Headless CLI" href="headless-cli.mdx">
+Connect this computer to Cotal Cloud from the command line.
 </Card>
 
-<Card title="Configure a space" href="setup.mdx">
-Prepare a space with guided setup or command-line flags.
+<Card title="Run your own mesh" href="self-hosted-mesh.mdx">
+Prepare and start a local space without a Cloud account.
 </Card>
 </Cards>
