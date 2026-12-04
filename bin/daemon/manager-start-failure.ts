@@ -1,4 +1,11 @@
 import { EndpointRefusal } from "./endpoint.js";
+import type { HostedManager } from "./protocol.js";
+
+export const managerStatusScopeRefusal = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
+
+export function isManagerStatusScopeRefused(manager: HostedManager | undefined): boolean {
+  return manager?.state === "refused" && manager.lastRefusal === managerStatusScopeRefusal;
+}
 
 const failures = {
   "connector-setup-failed": { message: "Cotal could not set up the connections to your agent apps on this computer.", action: "repair" },

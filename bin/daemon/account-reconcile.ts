@@ -8,7 +8,7 @@ import { cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, fi
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { foldManagerAuthorityRoute, knownMachineAccounts } from "@cotal-ai/auth";
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
-import { managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { isManagerStatusScopeRefused, managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import { daemonManagerRoot } from "./manager-root.js";
 import { closedProposalReason } from "./register.js";
 import { clearCompletedLocalWithdrawal, managerLogin, readManagerWithdrawal } from "./manager-withdrawal.js";
@@ -310,6 +310,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
         // Persist custody before the first operation, so restart knows which spaces it may remove.
         saved.spaces[row.slug] = { owner: account.ownerKey, id: row.id, revision: bindingRevisions[row.id]! }; persist();
         if (managers.startupFailure(row.slug) === "connector-generation-mismatch") continue;
+        if (isManagerStatusScopeRefused(managers.status(row.slug))) continue;
         const check = await checkHostingPrerequisite(row.slug, home, observe);
         failures.delete(row.id);
         const manager = await ensureHostedManager(row.slug, managers);
@@ -361,9 +362,10 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     const removed = (prior && withdrawn(space, prior.owner, prior.id, prior.revision, session)) || prior?.removedAt !== undefined, managerOnlyHere = managerOnly.has(space);
     const hosted = removed ? undefined : managers.status(space), service = services.status(space).state;
     // An answering Manager lets the account launch here; one that lost its connection names why.
-    const observed = removed ? "removed on this computer" : hosted?.connection?.state ?? (hosted?.state === "answering" ? "connected" : managerOnlyHere ? hosted?.state ?? service : service);
+    const statusScopeRefused = isManagerStatusScopeRefused(hosted);
+    const observed = removed ? "removed on this computer" : statusScopeRefused ? "refused" : hosted?.connection?.state ?? (hosted?.state === "answering" ? "connected" : managerOnlyHere ? hosted?.state ?? service : service);
     const deferred = desired && !conflicts.has(space) && hosted?.windowsActivationDeferred === true;
-    const lastRefusal = refusals.get(space) ?? (deferred ? hosted.lastRefusal : undefined);
+    const lastRefusal = statusScopeRefused ? hosted?.lastRefusal : refusals.get(space) ?? (deferred ? hosted.lastRefusal : undefined);
     return { space, desired, observed, ...(!managerOnlyHere && service !== "connected" && service !== "not-requested" ? { machineService: service } : {}),
       ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
   };
