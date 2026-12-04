@@ -81,12 +81,13 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
       if (r.op === "update-policy") { if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; return ok({ auto: autoUpdates }); }
       if (r.op === "update-settings") { update = { ...update!, ...(r.notify !== undefined ? { notify: r.notify } : {}), ...(r.auto !== undefined ? { automatic: r.auto } : {}) }; return ok({ update }); }
       if (r.op === "update-check") return ok({ update });
+      if (r.op === "update-latest") return ok({ version: update?.latest ?? options.appVersion ?? "test", checkedAt: Date.now() });
       if (r.op === "update-release") return ok({ assets: [] });
       if (r.op === "command-line") return ok({ launchers: [] });
       if (r.op === "about") {
         if (options.interruptedAbout) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
         if (options.loading) await new Promise(() => {});
-        return ok({ version: options.appVersion ?? "test", machine: "My computer", platform: options.platform ?? "darwin", arch: "arm64", memoryBytes: 36 * 1024 ** 3 });
+        return ok({ version: options.appVersion ?? "test", machine: "My computer", platform: options.platform ?? "darwin", arch: options.platform === "win32" ? "x64" : "arm64", memoryBytes: 36 * 1024 ** 3 });
       }
       if (r.op === "start") {
         if (options.installNotAnswering) {
@@ -233,6 +234,56 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
 }
 
 const installerStatus: UpdateStatus = { channel: "desktop", current: "0.164.7", latest: "0.165.0", lastCheck: "2026-11-14T07:00:00Z", lastResult: "available", automatic: false, notify: true };
+for (const [platform, file] of [["darwin", "Cotal_0.165.0_aarch64.dmg"], ["win32", "Cotal_0.165.0_x64-setup.exe"]]) {
+  test(`installer-only ${platform} finds a published update without a service registry result`, async () => {
+    const url = `https://github.com/Cotal-AI/Cotal/releases/download/v0.165.0/${file}`;
+    const a = await app({ installed: true, connected: true, platform, appVersion: "0.164.7",
+      update: { ...installerStatus, latest: undefined, lastCheck: undefined },
+      serviceControl: request => request.op === "update-latest" ? { version: "0.165.0", checkedAt: Date.now(), assets: [{ name: file, url }] } : undefined,
+    });
+    try {
+      assert.equal(a.node("update-banner").hidden, false, "a published desktop release appears without an npm result");
+      assert.equal(a.node("update-download").textContent, "Download update");
+      await a.click("update-download");
+      assert.deepEqual(a.urls, [url]);
+      assert.ok(!a.nativeCalls.includes("app_update_apply"));
+      assert.ok(!a.calls.some(call => call.op === "update-check" || call.op === "update-release"));
+    } finally { a.dom.window.close(); }
+  });
+}
+test("installer-only checks retry without hiding a known update and still honor notice preferences", async () => {
+  let release: Record<string, unknown> = { failure: "The release feed answered with an error. Check again later." };
+  const a = await app({ platform: "darwin", installed: true, connected: true, appVersion: "0.164.7",
+    update: { ...installerStatus, latest: "0.999.0", notify: false },
+    serviceControl: request => request.op === "update-latest" ? { ...release, checkedAt: Date.now() } : undefined,
+  });
+  const checks = () => a.calls.filter(call => call.op === "update-latest").length;
+  try {
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("settings-update-summary").textContent, "The update check failed.");
+    assert.equal(a.node("settings-download-row").hidden, true, "npm latest does not qualify as a published desktop release");
+    a.advance(5 * 60_000 - 1);
+    await a.tick();
+    assert.equal(checks(), 1);
+    release = { version: "0.165.0", assets: [] };
+    a.advance(1);
+    await a.tick();
+    assert.equal(checks(), 2);
+    assert.equal(a.node("settings-update-summary").textContent, "Version 0.165.0 is available.");
+    assert.equal(a.node("settings-download").textContent, "Open release page");
+    await a.click("view-connection");
+    assert.equal(a.node("update-banner").hidden, true, "notifications off only hides the notice");
+    assert.ok(!a.nativeCalls.includes("set_update_notice"));
+    await a.emit("desktop-open-settings");
+    release = { failure: "The release feed answered with an error. Check again later." };
+    await a.click("check-updates");
+    assert.equal(checks(), 3);
+    assert.equal(a.node("settings-update-summary").textContent, "Version 0.165.0 is available.");
+    assert.match(a.node("settings-last-check").textContent!, /release feed answered with an error/);
+    await a.click("settings-download");
+    assert.deepEqual(a.urls, ["https://github.com/Cotal-AI/Cotal/releases/tag/v0.165.0"]);
+  } finally { a.dom.window.close(); }
+});
 for (const mode of ["unconfigured", "pending", "native-error", "policy-error"] as const) {
   test(`installer-only ${mode} keeps the registry summary notice link and notification control`, async () => {
     const a = await app({ installed: true, connected: true, appVersion: "0.164.7", update: installerStatus, nativeCheckPending: mode === "pending", nativeCheckError: mode === "native-error", policyError: mode === "policy-error" });

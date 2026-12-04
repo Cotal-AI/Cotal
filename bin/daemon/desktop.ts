@@ -21,7 +21,7 @@ import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent } from "./
 import type { ServiceOwner } from "./repair.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
-import { readLatestRelease } from "./desktop-latest.js";
+import { readLatestRelease, readReleaseAssets } from "./desktop-latest.js";
 import { adoptInstallerCommands, adoptNativeInstallerCommands, linuxAppCommand, observeService } from "./desktop-command-line.js";
 import type { AgentAppRequest } from "./desktop-agent-apps.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
@@ -537,24 +537,6 @@ function stopNotSentText(message: string): string | undefined {
       return "automatic start was turned off, and it could not be turned back on. The background service is still running.";
     default: return undefined;
   }
-}
-
-/** The named release's downloadable files, read from the public release record with a bounded time and size. */
-async function readReleaseAssets(version: string): Promise<{ name: string; url: string }[]> {
-  const response = await fetch(`https://api.github.com/repos/Cotal-AI/Cotal/releases/tags/v${version}`, { headers: { Accept: "application/vnd.github+json", "User-Agent": "Cotal-desktop" }, signal: AbortSignal.timeout(5000), redirect: "error" });
-  if (!response.ok) throw new Error("The release could not be read.");
-  const length = Number(response.headers.get("content-length"));
-  if (length > 256 * 1024) throw new Error("The release response is too large.");
-  let body = "";
-  if (!response.body) throw new Error("The release response is empty.");
-  const decoder = new TextDecoder();
-  const reader = response.body.getReader();
-  try { for (;;) { const { done, value } = await reader.read(); if (done) break; body += decoder.decode(value, { stream: true }); if (body.length > 256 * 1024) throw new Error("The release response is too large."); } }
-  finally { await reader.cancel(); }
-  const release = JSON.parse(body);
-  if (release.tag_name !== `v${version}` || !Array.isArray(release.assets)) throw new Error("The release response is unsupported.");
-  const assets = release.assets.filter((asset: { name?: unknown; browser_download_url?: unknown }) => typeof asset.name === "string" && typeof asset.browser_download_url === "string").map((asset: { name: string; browser_download_url: string }) => ({ name: asset.name, url: asset.browser_download_url }));
-  return assets;
 }
 
 function desktopCommandLine(opts: DesktopBridgeOptions) {

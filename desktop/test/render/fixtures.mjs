@@ -84,9 +84,10 @@ export function nativeStub(scenario) {
       if (request.op === "update-policy") { if (state.policyError) throw new Error("Preference unavailable"); if (request.auto !== undefined) state.autoUpdates = request.auto; return ok({ auto: state.autoUpdates !== false }); }
       // The bridge answers update-latest before it looks for the service, as bin/daemon/desktop.ts does.
       if (request.op === "update-latest") {
-        state.linuxChecks = (state.linuxChecks ?? 0) + 1;
+        if (state.platform === "linux") state.linuxChecks = (state.linuxChecks ?? 0) + 1;
         if (state.latestBridgeError) return fail("OPERATION_FAILED", state.latestBridgeError);
-        return ok(state.linuxFeedFailure ? { failure: state.linuxFeedFailure, checkedAt: Date.now() } : { version: state.linuxFeedVersion ?? "0.156.0", checkedAt: Date.now() });
+        const version = state.installerRelease?.version ?? (state.platform === "linux" ? state.linuxFeedVersion : state.update?.latest);
+        return ok(state.linuxFeedFailure ? { failure: state.linuxFeedFailure, checkedAt: Date.now() } : { version: version ?? "0.156.0", assets: state.installerRelease?.assets, checkedAt: Date.now() });
       }
       if (request.op === "update-release") state.releaseReads = (state.releaseReads ?? 0) + 1;
       if (request.op === "update-release") return ok({ assets: state.missingAsset ? [] : state.releaseAssets ?? [{ name: "Cotal_0.161.0_aarch64.dmg", url: "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal_0.161.0_aarch64.dmg" }] });
@@ -1705,6 +1706,15 @@ export const scenarios = [
     expect: async page => { assert.equal(await page.locator("#settings-panel").isVisible(), true); assert.equal(await page.locator("#autostart").isVisible(), true); },
   })),
   { name: "update-available", state: { installed: true, signedIn: true, connected: true, update }, expect: async page => { assert.match(await page.locator("#update-banner").textContent(), /0.161.0/); } },
+  { name: "installer-only-update-without-registry", state: { installed: true, signedIn: true, connected: true, update: { ...update, latest: undefined, lastCheck: undefined },
+    installerRelease: { version: "0.161.0", assets: [{ name: "Cotal_0.161.0_aarch64.dmg", url: "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal_0.161.0_aarch64.dmg" }] } },
+    expect: async page => {
+      assert.equal(await page.locator("#update-banner").isVisible(), true);
+      assert.equal(await page.evaluate(() => window.__renderState.trayUpdate), "0.161.0");
+      await page.getByRole("button", { name: "Download update", exact: true }).click();
+      await page.waitForFunction(() => window.__renderState.browserOpens === 1);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.openedUrls), ["https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal_0.161.0_aarch64.dmg"]);
+    } },
   { name: "update-later", state: { installed: true, signedIn: true, connected: true, update }, act: async page => { await page.click("#update-later"); }, expect: async page => { assert.equal(await page.locator("#update-banner").isVisible(), false); } },
   { name: "update-onboarding", state: { installed: true, update }, expect: async page => { assert.equal(await page.locator("#update-banner").isVisible(), false); } },
   ...["view", "edit", "save", "cancel", "invalid", "long", "settings"].map(mode => ({

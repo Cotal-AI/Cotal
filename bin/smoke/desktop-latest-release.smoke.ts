@@ -1,69 +1,40 @@
-// On Linux, Check now asks the bridge for the newest released version. The bridge reads the
-// release feed itself and answers before it looks for the background service, so the check works with the
-// service stopped or never set up. Every failure is one plain sentence, never "daemon".
+// Installer-only checks use the public release record without resolving the background service.
 import strictAssert from "node:assert/strict";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
 import { Readable, Writable } from "node:stream";
 import { parseDesktopRequest, runDesktopBridge } from "../daemon/desktop.js";
-import { DESKTOP_FEED, FEED_FAILURE, FEED_HOSTS, feedVersion, readLatestRelease } from "../daemon/desktop-latest.js";
+import { FEED_FAILURE, readLatestRelease, readReleaseAssets } from "../daemon/desktop-latest.js";
 
 const at = () => 1_800_000_000_000;
-/** A scripted network: each address answers once, in order, and anything unscripted fails the cell. */
-const network = (routes: Record<string, { status?: number; location?: string; body?: string }>, seen: string[] = []): typeof fetch => async (input, options) => {
-  const address = String(input);
-  seen.push(address);
-  assert.equal((options as RequestInit).redirect, "manual", "redirects are followed by hand, never by fetch");
-  const route = routes[address];
-  assert.ok(route, `unscripted address read: ${address}`);
-  return new Response(route.body ?? "", { status: route.status ?? 200, headers: route.location ? { location: route.location } : {} });
+const latest = "https://api.github.com/repos/Cotal-AI/Cotal/releases/latest";
+const tagged = "https://api.github.com/repos/Cotal-AI/Cotal/releases/tags/v0.186.0";
+const name = "Cotal_0.186.0_aarch64.dmg";
+const url = `https://github.com/Cotal-AI/Cotal/releases/download/v0.186.0/${name}`;
+const release = { tag_name: "v0.186.0", draft: false, prerelease: false, assets: [
+  null, { name: "not-uploaded", browser_download_url: "https://example.com/file", state: "open" },
+  { name, browser_download_url: url, state: "uploaded" },
+] };
+const assets = [{ name, url }];
+const answer = (body: string, init: ResponseInit = {}, endpoint = latest): typeof fetch => async (input, options) => {
+  assert.equal(String(input), endpoint);
+  assert.equal(options?.redirect, "error", "release metadata never follows a redirect");
+  return new Response(body, init);
 };
-const feed = (version: string) => JSON.stringify({ version, platforms: {} });
-const TAG = "https://github.com/Cotal-AI/Cotal/releases/download/v0.186.0/desktop-latest.json";
-const ASSET = "https://release-assets.githubusercontent.com/github-production-release-asset/1/abc";
-const answer = (body: string, init: { status?: number } = {}) => network({ [DESKTOP_FEED]: { body, status: init.status } });
 
 // The request is closed: no fields, and the feed address is never supplied by the window.
 assert.deepEqual(parseDesktopRequest({ op: "update-latest" }), { op: "update-latest" });
 assert.throws(() => parseDesktopRequest({ op: "update-latest", url: "https://evil.example/feed.json" }));
 
-// The feed's version, and only a plain x.y.z one.
-assert.equal(feedVersion(JSON.stringify({ version: "0.185.4", platforms: {} })), "0.185.4");
-for (const bad of ["not json", "{}", "null", JSON.stringify({ version: "v0.185.4" }), JSON.stringify({ version: "0.185" }), JSON.stringify({ version: "0.185.4-rc1" }), JSON.stringify({ version: 185 })]) {
-  assert.equal(feedVersion(bad), undefined, bad);
+assert.deepEqual(await readLatestRelease(answer(JSON.stringify(release)), at), { version: "0.186.0", assets, checkedAt: at() }, "no updater manifest is required");
+for (const bad of ["not json", "{}", "null", ...[
+  { tag_name: "0.186.0" }, { tag_name: "v0.186.0-rc1" }, { tag_name: `v${"1".repeat(65)}.0.0` }, { tag_name: 186 },
+  { draft: true }, { prerelease: true }, { assets: null },
+].map(fields => JSON.stringify({ ...release, ...fields }))]) {
+  assert.deepEqual(await readLatestRelease(answer(bad), at), { failure: FEED_FAILURE.unreadable, checkedAt: at() }, bad);
 }
-
-// The read: a version, or the sentence for what went wrong.
-assert.deepEqual(await readLatestRelease(answer(feed("0.186.0")), at), { version: "0.186.0", checkedAt: at() });
-// GitHub's real chain: latest -> the tag's download -> its asset store. Every hop is checked.
-const seen: string[] = [];
-assert.deepEqual(await readLatestRelease(network({
-  [DESKTOP_FEED]: { status: 302, location: TAG },
-  [TAG]: { status: 302, location: ASSET },
-  [ASSET]: { body: feed("0.186.0") },
-}, seen), at), { version: "0.186.0", checkedAt: at() }, "GitHub's two redirects are followed");
-assert.deepEqual(seen, [DESKTOP_FEED, TAG, ASSET]);
-assert.deepEqual(FEED_HOSTS, ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]);
-// Nothing a redirect names can take the read anywhere else.
-for (const [label, location] of [
-  ["plain http", "http://github.com/Cotal-AI/Cotal/releases/download/v0.186.0/desktop-latest.json"],
-  ["another host", "https://evil.example/desktop-latest.json"],
-  ["a look-alike host", "https://github.com.evil.example/x"],
-  ["credentials in the address", "https://user:pass@github.com/x"],
-  ["another port", "https://github.com:8443/x"],
-  ["a loopback address", "https://127.0.0.1/x"],
-  ["a file", "file:///etc/passwd"],
-] as const) {
-  const hops: string[] = [];
-  assert.deepEqual(await readLatestRelease(network({ [DESKTOP_FEED]: { status: 302, location } }, hops), at), { failure: FEED_FAILURE.unreadable, checkedAt: at() }, label);
-  assert.deepEqual(hops, [DESKTOP_FEED], `${label}: never read`);
-}
-assert.deepEqual(await readLatestRelease(network({ [DESKTOP_FEED]: { status: 302 } }), at), { failure: FEED_FAILURE.unreadable, checkedAt: at() }, "a redirect with no Location");
-const loop = Object.fromEntries([0, 1, 2, 3, 4].map(n => [n === 0 ? DESKTOP_FEED : `https://github.com/hop/${n}`, { status: 302, location: `https://github.com/hop/${n + 1}` }]));
-const looped: string[] = [];
-assert.deepEqual(await readLatestRelease(network(loop, looped), at), { failure: FEED_FAILURE.unreadable, checkedAt: at() }, "more than three redirects");
-assert.equal(looped.length, 4, "the first read and three redirects, then it stops");
+assert.deepEqual(await readLatestRelease(answer("", { status: 302, headers: { Location: "https://evil.example/" } }), at), { failure: FEED_FAILURE.answered, checkedAt: at() });
 assert.deepEqual(await readLatestRelease(async () => { throw new TypeError("fetch failed"); }, at), { failure: FEED_FAILURE.unreachable, checkedAt: at() });
 assert.deepEqual(await readLatestRelease(answer("Not Found", { status: 404 }), at), { failure: FEED_FAILURE.answered, checkedAt: at() });
 assert.deepEqual(await readLatestRelease(answer("<html>"), at), { failure: FEED_FAILURE.unreadable, checkedAt: at() });
@@ -72,7 +43,9 @@ assert.deepEqual(await readLatestRelease(answer(" ".repeat(300 * 1024)), at), { 
 const wide = "\u20ac".repeat(100 * 1024);
 assert.ok(wide.length < 256 * 1024 && Buffer.byteLength(wide) > 256 * 1024);
 assert.deepEqual(await readLatestRelease(answer(wide), at), { failure: FEED_FAILURE.unreadable, checkedAt: at() }, "the cap is in bytes, not UTF-16 units");
-assert.deepEqual(await readLatestRelease(answer(JSON.stringify({ version: "0.186.0", notes: "x".repeat(250 * 1024) })), at), { version: "0.186.0", checkedAt: at() }, "a feed just under the cap is read");
+assert.deepEqual(await readLatestRelease(answer(JSON.stringify({ ...release, body: "x".repeat(250 * 1024) })), at), { version: "0.186.0", assets, checkedAt: at() }, "a release just under the cap is read");
+const manyAssets = Array.from({ length: 1000 }, () => ({ name, browser_download_url: url, state: "uploaded" }));
+assert.deepEqual(await readLatestRelease(answer(JSON.stringify({ ...release, assets: manyAssets })), at), { failure: FEED_FAILURE.unreadable, checkedAt: at() }, "the result fits the native bridge frame");
 for (const sentence of Object.values(FEED_FAILURE)) assert.doesNotMatch(sentence, /daemon/i);
 
 // One time limit covers every hop and the body. A feed that never answers, and one that stops partway through
@@ -101,7 +74,7 @@ clearInterval(awake);
 // The real bridge answers before it looks for the service: resolveTarget is never called, so this works
 // with the service stopped or never set up. The global fetch stands in for the network.
 const realFetch = globalThis.fetch;
-globalThis.fetch = answer(feed("0.186.0"));
+globalThis.fetch = answer(JSON.stringify(release));
 try {
   let output = "";
   await runDesktopBridge({ version: "0.185.4", resolveTarget: () => { throw new Error("update-latest must not look for the background service"); },
@@ -111,7 +84,12 @@ try {
   const reply = JSON.parse(output);
   assert.equal(reply.ok, true, output);
   assert.equal(reply.result.version, "0.186.0");
+  assert.deepEqual(reply.result.assets, assets);
   assert.equal(typeof reply.result.checkedAt, "number");
+  globalThis.fetch = answer(JSON.stringify(release), {}, tagged);
+  assert.deepEqual(await readReleaseAssets("0.186.0"), assets);
+  globalThis.fetch = answer(JSON.stringify({ ...release, tag_name: "v0.187.0" }), {}, tagged);
+  await assert.rejects(readReleaseAssets("0.186.0"), { message: FEED_FAILURE.unreadable });
 } finally { globalThis.fetch = realFetch; }
 
 emitSentinel({ passed: counted.cells(), failed: 0 });

@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
 import { computerName } from "./computer-name";
-import { updateNotice, updatePolicy, updateSummary, linuxUpdateRow, newerVersion, releaseUrl, installerLink, lastChecked, accountHost, type UpdateStatus } from "./updates";
+import { updateNotice, updatePolicy, updateSummary, installerUpdateRow, newerVersion, releaseUrl, installerLink, lastChecked, accountHost, type InstallerRelease, type ReleaseAsset, type UpdateStatus } from "./updates";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
@@ -188,11 +188,13 @@ async function checkAppUpdates(manual = false): Promise<void> {
   renderSettings();
   let interval = APP_CHECK_RETRY;
   try {
-    appUpdate = await invoke<AppUpdate>("app_update_check", { manual });
+    if (appUpdate?.phase !== "unconfigured") appUpdate = await invoke<AppUpdate>("app_update_check", { manual });
     // A completed check starts the move over: whatever stopped the last one may be fixed now.
     moveNext = "move"; moveReason = "";
-    if (appUpdate.phase === "unconfigured") interval = 86_400_000;
-    else if (["current", "available", "ready"].includes(appUpdate.phase)) interval = APP_CHECK_INTERVAL;
+    if (appUpdate.phase === "unconfigured") {
+      if (appPlatform === "linux") interval = 86_400_000;
+      else if (await checkInstallerRelease()) interval = APP_CHECK_INTERVAL;
+    } else if (["current", "available", "ready"].includes(appUpdate.phase)) interval = APP_CHECK_INTERVAL;
     if (appUpdate.phase === "current" && (appliedUpdate?.phase === "failed" || appliedUpdate?.target !== appVersion)) appliedUpdate = undefined;
     if (appUpdaterConfigured()) await readAutoUpdates();
   } catch (error) {
@@ -210,16 +212,14 @@ async function checkAppUpdates(manual = false): Promise<void> {
 let daemonVersion = "Unavailable";
 let appPlatform = "";
 let appArch = "";
-let releaseAssets: { name: string; url: string }[] = [];
+let releaseAssets: ReleaseAsset[] = [];
 let releaseVersion: string | undefined;
-let releaseLoading: string | undefined;
+let releaseLoading = false;
 let releaseFailed: string | undefined;
 let installerMessage: string | undefined;
-/** Linux has no built-in updater, so Check now reads the release feed directly: the newest version
- *  and the failure or the time of the last check. The background service is never asked. */
-let linuxRelease: { version?: string; failure?: string; checkedAt: number } | undefined;
-/** How this Linux copy was installed, from the marker its own package carries, read once at startup. Undefined
- *  when it can't be told; linuxPackageRead says the read has happened. */
+let installerRelease: InstallerRelease | undefined;
+let installerCheckFailure: string | undefined;
+/** The installed Linux package format, read once from its own marker. */
 let linuxPackage: "deb" | "rpm" | undefined;
 let linuxPackageRead = false;
 async function readLinuxPackage(): Promise<void> {
@@ -227,45 +227,51 @@ async function readLinuxPackage(): Promise<void> {
   linuxPackage = format === "deb" || format === "rpm" ? format : undefined;
   linuxPackageRead = true;
 }
-async function linuxReleaseCheck(): Promise<void> {
-  // A bridge that can't answer at all is still a failed check, shown in the Updates row like any other.
-  linuxRelease = await request({ op: "update-latest" }).catch((error: unknown) => ({ failure: `Cotal could not check for updates. ${error instanceof Error ? error.message : String(error)}`, checkedAt: Date.now() })) as NonNullable<typeof linuxRelease>;
-  if (!linuxPackageRead) await readLinuxPackage();
+async function checkInstallerRelease(): Promise<boolean> {
+  const checked = await request({ op: "update-latest" }).catch((error: unknown) => ({ failure: `Cotal could not check for updates. ${error instanceof Error ? error.message : String(error)}`, checkedAt: Date.now() })) as InstallerRelease;
+  installerCheckFailure = checked.failure;
+  if (!checked.failure || appPlatform === "linux" || !installerRelease) installerRelease = checked;
+  if (appPlatform === "linux" && !linuxPackageRead) await readLinuxPackage();
+  return !checked.failure;
 }
-/** The time of the service's own last check on this computer, or none. */
-function serviceCheckedAt(): number { const at = Date.parse(updateStatus?.lastCheck ?? ""); return Number.isFinite(at) ? at : -Infinity; }
-/** Linux without the built-in updater: the newer of the two checks wins. Check now's feed read counts while it is
- *  at least as new as the service's own check, and a later check by the service replaces it. */
-function linuxFeedCurrent(): boolean { return appPlatform === "linux" && !appUpdaterConfigured() && linuxRelease !== undefined && linuxRelease.checkedAt >= serviceCheckedAt(); }
-/** A failed feed read does not hide a newer version the service has already found: that version stays offered,
- *  and the failure is said on the last-check line beside Check now. */
-function linuxFailureBesideService(): boolean { return linuxFeedCurrent() && linuxRelease!.failure !== undefined && newerVersion(updateStatus?.latest, appVersion ?? ""); }
-/** Every update surface reads the app's own feed read while this holds, and the service's result otherwise. */
-function linuxOwnCheck(): boolean { return linuxFeedCurrent() && !linuxFailureBesideService(); }
-/** A Linux copy whose package format can't be told is never offered a guessed file. */
+function installerOffer(): InstallerRelease | undefined {
+  if (!installerRelease || appUpdaterConfigured()) return;
+  if (appPlatform === "linux") {
+    if (serviceCheckedInstallerLater()) return;
+    if (installerRelease.failure && newerVersion(updateStatus?.latest, appVersion ?? "")) return;
+  }
+  return installerRelease;
+}
+function serviceCheckedInstallerLater(): boolean { return appPlatform === "linux" && Date.parse(updateStatus?.lastCheck ?? "") > (installerRelease?.checkedAt ?? Infinity); }
 const UNKNOWN_INSTALL = "Cotal couldn't tell how it was installed";
 function linuxFormatUnknown(): boolean { return appPlatform === "linux" && !appUpdaterConfigured() && linuxPackageRead && !linuxPackage; }
 async function loadRelease(version: string): Promise<void> {
-  if (releaseVersion === version || releaseLoading === version) return;
-  releaseLoading = version;
-  try { const result = await request({ op: "update-release", version }); releaseAssets = result.assets as { name: string; url: string }[]; releaseVersion = version; }
+  if (releaseVersion === version || releaseLoading) return;
+  releaseLoading = true;
+  try { const result = await request({ op: "update-release", version }); releaseAssets = result.assets as ReleaseAsset[]; releaseVersion = version; }
   catch (error) { releaseFailed = version; text("settings-message", error instanceof Error ? error.message : String(error)); }
-  finally { releaseLoading = undefined; renderSettings(); }
+  finally { releaseLoading = false; renderSettings(); }
 }
-function offeredVersion(): string | undefined {
-  if (linuxOwnCheck()) return linuxRelease!.version;
-  return appUpdaterConfigured() ? appUpdate?.version : updateStatus?.latest;
+function offeredVersion(offer: InstallerRelease | undefined): string | undefined {
+  if (appUpdaterConfigured()) return appUpdate?.version;
+  return offer ? offer.version : updateStatus?.latest;
+}
+function assetsFor(version: string): readonly ReleaseAsset[] | undefined {
+  if (installerRelease?.version === version && installerRelease.assets) return installerRelease.assets;
+  return releaseVersion === version ? releaseAssets : undefined;
 }
 async function openInstaller(): Promise<void> {
-  const version = offeredVersion();
+  const version = offeredVersion(installerOffer());
   if (!version) return;
   try {
-    if (releaseVersion !== version) {
+    let assets = assetsFor(version);
+    if (!assets) {
       const result = await request({ op: "update-release", version });
-      releaseAssets = result.assets as { name: string; url: string }[];
+      if (offeredVersion(installerOffer()) !== version) return;
+      releaseAssets = assets = result.assets as ReleaseAsset[];
       releaseVersion = version;
     }
-    const link = installerLink(version, appPlatform, appArch, releaseAssets, linuxPackage);
+    const link = installerLink(version, appPlatform, appArch, assets, linuxPackage);
     installerMessage = link.available ? "Install the downloaded version, then reopen Cotal." : linuxFormatUnknown() ? `${UNKNOWN_INSTALL}, so it opened the release page. Choose the .deb or .rpm there.` : "No installer for this platform is on this release. Opening its release page.";
     text("settings-last-check", installerMessage); announce(installerMessage);
     await invoke("open_browser", { url: link.url });
@@ -310,8 +316,8 @@ function renderSettings(): void {
   renderApps();
   renderServiceControls();
   renderServiceManagement(settingsOpen);
-  const ownLinux = linuxOwnCheck() && linuxRelease!.version && newerVersion(linuxRelease!.version, appVersion ?? "") && updateStatus?.notify !== false && linuxRelease!.version !== dismissedUpdate ? linuxRelease!.version : undefined;
-  const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate) : linuxOwnCheck() ? ownLinux : updateNotice(updateStatus, appVersion, dismissedUpdate) : undefined;
+  const offer = installerOffer();
+  const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate) : updateNotice(updateStatus, appVersion, dismissedUpdate, offer) : undefined;
   const nextTray = configured ? latest : undefined;
   if (isTauri() && nextTray !== trayUpdate) { trayUpdate = nextTray; void invoke("set_update_notice", { version: nextTray ?? null }).catch(error => notice(String(error), true)); }
   el("update-banner").hidden = !configured || settingsOpen || !latest;
@@ -351,16 +357,13 @@ function renderSettings(): void {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
   } else if (appUpdaterConfigured()) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
-  else if (linuxOwnCheck()) {
-    text("settings-update-summary", linuxUpdateRow(linuxRelease, appVersion ?? "").summary);
-    delete el("settings-update-summary").dataset.updateState;
-  }
   else {
-    text("settings-update-summary", updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : "");
+    text("settings-update-summary", offer ? installerUpdateRow(offer, appVersion ?? "").summary : updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : "");
     delete el("settings-update-summary").dataset.updateState;
   }
   const checkedAt = appUpdaterConfigured() ? appUpdate?.checkedAt === undefined ? undefined : new Date(appUpdate.checkedAt).toISOString() : updateStatus?.lastCheck;
-  text("settings-last-check", installerMessage ?? (linuxOwnCheck() ? linuxUpdateRow(linuxRelease, appVersion ?? "").lastCheck : linuxFailureBesideService() ? linuxRelease!.failure! : lastChecked(checkedAt)));
+  const checkFailure = !appUpdaterConfigured() && !serviceCheckedInstallerLater() ? installerCheckFailure : undefined;
+  text("settings-last-check", installerMessage ?? checkFailure ?? (offer ? installerUpdateRow(offer, appVersion ?? "").lastCheck : lastChecked(checkedAt)));
   const settingsMessage = el("settings-message").textContent;
   if ((!busy && !loginActive && !setupActive && settingsMessage === busyCheckMessage) ||
       (!appApplyRunning && !appMoveRunning && settingsMessage === updatingCheckMessage)) text("settings-message", "");
@@ -373,11 +376,11 @@ function renderSettings(): void {
   preference.disabled = busy || unknownPreference;
   el("update-preference-switch").hidden = unknownPreference;
   text("check-updates", appUpdaterConfigured() && autoUpdates === "unreadable" ? "Check again" : "Check now");
-  const offered = offeredVersion();
+  const offered = offeredVersion(offer);
   const available = appVersion && newerVersion(offered, appVersion);
-  // The installer list is read only where a download button can be shown.
-  if (available && offered && !moveRequired && !canRestart && releaseVersion !== offered && releaseLoading !== offered && releaseFailed !== offered) void loadRelease(offered);
-  const download = offered && releaseVersion === offered ? installerLink(offered, appPlatform, appArch, releaseAssets, linuxPackage) : undefined;
+  const assets = offered ? assetsFor(offered) : undefined;
+  if (available && offered && !moveRequired && !canRestart && !assets && !releaseLoading && releaseFailed !== offered) void loadRelease(offered);
+  const download = offered && assets ? installerLink(offered, appPlatform, appArch, assets, linuxPackage) : undefined;
   for (const id of ["update-download", "settings-download"]) { text(id, download?.label ?? "Checking release…"); el<HTMLButtonElement>(id).disabled = !download; }
   el("settings-download-row").hidden = moveRequired || !!canRestart || !available;
   text("settings-download-copy", !available ? "" : linuxFormatUnknown() ? `${UNKNOWN_INSTALL}, so the release page lists every download.` : `Version ${offered}. Installer availability is checked when opened.`);
@@ -1811,14 +1814,9 @@ async function manualUpdateCheck(): Promise<void> {
   renderSettings();
   let completed = false;
   try {
-    if (appPlatform === "linux") await linuxReleaseCheck();
-    else if (!appUpdaterConfigured()) {
-      const result = await request({ op: "update-check" });
-      updateStatus = result.update as UpdateStatus | undefined;
-    }
-    if (appPlatform !== "linux") await checkAppUpdates(true);
+    if (appPlatform === "linux") await checkInstallerRelease();
+    else await checkAppUpdates(true);
     completed = true;
-    if (appPlatform !== "linux" && !appUpdaterConfigured()) text("settings-message", "Update check complete. Cached results may be used.");
   } catch (error) { text("settings-message", `Could not check for updates. ${error instanceof Error ? error.message : String(error)}`); }
   finally {
     manualCheckRunning = false; acknowledgedCheck = false;
@@ -1917,7 +1915,7 @@ el("account-confirm").addEventListener("click", () => void runAccountAction());
 el("settings-panel").addEventListener("keydown", event => {
   if (event.key === "Escape" && pendingAccountAction) { event.preventDefault(); event.stopPropagation(); closeAccountConfirmation(); }
 });
-el("update-later").addEventListener("click", () => { dismissedUpdate = offeredVersion(); if (dismissedUpdate) localStorage.setItem("dismissed-update", dismissedUpdate); renderSettings(); });
+el("update-later").addEventListener("click", () => { dismissedUpdate = offeredVersion(installerOffer()); if (dismissedUpdate) localStorage.setItem("dismissed-update", dismissedUpdate); renderSettings(); });
 el("release-notes").addEventListener("click", () => { if (appVersion) void invoke("open_browser", { url: releaseUrl(appVersion) }).catch(refusal); });
 el("autostart").addEventListener("change", () => void action(async () => {
   const checkbox = el<HTMLInputElement>("autostart");
@@ -1970,7 +1968,6 @@ async function start(): Promise<void> {
     await onOpenUrl(receiveLinks); const initialLinks = await getCurrent(); if (initialLinks?.length) receiveLinks(initialLinks);
     const info = await request({ op: "about" }); appVersion = String(info.version);
     appPlatform = String(info.platform); appArch = String(info.arch);
-    // The download button names this copy's own package from the first render, not only after Check now.
     if (appPlatform === "linux") await readLinuxPackage();
     // One computer runs one Cotal: the terminal's cotal moves onto this app's command.
     if (["linux", "darwin", "win32"].includes(appPlatform)) void request({ op: "command-line" }).catch((error: unknown) => notice(`Cotal could not move the terminal's cotal command onto this app. ${error instanceof Error ? error.message : String(error)}`, true));

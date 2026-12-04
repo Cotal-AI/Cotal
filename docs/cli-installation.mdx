@@ -236,8 +236,9 @@ automatic attempt. Boot identity uses the OS-loader sequence, not the wall clock
 
 The desktop app's bundled runtime never runs npm updates. In a configured updater build,
 **Install updates automatically** uses the same saved preference as `cotal update --auto`.
-A build without an updater key keeps its release summary, installer link and **Notify me about updates**
-control. Settings explains that this build updates through the installer. Configured macOS and Windows builds
+A macOS or Windows build without an updater key checks GitHub Latest without the background service.
+When a newer release is available, **Download update** opens its published installer. **Notify me about updates**
+controls the banner and tray notice. Configured macOS and Windows builds
 request the manifest again on **Check now** rather than using the automatic daily cache.
 They download and replace the installation only before a window appears, with all windows hidden,
 or after **Restart to update**. Sign-in, setup and connection operations hold that work back.

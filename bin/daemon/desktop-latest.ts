@@ -1,13 +1,8 @@
-/**
- * The newest released desktop version, read straight from the release feed. Linux has no
- * built-in updater, so the window asks for this instead of the background service's update check, and
- * it works with the service stopped or not set up. It reads the same `desktop-latest.json` the macOS and
- * Windows updater reads and uses only its `version`. Nothing is downloaded or installed.
- */
-export const DESKTOP_FEED = "https://github.com/Cotal-AI/Cotal/releases/latest/download/desktop-latest.json";
+const RELEASES = "https://api.github.com/repos/Cotal-AI/Cotal/releases";
 
-/** What the window shows: the version, or one plain sentence saying why there is none. */
-export type LatestRelease = { readonly version: string; readonly checkedAt: number } | { readonly failure: string; readonly checkedAt: number };
+interface ReleaseAsset { readonly name: string; readonly url: string }
+interface DesktopRelease { readonly version: string; readonly assets: ReleaseAsset[] }
+type LatestRelease = (DesktopRelease | { readonly failure: string }) & { readonly checkedAt: number };
 
 export const FEED_FAILURE = {
   unreachable: "Cotal could not reach the release feed. Check this computer's internet connection, then check again.",
@@ -15,57 +10,61 @@ export const FEED_FAILURE = {
   unreadable: "Cotal could not read the release feed. Check again later.",
 } as const;
 
-const MAX_FEED_BYTES = 256 * 1024;
-/** GitHub answers the feed from github.com and redirects to its asset store. No other host is ever read. */
-export const FEED_HOSTS: readonly string[] = ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"];
-const MAX_REDIRECTS = 3;
+const MAX_RELEASE_BYTES = 256 * 1024;
+// Leave room for the bridge envelope within the native client's 64 KiB line limit.
+const MAX_ASSET_BYTES = 56 * 1024;
 
-/** The feed's version, or undefined when the body is not a feed naming a plain x.y.z version. */
-export function feedVersion(body: string): string | undefined {
-  let value: unknown;
-  try { value = JSON.parse(body); } catch { return undefined; }
-  const version = value && typeof value === "object" ? (value as { version?: unknown }).version : undefined;
-  return typeof version === "string" && /^\d+\.\d+\.\d+$/.test(version) ? version : undefined;
+function parseRelease(body: string): DesktopRelease {
+  const release = JSON.parse(body) as { tag_name?: unknown; draft?: unknown; prerelease?: unknown; assets?: unknown } | null;
+  if (!release || typeof release.tag_name !== "string" || release.tag_name.length > 65 || !/^v\d+\.\d+\.\d+$/.test(release.tag_name) ||
+      release.draft !== false || release.prerelease !== false || !Array.isArray(release.assets)) throw new Error(FEED_FAILURE.unreadable);
+  const rawAssets: ({ state?: unknown; name?: unknown; browser_download_url?: unknown } | null)[] = release.assets;
+  const assets = rawAssets.flatMap(asset => {
+    if (asset?.state !== "uploaded" || typeof asset.name !== "string" || typeof asset.browser_download_url !== "string") return [];
+    return [{ name: asset.name, url: asset.browser_download_url }];
+  });
+  if (Buffer.byteLength(JSON.stringify(assets)) > MAX_ASSET_BYTES) throw new Error(FEED_FAILURE.unreadable);
+  return { version: release.tag_name.slice(1), assets };
 }
 
-/**
- * Reads the feed. The address is fixed; GitHub answers it with redirects to its asset store, which are
- * followed by hand: at most three, each over https to a host on FEED_HOSTS, never anywhere else. The read
- * is bounded in time and size, and every failure is a sentence.
- */
-export async function readLatestRelease(fetchImpl: typeof fetch = fetch, now = () => Date.now(), timeoutMs = 15_000): Promise<LatestRelease> {
-  const signal = AbortSignal.timeout(timeoutMs);
-  let response: Response | undefined;
-  let address = DESKTOP_FEED;
+async function releaseBody(response: Response): Promise<string> {
+  if (!response.body) throw new Error(FEED_FAILURE.unreadable);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0, body = "";
   try {
-    for (let hop = 0; ; hop++) {
-      const url = new URL(address);
-      if (url.protocol !== "https:" || !FEED_HOSTS.includes(url.hostname) || url.username || url.password || url.port) return { failure: FEED_FAILURE.unreadable, checkedAt: now() };
-      response = await fetchImpl(url, { headers: { Accept: "application/json", "User-Agent": "Cotal-desktop" }, signal, redirect: "manual" });
-      if (response.status < 300 || response.status > 399) break;
-      await response.body?.cancel().catch(() => {});
-      const location = response.headers.get("location");
-      if (!location || hop >= MAX_REDIRECTS) return { failure: FEED_FAILURE.unreadable, checkedAt: now() };
-      address = new URL(location, url).href;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return body + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > MAX_RELEASE_BYTES) throw new Error(FEED_FAILURE.unreadable);
+      body += decoder.decode(value, { stream: true });
     }
-  } catch { return { failure: FEED_FAILURE.unreachable, checkedAt: now() }; }
-  if (!response.ok) { await response.body?.cancel().catch(() => {}); return { failure: FEED_FAILURE.answered, checkedAt: now() }; }
-  let body = "";
-  let bytes = 0;
+  } finally { await reader.cancel().catch(() => {}); }
+}
+
+async function readRelease(resource: string, fetchImpl: typeof fetch, timeoutMs: number): Promise<DesktopRelease> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  let response: Response;
   try {
-    if (!response.body) return { failure: FEED_FAILURE.unreadable, checkedAt: now() };
-    const decoder = new TextDecoder();
-    const reader = response.body.getReader();
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        body += decoder.decode(value, { stream: true });
-        bytes += value.byteLength;
-        if (bytes > MAX_FEED_BYTES) return { failure: FEED_FAILURE.unreadable, checkedAt: now() };
-      }
-    } finally { await reader.cancel().catch(() => {}); }
-  } catch { return { failure: FEED_FAILURE.unreachable, checkedAt: now() }; }
-  const version = feedVersion(body);
-  return version ? { version, checkedAt: now() } : { failure: FEED_FAILURE.unreadable, checkedAt: now() };
+    response = await fetchImpl(`${RELEASES}/${resource}`, { headers: { Accept: "application/vnd.github+json", "User-Agent": "Cotal-desktop" }, signal, redirect: "error" });
+  } catch { throw new Error(FEED_FAILURE.unreachable); }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(FEED_FAILURE.answered);
+  }
+  try { return parseRelease(await releaseBody(response)); }
+  catch { throw new Error(signal.aborted ? FEED_FAILURE.unreachable : FEED_FAILURE.unreadable); }
+}
+
+/** Use the public release record even when the signed updater manifest is absent. */
+export async function readLatestRelease(fetchImpl: typeof fetch = fetch, now = () => Date.now(), timeoutMs = 15_000): Promise<LatestRelease> {
+  try { return { ...await readRelease("latest", fetchImpl, timeoutMs), checkedAt: now() }; }
+  catch (error) { return { failure: (error as Error).message, checkedAt: now() }; }
+}
+
+export async function readReleaseAssets(version: string): Promise<ReleaseAsset[]> {
+  const release = await readRelease(`tags/v${version}`, fetch, 5_000);
+  if (release.version !== version) throw new Error(FEED_FAILURE.unreadable);
+  return release.assets;
 }

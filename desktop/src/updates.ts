@@ -10,6 +10,9 @@ export interface UpdateStatus {
   notify?: boolean;
 }
 
+export interface ReleaseAsset { name: string; url: string }
+export type InstallerRelease = { version?: string; assets?: ReleaseAsset[]; failure?: string; checkedAt: number };
+
 export function lastChecked(value: string | undefined, now = new Date()): string {
   if (!value || !Number.isFinite(Date.parse(value))) return "Not checked yet";
   const date = new Date(value);
@@ -50,15 +53,16 @@ export function installerName(version: string, platform: string, arch: string, l
   return undefined;
 }
 
-export function installerLink(version: string, platform: string, arch: string, assets: readonly { name: string; url: string }[], linuxPackage?: "deb" | "rpm"): { url: string; label: string; available: boolean } {
+export function installerLink(version: string, platform: string, arch: string, assets: readonly ReleaseAsset[], linuxPackage?: "deb" | "rpm"): { url: string; label: string; available: boolean } {
   const page = releaseUrl(version);
   const name = installerName(version, platform, arch, linuxPackage);
   const asset = assets.find(item => item.name === name && item.url === `${repository}/releases/download/v${version}/${name}`);
   return asset ? { url: asset.url, label: "Download update", available: true } : { url: page, label: "Open release page", available: false };
 }
 
-export function updateNotice(status: UpdateStatus | undefined, appVersion: string, dismissed?: string): string | undefined {
-  return status?.channel === "desktop" && status.notify !== false && newerVersion(status.latest, appVersion) && status.latest !== dismissed ? status.latest : undefined;
+export function updateNotice(status: UpdateStatus | undefined, appVersion: string, dismissed?: string, release?: InstallerRelease): string | undefined {
+  const version = release ? release.version : status?.channel === "desktop" ? status.latest : undefined;
+  return status?.notify !== false && newerVersion(version, appVersion) && version !== dismissed ? version : undefined;
 }
 
 export function updatePolicy(channel: UpdateStatus["channel"], platform: string, appConfigured = false): { label: string; description: string } {
@@ -68,13 +72,12 @@ export function updatePolicy(channel: UpdateStatus["channel"], platform: string,
   return { label: "Notify me about updates", description: "Automatic installation is unavailable for this installation. Install a new version yourself." };
 }
 
-/** The Linux Updates row, from the app's own feed read. The failure, when there is one, sits in the
+/** The installer Updates row, from the app's own release read. The failure, when there is one, sits in the
  *  row and replaces the last-check time, so it is next to Check now and never at the bottom of the page. */
-export function linuxUpdateRow(release: { version?: string; failure?: string; checkedAt: number } | undefined, current: string, now = new Date()): { summary: string; lastCheck: string; available?: string } {
-  if (!release) return { summary: `Version ${current}`, lastCheck: "Not checked yet" };
+export function installerUpdateRow(release: InstallerRelease, current: string, now = new Date()): { summary: string; lastCheck: string } {
   if (release.failure) return { summary: "The update check failed.", lastCheck: release.failure };
   const lastCheck = lastChecked(new Date(release.checkedAt).toISOString(), now);
-  if (release.version && newerVersion(release.version, current)) return { summary: `Version ${release.version} is available.`, lastCheck, available: release.version };
+  if (newerVersion(release.version, current)) return { summary: `Version ${release.version} is available.`, lastCheck };
   return { summary: "You are up to date.", lastCheck };
 }
 
