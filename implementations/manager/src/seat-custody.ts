@@ -145,10 +145,17 @@ export class SeatCustody {
       if (error instanceof SpawnRefused) holder.ended();
       throw error;
     }
-    this.deps.watchConnectorHolder(handle, holder);
-    if (reserved === undefined) return handle;
-    const got = handle.reference;
-    if (got?.kind === reserved.kind && got.id === reserved.id) return handle;
+    let got: RuntimeReference | undefined;
+    try {
+      this.deps.watchConnectorHolder(handle, holder);
+      if (reserved === undefined) return handle;
+      const reference = handle.reference;
+      got = reference === undefined ? undefined : { kind: reference.kind, id: reference.id };
+      if (got?.kind === reserved.kind && got.id === reserved.id) return handle;
+    } catch (error) {
+      // The runtime has already returned a handle; none of its hooks can prove a refusal now.
+      throw new Error(rejectionText(error), { cause: error });
+    }
     // A live seat now exists under a reference no durable row names, and the rollback will reap the
     // RESERVED one, which addresses nothing. `handle.stop` cannot close this: it is fire-and-forget
     // over the seat socket and swallows its own errors, so it proves nothing about the process. Reap
