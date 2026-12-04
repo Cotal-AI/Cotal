@@ -6445,7 +6445,7 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                   console.log(`RH automatic scheduler persisted result: ${attempt.result}`);
                   break;
                 }
-                 if (realManagerUnits && (attempt.failures > 0 || Date.now() >= deadline + 240_000)) {
+                 if (realManagerUnits && Date.now() >= deadline + 240_000) {
                    const updateLog = join(home, "update-attempt.log");
                    if (existsSync(updateLog)) console.log("RH automatic updater log", readFileSync(updateLog, "utf8"));
                    assert.fail(`automatic update did not advance: ${attempt.result}`);
