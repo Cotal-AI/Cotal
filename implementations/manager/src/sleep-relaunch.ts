@@ -47,7 +47,7 @@ import { removeAsleepSeatRecord, writeAsleepSeatRecord, type AsleepSeatRecord } 
 import type { TeardownTarget } from "./retirement.js";
 import { removeOwned } from "./runtime/index.js";
 
-type WakeRelaunchFailure = { ok: false; error: string; refusedWake?: { reference: RuntimeReference; error: string } } & (
+type WakeRelaunchFailure = { ok: false; error: string } & (
   | { code: "DEPENDENCY_UNAVAILABLE"; outcome: "not-executed" }
   | { code: "OPERATION_FAILED" | "OPERATION_UNKNOWN"; outcome?: never }
 );
@@ -405,9 +405,7 @@ export async function relaunchSleepingSeat(
         if (disappeared) {
           const retried = await relaunchSleepingSeat(deps, record, sessionFile, wokeAt);
           // The first launch ran, even if a fresh launch could not be attempted.
-          if (!retried.ok && retried.outcome === "not-executed") {
-            return { ...reply, refusedWake: retried.refusedWake };
-          }
+          if (!retried.ok && retried.outcome === "not-executed") return reply;
           return retried;
         }
       }
@@ -556,17 +554,18 @@ async function refuseWakeWithCustody(
   reserved: RuntimeReference | undefined,
   cause: unknown,
 ): Promise<WakeRelaunchFailure> {
+  const reply = wakeDidNotStart(seat.name, cause);
   if (reserved) {
     try {
       await manager["seatCustody"].clearRefusedWakeCustody(seat, reserved);
     } catch (error) {
       return {
-        ...wakeDidNotStart(seat.name, cause),
-        refusedWake: { reference: reserved, error: `could not clear ${seat.name}'s refused wake reservation (${wakeFailureCause(error)})` },
+        ...reply,
+        error: `${reply.error}; could not clear ${seat.name}'s refused wake reservation (${wakeFailureCause(error)})`,
       };
     }
   }
-  return wakeDidNotStart(seat.name, cause);
+  return reply;
 }
 
 async function spawnWokenProcess(

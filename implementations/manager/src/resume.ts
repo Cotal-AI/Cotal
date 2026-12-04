@@ -249,7 +249,6 @@ const seatSleep = z.strictObject({
   keptUntil: z.number().optional(),
   reason: z.string().optional(),
   keepers: z.array(keeperEntry).max(64).optional(),
-  refusedWakeCustody: z.strictObject({ kind: z.string().min(1), id: z.string().min(1) }).optional(),
 }).refine((sleep) => sleep.reopen || sleep.sessionDigest === undefined, {
   path: ["sessionDigest"], message: "requires reopen to be true",
 }).refine((sleep) => sleep.keptUntil === undefined || (sleep.wakeBy !== undefined && sleep.wakeBy <= sleep.keptUntil), {
@@ -265,8 +264,6 @@ const seatRecordV2 = seatRecordV1.extend({
   path: ["sleep"], message: "required on an asleep or waking seat and forbidden otherwise",
 }).refine((record) => record.wakeProcess === undefined || record.state === "waking", {
   path: ["wakeProcess"], message: "allowed only during wake",
-}).refine((record) => record.sleep?.refusedWakeCustody === undefined || (record.state === "asleep" && record.agent.identity.mode === "static"), {
-  path: ["sleep", "refusedWakeCustody"], message: "allowed only on a sleeping static seat",
 }).refine((record) => record.agent.identity.mode !== "static" || record.sleep?.wakeBy === record.sleep?.keptUntil, {
   path: ["sleep", "wakeBy"], message: "must equal keptUntil for a static-auth seat",
 });
