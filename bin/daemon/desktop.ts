@@ -29,7 +29,7 @@ import { withAppMutation } from "./agent-app-admission.js";
 
 export type DesktopRequest =
   | AgentRowRequest
-  | { readonly op: "update-policy"; readonly auto?: boolean }
+  | { readonly op: "update-policy"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly op: "update-settings"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly op: "update-check" }
   | { readonly op: "update-latest" }
@@ -70,19 +70,16 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   const simple = ["about", "command-line", "status", "status-watch", "install", "log", "service", "update-check", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "service-connect", "service-disconnect", "service-status"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
-  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-policy" ? ["op", "auto"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
+  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
-  if (o.op === "update-policy") {
-    if (o.auto !== undefined && typeof o.auto !== "boolean") throw new Error("invalid update preference");
-    return { op: "update-policy", ...(o.auto !== undefined ? { auto: o.auto } : {}) };
-  }
   if (o.op === "update-release") {
     if (typeof o.version !== "string" || !/^\d+\.\d+\.\d+$/.test(o.version)) throw new Error("invalid release version");
     return { op: "update-release", version: o.version };
   }
-  if (o.op === "update-settings") {
+  if (o.op === "update-settings" || o.op === "update-policy") {
     if ([o.auto, o.notify].some(value => value !== undefined && typeof value !== "boolean")) throw new Error("invalid update setting");
-    return { op: "update-settings", ...(o.auto !== undefined ? { auto: o.auto as boolean } : {}), ...(o.notify !== undefined ? { notify: o.notify as boolean } : {}) };
+    if (o.op === "update-policy" && o.auto !== undefined && o.notify !== undefined) throw new Error("update one preference at a time");
+    return { op: o.op, ...(o.auto !== undefined ? { auto: o.auto as boolean } : {}), ...(o.notify !== undefined ? { notify: o.notify as boolean } : {}) };
   }
   if (o.op === "space-recover") {
     if (!isDaemonSpaceName(o.space) || typeof o.candidate !== "string" || !/^[0-9a-f]{64}$/.test(o.candidate) || typeof o.holder !== "string" || o.holder.length > 2048) throw new Error("invalid custody recovery");
@@ -740,7 +737,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
   let omittedRelativePathEntries: readonly string[] = [];
   try {
     if (req.op === "update-policy") {
-      const settings = req.auto === undefined ? readUpdateSettings() : setUpdateSetting("auto", req.auto);
+      const settings = req.auto !== undefined ? setUpdateSetting("auto", req.auto) : req.notify !== undefined ? setUpdateSetting("notify", req.notify) : readUpdateSettings();
       emit({ v: 1, event: "result", ok: true, result: settings });
       return;
     }

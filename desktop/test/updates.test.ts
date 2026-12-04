@@ -34,7 +34,10 @@ test("each platform explains the control that can actually work", () => {
   }
   assert.equal(updatePolicy("npm", "linux").label, "Install updates automatically");
   for (const platform of ["darwin", "win32"]) assert.equal(updatePolicy("npm", platform).label, "Notify me about updates");
-  for (const automatic of [true, false]) assert.equal(updateNotice({ ...status, automatic }, "0.160.5"), status.latest);
+  for (const automatic of [true, false]) {
+    const observed = { ...status, automatic };
+    assert.equal(updateNotice(observed, "0.160.5"), status.latest);
+  }
 });
 test("installer links require an observed matching release asset", () => {
   for (const [platform, arch, name, linuxPackage] of [["darwin", "arm64", "Cotal_0.161.0_aarch64.dmg"], ["darwin", "x64", "Cotal_0.161.0_x64.dmg"], ["win32", "x64", "Cotal_0.161.0_x64-setup.exe"], ["linux", "x64", "Cotal_0.161.0_amd64.deb", "deb"], ["linux", "x64", "Cotal-0.161.0-1.x86_64.rpm", "rpm"]] as const) {
