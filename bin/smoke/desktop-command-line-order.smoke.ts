@@ -33,7 +33,7 @@ const bundledNode = windows ? join(app, "node.exe") : join(app, "Contents", "Mac
 const appCommand = join(resources, "bin", windows ? "cotal.cmd" : "cotal");
 const prefix = windows ? join(work, "npm") : join(home, ".local", "share", "cotal");
 const cliEntry = windows ? join(prefix, "node_modules", "cotal-ai", "dist", "cotal.js") : join(prefix, "lib", "node_modules", "cotal-ai", "dist", "cotal.js");
-const launcher = windows ? join(prefix, "cotal.ps1") : join(home, ".local", "bin", "cotal");
+const launcher = windows ? join(prefix, "cotal.ps1") : order === "app-first" ? join(work, "installer bin", "cotal") : join(home, ".local", "bin", "cotal");
 const shell = userInfo().shell ?? "/bin/zsh";
 const cleanEnv = { ...process.env };
 for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
@@ -45,6 +45,8 @@ const ps = (script: string) => run(join(process.env.SystemRoot!, "System32", "Wi
 ]);
 const psQuote = (value: string) => `'${value.replaceAll("'", "''")}'`;
 const freshPath = "$env:Path = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User')) | Where-Object { $_ }) -join ';'";
+const minimalPath = "/usr/bin:/bin:/usr/sbin:/sbin";
+let appVersion: string;
 
 if (windows) {
   // npm expects its prefix to be on PATH before a global install; put it there in both orders.
@@ -72,8 +74,8 @@ async function installApp(): Promise<void> {
     } finally { desktop.kill(); } // Only the app process launched above; no service is installed.
   }
   assert.ok(existsSync(join(runtime, "desktop-runtime.json")), "installed app runtime marker");
-  const version = run(bundledNode, [entry, "--version"]);
-  assert.match(version, /^cotal-ai \d+\./);
+  appVersion = run(bundledNode, [entry, "--version"]).split(/\r?\n/, 1)[0]!;
+  assert.match(appVersion, /^cotal-ai \d+\./);
   // Replay the same stdin request as the app's sidecar bridge, with the current user PATH on Windows.
   const updatedPath = windows ? ps(`${freshPath}; [Console]::Write($env:Path)`) : undefined;
   const reply = execFileSync(bundledNode, [entry, "daemon", "desktop"], {
@@ -99,7 +101,12 @@ function installTerminal(): void {
     }
   } else {
     // Go through main(), including desktop detection, package staging, launcher and PATH setup.
-    const result = run("/bin/sh", [join(repo, "install.sh"), "--no-setup"]);
+    const args = [join(repo, "install.sh"), "--no-setup"];
+    if (order === "app-first") {
+      env.COTAL_BIN_DIR = dirname(launcher);
+      args.push("--yes", "--no-modify-path", "--version", appVersion.replace(/^cotal-ai /, ""));
+    }
+    const result = run("/bin/sh", args);
     console.log(result);
   }
 }
@@ -119,7 +126,7 @@ function terminalCommand(): string {
     } else {
       // Start without the driver's PATH: the app and shell installer must supply theirs on login.
       const result = spawnSync(shell, ["-lic", "command -v cotal && cotal --version"], {
-        cwd, env: { ...env, PATH: "/usr/bin:/bin:/usr/sbin:/sbin" }, encoding: "utf8", timeout: 120_000,
+        cwd, env: { ...env, PATH: minimalPath }, encoding: "utf8", timeout: 120_000,
       });
       assert.equal(result.status, 0, `fresh shell: ${result.stdout}\n${result.stderr}\n${result.error ?? ""}`);
       output = result.stdout.trim();
@@ -130,6 +137,18 @@ function terminalCommand(): string {
   const launched = readFileSync(trace, "utf8").split(/\r?\n/)[0];
   assert.ok(launched, "recorded the entry executed by cotal");
   return realpathSync(launched);
+}
+
+function assertAppLauncher(): void {
+  writeFileSync(trace, "");
+  const result = spawnSync(launcher, ["--version"], {
+    cwd, env: { ...env, PATH: minimalPath, NODE_OPTIONS: `--require "${preload}"` }, encoding: "utf8", timeout: 120_000,
+  });
+  assert.equal(result.status, 0, `${launcher}: ${result.stdout}\n${result.stderr}\n${result.error ?? ""}`);
+  assert.equal(result.stdout.split(/\r?\n/, 1)[0], appVersion);
+  const launched = readFileSync(trace, "utf8").split(/\r?\n/)[0];
+  assert.ok(launched, `recorded the entry executed by ${launcher}`);
+  assert.equal(realpathSync(launched), realpathSync(entry));
 }
 
 const editedLine = windows ? "\r\n# local edit\r\n" : "\n# local edit\n";
@@ -157,4 +176,5 @@ if (edited) {
   if (!preserved) failures.push(`edited launcher was lost: ${relative(home, launcher)}`);
 }
 assert.deepEqual(failures, [], `${process.platform} ${order}: ${failures.join("; ")}`);
+if (!windows) assertAppLauncher();
 console.log(`${process.platform} ${order}: terminal and app use the bundled runtime`);
