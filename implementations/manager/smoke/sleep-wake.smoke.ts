@@ -71,6 +71,7 @@ import {
   staticSlotKey,
   type AgentHandle,
   type Connector,
+  type LifecycleStateTransport,
   type Presence,
   type StaticManagedSlotRow,
 } from "@cotal-ai/core";
@@ -413,10 +414,11 @@ async function checkFailedCustodyClear(manager: Manager, peer: CotalEndpoint, wo
     const slot = await manager["readStaticReconcileSlot"](name);
     const recorded = readSeatRecord(workspace, space, name);
     const renewed = await until(() => (roster()?.ts ?? 0) > before.ts, 5_000);
+    const error = result.reply.error ?? "";
     check(`Cell 27 (${action}): failed custody clear reports proved no-start and restores asleep presence`,
       !result.reply.ok && result.reply.code === "DEPENDENCY_UNAVAILABLE" && result.reply.outcome === "not-executed" &&
-      result.reply.error.includes(`${name}'s wake did not start;`) &&
-      result.reply.error.includes(`could not clear ${name}'s refused wake reservation`) && !/[\r\n]/.test(result.reply.error) &&
+      error.includes(`${name}'s wake did not start;`) &&
+      error.includes(`could not clear ${name}'s refused wake reservation`) && !/[\r\n]/.test(error) &&
       result.clearAttempts === 2 && result.placement === (action === "before-placement" ? "asleep" : "waking") &&
       result.reachedSource && !result.launched && starts === 1 && !existsSync(join(root, references[1]!.id)) &&
       recorded?.state === "asleep" && renewed && slot?.runtime?.id === references[1]?.id,
@@ -454,10 +456,11 @@ async function checkFailedCustodyClear(manager: Manager, peer: CotalEndpoint, wo
 
 async function refuseWithSlotFault(manager: Manager, workspace: string, space: string, holders: string, name: string, action: string, artifacts: string[]) {
   const executor = manager["withLifecycleExecutor"];
+  const execute = executor.bind(manager);
   const slotKey = staticSlotKey(DEV_OWNER, name);
   let clearAttempts = 0;
   let placement: string | undefined;
-  manager["withLifecycleExecutor"] = (pin, fn) => executor.call(manager, pin, async (transport) => {
+  manager["withLifecycleExecutor"] = <T>(pin: Parameters<typeof executor>[0], fn: (transport: LifecycleStateTransport) => Promise<T>) => execute(pin, async (transport) => {
     if (pin.alias !== name) return fn(transport);
     if (action === "phase" && placement !== undefined) clearAttempts++;
     return fn({ ...transport, updateRecord: async (key, value, revision) => {
@@ -482,7 +485,7 @@ async function refuseWithSlotFault(manager: Manager, workspace: string, space: s
       clearAttempts++;
       return transport.getRecord(key);
     } });
-  }) as typeof executor;
+  });
   try {
     const refusal = await refuseWake(manager, workspace, holders, {
       cell: "27", name, cause: "an interrupted update needs restoration; run `cotal update --self`",
@@ -493,7 +496,7 @@ async function refuseWithSlotFault(manager: Manager, workspace: string, space: s
     if (action === "phase" && placement) {
       const slot = await manager["readStaticReconcileSlot"](name);
       assert.equal(slot?.phase, "terminalizing");
-      await executor.call(manager, { alias: name, owner: DEV_OWNER, actor: slot!.actor, lifecycleUid: slot!.lifecycleUid }, async (transport) => {
+      await execute({ alias: name, owner: DEV_OWNER, actor: slot!.actor, lifecycleUid: slot!.lifecycleUid }, async (transport) => {
         const entry = await transport.getRecord(slotKey);
         await transport.updateRecord(slotKey, { ...slot, phase: "active" }, entry!.revision);
       });
