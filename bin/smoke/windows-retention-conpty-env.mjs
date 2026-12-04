@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 
-assert.equal(process.platform, "win32");
+const connectorCore = new URL("../../implementations/manager/node_modules/@cotal-ai/connector-core/", import.meta.url);
+const manifest = JSON.parse(readFileSync(new URL("package.json", connectorCore), "utf8"));
+const { launchEnv } = await import(new URL(manifest.exports["."].import, connectorCore));
+assert.equal(typeof launchEnv, "function");
+if (process.platform !== "win32") {
+  console.log(`Loaded connector-core launchEnv on Node ${process.version}; ConPTY requires Windows`);
+  process.exit(0);
+}
 const require = createRequire(new URL("../../implementations/manager/package.json", import.meta.url));
 const { spawn } = require("@lydell/node-pty");
-const { launchEnv } = await import(pathToFileURL(require.resolve("@cotal-ai/connector-core")));
 const fixture = { PATH: process.env.PATH, HOME: process.env.HOME, COPY_REPORT: join(process.env.TEMP, "conpty-env-report") };
 
 async function observe(label, env) {
