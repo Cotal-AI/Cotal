@@ -1,5 +1,26 @@
 # cotal-ai
 
+## 0.193.1
+
+### Patch Changes
+
+- 5076c22: On Linux and macOS, the desktop app's Repair and its connector setup after an app update are no longer refused while agents or a Manager run. They write the connectors beside the copy running agents use, as an installed CLI does, and running agents keep their copy until they restart.
+- 7ae18d0: Restore the Linux background service record and its connection without stopping running agents when the daemon home is lost.
+- Updated dependencies [5076c22]
+- Updated dependencies [5c52ec8]
+- Updated dependencies [3b45b0d]
+  - @cotal-ai/workspace@0.193.1
+  - @cotal-ai/cli@0.193.1
+  - @cotal-ai/auth@0.193.1
+  - @cotal-ai/delivery@0.193.1
+  - @cotal-ai/manager@0.193.1
+  - @cotal-ai/runtime@0.193.1
+  - @cotal-ai/connector-core@0.193.1
+  - @cotal-ai/registry@0.193.1
+  - @cotal-ai/core@0.193.1
+  - @cotal-ai/owner-session@0.193.1
+  - @cotal-ai/seat@0.193.1
+
 ## 0.193.0
 
 ### Minor Changes

@@ -1,5 +1,13 @@
 # @cotal-ai/workspace
 
+## 0.193.1
+
+### Patch Changes
+
+- 5076c22: On Linux and macOS, the desktop app's Repair and its connector setup after an app update are no longer refused while agents or a Manager run. They write the connectors beside the copy running agents use, as an installed CLI does, and running agents keep their copy until they restart.
+- @cotal-ai/core@0.193.1
+  - @cotal-ai/owner-session@0.193.1
+
 ## 0.193.0
 
 ### Minor Changes

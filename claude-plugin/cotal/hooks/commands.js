@@ -261,14 +261,19 @@ async function listen($) {
   }
 }
 
-// native-wake.js holds this plugin's unmatched hook on each event it shares with this file, and a
-// plugin may hook an event once per matcher. Commands serve interactive sessions, which every seat
-// is; `turnId: /./` matches every turn.
+// A personal SDK conversation can bind after startup or explicitly reconnect. Both
+// paths use the same reader as an interactive start; never replace a running reader.
+let listening = false;
+export function startCommandReader($) {
+  if (listening) return;
+  listening = true;
+  void listen($).catch(() => {}).finally(() => { listening = false; });
+}
+
 export function register(on) {
   on('session.start', { isInteractive: true }, async ($, e, next) => {
     const started = await next(e);
-    // A reader that cannot start or stops leaves no reader, which the seat server reports as the cause.
-    listen($).catch(() => {});
+    startCommandReader($);
     return started;
   });
   on('command.describe', async ($, e, next) => {
