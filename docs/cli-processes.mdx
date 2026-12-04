@@ -643,8 +643,10 @@ account's spaces (refusing with `AGENTS_RUNNING` unless `stopAgents` is true), d
 the account's spaces on this computer while still signed in (stopping before session revocation if
 a disconnect cannot finish), and then runs the same session revocation and cached sign-in cleanup as
 `cotal logout` in the daemon's login directory (`local: true` skips provider revocation and remote
-Manager deregistration). Over the desktop bridge, `logout` also disconnects this computer's spaces
-and clears login in-process when the background service is stopped, without starting the service or
+Manager deregistration). If a newer login was kept (`localLoginCleared: false`), the daemon keeps
+the saved account space records and does not mark the provider as signed out. Over the desktop
+bridge, `logout` also disconnects this computer's spaces and clears login in-process when the
+background service is stopped, without starting the service or
 clearing its stopped marker. On Linux and macOS, when local permissions prevent reading sign-in or
 space state, `fixPermissions: true` restores only the current user's own access bits on that single
 unreadable entry inside `COTAL_HOME` without following symlinks before signing out once (or leaves
