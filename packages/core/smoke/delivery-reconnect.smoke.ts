@@ -609,15 +609,15 @@ async function checkOffOnlyDeliveryCredential() {
       warnings[0]?.includes(`plugin channel fan-out refused in space ${space}; chat delivery continues:`) && /permission/i.test(warnings[0]), warnings);
     check("the refused EXT bind backs off across repeated broker denials", attempts.length >= 3 &&
       attempts[1]! - attempts[0]! >= 200 && attempts[2]! - attempts[1]! >= 450, attempts);
-    const absent = await jsm.consumers.info(pluginChannelStream(space), PLUGIN_FANOUT_DURABLE)
-      .then(() => false, (error) => isConsumerNotFound(error));
-    check("an off-only delivery credential leaves no EXT consumer", absent);
+    const stream = pluginChannelStream(space);
+    check("an off-only delivery credential leaves no EXT consumer", (await jsm.streams.info(stream)).state.consumer_count === 0);
     await daemon.releaseDeliveryLease(0, ready);
     await daemon.stop();
-    await fixture.startDelivery();
-    const consumers = await jsm.consumers.list(pluginChannelStream(space)).next();
+    const permitted = await fixture.startDelivery();
+    const { jsm: deliveryJsm } = (permitted as unknown as { conn: ConnectionState }).conn;
     check("a later permitted bind leaves exactly one canonical EXT fan-out consumer",
-      consumers.length === 1 && consumers[0]?.name === PLUGIN_FANOUT_DURABLE);
+      (await jsm.streams.info(stream)).state.consumer_count === 1 &&
+      (await deliveryJsm!.consumers.info(stream, PLUGIN_FANOUT_DURABLE)).name === PLUGIN_FANOUT_DURABLE);
   } finally { await fixture.close(); }
 }
 
