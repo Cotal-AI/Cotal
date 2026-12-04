@@ -64,7 +64,7 @@ export const linuxDaemonWorkerHost: DaemonWorkerHost = {
   async launch(unit, ownerUnit, launch) {
     if (!/^cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service$/.test(unit) || !/^[A-Za-z0-9_.@-]+\.service$/.test(ownerUnit)) throw new Error("Invalid daemon worker unit identity");
     await launchUserUnit(unit, launch, [`BindsTo=${ownerUnit}`, "Restart=on-failure", "RestartSec=1s"], "Could not launch the daemon worker with the systemd user manager",
-      ["npm_config_prefix", "npm_config_registry", "npm_config_cache", "npm_config_userconfig", "npm_config_globalconfig"]);
+      ["DBUS_SESSION_BUS_ADDRESS", "npm_config_prefix", "npm_config_registry", "npm_config_cache", "npm_config_userconfig", "npm_config_globalconfig"]);
   },
   async verify(unit, id) {
     if (await nativeInvocation(unit, id, "daemon worker") !== id.invocation) throw new Error("The daemon worker invocation changed before authentication");

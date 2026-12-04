@@ -9,6 +9,12 @@ import { daemonManagerIntentFile } from "./manager.js";
 import { foreignDaemonUpdateReport } from "./guidance.js";
 import type { HostedManager } from "./protocol.js";
 
+export const legacyMachineConnectionNotice = "machine daemon: registration was kept; connections were re-established once";
+
+export function legacyMachineConnectionVersion(version: string): boolean {
+  return process.platform === "linux" && (version === "0.192.0" || version === "0.193.1");
+}
+
 /** Test hooks: the installed-service check, the daemon query and the wait bound. */
 interface GenerationWaitProbe {
   readonly installed?: () => boolean;
@@ -87,7 +93,6 @@ export async function waitForInstalledDaemonGeneration(version: string, probe: G
     }
   }
   const query = probe.query ?? queryDaemon;
-  let legacyOwner: number | undefined;
   const bound = probe.timeoutMs ?? 120_000;
   const waitLine = `machine daemon: waiting up to ${Math.round(bound / 1000)}s for Cotal ${version} and its hosted Managers before the continuity check`;
   if (!probe.quiet) console.log(waitLine);
@@ -110,7 +115,6 @@ export async function waitForInstalledDaemonGeneration(version: string, probe: G
       // restarting. Its reason is kept for the deadline, and the wait goes on.
       if (!reply.ok) waiting = `the daemon could not answer status: ${reply.error.code} ${reply.error.message}`;
       else if (reply.result.version !== version) {
-        if (process.platform === "linux" && ["0.192.0", "0.193.1"].includes(reply.result.version)) legacyOwner = reply.result.pid;
         const generation = reply.result.generation;
         if (generation?.installed === version && generation.waiting.startsWith("activation failed: ")) {
           throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `daemon worker ${version} ${generation.waiting}; Cotal ${reply.result.version} is still serving`);
@@ -138,13 +142,7 @@ export async function waitForInstalledDaemonGeneration(version: string, probe: G
         const canProbe = parentConfirmsBroker || Date.now() >= nextBrokerProbe;
         const settled = await Promise.all(hosted.map(manager => managerContinuitySettled(manager, canProbe ? deadline : 0, parentConfirmsBroker)));
         const pending = hosted.filter((_, index) => !settled[index]);
-        if (!pending.length) {
-          if (probe.reportConnection !== false) {
-            if (legacyOwner !== undefined && legacyOwner !== reply.result.pid) console.log("machine daemon: registration was kept; connections were re-established once");
-            reportDisconnectedManagers(hosted);
-          }
-          return;
-        }
+        if (!pending.length) { if (probe.reportConnection !== false) reportDisconnectedManagers(hosted); return; }
         if (canProbe && pending.some(needsBrokerConfirmation)) nextBrokerProbe = Date.now() + BROKER_PROBE_MS;
         waiting = pending.map(manager => `hosted Manager ${manager.space}: ${manager.state}${manager.reason ? ` (${manager.reason})` : ""}`).join("; ");
       }

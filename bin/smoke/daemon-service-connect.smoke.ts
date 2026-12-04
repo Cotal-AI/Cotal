@@ -6436,7 +6436,12 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                   console.log(`RH automatic scheduler persisted result: ${attempt.result}`);
                   break;
                 }
-                assert.ok(Date.now() < deadline || realManagerUnits && Date.now() < deadline + 240_000, `automatic update did not advance: ${attempt.result}`);
+                 if (realManagerUnits && (attempt.failures > 0 || Date.now() >= deadline + 240_000)) {
+                   const updateLog = join(home, "update-attempt.log");
+                   if (existsSync(updateLog)) console.log("RH automatic updater log", readFileSync(updateLog, "utf8"));
+                   assert.fail(`automatic update did not advance: ${attempt.result}`);
+                 }
+                 assert.ok(realManagerUnits || Date.now() < deadline, `automatic update did not advance: ${attempt.result}`);
                 await sleep(250);
               }
               if (!realManagerUnits) {
