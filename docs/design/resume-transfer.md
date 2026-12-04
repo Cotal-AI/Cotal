@@ -235,8 +235,9 @@ It is removed only whole, and only by the target manager:
 
 - For a live or malformed meta record, the manager writes a stock-format delete marker with the
   sequence it inspected as the publish expectation. If another record replaced it, that removal
-  stops. The manager purges only through the chunk heads it read before publishing the marker.
-  When the record is already a delete marker, or there is none, the manager only purges.
+  stops. Otherwise the manager purges each affected chunk subject whole, including chunks that
+  arrived before the purge. A chain either starts at its first chunk or is empty. When the record
+  is already a delete marker, or there is none, the manager only purges.
 - A malformed meta record is logged as invalid during removal. Its fields do not select any subject
   to purge; only the chunk subject derived from the transcript digest is used. A receive for that
   digest can then ask for a new upload, and other transfers and manager startup can proceed.

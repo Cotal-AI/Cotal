@@ -6,10 +6,13 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { ensureTransferStore, fetchTransfer, isReachable, objectStoreStream, transferChunkSubject, transferMetaSubject, writeTransfer } from "@cotal-ai/core";
+import {
+  CHUNK_HEADER, OFFSET_HEADER, ensureTransferStore, fetchTransfer, isCasLoss, isReachable, objectStoreStream,
+  removeTransfer, transferChunkSubject, transferMetaSubject, writeTransfer,
+} from "@cotal-ai/core";
 import { awaitBrokerReady, countedAssert, emitSentinel, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
-import { connect } from "@nats-io/transport-node";
+import { connect, headers, type NatsConnection } from "@nats-io/transport-node";
 import { TranscriptReceiver } from "../src/transcript-receive.js";
 
 const counted = countedAssert(nodeAssert);
@@ -26,7 +29,7 @@ function transcript(text: string) {
   return { bytes, input: { sha256, size: bytes.length, source: "smoke-session", sourceHost: "smoke-host" } };
 }
 
-async function exercise(nc: Awaited<ReturnType<typeof connect>>): Promise<void> {
+async function exercise(nc: NatsConnection): Promise<void> {
   const space = "transfer-smoke";
   const instanceId = "receiver";
   const logs: string[] = [];
@@ -88,11 +91,53 @@ async function exercise(nc: Awaited<ReturnType<typeof connect>>): Promise<void> 
   } finally { receiver.stop(); }
 }
 
+async function exerciseConcurrentAppend(nc: NatsConnection): Promise<void> {
+  const { bytes, input: { sha256 } } = transcript("abcdef");
+  const bucket = await ensureTransferStore(nc, "transfer-smoke", "concurrent-append");
+  const stream = objectStoreStream(bucket);
+  const chunkSubject = transferChunkSubject(bucket, sha256);
+  const metaSubject = transferMetaSubject(bucket, sha256);
+  const js = jetstream(nc);
+  const jsm = await jetstreamManager(nc);
+  const append = (index: number, previous: number) => {
+    const h = headers();
+    h.set(OFFSET_HEADER, String(index + 1));
+    h.set(CHUNK_HEADER, String(index + 1));
+    h.set("Nats-Expected-Last-Subject-Sequence", String(previous));
+    return js.publish(chunkSubject, bytes.subarray(index, index + 1), { headers: h });
+  };
+  const first = await append(0, 0);
+  await js.publish(metaSubject, "not json");
+
+  // Let the in-flight writer append just before the manager publishes the delete marker.
+  const request = nc.request.bind(nc);
+  let appendedSeq: number | undefined;
+  nc.request = async (subject, payload, opts) => {
+    if (subject === metaSubject && appendedSeq === undefined) appendedSeq = (await append(1, first.seq)).seq;
+    return request(subject, payload, opts);
+  };
+  try { await removeTransfer(nc, bucket, sha256); }
+  finally { nc.request = request; }
+
+  assert.ok(appendedSeq !== undefined, "the broker acknowledged the concurrent append before the marker");
+  assert.equal(await jsm.streams.getMessage(stream, { last_by_subj: chunkSubject }), null, "removal leaves no headless chain");
+  await assert.rejects(append(2, appendedSeq), isCasLoss, "the in-flight writer cannot extend the removed chain");
+  const retry = await writeTransfer(nc, bucket, bytes);
+  assert.equal(retry.state, "committed");
+  assert.equal(retry.sent, bytes.length, "the next writer starts from byte zero");
+  const fetched = await fetchTransfer(nc, bucket, sha256);
+  assert.ok(fetched.state === "fetched");
+  assert.deepEqual(Buffer.from(fetched.bytes), bytes);
+}
+
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
   assert.equal(broker.exitCode, null, "the owned broker must hold the listener");
   const nc = await connect({ servers, reconnect: false });
-  try { await exercise(nc); }
+  try {
+    await exercise(nc);
+    await exerciseConcurrentAppend(nc);
+  }
   finally { await nc.close(); }
 } finally {
   await killAndAwaitExit(broker);

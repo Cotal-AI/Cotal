@@ -294,27 +294,24 @@ export async function removeTransfer(nc: NatsConnection, bucket: string, hex: st
   const jsm = await jetstreamManager(nc);
   const meta = await readMetaHead(jsm, bucket, hex, "stream");
   if (meta.invalid !== undefined) onInvalid?.(meta.invalid);
-  const stream = objectStoreStream(bucket);
-  const metaSubject = transferMetaSubject(bucket, hex);
-  const subjects = new Set([transferChunkSubject(bucket, hex)]);
-  if (meta.nuid !== undefined) subjects.add(`$O.${bucket}.C.${meta.nuid}`);
-
-  // Capture the chunk boundary before making the delete marker visible to a new writer.
-  const chunkHeads = await Promise.all([...subjects].map((subject) => lastOnSubject(jsm, stream, subject, "stream")));
   if (meta.live || meta.invalid !== undefined) {
     const marker = {
       name: `sha256:${hex}`, bucket, nuid: meta.nuid ?? hex, deleted: true,
       size: 0, chunks: 0, digest: "", mtime: new Date().toISOString(),
     };
     try {
-      await jetstream(nc).publish(metaSubject, JSON.stringify(marker), { headers: metaRollupHeaders(meta.seq) });
+      await jetstream(nc).publish(transferMetaSubject(bucket, hex), JSON.stringify(marker), { headers: metaRollupHeaders(meta.seq) });
     } catch (error) {
       if (!isCasLoss(error)) throw error;
       return;
     }
   }
-  for (const last of chunkHeads)
-    if (last !== null) await jsm.streams.purge(stream, { filter: last.subject, seq: last.seq + 1 });
+  const stream = objectStoreStream(bucket);
+  const subjects = new Set([transferChunkSubject(bucket, hex)]);
+  if (meta.nuid !== undefined) subjects.add(`$O.${bucket}.C.${meta.nuid}`);
+  // A sequence cutoff can leave a concurrent append without the start of its chain.
+  for (const subject of subjects)
+    if ((await subjectCount(jsm, stream, subject)) > 0) await jsm.streams.purge(stream, { filter: subject });
 }
 
 /** One transfer the sweep found: its digest and when its last message was written. */
