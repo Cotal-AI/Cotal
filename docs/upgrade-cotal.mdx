@@ -47,7 +47,7 @@ Choose Repair in Background service to set up the app's connectors and start the
 
 After bare npm replacement, read commands use the validated previous retained connector inventory until reconciliation selects the running release's own set. Version reports pending reconciliation, and stale installed runtimes keep their version-skew remedy. These reads do not copy a set, publish selection records or recover a pending promotion in the previous set. Reconciliation still creates a separate current-release copy before changing connectors.
 
-`cotal ext list` and `cotal status` label rows from a previous release or the shared legacy inventory. Commands that load extensions use the current connector set after normal startup reconciliation. If reconciliation cannot provide that set or a retained copy cannot be kept for the life of the process, loading stops and reports the cause.
+`cotal ext list` and `cotal status` label rows from a previous release or the shared legacy inventory. On macOS and Linux, commands that load retained extensions require the current connector set after normal startup reconciliation. Windows can still pin the previous set and apply its compatibility checks. If a retained copy cannot be kept for the life of the process, loading stops and reports the cause.
 
 When startup reconciliation loads an extension that also supplies the requested command, Cotal uses that command's argument definitions on the same invocation.
 

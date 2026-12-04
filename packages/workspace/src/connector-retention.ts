@@ -786,15 +786,28 @@ export function pinConnectorConfig(): string {
   try {
     if (currentConfig(id) === undefined) {
       const fallback = selectedConnectorConfig();
-      if (!extensionStageConfig() && fallback !== join(id.path, "cotal") && fallback !== updateSnapshot(id)) {
+      if (process.platform === "win32" && /^cotal(?:-[a-f0-9]{16})?$/.test(basename(fallback))) {
+        const previous = previousConfig(id);
+        if (previous === fallback || (dirname(fallback) === id.path && existsSync(fallback))) {
+          const holderSet = dirname(fallback);
+          return withSetPin({ path: holderSet }, () => {
+            if (selectedConnectorConfig() !== fallback) throw new Error("connector selection changed before it could be pinned");
+            pinTo(id, fallback, true, holderSet);
+            return fallback;
+          });
+        }
+      }
+      if (process.platform !== "win32" && !extensionStageConfig() && fallback !== join(id.path, "cotal") && fallback !== updateSnapshot(id)) {
         const origin = connectorInventoryOrigin();
         const source = origin?.version ? `the connector set from ${origin.version}` : "the legacy shared connector inventory";
         throw new Error(`No current connector set for ${id.version}; ${source} is available for inspection only. Run \`cotal ext seed --repair\` to reconcile this installation.`);
       }
+      if (process.platform === "win32") return fallback;
       if (fallback !== join(id.path, "cotal") || !existsSync(fallback)) return fallback;
     }
     return withSetPin(id, () => {
       const current = currentConfig(id);
+      if (process.platform === "win32" && current === undefined) return selectedConnectorConfig();
       const canonical = join(id.path, "cotal");
       const root = current ?? (selectedConnectorConfig() === canonical && existsSync(canonical) ? selectedRoot(canonical, id.path, selectionDiffers) : undefined);
       if (root === undefined) throw new Error(`The connector selection at ${id.path} disappeared before it could be pinned. Run \`cotal ext seed --repair\` to reconcile this installation.`);
