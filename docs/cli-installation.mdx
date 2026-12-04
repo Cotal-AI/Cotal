@@ -1123,14 +1123,16 @@ the seed keeps stdout to itself:
 | `--force` | Re-seed the built-ins even when the version stamp is current. Refuses to downgrade a newer shared store. |
 
 On Linux and macOS, an installed CLI's `cotal ext seed` (with or without a flag), `cotal ext add`
-and `cotal ext remove` work on a copy beside the current connectors. They switch new launches to
-it only when the change is complete.
+and `cotal ext remove` work on a copy beside the current connectors, and so does the desktop app's
+bundled runtime, including its Repair and the connector setup after an app update. They switch new
+launches to it only when the change is complete. None of them is refused because agents or a Manager
+run, including a Manager still running the version from before an app update.
 Agents that are already running keep the copy they started with until they exit. A change that
 fails leaves the current connectors selected and removes its copy. Cotal removes an earlier copy
 once no running process uses it. It keeps every copy while it cannot read which copy a running
 process uses. It removes only copies that a connector change made or replaced, so a copy that an
-unreadable selection record named stays. This doesn't apply on Windows, in a source checkout or in the desktop app, which
-still change their single copy in place.
+unreadable selection record named stays. This doesn't apply on Windows or in a source checkout,
+which still change their single copy in place.
 
 After a successful seed, Cotal can remove older connector sets from this installation when it
 can verify that nothing running or recovering needs them. This also applies after an upgrade
@@ -1141,7 +1143,7 @@ environment, working directories, open files and file mappings. If it cannot fin
 or cannot inspect a process that could use the private connector store, it keeps the older sets.
 This includes a Cotal process running under another account. On macOS, Cotal keeps
 older sets because it cannot make those checks. This cleanup does not run on Windows or in the
-desktop app. Cotal does not stop any process or remove sets from separate installations.
+desktop app on Windows. Cotal does not stop any process or remove sets from separate installations.
 `cotal ext seed` and `cotal status` explain why older sets stay, with the disk size when it can
 be measured within a short scan. `cotal update` protects the previous set while rollback is
 possible. After committing the new version and removing the recovery snapshot, it checks for
