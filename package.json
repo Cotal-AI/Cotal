@@ -1152,7 +1152,7 @@
     "smoke:join-external:live": "tsx implementations/cli/smoke/join-external-broker-live.smoke.ts",
     "smoke:join-durable-dedup:live": "tsx implementations/cli/smoke/join-durable-dedup-live.smoke.ts",
     "smoke:join-session-lost:live": "tsx implementations/cli/smoke/join-session-lost-live.smoke.ts",
-    "smoke:app-identity:live": "tsx implementations/cli/smoke/app-identity-live.smoke.ts",
+    "smoke:app-identity:live": "tsx implementations/cli/smoke/app-identity-live.smoke.ts && tsx implementations/cli/smoke/app-identity-catalog.smoke.ts",
     "smoke:conversation-selection-live": "tsx implementations/cli/smoke/conversation-selection-live.smoke.ts",
     "smoke:connect-space:live": "tsx implementations/auth/smoke/connect-space.smoke.ts",
     "smoke:conversation-approval-live": "tsx implementations/cli/smoke/conversation-approval-live.smoke.ts",
