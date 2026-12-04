@@ -4,4 +4,4 @@
 "cotal-ai": patch
 ---
 
-Windows npm updates can use a protected config folder on a service-owned drive and restore the previous version if connector reconciliation refuses. The retention check still rejects paths another ordinary account can write or replace, and the updater avoids loading the installed seat DLL when no background service needs it.
+Windows npm updates can restore the previous version when connector reconciliation refuses. The updater avoids loading the installed seat DLL when no background service needs it. Connector retention still requires a private config folder, and the shared Windows path check rejects Network Service-owned drive roots for both retention and CLI extension staging.
