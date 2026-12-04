@@ -1,5 +1,5 @@
-import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { executionInventory, executionSha256, protectedExecutionEntry } from "../cotal.js";
@@ -7,16 +7,30 @@ import { protectExecutionCopy } from "../execution-copy-modes.js";
 import { checkDir, ensureDir } from "./endpoint.js";
 import { retainedManagerNode } from "./manager-runtime-node.js";
 
+function nodeRuntimeSource(installedCli: boolean): string {
+  const node = process.execPath;
+  const store = basename(dirname(dirname(node)));
+  if (process.platform !== "linux" || !installedCli || store === "daemon-runtimes" || store === "app-manager-runtimes") {
+    protectedExecutionEntry(node);
+    return node;
+  }
+  // Linux prevents writes to the running executable. Use that inode so replacing a
+  // package manager's directory entry cannot change the bytes we retain.
+  const running = "/proc/self/exe";
+  if (!statSync(running).isFile()) throw new Error(`unprotected execution entry: ${node}`);
+  return running;
+}
+
 /** Verify and retain the runtime off the serving thread. A Manager's lazy imports and the
  * bearer commands it gives seats must keep working even if the installed app disappears. */
-function retainAppRuntime(home: string, source: string, storeName = "app-manager-runtimes"): string {
+function retainAppRuntime(home: string, source: string, storeName = "app-manager-runtimes", installedCli = false): string {
   const inventory = (root: string, installedSource = false) => {
     if (!lstatSync(root).isDirectory()) throw new Error("the Cotal app runtime is not a real directory");
     return JSON.stringify(executionInventory(root, installedSource));
   };
   const expected = inventory(source, true);
-  protectedExecutionEntry(process.execPath);
-  const nodeHash = executionSha256(readFileSync(process.execPath));
+  const nodeSource = nodeRuntimeSource(installedCli);
+  const nodeHash = executionSha256(readFileSync(nodeSource));
   const store = join(home, "daemon", process.platform === "win32" ? "mr" : storeName);
   checkDir(dirname(store));
   if (process.platform === "win32") {
@@ -40,7 +54,7 @@ function retainAppRuntime(home: string, source: string, storeName = "app-manager
       cpSync(source, runtime, { recursive: true, verbatimSymlinks: true });
       protectExecutionCopy(runtime, false);
       const node = retainedManagerNode(staging);
-      copyFileSync(process.execPath, node);
+      copyFileSync(nodeSource, node);
       chmodSync(node, 0o700);
       verify(staging);
       if (inventory(source, true) !== expected) throw new Error("The installed Cotal runtime changed while it was being retained");
@@ -56,7 +70,7 @@ function retainAppRuntime(home: string, source: string, storeName = "app-manager
 }
 
 function retainCliRuntime(home: string, source: string, logicalEntry: string, daemonRuntimeNode?: string): string {
-  const retained = retainAppRuntime(home, source, daemonRuntimeNode ? "daemon-runtimes" : undefined);
+  const retained = retainAppRuntime(home, source, daemonRuntimeNode ? "daemon-runtimes" : undefined, !existsSync(join(source, "desktop-runtime.json")));
   const loadedEntry = join(retained, "runtime", "dist", "cotal.js");
   const launcher = `Object.defineProperty(globalThis, Symbol.for('cotal.execution.identity'), {value:Object.freeze(${JSON.stringify({ logicalEntry, launchEntry: logicalEntry, loadedEntry, ...(daemonRuntimeNode ? { daemonRuntimeHome: home, daemonRuntimeNode } : { hostedManagerHome: home }) })})});
 Object.defineProperty(globalThis, Symbol.for('cotal.execution.started'), {value:true});
