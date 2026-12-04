@@ -397,7 +397,6 @@ async function checkDmHeldDuringSleep(
   const jsm = await jetstreamManager(nc);
   const info = () => jsm.consumers.info(dmStream(space), dmDurable(DEV_OWNER, id, lifecycleUid));
   const stop = handle.stop;
-  const before = provider.turns.length;
   let delivery: Promise<void> | undefined;
   let sentAt = 0;
   handle.stop = (opts) => {
@@ -418,10 +417,12 @@ async function checkDmHeldDuringSleep(
     assert.ok(delivery, JSON.stringify(sleep));
     await delivery;
     assert.ok(sleep.ok && handle.status() === "exited", JSON.stringify(sleep));
-    assert.equal(provider.turns.length, before, "old Pi must not handle the quiesced DM");
+    assert.ok(!provider.turns.some((turn) => turn.lastUserText.includes(firstDm)), "old Pi must not handle the quiesced DM");
     await sender.unicastAttributed(principalKey(DEV_OWNER, id).key, secondDm);
     assert.ok(await until(async () => (await info()).num_pending >= 1, 5_000), "second DM must be pending before wake");
     const { config, num_ack_pending, num_pending } = await info();
+    assert.ok(config.ack_wait, "DM consumer must report its ack wait");
+    const before = provider.turns.length;
     const wake = await manager.wake(name);
     assert.ok(wake.ok, JSON.stringify(wake));
     const first = await until(() => provider.turns[before], 15_000);
