@@ -815,8 +815,13 @@ mode.
 Ordinary space setup creates EVP, independently of whether a member may publish or read it.
 `allow_direct` is a stream setting, not a viewer grant. Stock setup does not enable isolated
 plugin channels. Its authority reads `plugin-channel-space` from the leader of the §13.7
-records bucket. Confirmed absence means off; the initializer creates only `{version:1, epoch:0,
-enabled:false}`. An invalid record, failed read or `enabled:true` does not authorize isolation.
+records bucket. Only a leader-confirmed unwritten key means off at epoch zero. A stored value
+must be a JSON object with exactly three fields: `version` equal to 1, `epoch` a nonnegative
+safe integer, and `enabled` a boolean. Its store revision must be a positive safe integer. The
+initializer conditionally creates only `{version:1, epoch:0, enabled:false}` and does not overwrite.
+A valid `enabled:false` selects CHAT. A failed leader read, deletion marker, invalid record or
+`enabled:true` refuses the operation that needs the state. In the ordinary auth callout this is
+a signed connect denial, not an off-state default or an issued user credential.
 
 The optional authenticated storage builder for `EXT_<space>` captures
 `cotal.<space>.ext.*.*.*.>` using file-backed Limits retention, discard old, no Direct Get
@@ -1371,7 +1376,9 @@ non-repudiation, does not survive an untrusted relay, and DMs are plaintext to t
 to `admin`. The read bound is on **content**, not metadata: agents hold `STREAM.INFO` on CHAT
 (for the join watermark, the recall drop-marker, and channel-list counts), so a `subjects_filter`
 query leaks chat subject *metadata* (channel names, sender ids, and per-subject counts) for
-channels outside `allowSubscribe` (channel names are already public via the registry). A
+channels outside `allowSubscribe` (channel names are already public via the registry). Stock
+agent EVP `STREAM.INFO` likewise exposes publisher subject names and per-subject counts, not
+payload bodies. §15.17 removes those raw CHAT and EVP reads in scoped discovery. A
 credential minted with a `role` also holds it on TASK, under the same gate as that role's
 `svc_<role>` bind grants, so a `subjects_filter` there leaks anycast subject metadata
 (`svc.<role>.<owner>.<actor>`, who anycast which role) to an operator-chosen role profile. DM,
@@ -4620,6 +4627,10 @@ published. A single-message digest subject is readable subject-confined; a chunk
 store is not, because chunk replay needs a consumer whose delivery target is body-selected
 (§13.9).
 
+The fixed space-setup key `plugin-channel-space` in this bucket has no qualifier or
+`.spec`/`.status` suffix. Its value and leader-read rules are in §8. It is an administrative
+singleton, not an endpoint record kind or a command granting write access through `epr`.
+
 **Record kinds and key grammar.** Every record kind is registered: core kinds are defined
 by this section (writer table, §13.9), and each kind's registry entry pins its **key
 grammar** (the qualifier tokens between the kind token and the `.spec`/`.status` suffix),
@@ -5507,6 +5518,7 @@ keeps the read's result from silently falsifying the CAS or effect it feeds.
 | Retirement requester (per despawn, §13.2) | `retirement-requester`, a one-shot five-minute Manager credential with its own caller triple and one literal target incarnation. `exact` is a root-authorized target pin, not a redeemed `handle`. Keep the stable operation ID derived from the retiring lifecycle across retries. The auth service applies its fresh serve-issuance check and the §13.2 retirement head check, including on same-operation resume and completed replay. The requester has no executing right. | publish `ep.v1.inst.auth.<I>.retire-lifecycle.exact.<tO>.<tA>.<tUid>.<cO>.<cA>.<cUid>.<g>.*`; subscribe `ep.v1.reply.auth.<I>.<E>.<cO>.<cA>.<cUid>.<g>.*` and `_INBOX_<connId>.>`. `<I>` and `<E>` are the literal authorized auth instance and serving epoch selected by the issuer, distinct from the lifecycle being retired | mediated |
 | Registered auth instance (Cotal #399, the M4 conformance closure) | the auth service's own boot registration, over the plane's registration credential (§13.1) | the plane registers `svc.auth.<instanceId>` through the standard `registerServiceInstance` path (the same record shape and registration barrier every other endpoint uses), publishes its `retire-lifecycle` contract artifacts to the content-addressed contract store, and serves the reserved `describe` alongside the command: a generic client's `resolveService` now discovers this endpoint, its closure digests, and its current instance/epoch the way it would any other registered service; the dedicated auth listener, not this registration credential, holds the versioned instance serve and reply rows in the auth-listener entry above; subscribe `ep.one.auth.>` QUEUE-QUALIFIED (queue group `auth`) + describe reply on the same reply-plane rows as any other registered endpoint + the registration-barrier and contract-artifact publish rows shared by every `registerServiceInstance` caller; no additional store authority beyond that shared registration path | mediated |
 | Retirement requester, contract resolution | the same `retirement-requester` in either discovery mode | publish `ep.v1.inst.auth.<I>.describe.<cO>.<cA>.<cUid>.<g>.*`; receive only its attributed reply at `<E>` on the rail above. No class or scatter publish, artifact-fetch command or JetStream grant. Resolve only the standard `retire-lifecycle` command using the public cluster and schema closures supplied with the requester. In a scoped space the descriptor and its entire disclosed closure must pass §15.17 for this caller before release. Refuse a hidden responder without a descriptor; a digest match cannot make a hidden declaration visible. Match the local closures only against that fresh authorized declaration and validate the command's input and output (§13.7). A missing or mismatched closure fails resolution before invocation; never fetch it with the requester credential. Fence previously issued wildcard and raw reads before scoped enablement. If the deployment cannot resolve and retire on these rows, refuse enablement. | mediated |
+| Plugin channel state initialization (§8) | Provisioner with explicit initialization authority | `$KV.cotal_records_<space>.plugin-channel-space` publish, no wildcard. Initialize off with expected prior subject sequence zero; the subject grant alone does not enforce the write condition. | Setup only; no supported enable or replacement write. |
 | Governance head (registration linearization) | the provisioner-registration principal | the **unsplit** governance head `$KV.cotal_records_<space>.govern.<endpoint>` (§13.7): it reads the head FRESH under the frozen registration gate (a FENCING read, read service above: leader-served `$JS.API.STREAM.MSG.GET.KV_cotal_records_<space>` last-by-subject on the head key, never the follower-served `DIRECT.GET` the records bucket would allow) and is the head's ONLY writer (slot-take CAS in phase 1, promote CAS after the spec publish); the SAME principal holds the write on `$KV.cotal_records_<space>.policy.<endpoint>.>` (each immutable policy version is published exactly once, before the stage CAS that names it). The immutability of a policy version is a TRUSTED-WRITER INVARIANT, not a broker-enforced subtraction: KV create/update/delete all publish to the one `$KV.…policy.<endpoint>.<digest>` subject, and NATS subject permissions cannot distinguish the create-CAS header or the `KV-Operation` header, so a subject grant cannot forbid an overwrite or DEL. The invariant is upheld by the writer's create-only CAS plus every reader's SELF-CERTIFICATION (§13.7: the value must digest to the key), so a changed-byte overwrite is REFUSED on read; the residual, confined to this prefix, is that a buggy or compromised provisioner could still DEL or same-byte-overwrite an enforced version and (history 1) destroy its availability, at which point admission pauses fail-closed rather than admitting under a lost policy. No agent, endpoint, observer, admin, or host profile holds any grant. The head is NEVER-DELETED (the `lifecycle`-head discipline): no grant permits DEL/PURGE on `govern.>`; a reader treats only TRUE ABSENCE as a virgin head, and a deletion marker refuses loudly as corruption (§13.12 retention floor), never as absence | mediated |
 
 For either requester row, check that the requesting Manager's caller triple may discover and
@@ -9528,7 +9540,9 @@ switch. A loss of access that nobody wrote takes effect with or without the swit
 
 Enabling policy writes, forbid writes, owner-keyed policy, the size bound, DM or role mediation,
 or scoped discovery requires the following check. Enabling forbid writes for the first time is
-a switch even if other policy writes are already on. At that fence the authority MUST complete the
+a switch even if other policy writes are already on. Classify that switch before testing for a
+withdrawal-only write. If the switch is refused, tell the writer that neither the switch nor
+any inseparable rule was stored. At that fence the authority MUST complete the
 withdrawal-capacity census: prove the step 1 reservation below for every issued and
 obtainable governed profile in the resulting mode. Include existing admissions, each independent accepted binding, offline and
 asleep holders, and every placement on which they may renew or wake. Check the limits that
@@ -9757,6 +9771,7 @@ space no channel grant pattern reaches another owner's agent's event posts. A se
 narrow a held class row at instance admission (§15.20). Removing a concrete row from a viewer's
 credential still reissues that viewer. For the first hide that enables scoped discovery (pending
 owner decision 7), the combined request is a mode change, not a §15.5 withdrawal-only write.
+The entry refusal in §15.16 applies before attempting the cut.
 Apply the switch's compatibility, isolation and replacement-capacity checks before committing
 either part; a member-triggered switch may not strand any admitted holder. If they pass, commit
 both parts together, but charge the switch as the authority's change with policy otherwise
@@ -10086,9 +10101,16 @@ turning it on. Once on, the setting stays on. No reverse migration is defined.
 
 > **Pending owner decision 7.** The recommendation enables hiding in all governed spaces through a safe first hide or a space-owner switch with advance notice of session interruptions.
 
-A new governed space starts scoped and cannot admit a client that lacks the declaration. An
-existing space switches by an explicit act of the space owner or as part of a member's first
-hide. The size bound MUST already be on. Both switch paths require the §15.11 withdrawal
+**Entry is unavailable in this revision.** No space can enter scoped discovery until a later
+revision assigns the separate managed event-post rail (§15.22). Refuse creation of a space in
+scoped mode and every off-to-on transition, whether requested by the space owner or as part of
+a first hide. This applies even to an empty space with no publishers, events or memberships.
+It is not a restart rule, does not switch an existing space off, and does not refuse an
+otherwise supported withdrawal in its existing mode. Do not silently start unscoped.
+
+The following requirements govern entry once that binding exists. A new governed space then
+starts scoped and cannot admit a client that lacks the declaration. An existing space switches
+by an explicit act of the space owner or as part of a member's first hide. The size bound MUST already be on. Both switch paths require the §15.11 withdrawal
 reservation for the resulting scoped mode. The owner's choice to interrupt an incompatible
 client does not waive that check. For a member's hide, verify that no session would be stopped and that every admitted session still
 able to reconnect has declared scoped discovery, including asleep and offline sessions. Check
@@ -10207,8 +10229,8 @@ return an unprojected governed record.
 
 For a new durable family join, require one admitted §7 `allowSubscribe` entry and proof that
 the viewer may discover and read every channel the requested pattern covers. If a hide or read restriction excludes a child, refuse the
-family join with the same no-detail refusal for incomplete coverage; disclose no child or count
-and do not silently admit a subset. Test coverage of the
+family join without naming an excluded child, its occupancy, a rule or a count;
+do not silently admit a subset. Test coverage of the
 pattern, not occupancy of an excluded name. A live subscription with an exception under §15.18
 does not prove this durable join. The §15.11 decision on admitting family coverage stays open.
 
@@ -10411,18 +10433,21 @@ covers. Recompute the own-owner event coverage and grants by name against the fu
 policy, including visibility and fences on the actual publishers. Keep an own-owner pattern only
 if its resulting effective coverage meets §§15.11, 15.18 and 15.24.
 In this section and §§15.17–19 and 15.23–24, a kept pattern or family means coverage actually
-admitted under §15.11. These examples do not decide whether the first release can admit that coverage. On the chat rail,
+admitted under §15.11. The open owner decision supplies no such admission. A variable list of
+foreign EVP names requires the same §15.11 count and encoded-length limits. On the chat rail,
 any such admitted pattern covers ordinary posts, including names of event shape. A
 person's session keeps its sender-bounded read of its own owner's ordinary posts under such
-names (§13.21). Its retained side is served under §15.23. Stock has no separate scoped event-post publish or live-subscribe row. Do not issue either
-row or use EVP in its place. Until the separate event-post binding and its reader, publisher and
-durable handoff are specified and available, refuse scoped startup or a switch requiring that
-binding. Leave the prior mode and existing admissions unchanged. This does not refuse an
-otherwise supported withdrawal in the existing mode. Moving an event post to that rail preserves the channel's §4 delivery class,
+names (§13.21). Its retained side is served under §15.23. This revision assigns neither a
+publish nor a live subscribe subject for the separate scoped event-post rail. Every scoped
+space needs both, including for future publishers. Apply §15.16's unconditional entry refusal;
+do not substitute CHAT, EVP or a private subject. A later binding must specify the subjects,
+sender and reader grants, retained source and durable handoff. Each must be implemented and
+verified before entry; a wire assignment alone is insufficient. Moving an event post to that
+rail preserves the channel's §4 delivery class,
 including its durable backstop for eligible members within retention. This does not turn a
 separate tool payload into a channel post.
 
-At the switch, keep publication on the new rail closed and order joins and leaves against the
+At a switch permitted by that later binding, keep publication on the new rail closed and order joins and leaves against the
 cut. For every concrete or family durable membership open at that cut, including an offline
 member's, establish `join[S]` at the last stream-wide sequence assigned by the new event-post
 source incarnation `S` at the cut. Use zero only with proof that `S` has never assigned a
@@ -10448,14 +10473,15 @@ identified sender posting there, produces an ordinary record. Do not serve an un
 record. Track publisher identity separately for each alias and original source incarnation,
 including historical CHAT and EVP. Before admitting the publisher's first write to that
 source, fence writes as that alias by any other lifecycle and record the source's last assigned sequence
-as its opening frontier. When that lifecycle loses or yields publishing authority for the alias
-on that source, fence new writes. Confirm that each pending append under it either settled
+as its opening frontier. When publishing authority for that alias and source is withdrawn from the lifecycle or
+transferred to another lifecycle, fence new writes. Confirm that each pending append under it either settled
 or was rejected by the fence and cannot still append. Record the last assigned sequence as its
 closing frontier.
 An original belongs to the publisher only above the opening frontier and at or below the closing
 frontier, if closed. Commit the predecessor's closing frontier before opening a successor
 interval on the same source incarnation. The successor's opening frontier cannot be less than
-that close. A gap grants nothing. These are publisher frontiers, not membership or listing positions.
+that close. Without a confirmed close do not admit a successor publisher or extend attribution
+beyond the last proved original. A gap grants nothing. These are publisher frontiers, not membership or listing positions.
 
 For pre-existing records, accept a migrated interval only with authenticated evidence of the
 original source incarnation, its opening frontier and exclusive publishing authority through the
@@ -10487,12 +10513,23 @@ At the scoped switch withdraw history-create rows with a pattern in the channel 
 an event-shaped channel name on every stream holding channel records, including chat, plugin
 channels and payloads. Fence existing consumers (§15.5). A row naming one ordinary channel with
 wildcards only at sender positions may stay within §15.4. The trusted history reader MUST serve
-retained reads under admitted channel patterns and of event channels on every supported source,
-including for a governed person. Stock plugin channels use CHAT (§3, §8). Check their actual
-originals; never infer or move a record's position from its logical name. If the census finds
-an isolated EXT placement, do not serve it or grant native access to it. Refuse the whole
-enabling write if it would rely on that unsupported placement. A later request to add it is
-refused without displacing existing coverage. Fence matching creates, binds,
+retained channel and event reads on their original sources: CHAT for legacy posts (including
+plugin channel names), EVP for payloads, and the separate event-post source only after a later
+binding permits entry (§15.16). Apply this also for a governed person. Never infer or move an
+original's position from its logical name.
+
+At each enabling fence in §15.11 read the leader's `plugin-channel-space` key under §8 and
+establish whether `EXT_<space>` exists using trusted stream info. Only a confirmed missing
+stream is absent. If it exists, verify its identity and determine from admitted coverage,
+issued and obtainable profiles, and retained delivery obligations whether any depends on an
+isolated EXT publish, subscription, retained original or private membership frontier. That
+dependency is an isolated placement for this check; neither a stream name nor a count proves
+one. An off-state record plus a proved unused, empty optional store does not block a first
+forbid. A nonempty store is not by itself proof of a viewer entitlement. Refuse the whole
+enabling write if the state cannot be read as off, the census is incomplete or an obligation
+depends on isolated EXT. Do not serve such a placement or issue a grant for it. After
+enablement refuse a new request for that unsupported coverage without displacing an existing
+holder. Fence matching creates, binds,
 fetches, acknowledgments, outstanding deliveries, unchecked Direct Get and `STREAM.MSG.GET`
 requests and their replies on each source; verify consumer cleanup under §15.5.
 
@@ -10613,7 +10650,10 @@ edit that would add any such name to a stored `read` forbid's set, including by 
 exception tag. Apply that test per name even if a pre-install forbid already covers another
 such name. This is a restriction on which writes the unscoped mode supports, not a credential
 fit or budget refusal. Apply it before the §15.5 classification. While scoped discovery remains
-off, the refused forbid is not stored and prior policy still governs. An admitted session that
+off, the refused forbid is not stored and prior policy still governs. An authorized writer may
+remove supporting grants or assignments where that actually removes the read. An authorized
+operator may separately stop the affected admission and fence the outstanding paths (§15.5).
+Refusing the rule does neither. An admitted session that
 has not declared scoped discovery blocks a member-triggered switch (§15.16); only the space
 owner may choose the specified interruption on the explicit switch. An edit that only removes
 names is subject to the ordinary write checks. A change of holder never alters this gate.
@@ -10760,7 +10800,7 @@ includes no EVP Direct Get, `STREAM.MSG.GET` or `$JS.ACK` permission.
 | Viewer | Stock live subscribe and history filters `F` | Stock payload publish | With scoped discovery |
 | --- | --- | --- | --- |
 | Agent, including interactive `agent` | `P.evp.<owner>.*` plus `P.evp.<other-owner>.<actor>` for each concrete foreign event channel in `allowSubscribe`. Ordinary chat patterns add no payload filter. EVP history grant above. | `P.evp.<owner>.<actor>` unless payload publication was withheld. | Compile only authorized live coverage under §§15.22, 15.24. Remove the native history and stream-info group; use the trusted reader for retained bodies. Check the original publish grant and `post` separately. |
-| Observer | `P.evp.<owner>.*`; EVP history grant above. | None. | Same live and retained read checks for the governed viewer. No publish. |
+| Observer | `P.evp.<owner>.*`; EVP history grant above. | None. | Narrow live coverage for the governed viewer; remove native history and stream-info grants and use the trusted reader for retained bodies. No publish. |
 | Admin | `P.evp.>`; EVP history grant above. | None. | Remove the all-payload read and native history and stream-info group. Only independently authorized live coverage and trusted filtered reads remain. No publish. |
 | Operator, `dm-reader`, `session-caller`, and other member views without EVP rows | No EVP live or history read. | None. | Switching adds no EVP grant. Check any service acting for the viewer under the viewer's own authority. |
 
@@ -10873,7 +10913,7 @@ Fence all outstanding reads and deliveries under §15.23, including any broader 
   `CONSUMER.INFO` exposing hidden-dependent fields. With role
   mediation, withdraw the stock fetch, acknowledgment and take grants; use §15.15.
 
-`pub.deny` (the agent binds these consumers, never creates them; its only consumer-create grant is the pinned per-channel `chatHistD` history create):
+`pub.deny` (the agent binds these DM, TASK and delivery consumers; the separately listed stock CHAT, EVP and watch creates do not authorize a create on those streams):
 
 - `$JS.API.CONSUMER.CREATE.<DM>`
 - `$JS.API.CONSUMER.CREATE.<DM>.>`
@@ -10887,7 +10927,7 @@ Fence all outstanding reads and deliveries under §15.23, including any broader 
 
 A bare/multi-filter consumer create on `CHAT` is **not** explicitly denied (that would also deny the
 pinned `chatHistD` create the agent needs), so it is default-denied (the agent holds no such allow),
-leaving the single-filter history consumer above as the agent's only CHAT consumer.
+leaving only the listed single-filter `chatHistD` create grants on CHAT. EVP uses its own reader names.
 
 ### Agent caller
 
