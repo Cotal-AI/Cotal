@@ -1238,7 +1238,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       return retryAdoption(true);
     },
     async prepareHandoff(): Promise<boolean> {
-      if (!independentUnits) return false;
+      if (!independentUnits || (await import("./runtime-layout.js")).usesLinkedLinuxRuntime()) return false;
       if (generationPending) throw new Error("another generation transition is in progress");
       handoffPending = generationPending = true;
       try {
