@@ -97,6 +97,8 @@ const EP_COMMANDS: Record<string, { command: string; targeted?: boolean; self?: 
   resolveAgent: { command: "resolve-agent" },
   resolveCwd: { command: "resolve-cwd" },
   stop: { command: "despawn", targeted: true },
+  sleep: { command: "sleep", targeted: true },
+  wake: { command: "wake", targeted: true },
   stopSelf: { command: "stop", self: true },
   attach: { command: "attach", targeted: true },
   input: { command: "input", targeted: true },
@@ -156,18 +158,20 @@ async function askManagerEp(
   let selected = pin?.expectedSeat;
   const mapped = EP_COMMANDS[op];
   if (!mapped) return { ok: false, error: `unknown manager op "${op}" (no v0.4 command mapping)` };
+  const sleepWake = isSleepWake(op);
   // No class-queue read may stand in for the manager that presence says holds this seat.
   // An explicit instance can inspect its own live seats even before they join the mesh.
   if (!selected && !auth.bearer && (mapped.command === "inspect" || mapped.targeted)) {
     const name = String(args?.name ?? "").trim();
     if (!name) return { ok: false, code: "bad-request", error: `${op} requires a name` };
     try {
-      const seat = presenceSeat(await client.roster({ space, server }), name);
+      const seat = presenceSeat(await client.roster({ space, server }), name, { includeAsleep: sleepWake });
       instanceId ??= seat.instanceId;
       selected = seat.expectedSeat;
     } catch (error) {
       if (!isCommandFailure(error)) throw error;
-      if (error.code !== "TARGET_NOT_FOUND" || instanceId === undefined) {
+      const inspectPinned = instanceId !== undefined && (error.code === "TARGET_NOT_FOUND" || (sleepWake && error.code === "TARGET_UNAVAILABLE"));
+      if (!inspectPinned) {
         const code = error.code === "TARGET_NOT_FOUND" ? "not-found" : error.code === "TARGET_AMBIGUOUS" ? "failed-precondition" : "unavailable";
         const targetRefusal = error.code === "TARGET_AMBIGUOUS" ? "TARGET_AMBIGUOUS"
           : error.code === "TARGET_NOT_FOUND" ? "TARGET_NOT_FOUND"
@@ -201,7 +205,9 @@ async function askManagerEp(
     // multi-manager space addresses the intended manager, never whichever wins the class anycast.
     const followsGoal = (GOAL_BEARING_COMMANDS as readonly string[]).includes(mapped.command);
     const resolveCommands = [...new Set([mapped.command, ...(mapped.targeted ? ["inspect"] : []), ...(followsGoal ? ["goal-result"] : [])])];
-    const service = await resolveService(nc, space, BASELINE_LIFECYCLE_ENDPOINT, caller, { deadlineMs: 10_000, commands: resolveCommands, ...(followsGoal ? { optionalCommands: ["goal-result"] } : {}), ...(instanceId !== undefined ? { instanceId } : {}), ...(pin?.signal ? { signal: pin.signal } : {}) });
+    const optionalCommands = followsGoal ? ["goal-result"] : sleepWake ? [mapped.command] : undefined;
+    const service = await resolveService(nc, space, BASELINE_LIFECYCLE_ENDPOINT, caller, { deadlineMs: 10_000, commands: resolveCommands, optionalCommands, ...(instanceId !== undefined ? { instanceId } : {}), ...(pin?.signal ? { signal: pin.signal } : {}) });
+    if (sleepWake && !service.commands.has(mapped.command)) return missingSleepWake(op, service.responder.instanceId);
     let target: EpVerbTarget | undefined;
     let sendArgs = args;
     if (mapped.command === "prepare-preservation" && args) {
@@ -307,6 +313,16 @@ async function askManagerEp(
   } finally {
     await drainAndClose(nc, 2_000);
   }
+}
+
+function isSleepWake(op: string): op is "sleep" | "wake" {
+  return op === "sleep" || op === "wake";
+}
+
+function missingSleepWake(op: "sleep" | "wake", instanceId: string): ManagerReply {
+  const purpose = op === "sleep" ? "put agents to sleep" : "wake agents";
+  return { ok: false, code: "unimplemented", preSubmitRefusal: true, nativeOutcome: "not-executed", targetRefusal: "TARGET_UNAVAILABLE", managerInstanceId: instanceId,
+    error: `the Manager ${instanceId} runs a release without \`${op}\`; nothing was sent. Update that Manager to ${purpose}` };
 }
 
 export interface ManagerRequestIntent {

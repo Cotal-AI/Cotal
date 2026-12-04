@@ -484,6 +484,7 @@ export function remoteRetainedAgentValidationRequest(
   target: { owner: string; actor: string; lifecycleUid: string },
   actorToken: string,
   sentinelCreds: string,
+  includeRootExpiresAt?: boolean,
 ): RemoteRetainedAgentValidationRequest {
   return {
     v: 1,
@@ -499,6 +500,7 @@ export function remoteRetainedAgentValidationRequest(
     target,
     actorToken,
     sentinelCreds,
+    ...(includeRootExpiresAt === true ? { includeRootExpiresAt: true } : {}),
   };
 }
 

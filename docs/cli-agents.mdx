@@ -829,6 +829,28 @@ credentials is not one of the manager's seats either, so on a static space it ca
 read over `--on` what it defines.
 
 
+## Sleep and wake [#sleep-and-wake]
+
+```bash
+cotal sleep <agent> [--on <instance>] [--json|--plain]
+cotal wake <agent> [--on <instance>] [--json|--plain]
+```
+
+On an authenticated mesh, `sleep` stops an idle managed Pi process and keeps its lifecycle,
+name, session and waiting direct messages. Peers see `asleep` while the Manager keeps the
+presence record. A sleeping seat uses no live-agent slot. `wake` starts it on the same Manager,
+and Pi receives waiting direct messages in its first turn. `cotal stop` ends the sleeping lifecycle.
+
+Sleep refuses while the agent is in a turn or holds a workflow turn. It also names a harness that
+cannot continue its session. On a user-auth mesh, sleep prints the latest wake time: the earlier
+of the configured maximum sleep time and one hour before the agent's root credential expires.
+Wake refuses if the live-agent limit is full or the wake deadline has passed.
+
+Success, including an agent already in the requested state, exits 0. A refusal before the
+operation runs exits 2. An unconfirmed result exits 3; a confirmed failure exits 5. JSON carries
+the Manager's [sleep](mesh-commands.mdx#manager-sleep) or [wake](mesh-commands.mdx#manager-wake)
+result or the CLI error code and message.
+
 ## seats [#seats]
 
 ```bash

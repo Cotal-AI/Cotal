@@ -1256,7 +1256,7 @@ path. Broken and non-directory symlinks MUST be omitted. Roots MUST list existin
 Windows (a root whose inspection fails MUST be omitted), `/` and `/Volumes` on macOS, and `/` on other hosts. Invalid or inaccessible directories
 MUST refuse with `failed-precondition`. Delegated execution MUST refuse before any filesystem
 lookup with the same execution-mode refusal as `resolve-cwd`; NONE MUST refuse with `unimplemented`.
-The Manager cluster revision is 57. The closed `spawn` input accepts optional boolean
+The Manager cluster revision is 63. The closed `spawn` input accepts optional boolean
 `eventPayloads`; revision 48 rejects this field. Revision 50 required `permissionRequests` on every
 `status.connectors` row. Revision 51 removes that field, and its closed status schema rejects a row
 that carries it. Revision 52 requires `prompts` on every `status.connectors` row (§13.7), and the
@@ -1299,6 +1299,17 @@ Every revision 58 command keeps its schemas, digests and capability. `spawn`'s s
 its `resume` MAY name an `ncs1_` handle, and its `launchOptions` MAY carry `seat-mode`.
 Revision 62 adds an optional live `source` pin to `harness-sessions`. It changes no other command
 or grant.
+Revision 63 adds `sleep` and `wake` after `despawn`. Both are ephemeral `manager.lifecycle`
+commands in `owner` and `any` modes with closed empty-object input. They use the same authorization
+as `despawn` and resolve the target's owner, actor and lifecycle UID against live and sleeping seats.
+`sleep` returns `{ name, lifecycleUid, sessionId, asleepAt, wakeBy?, keptUntil? }`. `wake` returns
+`{ name, lifecycleUid, sessionId, asleepForMs, conversation, interrupted?, storedCopiesFull? }`.
+`conversation` is `same`, `fresh` or `copy`; `storedCopiesFull` is `{ limit }` when present. Sleep
+timestamps are Unix milliseconds. Sleep keeps the lifecycle and its waiting direct messages;
+`despawn` can still end a sleeping lifecycle. The agent spawn grant and the operator instrument
+carry the new commands wherever they carry `despawn`. The run-driver grant is unchanged.
+An interactive `manager-caller` view also carries both owner-mode rows without `spawn` or `admin`
+(§13.21, Appendix B).
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
@@ -5439,7 +5450,7 @@ keeps the read's result from silently falsifying the CAS or effect it feeds.
 | Principal-route `owner` request publish (§13.21) | an agent credential minted from an interactive ledger row, or a static `agent-caller` mint | per command the `agent` cluster admits with `owner`, and `describe`: `ep.prin.agent.<cO>.*.*.*.<command>.owner.<cO>.<cA>.<cUid>.*`, the head's owner pinned to the caller's own owner, never wildcarded | direct, untrusted input |
 | Principal-route `grant` request publish (§13.21) | a grantee lifecycle a target's owner names in a grant (issuance is not defined in this revision) | per granted command: `ep.prin.agent.<tO>.<tA>.<tUid>.*.<command>.grant.<cO>.<cA>.<cUid>.*`, the target's principal and lifecycle literal | direct, untrusted input |
 | Principal-route reply subscribe (§13.21) | every holder of a request row above | `ep.prin-reply.*.*.*.*.*.<cO>.<cA>.<cUid>.*` (exact arity) | direct read; own reply read only |
-| Person seat control (§13.21) | a `manager-caller` view minted from an interactive ledger row | the instance-pinned request rows of `inspect` and `ps`, and per command of `despawn`, `attach`, `input` and `interrupt` the instance-pinned request row in mode `owner`, `tOwner` the caller's own owner, never wildcarded | direct, untrusted input; the Manager decides against its records |
+| Person seat control (§13.21) | a `manager-caller` view minted from an interactive ledger row | the instance-pinned request rows of `inspect` and `ps`, and per command of `despawn`, `attach`, `input`, `interrupt`, `sleep` and `wake` the instance-pinned request row in mode `owner`, `tOwner` the caller's own owner, never wildcarded | direct, untrusted input; the Manager decides against its records |
 | Person event read (§13.21) | an `agent` credential minted from an interactive ledger row | subscribe `chat.<cO>.*.events.<cO>.*`; publish `$JS.API.CONSUMER.CREATE.<CHAT>.<own chathist_>.<that subject>` | direct read; own owner only |
 | Issuance (§13.15) | the `issuer` principal, minted by the party holding the space signer: one auth-service session per account, space and authority plane for its callout's user-auth issuance, renewed before expiry; one-shot per issuance window or lifecycle terminal otherwise | `$KV.cotal_issued_<space>.>` and `$KV.cotal_accepted_<space>.>` publish, `STREAM.INFO`/`STREAM.MSG.GET` on `KV_cotal_issued_<space>`, `STREAM.INFO` on `KV_cotal_accepted_<space>` (the bind-time shape check of both stores), its own ordered consumers on that store, and ONE leader-served `STREAM.MSG.GET` on `KV_cotal_auth_<space>` for source liveness; NO auth-store write, no rail row | mediated; create-only CAS on evidence, revision-CAS on the attempt row |
 | Run admission (§14.8) | the `run-admitter` principal (one-shot, 60 s, minted per run by the hosting endpoint or the local operator) | exactly `$KV.cotal_admission_<space>.admission.v1.<endpoint>.<runId>` and `….revoked.v1.<endpoint>.<runId>` publish plus `STREAM.MSG.GET` on that store; nothing else | mediated; create-only |
@@ -6908,7 +6919,7 @@ whatever the row's scope. A parent cannot hand its kind to the agents it spawns,
 credential carries these rows. They ride the person's sign-in, and a process that uses that sign-in,
 such as a shell running as the person where they are signed in, uses them too.
 A `manager-caller` view minted from an interactive row carries the Manager's `inspect` and `ps`, and owner-mode
-`despawn`, `attach`, `input` and `interrupt` (§9), on its instance, the target owner pinned to the
+`despawn`, `attach`, `input`, `interrupt`, `sleep` and `wake` (§9), on its instance, the target owner pinned to the
 caller's own. An `agent` credential minted from one subscribes `chat.<owner>.*.events.<owner>.*`:
 every post a principal under its owner makes on the event channels (§13.19) of the agents under that
 owner. It also holds one create of its own `chathist_` reader with that filter. A view or credential

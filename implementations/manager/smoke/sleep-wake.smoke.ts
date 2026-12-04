@@ -79,6 +79,7 @@ import {
   authDir,
   recordMesh,
   saveSpaceAuth,
+  userAuthStateDir,
   workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { mintControlInstrument } from "../../../packages/workspace/src/connect.js";
@@ -640,7 +641,7 @@ try {
     allowEviction = true;
 
     const turnsBeforeWake = provider.turns.length;
-    const cliWake = commandCells ? await staticCli("wake", "sleeper-a", "--on", staticInstance, "--json") : undefined;
+      const cliWake = commandCells ? await staticCli("wake", "sleeper-a", "--json") : undefined;
     const wake1 = cliWake?.status === 0 ? { ok: true, data: cliWake.result } : await mgr.wake("sleeper-a");
     const wake1Data = wake1.data as { name?: string; lifecycleUid?: string; sessionId?: string; conversation?: string; asleepForMs?: number } | undefined;
     check("Cell 1i: wake('sleeper-a') succeeds with same lifecycleUid, same sessionId, and conversation='same'",
@@ -1252,7 +1253,9 @@ try {
       const userCli = (...args: string[]) => cotal(userRoot, acc.space, ...args, "--on", userInstance);
       if (commandCells) {
         const idpUrl = `${origin}/api/auth`;
-        const sentinelCredsPath = join(userRoot, "sentinel.creds");
+        const stateDir = userAuthStateDir(userRoot, acc.space);
+        mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+        const sentinelCredsPath = join(stateDir, "sentinel.creds");
         writeFileSync(sentinelCredsPath, acc.sentinelCreds, { mode: 0o600 });
         recordMesh({ space: acc.space, server: fx.servers, root: userRoot, mode: "user", ts: new Date().toISOString(), userAuth: {
           provider: "cotal", idp: { url: idpUrl, issuer: origin, audience: origin }, remote: true, endpoints: { url: authService.publicUrl! }, sentinelCredsPath,
@@ -1296,12 +1299,8 @@ try {
       const baseValidateRetained = userMgr.remote.validateRetainedAgent;
       let localExpiry = !commandCells;
       userMgr.remote.validateRetainedAgent = async (input) => {
-        if (!localExpiry) {
-          const retained = await baseValidateRetained(input);
-          if (legacyAuth || retained.rootExpiresAt !== undefined || "includeRootExpiresAt" in input) return retained;
-          // Keep the state-machine checks runnable against the old product during the red pass.
-        }
-        const { includeRootExpiresAt: _flag, ...wireV1 } = input as typeof input & { includeRootExpiresAt?: boolean };
+        if (!localExpiry) return baseValidateRetained(input);
+        const { includeRootExpiresAt: _flag, ...wireV1 } = input;
         const retained = await baseValidateRetained(wireV1);
         assert.equal(retained.rootExpiresAt, undefined, "v1 request did not opt into an expiry field");
         return authPkg.cotalAuthProvider.validateRetainedAgent({
@@ -1436,7 +1435,7 @@ try {
       if (commandCells) {
         const requests = validationRequests.slice(beforeSleep);
         const request = requests[0];
-        cell("optIn", "Manager sleep makes one retained validation with includeRootExpiresAt", requests.length === 1 && (request as { includeRootExpiresAt?: boolean }).includeRootExpiresAt === true);
+        cell("optIn", "Manager sleep makes one retained validation with includeRootExpiresAt", requests.length === 1 && request?.includeRootExpiresAt === true);
         if (request === undefined) throw new Error("fixture expected retained validation to reach auth");
         const { includeRootExpiresAt: _flag, ...oldRequest } = request as RemoteRetainedAgentValidationRequest & { includeRootExpiresAt?: boolean };
         const opted = await humanCall({ ...oldRequest, includeRootExpiresAt: true }).catch((error: Error) => ({ error: error.message }));

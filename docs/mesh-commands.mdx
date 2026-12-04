@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 62. 48 commands.
+Cluster `ai.cotal.manager`, revision 63. 50 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
@@ -43,6 +43,8 @@ Cluster `ai.cotal.manager`, revision 62. 48 commands.
 | [`harness-sessions`](#manager-harness-sessions)           | `manager.sessions.read` | ephemeral | untargeted   |
 | [`spawn`](#manager-spawn)                                 | `manager.spawn`         | ephemeral | untargeted   |
 | [`despawn`](#manager-despawn)                             | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`sleep`](#manager-sleep)                                 | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`wake`](#manager-wake)                                   | `manager.lifecycle`     | ephemeral | owner, any   |
 | [`attach`](#manager-attach)                               | `manager.lifecycle`     | ephemeral | owner, any   |
 | [`input`](#manager-input)                                 | `manager.lifecycle`     | ephemeral | owner, any   |
 | [`interrupt`](#manager-interrupt)                         | `manager.lifecycle`     | ephemeral | owner, any   |
@@ -2214,6 +2216,162 @@ Output schema:
     },
     "graceful": {
       "type": "boolean"
+    }
+  }
+}
+```
+
+### manager sleep
+
+Registered declaration:
+
+```json
+{
+  "name": "sleep",
+  "class": "ephemeral",
+  "targeted": true,
+  "modes": [
+    "owner",
+    "any"
+  ],
+  "capability": "manager.lifecycle",
+  "inputDigest": "sha256:8948b2a9ab3712be1ead1b9a1c854f68ab27a9a1f3edeb6df118929542e0e03b",
+  "outputDigest": "sha256:a0b803504d3caff6af780cae37a9a69f912c88804917809836c53368b7121217"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {}
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "lifecycleUid",
+    "sessionId",
+    "asleepAt"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "lifecycleUid": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sessionId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "asleepAt": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "wakeBy": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "keptUntil": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}
+```
+
+### manager wake
+
+Registered declaration:
+
+```json
+{
+  "name": "wake",
+  "class": "ephemeral",
+  "targeted": true,
+  "modes": [
+    "owner",
+    "any"
+  ],
+  "capability": "manager.lifecycle",
+  "inputDigest": "sha256:8948b2a9ab3712be1ead1b9a1c854f68ab27a9a1f3edeb6df118929542e0e03b",
+  "outputDigest": "sha256:e63c53c89f1b3b7dfcdf3fe070451f76b7b8f9dd38690e272a7bda7ca4f6eb8b"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {}
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "lifecycleUid",
+    "sessionId",
+    "asleepForMs",
+    "conversation"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "lifecycleUid": {
+      "type": "string",
+      "minLength": 1
+    },
+    "sessionId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "asleepForMs": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "conversation": {
+      "enum": [
+        "same",
+        "fresh",
+        "copy"
+      ]
+    },
+    "interrupted": {
+      "type": "boolean"
+    },
+    "storedCopiesFull": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "limit"
+      ],
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
     }
   }
 }

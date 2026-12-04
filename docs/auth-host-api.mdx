@@ -18,6 +18,15 @@ Schema references in the sections below resolve inside the downloadable specific
 
 See [API reference](api-reference.mdx) for the other integration interfaces.
 
+### Remote Manager validation
+
+The v1 `manager-retained-agent-validation` request on `/manager-service-authority` accepts an
+optional boolean `includeRootExpiresAt`. A Manager sends `true` when preparing to sleep an agent.
+After validating the retained lifecycle and Manager registration, auth reads that lifecycle's
+current root credential. If present, `authority.rootExpiresAt` is its expiry in Unix milliseconds.
+The read does not mint a credential. Omitted or `false` keeps the v1 reply unchanged. Boot and
+normal resume omit the key so they can still use an older auth service with a closed v1 parser.
+
 ## Read a retained credential expiry [#auth-host-retained-expiry]
 
 ```http

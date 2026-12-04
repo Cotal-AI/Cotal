@@ -123,13 +123,13 @@ export function managedAgentComplete(argv: string[]): CompletionResult {
   return { items: [], directive: "nofiles" };
 }
 
-function checkAgentNameCount(args: ParsedArgs, operation: "stop" | "attach"): void {
+function checkAgentNameCount(args: ParsedArgs, operation: "stop" | "attach" | "sleep" | "wake"): void {
   if (args.positionals.length > 1 || (args.positionals.length && typeof args.values.name === "string"))
     throw new CommandFailure("refused", "USAGE_INVALID", `choose one agent to ${operation}`, { remedy: "in the original command, keep one positional name or one --name <name>, leaving the other options unchanged", selfContained: true });
 }
 
 /** The named target grammar, checked before any command preparation. */
-export function managedTarget(args: ParsedArgs, operation: "stop" | "attach", allowPicker = false): string | undefined {
+export function managedTarget(args: ParsedArgs, operation: "stop" | "attach" | "sleep" | "wake", allowPicker = false): string | undefined {
   checkAgentNameCount(args, operation);
   const v = args.values;
   const named = typeof v.name === "string" ? v.name : undefined;
@@ -139,11 +139,11 @@ export function managedTarget(args: ParsedArgs, operation: "stop" | "attach", al
     const checked = checkServer(server, "--server");
     if (!checked.ok) throw new CommandFailure("refused", "USAGE_INVALID", `${checked.message.replace(/^✗ /, "")}; the command did not run`, { remedy: checked.remedy, selfContained: true });
   }
-  const options = operation === "stop" ? stopRetryWords(v) : v["no-reconnect"] ? ["--no-reconnect"] : [];
+  const options = operation === "attach" ? v["no-reconnect"] ? ["--no-reconnect"] : [] : stopRetryWords(v);
   const verb = `cotal ${operation}`;
   if (typeof on === "string") onInstance(on, name === undefined ? onRerun(`${verb} <name>`, v, options) : onRemedyVerb(verb, { ...v, name }, options), managerRosterHint(v));
   const pin = typeof on === "string" ? ["--on", on] : [];
-  const needsName = operation === "stop" ? !name?.trim() : name === undefined && allowPicker && !canPrompt();
+  const needsName = operation !== "attach" ? !name?.trim() : name === undefined && allowPicker && !canPrompt();
   if (needsName && typeof on === "string" && !instanceIdShaped(on)) {
     let mode: string | undefined;
     try { mode = resolveMeshTarget(process.cwd(), { space: typeof v.space === "string" ? v.space : undefined, server: typeof server === "string" ? server : undefined, readOnly: true }).mode; }
@@ -357,11 +357,11 @@ const inputRetryWords = (name: string, text: string, v: Pick<FlagValues<typeof i
 
 /** Resolve a targeted verb's manager and retain the presence-selected seat for its fresh caller.
  *  `rest` is the command words after the agent name that a remedy has to repeat. */
-async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest: readonly string[] = [], options: { openMesh?: boolean; onRefusal?: "throw" } = {}): Promise<ManagerPin> {
+export async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest: readonly string[] = [], options: { openMesh?: boolean; onRefusal?: "throw"; includeAsleep?: boolean } = {}): Promise<ManagerPin> {
   const named = onRemedyVerb(verb, v, rest);
   const on = await managerPin(v, named);
   if (on !== undefined) return { instanceId: on };
-  const loc = await locateSeat(cliControl, v, String(v.name), { onRefusal: options.onRefusal, freshRelay: verb === "cotal input" });
+  const loc = await locateSeat(cliControl, v, String(v.name), { onRefusal: options.onRefusal, freshRelay: verb === "cotal input", includeAsleep: options.includeAsleep });
   if (loc.kind === "pin") return { instanceId: loc.instanceId, expectedSeat: loc.expectedSeat };
   if (loc.kind === "unpinned") return {};
   // Refused before anything is sent, as `ps` refuses, rather than after a describe no manager can answer.

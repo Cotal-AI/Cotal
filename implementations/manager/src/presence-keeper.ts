@@ -419,6 +419,7 @@ export async function checkUserSleepExpiry(
           lifecycleUid: entry.identity.lifecycleUid,
           actorToken,
           sentinelCreds,
+          includeRootExpiresAt: true,
         })
       : await resolveAuthProvider().validateRetainedAgent({
           store: config.secrets,
@@ -460,9 +461,16 @@ export async function checkUserSleepExpiry(
     }
     return { ok: true, wakeBy };
   } catch (error) {
+    const reason = rejectionText(error);
+    if (reason.includes('unknown field "includeRootExpiresAt"')) {
+      return {
+        ok: false,
+        reply: { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `this Manager cannot tell when ${a.name}'s credential expires, so it cannot sleep it safely; update the auth service`, outcome: "not-executed" },
+      };
+    }
     return {
       ok: false,
-      reply: { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not verify ${a.name}'s credential expiry: ${rejectionText(error)}`, outcome: "not-executed" },
+      reply: { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not verify ${a.name}'s credential expiry: ${reason}`, outcome: "not-executed" },
     };
   }
 }
