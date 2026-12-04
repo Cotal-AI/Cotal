@@ -436,6 +436,7 @@ export function cotalToolSpecs(
         "reads this session's MeshAgent directly and does not call the manager or the broker.",
       run(agent) {
         const state = agent.connectionState;
+        const broker = state === "degraded" ? agent.ep.brokerDiagnostics() : undefined;
         const issue = agent.connectionIssue;
         const lastDrainedAt = agent.lastInboxDrainedAt;
         const oldestAutomaticAt = agent.oldestAutomaticReceivedAt();
@@ -492,6 +493,7 @@ export function cotalToolSpecs(
               ...(agent.channelDeliveryIssue ? { channelDeliveryIssue: agent.channelDeliveryIssue } : {}),
               ...issueField,
               ...presenceField,
+              ...(broker ? { broker } : {}),
               ...(lastDrainedAt !== undefined ? { lastDrainedAt: new Date(lastDrainedAt).toISOString() } : {}),
               ...(lastAutomaticAt !== undefined ? { lastAutomaticDrainedAt: new Date(lastAutomaticAt).toISOString() } : {}),
               ...(lastHeadAt !== undefined ? { lastAutomaticHeadDrainedAt: new Date(lastHeadAt).toISOString() } : {}),
