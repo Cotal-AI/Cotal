@@ -813,8 +813,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
         actorToken: retained.actorToken,
         sentinelCreds: retained.sentinelCreds,
       });
-      const rootExpiresAt = retained.includeRootExpiresAt ? await plane.readRetainedRootExpiresAt(retained.target) : undefined;
-      return completeRemoteRetainedAgentValidation(retained, holder.owner, authority, rootExpiresAt);
+      return completeRemoteRetainedAgentValidation(retained, holder.owner, authority, retained.includeRootExpiresAt ? await plane.readRetainedRootExpiresAt(retained.target) : undefined);
     };
     const refuseUnlessReady = () => {
       if (state !== "ready" || closePromise !== undefined)

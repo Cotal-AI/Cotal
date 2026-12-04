@@ -163,7 +163,7 @@ function checkSleepContracts(): void {
   ] as const) {
     const row = doc.commands.find((entry) => entry.name === command);
     const contract = contracts[command];
-    cell("contract", `${command} is targeted with despawn reach and closed schemas`, row?.capability === "manager.lifecycle" && row.targeted && row.modes.join(",") === "owner,any" &&
+    cell("contract", `${command} is targeted with despawn reach and closed schemas`, row?.capability === "manager.lifecycle" && row.targeted && row.modes?.join(",") === "owner,any" &&
       contract?.input.validate({}) && !contract.input.validate({ name: target.name }) &&
       contract.output.validate(result) && !contract.output.validate({ ...result, extra: true }) &&
       !contract.output.validate({ ...result, lifecycleUid: null }));
@@ -1437,7 +1437,7 @@ try {
         const request = requests[0];
         cell("optIn", "Manager sleep makes one retained validation with includeRootExpiresAt", requests.length === 1 && request?.includeRootExpiresAt === true);
         if (request === undefined) throw new Error("fixture expected retained validation to reach auth");
-        const { includeRootExpiresAt: _flag, ...oldRequest } = request as RemoteRetainedAgentValidationRequest & { includeRootExpiresAt?: boolean };
+        const { includeRootExpiresAt: _flag, ...oldRequest } = request;
         const opted = await humanCall({ ...oldRequest, includeRootExpiresAt: true }).catch((error: Error) => ({ error: error.message }));
         const bad = await humanCall({ ...oldRequest, includeRootExpiresAt: "true" }).catch((error: Error) => ({ error: error.message }));
         cell("optIn", "auth returns this incarnation's epoch-ms root expiry when opted in", opted.authority?.rootExpiresAt === targetRootExp, opted.authority ?? opted.error);
