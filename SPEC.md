@@ -9388,10 +9388,20 @@ and its unchanged expected predecessor together. Concurrent retries find the one
 a changed head requires reconciliation against the winner. A disconnect or expiry proves
 neither nonacceptance nor failure. Do not retry an uncertain release as a new attempt.
 
-Before a successor can use governed rights, fence the predecessor's affected issuance, native
-rights, relay operations and final handoffs, including at ordinary renewal. Do not retire a
-different lineage. Reserve one exclusive current attempt against the expected predecessor;
-fence all other candidates before releasing native authority to the broker. Keep service-mediated
+A successful replacement retires the whole predecessor binding, including at ordinary renewal.
+Close its physical connection and verify eviction. Prevent reuse of its credential and settle
+or fence its pending operations through their final handoffs before releasing native authority
+for the successor. The old socket does not stay open for unrelated rights. Do not retire a
+different lineage. An ordinary holder renewal with no policy eviction is a §10 exchange, not
+an interruption charged to a member or an entitlement to a free reconnect. If a separate
+policy withdrawal or collateral isolation interrupts a binding, account for that cause under
+§15.5 and this section, even if a renewal was in progress.
+
+Reserve one exclusive current attempt against the expected predecessor. A competing attempt
+on that lineage finds the reservation: it gets no credential, new start or independent slot.
+Only an authenticated retry of the reserved attempt can reconcile its outcome. Release the
+reservation only on ordered acceptance or proved failure, subject to the withdrawal fence
+below. Fence all other candidates before releasing native authority to the broker. Keep service-mediated
 use closed until positive broker evidence advances that attempt and expected head together.
 For rights the broker makes usable immediately at acceptance, the reservation must make that
 acceptance the sole possible successor: no competing head change, older usable credential or
@@ -9468,8 +9478,14 @@ be proved, refuse gains that depend on it. No accounting delay may keep withdraw
 
 A member requests a retirement or end of lifecycle when one of that member's
 principals, or the member as a person, issues the command that ends it. Count those reissues
-against that member too. A process exit or crash is an unwritten loss nobody requested. The
-switch that a member's first hide turns on is charged to the space, not to the member (§15.12).
+against that member too. A process exit or crash is an unwritten loss nobody requested.
+A launch, session admission, activation or change of served commands that only changes
+eligibility under unchanged policy consumes **zero member write-budget units**, including for
+mandatory viewer withdrawals. It remains subject to §15.12's outside-reach rate and share;
+each dispatched replacement still consumes a space batch slot. A policy or grant mutation in
+the same request retains its own write charge. A requested retirement remains chargeable as
+above. Do not waive either by calling the request an activation. The switch that a member's
+first hide turns on is charged to the space, not to the member (§15.12).
 When a member's count is spent, refuse that member's further writes that newly allow access. A
 write accepted before then is charged in full, and a charge beyond the count carries into the
 following windows until it is repaid. The refusal stores nothing and gives a reason that names
@@ -9591,16 +9607,57 @@ withdrawal. Test the mandatory replacement under the **current lower limit**, in
 unrelated held rights. If neither safe spelling fits, store neither the switch nor that forbid;
 leave existing admissions and coverage intact. With forbid writes already on, every issued
 and obtainable governed profile must already have this reservation under that same limit,
-including profiles that predate installation. An old enabled flag without that proof does not
-establish a conforming enabled mode. Later admissions must preserve the reservation. A supported
-withdrawal then commits and the fitting replacement preserves the unrelated held rights. A
-placement or capacity fault after admission is a fault, not the normal result of a member's
-withdrawal. No holder has to enable the higher size limit to use its existing reservation.
+including profiles that predate installation. Later admissions must preserve the reservation.
+A supported withdrawal in a reserved space commits and the fitting replacement preserves the
+unrelated held rights. A placement or capacity fault after admission is a fault, not the
+normal result of a member's withdrawal. No holder has to enable the higher size limit to use
+its existing reservation.
 
-Before either switch, removing an independently removable legacy grant remains available under
-the existing grant authority. Removing one literal allow with no dependents, for example, needs
-no new forbid, re-encoding of unrelated rows or larger gate. Preserve every unaffected admission.
-This does not create support for narrowing a pattern by adding a forbid to an unprepared space.
+An inherited forbid-write flag without a verified reservation puts the space in recovery.
+Keep every stored forbid in force. Do not clear the flag, roll back policy or treat the space
+as newly ungoverned. Refuse new forbid writes, new governed admissions, expansions of coverage
+and compiled gains until the authority completes the enabling census under the active limits.
+A failed census stores no enabling write. Recovery alone does not interrupt an existing,
+verifiably safe binding or its unchanged authorized renewal. Independent mediated-only changes
+that neither change forbids nor need the missing proof can proceed. Unwritten losses and
+separately authorized removals of existing grants still take effect; apply §15.5 to their
+entire effect. Do not implement such a removal by inserting a new forbid. Resume ordinary
+writes only after the census and its reservation commit against the same revision, admissions
+and placements. A flag, one fitting mint and the passage of time cannot exit recovery.
+
+Before the size switch, an independently removable legacy grant uses its existing grant
+authority and spelling. For a channel ACL that spells out each declared subscription and its
+history-create row, keep narrower declared rows even when a wildcard covers them. On deletion,
+remove only rows no longer supported. Do not compact the old list retroactively by the rule
+below. With other inputs fixed, removing only these rows cannot increase the signed length.
+Check the actual new credential and transport envelope: connection-specific inputs can differ.
+Conformance checks each stock issuer and applicable profile with fixed signing inputs: delete
+one grant, compare both permission sets and signed sizes, and verify that separately supported
+rights survive. Include a wildcard with independently supported contained rows. If deleting
+a grant requires adding rows, apply the inherited-encoding rule below rather than assuming
+the replacement shrinks. Preserve every unaffected admission. A deletion does not authorize
+narrowing a wildcard by installing a new forbid.
+
+An inherited issuer may instead have omitted narrower rows covered by a broad grant. Deleting
+the broad grant withdraws its authority even when spelling the still-allowed rights now costs
+more. Never infer residual grants from the old wildcard. Compute them from current authority,
+including any rights to future names. If neither a verified equivalent spelling nor an already
+authorized equivalent path fits, commit the authorized withdrawal, fence the old issuance and
+stop service on that binding under §15.5. Do not truncate unrelated rights and report a
+successful replacement. Report enforcement separately from the missing replacement to the
+writer and authenticated holder within their visibility; tell the authorized operator which
+active limit or missing proof prevents recovery. No shortage reauthorizes the deleted grant.
+
+There are two ways back. The issuer may replace the same binding once it proves equivalent
+remaining coverage and fit on an authorized placement. Only the space owner acting as a person
+may first request the higher size limit; that switch can refuse its census and need not make
+the replacement fit. Alternatively, an operator with existing lifecycle authority can separately
+stop the affected admission and confirm it can no longer renew or wake. Its owner may then
+request a new admission with fewer grants, which current policy and capacity can refuse. Do
+not select that loss on the holder's behalf. Until a replacement or new admission is actually
+accepted, report the binding unavailable. This is a compatibility limit for unreserved
+inherited encodings, not a continuity guarantee or permission to admit this state after a
+successful enabling census.
 
 Enabling policy writes, forbid writes, owner-keyed policy, the size bound, DM or role mediation,
 or scoped discovery requires the following check. Enabling forbid writes for the first time is
