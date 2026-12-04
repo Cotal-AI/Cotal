@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
-import { createSuite, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { createSuite, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, withDeadline } from "@cotal-ai/smoke-kit";
 import { CotalEndpoint, DEV_OWNER, dmDurable, dmStream, mintLifecycleUid, type Delivery } from "../src/index.js";
 import { dmDurableConfig, spaceMessageStreamConfigs } from "../src/streams.js";
 
@@ -74,16 +74,8 @@ try {
   const held = Promise.withResolvers<Delivery>();
   old.once("message", (_message, delivery) => held.resolve(delivery));
   await sender.unicastAttributed(old.ref().id, "held during sleep");
-  const timeout = new AbortController();
-  let heldDelivery: Delivery;
-  try {
-    heldDelivery = await Promise.race([held.promise, delay(5_000, undefined, { signal: timeout.signal }).then(() => {
-      throw new Error("old endpoint did not receive the held DM");
-    })]);
-  } finally {
-    timeout.abort();
-  }
-  assert.ok(heldDelivery.durable);
+  const heldDelivery = await withDeadline(held.promise, 5_000, "old endpoint receiving the held DM");
+  assert.ok(heldDelivery?.durable);
   await old.stop({ beforeClose: () => heldDelivery.nak() });
   await sender.unicastAttributed(old.ref().id, "first while asleep");
   await sender.unicastAttributed(old.ref().id, "second while asleep");
@@ -107,6 +99,30 @@ try {
   check("wake startup sees all three DMs once, including the handed-back DM", received.size === 3 &&
     received.get("held during sleep")?.join() === "2" && received.get("first while asleep")?.join() === "1" &&
     received.get("second while asleep")?.join() === "1", Object.fromEntries(received));
+
+  if (refusal === undefined) {
+    const unreturned = Promise.withResolvers<boolean>();
+    // The first listener acknowledges the initial batch only. Leave this later DM unacknowledged
+    // to model a copy the old process couldn't hand back.
+    waking.removeAllListeners("message");
+    waking.once("message", () => unreturned.resolve(true));
+    await sender.unicastAttributed(old.ref().id, "ack wait still running");
+    assert.ok(await withDeadline(unreturned.promise, 5_000, "old endpoint receiving the unreturned DM"));
+    await waking.stop();
+    await sender.unicastAttributed(old.ref().id, "ready despite the unreturned DM");
+    const beforeExpiry = Date.now();
+    const short = new CotalEndpoint({ ...opts, initialDmBatch: 32 });
+    endpoints.push(short);
+    const texts: string[] = [];
+    short.on("message", (message, delivery) => {
+      texts.push(message.parts.find((part) => part.kind === "text")?.text ?? "");
+      delivery.ack();
+    });
+    await short.start();
+    const elapsed = Date.now() - beforeExpiry;
+    check("wake with an overestimated backlog sees the ready DM without waiting for redelivery",
+      texts.join() === "ready despite the unreturned DM" && elapsed < 5_000, { texts, elapsed });
+  }
 } finally {
   await Promise.allSettled(endpoints.map((endpoint) => endpoint.stop()));
   await nc?.close();
