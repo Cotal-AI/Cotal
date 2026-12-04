@@ -42,6 +42,8 @@ copy keeps launching with its original connector generation until it is restarte
 
 After bare npm replacement, read commands use the validated previous retained connector inventory until reconciliation selects the running release's own set. Version reports pending reconciliation, and stale installed runtimes keep their version-skew remedy. These reads do not copy a set, publish selection records or recover a pending promotion in the previous set. Reconciliation still creates a separate current-release copy before changing connectors.
 
+If npm cannot fetch a newer version of an optional first-party extension, commands that do not need it can continue. The warning names the pending extension and tells you to run `cotal update` when the registry is reachable. Cotal does not load the stale extension. The next command that reconciles extensions retries without waiting for the one-minute delay used for missing packages already recorded at the current release.
+
 Automatic connector reconciliation launches seed children through the same logical installed entry as their parent. A retained package's physical entry does not select a second connector prefix. Other subprocesses keep their existing generation behavior.
 
 `pnpm smoke:retained-reads:live <A-pack> <B-pack> <C-pack> <new-private-root>` checks an install of A, a self-update to B and bare npm replacement with C. The three normal guarded closure packs must share a source revision. It verifies read-only inventory visibility, pending reconciliation, stale runtime refusal and a separate C selection after explicit reconciliation. Append `pending-promotion` to interrupt B's extension publication and check that C's reads leave that pending state untouched, without reconciling it.
@@ -85,7 +87,10 @@ Rollback restores captured connector configuration before verifying the previous
 It releases its own admission fences even when the daemon still runs the target generation.
 The updater pins recorded local Managers on Linux, macOS and Windows and continues with a mesh-naming notice if no local instance can be identified and the exchange refuses because several Managers are live.
 From 0.167.0, an update names and leaves untouched a Manager from an unregistered home, or one this home has no credentials to read, keeping its loaded version until it is restarted from its own home; on 0.166.3 or earlier, wait for or stop the other home's Manager from its own home, then run the same update.
-A successful manual update waits for an authorized target daemon generation, not its updater's loaded version.
+A manual update that activates a release waits for an authorized target daemon generation, not its updater's loaded version.
+If a hosted Manager is driving or recovering a workflow, the update returns without waiting for the run or stopping agents.
+`cotal daemon status` names the run and its space. An installed release activates automatically when the recorded service is idle.
+Starting with 0.191.1, the installed updater exits with status 0 if the new daemon is running and both the daemon and the updater confirm that a hosted Manager's broker is unreachable. It prints `machine daemon: hosted Manager for <space> is not connected: <reason>`. The daemon keeps trying to start that Manager, and automatic updates stay enabled if they were enabled before. If either check gets a response or cannot confirm the outage, including when a proxy is configured, self-update keeps waiting and rolls back if the Manager still cannot start. An outage of the identity provider or Manager authority alone does not allow offline completion when the broker answers. The first update from an older release, including 0.190.0 and 0.191.0, still uses the older updater's checks. Once an offline update completes, a later Manager startup failure does not trigger another update warning or rollback.
 Deferred activation explains why the updater did not restart the daemon. If the updater could not check custody, it does not report the daemon or its Managers as running.
 On Linux, an update without `XDG_RUNTIME_DIR` uses `/run/user/<effective uid>` for the systemd user manager only when it is a real directory owned by that user with mode `0700`.
 If the systemd user manager does not answer during a self-update, the verified CLI and connectors stay updated. The command exits with status 1 and reports the unactivated daemon. Run `cotal update` from a session where `systemctl --user show-environment` answers to finish activation.
@@ -315,6 +320,11 @@ It reports a failed reinstall instead of declaring the installation current.
 In npm offline mode, a manual `cotal update --self` skips the release check but can still repair
 damaged first-party extensions installed from npm at the running CLI's version, if npm has the
 packages cached. An unsuccessful offline repair names the affected extensions and still exits 0.
+When the registry is unreachable or npm is offline, a manual `cotal update --self` reconciles
+out-of-date built-ins from the installed CLI and first-party operator extensions from npm's cache
+after checking Manager continuity. It leaves the CLI in place, checks cached archives against
+npm's cached integrity values, and names any extensions it could not reconcile. If it reports
+that the harness integrations and local seed generation still need reconciliation, run `cotal update` with registry access.
 On Linux and macOS, `cotal update --self` also removes abandoned extension staging copies
 from the selected connector configuration, even when the CLI is current. Both `cotal update`
 and `cotal update --self` check the previous connector configuration recorded by the selected
@@ -527,13 +537,10 @@ user's interactive token at least privilege. It runs the guarded updater inside 
 The helper retains that job until native accounting reports no active members and a complete empty
 process list. A failed or timed-out drain does not admit another automatic update. The task has no
 recurring trigger or failure restart, and cleanup checks the recorded source and action before deletion.
-After a successful install and confirmed job drain, the same helper restarts the verified daemon
-service. It waits for the old process lifetime to end before starting the recorded task and checks
-the target daemon's authenticated status. The Windows service returns about 7 to 10 seconds after
-the old daemon exits (measured at 7.3 to 10.1 seconds across three successive activations). One
-240-second activation deadline covers these steps. An activation failure leaves the release
-installed and records a separate result in `update-windows-activation.json`; use Start service to
-recover. The helper never registers a replacement service or adds another supervisor.
+After a successful install and confirmed job drain, the helper records the installed release and
+leaves the background service, its Managers, and its agents running. The service uses the installed
+release the next time it starts. Automatic updates do not enable a service you stopped. If an
+interrupted update leaves the service stopped, choose Start service in the app.
 
 If the worker is interrupted while its helper survives, the helper drains its job and the normal
 failure budget permits a retry. If the helper dies in the same boot, automatic installation pauses.
@@ -616,6 +623,8 @@ one hour from the first observed contents. Retrying does not reset that wait.
 Retired records stay in a timestamped `update-recovery-retained-<timestamp>-<suffix>` folder in the
 Cotal home, normally `~/.cotal`. The command prints that folder. It never changes the snapshot
 named by a retired record. Daemon startup uses the same rules for restoring or retaining a rollback snapshot.
+Retiring an unusable record does not reset the automatic update failure count or bypass the wait
+after a failed attempt. Automatic installation stops after two failures for the same release.
 
 On Linux and macOS, if two installations share a Cotal home, `cotal spawn --detach` can
 still reach an existing local Manager when the interrupted update record and snapshot both identify

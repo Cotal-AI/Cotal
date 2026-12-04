@@ -7,12 +7,12 @@ import { updateNotice, updatePolicy, updateSummary, linuxUpdateRow, newerVersion
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
-import { forTerminal, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
+import { forTerminal, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, localOnlyLogoutNotice, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
 import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
-import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, servicePowerShown, type ServiceLine } from "./service-manage";
+import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, restartServiceFromSpace, servicePowerShown, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
 
@@ -534,16 +534,16 @@ async function runAccountAction(): Promise<void> {
           ...(target.fixPermissions ? { fixPermissions: true } : {}),
           ...(target.localOnly ? { localOnly: true } : {}),
         });
-        if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new Error("Sign-out was not confirmed. Refresh and check before retrying.");
-        if (target.localOnly) {
-          const uncertain = result.conversationCheck === "unavailable" || (typeof result.unconfirmedConversationCount === "number" && result.unconfirmedConversationCount > 0);
-          notice(`Signed out on this computer. Your provider session was not revoked.${uncertain ? " Cotal couldn't confirm that all saved conversations ended." : ""}`);
+        if (result.localLoginCleared === false) outcomes.push("You're still signed in. Cotal kept the newer sign-in.");
+        else {
+          if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new Error("Sign-out was not confirmed. Refresh and check before retrying.");
+          if (target.localOnly) notice(localOnlyLogoutNotice(result));
+          signedOutProviders.add(canonicalProvider(target.provider));
+          if (sameProvider(signedInProvider, target.provider)) signedInProvider = undefined;
+          const signedOutSpaces = target.localOnly && Array.isArray(result.disconnectedSpaces) ? result.disconnectedSpaces : target.spaces;
+          for (const space of signedOutSpaces) { if (typeof space === "string") { connections.delete(space); instances.delete(space); applicationRefusals.delete(space); } }
+          signedOutSuccess = true;
         }
-        signedOutProviders.add(canonicalProvider(target.provider));
-        if (sameProvider(signedInProvider, target.provider)) signedInProvider = undefined;
-        const signedOutSpaces = target.localOnly && Array.isArray(result.disconnectedSpaces) ? result.disconnectedSpaces : target.spaces;
-        for (const space of signedOutSpaces) { if (typeof space === "string") { connections.delete(space); instances.delete(space); applicationRefusals.delete(space); } }
-        signedOutSuccess = true;
       } catch (error) {
         const out = logoutFailureOutcome(error, s => shownSpaceLabel(accountSpaces.get(s)?.label, s), a => `${shownAgentName(a.name)} (${applicationName(a.application)})`, appPlatform);
         outcomes.push(out.summary);
@@ -650,6 +650,7 @@ const computerRows = new Map<string, ComputerSpace>();
 const connections = new Map<string, string>();
 let choosingSpace = false;
 let addingSpace = false;
+let addedManager: string | undefined;
 let selectionPending = false;
 let listOpened = false;
 const providers = new Map<string, string>();
@@ -900,13 +901,14 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
   detail.append(dot, `${status}${reason ? `: ${reason}` : ""}`);
   const restore = accountRow?.observed === "removed on this computer";
   const recovery = accountRow?.custodyRecovery;
-  const fix = accountRow && (accountRow.lastRefusal || recovery) ? spaceRowRefusal(accountRow) : undefined;
+  const fix = accountRow && (accountRow.lastRefusal || accountRow.windowsActivationDeferred === true || recovery) ? spaceRowRefusal(accountRow) : undefined;
   const label = fix?.label ?? (restore ? "Add" : "Remove");
   const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
   button.addEventListener("click", () => {
     if (fix?.action === "recover" && recovery) { if (window.confirm(`Move ${name.textContent} to the account you're signed in with?`)) void rowAction(space, false, recovery); }
     else if (fix?.action === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
     else if (fix?.action === "apps") openApps();
+    else if (fix?.action === "restart-service") { openSettings(); restartServiceFromSpace(); }
     else if (fix?.action === "check") void action(refresh);
     else if (fix?.action === "remove") { if (window.confirm(`Remove ${name.textContent} from this computer? Agents from this space stop running here.`)) void rowAction(space, false); }
     else void rowAction(space, restore);
@@ -1648,6 +1650,7 @@ el("connect").addEventListener("click", () => void action(async () => {
     applicationRefusals.delete(space); upgradeNeeded = false;
     instances.set(space, (result.manager as { instanceId: string }).instanceId);
     progress = progressNames.map(() => "done"); renderProgress();
+    addedManager = addingSpace ? instances.get(space) : undefined;
     completedSetup = true; addingSpace = false; choosingSpace = false; listOpened = true;
     state("launch-ready", space); notice(""); showStage("finished", true);
   } catch (error) {
@@ -1689,8 +1692,11 @@ function openDashboard(fromTray = false): void {
   const space = fromTray && !verified(selected) ? [...connections.keys()].find(name => verified(name) && providers.has(name) && catalogIds.has(name)) ?? selected : selected;
   const provider = providers.get(space) ?? (space === selected ? computerAccount?.idpUrl ?? el<HTMLInputElement>("provider").value.trim() : undefined);
   const spaceId = catalogIds.get(space), instanceId = instances.get(space);
-  if (computerAccount?.hostSupport === "supported" && computerAccount.mode !== "sign-in-required" && provider) void invoke("open_browser", { url: new URL("/machines", approvalUrl(provider)).href }).catch(refusal);
-  else if (verified(space) && spaceId && instanceId && provider) void invoke("open_browser", { url: machinesUrl(provider, spaceId, instanceId) }).catch(refusal);
+  if (computerAccount?.hostSupport === "supported" && computerAccount.mode !== "sign-in-required" && provider) {
+    const url = new URL("/machines", approvalUrl(provider));
+    if (!fromTray && spaceId && addedManager && instanceId === addedManager && verified(space)) url.searchParams.set("space", spaceId);
+    void invoke("open_browser", { url: url.href }).catch(refusal);
+  } else if (verified(space) && spaceId && instanceId && provider) void invoke("open_browser", { url: machinesUrl(provider, spaceId, instanceId) }).catch(refusal);
   else { openSettings(); notice("The dashboard needs a verified connection and the space's saved address. Refresh spaces before trying again."); }
 }
 el("dashboard").addEventListener("click", () => openDashboard());
@@ -1790,9 +1796,10 @@ async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<vo
       }
     }
     const next = result?.state === "needs-confirm" ? readServiceLines(result.lines ?? result.agents) : undefined;
-    if (next?.length) {
+    if (next) {
       if (review !== stopReviewGeneration) return;
       stopNames = next;
+      text("service-confirm-copy", next.length ? "Stopping the background service stops these agents:" : "No agents are running.");
       el("service-confirm-agents").replaceChildren(...stopNames.map(line => Object.assign(document.createElement("li"), { textContent: line.label })));
       el<HTMLDetailsElement>("service-log").open = false;
       renderSettings(); el("service-confirm-title").focus();
@@ -2021,6 +2028,8 @@ async function start(): Promise<void> {
     appPlatform = String(info.platform); appArch = String(info.arch);
     // The download button names this copy's own package from the first render, not only after Check now.
     if (appPlatform === "linux") await readLinuxPackage();
+    // One computer runs one Cotal: the terminal's cotal moves onto this app's command.
+    if (["linux", "darwin", "win32"].includes(appPlatform)) void request({ op: "command-line" }).catch((error: unknown) => notice(`Cotal could not move the terminal's cotal command onto this app. ${error instanceof Error ? error.message : String(error)}`, true));
     renderComputerName(String(info.machine)); text("version", `v${String(info.version)}`);
     const os = ({ darwin: "macOS", win32: "Windows", linux: "Linux" } as Record<string, string>)[String(info.platform)] ?? String(info.platform);
     const arch = info.platform === "darwin" && info.arch === "arm64" ? "Apple silicon" : ({ x64: "64-bit Intel / AMD", arm64: "ARM64", ia32: "32-bit Intel" } as Record<string, string>)[String(info.arch)] ?? String(info.arch);

@@ -15,7 +15,7 @@ import { ensureHostedManager, hostingPrerequisite } from "./hosting.js";
  * stay separate commands; this one does not absorb them.
  */
 import { lstatSync } from "node:fs";
-import { codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isWorkflowUpdateWait, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
 import { listIdpAccounts, normalizeIdpUrl } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
@@ -162,7 +162,7 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
     // second one that the lifetime lock refuses. Say so instead of leaving a unit that cannot run,
     // and do not quietly use the running daemon either, because it is not a persistent service.
     await refuseUnsupervisedDaemon(opts);
-    const installed = applyInstall(opts.paths, opts.daemonHome, opts.omittedRelativePathEntries);
+    const installed = await applyInstall(opts.paths, opts.daemonHome, opts.omittedRelativePathEntries);
     unit = installed.unit;
     outcome = "installed";
     detail = `${installed.unit} installed${installed.mechanism === "systemd-user" ? `, ${installed.lingerAlready ? "linger was already enabled" : "linger enabled"}` : ""}, restart ${installed.restart}, started by ${installed.wantedBy}`;
@@ -192,7 +192,16 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
       }
       if (reply.result.version !== opts.version || reply.result.protocol !== DAEMON_PROTOCOL_VERSION) {
         const hosted = (reply.result.managers ?? []).some((manager) => manager.state !== "stopped");
-        if (hosted) await managerViaDaemon(opts, { op: "managers-prepare-restart" });
+        if (hosted) {
+          try { await managerViaDaemon(opts, { op: "managers-prepare-restart" }); }
+          catch (error) {
+            if (!(error instanceof CommandFailure) || error.native?.code !== "GENERATION_PENDING") throw error;
+            detail = error.remedy ?? error.message;
+            steps.push({ step: "install", outcome: "pending", detail });
+            opts.report(detail, steps.at(-1));
+            return { unit, activeVersion: reply.result.version, restartedForVersion };
+          }
+        }
         let restarted;
         try { restarted = await restartInstalled(opts.paths, opts.daemonHome, false, opts.version, restartProgress(opts)); }
         catch (error) {
@@ -261,6 +270,12 @@ async function refreshApplicationsUnderClosure(opts: InstallOptions, steps: Setu
   opts.report("service: waiting for hosted Managers to confirm readiness and an idle restart fence; readiness observation waits up to 15s", { step: "manager", outcome: "running", detail: "waiting for hosted Managers to confirm readiness and an idle restart fence" });
   try { await managerViaDaemon(opts, { op: "managers-prepare-restart" }); }
   catch (error) {
+    if (error instanceof CommandFailure && error.native?.code === "GENERATION_PENDING") {
+      const step: SetupStep = { step: "manager", outcome: "pending", detail: error.remedy ?? error.message };
+      steps.push(step);
+      opts.report(step.detail, step);
+      return false;
+    }
     if (!application && error instanceof CommandFailure && error.native?.code === "SEATS_ACTIVE") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${error.message}. The new application will become available after the seats stop and setup runs again. No service was changed or restarted`, { native: error.native, remedy: error.remedy });
     throw error;
   }
@@ -581,6 +596,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     const newlyResolvable = hasNewApplications(manager);
     if (newlyResolvable) refreshed = await refreshApplications(effectiveOpts, steps);
     if (inspectedExisting || refreshed) manager = await managerViaDaemon(opts, { op: "manager-start", space: opts.space }) as HostedManager;
+    if (isWorkflowUpdateWait(manager.reason)) opts.report(manager.reason);
     steps.push({ step: "manager", outcome: manager.state, detail: manager.reason ?? manager.instanceId ?? manager.state });
     opts.report(`manager: ${manager.state}${manager.instanceId ? `, instance ${manager.instanceId}` : ""}`, steps.at(-1));
     if (manager.state !== "answering") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", manager.reason ?? "the hosted Manager is not answering yet", { remedy: manager.next ?? `read ${codeSpan(daemonCommandCopy("status", opts.daemonHome, [["--space", opts.space]]))}`, native: { code: manager.state.toUpperCase() } });
@@ -592,7 +608,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
       return missing ? missing[1]!.split(", ") : connector.agent === "(inventory)" ? [] : [connector.agent];
     }))];
     opts.report(`connectors: ${available.length} available`, { step: "applications", outcome: available.length ? "available" : "unavailable", detail: `${available.length} available`, applications: applications.length ? applications : Object.values(names) });
-    if (!available.length) {
+    if (!available.length && !isWorkflowUpdateWait(manager.reason)) {
       const claudeSetup = manager.connectors?.find(connector => connector.agent === "claude" && connector.reason?.startsWith("Claude wake channel setup failed:"));
       if (claudeSetup?.reason) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", claudeSetup.reason, { native: { code: "NO_AVAILABLE_CONNECTOR" } });
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "no available connector in the hosted Manager's environment", { remedy: `install ${applications.length ? applications.join(" or ") : "Claude Code, Codex, Hermes, Jcode, OpenCode or pi"} and make sure the application runs in this terminal, then run the same setup command again`, native: { code: "NO_AVAILABLE_CONNECTOR" } });
@@ -608,7 +624,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     }
     steps.push({ step: "connect", outcome: state, detail: message });
     opts.report(`connect: machine service ${state}; Manager launch-readiness is independent`, steps.at(-1));
-    return { space: opts.space, launchReady: true, state, manager, registration, ...("instanceId" in registration ? { instanceId: registration.instanceId } : {}), steps, ...(unit ? { unit } : {}) };
+    return { space: opts.space, launchReady: available.length > 0, state, manager, registration, ...("instanceId" in registration ? { instanceId: registration.instanceId } : {}), steps, ...(unit ? { unit } : {}) };
   }
   await requestRegistration(opts, steps);
   const end = await connectWhenApproved(opts, steps);

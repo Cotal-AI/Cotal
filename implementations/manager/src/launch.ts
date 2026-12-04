@@ -160,12 +160,10 @@ export function materializePersona(root: string, runId: string, a: MeshLaunchAge
   const dir = ensureDirNoSymlink(root, ".cotal", "run", runId, "agents");
   const path = resolve(dir, `${a.name}.md`);
   if (dirname(path) !== dir) throw new Error(`unsafe agent name "${a.name}" - persona path escapes ${dir}`);
-  const fm = ["---", `name: ${a.name}`];
-  if (a.role) fm.push(`role: ${scalar(a.role)}`);
-  if (a.model) fm.push(`model: ${scalar(a.model)}`);
-  if (a.variant) fm.push(`variant: ${scalar(a.variant)}`);
-  if (a.description) fm.push(`description: ${scalar(a.description)}`);
-  fm.push("---", "");
+  const { name, role, model, variant, description } = a;
+  const fm = stringifyYaml({ name, role, model, variant, description }, {
+    defaultStringType: "QUOTE_DOUBLE", defaultKeyType: "PLAIN", lineWidth: 0, doubleQuotedMinMultiLineLength: Infinity,
+  });
   const src = a.personaPath ?? "the manifest";
   const header = `<!-- Generated runtime artifact from a cotal mesh manifest (run ${runId}). Do NOT edit - regenerated on each launch and deleted by \`cotal down\`. Edit ${src} instead. This file is not a reusable persona and carries no access authority. -->`;
   const body = a.body ? `${a.body.trim()}\n` : "";
@@ -174,7 +172,7 @@ export function materializePersona(root: string, runId: string, a: MeshLaunchAge
   // made RE-launching an agent in the same run (a re-apply after a partial deploy failure, or a
   // re-pushed remote spec) fail EEXIST on a leftover from the first attempt.
   const tmp = resolve(dir, `.${a.name}.${randomBytes(4).toString("hex")}.tmp`);
-  writeFileSync(tmp, `${fm.join("\n")}${header}\n\n${body}`, { mode: 0o600, flag: "wx" });
+  writeFileSync(tmp, `---\n${fm}---\n${header}\n\n${body}`, { mode: 0o600, flag: "wx" });
   renameSync(tmp, path);
   return path;
 }
@@ -314,12 +312,4 @@ export function writeContinuityAssignment(root: string, assignment: Omit<Continu
   const tmp = join(dir, `.${assignment.name}.${randomBytes(4).toString("hex")}.tmp`);
   writeFileSync(tmp, JSON.stringify({ version: 1, ...assignment }, null, 2) + "\n", { mode: 0o600, flag: "wx" });
   renameSync(tmp, path);
-}
-
-/** Quote a frontmatter scalar so the agent-file parser reads it back unchanged (it strips a matching
- *  outer quote pair). Plain tokens pass through; anything with structural chars is double-quoted. */
-function scalar(v: string): string {
-  if (v === v.trim() && !/^\[/.test(v) && !/[:#"'\r\n]/.test(v)) return v;
-  if (!v.includes('"') && !/[\r\n]/.test(v)) return `"${v}"`;
-  return JSON.stringify(v.replace(/[\r\n]+/g, " "));
 }

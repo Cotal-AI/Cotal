@@ -249,7 +249,12 @@ try {
     check(`a ${fault} roster cannot rule out managers for the seats it saw`,
       read.envelope?.result?.managers === "unread" && (fault === "unpopulated" ? rows.length === 0 : rows.length > 0 && rows.every((row) => row.managed === null)), shown(read));
   }
-  const partialPlain = await run(["who", "--plain"], { SMOKE_WHO_WATCH_FAULT: "unpopulated", SMOKE_WHO_WATCH_TRACE: join(home, "partial-plain.json") }, faultPreload);
+  const presenceIntake = await openTelemetryIntake();
+  const partialPlain = await run(["who", "--space", space, "--plain"], { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: presenceIntake.url, SMOKE_WHO_WATCH_FAULT: "unpopulated", SMOKE_WHO_WATCH_TRACE: join(home, "partial-plain.json") }, faultPreload)
+    .finally(() => new Promise<void>(resolve => presenceIntake.server.close(() => resolve())));
+  const presenceEvents = presenceIntake.received.filter(row => row.event === "command");
+  check("an incomplete presence read records a fixed diagnostic without local details", presenceEvents.length === 1 && presenceEvents[0]?.errorCode === "OPERATION_PARTIAL" &&
+    presenceEvents[0].errorMessage === "the presence roster could not be read completely" && presenceEvents[0].errorStack === null && !JSON.stringify(presenceIntake.received).includes(space));
   check("a partial roster with no rows does not declare the space empty", partialPlain.status === 4 && partialPlain.stdout.includes("partial roster has no agent rows") && !partialPlain.stdout.includes("no agents present"), shown(partialPlain));
 
   const diagnosticMarker = "fixture: probe module failed";

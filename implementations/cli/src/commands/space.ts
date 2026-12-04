@@ -58,7 +58,7 @@ import { shellWord } from "../lib/endpoint-errors.js";
 import { registryFailure } from "../lib/registry-errors.js";
 import { displayCmd, displayRemedy } from "../lib/self-exec.js";
 import { checkRoot, SPACE_MODES } from "./meshes-add.js";
-import { ADD_FLAGS, spaceAdd, spaceCreate, spaceForget, validateLocalSpaceName } from "./space-registration.js";
+import { ADD_FLAGS, spaceAdd, spaceCreate, spaceForget, validateLocalSpaceName, validateRootFlag } from "./space-registration.js";
 import { spaceDelete } from "./space-delete.js";
 import { spaceExport } from "./space-export.js";
 import { journalRecordedElsewhere, stackRootGone } from "../lib/stack-journal.js";
@@ -167,8 +167,7 @@ export function validateSpaceArguments(args: ParsedArgs): void {
       });
     }
   }
-  if ((sub === "add" || sub === "create") && values.root !== undefined && !values.root.trim())
-    throw usage("--root cannot be empty");
+  if (sub === "add" || sub === "create") validateRootFlag(values.root);
   if (sub === "create") {
     if (args.positionals.length !== 2 || !name?.trim())
       throw usage("usage: cotal space create <name> [--root <dir>] [--adopt]");

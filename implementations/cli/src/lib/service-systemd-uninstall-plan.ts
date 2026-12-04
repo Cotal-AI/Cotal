@@ -6,7 +6,7 @@ import { serviceUninstallIntentFor } from "./service-uninstall-intent.js";
 import { fingerprintPrivateSystemdTree } from "./service-private-tree.js";
 import { instanceProjection, processServiceHost, type ServiceInstanceSnapshot } from "./service-instances.js";
 import { assertSystemdSource } from "./service-systemd-files.js";
-import { observeRecordedSupervisor } from "./service-systemd.js";
+import { observeRecordedSupervisor, settledSystemdUnit, systemdServiceExit } from "./service-systemd.js";
 import { serviceSupervisorStore } from "./service-supervision.js";
 import { serviceUnitActionFor } from "./service-unit-action.js";
 
@@ -19,7 +19,7 @@ export function inspectSystemdUninstall(definition: ServiceDefinitionSnapshot, s
   const receipt = saved?.record.value, host = processServiceHost();
   if (!saved || !receipt || receipt.mechanism !== "systemd-user" || receipt.instanceId !== selected.name || receipt.definition !== definition.name || receipt.definitionRevision !== definition.record.revision || receipt.machine !== host.machine || receipt.uid !== host.uid || selected.record.value.host.machine !== host.machine || selected.record.value.host.uid !== host.uid) throw new CommandFailure("refused", "CONFLICT", "the selected unit has no exact same-host supervisor receipt at the current definition revision", { target });
   const row = instanceProjection(selected);
-  if (row.supervisorRecord.fileObservation !== "matches-recorded-bytes" || !["stopped", "failed"].includes(row.recordedState) || !["gone", "previous-boot"].includes(row.observedProcess)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the original service incarnation or unit file is not settled and unchanged; no OS removal was authorized", { target });
+  if (row.supervisorRecord.fileObservation !== "matches-recorded-bytes") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the original service incarnation or unit file is not settled and unchanged; no OS removal was authorized", { target });
   try { assertSystemdSource(receipt.unitPath, receipt.unitSha256); }
   catch { throw new CommandFailure("refused", "CONFLICT", "the recorded unit source could not be read as the same private physical bytes; no removal effect was submitted", { target }); }
   try {
@@ -32,7 +32,9 @@ export function inspectSystemdUninstall(definition: ServiceDefinitionSnapshot, s
   try { privateTreeSha256 = fingerprintPrivateSystemdTree(receipt.privateHome); }
   catch { throw new CommandFailure("refused", "CONFLICT", "the private unit tree could not be read as a bounded unchanged owned store; no native disable was submitted", { target }); }
   if (privateTreeSha256 !== receipt.privateTreeSha256) throw new CommandFailure("refused", "CONFLICT", "the private unit tree differs from its install receipt; no changed private content was marked removable", { target });
-  const native = observeRecordedSupervisor(selected.record.value, row.supervisorRecord);
-  if (native.state !== "observed" || native.loadState !== "loaded" || native.activeState !== "inactive" || native.mainPid !== null || native.unitFileState !== "enabled" || native.daemonReloadRequired || native.dropInsReported) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the unchanged exact unit is not loaded, inactive and enabled without drop-ins; no disable or removal was authorized", { target });
-  return { target, receipt: saved, native };
+  const main = {};
+  const native = observeRecordedSupervisor(selected.record.value, row.supervisorRecord, main);
+  const exit = systemdServiceExit(selected.record.value, native, main);
+  if (!settledSystemdUnit(selected.record.value, native, exit)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the unchanged exact unit is not loaded, inactive and enabled without drop-ins; no disable or removal was authorized", { target });
+  return { target, receipt: saved, native, exit };
 }

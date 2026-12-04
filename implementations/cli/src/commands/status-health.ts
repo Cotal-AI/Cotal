@@ -70,6 +70,7 @@ import { instanceProjection, serviceInstances } from "../lib/service-instances.j
 import { readStackJournal, STACK_DEFINITION, stackRootGone, stackStartedWithoutManager, unusableStackJournal } from "../lib/stack-journal.js";
 import { askManager } from "@cotal-ai/workspace/control";
 import { managerStopImpactFacts } from "./status-stop-impact.js";
+import { usesRecordedBroker } from "./status-legacy.js";
 import { type Selected, type SelectedPreflight, type SelectedResult, type StatusResult, UnregisteredRoot } from "./status-model.js";
 
 /** The lease `holder` the delivery daemon THIS WORKSPACE launched would write, or `undefined` when it
@@ -222,6 +223,7 @@ export function processRecord(template: string, context: LocalProcessContext): {
 function pidFacts(record: ReturnType<typeof processRecord>): string[] {
   if (record.kind === "live" || record.kind === "dead" || record.kind === "unknown") return [`pid ${record.pid}`];
   if (record.kind === "unreadable") return [`pidfile unreadable: ${record.error}`];
+  if (record.kind === "unattributable") return ["unattributable pidfile"];
   return [];
 }
 
@@ -337,6 +339,7 @@ export type ManagerServiceStatus = {
   instanceId?: unknown;
   runtime?: unknown;
   stopImpact?: unknown;
+  slotLimit?: { maxAgents: number; aboveLimit: boolean; warning?: string };
   staticReconciliation?: {
     state?: unknown;
     lastSweep?: { error?: unknown };
@@ -380,7 +383,6 @@ async function managerHealth(target: MeshTarget, context: LocalProcessContext, c
   // A corrupt or kernel-unreadable LOCAL record is neither evidence that the manager is absent nor
   // permission to replace it with a network answer.  Name that failed local control surface first.
   if (processVerdict(record) === "refused") {
-    if (record.kind === "unattributable") facts.push("unattributable pidfile");
     if (record.kind === "unknown") facts.push("pid liveness unestablishable");
     return { name: "manager", verdict: "refused", facts };
   }
@@ -436,6 +438,8 @@ async function managerHealth(target: MeshTarget, context: LocalProcessContext, c
     facts.push(`service instance ${served.instanceId ?? "unreported"}`);
     facts.push(`runtime ${served.runtime ?? "unreported"}`);
     facts.push(...managerStopImpactFacts(served.stopImpact));
+    if (served.slotLimit?.aboveLimit) facts.push(`above the Manager's new-spawn slot limit of ${served.slotLimit.maxAgents}`);
+    if (served.slotLimit?.warning) facts.push(served.slotLimit.warning);
     const reconcile = served.staticReconciliation;
     if (!reconcile) {
       facts.push("static reconciliation not reported by this manager build");
@@ -466,7 +470,7 @@ async function managerHealth(target: MeshTarget, context: LocalProcessContext, c
     if (!noService) return { name: "manager", verdict: "refused", facts };
     const liveRecord = record.kind === "live";
     const hasLease = facts.some((fact) => fact.startsWith("lease holder "));
-    if (!liveRecord && !hasLease) {
+    if (!liveRecord && !hasLease && usesRecordedBroker(target)) {
       try {
         const journal = readStackJournal(context.root)?.journal;
         const pin = verifyIdentityPin(localProcessPath(MANAGER_OMITTED, context));
@@ -525,7 +529,6 @@ async function deliveryHealth(target: MeshTarget, context: LocalProcessContext, 
   }
   if (stopped) {
     if (record.kind === "dead") facts.push("stale pidfile");
-    if (record.kind === "unattributable") facts.push("unattributable pidfile");
     if (record.kind === "unknown") facts.push("pid liveness unestablishable");
     return { name: "delivery", verdict: renewalRefused ? "refused" : stopped, facts };
   }
@@ -602,7 +605,6 @@ async function webHealth(context: LocalProcessContext): Promise<ComponentHealth>
   }
   if (stopped) {
     if (record.kind === "dead") facts.push("stale pidfile");
-    if (record.kind === "unattributable") facts.push("unattributable pidfile");
     if (record.kind === "unknown") facts.push("pid liveness unestablishable");
     return { name: "web", verdict: stopped, facts };
   }
@@ -644,7 +646,8 @@ async function brokerHealth(target: MeshTarget, preflight: SelectedPreflight, st
     return { name: "broker", verdict: "refused", facts: ["registered address unavailable", "invalid broker address"] };
   try {
     const context = { root: target.root, space: target.space };
-    const journal = readStackJournal(target.root)?.journal;
+    const recorded = usesRecordedBroker(target);
+    const journal = recorded ? readStackJournal(target.root)?.journal : undefined;
     const serverKey = brokerUrlKey(target.server);
     if (journal?.space === target.space && brokerUrlKey(journal.server) === serverKey) {
       const member = journal.members.find((row) => row.role === "broker");
@@ -653,7 +656,7 @@ async function brokerHealth(target: MeshTarget, preflight: SelectedPreflight, st
       if (!instance || observed && ["gone", "foreign-pid", "previous-boot"].includes(observed))
         return { name: "broker", verdict: "absent", facts: [`registered ${address}`, observed ?? "no local instance"] };
       if (observed !== "running") return { name: "broker", verdict: "refused", facts: [`registered ${address}`, `local process ${observed}`] };
-    } else if (target.origin === "up" && target.mode !== "user" && (target.recordedServer === undefined || brokerUrlKey(target.recordedServer) === serverKey)) {
+    } else if (recorded && target.origin === "up" && target.mode !== "user") {
       const record = processRecord(NATS_PIDFILE, context);
       const verdict = processVerdict(record);
       if (verdict) return { name: "broker", verdict, facts: [`registered ${address}`, ...pidFacts(record), ...(record.kind === "dead" ? ["stale pidfile"] : [])] };
@@ -725,7 +728,8 @@ export async function printComponentHealth(selected: Selected, preflight: Select
         const { message, remedy } = workspaceErrorParts({ kind: "target", error: e });
         return printComponents([{ ...moved, facts: [...moved.facts, remedy === undefined ? message : `${message} - ${displayRemedy(remedy)}`] }]);
       }
-      const verdict = e.code === "not-started" ? "absent" : "refused";
+      const reason = e.code === "not-started" && e.details.rootProblem === "inaccessible" ? "inaccessible" : e.code;
+      const verdict = reason === "not-started" ? "absent" : "refused";
       const { message, remedy } = workspaceErrorParts({ kind: "target", error: e });
       const step = verdict === "absent" ? selectedHint : remedy === undefined ? undefined : displayRemedy(remedy);
       const diagnostic = e.code === "unknown-space" ? "the component status target is not registered"
@@ -733,7 +737,7 @@ export async function printComponentHealth(selected: Selected, preflight: Select
         : e.code === "not-started" ? "the component status target is not available"
         : undefined;
       if (diagnostic !== undefined) recordTelemetryError(diagnostic);
-      return printComponents([{ name: "target", verdict, facts: [e.code, starting ?? (report.channelSeedBlocksRestart || step === undefined || step === message ? message : `${message} - ${step}`)] }], diagnostic === undefined ? undefined : targetErrorCode(e.code));
+      return printComponents([{ name: "target", verdict, facts: [reason, starting ?? (report.channelSeedBlocksRestart || step === undefined || step === message ? message : `${message} - ${step}`)] }], targetErrorCode(e.code));
     }
     if (e instanceof UnregisteredRoot)
       return printComponents([{ name: "target", verdict: "refused", facts: ["unregistered-root", `no space is registered or prepared here for ${e.root}`] }]);

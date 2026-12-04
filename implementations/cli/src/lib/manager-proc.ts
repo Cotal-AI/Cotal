@@ -205,8 +205,10 @@ function windowsSupervisorMayServe(space: string, installedEntry?: string): bool
   const shell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; " +
     "ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process -Property ProcessId,Name,CommandLine | Select-Object ProcessId,Name,CommandLine)";
+  // Windows PowerShell starts slowly on a busy computer, and an update usually runs on one, so the limit leaves
+  // room for that. The listing itself takes a fraction of a second on an idle computer.
   const result = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
-    encoding: "utf8", timeout: 15_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+    encoding: "utf8", timeout: 60_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
   });
   const inspect = 'Check Windows process inspection with `powershell.exe -NoProfile -Command "Get-CimInstance Win32_Process"`.';
   const failed = () => new Error(`local Manager continuity cannot be established: Windows process inspection could not list the process table. ${inspect}`);
@@ -360,6 +362,7 @@ export type ManagerStartOpts = {
   maxSessions?: number;
   managerName?: string;
   managerSeatCap?: SeatCap;
+  managerMaxAgents?: number;
 };
 
 export function startManagerDetached(
@@ -407,6 +410,7 @@ export function startManagerDetached(
     ...(o.wsPort !== undefined ? ["--ws-port", String(o.wsPort)] : []),
     ...(o.maxSessions !== undefined ? ["--max-sessions", String(o.maxSessions)] : []),
     ...(o.managerSeatCap !== undefined ? ["--seat-cap", seatCapText(o.managerSeatCap)] : []),
+    ...(o.managerMaxAgents !== undefined ? ["--max-agents", String(o.managerMaxAgents)] : []),
   ];
   // This is an INTERNAL child re-exec: the `up`/`spawn` that reached here already ran the first-run
   // connector seed, so the manager skips it on boot (a direct `cotal supervise` still seeds).

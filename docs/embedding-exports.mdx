@@ -154,6 +154,12 @@ serve actor and serializes it through `principalKey`, validating both tokens. Us
 host derives the serve principal from an instance id. APIs that already receive a serve actor
 serialize that supplied actor with `principalKey(owner, serveActor).key`.
 
+`remoteManagerKeeperActor(instanceId, targetActor)` and
+`remoteManagerKeeperPrincipal(owner, instanceId, targetActor)` from `@cotal-ai/core` derive the
+keeper actor and principal for one Manager instance and target alias. The principal is distinct
+from the Manager's serve principal. Use it with `evict-family-principal` to check that the
+keeper's live connections are gone. This check does not revoke a preloaded JWT before expiry.
+
 
 ### Pooled renewal authority
 

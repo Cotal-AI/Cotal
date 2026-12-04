@@ -356,6 +356,10 @@ async function interruptedStopAfterReboot(space: string, cutBeforePublication = 
     check(`the same boot refuses a replacement after an interrupted ${cutBeforePublication ? "unpublished" : "published"} stop`,
       refused.status === (cutBeforePublication ? 3 : 2) && JSON.parse(refused.stdout).error?.code === (cutBeforePublication ? "OPERATION_UNKNOWN" : "LIFECYCLE_BLOCKED")
       && current()?.hash === retained.hash, out(refused));
+    const { error } = JSON.parse(refused.stdout);
+    check("the replacement refusal describes only the stop evidence available", cutBeforePublication
+      ? error.message.includes("terminal stop was not confirmed") && !error.message.includes("retained stop request") && error.remedy.includes(`inspect the original instance with \`cotal service status manager --instance ${initial.name} --space ${space}\``)
+      : error.message.includes("native stop request is retained") && error.remedy.includes("inspect the original request"));
     // Model a reboot followed by a CLI upgrade in the private instance record.
     const { host, adapter } = retained.record.value;
     assert.ok(host.platform !== "win32");
@@ -502,10 +506,12 @@ try {
     // ---- --idle-exit applies to one start: the manager stops itself once it holds no agents --------
     const misplaced = cotal(["service", "stop", "mgr", "--space", SPACE, "--idle-exit", "5", "--yes"]);
     check("--idle-exit on anything but start is a usage refusal", misplaced.status !== 0 && out(misplaced).includes("--idle-exit belongs to start"), out(misplaced));
-    const other = cotal(["service", "add", "idleother", "--exec", "sleep 30", "--space", SPACE]);
+    writeFileSync(join(root, "idleother.sh"), "#!/bin/sh\n: > idleother-started\n", { mode: 0o700 });
+    const other = cotal(["service", "add", "idleother", "--exec", "./idleother.sh", "--space", SPACE]);
+    assert.equal(other.status, 0, out(other));
     const otherStart = cotal(["service", "start", "idleother", "--space", SPACE, "--idle-exit", "5"]);
     check("--idle-exit on another service is refused before anything launches",
-      other.status === 0 && otherStart.status !== 0 && out(otherStart).includes("--idle-exit belongs to the manager") && serviceInstances(SPACE, "idleother").length === 0, out(otherStart));
+      otherStart.status === 1 && out(otherStart).includes("--idle-exit belongs to the manager") && serviceInstances(SPACE, "idleother").length === 0 && !existsSync(join(root, "idleother-started")), out(otherStart));
     cotal(["service", "remove", "idleother", "--space", SPACE, "--yes"]);
     const idle = cotal(["service", "start", "mgr", "--space", SPACE, "--idle-exit", "2"]);
     const idleRow = serviceInstances(SPACE, "mgr")[0]?.record.value;
@@ -557,8 +563,10 @@ try {
       const doc = JSON.parse(preview.stdout) as { result?: { serviceChecks?: typeof checks }; warnings?: typeof warnings };
       checks = doc.result?.serviceChecks ?? []; warnings = doc.warnings ?? [];
     } catch { /* the cell reports the output */ }
-    check("bare down --dry-run lists the running service, warns that the real stop would refuse, and changes nothing",
-      preview.status === 4 && checks.length === 1 && checks[0]?.definition === "mgr" && checks[0].instanceId === live?.name && checks[0].action === "stop-first"
+    const stoppedManager = serviceInstances(SPACE, "manager").find(row => row.record.value.nativeStop?.nativeStop === "returned");
+    check("bare down --dry-run distinguishes the stopped Manager and running service, warns that the real stop would refuse, and changes nothing",
+      preview.status === 4 && checks.length === 2 && !!stoppedManager && checks.some(row => row.definition === "manager" && row.instanceId === stoppedManager.name && row.action === "already-stopped")
+        && checks.some(row => row.definition === "mgr" && row.instanceId === live?.name && row.action === "stop-first")
         && warnings.some((w) => w.code === "LIFECYCLE_BLOCKED" && w.message?.startsWith("the real stop would refuse: ") && w.message.includes(stopCommand))
         && liveState() === "running" && await isReachable(SERVER), out(preview));
     const preserve = cotal(["down", "--preserve-state"]);

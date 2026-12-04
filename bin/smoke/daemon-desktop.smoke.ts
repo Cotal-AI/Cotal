@@ -147,6 +147,14 @@ try {
   const status = await request({ op: "status" });
   check("kernel-authenticated bridge reaches the actual daemon pid", status.ok === true && status.result.pid === process.pid);
   check("local readiness is explicit", status.result.state === "ready");
+  for (const id of ["hold", "hold-again"]) {
+    const peer = await openVerified({ paths });
+    try {
+      peer.write(`${JSON.stringify({ v: 1, id, op: "service-hold-admission" })}\n`);
+      const reply = JSON.parse(await readLine(peer, 5000));
+      check("the live daemon grants a connection-scoped hold with a fresh agent list", reply.ok === true && reply.id === id && Array.isArray(reply.result.agents) && reply.result.agents.length === 0);
+    } finally { peer.end(); await new Promise<void>(resolve => peer.once("close", resolve)); }
+  }
   const managed = join(root, "managed"); mkdirSync(managed, { mode: 0o700 });
   const selected = await request({ op: "status" }, { daemonHome: managed });
   check("lazy resolution preserves the explicitly selected daemon home", selected.ok === false && selected.error.code === "NOT_RUNNING");
@@ -166,7 +174,7 @@ try {
   check("desktop reply carries saved catalog kind and role", metadata.ok === true && metadata.result.spaces[0]?.kind === "personal" && metadata.result.spaces[0]?.role === "owner");
   for (const flags of [[], ["--plain"]]) {
     const refused = await request({}, { cli: ["spaces", "--refresh", ...flags], exit: 2 });
-    check(`unsigned-in CLI refresh ${flags.join(" ") || "default"} refuses with a sign-in step`, refused.stdout.includes("saved-local") && refused.stdout.includes("Catalog refresh: not-signed-in") && !refused.stdout.includes("Catalog refresh: complete") && refused.stderr.includes("No provider is signed in") && refused.stderr.includes("cotal daemon login --idp <url>"));
+    check(`unsigned-in CLI refresh ${flags.join(" ") || "default"} refuses with a sign-in step`, refused.stdout.includes("saved-local") && refused.stdout.includes("Catalog refresh: not-signed-in") && !refused.stdout.includes("Catalog refresh: complete") && refused.stderr.includes("No provider is signed in") && /cotal daemon login --idp (?:'<url>'|<url>)/.test(refused.stderr));
   }
   const refused = await request({}, { cli: ["spaces", "--refresh", "--json"], exit: 2 });
   check("unsigned-in JSON refresh retains the list with an authentication refusal", refused.outcome === "refused" && refused.error.code === "AUTH_REQUIRED" && refused.result.refresh === "not-signed-in" && refused.result.spaces[0]?.space === "saved-local");
@@ -296,6 +304,10 @@ try {
     rmSync(paths.socket, { force: true });
     lock.release();
   }
+  const confirmedEmptyRestart = await request({ op: "restart", confirm: true, agents: [] });
+  assert.equal(confirmedEmptyRestart.error?.native?.code, "SERVICE_ABSENT",
+    `confirming an empty list must reach service dispatch: ${JSON.stringify(confirmedEmptyRestart)}`);
+  checks++;
   console.log(`daemon-desktop: ${checks} passed, 0 failed (native Linux IPC; no service install, login or broker)`);
 } finally {
   await daemon?.close();

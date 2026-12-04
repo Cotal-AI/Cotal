@@ -17,7 +17,7 @@ import { archiveHostedDiagnostics, writeHostedSeatRecorder } from './hosted-cons
 import { captureDaemonDiagnostics, inspectInstalledUpdateRoute } from './daemon-cell-diagnostics.mjs';
 import { evaluateManualDaemonState } from './daemon-manual-acceptance.mjs';
 import { compareVersions } from './upgrade-matrix-plan.mjs';
-import { candidateSourceIdentity, hostedManagerRestored, hostedManagerRetryAfter, intermediateWholeMachine } from './candidate-next-evidence.mjs';
+import { candidateSourceIdentity, hostedManagerRestored, hostedManagerRetryAfter, intermediateWholeMachine, manualNpmOfflineLaunchPassed } from './candidate-next-evidence.mjs';
 export { hostedManagerRetryAfter } from './candidate-next-evidence.mjs';
 import { matchSource16410Refusal } from './source-16410-refusal.mjs';
 import { matchKnownRefusal } from './upgrade-matrix-refusals.mjs';
@@ -344,6 +344,27 @@ export function configureCandidateRegistry(home, registry) {
     else unlinkSync(path);
   };
 }
+
+async function manualNpmOfflineLaunch(cotal, observeExtensions, env, home, space) {
+  const broken = 'http://127.0.0.1:1';
+  const restore = configureCandidateRegistry(home, broken);
+  const previous = env.npm_config_registry;
+  env.npm_config_registry = broken;
+  try {
+    const command = await cotal('bare manual npm launch gate when registry unreachable', ['space', 'forget', space]);
+    const runtimes = await cotal('bare manual npm runtimes while registry unreachable', ['runtimes', '--json']);
+    const { root, extensions } = await observeExtensions('offline manual npm extension root');
+    const installedExtensions = extensions.map(({ pkg }) => {
+      const path = join(root, 'node_modules', pkg, 'package.json');
+      return { pkg, version: existsSync(path) ? json(path).version : undefined };
+    });
+    return { command, runtimes, extensions, installedExtensions };
+  } finally {
+    restore();
+    env.npm_config_registry = previous;
+  }
+}
+
 export async function policyRegistry(version) {
   assert.match(version, /^\d+\.\d+\.\d+$/);
   const requests = [];
@@ -992,6 +1013,9 @@ export async function matrixCell(options) {
           if (followOnAction === 'self') {
             update = await cotal('candidate follow-on self update under test', ['update', '--self']);
           } else if (followOnAction === 'npm') {
+            for (const space of ['manual-npm-gate-offline', 'manual-npm-gate-online']) {
+              ok(await cotal(`prepare ${space}`, ['space', 'create', space, '--root', join(root, space)]), 'prepare launch gate probe');
+            }
             npmInstall = ok(await npmCall('manual npm install follow-on target', ['install', '-g', '--prefix', prefix, `cotal-ai@${report.target}`, '--no-audit', '--no-fund']), 'manual npm follow-on install');
             const bareVersion = await cotal('bare manual npm CLI version observation', ['--version']);
             const bareRoute = inspectInstalledUpdateRoute(pkg, process.platform);
@@ -1019,23 +1043,8 @@ export async function matrixCell(options) {
               if (entry.version === report.target) return true;
               return entry.version === report.candidateNext.targetVersion && remedyPresent;
             });
-            env.npm_config_registry = 'http://127.0.0.1:1';
-            const restoreBrokenRegistry = configureCandidateRegistry(home, 'http://127.0.0.1:1');
-            let launchGateRefusal;
-            try {
-              launchGateRefusal = await cotal('bare manual npm launch gate refusal when registry unreachable', ['space', 'forget', 'manual-npm-gate-probe']);
-            } finally {
-              restoreBrokenRegistry();
-              env.npm_config_registry = overlay.url;
-            }
-            const refusalObservation = await observeExtensions('refused manual npm extension root');
-            const refusalExtensions = refusalObservation.extensions;
-            const refusalInstalledExtensions = refusalExtensions.map(entry => {
-              const path = join(refusalObservation.root, 'node_modules', entry.pkg);
-              const metadata = existsSync(join(path, 'package.json')) ? json(join(path, 'package.json')) : undefined;
-              return { pkg: entry.pkg, version: metadata?.version };
-            });
-            const launchGateReconcile = await cotal('bare manual npm launch gate reconciles official extensions', ['space', 'forget', 'manual-npm-gate-probe']);
+            const launchGateOffline = await manualNpmOfflineLaunch(cotal, observeExtensions, env, home, 'manual-npm-gate-offline');
+            const launchGateReconcile = await cotal('bare manual npm launch gate reconciles official extensions', ['space', 'forget', 'manual-npm-gate-online']);
             const launchGateVersion = await cotal('bare manual npm version after launch gate', ['--version']);
             const launchGateRuntimes = await cotal('bare manual npm runtimes after launch gate', ['runtimes', '--json']);
             const launchGateTmuxRow = launchGateRuntimes.exit === 0 ? JSON.parse(launchGateRuntimes.stdout).result?.items?.find(row => row.name === 'tmux') : undefined;
@@ -1099,8 +1108,8 @@ export async function matrixCell(options) {
               noRecoveryRecord: bareRecovery === null,
               extensionsAtTargetOrNamedWithRemedy: bareExtensionsAccounted,
               staleTmuxRefusedWithRemedyBeforeReconcile: [0, 4].includes(bareRuntimes.exit) && typeof bareTmuxRow?.error === 'string' && bareTmuxRow.error.includes(`@cotal-ai/tmux is ${report.candidateNext.targetVersion} and this cotal is ${report.target} - run \`cotal update --self\` to reconcile this installation`),
-              launchGateRefusesWhenUnreachableWithRemedy: launchGateRefusal.exit === 2 && /run `cotal update --self` to reconcile this installation/.test(launchGateRefusal.stdout + launchGateRefusal.stderr) && refusalExtensions.some(entry => entry.pkg === '@cotal-ai/tmux' && entry.version === report.candidateNext.targetVersion) && refusalInstalledExtensions.some(entry => entry.pkg === '@cotal-ai/tmux' && entry.version === report.candidateNext.targetVersion),
-              launchGateReconcilesOfficialExtensionsAndLoadsTmux: launchGateVersion.exit === 0 && cliReportsVersion(launchGateVersion.stdout, report.target) && !/Reconciliation pending/.test(launchGateVersion.stdout) && launchGateTmuxRow?.state === 'installed' && launchGateTmuxRow?.package === '@cotal-ai/tmux' && launchGateTmuxRow?.error === null && launchGateExtensions.length >= 8 && launchGateExtensions.every(entry => entry.version === report.target && launchGateInstalledExtensions.find(row => row.pkg === entry.pkg)?.version === report.target),
+              launchGateContinuesWhenUnreachableWithRemedy: manualNpmOfflineLaunchPassed(launchGateOffline, report.candidateNext.targetVersion, report.target),
+              launchGateReconcilesOfficialExtensionsAndLoadsTmux: launchGateReconcile.exit === 0 && launchGateVersion.exit === 0 && cliReportsVersion(launchGateVersion.stdout, report.target) && !/Reconciliation pending/.test(launchGateVersion.stdout) && launchGateTmuxRow?.state === 'installed' && launchGateTmuxRow?.package === '@cotal-ai/tmux' && launchGateTmuxRow?.error === null && launchGateExtensions.length >= 8 && launchGateExtensions.every(entry => entry.version === report.target && launchGateInstalledExtensions.find(row => row.pkg === entry.pkg)?.version === report.target),
               scheduledCheckReconcilesPendingExtensionsAndLoadsTmux: /Reconciliation pending: Run `cotal update` to reconcile this home's extensions\./.test(pendingBeforeScheduled.stdout) && scheduledAttempt?.version === report.target && scheduledAttempt?.result === `updated to ${report.target}` && scheduledVersion.exit === 0 && cliReportsVersion(scheduledVersion.stdout, report.target) && !/Reconciliation pending/.test(scheduledVersion.stdout) && scheduledTmuxRow?.state === 'installed' && scheduledTmuxRow?.package === '@cotal-ai/tmux' && scheduledTmuxRow?.error === null && scheduledExtensions.length >= 8 && scheduledExtensions.every(entry => entry.version === report.target && scheduledInstalledExtensions.find(row => row.pkg === entry.pkg)?.version === report.target),
             };
             const bareBytes = Buffer.from(JSON.stringify({
@@ -1111,14 +1120,14 @@ export async function matrixCell(options) {
               recovery: bareRecovery,
               extensions: bareExtensions,
               installedExtensions: bareInstalledExtensions,
-              launchGateRefusal: { command: launchGateRefusal, extensions: refusalExtensions, installedExtensions: refusalInstalledExtensions },
+              launchGateOffline,
               launchGateReconcile: { command: launchGateReconcile, version: launchGateVersion, runtimes: launchGateRuntimes, extensions: launchGateExtensions, installedExtensions: launchGateInstalledExtensions },
               scheduledReconcile: { pendingBefore: pendingBeforeScheduled, attempt: scheduledAttempt, version: scheduledVersion, runtimes: scheduledRuntimes, daemonStatus: scheduledDaemonStatus, extensions: scheduledExtensions, installedExtensions: scheduledInstalledExtensions },
               checks: bareChecks,
             }));
             const bareCommands = { artifact: `${id}-bare-manual-npm.txt`, bytes: bareBytes.length, sha256: digest(bareBytes) };
             writeFileSync(join(output, bareCommands.artifact), bareBytes, { flag: 'wx', mode: 0o600 });
-            bareNpmObservation = { passed: Object.values(bareChecks).every(Boolean), selectedCliVersion: bareRoute.selectedCliVersion, packageManagerRecordVersion: bareRoute.packageManagerRecordVersion, updateRoute: bareRoute.updateRoute, daemonVersion: bareDaemon?.version, recovery: bareRecovery, extensions: bareExtensions, installedExtensions: bareInstalledExtensions, remedyPresent, versionCommand: bareVersion, daemonStatusCommand: bareDaemonStatus, runtimesCommand: bareRuntimes, launchGateRefusal: { command: launchGateRefusal, extensions: refusalExtensions, installedExtensions: refusalInstalledExtensions }, launchGateReconcile: { command: launchGateReconcile, version: launchGateVersion, runtimes: launchGateRuntimes, extensions: launchGateExtensions, installedExtensions: launchGateInstalledExtensions }, scheduledReconcile: { pendingBefore: pendingBeforeScheduled, attempt: scheduledAttempt, version: scheduledVersion, runtimes: scheduledRuntimes, daemonStatus: scheduledDaemonStatus, extensions: scheduledExtensions, installedExtensions: scheduledInstalledExtensions }, checks: bareChecks, commands: bareCommands };
+            bareNpmObservation = { passed: Object.values(bareChecks).every(Boolean), selectedCliVersion: bareRoute.selectedCliVersion, packageManagerRecordVersion: bareRoute.packageManagerRecordVersion, updateRoute: bareRoute.updateRoute, daemonVersion: bareDaemon?.version, recovery: bareRecovery, extensions: bareExtensions, installedExtensions: bareInstalledExtensions, remedyPresent, versionCommand: bareVersion, daemonStatusCommand: bareDaemonStatus, runtimesCommand: bareRuntimes, launchGateOffline, launchGateReconcile: { command: launchGateReconcile, version: launchGateVersion, runtimes: launchGateRuntimes, extensions: launchGateExtensions, installedExtensions: launchGateInstalledExtensions }, scheduledReconcile: { pendingBefore: pendingBeforeScheduled, attempt: scheduledAttempt, version: scheduledVersion, runtimes: scheduledRuntimes, daemonStatus: scheduledDaemonStatus, extensions: scheduledExtensions, installedExtensions: scheduledInstalledExtensions }, checks: bareChecks, commands: bareCommands };
             check('bare manual npm install reaches target in-place and names any pending extension reconciliation', bareNpmObservation.passed, bareNpmObservation);
             update = await cotal('reconcile manual npm follow-on target', ['update', '--self']);
           } else {

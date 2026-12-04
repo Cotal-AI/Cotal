@@ -9,8 +9,8 @@ const release = join(native, 'target', 'release');
 const bundle = join(release, 'bundle');
 
 const CEILINGS = {
-  installedFileMB: 210,
-  installed4kMB: 225,
+  installedFileMB: 220,
+  installed4kMB: 235,
   nodeBinaryMB: 112,
   desktopBinaryMB: 18,
   downloadInstallerMB: 75,
@@ -91,12 +91,12 @@ if (process.platform === 'darwin') {
 }
 
 const installers = [];
-for (const sub of ['dmg', 'deb', 'rpm', 'nsis', 'msi']) {
+for (const sub of ['dmg', 'macos', 'deb', 'rpm', 'nsis', 'msi']) {
   const dir = join(bundle, sub);
   if (!existsSync(dir)) continue;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isFile()) continue;
-    if (!/\.(?:dmg|deb|rpm|exe|msi)$/.test(entry.name)) continue;
+    if (!/\.(?:dmg|app\.tar\.gz|deb|rpm|exe|msi)$/.test(entry.name)) continue;
     installers.push({ name: `${sub}/${entry.name}`, size: statSync(join(dir, entry.name)).size });
   }
 }

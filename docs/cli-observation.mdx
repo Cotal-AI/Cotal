@@ -171,6 +171,8 @@ folder if the stop records no manager or the broker's payload limit is too low t
 `watch --json` emits versioned watch NDJSON records from the same MeshView as the terminal.
 A missing flag value, an invalid `--server` URL or an empty `--space` value emits a `USAGE_INVALID`
 `error` record followed by an `end` record with `reason: "setup-failed"`. The command exits 1 without connecting.
+If `--space` names an unknown space, the JSON error suggests a local space inventory that also returns JSON. You can run it from another folder without a global CLI installation.
+An invalid local telemetry configuration also returns `error` and `end` for JSON watch, history follow and membership follow requests, before the observation starts.
 If the observer fails before writing any records, it writes `error` and `end`, then exits without
 waiting for the broker to close its socket.
 With a valid `--json` or `-j`, an extra `--json=false` is refused in the same stream format,

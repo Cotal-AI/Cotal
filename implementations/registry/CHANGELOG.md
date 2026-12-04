@@ -1,5 +1,47 @@
 # @cotal-ai/registry
 
+## 0.193.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.193.1
+
+## 0.193.0
+
+### Patch Changes
+
+- Updated dependencies [93b87ad]
+- Updated dependencies [8e93317]
+- Updated dependencies [253ee13]
+- Updated dependencies [0a93307]
+- Updated dependencies [75d84a4]
+- Updated dependencies [dc71cca]
+- Updated dependencies [266fb23]
+- Updated dependencies [0649c1b]
+- Updated dependencies [7cfb917]
+- Updated dependencies [418acaa]
+- Updated dependencies [77b1120]
+- Updated dependencies [329441e]
+- Updated dependencies [5f78961]
+- Updated dependencies [6ba071c]
+- Updated dependencies [9b67c97]
+  - @cotal-ai/core@0.193.0
+
+## 0.192.0
+
+### Patch Changes
+
+- Updated dependencies [514ac83]
+- Updated dependencies [3190afb]
+- Updated dependencies [80e3722]
+- Updated dependencies [440df45]
+- Updated dependencies [e71774a]
+- Updated dependencies [37a1e8f]
+- Updated dependencies [cfecdb5]
+- Updated dependencies [1686957]
+- Updated dependencies [9affd39]
+  - @cotal-ai/core@0.192.0
+
 ## 0.191.0
 
 ### Patch Changes

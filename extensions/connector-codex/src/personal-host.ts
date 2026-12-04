@@ -25,6 +25,7 @@ export interface ApprovalNotice { name: string; status: "approved" | "denied" | 
 interface CodexPersonalHostOptions {
   cotal: () => readonly string[];
   env: NodeJS.ProcessEnv;
+  cwd?: string;
   /** Codex's own record of a thread. */
   thread: (id: string) => Promise<CodexThreadFacts>;
   /** Tell the conversation what the person decided. */
@@ -44,6 +45,8 @@ interface Held {
   thread: string;
   dir?: string;
   resumable?: boolean;
+  retireSession?: boolean;
+  releaseProofless?: boolean;
   retireRequested?: boolean;
   events?: CodexPersonalEvents;
   closing?: Promise<boolean>;
@@ -51,12 +54,26 @@ interface Held {
   unfinished?: string;
 }
 
-type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant }
-  | ({ ok: false; pending: true; error?: string } & ConversationPending)
+async function closeApproval(h: Held, call: (args: string[]) => Promise<Reply>, retire: (dir?: string) => Promise<void>): Promise<void> {
+  if (h.retireRequested && h.retireSession) {
+    const reply = await call(["retire-session", "--session", h.thread]);
+    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "conversation approval retirement is unconfirmed");
+  } else if (h.retireRequested || !h.resumable) await retire(h.dir);
+  else if (h.releaseProofless && h.dir) {
+    const reply = await call(["release", "--dir", h.dir]);
+    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "proofless credential cleanup is unconfirmed");
+  }
+}
+
+type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; savedApproval?: string }
+  | ({ ok: false; pending: true; error?: string; watchOnly?: true } & ConversationPending)
   | { ok: false; pending?: false; taken?: true; error?: string; refused?: "denied" | "expired" | "refused"; retryable?: boolean };
 
 interface Watch {
+  watchOnly?: true;
   name: string;
+  space?: string;
+  selection?: ConversationSelection;
   args: string[];
   cwd: string;
   approval: ConversationApprovalPending;
@@ -101,6 +118,17 @@ function launchEnv(base: NodeJS.ProcessEnv, printed: Record<string, string>): No
   return { ...env, ...printed };
 }
 
+function identityCall(o: CodexPersonalHostOptions, args: string[], cwd: string): Promise<Reply> {
+  return new Promise((resolve, reject) => {
+    const cotal = o.cotal();
+    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd, env: o.env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
+      try { resolve(JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Reply); }
+      catch { reject(new Error((args[0] === "provision" && typeof error?.code === "number" ? appIdentityDiagnostic(stderr) : undefined)
+        ?? "the Cotal CLI did not return an identity result; any saved request was retained for recovery")); }
+    });
+  });
+}
+
 export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPersonalHost {
   const held = new Map<string, Held>();
   const watches = new Map<string, Watch>();
@@ -110,7 +138,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
   const watch = o.watch ?? WATCH;
   /** The one thread this server serves: Codex starts one server per thread. */
   let served: string | undefined;
-  let lastCwd = process.cwd();
+  let lastCwd = o.cwd ?? process.cwd();
   let opening: Promise<unknown> = Promise.resolve();
   /** Every CLI provision runs alone: a replay and a `cotal_connect` share a record lock. */
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -119,14 +147,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     return next;
   };
   let reaping: Promise<void> | undefined;
-  const plumbing = (args: string[], cwd: string): Promise<Reply> => new Promise((resolve, reject) => {
-    const cotal = o.cotal();
-    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd, env: o.env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
-      try { resolve(JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Reply); }
-      catch { reject(new Error((args[0] === "provision" && typeof error?.code === "number" ? appIdentityDiagnostic(stderr) : undefined)
-        ?? "the Cotal CLI did not return an identity result; any saved request was retained for recovery")); }
-    });
-  });
+  const plumbing = (args: string[], cwd: string) => identityCall(o, args, cwd);
   const retire = async (dir: string | undefined, cwd: string): Promise<void> => {
     if (!dir) return;
     const reply = await plumbing(["retire", "--dir", dir], cwd);
@@ -156,11 +177,11 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     void serial(async () => {
       if (w.stopped) return;
       let reply: Reply | undefined;
-      try { reply = await plumbing(w.args, w.cwd); } catch { reply = undefined; }
+      try { reply = await plumbing(w.watchOnly ? [...w.args, "--watch-approval"] : w.args, w.cwd); } catch { reply = undefined; }
       if (w.stopped) return;
       if (reply?.ok) {
         w.stopped = true;
-        w.issued = reply.retire?.dir;
+        w.issued = reply.env.COTAL_BEARER_CMD ? undefined : reply.retire?.dir;
         tell(thread, w, "approved");
         return;
       }
@@ -209,6 +230,11 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       catch (error) { throw new Error(`this conversation's previous identity cleanup is not finished: ${reason(error)}. Call cotal_connect again to retry it`); }
       pending.delete(thread);
     }
+    // Restore omitted choices only for the request whose decision reached this thread.
+    if (approvalId !== undefined && watched && facts.cwd === watched.cwd) {
+      space ??= watched.space;
+      selection ??= watched.selection;
+    }
     const args = ["provision", "--require-approval", "--name", name, ...(space === undefined ? [] : ["--space", space]), "--session", thread,
       ...(facts.path ? ["--events"] : []), ...(selection ? ["--selection", JSON.stringify(selection)] : [])];
     if (watched && JSON.stringify(watched.args) !== JSON.stringify(args)) {
@@ -224,7 +250,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     const reply = await plumbing(args, facts.cwd);
     if (!reply.ok) {
       if (reply.pending) {
-        startWatch(thread, { name, args, cwd: facts.cwd, approval: reply.approval });
+        startWatch(thread, { name, args, space, selection, cwd: facts.cwd, approval: reply.approval, watchOnly: reply.watchOnly });
         throw new ApprovalRequired({ requestId: reply.requestId, approval: reply.approval, proposed: reply.proposed }, space, reply.error);
       }
       if (reply.refused || reply.retryable === false) stopWatch(thread);
@@ -245,18 +271,18 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       if (eventPlaneArmed(config, env) && !facts.path) throw new Error("this mesh requires the conversation's activity, and Codex keeps no record of this conversation");
       agent = new MeshAgent(config, env, { withholdProcessCwd: true });
       agent.on("error", () => process.stderr.write("[cotal-codex] personal connection error; inspect cotal_connection_status\n"));
-      void agent.start();
-      for (let waited = 0; !agent.connected && waited < JOIN_MS; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
-      if (!agent.connected) throw new Error(`the conversation did not join within ${JOIN_MS / 1000} s; its identity was retained for exact cleanup`);
+      void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
+      await agent.waitUntilConnected(JOIN_MS);
       if (eventPlaneArmed(config, env)) events = startCodexPersonalEvents(agent, config, env, thread, facts.path!, start!);
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant) } : {}) };
-      held.set(conn.id, { conn, thread, dir, resumable: !!reply.env.COTAL_CONVERSATION_APPROVAL, events });
+      held.set(conn.id, { conn, thread, dir, resumable: !!config.userAuth, events,
+        retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
       if (config.userAuth) reap(config.space, facts.cwd);
       return conn;
     } catch (error) {
       await events?.stop().catch(() => {});
       await agent?.stop().catch(() => {});
-      try { if (reply.env.COTAL_CONVERSATION_APPROVAL !== "resumed") await retire(dir, facts.cwd); }
+      try { if (!reply.env.COTAL_BEARER_CMD) await retire(dir, facts.cwd); }
       catch { if (dir) pending.set(thread, dir); }
       throw error;
     }
@@ -273,7 +299,10 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
         await h.conn.agent.stop();
         h.stopped = true;
       }
-      try { if (h.retireRequested || !h.resumable) await retire(h.dir, lastCwd); }
+      try {
+        if (h.retireRequested) stopWatch(h.thread);
+        await closeApproval(h, (args) => plumbing(args, lastCwd), (dir) => retire(dir, lastCwd));
+      }
       catch (error) { h.unfinished = reason(error); throw new Error(unfinished(id, h.unfinished)); }
       held.delete(id);
       return true;
@@ -298,14 +327,19 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       if (h?.stopped) throw new Error(h.closing ? "This conversation is disconnecting from the mesh." : unfinished(id, h.unfinished ?? "it was interrupted"));
       return h?.conn;
     },
-    close: (account, id) => (owned(account, id) ? close(id) : Promise.resolve(false)),
+    savedApproval: (thread) => serial(async () => {
+      if ([...held.values()].some((h) => h.thread === thread && !h.stopped)) return undefined;
+      const reply = await plumbing(["saved-approval", "--session", thread], lastCwd);
+      return reply.ok ? reply.savedApproval : undefined;
+    }),
+    close: (account, id) => serial(() => owned(account, id) ? close(id) : Promise.resolve(false)),
     threadFor: (id) => held.get(id)?.thread,
     async closeAll() {
       refusals.clear();
       const issued: string[] = [];
       for (const thread of [...watches.keys()]) { const w = stopWatch(thread); if (w?.issued) issued.push(w.issued); }
       const results = await Promise.allSettled([...held.keys()].map((id) => close(id, true)));
-      // The conversation that could claim an issued identity is gone: retire it exactly.
+      // Retire unclaimed watcher material and finish pending cleanup. Claimed approvals stay saved.
       for (const dir of [...issued, ...pending.values()]) {
         try { await serial(() => retire(dir, lastCwd)); } catch { results.push({ status: "rejected", reason: dir }); }
       }

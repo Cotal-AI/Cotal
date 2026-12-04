@@ -1,0 +1,82 @@
+import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { basename } from "node:path";
+
+interface ServiceTask {
+  unit: string;
+  sid: string;
+  execute: string;
+  arguments: string;
+  workingDirectory: string;
+}
+
+interface SchedulerState {
+  enabled: boolean;
+  instances: number;
+  mutations: string[];
+  failRun?: boolean;
+  onRun?: () => void;
+  failReadAfterEnable?: boolean;
+  failedReads: number;
+}
+
+/** Record only the suite's Scheduler calls. Other native operations, including ACL reads, stay real. */
+export async function withTaskScheduler<T>(task: ServiceTask, run: (state: SchedulerState) => T | Promise<T>, updater?: string): Promise<T> {
+  const originalSpawn = childProcess.spawnSync;
+  const originalExec = childProcess.execFileSync;
+  const state: SchedulerState = { enabled: true, instances: 1, mutations: [], failedReads: 0 };
+  let updaterPresent = true;
+  const ok = (stdout = "") => ({ status: 0, stdout, stderr: "", signal: null, pid: 1, output: [] });
+  const refused = (stderr: string) => ({ ...ok(), status: 1, stderr });
+  childProcess.spawnSync = ((file: string, args: readonly string[], options: { env?: NodeJS.ProcessEnv }) => {
+    switch (basename(file).toLowerCase()) {
+      case "whoami.exe": return ok(`"fixture","${task.sid}"`);
+      case "powershell.exe": {
+        assert.equal(options.env?.COTAL_DAEMON_TASK, task.unit);
+        if (state.failReadAfterEnable && state.mutations.at(-1) === "/ENABLE") {
+          state.failReadAfterEnable = false;
+          state.failedReads++;
+          return refused("fixture could not read the task after enabling it");
+        }
+        return ok(JSON.stringify({ present: true, enabled: state.enabled, instances: state.instances,
+          state: state.instances ? "Running" : state.enabled ? "Ready" : "Disabled",
+          actions: 1, execute: task.execute, arguments: task.arguments, workingDirectory: task.workingDirectory,
+          userId: task.sid, logonType: 3, runLevel: 0 }));
+      }
+      case "schtasks.exe": {
+        assert.equal(args[1], "/TN");
+        assert.equal(args[2], task.unit);
+        const action = args[0] === "/Change" ? args[3] : args[0];
+        assert.ok(action);
+        state.mutations.push(action);
+        if (action === "/DISABLE") state.enabled = false;
+        else if (action === "/ENABLE") state.enabled = true;
+        else if (action === "/Run") {
+          if (state.failRun) return refused("fixture refused the native Run");
+          state.instances = 1;
+          state.onRun?.();
+        }
+        else if (action === "/End") throw new Error("fixture kept the old lifetime alive at Task Scheduler End");
+        else assert.fail("unexpected daemon task mutation");
+        return ok();
+      }
+      default: assert.fail("unexpected native service tool");
+    }
+  }) as unknown as typeof childProcess.spawnSync;
+  childProcess.execFileSync = ((file: string, args: readonly string[], options: { env?: NodeJS.ProcessEnv }) => {
+    if (basename(file).toLowerCase() !== "powershell.exe" || !options?.env?.COTAL_UPDATE_TASK)
+      return Reflect.apply(originalExec, childProcess, [file, args, options]);
+    assert.equal(options.env.COTAL_UPDATE_TASK, updater);
+    const script = Buffer.from(args.at(-1)!, "base64").toString("utf16le");
+    if (script.includes("$f.DeleteTask(")) updaterPresent = false;
+    return JSON.stringify(updaterPresent ? { present: true, enabled: false, instances: 0, state: 1 } : { present: false });
+  }) as typeof childProcess.execFileSync;
+  syncBuiltinESMExports();
+  try { return await run(state); }
+  finally {
+    childProcess.spawnSync = originalSpawn;
+    childProcess.execFileSync = originalExec;
+    syncBuiltinESMExports();
+  }
+}

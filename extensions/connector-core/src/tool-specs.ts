@@ -631,7 +631,7 @@ export function cotalToolSpecs(
             );
           const receipt = await agent.describeSendChannel(target);
           const m = await agent.send(msg, target, mentions);
-          return ok(sendResult(m.channel ?? target, m.mentions ?? [], receipt, agent.channelInfo(m.channel ?? target).replay));
+          return ok(sendResult(m.channel ?? target, m.mentions ?? [], receipt, agent.channelInfo(m.channel ?? target).replay) + `\nmessage_id: ${m.id}`);
         } catch (e) {
           return err(`Couldn't send: ${(e as Error).message}`);
         }
@@ -655,7 +655,7 @@ export function cotalToolSpecs(
       },
       async run(agent, _config, { to, text: msg, replyTo }: { to: string; text: string; replyTo?: string }) {
         try {
-          const { recipient, ack, recipientStatusAtSend } = await agent.dm(to, msg, { replyTo });
+          const { msg: sent, recipient, ack, recipientStatusAtSend } = await agent.dm(to, msg, { replyTo });
           const dup = ack.duplicate ? " duplicate publication." : "";
           const who = recipient.name.trim() ? recipient.name : shownParticipant(recipient.name, recipient.id);
           const unrostered = recipientStatusAtSend === "unrostered"
@@ -664,8 +664,10 @@ export function cotalToolSpecs(
           const offline = recipientStatusAtSend === "offline"
             ? ` ${who} is offline. The message is stored, but delivery is not confirmed. Only the same lifecycle can receive it, and only if its inbox still exists. A new session with the same name does not receive it.`
             : "";
-          const asleep = sleepingDmNotice(recipientStatusAtSend);
-          return ok(`Sent to ${who}.${unrostered}${offline}${asleep ? ` ${asleep}` : ""} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`);
+          const unobserved = recipientStatusAtSend === "unobserved" ? " The message is stored; delivery is not confirmed." : "";
+          const asleep = sleepingDmNotice(recipientStatusAtSend === "unobserved" ? undefined : recipientStatusAtSend);
+          const receipt = `Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : ""} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`;
+          return ok(receipt + `\nmessage_id: ${sent.id}`);
         } catch (e) {
           if (e instanceof AmbiguousPeerError) {
             const who = e.candidates

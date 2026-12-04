@@ -23,7 +23,9 @@ import { wrapped } from "./wrap.js";
 import { PiEvents } from "./events.js";
 import { askBeforeTools } from "./approvals.js";
 import { piOptionDispatcher, type AskGate } from "./options.js";
-import { piCommandDispatcher, piRunsCommands, piSwitchesModels, type PiCommandHost, type PiSessionView } from "./commands.js";
+import { piCommandDispatcher, piRunsCommands, piSwitchesModels, type PiCommandHost } from "./commands.js";
+import { listPiModelChoices, piModelCatalogVersion } from "./model-choices.js";
+import { piNativeControls } from "./native-controls.js";
 import { savedProjectTrust } from "./trust.js";
 
 const CUSTOM_TYPE = "cotal-inbox";
@@ -41,9 +43,10 @@ interface PiRuntime {
   expectedSessionId?: string;
   events?: PiEvents;
   /** The API of the latest load, which a reload replaces. */
-  commandHost?: PiCommandHost;
+  commandHost?: ExtensionAPI;
   /** The context of the open session's start. It reads the live session until pi replaces it. */
-  session?: PiSessionView;
+  session?: ExtensionContext;
+  native?: ReturnType<typeof piNativeControls>;
 }
 
 type GlobalWithPi = typeof globalThis & { [RUNTIMES]?: Map<string, PiRuntime> };
@@ -141,7 +144,10 @@ function cleanPersonaFile(runtime: PiRuntime): void {
   }
 }
 
-function createRuntime(config: AgentConfig, control: ReturnType<typeof controlFromEnv>, piVersion: string): PiRuntime {
+function createRuntime(
+  config: AgentConfig, control: ReturnType<typeof controlFromEnv>, piVersion: string,
+  custody?: { id: string; cwd: string },
+): PiRuntime {
   let runtime: PiRuntime | undefined;
   // The seat's one session setting, asking before tools (options.ts), held across reloads.
   const askGate: AskGate = { asking: config.askPermissions === true };
@@ -150,19 +156,27 @@ function createRuntime(config: AgentConfig, control: ReturnType<typeof controlFr
     deskServed: () => runtime?.mesh.prompts !== undefined,
   });
   const commands = piCommandDispatcher({
-    host: () => runtime?.commandHost,
+    host: () => runtime?.commandHost as unknown as PiCommandHost | undefined,
     turns: (): PiDriver => driver,
     session: () => runtime?.session,
     commands: piRunsCommands(piVersion),
     models: piSwitchesModels(piVersion),
   });
-  const mesh = new MeshAgent(config, undefined, { commands: { ...commands, options } });
+  const native = custody && piSwitchesModels(piVersion) ? piNativeControls({
+    host: () => runtime?.commandHost,
+    context: () => runtime?.session,
+    custody,
+  }) : undefined;
+  const listModelChoices = custody && piModelCatalogVersion(piVersion)
+    ? (signal: AbortSignal) => listPiModelChoices(() => runtime?.session, custody, signal) : undefined;
+  const mesh = new MeshAgent(config, undefined, { commands: { ...commands, options, native, ...(listModelChoices ? { listModelChoices } : {}) } });
   const driver = new PiDriver(mesh);
   runtime = {
     config,
     mesh,
     driver,
     askGate,
+    native,
     personaCleaned: false,
   };
 
@@ -183,7 +197,17 @@ function createRuntime(config: AgentConfig, control: ReturnType<typeof controlFr
       {
         fatalBind: true,
         onShutdown: () => driver.requestShutdown(),
-        onSession: () => runtime.sessionId,
+        onSession: () => runtime?.sessionId,
+        onQuiesce: () => {
+          const sessionId = runtime?.session?.sessionManager.getSessionId().trim() || runtime?.sessionId?.trim();
+          if (!sessionId) return { ok: false, reason: "Pi session is not ready" };
+          const sessionFile = runtime?.session?.sessionManager.getSessionFile()?.trim() || undefined;
+          const gated = driver.quiesce(() => persistSessionId(sessionId));
+          if (!gated.ok) return gated;
+          runtime.sessionId = sessionId;
+          return { ok: true, sessionId, ...(sessionFile ? { sessionFile } : {}) };
+        },
+        onUnquiesce: () => driver.unquiesce(),
       },
     );
   }
@@ -231,7 +255,9 @@ export default async function cotalMesh(pi: ExtensionAPI): Promise<void> {
     // resolves to itself. A copy installed beside this extension, as in this repo's checkout, wins
     // over that, so there the version is the copy's.
     const { VERSION } = await import("@earendil-works/pi-coding-agent");
-    runtime = createRuntime(config, control, VERSION);
+    const custody = config.lifecycleUid && control && expectedSessionId && supervisedCwd
+      ? { id: expectedSessionId, cwd: supervisedCwd } : undefined;
+    runtime = createRuntime(config, control, VERSION, custody);
     runtimes.set(key, runtime);
   }
   if (eventsEnabled) {
@@ -246,9 +272,8 @@ export default async function cotalMesh(pi: ExtensionAPI): Promise<void> {
     persistSessionId(startupSessionId);
   }
   runtime.driver.bind(pi);
-  // The pinned Pi types predate sendUserMessage's expandPromptTemplates and the max thinking level;
-  // piRunsCommands and piSwitchesModels gate their use.
-  runtime.commandHost = pi as unknown as PiCommandHost;
+  runtime.commandHost = pi;
+  if (runtime.native) watchPiNativeChanges(pi, runtime.native);
   registerCotalTools(pi, runtime.mesh, runtime.config);
   // Every load hooks the gate; it asks while the launch or the owner's set-option turned it on.
   askBeforeTools(pi, () => runtime.mesh.prompts, runtime.askGate);
@@ -260,6 +285,7 @@ export default async function cotalMesh(pi: ExtensionAPI): Promise<void> {
 
   pi.on("session_start", async (_event, context) => {
     runtime.session = context;
+    runtime.native?.bind(context);
     cleanPersonaFile(runtime);
     runtime.sessionId = context.sessionManager.getSessionId();
     if (runtime.expectedSessionId && runtime.sessionId !== runtime.expectedSessionId)
@@ -306,9 +332,13 @@ export default async function cotalMesh(pi: ExtensionAPI): Promise<void> {
   });
   pi.on("session_before_compact", (event) => runtime.driver.onBeforeCompact(event.reason, event.willRetry));
   pi.on("agent_end", (event, context) => runtime.driver.onAgentEnd(event.messages, asContext(context)));
-  pi.on("turn_end", (_event, context) => readSaved(context));
+  pi.on("turn_end", (_event, context) => {
+    readSaved(context);
+    runtime.native?.changed();
+  });
   pi.on("session_shutdown", async (event, context) => {
     runtime.session = undefined;
+    runtime.native?.changed();
     runtime.driver.onSessionShutdown();
     runtime.events?.flush(context.sessionManager.getSessionId(), context.sessionManager.getSessionFile());
     await runtime.events?.shutdown();
@@ -323,4 +353,13 @@ export default async function cotalMesh(pi: ExtensionAPI): Promise<void> {
     await runtime.mesh.stop().catch(() => {});
     runtimes.delete(key);
   });
+}
+
+function watchPiNativeChanges(pi: ExtensionAPI, native: ReturnType<typeof piNativeControls>): void {
+  // The pinned extension type predates this event. Native controls require pi 0.84.3 or later.
+  const nativeEvents = pi as unknown as { on(event: "session_info_changed", listener: () => void): void };
+  nativeEvents.on("session_info_changed", () => native.changed());
+  pi.on("session_tree", () => native.changed());
+  pi.on("session_compact", () => native.changed());
+  pi.on("resources_discover", () => native.changed());
 }

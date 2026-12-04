@@ -71,7 +71,7 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   if (receipt.phase === "failed") return `Desktop update failed: ${receipt.reason ?? "Installation did not complete"}. Run the installer or try again.`;
   if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Run the installer or check again.`;
   const generation = status?.generation as { waiting?: string; reason?: string } | undefined;
-  if (generation?.waiting) return `Cotal ${receipt.target} is installed. Background service activation is waiting: ${generation.waiting}`;
+  if (generation?.waiting) return /^The new Cotal version is waiting for /.test(generation.waiting) ? generation.waiting : `Cotal ${receipt.target} is installed. Background service activation: ${generation.waiting}`;
   if (generation?.reason) return `Cotal ${receipt.target} is installed. Background service activation is unavailable: ${generation.reason}`;
   if (!status || status.state !== "ready" || status.version !== receipt.target) return `Cotal ${receipt.target} is installed. Waiting for the background service at this version.`;
   const inventory = agentInventory(status);

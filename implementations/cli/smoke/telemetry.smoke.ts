@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { acquireLock, createSpaceAuth } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, authDir, CommandFailure, maintenancePaths, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, authDir, CommandFailure, maintenancePaths, recordEnvironmentOptOut, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
@@ -58,13 +58,15 @@ function sandbox(projectName = "project") {
   const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", COTAL_TELEMETRY_URL: url, SHELL: "/bin/zsh", TERM_PROGRAM: "smoke-term" };
   const settingsPath = join(home, ".cotal", "telemetry.json");
   // Asynchronous, so the intake in this process keeps answering while the child runs.
-  const run = async (args: string[], extra: Record<string, string | undefined> = {}, entry = [BIN]) => {
+  const run = async (args: string[], extra: Record<string, string | undefined> = {}, entry = [BIN], input?: string) => {
     const before = received.length;
     const started = Date.now();
     const options = { cwd: project, env: { ...env, ...extra } };
     // This suite owns no stack. It inspects shutdown diagnostics but must never run a shutdown.
     assertSmokeSandboxDown(undefined, args, options);
-    const child = spawn(process.execPath, [...entry, ...args], { ...options, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
+    // Stdin ends at once unless the check gives it input, so a child reads end-of-file as from /dev/null.
+    const child = spawn(process.execPath, [...entry, ...args], { ...options, stdio: ["pipe", "pipe", "pipe"], timeout: 120_000 });
+    child.stdin.end(input);
     let stdout = "", stderr = "";
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
@@ -87,6 +89,25 @@ const COMMON = ["v", "installId", "level", "event", "version", "os", "arch", "no
 const MINIMAL = [...COMMON, "command", "outcome", "exitCode", "durationMs"];
 const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "errorMessage", "errorStack", "interactive", "shell", "terminal"];
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
+
+{
+  const s = sandbox(), space = "fixture-policy-space", role = "fixture-reviewer";
+  const allowed = "fixture-allowed-model", model = "fixture-denied-model";
+  const server = `nats://127.0.0.1:${await freePort()}`, file = join(s.project, "fixture-persona.md");
+  mkdirSync(join(s.project, ".cotal"), { recursive: true });
+  writeFileSync(join(s.project, ".cotal", "config.json"), JSON.stringify({ modelPolicy: { [role]: { models: [allowed] } } }));
+  writeFileSync(file, `---\nname: policy-probe\nrole: ${role}\n---\nFixture.\n`);
+  const added = await s.run(["space", "add", space, "--mode", "open", "--server", server, "--root", s.project, "--force", "--json"], { COTAL_TELEMETRY: "off" });
+  check("prepare the isolated model policy registration", added.status === 0);
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["spawn", "--foreground", "--file", file, "--server", server, "--harness", "claude", "--model", model], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(row => row.event === "command"), [event] = events;
+    check(`foreground model policy explains the refusal locally at ${level}`, r.status === 1 && r.stderr.includes(`modelPolicy.${role}`) && r.stderr.includes(allowed) && r.stderr.includes("The seat was not launched"));
+    check(`foreground model policy reports a refusal without policy details at ${level}`, events.length === 1 && event?.command === "spawn" && event.exitCode === 1 && event.outcome === "refused" &&
+      (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "USAGE_INVALID" && event.errorMessage === "the local model policy refused the foreground launch" && event.errorStack === null) &&
+      ![file, space, role, allowed, model].some(value => JSON.stringify(r.sent).includes(value)));
+  }
+}
 
 {
   const s = sandbox("private-whoami-root"), space = "private-whoami-space";
@@ -277,7 +298,7 @@ if (process.platform === "linux") {
     check("daemon serve refuses an unmatched socket without touching its listener or hiding local recovery",
       r.status === 2 && error?.code === "CONFLICT" && typeof error.message === "string" && error.message.includes(path) &&
       error.message.includes("lock record names no socket to compare it with") && typeof error.remedy === "string" &&
-      error.remedy.includes("inspect the conflicting endpoint") && connections === 0 && after?.isSocket() === true &&
+      error.remedy.includes("inspect the socket at the reported path") && connections === 0 && after?.isSocket() === true &&
       after.dev === before.dev && after.ino === before.ino && after.mode === before.mode && after.uid === before.uid, shown(r));
     check("daemon serve reports an occupied endpoint without sending its socket path, UID or stack",
       event?.command === "daemon" && event.subcommand === "serve" && event.outcome === "refused" && event.exitCode === 2 &&
@@ -332,6 +353,40 @@ for (const denied of [false, true]) {
     event.errorCode === (denied ? "PERMISSION_DENIED" : "SCHEMA_INVALID") &&
     event.errorMessage === (denied ? null : "the extensions inventory could not be validated before self-update") &&
     event.errorStack === null && !JSON.stringify(r.sent).includes(marker) && !JSON.stringify(r.sent).includes(bytes), shown(r));
+}
+
+{
+  // An extension command whose package is older than the binary, as after `npm i -g` without
+  // `cotal update --self`: the command refuses before it runs, and the intake gets its class.
+  const s = sandbox(), pkg = "@cotal-ai/acp", extensions = join(s.home, ".config", "cotal", "extensions");
+  const pkgDir = join(extensions, "node_modules", "@cotal-ai", "acp"), marker = join(s.home, "imported");
+  mkdirSync(pkgDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: pkg, version: "0.0.1", type: "module", main: "index.js" }));
+  writeFileSync(join(pkgDir, "index.js"), `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "imported");\n`);
+  writeFileSync(join(extensions, "extensions.json"), JSON.stringify({
+    extensions: [{ pkg, version: "0.0.1", spec: `${pkg}@0.0.1`, provides: [{ kind: "command", name: "acp" }], commands: [{ name: "acp", summary: "fixture", reads: true }] }],
+  }));
+  const r = await s.run(["acp"]);
+  const event = r.sent.find(row => row.event === "command" && row.command === "acp");
+  check("an extension command that cannot load sends its refusal class without the local text",
+    r.status === 1 && r.stderr.includes(`${pkg} is 0.0.1 and this cotal is`) && r.stderr.includes("cotal update --self") && !existsSync(marker) &&
+    event?.outcome === "refused" && event.exitCode === 1 && event.errorCode === "DEPENDENCY_UNAVAILABLE" &&
+    event.errorMessage === "the installed extension that provides this command could not be loaded" && event.errorStack === null &&
+    !JSON.stringify(r.sent).includes(s.home), { ...shown(r), event });
+
+  // An ACP client does not show stderr, so the refusal reaches it as a sign-in it can show.
+  const requests = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } },
+    { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: s.project, mcpServers: [] } },
+  ];
+  const client = await s.run(["acp"], {}, [BIN], requests.map((request) => `${JSON.stringify(request)}\n`).join(""));
+  let replies: Body[] = [];
+  try { replies = client.stdout.trim().split("\n").map((line) => JSON.parse(line) as Body); } catch { replies = []; }
+  const [hello, refused] = replies as unknown as Array<{ id?: number; result?: { authMethods?: Array<{ type?: string; args?: string[] }> }; error?: { code?: number; message?: string } }>;
+  check("an ACP client meets an extension that cannot load as a terminal sign-in carrying the remedy",
+    client.status === 1 && replies.length === 2 && hello?.id === 1 && hello.result?.authMethods?.[0]?.type === "terminal" &&
+    hello.result.authMethods[0].args?.join(" ") === "--auth" && refused?.id === 2 && refused.error?.code === -32000 &&
+    refused.error.message?.includes("cotal update --self") === true && !existsSync(marker), { ...shown(client), replies });
 }
 
 for (const [args, level] of [[[], "regular"], [["--json"], "regular"], [["--json"], "minimal"]] as const) {
@@ -470,7 +525,10 @@ for (const level of ["regular", "minimal"]) {
   });
   const commands = r.sent.filter((body) => body.event === "command");
   check(`a seed child failed before removal at ${level}`, r.status === 1 && r.stderr.includes("failed to seed connector") && r.stderr.includes("npm install failed: fixture npm failure"), shown(r));
-  check(`only the operator's command reports at ${level}`, commands.length === 1 && commands[0]?.command === "ext" && commands[0]?.exitCode === 1 && commands[0]?.outcome === "error" && (level === "minimal" ? sameKeys(commands[0], MINIMAL) : commands[0]?.subcommand === "remove"), commands.map((body) => body.subcommand));
+  check(`only the operator's command reports at ${level}, with the seed refusal's class`, commands.length === 1 && commands[0]?.command === "ext" && commands[0]?.exitCode === 1
+    && commands[0]?.outcome === "refused"
+    && (level === "minimal" ? sameKeys(commands[0], MINIMAL) : commands[0]?.subcommand === "remove" && commands[0]?.errorCode === "DEPENDENCY_UNAVAILABLE"),
+  commands.map((body) => ({ sub: body.subcommand, outcome: body.outcome, code: body.errorCode })));
   check(`the seed child sends no install event at ${level}`, r.sent.filter((body) => body.event === "install").length === (level === "regular" ? 1 : 0));
 }
 
@@ -909,6 +967,12 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const denied = seed.sent.find(body => body.event === "command");
   check("a refused checkout writer keeps the seed store and executable local", seed.status === 2 && seed.stdout.includes(marker) && denied?.errorCode === "DEPENDENCY_UNAVAILABLE"
     && denied.errorMessage === null && denied.errorStack === null && !JSON.stringify(seed.sent).includes(marker), shown(seed));
+  // A command without structured output prints the seed refusal itself and must still record it.
+  const plainSeed = await s.run(["ext", "remove", "@cotal-ai/acp"], { XDG_CONFIG_HOME: join(s.home, `config ${marker}`), COTAL_SKIP_CONNECTOR_SEED: undefined, COTAL_ALLOW_CHECKOUT_SEED: undefined });
+  const plainDenied = plainSeed.sent.find(body => body.event === "command");
+  check("ext remove refused by the seed records the refusal class, not a bare exit 1", plainSeed.status === 1 && plainSeed.stderr.includes(marker)
+    && plainDenied?.outcome === "refused" && plainDenied.errorCode === "DEPENDENCY_UNAVAILABLE" && plainDenied.errorStack === null
+    && !JSON.stringify(plainSeed.sent).includes(marker), { ...shown(plainSeed), event: plainDenied });
   const missing = await s.run(["spawn", "absent", "--dry-run", "--space", "existing", "--json"]), miss = missing.sent.find(body => body.event === "command");
   check("a missing launch persona shows the catalog only locally", missing.status === 2 && missing.stdout.includes(marker) && missing.stdout.includes("persona --space existing --json")
     && miss?.errorCode === "TARGET_NOT_FOUND" && miss.errorMessage === null && miss.errorStack === null && !JSON.stringify(missing.sent).includes(marker), shown(missing));
@@ -980,6 +1044,37 @@ for (const prepared of [false, true]) {
       event?.outcome === (prepared ? "error" : "refused") && event.exitCode === exit &&
       !JSON.stringify(r.sent).includes("private-component-") && (level === "minimal" ? sameKeys(event, MINIMAL)
         : sameKeys(event, REGULAR) && event.errorCode === code && event.errorMessage === diagnostic && event.errorStack === null), shown(r));
+  }
+}
+
+if (process.platform !== "win32" && process.getuid?.() !== 0) {
+  const s = sandbox(), space = "private-prepared-space", root = join(s.home, "private-prepared-root");
+  mkdirSync(root, { mode: 0o700 });
+  const made = await s.run(["space", "create", space, "--root", root, "--json"], { DO_NOT_TRACK: "1" });
+  check("fixture prepares the named space", made.status === 0, shown(made));
+  const args = ["status", "--components", "--space", space];
+  chmodSync(root, 0o000);
+  try {
+    const r = await s.run(args), health = r.stdout.split("Component Health").at(-1) ?? "";
+    check("a component check that cannot enter the prepared project refuses instead of claiming absence", r.status === 3 && /target\s+refused · inaccessible/.test(health) && health.includes("could not be accessed") && health.includes("restore access"), { exit: r.status, health });
+    const [event] = r.sent.filter(body => body.event === "command");
+    check("the inaccessible target records a refused check without the project path or space", event?.outcome === "refused" && event.exitCode === 3 && event.errorCode === "TARGET_UNAVAILABLE" && ![space, root].some(detail => JSON.stringify(r.sent).includes(detail)), { outcome: event?.outcome, exit: event?.exitCode, code: event?.errorCode });
+  } finally { chmodSync(root, 0o700); }
+  const restored = await s.run(args);
+  check("once the project is accessible its never-started stack is absent", restored.status === 1 && /target\s+absent · not-started/.test(restored.stdout), shown(restored));
+}
+
+{
+  const s = sandbox(), space = "fixture-component-space", root = join(s.home, "fixture-component-path");
+  const dir = join(s.env.COTAL_HOME, "meshes"), file = join(dir, `${spaceSegment(space)}.json`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(root, "fixture obstruction");
+  writeFileSync(file, JSON.stringify({ space, root, server: "nats://127.0.0.1:9", mode: "auth", origin: "manual", ts: new Date().toISOString() }), { mode: 0o600 });
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["status", "--components", "--space", space], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(body => body.event === "command"), [event] = events;
+    check(`component status refuses a blocked project path locally at ${level}`, r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes("unreadable-auth") && r.stdout.includes(root), shown(r));
+    check(`component status keeps the target refusal code without local details at ${level}`, events.length === 1 && event?.outcome === "refused" && event.exitCode === 3 && !JSON.stringify(r.sent).includes(space) && !JSON.stringify(r.sent).includes(root) && (level === "regular" ? sameKeys(event, REGULAR) && event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === null && event.errorStack === null : sameKeys(event, MINIMAL)), { exit: r.status, code: event?.errorCode });
   }
 }
 
@@ -1216,6 +1311,27 @@ for (const { level, extra, name } of [
   }
 }
 
+{
+  const valid = "12345678-9abc-4def-8abc-1234567890ab";
+  for (const [label, installId] of [["valid", valid], ["missing separators", "1".repeat(36)],
+    ["wrong version", valid.replace("-4def", "-1def")], ["wrong variant", valid.replace("-8abc", "-0abc")]] as const) {
+    const s = sandbox();
+    mkdirSync(dirname(s.settingsPath), { recursive: true });
+    const saved = JSON.stringify({ v: 1, level: "regular", installId, createdAt: new Date().toISOString() });
+    writeFileSync(s.settingsPath, saved, { mode: 0o600 });
+    const r = await s.run(["version", "--json"]);
+    if (label === "valid") {
+      check("a valid v4 install id is reported unchanged", r.status === 0 && r.sent.some(row => row.event === "command" && row.installId === valid));
+    } else {
+      check(`a saved install id with ${label} refuses before sending or changing the file`, r.status === 1 &&
+        (r.envelope?.error as Body | undefined)?.code === "SCHEMA_INVALID" && r.sent.length === 0 && readFileSync(s.settingsPath, "utf8") === saved,
+        { status: r.status, sent: r.sent.length });
+      const off = await s.run(["version"], { DO_NOT_TRACK: "1" });
+      check(`environment opt-out skips an install id with ${label}`, off.status === 0 && off.sent.length === 0);
+    }
+  }
+}
+
 // ---- an invalid intake cannot block off or a report of off ----
 {
   const s = sandbox();
@@ -1322,6 +1438,29 @@ for (const { level, extra, name } of [
   const minimal = await s.run(["version"], { COTAL_TELEMETRY: "minimal" });
   await settled();
   check("minimal sends no account field", minimal.sent.length === 1 && !("account" in (minimal.sent[0] ?? {})), keysOf(minimal.sent[0]));
+}
+
+// ---- a daemon install or repair records an environment opt-out for the service it starts ----
+if (process.platform !== "win32") {
+  const home = mkdtempSync(join(tmpdir(), "cotal-telemetry-record-"));
+  homes.push(home);
+  const saved = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const file = join(home, ".cotal", "telemetry.json");
+    const level = () => existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Body).level : undefined;
+    const none = recordEnvironmentOptOut({}), minimal = recordEnvironmentOptOut({ COTAL_TELEMETRY: "minimal" });
+    check("an install without an opt-out records nothing and creates no settings file", !none && !minimal && !existsSync(file), { none, minimal });
+    const recorded = recordEnvironmentOptOut({ DO_NOT_TRACK: "1" });
+    check("an install with DO_NOT_TRACK records off before the service starts", recorded && level() === "off", level());
+    const again = recordEnvironmentOptOut({ COTAL_TELEMETRY: "off" }), later = recordEnvironmentOptOut({ COTAL_TELEMETRY: "regular" });
+    check("a recorded off is neither rewritten nor switched back on by a later install", !again && !later && level() === "off", { again, later, level: level() });
+    writeFileSync(file, `${JSON.stringify({ ...(JSON.parse(readFileSync(file, "utf8")) as Body), level: "regular" })}\n`, { mode: 0o600 });
+    const disabled = recordEnvironmentOptOut({ COTAL_TELEMETRY_DISABLED: "1" });
+    check("an install with COTAL_TELEMETRY_DISABLED turns a recorded regular off", disabled && level() === "off", level());
+  } finally {
+    process.env.HOME = saved;
+  }
 }
 
 finish();

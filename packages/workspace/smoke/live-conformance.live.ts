@@ -18,14 +18,18 @@
  * plain checkout. It is listed only where a machine has the harnesses and a provider, never in CI.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { freePort } from "@cotal-ai/smoke-kit";
+import { AGENT_ENDPOINT, DEV_OWNER, epPrincipalRequestSubject, mintCreds, mintLifecycleUid, newIdentity } from "@cotal-ai/core";
+import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { connect, credsAuthenticator, PermissionViolationError } from "@nats-io/transport-node";
 import { runCells, type CellResult, type RunCtx, type SeatProbe } from "./live-conformance/cells.js";
 import { HARNESSES, route, type Harness } from "./live-conformance/harnesses.js";
 import { startMockProvider, type MockProvider } from "./live-conformance/mock-provider.js";
 import type { SeatRow } from "../src/owner-session/index.js";
+import { resolveTargetOrThrow } from "../src/connect.js";
 import { renderResults } from "./live-conformance/report.js";
 
 const REPO = resolve(import.meta.dirname, "..", "..", "..");
@@ -38,7 +42,7 @@ const OUT = resolve(process.env.COTAL_LIVE_OUT ?? "live-conformance-results");
 const TURN_MS = Number(process.env.COTAL_LIVE_TURN_MS ?? (route() === "real" ? 180_000 : 60_000));
 /** How long a seat may take to join past the Manager's own wait. */
 const JOIN_MS = Number(process.env.COTAL_LIVE_JOIN_MS ?? 300_000);
-const wanted = (process.env.COTAL_LIVE_HARNESSES ?? Object.keys(HARNESSES).join(",")).split(",").map((s) => s.trim()).filter(Boolean);
+const wanted = (process.env.COTAL_LIVE_HARNESSES ?? Object.keys(HARNESSES).filter((name) => name !== "claude-structured").join(",")).split(",").map((s) => s.trim()).filter(Boolean);
 const onlyCells = process.env.COTAL_LIVE_CELLS ? new Set(process.env.COTAL_LIVE_CELLS.split(",").map(Number)) : undefined;
 
 const scratch = mkdtempSync(join(tmpdir(), "cotal-live-"));
@@ -55,7 +59,7 @@ const sandbox = {
 };
 for (const d of [HOME, ...Object.values(sandbox)]) mkdirSync(d, { recursive: true });
 
-const provider: MockProvider | undefined = route() === "mock" ? await startMockProvider(["mock-model", "mock-model-2"]) : undefined;
+const provider: MockProvider | undefined = route() === "mock" ? await startMockProvider(["mock-model", "mock-model-2", "gpt-6.2-sol"]) : undefined;
 const port = await freePort();
 const server = `nats://127.0.0.1:${port}`;
 const space = `live${process.pid}`;
@@ -100,8 +104,11 @@ const forwarded = Object.assign({}, ...[...setups.values()].map((s) => s.env)) a
 mkdirSync(join(sandbox.XDG_CONFIG_HOME, "cotal"), { recursive: true });
 writeFileSync(join(sandbox.XDG_CONFIG_HOME, "cotal", "config.json"), JSON.stringify({ spawn: { env: Object.keys(forwarded) } }));
 const env = cliEnv(forwarded);
+const anchor = recordSmokeSandbox({ root: sandbox.ROOT, cotalHome: sandbox.COTAL_HOME, xdgConfigHome: sandbox.XDG_CONFIG_HOME });
 
-writeFileSync(join(sandbox.ROOT, "mesh.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker: { servers: "${server}" }\nchannels:\n  general: { description: Live conformance. }\n`);
+const staticAuth = process.env.COTAL_LIVE_STATIC_AUTH === "1";
+const brokerAuth = staticAuth ? ", auth: static" : process.env.COTAL_LIVE_OPEN_MESH === "1" ? ", auth: false" : "";
+writeFileSync(join(sandbox.ROOT, "mesh.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker: { servers: "${server}"${brokerAuth} }\nchannels:\n  general: { description: Live conformance. }\n`);
 mkdirSync(join(sandbox.ROOT, ".cotal", "agents"), { recursive: true });
 writeFileSync(join(sandbox.ROOT, ".cotal", "agents", "default.md"), "---\nname: default\n---\nYou are a test seat. Follow the owner's instructions exactly.\n");
 
@@ -113,7 +120,8 @@ try {
   process.chdir(sandbox.ROOT);
   Object.assign(process.env, { HOME, XDG_CONFIG_HOME: sandbox.XDG_CONFIG_HOME, COTAL_HOME: sandbox.COTAL_HOME });
   const { openLiveMesh } = await import("../src/owner-session/index.js");
-  const mesh = await openLiveMesh({ space, server, log: () => {}, stop: () => {}, startManager: async () => "", recordedManager: async () => undefined });
+  const connectOwner = () => openLiveMesh({ space, server, log: () => {}, stop: () => {}, startManager: async () => "", recordedManager: async () => undefined });
+  const mesh = await connectOwner();
   const frames = new Map<string, import("../src/owner-session/index.js").SeatFrame[]>();
   const stopFollow = mesh.followFrames((f) => {
     const key = `${f.owner}.${f.actor}`;
@@ -135,7 +143,8 @@ try {
       mkdirSync(cwd, { recursive: true });
       const launch = async (name: string, extra: { askPermissions?: true; reasoningEvents?: true; variant?: string; launchOptions?: Record<string, string> } = {}): Promise<SeatProbe> => {
         const options = { ...setup.launchOptions, ...extra.launchOptions };
-        const request = { name, agent: h.name, model: h.model, cwd, ...extra, ...(Object.keys(options).length ? { launchOptions: options } : {}) };
+        const providerCount = provider?.requests().length;
+        const request = { name, agent: h.connector ?? h.name, model: h.model, cwd, ...extra, ...(Object.keys(options).length ? { launchOptions: options } : {}) };
         const seat = await mesh.spawn(request).catch(async (e: Error) => {
           // The Manager answers "uncertain" when a seat has not joined in its 30 s wait and is still
           // running; a first start that installs its harness (Hermes through uv) takes longer. Keep
@@ -158,21 +167,48 @@ try {
         return {
           mesh, seat, harness: h,
           frames: () => frames.get(key) ?? [],
-          ...(provider ? { providerSaw: (since: number) => provider.requests().filter((r) => r.at >= since).map((r) => r.text) } : {}),
+          ...(provider ? {
+            discoveryQuiet: provider.requests().length === providerCount,
+            providerSaw: (since: number) => provider.requests().filter((r) => r.at >= since).map((r) => r.text),
+            nativeInput: (token: string) => provider.requests().filter((r) => !r.toolResult && r.last.includes(token) && !r.last.startsWith("User: ")).map((r) => ({ images: r.lastImages, last: r.last })),
+          } : {}),
+          attachRefused: () => {
+            const r = cotal(["attach", "--name", seat.name, "--space", space, "--server", server], env);
+            return r.status !== 0 && /(?:structured seat has no terminal|runtime-no-terminal)/i.test(`${r.stdout}\n${r.stderr}`);
+          },
         };
       };
       try {
         const probe = await launch(`${h.name}-live`);
         // A second model for set-model: the harness's own, or on a real route another its catalog lists.
-        const listed = h.otherModel || (route() === "mock" && !h.catalogSecondModel) ? undefined : (await mesh.catalogs().catch(() => [])).find((c) => c.agent === h.name)?.models.map((m) => m.id);
+        const listed = h.otherModel || (route() === "mock" && !h.catalogSecondModel) ? undefined : (await mesh.catalogs().catch(() => [])).find((c) => c.agent === (h.connector ?? h.name))?.models.map((m) => m.id);
         const otherModel = h.otherModel ?? listed?.find((id) => id !== h.model && !id.endsWith(`/${h.model}`));
         result.otherModel = otherModel;
         const ctx: RunCtx = {
           turnMs: TURN_MS,
+          nativeExpected: h.name === "opencode" ? brokerAuth !== ", auth: false" && /^(?:opencode\s+)?v?(?:2\.0\.20|2\.4\.3)$/i.test(result.version) : undefined,
+          ...(h.name === "opencode" ? { openCode243: /^(?:opencode\s+)?v?2\.4\.3$/i.test(result.version) } : {}),
           otherModel,
           cwd,
           fileExists: (file) => existsSync(join(cwd, file)),
-          respawn: (extra) => launch(extra.name, extra),
+          fileText: (file) => { try { return readFileSync(join(cwd, file), "utf8"); } catch { return undefined; } },
+          connectOwner,
+          ...(provider ? { delayNextMockReply: provider.delayNextReply } : {}),
+          seatTmp: sandbox.TMPDIR,
+          space,
+          ...(staticAuth ? { nativeObserverRefused } : {}),
+          ...(h.name === "pi" && provider ? {
+            piJournals: () => piJournals(HOME),
+          } : {}),
+          ...(h.name === "pi" && ["0.84.3", "1.5.2", "1.7.0"].includes(result.version) ? {
+            piSettingsExpected: result.version !== "0.84.3",
+            piVersion: result.version,
+          } : {}),
+          ...(h.name === "codex" ? {
+            codexSessionIndex: () => codexSessionIndex(sandbox.ROOT),
+            codexVersion: result.version,
+          } : {}),
+          respawn: ({ name, ...extra }) => launch(name, extra),
         };
         result.cells = await runCells(probe, ctx, onlyCells);
         await mesh.despawn(probe.seat).catch(() => {});
@@ -189,7 +225,11 @@ try {
   results.push({ harness: "(suite)", version: "", model: "", route: route(), cells: [], error: (e as Error).message.slice(0, 4000) });
   console.error(e);
 } finally {
-  if (up) cotal(["down", "--yes"], env);
+  if (up) {
+    const down = ["down", "--yes"];
+    assertSmokeSandboxDown(anchor, down, { cwd: sandbox.ROOT, env });
+    cotal(down, env);
+  }
   await provider?.close();
   mkdirSync(OUT, { recursive: true });
   // What the scripted provider saw, one line per request, to diagnose a harness that never replied.
@@ -199,5 +239,53 @@ try {
   console.log(`\nresults: ${join(OUT, "results.md")}`);
   if (process.env.COTAL_LIVE_KEEP !== "1") for (const dir of new Set([scratch, SEAT_TMP])) rmSync(dir, { recursive: true, force: true });
 }
-const failed = results.some((r) => r.error && r.harness === "(suite)") || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
+const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harness === "claude-structured" || (staticAuth && (r.harness === "pi" || r.harness === "opencode" || r.harness === "jcode" || r.harness === "hermes")))) || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
 process.exit(failed ? 1 : 0);
+
+/** Use the sandbox's ordinary observer grant, which is not the owner caller. */
+async function nativeObserverRefused(seat: Pick<SeatRow, "owner" | "actor" | "lifecycleUid">, runtimeId: string, command: "native-controls" | "model-choices" = "native-controls"): Promise<boolean> {
+  const target = await resolveTargetOrThrow({ space, server });
+  if (!target.auth) return false;
+  const identity = newIdentity();
+  const uid = mintLifecycleUid();
+  const subject = epPrincipalRequestSubject(space, {
+    endpoint: AGENT_ENDPOINT, command, authority: "owner",
+    principal: { owner: seat.owner, actor: seat.actor, uid: seat.lifecycleUid, runtimeId },
+    caller: { owner: DEV_OWNER, actor: identity.id, uid }, nonce: randomBytes(24).toString("base64url"),
+  });
+  const credential = await mintCreds(target.auth, identity, "observer", { lifecycleUid: uid });
+  const nc = await connect({ servers: server, authenticator: credsAuthenticator(new TextEncoder().encode(credential)), maxReconnectAttempts: 0 });
+  let denied = false;
+  const watch = (async () => {
+    for await (const status of nc.status()) {
+      if (status.type === "error" && status.error instanceof PermissionViolationError &&
+          status.error.operation === "publish" && status.error.subject === subject) { denied = true; break; }
+    }
+  })();
+  try {
+    nc.publish(subject, new TextEncoder().encode("{}"));
+    await nc.flush();
+    await new Promise<void>((done) => setImmediate(done));
+    return denied;
+  } finally { await nc.close(); await watch; }
+}
+
+/** Read every Codex seat's session index under the Manager's workspace
+ *  (`.cotal/codex/<seat>/session_index.jsonl`), where Codex keeps each thread's name, independently
+ *  of the connector and mesh. Keyed by seat folder. */
+function codexSessionIndex(root: string): Map<string, string> {
+  const dir = join(root, ".cotal", "codex");
+  if (!existsSync(dir)) return new Map();
+  return new Map(readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(dir, entry.name, "session_index.jsonl")))
+    .map((entry) => [entry.name, readFileSync(join(dir, entry.name, "session_index.jsonl"), "utf8")]));
+}
+
+/** Read the disposable mock profile's native entries, independently of the connector and mesh. */
+function piJournals(home: string): Map<string, string> {
+  const dir = join(home, ".pi", "agent", "sessions");
+  if (!existsSync(dir)) return new Map();
+  return new Map(readdirSync(dir, { withFileTypes: true, recursive: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
+    .map((entry) => [entry.name, readFileSync(join(entry.parentPath, entry.name), "utf8")]));
+}

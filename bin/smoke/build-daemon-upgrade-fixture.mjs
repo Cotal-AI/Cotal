@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// Run `pnpm build` first, then:
+// Run `pnpm --filter cotal-ai... build` first, then:
 // node bin/smoke/build-daemon-upgrade-fixture.mjs <new-output-directory>
 // Both private fixture versions contain the SAME current source, not historical releases.
 // Requires installed workspace dependencies, pnpm, npm and the local TypeScript compiler.
 // Stages current built-in connector payloads with the binary's prepack step before copying.
 // Deployment is offline. --workspace-source copies the installed workspace dependency closure.
+// On Windows use --workspace-source and Node's bundled npm (no shell shim).
 // Native dependencies remain specific to the build host.
 // No cleanup is performed on failure: retain the output for inspection, then use a new path.
 import {
@@ -14,13 +15,16 @@ import {
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { buildRetainedWorker } from '../../packages/lang/scripts/build-retained-worker.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
+const windows = process.platform === 'win32';
 const versions = ['0.151.2', '0.151.3'];
 const args = process.argv.slice(2);
 if (args.length < 1 || args.length > 2 || args[0].startsWith('-') || (args[1] !== undefined && args[1] !== '--workspace-source')) {
-  throw new Error('Usage: node bin/smoke/build-daemon-upgrade-fixture.mjs <new-output-directory> [--workspace-source] (run pnpm build first)');
+  throw new Error('Usage: node bin/smoke/build-daemon-upgrade-fixture.mjs <new-output-directory> [--workspace-source] (build cotal-ai and its dependencies first)');
 }
+if (windows && args[1] !== '--workspace-source') throw new Error('Use --workspace-source on Windows');
 const out = resolve(args[0]);
 const json = (path) => JSON.parse(readFileSync(path, 'utf8'));
 function stat(path) {
@@ -117,7 +121,7 @@ function copyTree(src, dst, skip = new Set()) {
 function writeJson(path, value) {
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { flag: 'wx' });
 }
-function copyPackage(src, dst, version, isRoot = false, nested = []) {
+async function copyPackage(src, dst, version, isRoot = false, nested = []) {
   const meta = json(join(src, 'package.json'));
   const local = workspace.get(meta.name);
   const freshDist = local && stat(join(local, 'dist'));
@@ -128,6 +132,8 @@ function copyPackage(src, dst, version, isRoot = false, nested = []) {
     copyTree(join(local, 'dist'), join(dst, 'dist'));
     const current = json(join(local, 'package.json'));
     if (current.exports !== undefined) meta.exports = current.exports;
+    // Both the retained worker's header and its handshake must match the private fixture manifest.
+    if (meta.name === '@cotal-ai/lang') await buildRetainedWorker(version, join(dst, 'dist/engine/worker-entry.retained.js'));
   }
   delete meta.devDependencies;
   delete meta.scripts;
@@ -160,12 +166,12 @@ function copyPackage(src, dst, version, isRoot = false, nested = []) {
 const artifacts = [];
 for (const version of versions) {
   const build = join(out, `hoisted-fix2-${version}`);
-  copyPackage(deployed, build, version, true);
+  await copyPackage(deployed, build, version, true);
   mkdirSync(join(build, 'node_modules'));
   // Hoist one default per name, then materialize only conflicting edges under
   // their consumer. The inherited map models Node's nearest node_modules lookup.
   // Reusing an ancestor's identical copy also terminates dependency cycles.
-  function materialize(src, dst, inherited) {
+  async function materialize(src, dst, inherited) {
     const visible = new Map(inherited);
     const nested = [];
     for (const [name, dependency] of graph.get(src)) {
@@ -174,20 +180,22 @@ for (const version of versions) {
         visible.set(name, dependency);
       }
     }
-    copyPackage(src, dst, version, false, nested);
+    await copyPackage(src, dst, version, false, nested);
     for (const name of nested) {
       const child = join(dst, 'node_modules', name);
       mkdirSync(dirname(child), { recursive: true });
-      materialize(visible.get(name), child, visible);
+      await materialize(visible.get(name), child, visible);
     }
   }
   for (const [name, src] of closure) {
     const dst = join(build, 'node_modules', name);
     mkdirSync(dirname(dst), { recursive: true });
-    materialize(src, dst, closure);
+    await materialize(src, dst, closure);
   }
   run(process.execPath, [join(repo, 'node_modules/typescript/bin/tsc'), '-p', join(repo, 'bin/tsconfig.json'), '--outDir', join(build, 'dist')]);
-  run('npm', ['pack', '--ignore-scripts', '--offline', '--pack-destination', out], build);
+  const pack = ['pack', '--ignore-scripts', '--offline', '--pack-destination', out];
+  if (windows) run(process.execPath, [join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'), ...pack], build);
+  else run('npm', pack, build);
   const tgz = join(out, `cotal-ai-${version}.tgz`);
   if (!stat(tgz)?.isFile()) throw new Error(`npm pack did not produce ${tgz}`);
   artifacts.push({ version, build, tgz });

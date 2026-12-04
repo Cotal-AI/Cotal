@@ -101,6 +101,11 @@ setInterval(() => {}, 60_000);
     const valid = cli("spawn", "-H", "pi", "--resume", "session-valid");
     check("valid pi resume still reaches the native harness as one fork argument", valid.status === 0
       && readFileSync(piCalls, "utf8").includes("--fork\nsession-valid\n"), valid.out);
+    const beforeCatalog = creds();
+    const unreadable = cli("spawn", "--foreground", "-H", "codex", "--variant", "high");
+    check("a harness that exits before listing models is unavailable, not an invalid variant", unreadable.status === 2
+      && unreadable.out.includes("DEPENDENCY_UNAVAILABLE") && unreadable.out.includes("model catalog could not be read")
+      && unreadable.out.includes("retry once the local application can list its models") && creds() === beforeCatalog, unreadable.out);
     if (process.platform !== "win32" && process.getuid?.() !== 0) {
       const blocked = join(root, "noperm_dir");
       mkdirSync(blocked, { mode: 0 });

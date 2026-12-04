@@ -202,7 +202,7 @@ try {
   // be KICKed — the scan must report UNKNOWN, never collapse the unkickable-but-live target into the
   // healthy not-live no-op. A real nats-server always sends both, so this is pinned with a tiny mock
   // connection that injects one synthetic reply into the scan's reply inbox.
-  const mockObserver = (reply: unknown): NatsConnection => {
+  const mockObserver = (...replies: unknown[]): NatsConnection => {
     const subs = new Map<string, (err: unknown, msg: { json: () => unknown }) => void>();
     return {
       subscribe: (subject: string, o: { callback: (err: unknown, msg: { json: () => unknown }) => void }) => {
@@ -211,7 +211,7 @@ try {
       },
       publish: (_subject: string, _payload: unknown, o?: { reply?: string }) => {
         const cb = o?.reply ? subs.get(o.reply) : undefined;
-        if (cb) cb(null, { json: () => reply });
+        if (cb) for (const reply of replies) cb(null, { json: () => reply });
       },
     } as unknown as NatsConnection;
   };
@@ -236,6 +236,21 @@ try {
     noCid.verifiedGone === false && noCid.scanComplete === false,
     noCid,
   );
+
+  const server = { id: "SERVER1" };
+  const data = { server_id: server.id, total: 0, connections: [] };
+  const error = { code: 500, description: "internal" };
+  const missingList = { server, data: { server_id: server.id, total: 1 } };
+  const healthyPeer = { server: { id: "SERVER2" }, data: { ...data, server_id: "SERVER2" } };
+  for (const [label, replies] of [
+    ["API error without data", [{ server, error }]],
+    ["API error with an otherwise valid page", [{ server, data, error }]],
+    ["missing connections beside a healthy reply", [missingList, healthyPeer]],
+    ["null connection list", [{ server, data: { ...data, connections: null } }]],
+  ] as const) {
+    const result = await evictDeniedPrincipal(mockObserver(...replies), evictorNc, auth.account.pub, principalP, EVICT_OPTS);
+    check(`malformed fail-closed: ${label}`, !result.verifiedGone && !result.scanComplete && result.kicked === 0, result);
+  }
 
   // ---------- PLANE-LIVENESS ORACLE (#29 HIGH 3, SPEC 13.13): the read-only CONNZ twin, LIVE ----------
   // The reclaim adjudicator the auth plane consults over the delivery-admin rail: two claimed

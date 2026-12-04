@@ -16,7 +16,7 @@
  * lifetime.ts, service.ts).
  */
 import { chmodSync, closeSync, linkSync, unlinkSync, lstatSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { createServer, type Server, type Socket } from "node:net";
 import { localPeerCredentials, listenPipe, windowsUserSid, type PipeListener, type PipePeer, type PipeRefused } from "@cotal-ai/seat";
@@ -30,6 +30,7 @@ import { CommandFailure, homeCotalDir, isCommandFailure, isConnectRefusal, isDis
 import { desktopSpaces } from "./desktop-state.js";
 import { idpTimeoutMs, withIdpSessionDir } from "@cotal-ai/auth";
 import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
+import { HostedWorkflowsActive } from "./manager-children.js";
 import { createDiskFullState, daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { serviceRequest } from "./service-request.js";
@@ -38,7 +39,7 @@ import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { runDaemonLogout } from "./logout-computer.js";
 import { agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
-import { withAppMutation } from "./agent-app-admission.js";
+import { tryServiceAdmission, withAppMutation } from "./agent-app-admission.js";
 
 type ManagerResult = DaemonStatus | HostedManager | ServiceConnectionResult | { argv: string[] };
 function managerResultError(op: string, error: unknown, log: (message: string) => void) {
@@ -236,6 +237,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   let watchNotifying = false;
   let watchNotifyQueued = false;
   let notifyStatusWatchers = (): void => {};
+  let restoreLifetime: (() => boolean) | undefined;
   const services = createServiceConnections(machineHome, observeDiskFull);
   const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote });
   const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull);
@@ -313,7 +315,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   };
   // One connection whose peer the kernel already reported as this user: decode its requests.
   const daemonRestartOwner = `daemon:${process.pid}:${processBirth(process.pid)}`;
-  const serveConnection = (sock: Socket, restartOwner: () => string, peerLifetime?: DaemonPeerLifetime): void => {
+  const serveConnection = (sock: Socket, restartOwner: (connection?: string) => string, peerLifetime?: DaemonPeerLifetime): void => {
     counters.accepted++;
     let buf = "";
     let bufBytes = 0;
@@ -356,6 +358,18 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       owned.clear();
     });
     let stopPrepared = false;
+    let serviceAdmission: Promise<void> | undefined;
+    let admissionOwner: string | undefined;
+    sock.once("close", () => {
+      const owner = admissionOwner;
+      if (owner && serviceAdmission) void serviceAdmission.catch(() => {}).then(async () => {
+        while (!closed) {
+          const release = tryServiceAdmission(paths);
+          if (release) { release(); await managers.abortGenerationRestart(owner); return; }
+          await new Promise<void>(resolve => setTimeout(resolve, 250).unref());
+        }
+      }).catch(() => {});
+    });
     const handle = (line: string): void => {
       counters.framesDecoded++;
       const parsed = parseRequest(line);
@@ -366,6 +380,12 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       }
       const req = parsed.request;
       if ("appVersion" in req) { replyTask(answerAgentApp(req, opts, write)); return; }
+      if (req.op === "restore-lifetime") {
+        replyTask(Promise.resolve().then(() => !closed && restoreLifetime?.() === true).catch(() => false).then(restored => write(restored
+          ? { v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result: status() }
+          : { v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: "CONFLICT", message: "The running background service could not restore its lifetime lock." } })));
+        return;
+      }
       if (req.op === "daemon-stop") {
         // The reply acknowledges the request, not completed shutdown. The uninstaller
         // independently waits for this process and endpoint to disappear.
@@ -397,18 +417,41 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
           return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: managerResultError(req.op, error, log) });
         }));
       };
+      if (req.op === "service-hold-admission") {
+        managerResult(async () => {
+          if (sock.destroyed) throw new Error("the service request connection closed");
+          const owner = admissionOwner ??= restartOwner(randomUUID());
+          serviceAdmission ??= resumed.then(() => {
+            if (sock.destroyed) throw new Error("the service request connection closed");
+            return managers.holdServiceAdmission(owner);
+          });
+          await serviceAdmission;
+          return snapshotStatus(false);
+        });
+        return;
+      }
       if (req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-repair-cleanup") {
         managerResult(() => req.op === "manager-start" ? managers.start(req.space) : req.op === "manager-repair-cleanup" ? managers.repairCleanup(req.space) : managers.refresh(req.space));
         return;
       }
       if (req.op === "managers-stop" || req.op === "connectors-repair") {
-        managerResult(async () => { if (req.op === "connectors-repair") await managers.repairConnectors(); else await Promise.all(managers.all().map((manager) => managers.disconnect(manager.space))); return status(); });
+        managerResult(async () => { if (req.op === "connectors-repair") await (req.spaces ? managers.repairConnectorsFor(req.spaces) : managers.repairConnectors()); else await Promise.all(managers.all().map((manager) => managers.disconnect(manager.space))); return status(); });
         return;
       }
       if (req.op === "managers-prepare-restart" || req.op === "managers-abort-restart") {
         managerResult(async () => {
+          if (req.op === "managers-prepare-restart" && req.checkWorkflowsOnly) {
+            await managers.generationSeats().catch(error => {
+              if (error instanceof HostedWorkflowsActive) throw new HostedManagerRefusal("GENERATION_PENDING", error.message, error.message);
+              throw error;
+            });
+            return status();
+          }
           const owner = restartOwner();
-          if (req.op === "managers-prepare-restart") await managers.prepareGenerationRestart(owner);
+          if (req.op === "managers-prepare-restart") {
+            if (req.holdWorkflowsOnly) await resumed;
+            await managers.prepareGenerationRestart(owner, req.holdWorkflowsOnly);
+          }
           else await managers.abortGenerationRestart(owner);
           return status();
         });
@@ -581,9 +624,9 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   if (paths.dir === undefined) {
     endpoint = publishPipe(paths, counters, log, (sock, peer) => {
       track(sock);
-      serveConnection(sock, () => {
+      serveConnection(sock, (connection) => {
         if (!Number.isSafeInteger(peer.pid) || peer.pid <= 0 || !peer.birth) throw new Error("restart owner process identity is unavailable");
-        return JSON.stringify(["peer", peer.user, peer.pid, peer.birth]);
+        return JSON.stringify(["peer", peer.user, peer.pid, peer.birth, ...(connection ? [connection] : [])]);
       });
     });
   } else {
@@ -613,11 +656,20 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
           lifetime = { pid: identity.pid, birth };
         }
       } catch { /* Ordinary requests do not require restart ownership. */ }
-      serveConnection(sock, () => {
+      serveConnection(sock, (connection) => {
         if (!lifetime) throw new Error("restart owner process identity is unavailable");
-        return JSON.stringify(["peer", uid, lifetime.pid, lifetime.birth]);
+        return JSON.stringify(["peer", uid, lifetime.pid, lifetime.birth, ...(connection ? [connection] : [])]);
       }, lifetime);
     });
+    if (process.platform === "linux") {
+      const published = generationOf(paths.socket);
+      restoreLifetime = () => {
+        checkDir(paths.state, uid);
+        checkSocket(paths.socket, uid);
+        const current = generationOf(paths.socket);
+        return current.dev === published.dev && current.ino === published.ino && lock.restoreUnlinked(published);
+      };
+    }
   }
 
   let closed: Promise<void> | undefined;

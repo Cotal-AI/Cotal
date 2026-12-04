@@ -43,6 +43,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { MeshAgent } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
+import { formatInjection } from "../src/control.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ApprovalRequired, GATEWAY_INSTRUCTIONS, GATEWAY_TOOLS, NameTaken, WAIT_REPORT_NOW, handleGatewayRequest, registerCotalGatewayTools, serveGatewayStdio, type GatewayConnection, type GatewayHost } from "../src/gateway.js";
 import { DOCS_VERSION } from "../src/docs.js";
@@ -243,6 +244,59 @@ async function sleepingTools(client: Client, connectionId: string): Promise<void
 }
 const idOf = (r: CallResult): string => /connection_id: (\S+)/.exec(r.text)?.[1] ?? "";
 
+async function checkReplyToOwnMessage(client: Client, sender: string, peer: string, post: CallResult): Promise<void> {
+  const send = (text: string) => call(client, "cotal_dm", { connection_id: sender, to: "claude_2", text });
+  const question = "First question: which deployment passed?";
+  const original = `${question}\n[${"🦉".repeat(80)}unquoted tail`;
+  const secondQuestion = "Second question: what is the review date?";
+  const first = await send(original);
+  const second = await send(secondQuestion);
+  const peerAgent = live.get(peer)!.conn.agent;
+  for (let i = 0; i < 30 && !peerAgent.peekInbox().some((item) => item.text === secondQuestion); i++) await sleep(100);
+  const a = peerAgent.peekInbox().find((item) => item.text === original);
+  const b = peerAgent.peekInbox().find((item) => item.text === secondQuestion);
+  assert(a && b && !first.isError && !second.isError, "both original DMs reached the peer");
+  const response = await call(client, "cotal_dm", { connection_id: peer, to: a.fromId, text: "The loopback deployment passed.", replyTo: a.id });
+  assert(!response.isError, response.text);
+  const senderAgent = live.get(sender)!.conn.agent;
+  for (let i = 0; i < 30 && !senderAgent.peekInbox().some((item) => item.replyTo === a.id); i++) await sleep(100);
+  const answer = senderAgent.peekInbox().find((item) => item.replyTo === a.id);
+  assert(answer, "the reply reached the original sender");
+  const injected = formatInjection([answer]);
+  const received = await call(client, "cotal_wait", { connection_id: sender, seconds: 3 });
+  assert(received.text.includes(`reply_to=${JSON.stringify(a.id)}`), received.text);
+  check("tool receipts identify the published messages and a reply quotes A rather than B",
+    first.text.includes(`message_id: ${a.id}`) && second.text.includes(`message_id: ${b.id}`) &&
+    post.text.includes(`message_id: ${helloPostId}`) && !!helloPostId &&
+    received.text.includes(question) && received.text.includes(new Date(a.ts).toISOString()) && !received.text.includes(secondQuestion),
+    { first, second, post, received });
+  const quote = `(your message at ${new Date(a.ts).toISOString()}: "${question} ${"🦉".repeat(118 - question.length)}…")`;
+  check("automatic injection and inbox reads use the same bounded single-line quote",
+    injected?.includes(quote) === true && received.text.includes(quote) && !received.text.includes("unquoted tail"), { injected, received });
+
+  const foreignText = "A message between two other peers.";
+  const foreign = await observer.unicast(peerAgent.id, foreignText);
+  await observer.unicast(senderAgent.id, "Cross-peer reference", { replyTo: a.id });
+  await observer.unicast(senderAgent.id, "Foreign reference", { replyTo: foreign.id });
+  for (let i = 0; i < 30 && !senderAgent.peekInbox().some((item) => item.replyTo === foreign.id); i++) await sleep(100);
+  const inbox = await call(client, "cotal_inbox", { connection_id: sender });
+  check("references to a different peer's DM or a foreign message stay bare",
+    inbox.text.includes(`reply_to=${JSON.stringify(a.id)}] Cross-peer reference`) &&
+    inbox.text.includes(`reply_to=${JSON.stringify(foreign.id)}] Foreign reference`) && !inbox.text.includes(foreignText), inbox);
+
+  await observer.unicast(senderAgent.id, "Question about the channel post", { replyTo: helloPostId });
+  const channelReply = await call(client, "cotal_wait", { connection_id: sender, seconds: 3 });
+  check("a reply to the session's own channel post quotes the post",
+    channelReply.text.includes(`reply_to=${JSON.stringify(helloPostId)}`) && channelReply.text.includes('"hello-from-claude"'), channelReply);
+
+  const { msg: request, ack } = await senderAgent.anycast("reply_probe", "Text reserved for the requested role.");
+  assert(ack.seq > 0, "the broker stored the role request");
+  await observer.unicast(senderAgent.id, "Role request reference", { replyTo: request.id });
+  const roleReply = await call(client, "cotal_wait", { connection_id: sender, seconds: 3 });
+  check("a reference to this session's role request stays bare",
+    roleReply.text.includes(`reply_to=${JSON.stringify(request.id)}] Role request reference`), roleReply);
+}
+
 async function checkHttpSpaceSelection(): Promise<void> {
   const client = await clientFor("tok-a", new URL("/mcp-space", url));
   const connectTool = (await client.listTools()).tools.find((tool) => tool.name === "cotal_connect");
@@ -395,8 +449,10 @@ const observer = new CotalEndpoint({ space, servers, card: { name: "observer", k
 observer.on("error", () => {});
 const heard: string[] = [];
 const heardOn = new Map<string, string>();
+let helloPostId: string | undefined;
 observer.on("message", (m: CotalMessage, d: Delivery) => {
   const text = m.parts.map((p) => (p.kind === "text" ? p.text : "")).join("");
+  if (text === "hello-from-claude") helloPostId = m.id;
   heard.push(text);
   if (m.channel) heardOn.set(text, m.channel);
   d.ack();
@@ -667,6 +723,7 @@ try {
   check("the second connection received it", inbox2.text.includes("dm-for-the-second") && inbox2.text.includes("claude"), inbox2);
   const inbox1 = await call(a, "cotal_inbox", { connection_id: id1, peek: true });
   check("the sender's own inbox did not receive it", !inbox1.text.includes("dm-for-the-second"), inbox1);
+  await checkReplyToOwnMessage(a, id1, id2, sent);
   await sleepingTools(a, id1);
 
   const card = await call(a, "cotal_orientation", { connection_id: id2 });

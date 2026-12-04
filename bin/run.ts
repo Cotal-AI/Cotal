@@ -100,7 +100,7 @@ await runCli(registry, argv, {
     // `cotal status` and `cotal setup` name an application the background service cannot see only
     // when its cached report says so and `cotal daemon setup` can refresh this installation.
     // The first status-watch frame is that cache. Anything else leaves the note empty.
-    if ((word === "status" || word === "setup") && !help) await noteHiddenApplications();
+    if ((word === "status" || word === "setup") && !help) await noteBackgroundService(word === "status");
 
     // Handle a closed pipe or a failed file write before any command emits output.
     process.stdout.on("error", stdoutError);
@@ -114,20 +114,23 @@ await runCli(registry, argv, {
  *  local sign-in, no report, no such row, more or fewer than one unexpired sign-in, a missing unit,
  *  a unit another installation recorded, a relative PATH entry, or an unfinished repair all leave
  *  the note empty. */
-async function noteHiddenApplications(): Promise<void> {
-  const { noteServiceHiddenApplications } = await import("@cotal-ai/cli/self-exec");
+async function noteBackgroundService(showWorkflow: boolean): Promise<void> {
+  const { noteServiceHiddenApplications, noteServiceWorkflowUpdate } = await import("@cotal-ai/cli/self-exec");
   try {
     const { cachedDaemonStatus } = await import("./daemon/client.js");
     const { daemonPaths } = await import("./daemon/endpoint.js");
     const { applicationsHiddenByReport, serviceHiddenCommand } = await import("./daemon/service-hidden.js");
     const { listIdpAccounts } = await import("@cotal-ai/auth");
-    const { homeCotalDir } = await import("@cotal-ai/workspace");
+    const { homeCotalDir, isWorkflowUpdateWait } = await import("@cotal-ai/workspace");
     const paths = daemonPaths();
+    const status = showWorkflow ? await cachedDaemonStatus({ paths }) : undefined;
+    const waiting = isWorkflowUpdateWait(status?.generation?.waiting) ? status.generation.waiting : status?.update?.lastResult;
+    if (isWorkflowUpdateWait(waiting)) noteServiceWorkflowUpdate(waiting);
     const command = serviceHiddenCommand(paths);
     if (!command) return;
     const now = Math.floor(Date.now() / 1000);
     const providers = listIdpAccounts(homeCotalDir()).filter((account) => account.expiresAt > now);
-    const hidden = applicationsHiddenByReport(await cachedDaemonStatus({ paths }), providers.length === 1);
+    const hidden = applicationsHiddenByReport(showWorkflow ? status : await cachedDaemonStatus({ paths }), providers.length === 1);
     if (hidden.length) noteServiceHiddenApplications(command, hidden);
   } catch { /* no report, or a repair this command cannot run: the application line stays as it is */ }
 }

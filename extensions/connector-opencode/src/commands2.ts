@@ -12,12 +12,15 @@ import { COMMAND_ROUTES, LISTS_LOAD_MS, readCommandLists } from "./command-route
 import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
 import { opencode2ModelSwitch } from "./model-switch.js";
 import type { OwnerMessages } from "./sent-runs.js";
+import { COMPACT2, compactOpenCode2, supportsCompact2 } from "./compact2.js";
 
 const isReconnect = (c: { target: CommandTarget; name: string }) => c.target === "command" && c.name === RECONNECT_COMMAND.name;
+const isCompact = (c: { target: CommandTarget; name: string }) => c.target === "command" && c.name === COMPACT2.name;
 
-async function readLists(opencodeApi: OpenCodeApi): Promise<CommandEntry[]> {
+async function readLists(opencodeApi: OpenCodeApi, compact: boolean): Promise<CommandEntry[]> {
   // The launch's own `/reconnect` runs only at the agent's terminal (reconnect-command.ts).
-  return (await readCommandLists((path) => opencodeApi(path))).filter((e) => !isReconnect(e));
+  const entries = (await readCommandLists((path) => opencodeApi(path))).filter((e) => !isReconnect(e) && !(compact && isCompact(e)));
+  return compact ? [...entries, COMPACT2] : entries;
 }
 
 /** A record of the session's message list, as far as `usage` reads it. An assistant record is one
@@ -34,6 +37,9 @@ export interface Commands2Deps {
   ensureSession(): Promise<string | undefined>;
   /** The owned session, or undefined before there is one. */
   session(): string | undefined;
+  /** Only the launch-created session is eligible for the fixed Compact operation. */
+  compactSession(): string | undefined;
+  version?: string;
   /** The `system` field of the first turn the plugin submits, or undefined once one went out. */
   firstTurnSystem(): string | undefined;
   /** A turn carrying the first-turn `system` field went out. */
@@ -61,6 +67,7 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
   // Each model's context window. A window does not change while the server runs.
   const windows = new Map<string, number | undefined>();
   const models = opencode2ModelSwitch({ api: deps.api, ensureSession: deps.ensureSession, launchModel: deps.launchModel });
+  const compact = supportsCompact2(deps.version);
 
   /** The owner's words as the user's own prompt. The route answers once OpenCode stored it. */
   async function turn({ text, images, id: owned }: AgentTurn): Promise<void> {
@@ -124,17 +131,18 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
     targets: new Set(Object.keys(COMMAND_ROUTES) as CommandTarget[]),
     async list() {
       const loaded = listsLoading.size === 0;
-      const first = await readLists(deps.api);
+      const first = await readLists(deps.api, compact);
       if (loaded) return first;
       await (listsWait ??= new Promise<void>((resolve) => {
         const late = setTimeout(resolve, LISTS_LOAD_MS);
         void listsLoaded.then(() => { clearTimeout(late); resolve(); });
       }).then(() => listsLoading.clear()));
-      return readLists(deps.api);
+      return readLists(deps.api, compact);
     },
     async dispatch(command) {
       if (isReconnect(command))
         throw new CommandRefused("failed-precondition", `/${RECONNECT_COMMAND.name} recovers this agent's own mesh link and runs only at its terminal`);
+      if (compact && isCompact(command)) return compactOpenCode2(deps.api, deps.compactSession, deps.signal, command.args);
       const id = await deps.ensureSession();
       if (!id) throw new CommandRefused("failed-precondition", "this agent has no OpenCode session yet");
       const system = deps.firstTurnSystem();

@@ -1,6 +1,6 @@
 /** The stock foreground Manager, scoped to its machine daemon's sign-in and parent lifetime. */
 import { registry, resolveAuthProvider, type Command } from "@cotal-ai/core";
-import { IdpSessionRejectedError, withIdpSessionDir } from "@cotal-ai/auth";
+import { IdpSessionRejectedError, IdpUnreachableError, ManagerAuthorityTransportError, withIdpSessionDir } from "@cotal-ai/auth";
 import { runMachineManager, type ApplicationPathRead } from "@cotal-ai/manager";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { checkDir } from "./endpoint.js";
@@ -26,6 +26,9 @@ const stock = registry.resolve<Command>("command", "__daemon-manager");
 const command: Command = {
   ...stock,
   name: "__machine-manager",
+  // The daemon supplies a registered, pinned space. Start against its own authority so a catalog
+  // outage does not prevent the child from reporting the cause through its parent channel.
+  prepareMeshTarget: false,
   flags: [...stock.flags ?? [], { name: "session-directory", type: "string", description: "the owning machine daemon's private sign-in directory" }, { name: "expected-connector-generation", type: "string", description: "the generation captured by the owning daemon" }],
   async run(args) {
     const home = args.values["session-directory"];
@@ -45,7 +48,8 @@ const command: Command = {
         const status = (error as { status?: unknown }).status;
         const message = error instanceof Error ? error.message : "Manager authority preparation failed";
         const rejected = error instanceof IdpSessionRejectedError;
-        const code = rejected || status === 401 ? "sign-in-required" : status === 403 ? "permission-denied" : managerStartupCode(error);
+        const code = rejected || status === 401 ? "sign-in-required" : status === 403 ? "permission-denied" :
+          error instanceof IdpUnreachableError || error instanceof ManagerAuthorityTransportError ? "space-unavailable" : managerStartupCode(error);
         report({ kind: "manager-refusal", reason: message, terminal: rejected || status === 400 || status === 401 || status === 403 || status === 404, status, code });
         throw error;
       }

@@ -175,7 +175,7 @@ export function openSpace(space: string | undefined, afterPaint: () => Promise<v
       if (closed) return
       const user = c.bearer ? await userViewAuth(c, "admin") : undefined
       if (closed) return
-      const ep = openObserver({ space: c.space, server: c.server, name: OBSERVER_NAME, auth: user ? { user } : { creds: c.creds } })
+      const ep = openObserver({ space: c.space, server: c.server, tls: c.tls, name: OBSERVER_NAME, auth: user ? { user } : { creds: c.creds } })
       const v = new MeshView(ep, { tapSubject: c.creds || user ? chatWildcard(c.space) : undefined })
       view = v
       await v.start()

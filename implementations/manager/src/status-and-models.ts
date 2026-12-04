@@ -35,10 +35,13 @@ export function hostMachine(): string | undefined {
  *  principal fail-closes to an empty `ps` instead of an unbounded one. */
 const NO_OWNER_MATCHES = "-no-owner-";
 
+import type { AsleepPsRow } from "./sleep-relaunch.js";
+
 /** What {@link StatusAndModels} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface StatusAndModelsDeps {
   agents: () => Manager["agents"];
+  asleepRows: (ownerFilter?: string) => AsleepPsRow[];
   ep: () => Manager["ep"];
   leaseStopping: () => Manager["leaseStopping"];
   maintenanceState: () => Manager["maintenanceState"];
@@ -62,6 +65,7 @@ export interface StatusAndModelsDeps {
 export function statusAndModelsDeps(m: Manager): StatusAndModelsDeps {
   return {
     agents: () => m["agents"],
+    asleepRows: (ownerFilter) => m["sleepComponent"].listRows(ownerFilter),
     ep: () => m["ep"],
     leaseStopping: () => m["leaseStopping"],
     maintenanceState: () => m["maintenanceState"],
@@ -198,7 +202,6 @@ export class StatusAndModels {
 
   /** Public local-seat facts for the owning machine daemon. No mesh or secret reads. */
   hostedAgents(): { name: string; id: string; lifecycleUid: string; application: string; model?: string; cwd: string; startedAt: string; state: "running" | "exited" }[] {
-    if (this.agents.size > 50) throw new Error("local agent inventory exceeds its bound");
     return [...this.agents.values()].map(a => ({
       name: a.name, id: a.id, lifecycleUid: a.lifecycleUid, application: a.agent, ...(a.launch.model ? { model: a.launch.model } : {}),
       cwd: a.launch.cwd, startedAt: new Date(a.startedAt).toISOString(), state: a.handle.status(),
@@ -231,6 +234,11 @@ export class StatusAndModels {
       runHosting: this.config.execution !== "none" && (this.remoteAuthority ? this.remoteAuthority.runHosting !== undefined : !this.userMode && this.auth !== undefined),
       terminalSessions: this.config.execution !== "none",
       agentCount: ownerFilter === undefined ? this.agents.size : [...this.agents.values()].filter((a) => a.userOwner === ownerFilter).length,
+      ...(ownerFilter === undefined ? { slotLimit: {
+        maxAgents: this.config.maxAgents,
+        aboveLimit: this.agents.size > this.config.maxAgents,
+        ...(this.config.maxAgentsWarning ? { warning: this.config.maxAgentsWarning } : {}),
+      } } : {}),
       uptimeMs: Date.now() - this.config.startedAtMs,
       connectors: servedConnectorStatuses(this.parts.connectorInventory.connectorStatuses),
       classSpawn: this.classSpawnEnabled(),
@@ -283,7 +291,7 @@ export class StatusAndModels {
     // An endpoint that reports no view (test doubles built on `getRoster` alone) is read as
     // `current`: that is exactly what every row meant before the field existed.
     const view = typeof this.ep.presenceView === "function" ? this.ep.presenceView() : { state: "current" as const };
-    return [...this.agents.values()].filter((a) => ownerFilter === undefined || a.userOwner === ownerFilter).map((a) => {
+    const liveRows = [...this.agents.values()].filter((a) => ownerFilter === undefined || a.userOwner === ownerFilter).map((a) => {
       // USER MODE: a detached agent's bearer-refresh death is silent everywhere except here — its
       // bearer command writes each attempt's outcome to the health file, and `ps` renders it
       // FAIL-CLOSED: a failed record is the failure + repair sentence; a missing/malformed or
@@ -367,5 +375,6 @@ export class StatusAndModels {
         ...(health && health.state !== "ok" ? { authHealth: health.state, authReason: health.reason } : {}),
       };
     });
+    return [...liveRows, ...this.deps.asleepRows(ownerFilter)];
   }
 }

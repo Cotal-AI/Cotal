@@ -1186,8 +1186,11 @@ async function finalizeDaemonIdpSignOut(opts: {
   const { home, normalized, local, owner, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers } = opts;
   try {
     const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local }));
-    if ("localLoginCleared" in result && owner) reconciler.logoutOwner(owner);
-    account.signedIn("localLoginCleared" in result ? normalized : undefined);
+    if ("localLogin" in result) account.signedIn();
+    else if (result.localLoginCleared) {
+      if (owner) reconciler.logoutOwner(owner);
+      account.signedIn(normalized);
+    }
     notifyStatusWatchers();
     if ("skippedServices" in result) {
       return {

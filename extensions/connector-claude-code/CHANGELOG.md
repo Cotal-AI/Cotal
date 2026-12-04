@@ -1,5 +1,52 @@
 # @cotal-ai/connector-claude-code
 
+## 0.193.1
+
+### Patch Changes
+
+- e7e058f: Serve native Session instructions in a bound noninteractive Claude Code conversation without starting a command reader in an unconnected one-shot run.
+
+## 0.193.0
+
+### Minor Changes
+
+- bb3bc7f: Show a structured Claude Code seat's reported auto memory, turn duration, spinner tips and update channel in the owner's read-only settings view. Do not return the source configuration or start a turn.
+- 6ec83fd: Show a structured Claude Code seat's running background tasks to its owner. Use the same-process native snapshot and omit task descriptions, commands, outputs and stop controls.
+- 8e93317: List saved Claude Code sessions for one folder and fork them into interactive seats without editing the originals.
+- bf52b38: Offer the native Compact command on structured Claude Code seats that list it. Return private confirmation only after Claude Code reports manual compaction and completes the command.
+- 7135ec7: Let owners read the plugin and skill names Claude Code reports when a structured session initializes.
+- ad7af9d: Show structured Claude Code permission effects, including launch rules, and hook events to the session owner. Rule details, hook handlers, and paths stay private.
+- 91027ac: Let owners list and read saved conversations from a running structured Claude Code seat's local folder and profile.
+
+### Patch Changes
+
+- 2a0bbf9: Use the bounded Compact deadline for both replay and completion. Claude Code can summarize before acknowledging the command, so the ordinary turn replay deadline must not stop it early.
+- 9133943: Show read-only conversation points for saved inputs of completed turns on the current idle structured Claude Code seat.
+- 56de717: Let owners run Claude Code's session-wide `/reload-plugins` when the structured seat offers it. Hold changes that would invalidate the prompt cache and wait for a fresh Extensions inventory after reload.
+- c638306: Fork the approved Claude Code saved-session snapshot instead of reopening the live transcript by ID. The local picker lists transcripts up to 4 MiB and refuses a source that changed before it could be copied. Explicit ID and carried resumes are unchanged.
+- 5c14138: Correct the refresh message for Claude Code. Reloading plugins can leave an existing session on the previous Cotal connector; a new Claude Code process loads the updated connector.
+- ab23d80: Clarify Claude saved-session reader failures and fork provenance, and report when the optional Claude smoke checks are skipped.
+- 570b63d: Claude Code and Codex can finish an approved connection without repeating the mesh name and permissions from the pending request. The connector keeps the original choices for that conversation and still uses the permissions the person approved.
+- 54fcad4: Let the owner stop one live Bash command in structured Claude Code. The stop targets the selected background run and confirms only when Claude Code reports that run stopped. Other tasks, the foreground turn, and the command text stay out of the action.
+- fb8b555: Report failed personal Claude Code and Codex connections without closing their tool servers, clean up the managed Codex app-server on startup refusal, and return model presence errors to OpenCode 2.x.
+- a85c081: Create Claude picker forks before the first turn and keep an opaque reference to the new copy. Manager recovery reopens the existing fork and refuses a missing or replaced copy instead of forking the original again. Explicit ID and carried resumes are unchanged.
+- e518eae: Search live model aliases and effort choices on structured Claude Code 2.1.332 seats. Apply explicit effort changes using the native flag Claude Code recognizes.
+
+## 0.192.0
+
+### Minor Changes
+
+- 5d55e9d: Let owners of structured Claude Code sessions read native MCP status and selected applied settings without starting a model turn.
+- 80e3722: Add an opt-in structured Claude Code seat with session turns, images, approvals and events, while keeping the interactive terminal as the default.
+- 88aee3d: Retry stalled Claude Code hook delivery at the next main tool batch and show unread queue details in Claude's tool results and to peers in the roster.
+
+### Patch Changes
+
+- 7d64339: Tell the person and agent once when a running Claude Code conversation needs a restart to load a newer Cotal plugin.
+- 32eb7a8: Show the reason when `cotal_connect` fails during CLI startup or the account service rejects the computer's sign-in.
+- cfecdb5: Keep signed-in native conversation grants across restarts and fresh approval requests, and tell agents when a missing spawner grant prevents renewal.
+- f837976: Start the structured Claude version probe and the headless runtime's process without opening a console window on Windows.
+
 ## 0.191.0
 
 ### Patch Changes

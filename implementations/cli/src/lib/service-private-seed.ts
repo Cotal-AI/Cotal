@@ -2,25 +2,30 @@ import { spawnSync } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { CommandFailure, decodeLocalJson, protectedLocalDirectory, readLocalRecordSource } from "@cotal-ai/workspace";
-import { seedGeneration } from "../seed/paths.js";
+import { seedDir, seedGeneration, stampPath } from "../seed/paths.js";
 import { selfArgv } from "./self-exec.js";
 import { renderSystemdServiceEnvironment } from "./service-systemd-unit.js";
 
 /** A stamp is a source-generation observation, not proof that every payload is intact. A
  *  retained cursor or recovery obligation prevents treating it as a settled private store. */
 export function assertPrivateSystemdGeneration(privateHome: string, generation: string, entry: string): void {
+  const configHome = process.env.XDG_CONFIG_HOME;
   try {
-    const dir = join(privateHome, "config", "cotal", "seed");
+    process.env.XDG_CONFIG_HOME = join(privateHome, "config");
+    const dir = seedDir();
     protectedLocalDirectory(dir);
     for (const name of ["reconcile.cursor.json", "reconcile.recovery.json", "reconcile.child.json", "reconcile.lock"]) {
       try { lstatSync(join(dir, name)); throw new Error("unsettled seed marker"); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     }
-    const bytes = readLocalRecordSource(join(dir, "stamp.json"), 8192, true);
+    const bytes = readLocalRecordSource(stampPath(), 8192, true);
     const stamp = bytes && decodeLocalJson(bytes) as { generation?: unknown; writtenBy?: unknown };
     if (!stamp || stamp.generation !== generation || stamp.writtenBy !== realpathSync(entry)) throw new Error("private generation or entry mismatch");
   } catch {
     throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the private connector store has no settled stamp for this executable generation; no unit launch was submitted", { target: { privateHome, generation } });
+  } finally {
+    if (configHome === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = configHome;
   }
 }
 

@@ -638,7 +638,7 @@ try {
   for (let i = 0; i < 100 && !sawPost; i++) await wait(20);
   check("user mode: the bound history observer receives the live post", sawPost);
 
-  feed = await startMembershipFeed({ servers: SERVERS, space, accountId: auth.account.pub,
+  feed = await startMembershipFeed({ servers: SERVERS, tls: false, space, accountId: auth.account.pub,
     observerCreds: await mintMembershipObserverCreds(auth, newIdentity()),
     rwCreds: await mintCreds(auth, newIdentity(), "membership-rw") });
   await feed.poll();

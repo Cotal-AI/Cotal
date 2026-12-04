@@ -105,7 +105,7 @@ import {
   registerEnrollmentMesh,
   noExchangeEndpoint,
 } from "./spawn-enrollment.js";
-import { refuseDirectSpawnName, spawnFlags, spawnRerun, unsupportedVariantRemedy } from "./spawn-flags.js";
+import { checkPromptSupport, refuseDirectSpawnName, spawnFlags, spawnRerun, unsupportedVariantRemedy } from "./spawn-flags.js";
 import { connectorListed, launchManagedPersona, reportAlreadyRunning } from "./spawn-managed-launch.js";
 import { uniqueMeshName, provisionFreshForeground, provisionRemoteUserForeground, provisionUserForeground } from "./spawn-foreground.js";
 export { runBearerPreflight } from "./spawn-foreground.js";
@@ -225,9 +225,12 @@ export function validateSpawnArguments(args: ParsedArgs) {
   if (values.detach && direct) throw new CommandFailure("refused", "USAGE_INVALID", "--detach and direct foreground execution are different launch modes");
   if (direct && ((!values["dry-run"] && (values.json || values.plain)) || values.creds !== undefined || values.on !== undefined)) {
     const without = [...(!values["dry-run"] && values.json ? ["--json"] : []), ...(!values["dry-run"] && values.plain ? ["--plain"] : []), ...(values.creds !== undefined ? ["--creds"] : []), ...(values.on !== undefined ? ["--on"] : [])];
-    const foreground = `omit ${without.join(", ")} to launch in this terminal`;
+    const preview = values["dry-run"];
+    const foreground = `omit ${without.join(", ")} to ${preview ? "preview a launch in this terminal" : "launch in this terminal"}`;
     const managed = values.foreground ? "replace --foreground with -d" : "add -d";
-    throw new CommandFailure("refused", "USAGE_INVALID", "a spawn in this terminal takes no structured receipt, manager credential or manager pin", { remedy: directOnly ? foreground : `${foreground}, or ${managedCaller}${managed} to launch through a manager and get a receipt once the agent joins`, selfContained: true });
+    const action = preview ? "preview a managed launch" : "launch through a manager and get a receipt once the agent joins";
+    const message = preview ? "a foreground spawn preview takes no manager credential or manager pin" : "a spawn in this terminal takes no structured receipt, manager credential or manager pin";
+    throw new CommandFailure("refused", "USAGE_INVALID", message, { remedy: directOnly ? foreground : `${foreground}, or ${managedCaller}${managed} to ${action}`, selfContained: true });
   }
   if ((values.restarts === undefined) !== (values["restart-window"] === undefined)) throw new CommandFailure("refused", "USAGE_INVALID", "--restarts and --restart-window must be supplied together");
   if (values.restarts !== undefined) {
@@ -583,6 +586,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       launchOptions,
     });
     if (refusal) {
+      recordTelemetryFailure("refused", "USAGE_INVALID", "the local model policy refused the foreground launch");
       stderrLine("✗ ", `${refusal}`, c.red);
       process.exit(1);
     }
@@ -605,7 +609,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
   // That numbering is uncapped: static and open mode key the actor on the minted nkey, so the name
   // has no length to fit. The user-mode numbering, which stops at the actor bound, happens inside the
   // guarded provisioning below.
-  let name = target.mode === "user" ? requested : await uniqueMeshName(requested, { space, server, auth });
+  let name = target.mode === "user" ? requested : await uniqueMeshName(requested, { space, server, tls: target.tlsRequired, auth });
 
   const agentType = resolveAgentType({ flag: values.agent, pin: def.agent, callerDefault: callerHarness(space) });
   // Materialize the connector HERE, after the authoritative persona load (#869): the harness choice
@@ -662,9 +666,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       target: { space, path }, remedy: unsupportedVariantRemedy(values.variant, def.variant, path),
     });
   }
-  if (values.prompt !== undefined && !connector.supportsPrompt) {
-    throw new CommandFailure("refused", "USAGE_INVALID", `${agentType} connector does not support an initial prompt (prompt)`, { target: { space, path } });
-  }
+  checkPromptSupport(connector, values.prompt, { space, path });
   const modes = launchModes(connector, values.mode, { space, path });
   // Which of the operator's personal MCP servers to share with this agent: declared in the cotal
   // config (global ~/.config/cotal + the target mesh's .cotal), narrowed by an optional
@@ -778,7 +780,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
     await attemptCleanup(failed, "creds file", () => rmSync(credsFile, { force: true }));
     await attemptCleanup(failed, "broker teardown", () =>
       mintCreds(auth, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: targetId, lifecycleUid } })
-        .then((dc) => deprovisionAgent({ servers: server, space, targetId, lifecycleUid, creds: dc })));
+        .then((dc) => deprovisionAgent({ servers: server, space, tls: target.tlsRequired, targetId, lifecycleUid, creds: dc })));
     if (failed.length) stderrLine("✗ ", `cleaning up after ${name}: ${describeCleanupFailures(failed)}`, c.red);
     else console.error(`  ↩ retired creds for ${name} (${why})`);
   };

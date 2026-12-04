@@ -39,6 +39,7 @@ export interface ManagerBootDeps {
   ep: () => Manager["ep"];
   setEp: (value: Manager["ep"]) => void;
   leaseStopping: () => Manager["leaseStopping"];
+  maintenanceState: () => Manager["maintenanceState"];
   managerServeIdentity: () => Manager["managerServeIdentity"];
   setManagerServeIdentity: (value: Manager["managerServeIdentity"]) => void;
   resumeCredRenewal: () => Manager["resumeCredRenewal"];
@@ -57,6 +58,7 @@ export interface ManagerBootDeps {
   logSeatMeshTransitions: (...args: Parameters<Manager["logSeatMeshTransitions"]>) => ReturnType<Manager["logSeatMeshTransitions"]>;
   reconcileGoalIndex: (...args: Parameters<Manager["reconcileGoalIndex"]>) => ReturnType<Manager["reconcileGoalIndex"]>;
   reconcileStaticLifecycles: (...args: Parameters<Manager["reconcileStaticLifecycles"]>) => ReturnType<Manager["reconcileStaticLifecycles"]>;
+  recoverBootSleepers: () => Promise<void>;
   registerManagerService: (...args: Parameters<Manager["registerManagerService"]>) => ReturnType<Manager["registerManagerService"]>;
   renewDaemonCreds: (...args: Parameters<Manager["renewDaemonCreds"]>) => ReturnType<Manager["renewDaemonCreds"]>;
   renewRemoteExecutor: (...args: Parameters<Manager["renewRemoteExecutor"]>) => ReturnType<Manager["renewRemoteExecutor"]>;
@@ -78,6 +80,7 @@ export function bootDeps(m: Manager): ManagerBootDeps {
     ep: () => m["ep"],
     setEp: (value) => { m["ep"] = value; },
     leaseStopping: () => m["leaseStopping"],
+    maintenanceState: () => m["maintenanceState"],
     managerServeIdentity: () => m["managerServeIdentity"],
     setManagerServeIdentity: (value) => { m["managerServeIdentity"] = value; },
     resumeCredRenewal: () => m["resumeCredRenewal"],
@@ -96,6 +99,7 @@ export function bootDeps(m: Manager): ManagerBootDeps {
     logSeatMeshTransitions: (...args) => m["logSeatMeshTransitions"](...args),
     reconcileGoalIndex: (...args) => m["reconcileGoalIndex"](...args),
     reconcileStaticLifecycles: (...args) => m["reconcileStaticLifecycles"](...args),
+    recoverBootSleepers: () => m["sleepComponent"].recoverBootSleepers(),
     registerManagerService: (...args) => m["registerManagerService"](...args),
     renewDaemonCreds: (...args) => m["renewDaemonCreds"](...args),
     renewRemoteExecutor: (...args) => m["renewRemoteExecutor"](...args),
@@ -489,6 +493,8 @@ export class ManagerBoot {
     console.error("manager startup: binding the service endpoint");
     await this.registerManagerService();
     if (this.staticLifecycle.stopping) return;
+    await this.deps.recoverBootSleepers();
+    if (this.staticLifecycle.stopping) return;
     // Stand up the standing goal-writer connection for spawn-as-action — AFTER
     // registration (it writes this endpoint's goal facts/records), disjoint from the serve cred.
     await this.parts.goalWriter.startGoalWriter();
@@ -517,6 +523,7 @@ export class ManagerBoot {
         instanceId: this.managerInstanceId,
         holder: { id: this.remoteAuthority.identities.supervisor.id, lifecycleUid: this.config.managerLifecycleUid },
         auth: undefined,
+        canClaimInternally: () => this.deps.maintenanceState() === "active" && !this.leaseStopping,
         log: (line) => console.error(line),
         stateDir: interruptedRunRecoveryDir(this.config.workspaceRoot, this.config.space),
         admitRun: remoteRuns.admitRun,
@@ -536,6 +543,7 @@ export class ManagerBoot {
         instanceId: this.managerInstanceId,
         holder: { id: this.ep.ref().id, lifecycleUid: this.config.managerLifecycleUid },
         auth: this.auth,
+        canClaimInternally: () => this.deps.maintenanceState() === "active" && !this.leaseStopping,
         log: (line) => console.error(line),
         stateDir: interruptedRunRecoveryDir(this.config.workspaceRoot, this.config.space),
       });

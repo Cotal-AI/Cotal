@@ -35,6 +35,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import { AgentAlreadyRunning, settleHeldName } from "../src/lib/held-name.js";
+import { execWords } from "../src/lib/exec-words.js";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
@@ -245,11 +246,16 @@ try {
 import { appendFileSync } from 'node:fs';
 const get = CotalEndpoint.prototype.getRoster;
 CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify(reads)}, '.'); return get.call(this); };`);
-  const mention = run(["send", "-c", "general", "--mention", absent, "hello", "--space", space, "--server", servers, "--creds", credsPath("observer"), "--json"], root, false, preload);
+  const relativeCreds = "fixture observer.creds";
+  copyFileSync(credsPath("observer"), join(root, relativeCreds));
+  const mention = run(["send", "-c", "general", "--mention", absent, "hello", "--space", space, "--server", servers, "--creds", relativeCreds, "--json"], root, false, preload);
   check("a missing mention on a live observer watch is checked again", existsSync(reads) && readFileSync(reads, "utf8").length > 1, shown(mention));
   check("mention: the roster retry keeps the space, server and credential file",
     mention.status === 2 && mention.envelope?.error?.code === "TARGET_NOT_FOUND" && mention.envelope.target?.space === space &&
     mention.envelope.error.remedy?.includes(` who --all --space ${space} --server ${servers} --creds `) === true && mention.envelope.error.remedy.includes("observer.creds") && mention.envelope.error.remedy.includes(" --json`"), shown(mention));
+  const rosterWords = / (who --all [^`]+)`/.exec(mention.envelope?.error?.remedy ?? "")?.[1];
+  const rosterRead = rosterWords ? run(execWords(rosterWords), empty) : undefined;
+  check("the printed roster read uses the original credential from a different folder", rosterRead?.status === 0 && rosterRead.envelope?.target?.space === space, { status: rosterRead?.status, code: rosterRead?.envelope?.error?.code });
   const generalMint = `cotal auth mint <label> --space ${space} --allow-publish general --no-persona --out <file>`;
   for (const [flag, destination, stream] of [
     ["-t", "alice", dmStream(space)], ["-r", "reviewer", taskStream(space)], ["-c", "general", chatStream(space)],

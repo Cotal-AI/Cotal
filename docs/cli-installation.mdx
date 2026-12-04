@@ -45,7 +45,7 @@ Setup saves preparation before a separate startup decision. Configure-only is th
 application, runtimes, project folder and space.
 It shows the answers before it writes: Save writes them, Change asks every question again with the
 answers kept, and Cancel saves nothing.
-An empty `--project` is refused before setup writes anything. Use `--project .` for the current folder.
+Setup refuses an empty or whitespace-only `--project` before writing anything. Use `--project .` for the current folder.
 If a directory occupies a demo persona's filename, setup refuses `CONFLICT` before saving the space
 or personas. Move the named directory aside and run the same setup again.
 
@@ -215,6 +215,9 @@ that daemon.
 An answering daemon without an active automatic schedule is reported separately, including one
 paused by an unreadable update-attempt record with no next attempt. The preference stays saved;
 the command installs and starts nothing.
+After a failed installation, automatic updates wait before trying again. After two failures
+for the same release, automatic installation waits for a newer release or a manual update.
+`cotal update --auto` and `cotal daemon status` show why there is no scheduled attempt.
 `cotal update --notify off` silences notices independently, and `--notify on` enables them.
 Both preferences can be read or changed even if the extension manifest is corrupt.
 Both `--auto` and `--notify` refuse `--on`, even with an empty value, without changing preferences.
@@ -326,8 +329,8 @@ A runtime bundled with the desktop app refuses `update --self` before changing i
 Update that app with its signed platform installer so the app, CLI and runtime stay together.
 
 If npm is missing from `PATH`, `update --self` exits 1 and `update --check` reports partial results
-with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure still
-leaves the installation unchanged without failing `update --self`.
+with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure does not
+fail `update --self` or replace the CLI. A manual run can still reconcile out-of-date extensions locally.
 On Linux and macOS, an installed self-update restores owner read, write, and search access to its
 own connector directories before staging a release, and reports when it restores that access. If it
 cannot restore access, it names the directory to fix and stops before staging.
@@ -585,6 +588,14 @@ a terminal asks before stopping them. Without a terminal or consent, the command
 running and reports that activation is waiting. To give consent without a prompt, save their work
 and run `cotal update --self --stop-agents`.
 
+A hosted Manager driving or recovering a workflow keeps activation pending, even when it has no agents.
+The update returns successfully without prompting for consent or stopping agents, including with `--stop-agents`.
+`cotal status` and `cotal daemon status` name the blocking run and space. Use the `cotal run show`
+command they print to find a checkpoint you can answer with `cotal run answer`.
+The recorded service activates an installed release when the last run finishes and the Managers are idle.
+A paused run can delay activation for days. An in-place update installs nothing while the run is busy.
+Run `cotal update --self` again after it finishes if the release was not installed.
+
 If the daemon is stopped, the update can start its enabled, recorded service as usual. If the
 running daemon is not managed by this installation or its ownership cannot be verified, the update
 reports why activation is waiting and leaves it running. An unreadable activation record is reported
@@ -613,15 +624,22 @@ keeps a single attempt. If npm reports a refused connection to the proxy set by 
 `HTTPS_PROXY`, manual `cotal update --self` fails and leaves installed packages unchanged. Check those
 proxy settings and retry. For a refused proxy set in npm configuration, the command names the
 `https-proxy` or `proxy` setting to check and exits 0 without replacing installed packages. Cotal
-neither prints the proxy URL nor bypasses it. An unavailable registry without a confirmed proxy
-refusal remains a no-op.
+neither prints the proxy URL nor bypasses it. When the registry is unreachable and no proxy refusal
+is detected, a manual run can still reconcile out-of-date extensions locally.
 If npm is in offline mode and the latest-version lookup misses Cotal's temporary cache,
 `cotal update --self` reports that the check was skipped and exits 0. It does not retry with network
 access or replace the CLI. A manual run can restore missing or damaged bundled connectors from the
 shipped payloads. It can also repair first-party extensions at the running CLI's version from npm's
 existing cache. If the recorded spec is a tag or range, or is absent, a missing or empty entry file
-also qualifies for repair. The run uses the usual continuity checks, names any extensions it could
-not repair and does not stop agents or restart the daemon for this repair.
+also qualifies for repair.
+Whether npm is offline or the registry is unreachable, a manual self-update uses the usual
+continuity checks before reconciling version skew. It does not stop agents or restart the daemon.
+It uses the installed CLI's bundled payloads and verifies cached first-party operator archives
+against the integrity values in npm's cached metadata. Plain `cotal update` uses the same check
+when npm is offline. If an archive or its integrity value is missing, or the bytes do not match,
+the command leaves that extension unchanged and names it. For self-update, it also prints the
+retry command. If the seed generation is still old, run `cotal update` with registry access to complete seeding and
+refresh the connector copies used by your harnesses.
 Before the lookup, the updater can still recover an interrupted update or finish a pending
 extension promotion. It reports a completed promotion separately. Run the command with npm offline
 mode disabled to check for a newer release.
@@ -826,6 +844,7 @@ prints its usage without posting the line to the channel.
 With terminal input and redirected stdout, `join` writes the transcript to stdout and keeps the
 prompt on stderr if stderr is a terminal. Without terminal input or a terminal output stream, it
 holds presence without reading stdin.
+Incoming messages in the transcript keep tabs and newlines and omit other terminal control characters.
 
 A bare join on a static-auth mesh provisions its own inboxes and read grant for the landing
 channel. It establishes durable membership when the channel's delivery policy is durable, even
@@ -1045,6 +1064,11 @@ A package directory that is present without a readable `package.json` still fail
 a seed that failed this way in an earlier release, `cotal ext seed --repair` finishes it, and
 `cotal ext remove` then drops the entry.
 
+In a packed install, removal of a missing optional package can finish offline with an empty npm
+cache when the retained built-ins have their required registry dependencies. If one of those
+dependencies is missing, Cotal refuses before invoking npm, leaves the installation unchanged and
+prints the command to retry online.
+
 Removing an extension reclaims a pidfile when its recorded PID is proven dead. A running process,
 unreadable or unattributable record, or unconfirmed liveness still refuses removal with its process
 or record remedy. There is no command that stops one extension's legacy process. Follow the emitted
@@ -1057,7 +1081,8 @@ Loading an installed extension first waits for the installation closure held by 
 including another extension load. It leaves peer links and module evaluation untouched until the
 holder releases, then continues. A non-update holder has a five-minute wait limit and gets the
 one-second notice above. A running update has a two-minute limit and prints
-`waiting for a Cotal update to finish`.
+`waiting for a Cotal update to finish`. While the manager waits for the closure to load an installed
+extension, it continues to answer status requests and leaves existing seats running.
 
 After that barrier, the load takes the update-pass and install/remove locks with one shared
 five-second deadline. It refuses with
@@ -1096,6 +1121,35 @@ the seed keeps stdout to itself:
 | `--repair` | Recover after a seed that failed or was interrupted, or a lost authority (rebuilds that seed's connector; restores the removed-vs-never-seeded record from its durable backup). Also reinstalls a seeded built-in whose entry file is gone or whose `package.json` is not JSON or has no `version`. |
 | `--reset` | Discard the record and re-seed all seven built-ins (the six connectors plus the web dashboard). **Resurrects any you removed.** Rebuilds cleanly over corrupt seed state. |
 | `--force` | Re-seed the built-ins even when the version stamp is current. Refuses to downgrade a newer shared store. |
+
+On Linux, macOS and Windows, an installed CLI's `cotal ext seed` (with or without a flag), `cotal ext add`
+and `cotal ext remove` work on a copy beside the current connectors. On Linux and macOS, so does the desktop app's
+bundled runtime, including its Repair and the connector setup after an app update. They switch new
+launches to it only when the change is complete. None of them is refused because agents or a Manager
+run, including a Manager still running the version from before an app update.
+Agents that are already running keep the copy they started with until they exit. A change that
+fails leaves the current connectors selected and removes its copy. Cotal removes an earlier copy
+once no running process uses it. It keeps every copy while it cannot read which copy a running
+process uses. It removes only copies that a connector change made or replaced, so a copy that an
+unreadable selection record named stays. On Windows, Cotal checks retained paths for other writers and uses process ID, creation time and boot identity to verify holders. It keeps a copy when the evidence is unreadable.
+Source checkouts and the desktop app on Windows still change their single copy in place.
+
+After a successful seed, Cotal can remove older connector sets from this installation when it
+can verify that nothing running or recovering needs them. This also applies after an upgrade
+that uses the package manager instead of `cotal update`. A Manager from the same installation
+can hold a set even if it runs from another Cotal home. If its version is unknown, Cotal keeps
+every set it could use. On Linux, Cotal checks local same-account processes' arguments,
+environment, working directories, open files and file mappings. If it cannot finish the check
+or cannot inspect a process that could use the private connector store, it keeps the older sets.
+This includes a Cotal process running under another account. On macOS, Cotal keeps
+older sets because it cannot make those checks. Windows also keeps older version sets; its holder
+checks apply to copies within a version set. Cleanup does not run in the desktop app on Windows. Cotal does
+not stop any process or remove sets from separate installations.
+`cotal ext seed` and `cotal status` explain why older sets stay, with the disk size when it can
+be measured within a short scan. `cotal update` protects the previous set while rollback is
+possible. After committing the new version and removing the recovery snapshot, it checks for
+unused sets. It reports why sets stay without asking you to run another command. If Linux
+cannot finish the process check in time, Cotal keeps the sets.
 
 Pass at most one maintenance flag. Flags may precede `seed`: `cotal ext --repair seed` is
 equivalent to `cotal ext seed --repair`. When seed records are corrupt, repair keeps built-in
@@ -1336,10 +1390,13 @@ cotal completion script powershell | Out-String | Invoke-Expression
 The stable hidden `__complete` entry reads registered command specifications, the spaces
 registered or prepared on this machine, the extension manifest, the bundled docs index and local
 persona files. It does not contact the mesh or refresh extensions. Every `--space` offers the spaces
-`cotal use` offers, and every `--creds` lets the shell complete a file name. `space show`, `forget`
+`cotal use` offers. Completion also recognizes flags before the command: `cotal --json watch --space` offers the same spaces as `cotal watch --json --space`. When the shell passes `--space=` as one word, the candidates keep that prefix.
+Every `--creds` lets the shell complete a file name. `space show`, `forget`
 and `delete` offer the spaces registered or prepared here. `config` offers its keys, and `config set color` and `config set harness` the
-values a write accepts. `docs` offers its pages, `watch --view` its views and `space add --mode` its
-modes. A channel name for `send -c`, `history` or `channel show`, `members`, `set` and `remove` comes
+values a write accepts. `docs` offers its pages and `space add --mode` its modes. `watch --view`
+offers view names. When the shell passes `--view=` as one word, each name keeps the prefix.
+`send` likewise keeps `--channel=` or `--role=` when completing a destination in one word.
+A channel name for `send -c`, `history` or `channel show`, `members`, `set` and `remove` comes
 from the channels the target space's personas declare, as `spawn` reads them, so a space prepared
 and not started offers its own. The broker keeps the others, so a persona that declares only `>`
 offers none. A
@@ -1354,7 +1411,7 @@ prepared space record that does not parse, is named on stderr only under that fl
 discard stderr, so run the completion by hand to see it, as
 `COTAL_COMPLETE_DEBUG=1 cotal __complete persona show ''` does. The bash
 and zsh stubs complete file names where a value takes a path. In Bash, a candidate with spaces is
-inserted as one argument. The fish stub offers only cotal's own candidates.
+inserted as one argument. When you type `send --channel=` or `send --role=` in Bash, Tab completes the value and keeps the option attached. The fish stub offers only cotal's own candidates.
 
 In bash and zsh, a file argument such as `team check <file>`, `up -f <file>`, `--channels <path>`,
 `--creds <path>`, `run start --file <program>` or `auth mint --out <private-file>` completes from the

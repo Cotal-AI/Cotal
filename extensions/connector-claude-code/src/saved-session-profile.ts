@@ -1,0 +1,62 @@
+import { execFile } from "node:child_process";
+import { lstat } from "node:fs/promises";
+import { isAbsolute } from "node:path";
+import { promisify } from "node:util";
+import type { SavedSessionList, SavedSessionListOpts } from "@cotal-ai/core";
+import { launchEnv } from "@cotal-ai/connector-core";
+import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
+import { claudeLocalStore, hasClaudeProjectOverride, ownsClaudeProject } from "./saved-session-record.js";
+import { listClaudeSavedSessions } from "./saved-sessions.js";
+
+const exec = promisify(execFile);
+const READ_TIMEOUT_MS = 10_000;
+const MAX_READER_BYTES = 512 * 1024;
+const QUALIFIED_VERSION = /^2\.1\.332 \(Claude Code\)$/;
+
+/** Only these values select the local Linux store. Do not give the independent SDK reader shell
+ * preload variables, provider credentials, MCP keys or seat credentials. */
+function readerEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return {
+    HOME: env.HOME,
+    CLAUDE_CONFIG_DIR: env.CLAUDE_CONFIG_DIR,
+    DO_NOT_TRACK: "1",
+  };
+}
+
+/** Read the launch profile through a connector-owned child. Neither its path nor the profile's
+ * store identity is a public option. */
+export async function readClaudeSavedSessionProfile(opts: SavedSessionListOpts, reader: string, source?: NodeJS.ProcessEnv): Promise<SavedSessionList> {
+  const env = launchEnv({ providerKeys: CLAUDE_PROVIDER_KEYS, envAllow: opts.envAllow }, source);
+  const bin = opts.resolvedBinaries?.claude;
+  if (process.platform !== "linux" || !bin || !isAbsolute(bin) || !isAbsolute(reader))
+    return { supported: false as const, reason: "Saved sessions need a resolved Claude Code binary and reader on Linux" };
+  if (hasClaudeProjectOverride(env))
+    return { supported: false as const, reason: "Saved sessions require the default local Claude Code project store" };
+  const storeEnv = readerEnv(env);
+  const store = claudeLocalStore(opts.cwd, storeEnv);
+  if (!store) return { supported: false as const, reason: "Claude Code does not have a qualified local saved-session store here" };
+  try {
+    const project = await lstat(store.project, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (project && !ownsClaudeProject(project))
+      return { supported: false, reason: "Saved sessions require a Claude project store writable only by the host user" };
+    const { stdout: version } = await exec(bin, ["--version"], {
+      cwd: opts.cwd, env: { ...storeEnv, PATH: env.PATH }, timeout: READ_TIMEOUT_MS, maxBuffer: 4096, windowsHide: true,
+    });
+    if (!QUALIFIED_VERSION.test(version.trim()))
+      return { supported: false as const, reason: "This Claude Code version is not qualified for saved sessions" };
+    const sessions = await listClaudeSavedSessions(opts.cwd, store, async ({ dir, limit }) => {
+      const { stdout } = await exec(process.execPath, [reader, dir, String(limit)], {
+        cwd: dir, env: storeEnv, timeout: READ_TIMEOUT_MS, maxBuffer: MAX_READER_BYTES, windowsHide: true,
+      });
+      return JSON.parse(stdout);
+    });
+    if ((claudeLocalStore(opts.cwd, storeEnv))?.identity !== store.identity) throw new Error("Claude Code changed store during listing");
+    return { supported: true as const, store: store.identity, sessions };
+  } catch {
+    // Subprocess diagnostics can include private paths or output. Do not return them to the caller.
+    throw new Error("Claude Code did not provide a usable saved-session listing");
+  }
+}

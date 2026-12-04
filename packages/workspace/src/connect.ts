@@ -38,7 +38,7 @@ import {
 import { brokerAddressForDisplay } from "./broker-display.js";
 import { checkServer, tlsIntent } from "./broker-url.js";
 import { c, paintFor } from "./colors.js";
-import { findCotalRoot, getSpaceAuth, hasUserAuthState, userAuthStateDir } from "./auth-paths.js";
+import { authDir, findCotalRoot, getSpaceAuth, hasUserAuthState, userAuthStateDir } from "./auth-paths.js";
 import { agentGrants, grantMintFlags } from "./agent-grants.js";
 import { workspaceSecretStore } from "./secret-store-fs.js";
 import { brokerUrlKey, canonicalRoot, findMesh, loadMeshes, movedProject, pruneMesh, type MeshEntry, type UserAuthInfo } from "./mesh-registry.js";
@@ -852,11 +852,11 @@ export async function connectTargetOrThrow(target: MeshTarget, role: Profile, op
       const parts = { message: `mesh "${target.space}" is registered for ${target.root}, which no longer exists`, remedy: `if that folder was moved or renamed, move it back to ${target.root} and run the command again; otherwise forget the space with \`cotal space forget ${target.space}\`` };
       throw new ConnectRefusal(`✗ ${parts.message} - ${parts.remedy}`, undefined, { code: "TARGET_UNAVAILABLE", parts, target: { space: target.space, root: target.root } });
     }
-    throw new ConnectRefusal(
-      `✗ mesh "${target.space}" is a static-auth mesh but the seed under ${target.root} is missing. Restore the seed at that checkout. This mesh is not open.`,
-      undefined,
-      { code: "DEPENDENCY_UNAVAILABLE", target: { space: target.space, root: target.root } },
-    );
+    const parts = {
+      message: `mesh "${target.space}" is a static-auth mesh but the seed under ${target.root} is missing. This mesh is not open.`,
+      remedy: `restore the missing trust material for this space from its matching backup under ${shellPath(authDir(target.root))}, then retry`,
+    };
+    throw new ConnectRefusal(`✗ ${parts.message}`, `  ${parts.remedy}`, { code: "DEPENDENCY_UNAVAILABLE", parts, target: { space: target.space, root: target.root } });
   }
   await preflightOrThrow(target, creds, opts.readOnly === true);
   // THE REGISTRY-RESOLVED PATH, and the one that must inherit the recorded decision: if the mesh
@@ -1118,6 +1118,10 @@ async function rejectCredential(e: ConnectRefusal, server: string, creds: string
 export async function reachableOrThrow(server: string, auth: RawAuth = {}, credential?: CredentialContext): Promise<void> {
   const failed = await probeRefusal(server, auth);
   if (!failed) return;
+  if (failed.reason === "unreachable" && credential?.named && credential.addressFlags) {
+    const e = failed.refusal;
+    throw new ConnectRefusal(e.rendered, e.hint, { cause: e, kind: e.kind, code: e.code, parts: e.parts, target: { space: credential.space } });
+  }
   if (credential && auth.creds !== undefined && failed.refusal.code === "PERMISSION_DENIED")
     return rejectCredential(failed.refusal, server, auth.creds, credential);
   throw failed.refusal;
@@ -1199,7 +1203,21 @@ export async function preflightOrThrow(target: MeshTarget, probeCreds?: string, 
     // Liveness only. The refusal is the shared unreachable one, which branches on origin.
     throw workspaceRefusal({ kind: "preflight", failure: "unreachable", target, pruned: false }, { kind: "transient", code: "TARGET_UNAVAILABLE" });
   }
-  const r = await preflightTarget(target, probeCreds);
+  const r = await preflightTarget(target, probeCreds, (path, error, code) => {
+    const parts = code === "EISDIR" ? {
+      message: `the local broker PID file path is a directory: ${path}`,
+      remedy: "inspect the directory at that path before retrying; no broker process state was inferred",
+    } : code === "ELOOP" ? {
+      message: `too many symbolic links while resolving the local broker PID file at ${path}`,
+      remedy: "inspect the links along that path before retrying; no broker process state was inferred",
+    } : {
+      message: `cannot read the local broker PID file at ${path}`,
+      remedy: "check that this account can read the PID file and enter its parent directories, then retry",
+    };
+    throw new ConnectRefusal(`✗ ${parts.message}`, `  ${parts.remedy}`, {
+      code: code === "EISDIR" || code === "ELOOP" ? "CONFLICT" : "PERMISSION_DENIED", cause: error, native: { code }, parts, target: { space: target.space, root: target.root },
+    });
+  });
   if (r.ok) return;
   // The classifier says whether this failure is a stale-entry signal; `pruneMesh` says whether the
   // record is one an automatic sweep may delete. Liveness (`unreachable`) keeps an `up` record as

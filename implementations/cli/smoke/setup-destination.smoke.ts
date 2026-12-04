@@ -296,9 +296,12 @@ if (process.getuid && process.getuid() !== 0) {
   const missing = await json(["setup", "--destination", "local"]);
   check("a script missing inputs is USAGE_INVALID, exit 1, naming each missing flag",
     refused(missing, 1, "USAGE_INVALID") && /--harness, --project, --space/.test(missing.env?.error?.message ?? "") && missing.env?.error?.remedy === "repeat your original setup command, adding `--harness <connector> --project <dir> --space <name>` with your values", shown(missing));
-  const emptyProject = await json([...FULL("empty-project", ""), "--configure-only", "--yes"], dirs.name);
-  check("an empty --project refuses before preparing the current directory",
-    refused(emptyProject, 1, "USAGE_INVALID") && /--project \./.test(emptyProject.env?.error?.remedy ?? "") && !existsSync(join(dirs.name, ".cotal")) && findPreparedSpace("empty-project") === undefined, shown(emptyProject));
+  for (const value of ["", "   "]) {
+    const blank = await json([...FULL("empty-project", value), "--configure-only", "--yes"], dirs.name);
+    check(`setup refuses a ${value.length ? "whitespace-only" : "zero-length"} project before preparing a folder`,
+      refused(blank, 1, "USAGE_INVALID") && blank.env?.error?.message === "--project cannot be empty" && /--project \./.test(blank.env.error.remedy ?? "")
+      && !existsSync(join(dirs.name, value, ".cotal")) && findPreparedSpace("empty-project") === undefined, shown(blank));
+  }
   const missingHosted = await json(["setup", "--destination", "self-hosted", "--harness", "codex", "--space", "ok1"]);
   check("a self-hosted setup missing only --project keeps its other inputs",
     refused(missingHosted, 1, "USAGE_INVALID") && /pass --project$/.test(missingHosted.env?.error?.message ?? "")

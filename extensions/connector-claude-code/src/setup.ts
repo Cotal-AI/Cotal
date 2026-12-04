@@ -894,7 +894,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
           const warnings = refreshInstalls("cotal", current, version!);
           if (promoted !== undefined)
             parts.push(`cotal@${MARKETPLACE} (user scope${promoted ? `, replacing ${promoted} project install${promoted === 1 ? "" : "s"}` : ""})`);
-          parts.push(`cotal@${MARKETPLACE} ${version}; reload plugins or reopen Claude to load it in running sessions`, ...warnings);
+          parts.push(`cotal@${MARKETPLACE} ${version}; start a new Claude Code process to use the updated connector`, ...warnings);
           parts.push(...deferred, registerUserServer(cotal, true));
         }
         if (skillInstalls.length) {

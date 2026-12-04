@@ -1,5 +1,19 @@
 # @cotal-ai/seat
 
+## 0.193.1
+
+No changes in this release.
+
+## 0.193.0
+
+No changes in this release.
+
+## 0.192.0
+
+### Patch Changes
+
+- 1cc5c76: Keep seat locks, hosted Manager cleanup, and computer vitals working when an update removes the previous release files.
+
 ## 0.191.0
 
 No changes in this release.

@@ -1465,6 +1465,7 @@ for (const assistant of [
     const preview = piConnector.buildLaunch({ space: "test", name: "preview", lifecycleUid: "life", workspaceRoot: root, events: false, validateOnly: true });
     ok(!preview.artifacts?.length && readFileSync(stateBeforePreview, "utf8") === "keep this session", "validation creates no artifacts and preserves existing session state");
     ok(piConnector.supportsSessionContinuation === true, "Pi declares exact-session crash continuation support");
+    ok(piConnector.supportsSleep === true, "Pi declares sleep support");
     const forked = piConnector.buildLaunch({ space: "test", name: "pi", resume: "session weird;$(nope)", events: false });
     const forkAt = forked.args.indexOf("--fork");
     ok(forkAt >= 0 && forked.args[forkAt + 1] === "session weird;$(nope)", "Pi resume renders one opaque --fork argv token");
