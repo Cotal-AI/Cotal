@@ -81,6 +81,7 @@ async function verifyAssignmentEvicted(
 
 /** Cancellation keeps custody but removes the published registration at the revoked gate's revision. */
 async function removeCancelledRegistration(ctx: Ctx, assignment: Extract<Assignment, { state: "bound" }>, gate: EndpointClass | undefined): Promise<void> {
+  ctx.step = "V6-deregister";
   if (gate?.kind !== "revoked") return held("deny-new-unconfirmed", ctx.step);
   const { registrationRevision, generation, serviceAuthority } = gate.row;
   if (serviceAuthority.pendingRegistration !== undefined) return held("registration-in-flight", ctx.step);
@@ -489,12 +490,13 @@ export function serviceHostDecisions(deps: ServiceHostDecisionsDeps) {
 
   async function revoke(req: Extract<ServiceHostRequest, { operation: "revoke" }>, authorized: boolean): Promise<Arms> {
     const operationId = serviceHostOperationId(space, req.requestId), requestDigest = requestDigestOf(req);
-    const { endpoint: e, instanceId: i, expectedAssignmentDigest, cause } = req.input;
+    const { endpoint: e, instanceId: i, expectedAssignmentDigest, cause, deregister } = req.input;
     const ownerCause = cause === "owner-request";
     if ((req.granter.kind === "owner") !== ownerCause) return denied("permission-denied");                 // never binds
     // Authorization precedes every request-key read, and its refusal is one answer whether or not the request is bound.
     if (!authorized) return unread(req.requestId, "permission-denied", "authorize", expectedAssignmentDigest);
-    const scope: ServiceHostScopeTarget = { operation: "revoke", operationId, proposalId: null, owner: null, endpoint: e, instanceId: i, lifecycleUid: null };
+    const scope: ServiceHostScopeTarget = { operation: "revoke", operationId, proposalId: null, owner: null, endpoint: e, instanceId: i, lifecycleUid: null,
+      ...(deregister ? { deregister } : {}) };
     let found: Read<Op> | undefined;
     try {
       const dctx = discoveryCtx("discover");
@@ -542,7 +544,7 @@ export function serviceHostDecisions(deps: ServiceHostDecisionsDeps) {
             const binding: OpLive = { v: 1, kind: "service-host-operation", operationId, requestId: req.requestId, requestDigest, operation: "revoke",
               account: { accountPublicKey, space }, granter: req.granter, admittedAtMs: now, notAfterMs: now + S2A_OPERATION_TTL_MS,
               admissionEpoch: adm.state === "value" ? adm.row.epoch : 0, projection: { subjectOwner, endpoint: e, instanceId: i, proposalId },
-              plan: { kind: "revoke", endpoint: e, instanceId: i, expectedAssignmentDigest, cause }, progress: { state: "admitted" }, debt: [] };
+              plan: { kind: "revoke", ...req.input }, progress: { state: "admitted" }, debt: [] };
             inv.bound = true;
             if ((await put(ctx, opKey(operationId), binding, parseServiceHostOperationRecord)) !== "moved") return await advanceRevoke(inv, binding);
           }
@@ -591,8 +593,9 @@ export function serviceHostDecisions(deps: ServiceHostDecisionsDeps) {
           return finalArm(operationId, outcomeOf(s.op) as Exclude<Final, { state: "complete" }>, debtOf(s.op));
         }
         if (row.state === "fenced") {
-          await keepDebt(await v4(ctx, row, undefined)); await progress("assignment-fenced");
-          return { state: "pending", operationId, phase: "assignment-fenced", assignmentDigest: a, denyNew: "landed", ...owing() };
+          const phase = deregister ? "registration-deregistered" : "assignment-fenced";
+          await keepDebt(await v4(ctx, row, undefined)); await progress(phase);
+          return { state: "pending", operationId, phase, assignmentDigest: a, denyNew: "landed", ...owing() };
         }
         if (row.cancel === null) {
           if (Date.now() >= op.notAfterMs) return { state: "held", operationId, reason: "expired", phase: "V2-cancel", assignmentDigest: a, ...owing() };
@@ -614,14 +617,10 @@ export function serviceHostDecisions(deps: ServiceHostDecisionsDeps) {
         if (s1.kind === "pending" && run.denyNew === "landed") {
           const evictHeld = await verifyAssignmentEvicted(ctx, operationId, a, owed, row, run.gate, evictPrincipal);
           if (evictHeld !== undefined) return evictHeld;
-          ctx.step = "V6-deregister";
-          try { await removeCancelledRegistration(ctx, row, run.gate); }
-          catch (error) {
-            if (!(error instanceof Held)) throw error;
-            return { state: "held", operationId, reason: error.reason, phase: error.step, assignmentDigest: a, denyNew: "landed", ...owing() };
-          }
-          await progress("cancelled-nonterminal");
-          return { state: "pending", operationId, phase: "cancelled-nonterminal", assignmentDigest: a, denyNew: "landed", root: s1.root, ...owing() };
+          if (deregister) await removeCancelledRegistration(ctx, row, run.gate);
+          const phase = deregister ? "registration-deregistered" : "cancelled-nonterminal";
+          await progress(phase);
+          return { state: "pending", operationId, phase, assignmentDigest: a, denyNew: "landed", root: s1.root, ...owing() };
         }
         if (s1.kind === "uid-unconfirmed" && run.denyNew === "landed") {
           await progress("uid-unconfirmed");

@@ -2134,8 +2134,8 @@ becomes terminal only by a CAS on the same key, after every write it depends on 
 Each write is one create or one exact-revision CAS on one key; there are no multi-key batches.
 An invocation writes only its scope: the exact keys its discovery read located before the
 invocation's effect connection opened, which are its own records and, for a located reservation, the
-native custody keys of that one reservation. A revoke of a bound assignment also scopes its service
-spec and status keys for deregistration. Only an approval's scope holds the reservation's UID
+native custody keys of that one reservation. An owner revoke that requests deregistration of a bound
+assignment also scopes its service spec and status keys. Only an approval's scope holds the reservation's UID
 key; a revoke's never does. A step that needs a key outside the scope holds as `scope-mismatch`
 before anything is issued, including before native custody of a reservation the scope does not name.
 A replay of the same request discovers the stored binding and assignment and scopes them.
@@ -2182,14 +2182,9 @@ and as refused otherwise. A gate row at the key that belongs to another assignme
 either way: every revoke path that reads the gate reports deny-new `unknown` for it, as for a failed
 read; an already fenced assignment is its own evidence and reports `landed`. Once deny-new has
 landed on a bound assignment and native cancellation returns pending, the host evicts the
-assignment's serving principal over the delivery-admin rail (`evictPrincipal`). Before recording
-`cancelled-nonterminal`, the host deletes the service status and spec at the revoked assignment's
-registration revision using §13.5. If activation was issued with no status, the host first closes the
-status's create-only slot with an exited status. A ready write pins its status revision before it
-checks the gate, so a ready admitted before deny-new cannot recreate a deleted status. If a
-registration is in flight or deregistration cannot be confirmed, the revoke stays held. Immediate
-close requires the space's delivery daemon to answer with observer and evictor credentials. An
-already-open serving connection can still answer in the short window
+assignment's serving principal over the delivery-admin rail (`evictPrincipal`) before recording
+`cancelled-nonterminal`. Immediate close requires the space's delivery daemon to answer with observer
+and evictor credentials. An already-open serving connection can still answer in the short window
 between deny-new landing and the broker KICK. When eviction fails, times out or cannot be verified
 gone before the cutoff bound, the revoke answers `held` at `phase: "V5-evict"` with
 `reason: "eviction-unverified"` (or `"reconcile-pending"` at the invocation deadline, or `"readiness"` / `"post-write-readiness"` if the plane claim fails around the step) and
@@ -2201,6 +2196,14 @@ has elapsed since deny-new landed, no serving connection of the assignment can o
 credential, and a replay records and answers `cancelled-nonterminal` without an eviction answer. Revocation stays
 nonterminal. Owner-scoped reads authorize against the subject owner fixed at binding, and terminal views carry no commands or cluster digests. None of these
 records proves a human decision, broker writer exclusion, restore readiness or terminal retirement.
+
+An owner may include `deregister: true` in an `owner-request` revoke. After verified eviction or
+credential cutoff, the host deletes the service status and spec at the revoked assignment's
+registration revision using §13.5. If activation was issued with no status, the host first closes
+the status's create-only slot with an exited status. A ready write pins its status revision before
+checking the gate, so a ready admitted before deny-new cannot recreate a deleted status. An in-flight
+registration or an unconfirmed delete holds the revoke. Confirmed absence answers pending at
+`registration-deregistered` with `denyNew: "landed"`. The authority retains the revoked assignment.
 
 An authority plane opened with `serviceEndpoints` hosts these operations; without it, the default,
 the plane opens no service host, no discovery connection and no `svchost.admission` write. The host

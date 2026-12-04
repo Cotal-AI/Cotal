@@ -71,7 +71,7 @@ type RefusePlan = { kind: "refuse"; proposalId: string; proposalRevision: number
 
 type RevokeCause = "owner-request" | "membership-removal" | "operator-request" | "restore-quarantine" | "approval-expired";
 
-type RevokePlan = { kind: "revoke"; endpoint: string; instanceId: string; expectedAssignmentDigest: string; cause: RevokeCause };
+type RevokePlan = { kind: "revoke"; endpoint: string; instanceId: string; expectedAssignmentDigest: string; cause: RevokeCause; deregister?: true };
 
 /** A grant without its status: the immutable fields a witness fixes. */
 type GrantBody = Omit<ServiceCallerGrant, "status">;
@@ -229,8 +229,10 @@ function plan(raw: unknown): Plan {
         approvalExpiresAt: o.approvalExpiresAt === null ? null : ms(o.approvalExpiresAt) };
     case "refuse": closed(raw, ["kind", "proposalId", "proposalRevision"]);
       return { kind: "refuse", proposalId: hexN(o.proposalId, 64), proposalRevision: ms(o.proposalRevision) };
-    case "revoke": closed(raw, ["kind", "endpoint", "instanceId", "expectedAssignmentDigest", "cause"]);
-      return { kind: "revoke", endpoint: endpointName(o.endpoint), instanceId: token(o.instanceId, "instanceId"), expectedAssignmentDigest: digest(o.expectedAssignmentDigest), cause: pick(o.cause, CAUSES) };
+    case "revoke": closed(raw, ["kind", "endpoint", "instanceId", "expectedAssignmentDigest", "cause"], ["deregister"]);
+      if (Object.hasOwn(o, "deregister") && (o.deregister !== true || o.cause !== "owner-request")) bad("deregistration requires an owner-request revoke");
+      return { kind: "revoke", endpoint: endpointName(o.endpoint), instanceId: token(o.instanceId, "instanceId"), expectedAssignmentDigest: digest(o.expectedAssignmentDigest), cause: pick(o.cause, CAUSES),
+        ...(o.deregister === true ? { deregister: true as const } : {}) };
     case "caller-grant": {
       closed(raw, ["kind", "grantee", "assignmentDigest", "approvalDigest", "nameAuthorityRevision", "expectedPolicyRevision", "request", "grant"]);
       const p: CallerGrantPlan = { kind: "caller-grant", grantee: principalOf(o.grantee), assignmentDigest: digest(o.assignmentDigest), approvalDigest: digest(o.approvalDigest),
@@ -307,11 +309,17 @@ export function parseServiceHostOperationRecord(raw: unknown): Op {
     const c = common(o), p = plan(o.plan);
     if ((c.operation === "register") !== (p.kind === "register") || (c.operation === "revoke") !== (p.kind === "revoke" || p.kind === "caller-revoke")
       || (c.operation === "grant") !== (p.kind === "caller-grant")) bad("plan does not match its operation");
-    // A caller plan carries its request's exact input; the record binds only if that input reproduces the digest.
+    // These plans carry the exact input and must reproduce the request digest on replay.
     if (p.kind === "caller-grant" || p.kind === "caller-revoke") {
       const request = { v: 1 as const, kind: "service-endpoint-host", requestId: c.requestId, operation: p.kind, input: p.request, granter: c.granter };
       grammar(() => parseServiceHostRequest(request));
       if (requestDigestOf(request) !== c.requestDigest) bad("the stored request does not reproduce the request digest");
+    }
+    if (p.kind === "revoke" && p.deregister) {
+      const { kind: _, ...input } = p;
+      const request = { v: 1 as const, kind: "service-endpoint-host", requestId: c.requestId, operation: "revoke", input, granter: c.granter };
+      grammar(() => parseServiceHostRequest(request));
+      if (requestDigestOf(request) !== c.requestDigest) bad("the stored revoke does not reproduce the request digest");
     }
     const g = o.progress as Rec;
     let progress: Progress;

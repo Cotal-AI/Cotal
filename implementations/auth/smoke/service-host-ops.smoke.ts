@@ -1787,7 +1787,9 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
         return f.effect(scope.keys, scope.deadlineMs);
       } });
       const p = await registered(f, x), rq = approveReq(f, p), a = L(await x.handle(rq)), u = a.approval!.assignment.lifecycleUid;
-      const rv = revoke(f.endpoint, p.instanceId, a.approval!.assignment.assignmentDigest, "owner-request", ownerOf(f)), v = L(await x.handle(rv));
+      const request = revoke(f.endpoint, p.instanceId, a.approval!.assignment.assignmentDigest, "owner-request", ownerOf(f));
+      const rv = { ...request, input: { ...request.input, deregister: true } };
+      const v = L(await x.handle(rv));
       const q = await registered(f, x), rf = decide(q.proposalId, q.revision, f.name.revision, "refuse", ownerOf(f)), fr = L(await x.handle(rf));
       const head = lifecycleHeadKey(f.owner, serviceEndpointActor({ accountPublicKey: f.accountPublicKey, space: f.space, owner: f.owner, endpoint: f.endpoint, instanceId: p.instanceId }));
       const sel = (i: string) => [`svcasg.${f.endpoint.replaceAll(".", "_")}.${i}`, epgateKey(f.endpoint, i)];
@@ -1805,7 +1807,7 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
       c.check("S5 an approve's scope adds its selector and the bootstrap keys of its reservation", a.state === "approved" && dec !== undefined
         && same(dec.auth, [`svcop.${opIdOf(f, rq)}`, `svcprop.${p.proposalId}`, "svccap.space", ...sel(p.instanceId), `gate.${u}`])
         && same(dec.records, [uidReservationKey(u), head]) && same(dec.authFamilies, [`cred.${u}.`]), dec);
-      c.check("S5 a revoke scopes cancellation and its own service registration, never the UID reservation", v.state === "pending" && rev !== undefined
+      c.check("S5 a revoke with deregistration scopes cancellation and its own service registration, never the UID reservation", v.state === "pending" && v.phase === "registration-deregistered" && rev !== undefined
         && same(rev.auth, [`svcop.${opIdOf(f, rv)}`, ...sel(p.instanceId), "svccap.space", `svcprop.${p.proposalId}`, `gate.${u}`])
         && same(rev.records, [head, recordSpecKey(RECORD_KINDS.svc, [f.endpoint, p.instanceId]), recordStatusKey(RECORD_KINDS.svc, [f.endpoint, p.instanceId])])
         && same(rev.authFamilies, [`cred.${u}.`]), rev);

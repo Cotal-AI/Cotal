@@ -51,6 +51,8 @@ export interface ServiceHostScopeTarget {
   lifecycleUid: string | null;
   /** A serving invocation's public operation; required exactly when `operation` is `serve`. */
   serve?: ServiceServeOperation;
+  /** An owner revoke that also removes the published service record. */
+  deregister?: true;
   /** The contract artifacts (sha256 hex) a serving registration publishes. */
   contract?: readonly string[];
   /** A caller operation's grantee lifecycle uid, whose policy row it writes. */
@@ -118,7 +120,7 @@ function registrationRecordKeys(t: ServiceHostScopeTarget): { writes: string[]; 
   if (t.endpoint === null || t.instanceId === null) return { writes: [], reads: [] };
   const sel = [t.endpoint, assertLifecycleToken(t.instanceId, "instanceId")];
   const spec = recordSpecKey(RECORD_KINDS.svc, sel), status = recordStatusKey(RECORD_KINDS.svc, sel), govern = recordAtomicKey(GOVERN_HEAD, [t.endpoint]);
-  if (t.operation === "revoke" && t.lifecycleUid !== null) return { writes: [spec, status], reads: [spec, status, govern] };
+  if (t.operation === "revoke" && t.deregister && t.lifecycleUid !== null) return { writes: [spec, status], reads: [spec, status, govern] };
   if (t.operation === "serve" && t.serve === "register") return { writes: [spec, govern], reads: [spec, govern] };
   if (t.operation === "serve" && t.serve === "ready") return { writes: [status], reads: [spec, status] };
   return { writes: [], reads: [] };
@@ -329,7 +331,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
       if (host.space !== space) throw new EpEnvelopeError("permission-denied", "the effect registry belongs to another space");
       // These native record writes use their own client. A trip closes it before another request
       // can start. A request already issued stays unknown.
-      const native = target.operation === "revoke" || target.operation === "serve" && (target.serve === "register" || target.serve === "ready");
+      const native = target.deregister || target.operation === "serve" && (target.serve === "register" || target.serve === "ready");
       const trip = (reason: string) => { opened.trip(reason); if (native) void effect.close().catch(() => {}); };
       live.add(trip);
       if (tripped !== undefined) trip(tripped);

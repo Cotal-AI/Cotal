@@ -168,7 +168,7 @@ export interface ServiceHostInputs {
     decision: "approve" | "refuse"; callerCeiling: EpCapability[] };
   "name-bind": { endpoint: string; owner: string; expectedRevision: number; claimReference: string };
   "revoke": ServiceSelector & { expectedAssignmentDigest: string;
-    cause: "owner-request" | "membership-removal" | "operator-request" | "restore-quarantine" | "approval-expired" };
+    cause: "owner-request" | "membership-removal" | "operator-request" | "restore-quarantine" | "approval-expired"; deregister?: true };
   "caller-policy-read": { grantee: ServicePrincipal; service: ServiceSelector | null };
   "caller-policy-list": ServicePageInput & { service: ServiceSelector | null };
   "caller-grant": { grantee: ServicePrincipal; service: ServiceSelector & { approvalDigest: string };
@@ -248,12 +248,12 @@ export type ServiceHostResult = { [K in ServiceHostOperation]: {
 export type ServiceEndpointHost = (request: ServiceHostRequest) => Promise<ServiceHostResult>;
 
 function bad(detail: string): never { throw new EpEnvelopeError("bad-request", `service host request: ${detail}`); }
-function object(raw: unknown, fields: readonly string[]): Record<string, unknown> {
+function object(raw: unknown, fields: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) bad("expected an object");
   const proto = Object.getPrototypeOf(raw);
   if (proto !== Object.prototype && proto !== null) bad("expected a plain object");
   const o = raw as Record<string, unknown>;
-  if (fields.some((k) => !Object.hasOwn(o, k)) || Reflect.ownKeys(o).some((k) => typeof k !== "string" || !fields.includes(k))) bad("missing or unsupported fields");
+  if (fields.some((k) => !Object.hasOwn(o, k)) || Reflect.ownKeys(o).some((k) => typeof k !== "string" || (!fields.includes(k) && !optional.includes(k)))) bad("missing or unsupported fields");
   return o;
 }
 function id(raw: unknown, what: string): void { if (typeof raw !== "string" || !/^[0-9a-f]{32}$/.test(raw)) bad(`${what} must be 32 lowercase hex characters`); }
@@ -307,9 +307,11 @@ export function parseServiceHostRequest(raw: unknown): ServiceHostRequest {
       endpointToken(input.endpoint as string); assertDerivedOwnerToken(input.owner as string); uint(input.expectedRevision, "expectedRevision"); bounded(input.claimReference, "claimReference", 512);
       if (g!.kind !== "operator") bad("name binding requires an operator decision"); break;
     case "revoke":
-      input = object(o.input, ["endpoint", "instanceId", "expectedAssignmentDigest", "cause"]);
+      input = object(o.input, ["endpoint", "instanceId", "expectedAssignmentDigest", "cause"], ["deregister"]);
       selector({ endpoint: input.endpoint, instanceId: input.instanceId }); digest(input.expectedAssignmentDigest);
-      if (!["owner-request", "membership-removal", "operator-request", "restore-quarantine", "approval-expired"].includes(input.cause as string)) bad("unknown revoke cause"); break;
+      if (!["owner-request", "membership-removal", "operator-request", "restore-quarantine", "approval-expired"].includes(input.cause as string)) bad("unknown revoke cause");
+      if (Object.hasOwn(input, "deregister") && (input.deregister !== true || input.cause !== "owner-request" || g!.kind !== "owner")) bad("deregistration requires an owner-request revoke");
+      break;
     case "caller-policy-read": input = object(o.input, ["grantee", "service"]); principal(input.grantee); if (input.service !== null) selector(input.service); break;
     case "caller-policy-list": input = object(o.input, ["owner", "cursor", "limit", "service"]); page(input); if (input.service !== null) selector(input.service); break;
     case "caller-grant":

@@ -250,14 +250,12 @@ export async function disconnectOwnedServiceEndpoint(opts: {
   if (read.operation === "instance-read" && read.state === "absent" && !opts.hasConnectionRecords) return;
   if (read.operation !== "instance-read" || read.state !== "present" || read.record.value.endpoint !== endpoint || read.record.value.instanceId !== instanceId)
     throw new Error("the recorded machine service could not be verified under this sign-in");
-  if (read.record.value.state === "retired") return;
   const { assignmentDigest } = read.record.value;
-  const input = { ...selector, expectedAssignmentDigest: assignmentDigest, cause: "owner-request" as const };
+  const input = { ...selector, expectedAssignmentDigest: assignmentDigest, cause: "owner-request" as const, deregister: true as const };
   // The host adopts the assignment's bound cancellation even if an earlier revoke's deadline expired.
   const requestId = randomBytes(16).toString("hex");
   const result = await send({ v: 1, kind: "service-endpoint-host", operation: "revoke", requestId, input });
-  if (result.operation !== "revoke" ||
-    !(result.state === "pending" && result.phase === "cancelled-nonterminal" && result.denyNew === "landed" || result.state === "retired") ||
+  if (result.operation !== "revoke" || result.state !== "pending" || result.phase !== "registration-deregistered" || result.denyNew !== "landed" ||
     result.assignmentDigest !== assignmentDigest)
     throw new Error("the space did not confirm disconnection of the machine service");
 }
