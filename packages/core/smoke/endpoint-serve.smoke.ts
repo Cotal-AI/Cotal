@@ -74,6 +74,10 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const SPACE = "epserve";
 const IID_A = "a".repeat(26);
 const IID_B = "b".repeat(26);
+const IID_C = "g".repeat(26);
+const IID_D = "h".repeat(26);
+const IID_E = "i".repeat(26);
+const IID_F = "j".repeat(26);
 const UID = "c".repeat(26);
 const T_UID = "d".repeat(26);
 const OTHER_UID = "e".repeat(26);
@@ -292,7 +296,8 @@ authorization { users: [
 ] }
 `);
 }
-writeBrokerConfig([IID_A]);
+const heldInstances = [IID_A, IID_C, IID_D, IID_E, IID_F];
+writeBrokerConfig(heldInstances);
 const broker = spawn("nats-server", ["-c", confPath], { stdio: ["ignore", "ignore", "pipe"] });
 broker.stderr.resume();
 const releaseBroker = teardownOnSignal(broker, sd);
@@ -1108,52 +1113,70 @@ try {
       status: { epoch, state: SERVICE_READY, observedSpecRevision: registration.registrationRevision } });
     return { serving, registration };
   };
-  const a = await startInstance(IID_A);
-  let dials = 0;
-  const ep = new CotalEndpoint({ servers, space: SPACE, user: "caller", pass: "caller",
-    card: { name: replacementCaller.actor, id: replacementCaller.actor, owner: replacementCaller.owner, kind: "endpoint" },
-    lifecycleUid: replacementCaller.uid, consume: false, registerPresence: false, watchPresence: false,
-    onConnection: () => { dials++; } });
-  ep.on("error", () => {});
-  try {
-    await ep.start();
-    const invoke = () => ep.invokeService(replacementEndpoint, "poke", { name: "test" }, { deadlineMs: 2000 });
-    const first = await invoke();
-    c("an unaddressed call executes on A with only its instance command grant", first.reply.ok && executions.join() === IID_A);
-    await a.serving.stop();
-    const retired = await deregisterServiceInstance(kv, { endpoint: replacementEndpoint, instanceId: IID_A,
-      registrationRevision: a.registration.registrationRevision,
-      observeGeneration: () => gateStates.get(`${replacementEndpoint}/${IID_A}`)!.coord().generation });
-    c("A is removed from the registry", retired.removed, retired);
-    const b = await startInstance(IID_B);
-    try {
-      // Reload the broker ACL in place: B's instance command row is added on the live connection.
-      // A's row stays, so the dead route answers no-responder, and the class rail stays denied.
-      writeBrokerConfig([IID_A, IID_B]);
-      const reloaded = new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("broker did not reload its configuration")), 3000);
-        let log = "";
-        broker.stderr.on("data", (chunk: Buffer) => {
-          log += chunk.toString();
-          if (log.includes("Reloaded server configuration")) { clearTimeout(timer); resolve(); }
-        });
+  const reloadBroker = () => {
+    const reloaded = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("broker did not reload its configuration")), 3000);
+      let log = "";
+      broker.stderr.on("data", (chunk: Buffer) => {
+        log += chunk.toString();
+        if (log.includes("Reloaded server configuration")) { clearTimeout(timer); resolve(); }
       });
-      broker.kill("SIGHUP");
-      await reloaded;
-      const next = await invoke().catch((e: unknown) => e);
-      c("the next unaddressed call reaches B on the same connection",
-        !(next instanceof Error) && executions.join() === [IID_A, IID_B].join() && dials === 1,
-        next instanceof EpEnvelopeError ? `${next.code} (${next.outcome}): ${next.message}` : next);
-      const named = await ep.invokeService(replacementEndpoint, "poke", { name: "test" }, { deadlineMs: 2000, instanceId: IID_B })
+    });
+    broker.kill("SIGHUP");
+    return reloaded;
+  };
+  const verdict = (r: unknown) => r instanceof EpEnvelopeError ? `${r.code} (${r.outcome}): ${r.message}` : r instanceof Error ? r.message : "ok";
+  // A caller that may reach only instance commands calls without naming one, its instance is retired
+  // and another takes its place. `to` is already permitted unless `reload` adds it on the live
+  // connection; `gapMs` starts `to` that long after the call that follows the retirement.
+  const swap = async (label: string, o: { from: string; to: string; reload?: boolean; gapMs?: number }) => {
+    executions.length = 0;
+    const old = await startInstance(o.from);
+    let dials = 0;
+    const ep = new CotalEndpoint({ servers, space: SPACE, user: "caller", pass: "caller",
+      card: { name: replacementCaller.actor, id: replacementCaller.actor, owner: replacementCaller.owner, kind: "endpoint" },
+      lifecycleUid: replacementCaller.uid, consume: false, registerPresence: false, watchPresence: false,
+      onConnection: () => { dials++; } });
+    ep.on("error", () => {});
+    let successor: Awaited<ReturnType<typeof startInstance>> | undefined;
+    try {
+      await ep.start();
+      const invoke = () => ep.invokeService(replacementEndpoint, "poke", { name: "test" }, { deadlineMs: 3000 }).catch((e: unknown) => e);
+      const ranOn = (r: unknown) => !(r instanceof Error) && (r as { reply: { ok: boolean } }).reply.ok;
+      c(`${label}: an unaddressed call executes on ${o.from}`, ranOn(await invoke()) && executions.join() === o.from);
+      await old.serving.stop();
+      const retired = await deregisterServiceInstance(kv, { endpoint: replacementEndpoint, instanceId: o.from,
+        registrationRevision: old.registration.registrationRevision,
+        observeGeneration: () => gateStates.get(`${replacementEndpoint}/${o.from}`)!.coord().generation });
+      c(`${label}: ${o.from} is removed from the registry`, retired.removed, retired);
+      const starting = o.gapMs === undefined
+        ? startInstance(o.to).then((s) => { successor = s; })
+        : wait(o.gapMs).then(() => startInstance(o.to)).then((s) => { successor = s; });
+      if (o.gapMs === undefined) await starting;
+      if (o.reload) { writeBrokerConfig([...heldInstances, o.to]); await reloadBroker(); }
+      const gap = await invoke();
+      await starting;
+      console.log(`  · ${label}: the call after the retirement: ${verdict(gap)}`);
+      const next = await invoke();
+      c(`${label}: with ${o.to} serving, the next unaddressed call reaches it on the same connection`,
+        ranOn(next) && executions[executions.length - 1] === o.to && dials === 1, verdict(next));
+      if (o.gapMs === undefined) {
+        c(`${label}: the call after the retirement reached ${o.to}`, ranOn(gap), verdict(gap));
+        const again = await invoke();
+        c(`${label}: and so does the one after it`, ranOn(again) && executions[executions.length - 1] === o.to, verdict(again));
+      }
+      const named = await ep.invokeService(replacementEndpoint, "poke", { name: "test" }, { deadlineMs: 2000, instanceId: o.to })
         .then((answer) => answer.reply, (e: unknown) => e);
-      c("control: a call naming B is permitted and reaches B after the reload",
-        !(named instanceof Error) && (named as { ok: boolean }).ok, named instanceof Error ? named.message : named);
+      c(`${label}: control: a call naming ${o.to} is permitted and reaches it`,
+        !(named instanceof Error) && (named as { ok: boolean }).ok, verdict(named));
     } finally {
-      await b.serving.stop();
+      await successor?.serving.stop();
+      await ep.stop();
     }
-  } finally {
-    await ep.stop();
-  }
+  };
+  await swap("reload", { from: IID_A, to: IID_B, reload: true });
+  await swap("granted", { from: IID_C, to: IID_D });
+  await swap("gap", { from: IID_E, to: IID_F, gapMs: 400 });
 
   await replySub.drain();
   await nc.close();
