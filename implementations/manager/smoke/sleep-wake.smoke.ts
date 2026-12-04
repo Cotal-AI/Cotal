@@ -295,13 +295,47 @@ async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspac
         discardLaunchArtifacts(artifacts);
       }
     }
+    await checkCustodialWakeRefusal(manager, peer, workspace, space, holders);
   } finally {
     if (original) Object.defineProperty(globalThis, identity, original);
     else Reflect.deleteProperty(globalThis, identity);
   }
 }
 
-type WakeRefusalCase = { cell: string; name: string; cause: string; confirm?: string; invalidArtifact?: string };
+async function checkCustodialWakeRefusal(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), "wake-custody-"));
+  const runtime = new CustodialPtyRuntime(root);
+  const references: NonNullable<AgentHandle["reference"]>[] = [];
+  const reserve = runtime.reserve.bind(runtime);
+  runtime.reserve = () => {
+    const ref = reserve();
+    references.push(ref);
+    return ref;
+  };
+  const runtimeFor = manager["runtimeFor"];
+  const artifacts: string[] = [];
+  try {
+    // The built-in pty does not reserve custody. Select the in-tree custodial backend for this cell.
+    manager["runtimeFor"] = () => runtime;
+    await checkWakeRefusal(manager, peer, workspace, space, holders, {
+      cell: "26", name: "custody-refusal", references,
+      cause: "an interrupted update needs restoration; run `cotal update --self`",
+    }, artifacts);
+  } finally {
+    manager["runtimeFor"] = runtimeFor;
+    // Reap the fixture's custody records even if a check throws before the normal stop.
+    const reaped = await Promise.allSettled(references.map((ref) => runtime.reap(ref)));
+    discardLaunchArtifacts(artifacts);
+    const errors = reaped.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+    if (errors.length) throw new AggregateError(errors, "custodial wake fixture did not shut down");
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+type WakeRefusalCase = {
+  cell: string; name: string; cause: string; confirm?: string; invalidArtifact?: string;
+  references?: NonNullable<AgentHandle["reference"]>[];
+};
 
 function seatHolders(holders: string, name: string): number {
   return readdirSync(holders).filter((file) => JSON.parse(readFileSync(join(holders, file), "utf8")).agent === name).length;
@@ -334,19 +368,23 @@ async function checkWakeRefusal(manager: Manager, peer: CotalEndpoint, workspace
   const slot = await manager["readStaticReconcileSlot"](name);
   const holdersAfter = seatHolders(holders, name);
   const reservedLaunches = manager["pendingWork"]().reservedLaunches;
-  const released = holdersAfter === 0 && reservedLaunches === 0 && slot?.phase === "active" && slot.runtime === undefined;
+  const reservedCustody = test.references?.[1];
+  const released = holdersAfter === 0 && reservedLaunches === 0 && slot?.phase === "active" && slot.runtime === undefined &&
+    (!test.references || reservedCustody !== undefined);
   const noProcess = handle.status() === "exited" && !manager["agents"].has(name) &&
     record?.version === "cotal-seat-record/v2" && record.wakeProcess === undefined && !first.launched;
   const exactReply = !first.reply.ok && first.reply.code === "DEPENDENCY_UNAVAILABLE" &&
     first.reply.outcome === "not-executed" && first.reply.error === `${name}'s wake did not start; ${name} is still asleep and can be woken again: ${cause}`;
   check(`Cell ${cell}a: ${name} replies with a proved refusal, restores asleep presence and gives back the launch reservation`,
     exactReply && record?.state === "asleep" && peerAsleep && released && noProcess && first.reachedSource && first.artifactsClean,
-    { ...first, state: record?.state, renewedPeerAsleep: Boolean(peerAsleep), holdersAfter, reservedLaunches, slotPhase: slot?.phase, slotRuntime: slot?.runtime, noProcess });
+    { ...first, state: record?.state, renewedPeerAsleep: Boolean(peerAsleep), holdersAfter, reservedLaunches, slotPhase: slot?.phase, slotRuntime: slot?.runtime, reservedCustody, noProcess });
 
   const retryWake = await manager.wake(name);
   const retryState = readRecord()?.state;
+  const retryHandle = manager["agents"].get(name)?.handle;
   check(`Cell ${cell}b: ${name} can wake on the second attempt`,
-    retryWake.ok && retryState === "live" && manager["agents"].get(name)?.handle.status() === "running",
+    retryWake.ok && retryState === "live" && retryHandle?.status() === "running" &&
+    (!test.references || (retryHandle.reference?.id !== undefined && retryHandle.reference.id === test.references[2]?.id)),
     { retryWake, state: retryState });
 
   // Stop directly from the failed start, including when the preceding retry was refused.
@@ -1623,8 +1661,8 @@ try {
   if (prevCotalHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevCotalHome;
 }
 
-// 55 baseline + 22a–22i + three checks each for holder, PTY confirmation and artifact refusal (23–25).
-const EXPECTED_CHECKS = 73;
+// 55 baseline + 22a–22i + three checks each for holder, PTY confirmation, artifacts and custody (23–26).
+const EXPECTED_CHECKS = 76;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
