@@ -1,8 +1,10 @@
 ---
 "@cotal-ai/auth": patch
 "@cotal-ai/cli": patch
+"@cotal-ai/connector-core": patch
 "@cotal-ai/core": patch
 "@cotal-ai/manager": patch
+"@cotal-ai/pi": patch
 "@cotal-ai/workspace": patch
 ---
 

@@ -191,6 +191,8 @@ export interface EndpointOptions {
    *  Requires static or sourced creds or a bearer, `consume` true, `registerPresence`,
    *  `watchPresence` and `watchChannels` false, and no channels, role, `readOnce` or `acceptedToken`. */
   dmOnly?: DmOnlyOptions;
+  /** Buffer up to this many pending DMs before the first full connection is ready. */
+  initialDmBatch?: number;
   /** Create inbound stream consumers (DM / chat / anycast). Default true; a pure observer sets false. */
   consume?: boolean;
   /** Initial per-channel attention overrides to publish in presence from the first heartbeat (the
@@ -364,6 +366,9 @@ export function resolveEndpointSettings(opts: EndpointOptions, identity: Endpoin
     identity.dmOnly = opts.dmOnly;
   }
   identity.ackWaitMs = opts.ackWaitMs ?? 60_000;
+  if (opts.initialDmBatch !== undefined && (!Number.isSafeInteger(opts.initialDmBatch) || opts.initialDmBatch < 1))
+    throw new Error("EndpointOptions.initialDmBatch must be a positive safe integer");
+  identity.initialDmBatch = opts.initialDmBatch;
   identity.inactiveThresholdMs = opts.inactiveThresholdMs ?? DEFAULT_OPEN_DM_INACTIVE_MS;
 }
 

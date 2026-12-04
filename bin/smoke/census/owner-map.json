@@ -1096,6 +1096,7 @@
   "cli:status--verbose": "current:status --verbose",
   "cli:stop": "current:stop",
   "cli:sleep": "current:sleep",
+  "env:COTAL_WAKE_BACKLOG": "internal:the Manager marks a Pi wake so it buffers waiting direct messages before its first turn",
   "cli:sleep--creds": "current:sleep",
   "cli:sleep--json": "current:sleep --json",
   "cli:sleep--on": "current:sleep --on",

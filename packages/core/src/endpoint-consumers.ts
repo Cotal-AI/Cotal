@@ -151,32 +151,44 @@ export class EndpointConsumers {
       ? await this.conn.js.consumers.get(stream, durable)
       : await this.bindTaskConsumer(stream, durable);
     const ackWaitMs = await ackWaitOf(consumer);
+    const initialBatch = opts.inbox && this.firstConnect ? this.identity.initialDmBatch : undefined;
+    if (initialBatch) {
+      const { num_pending: pending } = await consumer.info();
+      if (pending > 0) {
+        const batch = await consumer.fetch({ max_messages: Math.min(initialBatch, pending), expires: 5_000 });
+        for await (const m of batch) {
+          if (this.conn.nc !== nc || this.lifecycle.stopped) return;
+          this.emitStreamMessage(m, ackWaitMs);
+        }
+      }
+    }
     const msgs = await consumer.consume();
     this.delivery.streamMsgs.push(msgs);
     if (opts.inbox) this.watchInbox(msgs, stream, durable);
     void (async () => {
       for await (const m of msgs) {
         if (this.conn.nc !== nc) break;
-        const authed = this.authenticateStreamMsg(m);
-        if (!authed) continue;
-        const { msg, parsed } = authed;
-        const delivery = durableDelivery(m, ackWaitMs);
-        // On an auth mesh a role request carries its take: the holder records it with the delivery
-        // daemon before showing the request, so its sender can cancel it until then (SPEC §8.1).
-        // The copy carries the creation time of the stream it came from, read at bind.
-        const role = opts.takeRole;
-        if (role !== undefined) {
-          const epoch = this.taskEpoch!;
-          delivery.take = () => this.parts.anycastRail.takeAnycast(role, m.seq, msg.id, m.info.deliveryCount, epoch, () => m.nak());
-        }
-        this.emit("message", authenticatedMessage(msg, parsed), delivery, {
-          historical: false,
-          kind: kindFromParsed(parsed.kind),
-        } satisfies MessageMeta);
+        this.emitStreamMessage(m, ackWaitMs, opts.takeRole);
       }
     })().catch((e) => {
       if (!this.lifecycle.stopped) this.emit("error", e as Error);
     });
+  }
+
+  private emitStreamMessage(m: JsMsg, ackWaitMs: number, role?: string): void {
+    const authed = this.authenticateStreamMsg(m);
+    if (!authed) return;
+    const { msg, parsed } = authed;
+    const delivery = durableDelivery(m, ackWaitMs);
+    // The role take is recorded before surfacing, under the stream epoch read at bind.
+    if (role !== undefined) {
+      const epoch = this.taskEpoch!;
+      delivery.take = () => this.parts.anycastRail.takeAnycast(role, m.seq, msg.id, m.info.deliveryCount, epoch, () => m.nak());
+    }
+    this.emit("message", authenticatedMessage(msg, parsed), delivery, {
+      historical: false,
+      kind: kindFromParsed(parsed.kind),
+    } satisfies MessageMeta);
   }
 
   /** Bind the role consumer and read the TASK stream's creation time on both sides of the bind, so

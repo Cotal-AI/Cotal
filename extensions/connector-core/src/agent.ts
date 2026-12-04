@@ -178,6 +178,7 @@ export class MeshAgent extends EventEmitter {
       lifecycleUid: config.lifecycleUid,
       backfillFloor: config.backfillFloor,
       acceptedToken: config.acceptedToken,
+      initialDmBatch: options.initialDmBatch,
       // USER MODE: the endpoint execs the spawner-provided argv per bearer refresh — the exchange
       // protocol lives entirely behind that command, this runtime just runs it and reads a line.
       // An in-process host supplies the function itself.
