@@ -885,10 +885,12 @@ try {
     (claudeCon as { requires?: string[] }).requires = ["node"];
     claudeCon.buildLaunch = (opts) => {
       if (opts.validateOnly) return { command: "", args: [] };
+      const cleanEnv = { ...process.env };
+      for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
       return {
         command: process.execPath,
         args: ["--input-type=module", "-e", stubClaudeScript],
-        env: { ...process.env, SMOKE_CLAUDE_LAUNCH: JSON.stringify({ space: opts.space, servers: opts.servers, creds: opts.creds, lifecycleUid: opts.lifecycleUid, id: opts.id, name: opts.name, managerInstanceId: (mgr as unknown as { managerInstanceId: string }).managerInstanceId }) } as Record<string, string>,
+        env: { ...cleanEnv, SMOKE_CLAUDE_LAUNCH: JSON.stringify({ space: opts.space, servers: opts.servers, creds: opts.creds, lifecycleUid: opts.lifecycleUid, id: opts.id, name: opts.name, managerInstanceId: (mgr as unknown as { managerInstanceId: string }).managerInstanceId }) } as Record<string, string>,
       };
     };
     try {
@@ -1245,8 +1247,10 @@ try {
     mgr = undefined;
     const crashCustodyRoot = mkdtempSync(join(tmpdir(), "crash-"));
     const crashCustody = new CustodialPtyRuntime(crashCustodyRoot);
+    const cleanEnv = { ...process.env };
+    for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
     const crashHost = spawnProcess(process.execPath, ["--import", "tsx", fileURLToPath(import.meta.url), staticWs, staticSpace, staticBroker.servers, crashCustodyRoot], {
-      env: { ...process.env, COTAL_SLEEP_SMOKE_CRASH_HOST: "1" }, stdio: ["ignore", "ignore", "inherit", "ipc"],
+      env: { ...cleanEnv, COTAL_HOME: sandboxCotalHome, COTAL_SLEEP_SMOKE_CRASH_HOST: "1" }, stdio: ["ignore", "ignore", "inherit", "ipc"],
     });
     const crashExit = new Promise((resolveExit) => crashHost.once("exit", resolveExit));
     let crashEvent: { pid?: number; start?: string; reference?: NonNullable<AgentHandle["reference"]>; result?: unknown } | undefined;

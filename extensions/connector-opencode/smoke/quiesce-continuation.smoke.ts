@@ -444,7 +444,7 @@ try {
   const savedExit = process.exit;
   process.exit = (() => undefined) as typeof process.exit;
   const savedHooks = (globalThis as { __cotalOpencodeHooks?: unknown }).__cotalOpencodeHooks;
-  const savedEnv = { ...process.env };
+  const savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   delete (globalThis as { __cotalOpencodeHooks?: unknown }).__cotalOpencodeHooks;
   let reopenStateFile = "";
   try {
@@ -476,7 +476,10 @@ try {
     process.exit = savedExit;
   }
   for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
-  for (const [k, v] of Object.entries(savedEnv)) if (v !== undefined) process.env[k] = v;
+  for (const [k, v] of Object.entries(savedEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
   (globalThis as { __cotalOpencodeHooks?: unknown }).__cotalOpencodeHooks = savedHooks;
   check("an unknown reopenSession id fails the 1.x launch loud, creating no session",
     created.length === beforeCreated && !existsSync(reopenStateFile) && postCount === beforePosts &&
@@ -528,7 +531,10 @@ try {
       process.exit = failExit;
       (globalThis as { __cotalOpencodeHooks?: unknown }).__cotalOpencodeHooks = failGuard;
       for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
-      for (const [k, v] of Object.entries(savedEnv)) if (v !== undefined) process.env[k] = v;
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
     check("a failed initial checkpoint write fails the 1.x boot without the session handshake",
       failStderr.some((l) => l.includes("session.create failed") || l.includes("session resolution failed")) &&
@@ -1086,9 +1092,11 @@ case "$1" in
 esac
 `, { mode: 0o700 });
     const stubPort = await freePort();
+    const cleanEnv = { ...process.env };
+    for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
     const child = spawn(process.execPath, [serveDist.pathname], {
       env: {
-        ...process.env,
+        ...cleanEnv,
         COTAL_NAME: "launch-exit",
         COTAL_SERVE_HEADLESS: "0",
         COTAL_OPENCODE_BIN: stubBin,

@@ -849,16 +849,18 @@ try {
     mkdirSync(join(config, "systemd", "user"), { recursive: true, mode: 0o700 });
     writeFileSync(join(native, "systemctl"), `#!${process.execPath}
 const args = process.argv.slice(2);
+const cleanEnv = { ...process.env };
+for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
 if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-environment") {
   console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)});
 } else if (${realManagerUnits && retainedAutoUpdate} && args[2] === "show" && args[3] === "cotal-daemon.service" && args.includes("--property=FragmentPath")) {
   console.log(${JSON.stringify(join(config, "systemd", "user", "cotal-daemon.service"))});
 } else if (${realManagerUnits && retainedAutoUpdate} && args[2] === "show" && (args[3] === "cotal-daemon.service" || /^cotal-update-[a-f0-9]+\\.scope$/.test(args[3]))) {
-  const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { stdio: 'inherit', env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
+  const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { stdio: 'inherit', env: { ...cleanEnv, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
   process.exit(r.status ?? 89);
 } else if (${retainHostedRepro} && args[2] === "show" && /^cotal-manager-[a-f0-9-]+\\.service$/.test(args.at(-1))) {
   if (${realManagerUnits}) {
-    const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { stdio: 'inherit', env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(`unix:path=/run/user/${process.getuid!()}/bus`)} } });
+    const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { stdio: 'inherit', env: { ...cleanEnv, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(`unix:path=/run/user/${process.getuid!()}/bus`)} } });
     process.exit(r.status ?? 89);
   }
   const fs = require('node:fs');
@@ -902,7 +904,21 @@ const work = args.find(arg => arg.startsWith('--working-directory='));
 const sep = args.indexOf('--');
 if (!match || !work || sep < 0 || !args.includes('--user')) process.exit(89);
 if (${realManagerUnits}) {
-  const r = require('node:child_process').spawnSync('/usr/bin/systemd-run', args, { stdio: 'inherit', env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(`unix:path=/run/user/${process.getuid!()}/bus`)} } });
+  const cleanEnv = { ...process.env };
+  for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
+  // systemd-run resolves these named --setenv arguments from the daemon's Manager launch env.
+  const env = {
+    ...cleanEnv,
+    DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(`unix:path=/run/user/${process.getuid!()}/bus`)},
+    COTAL_HOME: process.env.COTAL_HOME,
+    COTAL_SKIP_CONNECTOR_SEED: process.env.COTAL_SKIP_CONNECTOR_SEED,
+    COTAL_TELEMETRY: process.env.COTAL_TELEMETRY,
+    COTAL_UPDATE_CLOSURE_OWNER: process.env.COTAL_UPDATE_CLOSURE_OWNER,
+    COTAL_UPDATE_CLOSURE_NONCE: process.env.COTAL_UPDATE_CLOSURE_NONCE,
+    COTAL_UPDATE_CLOSURE_START: process.env.COTAL_UPDATE_CLOSURE_START,
+    COTAL_UPDATE_CLOSURE_TRANSACTION: process.env.COTAL_UPDATE_CLOSURE_TRANSACTION,
+  };
+  const r = require('node:child_process').spawnSync('/usr/bin/systemd-run', args, { stdio: 'inherit', env });
   process.exit(r.status ?? 89);
 }
 const fs = require('node:fs');

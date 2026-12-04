@@ -35,7 +35,9 @@ const prefix = windows ? join(work, "npm") : join(home, ".local", "share", "cota
 const cliEntry = windows ? join(prefix, "node_modules", "cotal-ai", "dist", "cotal.js") : join(prefix, "lib", "node_modules", "cotal-ai", "dist", "cotal.js");
 const launcher = windows ? join(prefix, "cotal.ps1") : join(home, ".local", "bin", "cotal");
 const shell = userInfo().shell ?? "/bin/zsh";
-const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, SHELL: shell, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1" };
+const cleanEnv = { ...process.env };
+for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
+const env: NodeJS.ProcessEnv = { ...cleanEnv, HOME: home, SHELL: shell, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1" };
 const cwd = work;
 const run = (file: string, args: string[], input?: string) => execFileSync(file, args, { env, cwd, input, timeout: 180_000, encoding: "utf8" }).trim();
 const ps = (script: string) => run(join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), [
