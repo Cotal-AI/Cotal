@@ -58,19 +58,11 @@ export function purgerPermissions(space: string, pr: MintPrincipal): Record<stri
  *  `$JS` is an ENUMERATED allow-list, never `$JS.>`: STREAM.CREATE + INFO for the space streams/buckets,
  *  DM/DLV/TASK consumer CREATE/DURABLE.CREATE/INFO — and deliberately NO `MSG.NEXT`/`MSG.GET`/`ACK` on
  *  DM/DLV (it creates the bind-only mailbox but never reads it), and NO STREAM.DELETE/PURGE/MSG.DELETE
- *  (it provisions, it does not tear down). STREAM.UPDATE is held on EXACTLY thirteen streams and no others:
- *  the three TTL'd KV buckets (presence + the two leases, #286: an existing bucket's `max_age` cannot be
- *  fixed by `kvm.create`, so reconciling a pre-TTL deployment requires updating it), the four hardened
- *  authority stores (records, issued, accepted, admission), each updated once at creation, and the
- *  membership KV and artifact Object Store, whose legacy `max_bytes` values setup reconciles to -1 (the
- *  reservation a positive cap holds against the broker's `max_file_store` is what stopped a tenth space
- *  from being provisioned; `Objm.create` cannot fix an existing bucket's cap either), and the CHAT,
- *  INBOX, DLV and DM streams, whose history limits `cotal history limit` writes (`setHistoryLimit`).
- *  Stated positively on purpose: this docblock previously read "NO …/UPDATE", which was already untrue of
- *  the records stream and became untrue of the buckets, and a comment that denies a credential's real
- *  power is worse than none — it is the document a reader trusts instead of checking. KV value-writes are
- *  scoped to exactly the two
- *  registries provisioning touches: the read-ACL bucket (`commitAcl`) and the channel registry (seed). */
+ *  (it provisions, it does not tear down). STREAM.UPDATE covers the three TTL buckets (presence and
+ *  two leases), membership KV and artifact Object Store for legacy cap reconciliation, CHAT/INBOX/DLV/DM
+ *  for history limits, plugin history when enabled, and records KV for interrupted-creation recovery.
+ *  Issued, accepted and admission stores need no UPDATE grant. KV value writes cover the read-ACL and
+ *  channel registries, plus the exact plugin-channel state or DM address fence when requested. */
 export function provisionerPermissions(space: string, pr: MintPrincipal, opts: Pick<MintOpts, "initializePluginChannelState" | "pluginChannelsEnabled" | "dmAddressFence"> = {}): Record<string, unknown> {
   const CHAT = chatStream(space), DM = dmStream(space), TASK = taskStream(space);
   const INBOX = inboxStream(space), DLV = dlvStream(space);

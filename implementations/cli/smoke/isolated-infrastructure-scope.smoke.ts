@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { connectIsolatedBroker, infrastructureMaintenancePermissions, startIsolatedBroker } from "../src/lib/isolated-broker.js";
-import { endpointPlaneStreamNames, hardenedAuthorityStreamNames } from "@cotal-ai/core";
+import { endpointPlaneStreamNames, hardenedAuthorityStreamNames } from "../../../packages/core/src/endpoint-binding.js";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
 const { check, finish, passed, failed } = createSuite();

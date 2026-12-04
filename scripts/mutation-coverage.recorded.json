@@ -327,10 +327,6 @@
     "sha256": "4e0ab2f4db47ef016b18d34d6d2085985c1b53bafcb77d096f80468b6aca88ab",
     "refusal": "mutation \"M1 a stale manager view still renders 'offline'/'not in roster' as if they were verdicts\" is missing \"cell\""
   },
-  "implementations/cli/smoke/mutations/restore-hardened-stores.json": {
-    "sha256": "e162a932f9a998cd122e0463a0399cb92bd4db98f47d9dd777dc6f58073cc0cc",
-    "refusal": "mutation \"the admission store leaves the hardened list (the restore login is minted without its update row)\" targets packages/core/src/endpoint-binding.ts, which none of [implementations/cli/smoke/isolated-infrastructure-scope.smoke.ts] imports by source path, reaches through a declared assembled tree, nor reaches through a declared subprocess entrypoint. A by-name import resolves that package to dist. Use a suite in packages/core that reaches into ../src, declare the copied source tree in \"assembles\", declare the spawned repo entrypoint in \"executes\" with the target package built by the command, or record the mutation as unkillable with its reason."
-  },
   "implementations/cli/smoke/mutations/send-entry.json": {
     "sha256": "bab4a9c2a1839f77c423c0e2500bcccfccb38324c8bcfc0726dc99de21d13905",
     "refusal": "mutation \"restore the obsolete managed-seat environment gate\" targets implementations/cli/src/commands/send.ts, which none of [implementations/cli/smoke/send.smoke.ts] imports by source path, reaches through a declared assembled tree, nor reaches through a declared subprocess entrypoint. A by-name import resolves that package to dist. Use a suite in implementations/cli that reaches into ../src, declare the copied source tree in \"assembles\", declare the spawned repo entrypoint in \"executes\" with the target package built by the command, or record the mutation as unkillable with its reason."
