@@ -35,6 +35,7 @@ export async function resumePublishedUpdate(rt: UpdateRuntime, record: UpdateRec
         if (deferred) throw new Error(deferred);
       }
       if (!execution.verifyPublished(version)) throw new Error("the selected execution generation changed during reconciliation");
+      if (record.admission?.disposition === "deferred") rt.finishDeferredActivation?.(version);
       if (foreign) {
         const retained = retainUnusableRecovery(readUpdateRecovery()!, retireAt);
         rt.out(`Retained unusable interrupted-update records in ${retained}.`);

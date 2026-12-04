@@ -637,8 +637,9 @@ must return before local login and registry cleanup. If revocation is unconfirme
 for retry, and the refusal names `--local`; a later cleanup failure is partial and keeps the
 confirmed server outcome. `logout --local` clears this machine's cached login and that account's
 discovered registry entries without asking the provider to revoke the session, for a provider that is down or does
-not confirm sign-out. The provider session stays valid until it expires or is revoked at the
-provider, and the receipt says so. `logout` does not seed or refresh connectors, so a connector
+not confirm sign-out. It leaves saved conversations at their space authorities. The provider
+session stays valid until it expires or is revoked at the provider, and the receipt says so.
+`logout` does not seed or refresh connectors, so a connector
 install problem does not keep the cached login.
 
 Signing out on a computer logs that computer out. If agents are running for the account's
@@ -657,7 +658,8 @@ names the file or recovery step (picking an unused `.bak` backup name when sugge
 `cotal logout --local` stops local hosting and clears the cached login while leaving remote
 Manager registrations at the space authority. After all disconnects finish, `cotal logout`
 revokes the provider session and clears the local login. On next sign-in, the spaces enabled
-for this computer reconnect automatically.
+for this computer reconnect automatically after ordinary sign-out. After local-only sign-out,
+explicitly enable the space again to resume hosting its Manager.
 
 
 `endpoints --json` and `endpoints --plain` show the authorized live presence snapshot, including

@@ -1161,6 +1161,10 @@ function runningAgents(): number | undefined { return runningAgentNames()?.lengt
  *  restart, only while no agent runs on this computer. While agents run it waits and says so. */
 function updateService(): void {
   const running = runningAgents();
+  if (stage === "finished" && serviceStatus?.serviceActivationPending === true && running !== undefined && running > 0) {
+    waitForAgents(runningAgentNames()!);
+    return;
+  }
   if (!upgradeNeeded || stage !== "finished" || running === undefined) {
     if (serviceUpdateWaiting) { serviceUpdateWaiting = false; notice(""); }
     return;
@@ -1186,7 +1190,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   if (stageBeforeService) { const back = stageBeforeService; stageBeforeService = undefined; if (!completedSetup) { listOpened = false; showStage(back); } }
   ready = status.state === "ready";
   daemonVersion = String(status.version);
-  upgradeNeeded = appVersion !== undefined && status.version !== appVersion;
+  upgradeNeeded = appVersion !== undefined && status.version !== appVersion && status.compatibleServiceVersion !== true;
   if ((statusProblem && !upgradeNeeded) || (ready && (problem === "NOT_ANSWERING" || problem === "DAEMON_LOST" || (!upgradeNeeded && el("refusal-detail").textContent?.startsWith("App version "))))) clearDetails();
   // A start inside its bound records its reason without becoming a problem. Only that sentence is cleared here,
   // so the next status writes it again while the read still reports it and leaves every other detail alone.
@@ -1348,6 +1352,10 @@ function startStatusWatch(): void {
   }).catch(async (error) => {
     watchStarting = false;
     watchActive = false;
+    if (error instanceof DaemonRefusal && error.code === "UNKNOWN_OP") {
+      setWatchMode("poll");
+      return;
+    }
     if (error instanceof DaemonRefusal && error.code === "VERSION_MISMATCH") {
       const mode = typeof error.detail?.watchMode === "string" ? error.detail.watchMode : "version-mismatch";
       setWatchMode(mode);

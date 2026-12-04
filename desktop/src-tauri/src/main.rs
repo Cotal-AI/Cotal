@@ -98,7 +98,10 @@ fn remove_windows_service() -> Result<String, String> {
         .find(|frame| frame["event"] == "result")
         .ok_or("the runtime gave no answer, so removal of the background service is unconfirmed")?;
     if frame["ok"] == true {
-        Ok(frame["result"]["state"].as_str().unwrap_or("removed").to_string())
+        match frame["result"]["state"].as_str() {
+            Some(state @ ("removed" | "absent" | "kept")) => Ok(state.to_owned()),
+            _ => Err("removal of the background service is unconfirmed".into()),
+        }
     } else {
         Err(frame["error"]["message"].as_str().unwrap_or("the background service could not be removed").to_string())
     }

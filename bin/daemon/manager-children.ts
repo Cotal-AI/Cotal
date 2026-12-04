@@ -2,13 +2,13 @@
  *  close, bounded child retirement, and the per-space record scan. createHostedManagers builds them
  *  once over its closure. */
 import { randomUUID } from "node:crypto";
-import { type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { drainAndClose } from "@cotal-ai/core";
 import { isConnectRefusal, spaceFromSegment, workflowUpdateWait } from "@cotal-ai/workspace";
 import { managerCleanupFile } from "./manager-cleanup.js";
 import type { Live, ProbeSession } from "./manager.js";
+import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
 
 export const safeDiagnostic = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>");
 
@@ -46,7 +46,7 @@ export class HostedWorkflowsActive extends Error {
 
 export type HostedGenerationWork = { seats: number; workflowsActive: boolean; runId?: string };
 export interface HostedManagerChildren {
-  generationCall: (child: ChildProcess, attemptId: string, op: "inspect" | "hold-workflows" | "hold-service" | "prepare" | "abort") => Promise<HostedGenerationWork | undefined>;
+  generationCall: (child: ManagerChild, attemptId: string, op: "inspect" | "hold-workflows" | "hold-service" | "prepare" | "abort") => Promise<HostedGenerationWork | undefined>;
   isRateLimited: (error: unknown) => boolean;
   closeProbeSession: (l: Live, expected?: ProbeSession) => void;
   stopChild: (l: Live) => Promise<void>;
@@ -110,7 +110,10 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
       catch { /* Unknown inventory receives the ceiling, never an assumed empty inventory. */ }
     }
     const graceMs = seats === undefined ? 60_000 : Math.min(60_000, 15_000 + seats * 5000);
-    if (child.connected) child.disconnect();
+    if (child instanceof ManagerUnit) {
+      try { await child.stop(); } catch { await child.signal("SIGTERM"); }
+    }
+    else if (child.connected) child.disconnect();
     // Signal only this retained ChildProcess. Never rediscover a child from a recorded pid.
     const ended = async (ms: number) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -119,10 +122,12 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     };
     if (await ended(graceMs)) l.view = { ...l.view, lastStop: "graceful" };
     else {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      if (child instanceof ManagerUnit) await child.signal("SIGTERM");
+      else if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
       if (await ended(2000)) l.view = { ...l.view, lastStop: "terminated" };
       else {
-        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        if (child instanceof ManagerUnit) await child.signal("SIGKILL");
+        else if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
         if (!(await ended(2000))) throw new Error("the daemon's owned Manager child did not confirm exit after SIGKILL");
         l.view = { ...l.view, lastStop: "killed" };
       }
@@ -139,6 +144,7 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
       if (space === undefined || !lstatSync(join(home, "daemon", entry)).isDirectory()) return [];
       const intent = join(home, "daemon", entry, "manager-host.json");
       const cleanup = managerCleanupFile(home, space);
+      if (refusals && existsSync(`${intent}.withdrawn`)) return [space];
       const path = existsSync(intent) ? intent : refusals && existsSync(cleanup) ? cleanup : refusals ? join(home, "daemon", entry, "manager-refusal.json") : intent;
       if (!existsSync(path)) return [];
       return [space];

@@ -15,7 +15,6 @@ import {
   deleteIdpSpaceCatalog,
   loadIdpSession,
   normalizeIdpUrl,
-  retireConversations,
   signOutIdpSession,
   withIdpSessionDir,
   type ConversationCleanupResult,
@@ -34,7 +33,7 @@ import {
   type MeshEntry,
 } from "@cotal-ai/workspace";
 import { saveSignedOutIdp, type createAccountComputer } from "./account.js";
-import { createAccountReconciler } from "./account-reconcile.js";
+import { createAccountReconciler, DamagedAccountSpaceState, holdOfflineAccountWithdrawal, readSavedSpaces } from "./account-reconcile.js";
 import { openVerified } from "./client.js";
 import { EndpointRefusal, ensureStateDir, type DaemonPaths } from "./endpoint.js";
 import { installedGenerationVersion } from "./generation.js";
@@ -42,6 +41,7 @@ import { otherRuntimeRefusal } from "./guidance.js";
 import { installedDaemonActivity, preflightInstalledDaemon } from "./install.js";
 import { excludeLifetime } from "./lifetime.js";
 import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
+import { managerLogin, matchesManagerInvocation, readManagerWithdrawal, writeManagerWithdrawal } from "./manager-withdrawal.js";
 import { managerCleanupFile, readManagerCleanup } from "./manager-cleanup.js";
 import type { LogoutChange, LogoutResult, LogoutRunningAgent } from "./protocol.js";
 import { createServiceConnections } from "./service.js";
@@ -988,10 +988,10 @@ function collectLocalOnlyAccountSpaces(opts: {
   const held = new Set(owner && reconciler ? reconciler.spacesForOwner(owner) : []);
   const saved = new Map<string, string>();
   try {
-    const { spaces } = JSON.parse(readFileSync(join(home, "daemon", "account-spaces.json"), "utf8")) as { spaces?: SavedAccountSpaceMap };
-    for (const [space, row] of Object.entries(spaces ?? {})) if (typeof row?.owner === "string") saved.set(space, row.owner);
+    const { spaces } = readSavedSpaces(join(home, "daemon", "account-spaces.json"));
+    for (const [space, row] of Object.entries(spaces)) saved.set(space, row.owner);
   } catch (error) {
-    if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (!(error instanceof DamagedAccountSpaceState)) throw error;
   }
   const { entries } = withScopedCotalHome(home, () => readMeshRegistry());
   const registered = new Map(entries.map(entry => [entry.space, entry]));
@@ -1092,7 +1092,8 @@ async function performLocalOnlyLogoutSteps(opts: {
   const skippedServices: string[] = [];
   let targetSpaces: string[] = [];
   try {
-    targetSpaces = collectLocalOnlyAccountSpaces({ home, normalized, sub, reconciler });
+    const verifiedSpaces = await managers.managerSpaces(session && sub ? managerLogin(normalized, sub, session.token) : undefined);
+    targetSpaces = [...new Set([...collectLocalOnlyAccountSpaces({ home, normalized, sub, reconciler }), ...verifiedSpaces])];
     if (!stopAgents) {
       const refusal = await checkRunningAgentsForLogout(normalized, targetSpaces, managers);
       if (refusal) return { ok: false, error: refusal };
@@ -1101,7 +1102,7 @@ async function performLocalOnlyLogoutSteps(opts: {
   } catch {
     return localOnlyFailure("Cotal couldn't finish disconnecting your spaces, so it kept your saved sign-in.", disconnectedSpaces);
   }
-  const conversations = session ? await retireConversations(home, normalized, session) : {};
+  const conversations = session ? { conversationCheck: "unavailable" as const } : {};
   let cleared = false;
   let serviceStores: string[] = [];
   const owner = sub ? ownerKeyFor(normalized, sub) : undefined;
@@ -1283,6 +1284,7 @@ export async function runDaemonLogout(opts: {
     let spaces: string[];
     try {
       spaces = targetSpacesForLogout(home, normalized, session?.sub, reconciler, managers, services);
+      if (local) spaces = [...new Set([...spaces, ...await managers.managerSpaces(session?.sub ? managerLogin(normalized, session.sub, session.token) : undefined)])];
     } catch (error) {
       if (error instanceof LogoutLocalStateError) {
         return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: error.message, remedy: error.remedy, detail: error.detail } };
@@ -1358,13 +1360,46 @@ async function verifyStoppedDaemonQuiescence(paths: DaemonPaths, daemonHome: str
   return undefined;
 }
 
-async function executeStoppedLocalOnlyLogout(home: string, normalized: string, version: string, daemonHome: string | undefined): Promise<DaemonLogoutOutcome> {
-  const services = createServiceConnections(home);
+async function offlineLogoutManagers(paths: DaemonPaths, home: string, version: string, daemonHome: string | undefined) {
+  const { offlineManagerInventory, stopIndependentManager, finishIndependentWithdrawal } = await import("./manager-unit-offline.js");
+  const { recordedManagerInvocation } = await import("./manager-unit.js");
+  const inventory = await offlineManagerInventory(paths, home);
   const managers = createHostedManagers(home, version, daemonHome);
+  let selectedSpaces: Set<string> | undefined;
+  return { ...managers,
+    hasLiveChild: (space: string) => inventory.some(row => row.space === space) || managers.hasLiveChild(space),
+    agents: async () => inventory.map(row => row.agents),
+    async managerSpaces(login: { owner: string } | undefined) {
+      if (inventory.some(row => !row.target) || (!login && inventory.length)) throw new Error("Cannot verify the retained Managers' sign-ins");
+      selectedSpaces = new Set(inventory.filter(row => row.target?.binding.owner === login?.owner).map(row => row.space));
+      return [...selectedSpaces];
+    },
+    async disconnect(space: string, options?: { account?: boolean; local?: boolean }) {
+      const living = inventory.find(row => row.space === space);
+      if (living && (!living.target || (selectedSpaces && !selectedSpaces.has(space)))) throw new Error("Cannot verify the retained Manager belongs to this sign-in");
+      const saved = readManagerWithdrawal(home, space);
+      const recorded = living?.target ?? (saved && !saved.completed ? recordedManagerInvocation(home, space, paths) : undefined);
+      const pending = saved && recorded && matchesManagerInvocation(saved, recorded) ? saved : undefined;
+      const local = options?.local === true || pending?.local === true;
+      if (living?.target) {
+        if (!local) holdOfflineAccountWithdrawal(home, space);
+        await stopIndependentManager(paths, home, space, local, living.target);
+      } else if (pending && local && !pending.local) writeManagerWithdrawal(home, space, pending, true);
+      const result = await managers.disconnect(space, { ...options, local });
+      if (living || pending) finishIndependentWithdrawal(home, space);
+      return result;
+    },
+  };
+}
+
+async function executeStoppedLocalOnlyLogout(paths: DaemonPaths, home: string, normalized: string, version: string, daemonHome: string | undefined): Promise<DaemonLogoutOutcome> {
+  const services = createServiceConnections(home);
+  const managers = await offlineLogoutManagers(paths, home, version, daemonHome).catch(() => undefined);
+  if (!managers) return localOnlyFailure("Cotal couldn't verify the retained Managers, so it kept your saved sign-in.", []);
   let reconciler: ReturnType<typeof createAccountReconciler> | undefined;
   try {
     try { reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers)); }
-    catch (error) { if (!(error instanceof SyntaxError)) return localOnlyFailure("Cotal couldn't inspect its saved space ownership.", []); }
+    catch (error) { if (!(error instanceof DamagedAccountSpaceState)) return localOnlyFailure("Cotal couldn't inspect its saved space ownership.", []); }
     const step = await performLocalOnlyLogoutSteps({ home, normalized, stopAgents: true, managers, services, reconciler });
     if (!step.ok) return step;
     try {
@@ -1466,10 +1501,11 @@ export async function runStoppedDaemonLogout(opts: {
     }
     if (localOnly) {
       if (!exclusion) return stoppedLocalOnlyLockFailure(paths.lock);
-      return await executeStoppedLocalOnlyLogout(home, normalized, version, daemonHome);
+      return await executeStoppedLocalOnlyLogout(paths, home, normalized, version, daemonHome);
     }
     const services = createServiceConnections(home);
-    const managers = createHostedManagers(home, version, daemonHome);
+    const managers = await offlineLogoutManagers(paths, home, version, daemonHome).catch(() => undefined);
+    if (!managers) return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "Cotal couldn't verify the retained Managers, so it kept your saved sign-in." } };
     try {
       const reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers));
       const offlineAccount: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn"> = {

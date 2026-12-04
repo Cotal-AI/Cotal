@@ -148,14 +148,21 @@ export function executionStore(root: string): string {
 }
 
 /** Enumerate the whole package, including dependencies, without following a link outside it. */
-export function executionInventory(root: string): ExecutionInventoryEntry[] {
+export function executionInventory(root: string, installedSource = false): ExecutionInventoryEntry[] {
   const physical = realpathSync.native(root);
   const rows: ExecutionInventoryEntry[] = [];
+  const check = (path: string): void => {
+    if (installedSource) {
+      const info = lstatSync(path);
+      if (info.uid === process.getuid?.() && (info.mode & 0o002) === 0 && process.getgroups?.().includes(info.gid)) return;
+    }
+    protectedExecutionEntry(path);
+  };
   const walk = (directory: string, prefix: string): void => {
-    protectedExecutionEntry(directory);
+    check(directory);
     for (const entry of readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
       const path = join(directory, entry.name), name = prefix ? `${prefix}/${entry.name}` : entry.name;
-      protectedExecutionEntry(path);
+      check(path);
       if (entry.isDirectory()) walk(path, name);
       else if (entry.isSymbolicLink()) {
         const target = readlinkSync(path), resolved = realpathSync.native(path), suffix = relative(physical, resolved);
