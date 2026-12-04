@@ -82,7 +82,7 @@ export async function readMachineBindings(monitorPort: number, space: string, in
   const bindings = connections.flatMap(connection => (connection.subscriptions_list_detail ?? [])
     .filter(row => expected.has(row.subject)).map(row => ({ cid: connection.cid, ...row })));
   assert.deepEqual([...new Set(bindings.map(row => row.subject))].sort(), subjects.sort(), "machine-service broker bindings disappeared");
-  return bindings;
+  return bindings.sort((left, right) => left.cid - right.cid || left.subject.localeCompare(right.subject));
 }
 
 export async function observeAcrossActivation(signal: AbortSignal, observe: () => Promise<void>) {

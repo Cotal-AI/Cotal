@@ -617,6 +617,10 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (catalogAuthorityDown) { res.writeHead(503); res.end("{}"); return; }
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
+    if (req.method === "POST" && req.url.endsWith("/service-endpoint-authority")) {
+      await connectGates.get(catalogSpace)?.(String(JSON.parse(Buffer.concat(chunks).toString()).request?.operation), res);
+      if (res.destroyed) return;
+    }
     if (req.method === "POST" && req.url.endsWith("/manager-service-authority") && JSON.parse(Buffer.concat(chunks).toString()).request?.operation === "prepare") catalogManagerStarts++;
     if (startupFailureRepro && req.url.endsWith("/manager-service-authority") && ["permission-denied", "start-failed"].includes(startupCause)) {
       res.writeHead(startupCause === "permission-denied" ? 403 : 400);
@@ -683,8 +687,10 @@ async function relay(space: string, target: string): Promise<string> {
       req.socket.destroy(); return;
     }
     if (req.method === "GET" && req.url === "/service-endpoint-authority") await authorityGates.get(space)?.();
+    if (req.destroyed) return;
     const chunks: Buffer[] = [];
-    for await (const c of req) chunks.push(c as Buffer);
+    try { for await (const c of req) chunks.push(c as Buffer); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ECONNRESET") return; throw error; }
     if (req.url === "/service-endpoint-authority") {
       const operation = req.method === "GET" ? "info" : String(JSON.parse(Buffer.concat(chunks).toString()).request?.operation);
       await connectGates.get(space)?.(operation, res);
@@ -6063,6 +6069,7 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
           let renewalGate: ReturnType<typeof updateRequestGate> | undefined;
           let renewalReleased = false;
           let finishRenewal: (() => Promise<void>) | undefined;
+          const bindingSwitch = updateRequestGate();
           let machineProbe: Awaited<ReturnType<typeof openMachineProbe>> | undefined;
           const endObservation = new AbortController();
           let observations: ReturnType<typeof observeAcrossActivation>[] = [];
@@ -6100,10 +6107,10 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               await probe.describe();
                const bindings = () => readMachineBindings(monitorPort!, ON, instanceId);
                const initialBindings = await bindings();
-               if (!retainedWorkerDeath) {
-                 renewalGate = updateRequestGate();
-                 connectGates.set(ON, async operation => { if (operation === "renew" && !renewalReleased) await renewalGate!.wait(); });
-               }
+                if (retainedRenewal) {
+                  renewalGate = updateRequestGate();
+                  connectGates.set(ON, async operation => { if (operation === "renew" && !renewalReleased) await renewalGate!.wait(); });
+                }
                if (retainedRenewal) {
                  finishRenewal = async () => {
                    assert.deepEqual(await bindings(), initialBindings, "the worker switch changed the binding before credential renewal completed");
@@ -6125,7 +6132,9 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               await watcher.checkA();
               desktopWatch = watchDesktopUpdate(cliNode, cliEntry, root, env);
               await desktopWatch.check("0.151.2", 10000);
-               observations = [
+                let lastBindings = initialBindings;
+                let lastBindingVersion = "0.151.2";
+                observations = [
                  observeAcrossActivation(endObservation.signal, checkMachine),
                  observeAcrossActivation(endObservation.signal, async () => {
                   const status = await probeVerifiedClient(paths);
@@ -6137,9 +6146,16 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                   assert.equal(hosted.pid, manager.pid);
                  }),
                  observeAcrossActivation(endObservation.signal, async () => {
-                  const rows = await bindings();
-                   assert.ok(renewalReleased || initialBindings.every(row => rows.some(current => current.cid === row.cid && current.subject === row.subject && current.qgroup === row.qgroup)),
-                    "machine service changed broker connection or queue membership");
+                   const [rows, status] = await Promise.all([bindings(), probeVerifiedClient(paths)]);
+                   const same = lastBindings.every(row => rows.some(current => current.cid === row.cid && current.subject === row.subject && current.qgroup === row.qgroup));
+                   if (lastBindingVersion !== status.version) {
+                     assert.ok(same, "machine service changed broker connection or queue membership at the worker switch");
+                     void bindingSwitch.wait();
+                     console.log("RH worker switch broker CIDs", JSON.stringify({ before: [...new Set(lastBindings.map(row => row.cid))], after: [...new Set(rows.map(row => row.cid))] }));
+                   }
+                   if (!same && !renewalReleased && (retainedRenewal || retainedWorkerDeath)) assert.fail("machine binding was replaced during the continuity observation");
+                   lastBindings = rows.filter(row => rows.filter(other => other.cid === row.cid).length === initialBindings.length);
+                   lastBindingVersion = status.version;
                  }),
                  observeAcrossActivation(endObservation.signal, () => probe.pinnedDescribe()),
               ];
@@ -6511,6 +6527,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
              if (watcher) {
                const streams = await Promise.allSettled([watcher.checkB(), desktopWatch!.check("0.151.3", 1000), ...(heldRequests ? [heldRequests.results()] : [])]);
                console.log("RH stream observations", JSON.stringify(streams.map(result => result.status === "fulfilled" ? "open" : (result.reason as Error).message)));
+               await Promise.race([bindingSwitch.entered, sleep(3000).then(() => { throw new Error("broker bindings were not sampled on both sides of the worker switch"); })]);
                await finishRenewal?.();
                endObservation.abort();
                const reports = await Promise.all(observations);
@@ -6612,6 +6629,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
                releaseRequests();
              }
              if (renewalGate) { connectGates.delete(ON); renewalGate.release(); }
+             bindingSwitch.release();
             await Promise.all(observations);
             await machineProbe?.stop();
             await call("stop", { name }).catch(() => {});
