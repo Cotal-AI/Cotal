@@ -15,6 +15,10 @@ import type { ManagerBinding, ManagerInvocation } from "./manager-withdrawal.js"
 const exec = promisify(execFile);
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const unavailable = "Linux hosted Managers require systemd-run and a running systemd user manager";
+export const managerStartBudgetMs = 90_000;
+export class ManagerUnitIdentityTimeout extends Error {
+  constructor() { super("The hosted Manager unit did not publish its process identity"); }
+}
 type Ticket = { v: 1; nonce: string; version: string; binding?: ManagerBinding };
 type Identity = { pid: number; birth: string; launch: string; invocation?: string };
 type Frame = Record<string, unknown>;
@@ -247,7 +251,7 @@ export async function launchManagerUnit(home: string, space: string, paths: Daem
   const childEnv = { ...daemonUserServiceEnv(), ...Object.fromEntries(entries) };
   await native("systemd-run", ["--quiet", "--collect", "--service-type=exec", `--unit=${where.unit}`, `--working-directory=${root}`,
     ...entries.map(([key]) => `--setenv=${key}`), "--", ...[node, ...args, "--supervised-linux-manager", where.unit].map(value => value.replaceAll("$", "$$$$"))], childEnv);
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + managerStartBudgetMs;
   do {
     if (existsSync(where.identity)) {
       const child = new ManagerUnit(where, ticket, readIdentity(where.identity, ticket));
@@ -256,7 +260,7 @@ export async function launchManagerUnit(home: string, space: string, paths: Daem
     }
     await pause(50);
   } while (Date.now() < deadline);
-  throw new Error("The hosted Manager unit did not publish its process identity");
+  throw new ManagerUnitIdentityTimeout();
 }
 
 export async function serveManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, unit: string) {

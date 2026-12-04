@@ -1,7 +1,7 @@
 /** Per-space stock Manager children. Only an answered instance records a hosting intent. */
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { launchManagerUnit, ManagerUnit, type ManagerChild } from "./manager-unit.js";
+import { launchManagerUnit, managerStartBudgetMs, ManagerUnit, ManagerUnitIdentityTimeout, type ManagerChild } from "./manager-unit.js";
 import { attachHostedManagerUnit, attachHostedManagerUnits, verifyHostedHandoff } from "./manager-adoption.js";
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
 import { readSavedSpaces } from "./account-reconcile.js";
@@ -875,6 +875,13 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   };
   const tryLaunch = (l: Live): Promise<HostedManager> => launch(l).catch((error: unknown) => {
     const { space } = l.view;
+    if (error instanceof ManagerUnitIdentityTimeout) {
+      blockedUnits.set(space, error.message);
+      l.view = { ...l.view, state: "starting", reason: error.message, next: "The background service will check the same Manager unit again." };
+      scheduleAdoptionRetry();
+      notify();
+      return l.view;
+    }
     if (!isDiskFull(error)) return refuse(l, (error as Error).message, `correct the cause and run \`cotal daemon setup --space ${space}\``, managerStartupCode(error));
     l.view = { ...l.view, connection: undefined, reason: diskFullRestartReason };
     writes?.failed(error, writeDirectory(error, dirname(daemonManagerIntentFile(space, home))));
@@ -1057,7 +1064,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => stdoutLine(chunk));
     child.stderr?.on("data", (chunk: string) => stderrLine(chunk));
-    const deadline = Date.now() + 90_000;
+    const deadline = Date.now() + managerStartBudgetMs;
     let last: unknown;
     while (!ended && !closed && !l.stopping && Date.now() < deadline) {
       try {
@@ -1192,10 +1199,18 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         const selected = l.child;
         const reply = await probe(l, instanceId);
         if (l.child !== selected || l.stopping || closed) return;
-        if (reply.ok) l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, observedAt: new Date().toISOString() };
+        if (reply.ok) {
+          rmSync(refusalFile(l.view.space), { force: true });
+          l.startupFailure = undefined;
+          l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
+        }
         observe(l);
       },
     }, space, existing);
+  }
+  function scheduleAdoptionRetry() {
+    if (closed || !blockedUnits.size || adoptionRetry !== undefined) return;
+    adoptionRetry = setTimeout(() => { adoptionRetry = undefined; void retryAdoption(); }, 5000).unref();
   }
   function retryAdoption(initial = false): Promise<void> {
     if (!linuxUnits || closed) return Promise.resolve();
@@ -1206,7 +1221,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       return attached;
     }, blockedUnits).finally(() => {
       attachingUnits = undefined;
-      if (!closed && blockedUnits.size && adoptionRetry === undefined) adoptionRetry = setTimeout(() => { adoptionRetry = undefined; void retryAdoption(); }, 5000).unref();
+      scheduleAdoptionRetry();
     });
   }
   const api = {
