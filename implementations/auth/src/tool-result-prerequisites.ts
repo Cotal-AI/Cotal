@@ -6,6 +6,7 @@ import { jetstream } from "@nats-io/jetstream";
 import { DiscardPolicy, RetentionPolicy, StorageType, jetstreamManager, type JetStreamManager, type MsgRequest, type NextMsgRequest, type StreamInfo } from "@nats-io/jetstream";
 import { EpEnvelopeError, EP_AUTH_MARKER_TTL_MS, assertInboxConnId, canonicalJson, epAuthBucket, isCasLoss, isJetStreamMissing,
   parseToolResultConsent, parseToolResultRevocation, type ToolResultConsent, type ToolResultRevocation, type ToolResultServingMaterial, type ToolResultTarget } from "@cotal-ai/core";
+import { tlsIntent } from "@cotal-ai/workspace";
 import { openAuthorityClient, type AuthorityClient, type AuthorityClientOpts } from "./authority-client.js";
 import { assertAuthorityStreamShape } from "./lifecycle-registry.js";
 
@@ -100,8 +101,13 @@ async function prove(state: State): Promise<StreamInfo> {
  * against a malicious administrator or an independently running privileged provisioner.
  * Any real connection/process loss, including routine broker restart or upgrade, permanently
  * disables gate 1 for this space. No retirement/reprovision recovery is provided here. */
-export async function createToolResultRevocationCustody(opts: Pick<AuthorityClientOpts, "server" | "space" | "dataAccount" | "log"> & { directory: string; authorizeConsent: (consent: ToolResultConsent) => Promise<void>; authorizeTarget: (target: ToolResultTarget) => Promise<void> }): Promise<ToolResultRevocationCustody> {
+export async function createToolResultRevocationCustody(opts: Pick<AuthorityClientOpts, "server" | "space" | "dataAccount" | "log" | "tlsRequired"> & {
+  directory: string;
+  authorizeConsent: (consent: ToolResultConsent) => Promise<void>;
+  authorizeTarget: (target: ToolResultTarget) => Promise<void>;
+}): Promise<ToolResultRevocationCustody> {
   if (process.platform !== "linux") fail("unavailable", "revocation custody requires qualified local Linux filesystem semantics");
+  const tlsRequired = tlsIntent(opts.server, opts.tlsRequired === true, opts.space);
   const generation = randomUUID();
   const bucket = epAuthBucket(opts.space), stream = `KV_${bucket}`;
   const clients: AuthorityClient[] = [];
@@ -109,7 +115,7 @@ export async function createToolResultRevocationCustody(opts: Pick<AuthorityClie
   let phase = "private intent";
   const open = async (label: string, grants: (space: string, id: string) => { publish: string[]; subscribe: string[] }, custody = false) => {
     // Public callers cannot forward internal mint/connect controls or observe credentials.
-    const client = await openAuthorityClient({ server: opts.server, space: opts.space,
+    const client = await openAuthorityClient({ server: opts.server, space: opts.space, tlsRequired,
       dataAccount: { pub: opts.dataAccount.pub, signingSeed: opts.dataAccount.signingSeed }, log: opts.log,
       label, grants: id => grants(opts.space, id), noReconnect: true,
       ...(custody ? { toolResultCustody: true } : {}) });

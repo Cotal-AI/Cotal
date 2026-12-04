@@ -7,6 +7,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { PermissionViolationError } from "@nats-io/transport-node";
 import { EpEnvelopeError, canonicalJson, epAuthBucket, isReachable, type ToolResultConsent } from "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
+import { recordMesh } from "@cotal-ai/workspace";
 import { authorityWriterGrants, openAuthorityClient, type AuthorityClient } from "../src/authority-client.js";
 import { createToolResultRevocationCustody, recordToolResultRevocation, snapshotToolResultRevocations,
   consumeToolResultSnapshot, requireToolResultClockPrerequisite, toolResultRevocationWriterGrants, toolResultSnapshotReaderGrants,
@@ -29,6 +30,7 @@ if (process.platform !== "linux" || statfsSync(tmpdir()).type !== 0xef53) {
   process.exit(0);
 }
 const fixture = await startHostedAuthFixture("tool-result-prerequisites", 2);
+process.env.COTAL_HOME = join(fixture.dir, "cotal-home");
 const account = fixture.accounts[0]!;
 const clients: AuthorityClient[] = [], custodies: ToolResultRevocationCustody[] = [];
 const target = { owner: `u_${"a".repeat(26)}`, actor: "target", lifecycleUid: "a".repeat(26) };
@@ -45,6 +47,19 @@ try {
   const directory = join(fixture.dir, "custody");
   const custody = await createToolResultRevocationCustody(options(directory)); custodies.push(custody);
   check("fresh custody fsynced intent precedes creation receipt", JSON.parse(readFileSync(join(directory, "intent.json"), "utf8")).generation === JSON.parse(readFileSync(join(directory, "created.json"), "utf8")).generation);
+  const second = fixture.accounts[1]!;
+  const tlsOptions = { ...options(join(fixture.dir, "custody-explicit-tls")), space: second.space,
+    dataAccount: { pub: second.accountPublicKey, signingSeed: second.auth.account.signingSeed! } };
+  const refusedAtReaderBind = (error: unknown) => error instanceof EpEnvelopeError && error.code === "unavailable" && error.message.includes("at reader bind");
+  await assert.rejects(async () => {
+    custodies.push(await createToolResultRevocationCustody({ ...tlsOptions, tlsRequired: true }));
+  }, refusedAtReaderBind);
+  check("custody refuses a plaintext broker when TLS is requested explicitly", true);
+  recordMesh({ space: second.space, server: fixture.servers, root: fixture.dir, mode: "auth", tlsRequired: true, ts: new Date().toISOString() });
+  await assert.rejects(async () => {
+    custodies.push(await createToolResultRevocationCustody({ ...tlsOptions, directory: join(fixture.dir, "custody-recorded-tls") }));
+  }, refusedAtReaderBind);
+  check("custody refuses a plaintext broker when the matching mesh requires TLS", true);
   const empty = await snapshotToolResultRevocations(custody, request());
   check("native proven-empty fixed cut", empty.snapshot.revokedConsentIds.length === 0 && empty.snapshot.watermark === 0);
   check("snapshot carries original T0 before watermark time", empty.snapshot.t0 <= empty.snapshot.watermarkTakenAt);

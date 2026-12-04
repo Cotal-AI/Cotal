@@ -199,6 +199,10 @@ exists, and no numeric delta is invented.
 
 ### Custody creation
 
+`createToolResultRevocationCustody` requires TLS for all of its broker connections when
+`tlsRequired: true` is supplied, the broker URL uses `tls://` or `wss://`, or a matching mesh
+registration requires TLS.
+
 ### Credential lifetime
 
 Custody exclusively creates a **fresh** auth store after a private fsynced intent/generation.
