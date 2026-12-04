@@ -35,7 +35,7 @@ if (args.length === 0 || args.includes("--runtime-owner-only")) {
   const source = join(fixture, "source"), home = join(fixture, "home");
   try {
     mkdirSync(join(source, "dist"), { recursive: true });
-    mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });
+    mkdirSync(home, { mode: 0o700 });
     const logicalEntry = join(source, "dist", "cotal.js");
     writeFileSync(logicalEntry, "", { mode: 0o644 });
     for (const { name, node, installedCli, accepts } of cases) {
@@ -59,12 +59,19 @@ if (args.length === 0 || args.includes("--runtime-owner-only")) {
       const result = once(worker, "message");
       if (accepts) {
         const [launcher] = await result;
+        assert.equal(statSync(join(home, "daemon")).mode & 0o777, 0o700, "first retention creates a private daemon directory");
         assert.equal(statSync(join(dirname(launcher), "cotal-node")).mode & 0o777, 0o700);
       } else {
         await assert.rejects(result, { message: `unprotected execution entry: ${node}` });
       }
       console.log(`daemon-generation-live: foreign Node owner (${name}) passed`);
     }
+    chmodSync(join(home, "daemon"), 0o755);
+    const unsafe = new Worker(join(repo, "bin/dist/daemon/manager-runtime-worker.js"), {
+      execArgv: [], workerData: { home, source, logicalEntry },
+    });
+    await assert.rejects(once(unsafe, "message"), /has mode 0755, not 0700/);
+    assert.equal(statSync(join(home, "daemon")).mode & 0o777, 0o755, "retention leaves an unsafe existing parent unchanged");
   } finally { rmSync(fixture, { recursive: true, force: true }); }
   if (args.includes("--runtime-owner-only")) process.exit(0);
 }

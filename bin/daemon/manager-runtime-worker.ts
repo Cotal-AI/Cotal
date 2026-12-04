@@ -32,7 +32,11 @@ function retainAppRuntime(home: string, source: string, storeName = "app-manager
   const nodeSource = nodeRuntimeSource(installedCli);
   const nodeHash = executionSha256(readFileSync(nodeSource));
   const store = join(home, "daemon", process.platform === "win32" ? "mr" : storeName);
-  checkDir(dirname(store));
+  // An explicit daemon home already exists, but may not have its runtime parent yet.
+  if (process.platform === "linux" && !lstatSync(dirname(store), { throwIfNoEntry: false })) {
+    checkDir(home);
+    ensureDir(dirname(store));
+  } else checkDir(dirname(store));
   if (process.platform === "win32") {
     if (!existsSync(store)) mkSecretDir(store);
     checkDir(store);
