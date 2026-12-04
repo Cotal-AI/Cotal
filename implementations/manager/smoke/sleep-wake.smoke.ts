@@ -1211,7 +1211,7 @@ try {
         }
         // The fixture retained the hidden handle, so it can prove exit after both hold checks.
         const entry = mgr["sleepComponent"].asleep.get("ambiguous-seat");
-      if (entry?.record.state === "waking" && hidden.length > 0) mgr["sleepComponent"]["markAsleep"](entry);
+        if (entry?.record.state === "waking" && hidden.length > 0) mgr["sleepComponent"]["markAsleep"](entry);
         const retired = await mgr["opStop"]({ name: "ambiguous-seat" }, "operator", true);
         assert.ok(retired.ok, JSON.stringify(retired));
       }
