@@ -657,11 +657,13 @@ export class ManagerSleep {
   }
 
   private async clearRetainedWakeCustody(entry: AsleepSeatEntry): Promise<void> {
-    const { refusedWakeCustody: reserved, ...sleep } = entry.record.sleep;
+    const reserved = entry.record.sleep.refusedWakeCustody;
     if (!reserved || entry.record.state !== "asleep") return;
     await this.m["seatCustody"].clearRefusedWakeCustody({
       name: entry.name, id: seatIdOf(entry.record), lifecycleUid: entry.record.agent.identity.lifecycleUid,
     }, reserved);
+    // The keeper may have renewed and persisted its list while the broker call was in flight.
+    const { refusedWakeCustody: _reserved, ...sleep } = entry.record.sleep;
     const record = { ...entry.record, sleep };
     writeAsleepSeatRecord(this.config.workspaceRoot, record);
     entry.record = record;
