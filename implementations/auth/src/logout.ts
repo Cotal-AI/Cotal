@@ -11,7 +11,7 @@ export type ConversationCleanupResult = {
 
 export type SignOutIdpSessionResult =
   | { kind: "logout"; localLogin: "absent"; serverRevoked: null }
-  | ({ kind: "logout"; serverRevoked: boolean; localLoginCleared: true; removedRegistrations: string[]; skippedServices: string[] } & ConversationCleanupResult);
+  | ({ kind: "logout"; serverRevoked: boolean; localLoginCleared: boolean; removedRegistrations: string[]; skippedServices: string[] } & ConversationCleanupResult);
 
 export async function retireConversations(dir: string, idp: string, session: IdpSession): Promise<ConversationCleanupResult> {
   const hooks = registry.all<ConversationSignOut>("conversation-sign-out");
@@ -89,11 +89,10 @@ export async function signOutIdpSession({ dir, idp, local, onCredentialKept }: {
         cleanup.credentialsKept.forEach(credential => onCredentialKept?.(credential));
       }
     });
-    localCleared = true;
   } catch {
     if (local && !localCleared) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the cached login could not be confirmed cleared; the provider was not contacted", { target: { idp } });
     if (local) throw new CommandFailure("partial", "OPERATION_PARTIAL", "the cached login was cleared, but discovered-space cleanup was not confirmed; the provider was not contacted", { target: { idp }, changed: [{ kind: "local-login", idp, cleared: true }] });
     throw new CommandFailure("partial", "OPERATION_PARTIAL", localCleared ? "the server session was revoked and the cached login cleared, but discovered-space cleanup was not confirmed" : "the server session was revoked, but local cleanup was not confirmed", { target: { idp }, changed: [{ kind: "idp-session", idp, revoked: true }, ...(localCleared ? [{ kind: "local-login", idp, cleared: true }] : [])] });
   }
-  return { kind: "logout", serverRevoked: !local, localLoginCleared: true, removedRegistrations: removed, skippedServices, ...conversations };
+  return { kind: "logout", serverRevoked: !local, localLoginCleared: localCleared, removedRegistrations: removed, skippedServices, ...conversations };
 }

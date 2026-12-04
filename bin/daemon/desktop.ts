@@ -334,7 +334,7 @@ export function sanitizeDesktopLogoutResult(raw: unknown): Record<string, unknow
   return {
     kind: "logout",
     ...(typeof r.serverRevoked === "boolean" || r.serverRevoked === null ? { serverRevoked: r.serverRevoked } : {}),
-    ...(r.localLoginCleared === true ? { localLoginCleared: true } : {}),
+    ...(typeof r.localLoginCleared === "boolean" ? { localLoginCleared: r.localLoginCleared } : {}),
     removedRegistrations: removedRegistrations ?? [],
     ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
     ...(r.conversationCheck === "unavailable" ? { conversationCheck: "unavailable" } : {}),

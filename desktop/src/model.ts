@@ -229,6 +229,11 @@ export function localOnlyLogoutConfirmationCopy(provider: string | undefined, fi
   return file === "session" ? `${local} ${remote}` : `${local} Those spaces stay listed at ${hostName} until you remove this computer there. ${remote}`;
 }
 
+export function localOnlyLogoutNotice(result: Record<string, unknown>): string {
+  const uncertain = result.conversationCheck === "unavailable" || (typeof result.unconfirmedConversationCount === "number" && result.unconfirmedConversationCount > 0);
+  return `Signed out on this computer. Your provider session was not revoked.${uncertain ? " Cotal couldn't confirm that all saved conversations ended." : ""}`;
+}
+
 function cleanDetailText(text: string): string {
   return text
     .replace(/\n*Next:\s*[\s\S]*$/i, "")

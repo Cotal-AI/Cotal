@@ -628,6 +628,8 @@ flow requires approval and refuses `--no-input` before requesting a device sessi
 Bare `logout` chooses among cached providers. A single cached provider is unambiguous; scripts
 with multiple providers must select one with `--idp`. `logout --json` and `--plain` report the
 same result. No cached session is a local no-op, not proof that all provider sessions are gone.
+If a newer login replaces the cached session during sign-out, `logout` keeps it and reports
+`localLoginCleared: false`. `serverRevoked` refers to the previous session.
 Sign-out first attempts to retire saved conversations at their spaces, including older approvals
 without a resume proof or a recorded account. Provider revocation
 must return before local login and registry cleanup. If revocation is unconfirmed the login is retained

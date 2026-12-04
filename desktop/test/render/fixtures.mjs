@@ -236,6 +236,7 @@ export function nativeStub(scenario) {
           };
         }
         if (state.accountAction === "signout-refusal" && state.accountRequests.length === 1) return fail("LOGOUT_FAILED", "The provider refused to revoke this sign-in. Try again.");
+        if (state.accountAction === "signout-kept") return ok({ kind: "logout", localLoginCleared: false, serverRevoked: true, removedRegistrations: [] });
         state.signedIn = false;
         state.connected = false;
         state.account = { idpUrl: request.idp, mode: "signed-out", hostSupport: "unknown", spaces: [] };
@@ -1577,7 +1578,7 @@ export const scenarios = [
     assert.deepEqual(await page.evaluate(() => window.__renderState.nativeConnection), { connected: false, label: "Not set up" });
     assert.equal(await page.locator("#dashboard").isVisible(), false);
   } },
-  ...["signout", "disconnect"].flatMap(action => (action === "signout" ? ["confirmation", "agents-confirmation", "cancel", "success", "refusal", "disconnect-refusal", "retry", "busy"] : ["confirmation", "cancel", "success", "refusal", "partial", "unknown", "outcome-back", "busy"]).map(mode => ({
+  ...["signout", "disconnect"].flatMap(action => (action === "signout" ? ["confirmation", "agents-confirmation", "cancel", "success", "kept", "refusal", "disconnect-refusal", "retry", "busy"] : ["confirmation", "cancel", "success", "refusal", "partial", "unknown", "outcome-back", "busy"]).map(mode => ({
     name: `account-${action}-${mode}`,
     state: { installed: true, signedIn: true, connected: true, multiple: true, ...(mode === "agents-confirmation" || mode === "disconnect-refusal" ? { agents: [{ space: "acme-team", state: "read", agents: [{ name: "writer-1", application: "codex", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" }] }] } : {}), accountAction: `${action}-${mode === "retry" ? "refusal" : mode}`, account: { idpUrl: "https://cloud.cotal.ai/api/auth", sub: "account-owner", mode: "account", hostSupport: "supported", spaces: ["acme-team", "research"].map(space => ({ space, desired: true, observed: "connected" })) } },
     act: async page => {
@@ -1668,6 +1669,13 @@ export const scenarios = [
         assert.equal(snapshot.requests[0].stopAgents, true);
         assert.equal(snapshot.connected, true);
         assert.equal(snapshot.signedIn, true);
+        if (mode === "kept") {
+          assert.equal(outcome, "You're still signed in. Cotal kept the newer sign-in.");
+          assert.equal(await page.locator("#account-outcome-retry").isVisible(), false);
+          await page.click("#account-outcome-back");
+          assert.equal(await page.locator("#settings-signout").isEnabled(), true);
+          return;
+        }
         assert.equal(await page.locator("#account-outcome-retry").isVisible(), true);
         assert.equal(await page.locator("#account-outcome-back").isVisible(), false);
         if (mode === "disconnect-refusal") {
