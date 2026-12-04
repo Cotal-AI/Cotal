@@ -1,0 +1,41 @@
+name: Issue 12186 download proof
+on:
+  push:
+    branches: [proof/12186-desktop-updater]
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      COTAL_UPDATER_PUBLIC_KEY: ${{ vars.COTAL_UPDATER_PUBLIC_KEY }}
+      COTAL_UPDATER_TEST_ENDPOINT: http://127.0.0.1:43189/latest.json
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+      - name: Fetch released archive and manifest
+        run: |
+          git rev-parse HEAD
+          curl -fsSL --retry 3 https://github.com/Cotal-AI/Cotal/releases/download/v0.193.1/desktop-latest.json -o manifest.json
+          curl -fsSL --retry 3 https://github.com/Cotal-AI/Cotal/releases/download/v0.193.1/Cotal_0.193.1_aarch64.app.tar.gz -o release.tar.gz
+          shasum -a 256 release.tar.gz
+      - name: Build native proof driver
+        run: |
+          node -e 'const p=require("./bin/package.json"); p.version="0.192.0"; require("node:fs").writeFileSync("bin/package.json",JSON.stringify(p))'
+          mkdir -p desktop/dist desktop/src-tauri/{binaries,runtime}
+          touch desktop/dist/index.html
+          cp /usr/bin/true "desktop/src-tauri/binaries/cotal-node-$(rustc -vV | sed -n 's/^host: //p')"
+          cargo build --locked --manifest-path desktop/src-tauri/Cargo.toml --features updater-e2e
+      - name: Run loopback proof
+        run: node desktop/test/proof-12186.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: updater-12186
+          path: evidence.json

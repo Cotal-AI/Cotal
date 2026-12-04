@@ -281,6 +281,17 @@ mod configured {
 
     pub use crate::update_receipt::Receipt;
 
+    #[cfg(feature = "updater-e2e")]
+    pub fn proof_12186(app: &AppHandle) {
+        let state = Updates::default();
+        let checked = tauri::async_runtime::block_on(check(app.clone(), &state)).unwrap();
+        assert_eq!(checked.phase, "available");
+        let start = std::time::Instant::now();
+        let view = tauri::async_runtime::block_on(download(app, &state)).unwrap();
+        let held = with_pending(&state, |pending| pending.bytes.as_ref().map_or(0, Vec::len)).unwrap();
+        println!("{}", serde_json::json!({"view":view, "held":held, "millis":start.elapsed().as_millis()}));
+    }
+
     fn receipt_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
         Ok(app.path().app_config_dir().map_err(|error| error.to_string())?.join("desktop-apply.json"))
     }
@@ -495,6 +506,9 @@ mod configured {
 }
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 pub use configured::{load, reopen};
+
+#[cfg(all(cotal_updater, feature = "updater-e2e", target_os = "macos"))]
+pub use configured::proof_12186;
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 #[tauri::command]

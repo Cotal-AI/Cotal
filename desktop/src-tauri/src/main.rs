@@ -169,6 +169,17 @@ fn end_installation_processes(directory: &std::path::Path) -> Result<usize, Stri
 }
 
 fn main() {
+    #[cfg(all(cotal_updater, feature = "updater-e2e", target_os = "macos"))]
+    if std::env::args().nth(1).as_deref() == Some("--proof-12186") {
+        let mut context = tauri::generate_context!();
+        context.config_mut().app.windows.clear();
+        context.config_mut().plugins.0.insert("updater".into(), serde_json::json!({"pubkey":env!("COTAL_UPDATER_PUBLIC_KEY")}));
+        let app = tauri::Builder::default()
+            .plugin(tauri_plugin_updater::Builder::new().pubkey(env!("COTAL_UPDATER_PUBLIC_KEY")).build())
+            .build(context).unwrap();
+        cotal_desktop::updater::proof_12186(app.handle());
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--updater-config") {
         println!("{}", cotal_desktop::updater::compiled_config());
         return;
