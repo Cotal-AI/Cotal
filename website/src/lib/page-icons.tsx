@@ -56,6 +56,7 @@ const hugeIcons: Record<string, IconSvgElement> = {
   'watch-a-mesh': ViewIcon,
   'operate-and-upgrade': ServerStack01Icon,
   'architecture': ChartRelationshipIcon,
+  'examples': BookOpen01Icon,
   'faq': HelpCircleIcon,
   'troubleshooting': Alert02Icon,
   'telemetry': ChartRelationshipIcon,

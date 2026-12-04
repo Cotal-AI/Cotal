@@ -88,8 +88,8 @@ member's join and leave cursors) before releasing content ([SPEC §7](../SPEC.md
 A **leave is a hard read boundary** for the backstop: once a member leaves, its backstop no
 longer surfaces that channel's content. (Leaving does not revoke the ACL; the peer can still
 re-subscribe live or read ACL-bounded history within `allowSubscribe`.) See
-[identity-and-auth.md](identity-authority.mdx) for how the ACLs are minted and
-[presence-and-delivery.md](delivery-service-reference.mdx) for the delivery-class model.
+[credential authority](identity-authority.mdx) for how the ACLs are minted and
+[message flow](presence-and-delivery.mdx) for the delivery-class model.
 
 ## Where it runs
 
@@ -171,7 +171,7 @@ registration gate, and the verified eviction a restart performs all go over the 
 `ctl.delivery-admin` rail. Agents' durable join, leave and membership-list requests go over its
 `ctl.delivery` rail. Both are `ctl` subjects that [SPEC §13.11](../SPEC.md#1311-the-hard-cut)
 retires; the reference implementation still serves them (see
-[the control surface](control-discovery.mdx)). A manager that starts while the daemon is still binding, or while the
+[the control surface](control-surface.mdx)). A manager that starts while the daemon is still binding, or while the
 daemon re-checks who owns its lease, waits up to 60 seconds for the rail to answer. Only a request
 that times out or finds no responder is retried. The first retry runs at once. Later retries are at
 most one second apart, shortened as the wait runs out, so a daemon that binds in its last seconds is
@@ -236,7 +236,7 @@ performs when the daemon is missing. A TLS-required mesh demands TLS on every de
 including membership, liveness and eviction. The presence watch in `cotal deliver pending` also
 requires TLS for that mesh. These connections refuse a plaintext listener. The daemon
 holds a standing credential and reconnects unattended, so a downgrade here would repeat with nobody
-watching. See [transport.md](architecture.mdx).
+watching. See [transport vs protocol](transport.mdx).
 
 After a reachability check at start-up, the daemon watches the broker only through its resident
 connection's events. It opens no other connection to check the broker. A disconnect starts a clock,

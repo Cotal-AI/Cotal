@@ -97,7 +97,7 @@ other identity tried.
 **Static-mode chat sessions.** On a static-auth mesh the local manager admits a chat session
 instead: it mints the session's own leaf under a fresh nkey and retires it through the static
 terminal, which cannot end the leaf at the broker before its expiry
-([control-surface.md](identity-user-auth.mdx)).
+([static chat sessions](control-surface.mdx#static-chat-sessions)).
 The participant presentation carries the resolved space in its session identity and shows that
 mesh in its human header and connection report. The session label does not choose the target.
 An output-stream error stops new stdio input and requests session closure through the input-close

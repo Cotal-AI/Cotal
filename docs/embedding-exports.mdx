@@ -376,7 +376,7 @@ emitted again as an `error`.
 as positive safe integers. Omission uses a 10-second interval and two outstanding pings. Connector seats and CLI endpoints use these defaults, including loopback proxy connections. A silent link normally disconnects within about 30 seconds, subject to scheduling. The delivery daemon retains its 2.5-second override. Native PING/PONG uses the
 resident socket without another authenticated probe connection. A stale connection
 emits a transport disconnect before reconnect attempts. The
-[delivery daemon's connection handling](delivery-service-reference.mdx) explains how
+[delivery daemon's connection handling](delivery-daemon.mdx#where-it-runs) explains how
 that event affects the service. The option validation and NATS mapping are in
 [`endpoint.ts`](../packages/core/src/endpoint.ts).
 

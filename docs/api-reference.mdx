@@ -13,7 +13,7 @@ For a task-oriented walkthrough, start with [Choose a workflow](what-is-cotal.md
 | You want to | Use | Start with |
 |---|---|---|
 | Automate an installed Cotal from a script | CLI structured output | [Output envelopes](cli-reference.mdx#structured-output), [space selection](cli-reference.mdx#selecting-a-space) |
-| Discover or call a service on the mesh | Native endpoint commands | [Service discovery](control-discovery.mdx), [endpoint control](cli-reference.mdx#endpoint-control) |
+| Discover or call a service on the mesh | Native endpoint commands | [Service discovery](control-surface.mdx#service-discovery), [endpoint control](cli-reference.mdx#endpoint-control) |
 | Build a TypeScript service | Published `@cotal-ai/*` packages | [Export surface](embedding-reference.mdx#the-export-surface), [TypeScript reference](https://docs.cotal.ai/api/typescript/) |
 | Control a manager from your own browser UI | Browser control library | [Browser control](embedding-reference.mdx#browser-control) |
 | Give an agent access to the mesh | Connector tools | [Connectors](connect-apps.mdx), [MCP tool catalog](mcp-tools.mdx) |
@@ -40,13 +40,13 @@ schemas. Use it to explore the source revision, then discover the live target be
 An endpoint publishes its command contracts on the mesh. Discovery gives a caller
 the command names, input schemas, capability requirements and targeting shapes.
 Invocation validates arguments against the discovered schema before publishing.
-See [service discovery](control-discovery.mdx) for that trust chain
+See [service discovery](control-surface.mdx#service-discovery) for that trust chain
 and [endpoint control](cli-reference.mdx#endpoint-control) for the CLI forms.
 
 Use the target's discovered contract when building a caller. A command's presence
 does not grant permission to invoke it: [identity and auth](identity-authority.mdx)
-governs the caller's credentials, and [grants](control-discovery.mdx) govern
-endpoint control. [Instance routing](control-lifecycle.mdx) explains
+governs the caller's credentials, and [grants](control-surface.mdx#grants) govern
+endpoint control. [Instance routing](control-surface.mdx#instance-routing) explains
 how calls reach a particular manager.
 
 The normative contract is [SPEC §13](../SPEC.md#13-endpoint-control-surface-v04).

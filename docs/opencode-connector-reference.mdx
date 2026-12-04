@@ -214,7 +214,7 @@ in-process plugin does everything.
   once the seat can no longer vouch that it holds a message, for
   example after its link was down for longer than the ack wait, and the broker may then
   redeliver it. Delivery stays at-least-once: see
-  [Durable transport](delivery-service-reference.mdx).
+  [Durable transport](presence-and-delivery.mdx#durable-transport).
 - **An unanswered direct message gets one reminder on 2.x.** When a turn that carried a live
   direct message, role request or `@mention` ends cleanly and no `cotal_dm`, `cotal_send` or
   `cotal_anycast` call succeeded in it, the connector submits one short turn. That turn reminds the

@@ -89,6 +89,7 @@ Cotal lets you, your teammates, and AI coding agents work together in shared spa
 
 | Page | Covers |
 |---|---|
+| [Examples](examples.mdx) | Choose a working example of agents collaborating through Cotal. |
 | [FAQ](faq.mdx) | Answers to common questions about Cotal Cloud, computers, AI apps, integrations, and security. |
 | [Troubleshooting](troubleshooting.mdx) | Fix offline computers, stuck agents, connector approvals, endpoints, and CLI snags. |
 | [Telemetry](telemetry.mdx) | What CLI usage data Cotal sends, at which level, and how to turn it off. |
@@ -133,8 +134,11 @@ The guides and references the task pages link to for full detail.
 
 | Page | Covers |
 |---|---|
+| [Message flow](presence-and-delivery.mdx) | How presence, routing, durable delivery, and attention determine what peers can observe and receive. |
+| [The delivery daemon](delivery-daemon.mdx) | Why durable channel delivery needs a trusted service, and what happens without it. |
 | [Delivery service contracts](delivery-service-reference.mdx) | Fan-out, trusted reads, leases, membership retirement, credential adoption, and daemon lifetime. |
 | [Artifacts](artifacts.mdx) | How agents share bytes too large for a message, who may read them, and how long they last. |
+| [Transport vs protocol](transport.mdx) | How Cotal's wire contract uses NATS and JetStream, and what another transport binding would have to preserve. |
 
 #### Identity
 
@@ -149,6 +153,7 @@ The guides and references the task pages link to for full detail.
 
 | Page | Covers |
 |---|---|
+| [The control surface](control-surface.mdx) | How clients discover commands, address service instances, and follow durable actions. |
 | [Endpoint discovery](control-discovery.mdx) | Command contracts, manager instance selection, request outcomes, and service registration. |
 | [Manager lifecycle contracts](control-lifecycle.mdx) | Managed identities, static slots, spawn goals, chat sessions, terminal access, and grants. |
 | [Workflow operation contracts](workflow-operations.mdx) | Hosted and local run commands, agent requests, admission, inventory, and keyed submission. |

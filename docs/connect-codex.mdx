@@ -60,6 +60,27 @@ The connector renders the choice as Codex's `service_tier` setting.
 Without `--mode fast`, the model runs on its own default tier, which the catalog shows as the mode's default.
 The mode and an `--opt service_tier=<tier>` launch option both set the tier, so a spawn that names both is refused before launch. Use `--opt service_tier=<tier>` alone for a tier other than Fast or standard.
 
+A bare spawn runs Codex in this terminal. `--on <instance>` selects a manager and attaches where supported.
+Setup creates `.cotal/agents/default.md`, not a `reviewer` persona.
+To launch a named persona, create `.cotal/agents/reviewer.md` in the manager's project folder:
+
+```markdown
+---
+name: reviewer
+role: review
+---
+You review changes and report findings.
+```
+
+From the project folder, launch the persona without opening its terminal:
+
+```bash
+cotal spawn reviewer --harness codex --detach
+cotal ps
+cotal attach reviewer
+```
+
+To select that persona file instead, use `cotal spawn --file ./.cotal/agents/reviewer.md --harness codex`.
 You can also set `agent: codex`, `model:` and `variant:` in an [agent file](agent-files.mdx) or a [team manifest](manifest.mdx). Explicit flags override those fields.
 Each launch is checked against the catalog: a reasoning effort or mode that the model's row does not list is refused before launch.
 See [Launch agents from the CLI](launch-agents.mdx) for persona selection and terminal controls.

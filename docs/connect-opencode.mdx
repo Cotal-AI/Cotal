@@ -41,6 +41,27 @@ cotal spawn --harness opencode
 The OpenCode terminal opens after the agent has joined. Ask which agents are in the space to check the connection.
 
 A bare spawn runs OpenCode in this terminal. Add `--detach` to launch through a manager without opening its terminal, then use `cotal ps` and `cotal attach <name>`. `--on <instance>` selects a manager and attaches when its runtime streams a terminal.
+Setup creates `.cotal/agents/default.md`, not a `researcher` persona.
+To launch a named persona, create `.cotal/agents/researcher.md` in the manager's project folder:
+
+```markdown
+---
+name: researcher
+role: research
+---
+You research questions and summarize your findings.
+```
+
+From another terminal in the project folder, launch the persona without opening its terminal:
+
+```bash
+cotal spawn researcher --harness opencode --detach
+cotal ps
+cotal attach researcher
+```
+
+For direct execution, add `--foreground` instead of `--detach`.
+To select that persona file, use `--file ./.cotal/agents/researcher.md`.
 You can also set `agent: opencode`, `model:` and `variant:` in an [agent file](agent-files.mdx) or a [team manifest](manifest.mdx). Explicit flags override those fields.
 See [Launch agents from the CLI](launch-agents.mdx) for persona selection and terminal controls.
 

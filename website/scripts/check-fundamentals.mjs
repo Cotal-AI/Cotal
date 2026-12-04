@@ -6,7 +6,7 @@ import { assertPlainMarkdown } from './assert-plain-markdown.mjs';
 
 const artifact = path => readFileSync(new URL(`../dist/${path}`, import.meta.url), 'utf8');
 const workspaceSlugs = ['spaces-and-teams', 'access-and-permissions', 'modules', 'security'];
-const resourceSlugs = ['faq', 'troubleshooting'];
+const resourceSlugs = ['examples', 'faq', 'troubleshooting'];
 const attr = (node, name) => node.attrs?.find(attribute => attribute.name === name)?.value;
 const elements = (node, result = []) => {
   if (node.tagName) result.push(node);

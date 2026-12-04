@@ -75,6 +75,7 @@ const navigation = [
       'architecture',
     ].map(name => page(`docs/${name}.mdx`)).concat(group('Self-hosted in depth', ['setup', 'run-a-mesh', 'register-a-mesh', 'console', 'web-dashboard', 'remote-supervision', 'supervise-processes', 'deploy', 'backup-a-mesh', 'recover-a-mesh', 'upgrade-cotal'].map(name => page(`docs/${name}.mdx`))))),
     group('Resources', [
+      'examples',
       'faq',
       'troubleshooting',
       'telemetry',
@@ -83,9 +84,9 @@ const navigation = [
     group('In depth', [
       group('Connector reference', ['connector-runtime-reference', ...['claude', 'opencode', 'codex', 'hermes', 'jcode', 'pi'].map(name => `${name}-connector-reference`)].map(name => page(`docs/${name}.mdx`))),
       group('Build integrations', ['authoring-a-connector', 'build-a-client', ...['exports', 'endpoints', 'remote-clients', 'daemons', 'provisioning', 'schema-inspection', 'service-authority', 'service-custody', 'service-host', 'service-access', 'service-callers', 'manager', 'delegated-seats'].map(name => `embedding-${name}`)].map(name => page(`docs/${name}.mdx`))),
-      group('Message delivery', ['delivery-service-reference', 'artifacts'].map(name => page(`docs/${name}.mdx`))),
+      group('Message delivery', ['presence-and-delivery', 'delivery-daemon', 'delivery-service-reference', 'artifacts', 'transport'].map(name => page(`docs/${name}.mdx`))),
       group('Identity', ['identity-authority', 'identity-user-auth', 'identity-service-auth', 'security-boundaries'].map(name => page(`docs/${name}.mdx`))),
-      group('Agent coordination', ['control-discovery', 'control-lifecycle', 'workflow-operations', 'workflow-runtime', 'workflow-effects'].map(name => page(`docs/${name}.mdx`))),
+      group('Agent coordination', ['control-surface', 'control-discovery', 'control-lifecycle', 'workflow-operations', 'workflow-runtime', 'workflow-effects'].map(name => page(`docs/${name}.mdx`))),
     ]),
     group('Specification', [page('SPEC.md')]),
     group('Project', ['roadmap', 'release', 'stability', 'setup-internals', 'upgrade-matrix', 'UPGRADING'].map(name => page(`docs/${name}.md`))),
@@ -518,7 +519,7 @@ const redirects = [
 ];
 const legacyDocRedirects = [
   ['using-cotal', '/docs/what-is-cotal'],
-  ['examples', '/docs/getting-started'],
+  ['examples', '/docs/examples'],
   ['connectors', '/docs/connect-apps'],
   ['connect-hermes', '/docs/connect-hermes'],
   ['connect-jcode', '/docs/connect-jcode'],
@@ -538,10 +539,10 @@ const legacyDocRedirects = [
   ['upgrade-cotal', '/docs/upgrade-cotal'],
   ['spaces', '/docs/spaces-and-teams'],
   ['identity-and-auth', '/docs/security'],
-  ['control-surface', '/docs/endpoints'],
-  ['transport', '/docs/architecture'],
-  ['presence-and-delivery', '/docs/architecture'],
-  ['delivery-daemon', '/docs/architecture'],
+  ['control-surface', '/docs/control-surface'],
+  ['transport', '/docs/transport'],
+  ['presence-and-delivery', '/docs/presence-and-delivery'],
+  ['delivery-daemon', '/docs/delivery-daemon'],
   ['artifacts', '/docs/artifacts'],
 ];
 const legacyApiRedirects = [

@@ -327,7 +327,7 @@ from "not right now". Both refusals carry `not-executed`, because nothing was ty
 runtime rejects once delivery has started states no outcome, so a caller reads it as `unknown`.
 The manager's other control refusals follow the same rule: one raised before the command's first
 effect, such as a denied caller, a stale target or a missing persona file, carries `not-executed`.
-See [cli.md](cli-reference.mdx#input).
+See [CLI reference](cli-reference.mdx#input).
 
 The manager's `interrupt` writes the key the seat's connector declares as `interruptKey` into the
 seat's terminal as one keypress, which stops a live turn. It takes no input and answers with the

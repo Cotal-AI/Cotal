@@ -587,7 +587,7 @@ definite governance-slot CAS loss still reports a conflict.
 
 For the instance that cannot cooperate, an operator names it:
 `cotal endpoint deregister <endpoint> <full-instance-id>`
-([cli.md](cli-reference.mdx#endpoint-deregister)). It removes the
+([CLI reference](cli-reference.mdx#endpoint-deregister)). It removes the
 record only on the same evidence `cotal ps` acts on: the broker reporting nothing subscribed on
 that instance's own rail. It refuses if the instance answers a describe, refuses if the probe could
 not run at all, and refuses if the instance is merely quiet, because a hung process still holds its

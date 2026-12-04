@@ -688,7 +688,7 @@ workspace root is refused outright); with no record for the space it falls back 
 The daemon serves the workspace root that `--root <dir>` names, which must hold `.cotal/`, or else
 the nearest `.cotal/` above its working directory. With neither, it refuses at start and names the
 directory it searched from, before it reads a credential or dials a broker.
-See the [delivery daemon](delivery-service-reference.mdx).
+See the [delivery daemon](delivery-daemon.mdx).
 
 `deliver --spaces` serves several spaces from one delivery process, one lane each, and stands in for
 `--space`. It reads the same manifest file `auth-service --callout-only --spaces` reads, with the
@@ -746,7 +746,7 @@ cotal deliver pending <name> [--limit <n>] [--durable <name>] [--json]
 ```
 
 With no positional, `cotal deliver` runs the delivery daemon (see
-[the delivery daemon](delivery-service-reference.mdx)). With `--spaces` it runs one delivery lane per space a
+[the delivery daemon](delivery-daemon.mdx)). With `--spaces` it runs one delivery lane per space a
 manifest names, in one process; see [server daemons](#server-daemons). `deliver pending <name>` never starts the daemon: it
 is an operator-only read over one recipient's DM durable, for the moment after a send when the
 question is "what does the broker actually hold for them." It resolves `<name>` against a short

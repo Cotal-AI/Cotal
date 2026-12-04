@@ -17,6 +17,13 @@ const inDepthInternals = [
   'workflow-runtime',
   'workflow-effects',
 ];
+// Concept pages that keep their /docs/ URLs from before the restructure, now under In depth.
+const inDepthConcepts = {
+  'presence-and-delivery': 'Message delivery',
+  'delivery-daemon': 'Message delivery',
+  transport: 'Message delivery',
+  'control-surface': 'Agent coordination',
+};
 const attr = (node, name) => node.attrs?.find(attribute => attribute.name === name)?.value;
 const elements = (node, result = []) => {
   if (node.tagName) result.push(node);
@@ -35,8 +42,11 @@ for (const slug of workspaceSlugs) {
 }
 
 const redirects = artifact('_redirects');
+for (const slug of [...inDepthInternals, ...Object.keys(inDepthConcepts)]) {
+  assert(!redirects.split('\n').some(line => line.startsWith(`/docs/${slug}/ `)), `in-depth page published: ${slug}`);
+}
+for (const slug of Object.keys(inDepthConcepts)) assert(redirects.includes(`/${slug}/ /docs/${slug}/ 301`), `in-depth concept root alias: ${slug}`);
 for (const slug of inDepthInternals) {
-  assert(!redirects.split('\n').some(line => line.startsWith(`/docs/${slug}/ `)), `in-depth reference published: ${slug}`);
   assert(redirects.includes(`/api-reference/${slug}/ /docs/${slug}/ 301`), `in-depth reference api-ref alias: ${slug}`);
 }
 
@@ -55,4 +65,7 @@ for (const slug of workspaceSlugs) {
 for (const slug of inDepthInternals) {
   assert(homes.get(`/docs/${slug}/`)?.startsWith('Docs / In depth / '), `in-depth navigation home: ${slug}`);
 }
-console.log(`check-security-coordination: ${workspaceSlugs.length} Workspace pages, ${inDepthInternals.length} in-depth references, Markdown and navigation verified`);
+for (const [slug, folder] of Object.entries(inDepthConcepts)) {
+  assert.equal(homes.get(`/docs/${slug}/`), `Docs / In depth / ${folder}`, `in-depth concept navigation home: ${slug}`);
+}
+console.log(`check-security-coordination: ${workspaceSlugs.length} Workspace pages, ${inDepthInternals.length} in-depth references, ${Object.keys(inDepthConcepts).length} in-depth concepts, Markdown and navigation verified`);
