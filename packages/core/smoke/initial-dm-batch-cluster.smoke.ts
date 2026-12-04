@@ -8,8 +8,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { createSuite, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { CotalEndpoint, DEV_OWNER, dmDurable, dmDurableConfig, dmStream, mintLifecycleUid, type Delivery } from "../src/index.js";
-import { spaceMessageStreamConfigs } from "../src/streams.js";
+import { CotalEndpoint, DEV_OWNER, dmDurable, dmStream, mintLifecycleUid, type Delivery } from "../src/index.js";
+import { dmDurableConfig, spaceMessageStreamConfigs } from "../src/streams.js";
 
 const { check, finish } = createSuite();
 const root = await mkdtemp(join(tmpdir(), SMOKE_BROKER_TOKEN));
