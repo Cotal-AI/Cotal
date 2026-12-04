@@ -60,7 +60,7 @@ jobs:
         run: |
           versions=0.151.2,0.151.3
           if [[ "$COORDINATE" == 0.19* ]]; then versions=0.151.2,0.193.2; fi
-          COTAL_TEST_UPGRADE_FIXTURE_VERSIONS="$versions" node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/hosted-update-packages" --workspace-source
+          COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true COTAL_TEST_UPGRADE_FIXTURE_VERSIONS="$versions" node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/hosted-update-packages" --workspace-source
       - name: Update an occupied installed LaunchAgent
         shell: bash
         env:

@@ -202,5 +202,22 @@ for (const version of versions) {
   const tgz = join(out, `cotal-ai-${version}.tgz`);
   if (!stat(tgz)?.isFile()) throw new Error(`npm pack did not produce ${tgz}`);
   artifacts.push({ version, build, tgz });
+  if (process.env.COTAL_TEST_UPGRADE_FIXTURE_SCOPE === 'true') {
+    const scoped = join(out, `scoped-${version}`);
+    mkdirSync(scoped);
+    const sources = new Map(closure);
+    for (const dir of readdirSync(join(build, 'seeded-connectors'))) {
+      const source = join(build, 'seeded-connectors', dir);
+      if (!stat(join(source, 'package.json'))) continue;
+      const name = json(join(source, 'package.json')).name;
+      if (workspace.has(name)) sources.set(name, workspace.get(name));
+    }
+    for (const [name, source] of sources) {
+      if (!name.startsWith('@cotal-ai/')) continue;
+      const target = join(scoped, name.slice('@cotal-ai/'.length));
+      await copyPackage(source, target, version);
+      run('npm', ['pack', '--ignore-scripts', '--offline', '--pack-destination', out], target);
+    }
+  }
 }
 console.log(JSON.stringify({ sameSource: true, privateFixtures: true, artifacts }, null, 2));

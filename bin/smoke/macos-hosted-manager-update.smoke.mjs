@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -41,10 +41,14 @@ delete env.DO_NOT_TRACK;
 const report = { calls: [], source: A, target: B, mode, ...(offlineOperation ? { offlineOperation } : {}), testedHead: process.env.GITHUB_SHA };
 const exec = promisify(execFile);
 async function run(file, args) {
+  const startedAt = Date.now();
+  const shown = args[0] === entry ? args.slice(1) : args;
+  console.log('RUN', file, JSON.stringify(shown));
   const result = await exec(file, args, { cwd: project, env, timeout: 420_000, maxBuffer: 8 * 1024 ** 2 })
     .then(({ stdout, stderr }) => ({ code: 0, stdout, stderr }), error => ({ code: error.code, stdout: error.stdout, stderr: error.stderr }));
-  const row = { args, ...result, stdout: redactDiagnostic(result.stdout ?? ''), stderr: redactDiagnostic(result.stderr ?? '') };
+  const row = { args, ...result, stdout: redactDiagnostic(result.stdout ?? ''), stderr: redactDiagnostic(result.stderr ?? ''), elapsedMs: Date.now() - startedAt };
   report.calls.push(row);
+  console.log('END', JSON.stringify(shown), row.code, `${row.elapsedMs}ms`);
   return row;
 }
 const cli = (...args) => run(process.execPath, [entry, ...args]);
@@ -117,19 +121,34 @@ setInterval(()=>{},1000);`, { mode: 0o600 });
 }
 
 async function registry() {
-  const builds = (published ? [B] : [A, B]).map(version => {
-    const archive = join(packages, `cotal-ai-${version}.tgz`);
-    const integrity = `sha512-${createHash('sha512').update(readFileSync(archive)).digest('base64')}`;
-    return { version, archive, integrity, path: `/cotal-ai-${version}.tgz` };
-  });
+  const builds = new Map(), packuments = new Map();
+  for (const version of published ? [B] : [A, B]) {
+    const rootPackage = join(packages, `hoisted-fix2-${version}`);
+    const scope = join(packages, `scoped-${version}`);
+    const rows = [[rootPackage, `cotal-ai-${version}.tgz`],
+      ...readdirSync(scope).map(name => [join(scope, name), `cotal-ai-${name}-${version}.tgz`])];
+    for (const [directory, filename] of rows) {
+      const archive = join(packages, filename);
+      const path = `/__fixture/${filename}`;
+      const integrity = `sha512-${createHash('sha512').update(readFileSync(archive)).digest('base64')}`;
+      const entry = json(join(directory, 'package.json'));
+      assert.equal(entry.version, version);
+      builds.set(path, archive);
+      if (!packuments.has(entry.name)) packuments.set(entry.name, []);
+      packuments.get(entry.name).push({ entry, path, integrity });
+    }
+  }
   const server = createServer(async (request, response) => {
-    const path = new URL(request.url, 'http://localhost').pathname;
-    const build = builds.find(row => row.path === path);
-    if (build) { createReadStream(build.archive).pipe(response); return; }
-    if (path !== '/cotal-ai' && !path.startsWith('/cotal-ai/')) {
+    const pathname = new URL(request.url, 'http://localhost').pathname;
+    const archive = builds.get(pathname);
+    if (archive) { createReadStream(archive).pipe(response); return; }
+    const parts = decodeURIComponent(pathname).slice(1).split('/');
+    const name = parts[0].startsWith('@') ? parts.splice(0, 2).join('/') : parts.shift();
+    const local = packuments.get(name);
+    if (!local) {
       try {
         assert.equal(request.method, 'GET');
-        const upstream = new URL(path, 'https://registry.npmjs.org');
+        const upstream = new URL(pathname, 'https://registry.npmjs.org');
         assert.equal(upstream.origin, 'https://registry.npmjs.org');
         const result = await fetch(upstream, { signal: AbortSignal.timeout(30_000) });
         response.writeHead(result.status, { 'content-type': result.headers.get('content-type') ?? 'application/octet-stream' });
@@ -140,13 +159,11 @@ async function registry() {
       }
       return;
     }
-    const versions = Object.fromEntries(builds.map(({ version, integrity, path }) => [version, {
-      ...json(join(packages, `hoisted-fix2-${version}`, 'package.json')),
-      dist: { tarball: `${url}${path}`, integrity },
-    }]));
-    const exact = path.startsWith('/cotal-ai/');
+    const versions = Object.fromEntries(local.map(({ entry, integrity, path }) => [entry.version, { ...entry, dist: { tarball: `${url}${path}`, integrity } }]));
+    const selected = parts[0] === 'latest' ? versions[B] : versions[parts[0]];
     response.setHeader('content-type', 'application/json');
-    response.end(JSON.stringify(exact ? versions[path.split('/').at(-1)] : { name: 'cotal-ai', 'dist-tags': { latest: B }, versions }));
+    if (parts.length && !selected) { response.writeHead(404).end('{}'); return; }
+    response.end(JSON.stringify(parts.length ? selected : { name, 'dist-tags': { latest: B }, versions }));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${server.address().port}`;
@@ -172,7 +189,7 @@ const endpoint=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,be
 endpoint.on('error',console.error);
 const events=${JSON.stringify(join(root, 'seat-events.log'))};
 appendFileSync(events,'start '+process.pid+'\\n');
-endpoint.on('transport',state=>{if(!state.connected)appendFileSync(events,'disconnect '+process.pid+'\\n');});
+endpoint.on('transport',state=>{if(!state.connected)appendFileSync(events,'disconnect '+process.pid+' '+Date.now()+'\\n');});
 endpoint.on('message',(message,delivery)=>{
   const text=partsToText(message.parts);
   if(!text.startsWith('hosted-proof:')){delivery.ack();return;}
@@ -250,7 +267,7 @@ async function observeUpdate(reader, peer, before, runUpdate) {
       const lease = await reader.readOwnManagerLease(before.manager.instance);
       assert.equal(lease?.info.holder, before.lease.holder);
       assert.equal(lease?.info.instanceId, before.lease.instance);
-      samples.push({ ...sample, leaseRevision: lease.revision });
+      samples.push({ ...sample, leaseRevision: lease.revision, serviceAlive: processStartTime(before.service.pid) === before.service.start });
       await delay(500);
     } while (!finished);
   })().catch(error => { watchError = error; });
@@ -262,7 +279,17 @@ async function observeUpdate(reader, peer, before, runUpdate) {
   if (watchError) throw watchError;
   samples.push(await exchange(peer, before.seat, 'after'));
   assert(samples.length >= 2, 'requires observations throughout the update window');
-  assert.equal(readFileSync(join(root, 'seat-events.log'), 'utf8'), `start ${before.seat.pid}\n`);
+  const events = readFileSync(join(root, 'seat-events.log'), 'utf8').trimEnd().split('\n');
+  (report.seatTransport ??= []).push(events);
+  assert.deepEqual(events.filter(line => line.startsWith('start ')), [`start ${before.seat.pid}`]);
+  if (mode === 'retained') {
+    const cut = samples.findIndex(row => row.serviceAlive === false);
+    assert(cut > 0, 'must sample the native service transition');
+    const first = samples[cut - 1].sentAt;
+    const last = samples.at(-1).answeredAt;
+    assert(!events.some(line => line.startsWith('disconnect ') && Number(line.split(' ')[2]) >= first && Number(line.split(' ')[2]) <= last),
+      'seat transport disconnected during service replacement');
+  }
   return update;
 }
 
