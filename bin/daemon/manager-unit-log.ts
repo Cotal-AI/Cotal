@@ -1,5 +1,6 @@
 import { appendFileSync, chmodSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
+import type { ChildProcess } from "node:child_process";
 export const safeDiagnostic = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>");
 const redactConsoleLinks = (line: string) => line.replace(/(https?:\/\/[^\s]+\/#t=)\S+/g, "$1<redacted>");
 const statusLine = (line: string) => redactConsoleLinks(safeDiagnostic(line)).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim().slice(0, 300);
@@ -49,6 +50,15 @@ export function managerExitReason(code: number | null, signal: NodeJS.Signals | 
   if (code === 0) return "Manager exited cleanly";
   if (signal) return `Manager exited (${signal})`;
   return code === null ? "Manager disappeared (no exit status available)" : `Manager exited (code ${code})`;
+}
+
+export function observeChildExit(child: ChildProcess, record: (code: number | null, signal: NodeJS.Signals | null) => void): void {
+  child.once("exit", (code, signal) => {
+    // Inherited pipes can outlive the Manager. Let queued output drain without waiting for descendants.
+    const finish = () => { clearTimeout(drain); child.off("close", finish); record(code, signal); };
+    const drain = setTimeout(finish, 100);
+    child.once("close", finish);
+  });
 }
 
 export function managerStartupLine(line: string): string | undefined {

@@ -35,7 +35,7 @@ import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type Stal
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { plainManagerReason } from "./manager-reason.js";
 import { hostedManagerChildren, HostedWorkflowsActive } from "./manager-children.js";
-import { appendManagerLog, managerExitReason, managerLogLines, managerStartupLine, managerStderrTail, safeDiagnostic } from "./manager-unit-log.js";
+import { appendManagerLog, managerExitReason, managerLogLines, managerStartupLine, managerStderrTail, observeChildExit, safeDiagnostic } from "./manager-unit-log.js";
 import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import {
   observeGenerationWork,
@@ -952,7 +952,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     let ended = false;
     l.exited = new Promise<void>((resolve) => {
       child.once("error", (error) => { closeProbeSession(l); nativeReason = safeDiagnostic(error.message).slice(0, 1500); nativeCode = managerStartupCode(error); ended = true; resolve(); });
-      child.once(child instanceof ManagerUnit ? "exit" : "close", (code: number | null, signal: NodeJS.Signals | null, unitStderr?: string) => {
+      const onExit = (code: number | null, signal: NodeJS.Signals | null, unitStderr?: string) => {
         closeProbeSession(l);
         stdoutLine("", true);
         stderrLine("", true);
@@ -972,7 +972,9 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           l.view = { ...l.view, reason: exitReason };
           schedule(l);
         }
-      });
+      };
+      if (child instanceof ManagerUnit) child.once("exit", onExit);
+      else observeChildExit(child, onExit);
     });
     child.stderr?.setEncoding("utf8");
     const logged = hostedLogWriter(l, root, append, notify, writes);
