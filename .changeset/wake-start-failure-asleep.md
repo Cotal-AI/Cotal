@@ -2,4 +2,4 @@
 "@cotal-ai/manager": patch
 ---
 
-A wake whose process start fails before any child exists puts the seat back to sleep, so the next wake or stop can act. The reply names the failure in one sentence. A wake that may have started a child still waits until that process is proved gone.
+A failed start returns the seat to sleep only when the Manager has proof the process start did not happen. The reply says “`<name>`'s wake did not start; `<name>` is still asleep and can be woken again: `<cause>`” (`DEPENDENCY_UNAVAILABLE`, `not-executed`). If the start may have happened, wake and stop still refuse with `OPERATION_UNKNOWN` until exit is proved.
