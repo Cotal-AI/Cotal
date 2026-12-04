@@ -30,6 +30,7 @@
  *      onto each new one, so the broker never closes it for an expired bearer.
  *   E. a serving endpoint's temporary overlap connection is admitted and calls keep answering
  *      while the resident connection renews.
+ *   F. a temporary connection that closes before handoff falls back to in-place renewal.
  *
  * Run: pnpm smoke:expiry-renewal:auth   (needs nats-server on PATH; operator-mode callout, local-only)
  */
@@ -60,6 +61,7 @@ const LONG_TTL_SEC = 20;
 const ARM_D_WATCH_MS = 50_000;
 const OVERLAP_ACTOR = "overlapserver";
 const CALLER_ACTOR = "overlapcaller";
+const FALLBACK_ACTOR = "overlapfallback";
 
 const smokeUid = mintLifecycleUid();
 const PORT = await pickFreePort();
@@ -132,6 +134,7 @@ try {
         overlapCalloutLines.push(l);
         console.log(l);
       }
+      if (l.includes(` actor=${FALLBACK_ACTOR} `)) console.log(l);
       // One line per answered request; every outcome but `minted` refused the connect.
       const m = /outcome=(denied|timeout|shed) space=\S+ req=(\S+).*?(?: reason=(".*"))?$/.exec(l);
       if (m) denials.push({ ms: Date.now() - t0, nkey: m[2]!, reason: m[3] ? JSON.parse(m[3]) as string : m[1]! });
@@ -139,6 +142,7 @@ try {
   });
 
   await checkServingOverlap();
+  await checkRejectedOverlap();
   if (!process.argv.includes("--overlap-only")) {
     await checkUnavailableRenewal();
     await checkHealthyRenewal();
@@ -223,6 +227,56 @@ async function checkServingOverlap(): Promise<void> {
     console.log(`  serving overlap: ${admitted.length} admitted, ${renewals} renewals, ${calls} calls, ${noResponders} no responders`);
   } finally {
     try { await endpoint.stop(); } finally { await caller.close(); }
+  }
+}
+
+async function checkRejectedOverlap(): Promise<void> {
+  let resident: NatsConnection | undefined;
+  let rejectedOverlaps = 0;
+  const clientIds = new Set<number>();
+  const expiries: number[] = [];
+  const reboundAt: number[] = [];
+  const endpoint = new CotalEndpoint({
+    space, servers: SERVERS, sentinelCreds: callout.sentinelCreds,
+    bearer: () => {
+      expiries.push((Math.floor(Date.now() / 1000) + 12) * 1_000);
+      return bearer(FALLBACK_ACTOR, 12);
+    },
+    card: { name: "renewal-fallback", kind: "endpoint", owner: OWNER, actor: FALLBACK_ACTOR },
+    channels: [], registerPresence: false, watchPresence: false, watchChannels: false, consume: false,
+    overlapOnConnectionRenewal: true,
+    onConnection: (nc) => {
+      if (!resident) { resident = nc; return; }
+      // The broker accepted the temporary connection. Drop it after its initial flush, before
+      // the handoff can use it, so this reaches the handoff rejection rather than a dial failure.
+      const flush = nc.flush.bind(nc);
+      nc.flush = async () => {
+        await flush();
+        await nc.close();
+        rejectedOverlaps++;
+      };
+    },
+  });
+  try {
+    endpoint.on("error", (error: Error) => console.error(error));
+    await endpoint.start();
+    const original = resident!;
+    const initialClientId = original.info!.client_id;
+    void (async () => {
+      for await (const status of original.status()) {
+        const cid = original.info?.client_id;
+        if (status.type === "reconnect" && cid !== undefined && cid !== initialClientId) {
+          clientIds.add(cid);
+          reboundAt.push(Date.now());
+        }
+      }
+    })();
+    await until(() => clientIds.size >= 2 || original.isClosed() || (reboundAt.length === 0 && Date.now() >= expiries[0]!), 30_000);
+    check("a rejected overlap falls back to fresh credentials on the resident and renews again",
+      rejectedOverlaps >= 2 && clientIds.size >= 2 && reboundAt.every((at, i) => at < expiries[i]!) && !original.isClosed(),
+      { rejectedOverlaps, initialClientId, reboundClientIds: [...clientIds], reboundAt, expiries, residentClosed: original.isClosed() });
+  } finally {
+    await endpoint.stop();
   }
 }
 

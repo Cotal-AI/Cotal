@@ -346,9 +346,21 @@ export class EndpointCredentials {
     const overlap = serve ? await this.openRenewalOverlap().catch(() => undefined) : undefined;
     try {
       if (this.lifecycle.stopped || this.conn.nc !== nc) return;
-      if (overlap) await reconnectWithServingOverlap(nc, overlap, () => this.conn.requestsAwaitingReply.get(nc)?.size ?? 0).catch(() => {});
-      else await nc.reconnect().catch(() => {});
-      if (this.conn.nc === nc && !this.lifecycle.stopped) this.armAuthExpiryReconnectFence(nc);
+      if (overlap) {
+        const clientId = nc.info?.client_id;
+        const serverId = nc.info?.server_id;
+        try {
+          await reconnectWithServingOverlap(nc, overlap, () => this.conn.requestsAwaitingReply.get(nc)?.size ?? 0);
+          return;
+        } catch {
+          // A rebound socket already has the new credential. If still on the old one,
+          // request a reconnect in place and let its status event move the expiry fence.
+          if (this.lifecycle.stopped || this.conn.nc !== nc || nc.isClosed() || clientId === undefined ||
+              nc.info?.client_id !== clientId || nc.info?.server_id !== serverId) return;
+        }
+      }
+      await nc.reconnect().catch(() => {});
+      if (!serve && this.conn.nc === nc && !this.lifecycle.stopped) this.armAuthExpiryReconnectFence(nc);
     } finally {
       if (overlap) {
         await drainAndClose(overlap, 5_000).catch(() => {});
@@ -357,9 +369,9 @@ export class EndpointCredentials {
     }
   }
 
-  /** A second connection whose `onConnection` subscriptions are flushed before the resident
-   *  reconnect. Its inbox is not the resident connection's inbox. A flush that does not finish
-   *  closes it and leaves the caller to reconnect in place. */
+  /** Flush the temporary connection's `onConnection` subscriptions before the resident reconnect.
+   *  In user mode a fresh nonce scopes its inbox separately from the resident's. A failed flush
+   *  closes the temporary connection and leaves the caller to reconnect in place. */
   private async openRenewalOverlap(): Promise<NatsConnection> {
     const connId = this.identity.userMode ? userInboxConnId(this.identity.owner, this.identity.actor) : `renew_${randomUUID()}`;
     const overlap = await dialerFor(this.identity.servers)({

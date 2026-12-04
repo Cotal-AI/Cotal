@@ -36,7 +36,7 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
   const proofToken = {};
   const proofAbort = new AbortController();
   const original = nc.request;
-  let stopWatching: (() => Promise<unknown> | undefined) | undefined;
+  let stopWatching: (() => void) | undefined;
   let ready!: () => void;
   let failed!: (error: Error) => void;
   const gate = new Promise<void>((resolve, reject) => { ready = resolve; failed = reject; });
@@ -72,8 +72,14 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
     // Native reconnect returns before disconnect/prepare. Gate requests in the same turn as
     // the quiet observation so the reconnect cannot discard a newly submitted request.
     nc.request = gated;
-    const events = nc.status()[Symbol.asyncIterator]();
-    stopWatching = () => events.return?.();
+    const statusStream = nc.status() as ReturnType<NatsConnection["status"]> & { stop?: () => void };
+    const events = statusStream[Symbol.asyncIterator]();
+    stopWatching = () => {
+      // The native queued iterator's stop wakes a pending next(). Returning from the generator
+      // alone would wait for a status event, which may never arrive if preparation refused.
+      statusStream.stop?.();
+      void events.return?.().catch(() => {});
+    };
     const watch = async () => {
       for (;;) {
         const next = await events.next();
@@ -107,6 +113,6 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
     clearTimeout(timer);
     proofAbort.abort();
     if (nc.request === gated) nc.request = original;
-    await stopWatching?.();
+    stopWatching?.();
   }
 }
