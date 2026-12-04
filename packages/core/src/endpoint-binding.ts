@@ -37,6 +37,8 @@ import { epjStreamName, epfStreamName, canonDurable, IDEMPOTENCY_HORIZON_MS_DEFA
 import { recordsBucket } from "./endpoint-records.js";
 import { AUTHORITY_STORE_IMMUTABLE_FLAGS, WRITE_ONCE_PER_KEY, ensureIssuedStores, issuedStoreStreamNames } from "./issued-authority.js";
 import { admissionBucket, ensureAdmissionStore } from "./run-admission.js";
+import { isStreamNotFound } from "./jetstream-missing.js";
+import { spaceResourceCreationConfig, validateStreamReadConfig } from "./space-resource-creation.js";
 
 // Re-exported so the binding module presents the complete §13.12 name table even though the
 // journal/records helpers own the definitions their own logic is written against.
@@ -130,13 +132,9 @@ export function endpointPlaneStreamNames(space: string): string[] {
   ];
 }
 
-/** The stores {@link createEndpointStreams} HARDENS with a one-time `STREAM.UPDATE` right after
- *  creation (the records store, the two issued-authority stores and the run admission store).
- *  Every credential that runs the creation seam needs an UPDATE row on exactly these and no other
- *  stream; the provisioner and the restore-side infrastructure login both read this list, so a
- *  store added to the hardening step cannot leave one of them without the grant. */
+/** Authority stores eligible for a provisioning `STREAM.UPDATE` to finish interrupted creation. */
 export function hardenedAuthorityStreamNames(space: string): string[] {
-  return [`KV_${recordsBucket(space)}`, ...issuedStoreStreamNames(space), `KV_${admissionBucket(space)}`];
+  return [recordsKvStreamName(space)];
 }
 
 // ---- §13.12 retention knobs (documented defaults, overridable per space policy) ----
@@ -399,7 +397,7 @@ export function endpointContractStreamConfig(space: string) {
   };
 }
 
-/** Native authority-bucket creation inputs and post-create hardening. Reading a definition
+/** Native authority-bucket creation inputs and protection flags. Reading a definition
  *  does not replace the binding, leader-read or drift checks in {@link ensureAuthorityStores}. */
 export function endpointAuthorityStoreDefinitions(space: string) {
   return {
@@ -437,8 +435,8 @@ export function endpointSessionStoreDefinition(space: string) {
  * ensureAuthorityStores} discipline): a fresh space gets the store created with the full shape; a
  * CLEAN pre-existing store (incl. a pre-hardening one from an earlier release, OR the config-A
  * footgun `max_msgs_per_subject:1` + `discard:old` that would DELETE the honest artifact) is UPDATED
- * to the three config-B flags (idempotent, like the records store's rollup/deny update) and then
- * VERIFIED - a shape that cannot be brought to config B FAILS LOUD, never silently adopted.
+ * to the three config-B flags and then VERIFIED - a shape that cannot be brought to config B
+ * FAILS LOUD, never silently adopted.
  *
  * The config-B upgrade ENFORCES per-subject immutability GOING FORWARD; it does NOT heal a shadow
  * that predates it. Applying `max_msgs_per_subject:1` trims each subject to its newest message, so a
@@ -517,34 +515,42 @@ export function assertContractStoreConfig(cfg: StreamConfig & { discard_new_per_
  *    machinery on (`cred.`/`bysrc.` rows), NO bucket age.
  *
  * Create-or-verify, so it is safe at EVERY authority-daemon boot (not only first setup): a fresh
- * space gets both stores created; an existing store is verified against the exact flags above and
- * a drift FAILS LOUD naming the store — a drifted authority store is an operator error, never
- * silently adopted (§13.12: the flags are load-bearing for deny-new and the barrier CAS fences).
+ * space gets both stores created. A records bucket left in the initial, unused shape by an
+ * interrupted bootstrap is hardened in place. Other drift fails the normal verification.
  */
 export async function ensureAuthorityStores(jsm: JetStreamManager, kvm: Kvm, space: string): Promise<void> {
-  // CREATE-IF-ABSENT then UNCONDITIONALLY VERIFY: `Kvm.create` opens an existing stream WITHOUT
-  // comparing its config (a drifted pre-existing stream is the NORMAL success path, not an error),
-  // so the create call proves nothing. Both the just-created and the pre-existing store flow
-  // through the SAME final `streams.info` + full normative verify — a drifted authority store is
-  // an operator error, never silently adopted (§13.12: the flags + store-binding are load-bearing
-  // for deny-new and the barrier CAS fences).
   const definitions = endpointAuthorityStoreDefinitions(space);
-  const recordBucket = definitions.records.bucket;
-  const recordStream = `KV_${recordBucket}`;
-  if (await jsm.streams.info(recordStream).catch(() => undefined) === undefined) {
-    await kvm.create(recordBucket, definitions.records.createOptions);
-    const recordConfig = (await jsm.streams.info(recordStream)).config;
-    await jsm.streams.update(recordStream, { ...recordConfig, ...definitions.records.hardenAfterCreate });
-  }
-  const recordCfg = (await jsm.streams.info(recordStream)).config;
-  assertRecordsStoreConfig(recordCfg, space);
+  await ensureRecordsStore(jsm, space, definitions.records);
 
+  // Kvm.create can open an existing stream without checking its config, so always verify it.
   const authBucket = definitions.auth.bucket;
   const authStream = `KV_${authBucket}`;
   if (await jsm.streams.info(authStream).catch(() => undefined) === undefined)
     await kvm.create(authBucket, definitions.auth.createOptions);
   const authCfg = (await jsm.streams.info(authStream)).config as StreamConfig & { allow_msg_ttl?: boolean };
   assertAuthStoreConfig(authCfg, space);
+}
+
+async function ensureRecordsStore(jsm: JetStreamManager, space: string, definition: ReturnType<typeof endpointAuthorityStoreDefinitions>["records"]): Promise<void> {
+  const stream = recordsKvStreamName(space);
+  const existing = await jsm.streams.info(stream).catch(error => {
+    if (!isStreamNotFound(error)) throw error;
+    return undefined;
+  });
+  if (!existing) {
+    await jsm.streams.add(spaceResourceCreationConfig({ kind: "kv", stream, ...definition, verification: "records" }));
+  } else {
+    const { config, state } = existing;
+    if (state.messages === 0 && state.last_seq === 0 && state.consumer_count === 0 &&
+        config.allow_direct === true && config.allow_rollup_hdrs === true && config.deny_delete === false && config.deny_purge === false) {
+      // Only a virgin stream with the old CREATE request's shape is eligible for hardening.
+      const { hardenAfterCreate, ...legacy } = definition;
+      const expected = spaceResourceCreationConfig({ kind: "kv", stream, ...legacy, verification: "records" });
+      validateStreamReadConfig(stream, config as unknown as Record<string, unknown>, expected);
+      await jsm.streams.update(stream, hardenAfterCreate);
+    }
+  }
+  assertRecordsStoreConfig((await jsm.streams.info(stream)).config, space);
 }
 
 /** Create (idempotently) the per-space SESSION ledger store (§13.6): the DEDICATED

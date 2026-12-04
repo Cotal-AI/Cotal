@@ -669,6 +669,22 @@ try {
     catch (e) { c("an identical re-run is idempotent", false, (e as Error).message); }
   })();
 
+  {
+    const space = `${SPACE}-interrupted-records`;
+    const bucket = recordsBucket(space);
+    await kvm.create(bucket, { allow_direct: true });
+    const initial = await jsm.streams.info(recordsKvStreamName(space));
+    try {
+      await createEndpointStreams(jsm, kvm, space);
+      const current = await jsm.streams.info(recordsKvStreamName(space));
+      c("setup hardens an unused records bucket in place after interrupted creation",
+        current.created === initial.created && current.state.last_seq === 0 && current.config.allow_direct === true &&
+        current.config.allow_rollup_hdrs === false && current.config.deny_delete === true && current.config.deny_purge === true);
+    } catch (error) {
+      c("setup hardens an unused records bucket in place after interrupted creation", false, (error as Error).message);
+    }
+  }
+
   // REACH, not just behaviour. Every floor cell above calls the validator DIRECTLY, and a validator
   // that is exported and never invoked passes all of them — the same shape as registering a record
   // kind without granting it. This one goes through the real entry point, and it must refuse BEFORE

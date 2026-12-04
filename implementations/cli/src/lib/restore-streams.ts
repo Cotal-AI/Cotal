@@ -267,10 +267,7 @@ async function createOmittedInfrastructure(
   const login = await broker.addLogin({
     profile: "infrastructure",
     streams: [...create, ...excluded],
-    // createEndpointStreams hardens each fresh authority store with one STREAM.UPDATE right after
-    // KVM creates it. Core names those stores in one list, so this login and the provisioner cannot
-    // disagree about which they are; the update grant stays separate from the wider create/info
-    // set so restored message streams remain immutable.
+    // Keep recovery authority for interrupted records-store creation separate from CREATE/INFO.
     updateStreams: hardenedAuthorityStreamNames(space),
   });
   const nc = await connectIsolatedBroker(broker, login);

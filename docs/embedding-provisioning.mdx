@@ -45,6 +45,12 @@ const deliveryCreds = await mintCreds(auth, newIdentity(), "delivery");
 await store.put(deliveryCredsKey(space, { injected: true }), deliveryCreds);
 ```
 
+`setupSpaceStreams` creates new records, issued and accepted stores with their broker protection
+flags in the creation request. If an earlier setup left a records bucket in its original shape
+without ever storing a row or leaving a consumer, setup can finish applying those protections in
+place. Other records-store drift still requires operator intervention. Issued and accepted stores
+without per-message TTL still follow the [issued-store recovery procedure](#issued-authority-stores-from-before-01110).
+
 `setupSpaceStreams` creates the derived `cotal_membership_<space>` bucket in Memory. It refuses an
 existing File-backed membership bucket because changing storage requires deletion. Stop every
 membership writer and reader, mint the exact one-shot recreation credential, and opt in:
@@ -182,7 +188,7 @@ and no-purge policy in the initial native stream CREATE. Creation needs INFO and
 for that stream, but no UPDATE grant. An existing store is verified without changing its policy;
 a malformed store or a denied inspection refuses. This does not make workflow storage lazy.
 
-## Issued-authority stores from before 0.111.0
+## Issued-authority stores from before 0.111.0 [#issued-authority-stores-from-before-01110]
 
 A space whose `KV_cotal_issued_<space>` and `KV_cotal_accepted_<space>` were created before
 0.111.0 is refused by every issuer and resolver that binds them. `cotal up

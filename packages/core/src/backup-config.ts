@@ -1,6 +1,6 @@
 import { DiscardPolicy, RetentionPolicy } from "@nats-io/jetstream";
 import { nanos } from "@nats-io/transport-node";
-import { baseConfig, DEFAULT_DUPLICATE_WINDOW_MS, type CanonicalBackupStreamConfig } from "./space-resource-creation.js";
+import { baseConfig, DEFAULT_DUPLICATE_WINDOW_MS, validateStreamReadConfig, type CanonicalBackupStreamConfig } from "./space-resource-creation.js";
 import { endpointAuthorityStoreDefinitions, endpointPlaneStreamNames, recordsKvStreamName, wfjStreamName } from "./endpoint-binding.js";
 import { recordsBucket } from "./endpoint-records.js";
 import { admissionBucket, admissionStoreDefinition } from "./run-admission.js";
@@ -29,7 +29,7 @@ import {
   objectStoreStream,
 } from "./subjects.js";
 
-export { spaceStreamCreationBase, type CanonicalBackupStreamConfig } from "./space-resource-creation.js";
+export { spaceStreamCreationBase, streamReadPolicyBaseline, validateStreamReadConfig, type CanonicalBackupStreamConfig } from "./space-resource-creation.js";
 
 export type SpaceBackupSelection = "full" | "registry";
 /** `workflow` is the state a workflow run resumes from: its step journal, its records and its
@@ -299,8 +299,7 @@ export function canonicalBackupStreamConfig(
   if (target === "dlv") return { ...baseConfig(stream, [`${p}.dlv.>`]), ...limits, duplicate_window: PLANE3_DUPLICATE_WINDOW };
   if (target === "plugin-history") return { ...baseConfig(stream, [pluginChannelFilter(space)]), ...limits };
   if (stream === wfjStreamName(space)) return baseConfig(stream, [`${p}.wfj.*`]);
-  // The records and admission stores are KV buckets hardened after creation, as their own
-  // definitions say.
+  // The records and admission store definitions include their broker-enforced protections.
   if (stream === recordsKvStreamName(space))
     return { ...kvStoreConfig(stream, recordsBucket(space)), allow_direct: true, ...endpointAuthorityStoreDefinitions(space).records.hardenAfterCreate };
   if (stream === `KV_${admissionBucket(space)}`)
@@ -329,44 +328,6 @@ function kvStoreConfig(name: string, bucket: string): CanonicalBackupStreamConfi
   };
 }
 
-const INERT_CONFIG_DEFAULTS: Record<string, unknown> = {
-  description: "",
-  template_owner: "",
-  first_seq: 0,
-  placement: null,
-  mirror: null,
-  sources: [],
-  subject_transform: null,
-  republish: null,
-  metadata: {},
-  allow_msg_ttl: false,
-  subject_delete_marker_ttl: 0,
-  allow_msg_schedules: false,
-  allow_atomic: false,
-  allow_batched: false,
-  allow_msg_counter: false,
-  persist_mode: "",
-};
-
-/** Existing first-party baseline values for read-only comparison outside declared fields.
- *  These are not inferred SDK defaults, missing-field normalization or provisioning authority.
- *  Return fresh nested values so an inspection cannot mutate the backup validator's policy. */
-export function streamReadPolicyBaseline(name: string, subjects: string[]) {
-  return { ...baseConfig(name, [...subjects]), ...structuredClone(INERT_CONFIG_DEFAULTS) };
-}
-
-function normalize(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(normalize);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([key, item]) => [key, normalize(item)]),
-    );
-  }
-  return value;
-}
-
 /** Validate every active and security-sensitive stream setting, including explicit rejection of
  * mirrors, sources, transforms, republish, placement, sealing, metadata, and future active features.
  * The history limit of CHAT, INBOX, DLV and DM is the one setting that varies: it is read from
@@ -387,44 +348,8 @@ export function validateCanonicalBackupStreamConfig(
       throw new Error(`${stream} config is not canonical: max_age=${JSON.stringify(actual.max_age)}, max_msgs_per_subject=${JSON.stringify(actual.max_msgs_per_subject)} is not a history limit it may hold`);
   }
   const expected = canonicalBackupStreamConfig(space, stream, limit);
-  validateStreamReadConfig(stream, actual, { ...expected, ...INERT_CONFIG_DEFAULTS });
+  validateStreamReadConfig(stream, actual, expected);
   return expected;
-}
-
-/** Compare a native stream read with first-party configuration, rejecting unknown active fields.
- * This validates observations only; it creates or repairs no stream. */
-export function validateStreamReadConfig(
-  stream: string,
-  actual: Readonly<Record<string, unknown>>,
-  expected: Readonly<Record<string, unknown>>,
-): void {
-  const known = new Set([...Object.keys(expected), ...Object.keys(INERT_CONFIG_DEFAULTS)]);
-  const unknown = Object.keys(actual).filter((key) => !known.has(key));
-  if (unknown.length) throw new Error(`${stream} config has unsupported fields: ${unknown.sort().join(", ")}`);
-
-  const comparable: Record<string, unknown> = {};
-  for (const [key, expectedValue] of Object.entries(expected))
-    comparable[key] = actual[key] === undefined ? expectedValue : actual[key];
-  for (const [key, expectedValue] of Object.entries(INERT_CONFIG_DEFAULTS)) {
-    const actualValue = actual[key];
-    comparable[key] = actualValue === undefined || actualValue === null ? expectedValue : actualValue;
-  }
-  // Newer servers annotate a request-level floor in their reserved metadata namespace. It is
-  // server-owned protocol bookkeeping, not caller configuration; no other metadata is canonical.
-  if (
-    comparable.metadata &&
-    typeof comparable.metadata === "object" &&
-    !Array.isArray(comparable.metadata) &&
-    Object.entries(comparable.metadata as Record<string, unknown>)
-      .every(([key, value]) => key.startsWith("_nats.") && typeof value === "string")
-  ) comparable.metadata = {};
-  const target: Record<string, unknown> = { ...INERT_CONFIG_DEFAULTS, ...expected };
-  if (JSON.stringify(normalize(comparable)) !== JSON.stringify(normalize(target))) {
-    const drift = Object.keys(target).filter(
-      (key) => JSON.stringify(normalize(comparable[key])) !== JSON.stringify(normalize(target[key])),
-    );
-    throw new Error(`${stream} config is not canonical: ${drift.map((key) => `${key}=${JSON.stringify(comparable[key])}`).join(", ")}`);
-  }
 }
 
 export function validateBackupStreamState(state: Readonly<Record<string, unknown>>): BackupStreamState {
