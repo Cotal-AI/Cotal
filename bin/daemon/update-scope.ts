@@ -88,7 +88,11 @@ export async function adoptAutomaticUpdateChild(): Promise<boolean | void> {
   if (!serviceGroup || property(plan.unit, "FragmentPath") !== plan.unitPath) throw new Error("loaded native unit does not match its recorded service");
   const parentGroup = group(parent);
   const childGroup = group(self);
-  if (parentGroup === serviceGroup && childGroup === serviceGroup) {
+  const workerUnit = parentGroup.split("/").at(-1);
+  const worker = workerUnit && /^cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service$/.test(workerUnit)
+    && property(workerUnit, "MainPID") === String(parent) && property(workerUnit, "ControlGroup") === parentGroup
+    && property(workerUnit, "Transient") === "yes" && property(workerUnit, "BindsTo").split(/\s+/).includes(plan.unit);
+  if ((parentGroup === serviceGroup || worker) && childGroup === parentGroup) {
     const accepted = run("busctl", ["--user", "--no-pager", "--timeout=15s", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", scope, "fail", "2", "Description", "s", description, "PIDs", "au", "2", String(self), String(parent), "0"]);
     if (!/^o "\/org\/freedesktop\/systemd1\/job\/\d+"$/.test(accepted)) throw new Error(`scope start outcome is unknown: ${accepted}`);
   } else {

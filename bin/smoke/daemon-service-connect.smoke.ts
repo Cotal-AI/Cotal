@@ -151,6 +151,8 @@ const retainedSelfUpdate = process.argv.includes("--retained-self-update");
 const retainedInterruptedUpdate = process.argv.includes("--retained-interrupted-update");
 // AGTEC-7275 qualification: the retained-Manager slice still restarts the daemon's serving sockets.
 const retainedServiceConnection = process.argv.includes("--retained-service-connection");
+const retainedWorkerDeath = process.argv.includes("--retained-worker-death");
+const retainedRenewal = process.argv.includes("--retained-service-renewal");
 const retainedRequests = process.argv.includes("--retained-service-requests");
 if (retainedRequests) assert.ok(retainedServiceConnection && retainHostedRepro, "held requests require the retained service connection cell");
 const retainedAutoUpdate = process.argv.includes("--retained-auto-update");
@@ -869,7 +871,7 @@ if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-e
 } else if (${realManagerUnits && retainedAutoUpdate} && args[2] === "show" && (args[3] === "cotal-daemon.service" || /^cotal-update-[a-f0-9]+\\.scope$/.test(args[3]))) {
   const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { stdio: 'inherit', env: { ...cleanEnv, XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)}, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
   process.exit(r.status ?? 89);
-} else if (${realManagerUnits} && ["show", "stop", "kill"].includes(args[2]) && /^cotal-manager-[a-f0-9-]+\\.service$/.test(args.at(-1))) {
+} else if (${realManagerUnits} && ["show", "stop", "kill"].includes(args[2]) && /^cotal-(?:manager|daemon-worker)-[a-f0-9-]+\\.service$/.test(args.at(-1))) {
   const r = require('node:child_process').spawnSync('/usr/bin/systemctl', args, { stdio: 'inherit', env: { ...cleanEnv, XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)}, DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(realUserBus)} } });
   process.exit(r.status ?? 89);
 } else if (${retainHostedRepro} && args[2] === "show" && /^cotal-manager-[a-f0-9-]+\\.service$/.test(args.at(-1))) {
@@ -909,7 +911,7 @@ if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-e
 `, { mode: 0o700 });
     if (retainHostedRepro) writeFileSync(join(native, "systemd-run"), `#!${process.execPath}
 const args = process.argv.slice(2);
-const match = /^--unit=(cotal-manager-[a-f0-9-]+\\.service)$/.exec(args.find(arg => arg.startsWith('--unit=')) ?? '');
+const match = /^--unit=(cotal-(?:manager${realManagerUnits ? "|daemon-worker" : ""})-[a-f0-9-]+\\.service)$/.exec(args.find(arg => arg.startsWith('--unit=')) ?? '');
 const work = args.find(arg => arg.startsWith('--working-directory='));
 const sep = args.indexOf('--');
 if (!match || !work || sep < 0 || !args.includes('--user')) process.exit(89);
@@ -1077,7 +1079,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
         }
         return caller.invokeService("ai.cotal.machine", "machine-status", undefined, { instanceId: identityOf(ON)!.instanceId, deadlineMs: 3000 });
       },
-      describe: () => caller.describeService("ai.cotal.machine", { instanceId: identityOf(ON)!.instanceId, deadlineMs: 3000 }),
+      describe: () => caller.describeService("ai.cotal.machine", { instanceId: direct?.instanceId ?? identityOf(ON)!.instanceId, deadlineMs: 3000, refresh: true }),
       stop: () => caller.stop(),
     };
   };
@@ -2812,6 +2814,16 @@ process.stdin.once('data', () => {
          assert.equal(state.stdout?.trim(), "not-found", "the automatic-update native fixture requires a disposable user's free cotal-daemon.service name");
        }
        const stopRealDaemon = () => promisify(execFile)("/usr/bin/systemctl", ["--user", "--no-ask-password", "stop", fixtureDaemonUnit], { env: realNativeEnv, timeout: 95_000 });
+       const fixtureWorkers = async () => {
+         const { stdout } = await promisify(execFile)("/usr/bin/systemctl", ["--user", "list-units", "cotal-daemon-worker-*.service", "--no-legend", "--plain"], { env: realNativeEnv });
+         const rows = await Promise.all(stdout.trim().split("\n").filter(Boolean).map(async line => {
+           const unit = line.trim().split(/\s+/)[0]!;
+           const result = await promisify(execFile)("/usr/bin/systemctl", ["--user", "show", "-p", "MainPID", "-p", "BindsTo", unit], { env: realNativeEnv });
+           const pid = Number(/^MainPID=(\d+)$/m.exec(result.stdout)?.[1]);
+           return /^BindsTo=(.+)$/m.exec(result.stdout)?.[1]?.split(/\s+/).includes(fixtureDaemonUnit) && pid > 0 ? { unit, pid } : undefined;
+         }));
+         return rows.filter(row => row !== undefined);
+       };
        const startDaemon = async (managedHome = explicitHome) => {
         const socket = managedHome ? daemonPathsFor(managedHome, env).socket : paths.socket;
         // A mode that pins PATH in the unit runs the daemon with that PATH, as the native service does,
@@ -2822,7 +2834,7 @@ process.stdin.once('data', () => {
          const launchReal = () => spawn("/usr/bin/systemd-run", ["--user", "--no-ask-password", "--quiet", "--wait", "--collect",
            "--service-type=exec", `--unit=${fixtureDaemonUnit}`, "--property=Restart=always", "--property=RestartSec=1s", "--property=KillMode=mixed", "--property=TimeoutStopSec=90s",
            `--working-directory=${root}`, ...Object.keys(env).filter(key => key !== "INVOCATION_ID").map(key => `--setenv=${key}`),
-           "--setenv=COTAL_DAEMON_NATIVE_SERVICE=1", "--", cliNode, cliEntry, "daemon", "serve"],
+            "--setenv=COTAL_DAEMON_NATIVE_SERVICE=1", `--setenv=COTAL_DAEMON_OWNER_UNIT=${fixtureDaemonUnit}`, "--", cliNode, cliEntry, "daemon", "serve"],
          { cwd: root, env: { ...realNativeEnv, ...env, DBUS_SESSION_BUS_ADDRESS: realUserBus }, stdio: ["ignore", "pipe", "pipe"] });
          let child = realManagerUnits ? launchReal() : launch();
         let errors = "";
@@ -2838,9 +2850,10 @@ process.stdin.once('data', () => {
           });
         };
         attach();
-        for (let i = 0; i < (process.argv.includes("--rollback-busy-repro") ? 1200 : 100); i++) {
+         for (let i = 0; i < (process.argv.includes("--rollback-busy-repro") ? 1200 : realManagerUnits ? 400 : 100); i++) {
           if (child.exitCode !== null || child.signalCode !== null) break;
-          try { await ask(socket, { op: "status" }, 1000); return child; } catch { await sleep(100); }
+           try { if ((await ask(socket, { op: "status" }, 1000)).ok) return child; } catch {}
+           await sleep(100);
         }
          if (realManagerUnits) await stopRealDaemon();
          else await killAndAwaitExit(child, "SIGTERM");
@@ -6038,6 +6051,9 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
           let desktopWatch: ReturnType<typeof watchDesktopUpdate> | undefined;
           let heldRequests: Awaited<ReturnType<typeof holdUpdateRequests>> | undefined;
           let releaseRequests: (() => void) | undefined;
+          let renewalGate: ReturnType<typeof updateRequestGate> | undefined;
+          let renewalReleased = false;
+          let finishRenewal: (() => Promise<void>) | undefined;
           let machineProbe: Awaited<ReturnType<typeof openMachineProbe>> | undefined;
           const endObservation = new AbortController();
           let observations: ReturnType<typeof observeAcrossActivation>[] = [];
@@ -6073,15 +6089,36 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               };
               await checkMachine();
               await probe.describe();
-              const bindings = () => readMachineBindings(monitorPort!, ON, instanceId);
-              const initialBindings = await bindings();
+               const bindings = () => readMachineBindings(monitorPort!, ON, instanceId);
+               const initialBindings = await bindings();
+               if (!retainedWorkerDeath) {
+                 renewalGate = updateRequestGate();
+                 connectGates.set(ON, async operation => { if (operation === "renew" && !renewalReleased) await renewalGate!.wait(); });
+               }
+               if (retainedRenewal) {
+                 finishRenewal = async () => {
+                   assert.deepEqual(await bindings(), initialBindings, "the worker switch changed the binding before credential renewal completed");
+                   renewalReleased = true;
+                   renewalGate!.release();
+                   const deadline = Date.now() + 15_000;
+                   while (Date.now() < deadline) {
+                     const current = await bindings();
+                     if (current.length === initialBindings.length && current.every(row => !initialBindings.some(old => old.cid === row.cid))) {
+                       console.log("RH overlapped credential renewal", JSON.stringify({ before: [...new Set(initialBindings.map(row => row.cid))], after: [...new Set(current.map(row => row.cid))] }));
+                       return;
+                     }
+                     await sleep(100);
+                   }
+                   assert.fail("the held credential renewal did not complete after the worker switch");
+                 };
+               }
               watcher = await watchUpdateConnections(paths);
               await watcher.checkA();
               desktopWatch = watchDesktopUpdate(cliNode, cliEntry, root, env);
               await desktopWatch.check("0.151.2", 10000);
-              observations = [
-                observeAcrossActivation(endObservation.signal, checkMachine),
-                observeAcrossActivation(endObservation.signal, async () => {
+               observations = [
+                 observeAcrossActivation(endObservation.signal, checkMachine),
+                 observeAcrossActivation(endObservation.signal, async () => {
                   const status = await probeVerifiedClient(paths);
                   const initialAccount = before.account?.machineId;
                   if (initialAccount) assert.equal(status.account?.machineId, initialAccount, "account identity disappeared during activation");
@@ -6089,10 +6126,11 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                   assert.ok(hosted, "the daemon stopped reporting the retained Manager");
                   assert.equal(hosted.instanceId, manager.instanceId);
                   assert.equal(hosted.pid, manager.pid);
-                }),
+                 }),
+                 observeAcrossActivation(endObservation.signal, async () => { await probe.describe(); }),
                 observeAcrossActivation(endObservation.signal, async () => {
                   const rows = await bindings();
-                  assert.ok(initialBindings.every(row => rows.some(current => current.cid === row.cid && current.subject === row.subject && current.qgroup === row.qgroup)),
+                   assert.ok(renewalReleased || initialBindings.every(row => rows.some(current => current.cid === row.cid && current.subject === row.subject && current.qgroup === row.qgroup)),
                     "machine service changed broker connection or queue membership");
                 }),
               ];
@@ -6111,20 +6149,45 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               const { holder, instanceId, pid, root } = row.info;
               return { holder, instanceId, pid, root };
             };
-            const leaseBefore = leaseReader ? await lease() : undefined;
-            const readyAfter = async (version: string, previousPid: number) => {
+             const leaseBefore = leaseReader ? await lease() : undefined;
+             const workerBefore = realManagerUnits && retainedServiceConnection ? (await fixtureWorkers())[0] : undefined;
+             if (realManagerUnits && retainedServiceConnection) assert.ok(workerBefore, "A must run in a separate systemd worker unit");
+             const readyAfter = async (version: string, previousPid: number, changingWorker = false) => {
               let observed: Record<string, any> = {};
               const deadline = Date.now() + 40_000;
               do {
                 const status = await ask(paths.socket, { op: "status" }, 1000).catch(() => undefined);
                 if (status?.ok) observed = resultOf(status);
                 if (occupiedBridgeRepro && /1 seat\(s\)|running agents to finish/.test(observed.generation?.waiting ?? "")) break;
-                if (observed.version === version && observed.pid !== previousPid && observed.managers?.some((row: any) => row.space === ON && row.state === "answering")) break;
+                 if (observed.version === version && (changingWorker || observed.pid !== previousPid) && observed.managers?.some((row: any) => row.space === ON && row.state === "answering")) break;
                 await sleep(250);
               } while (Date.now() < deadline);
               return observed;
             };
-            if (retainHostedRepro) assert.equal(await retainedSeatReply(caller, previous.id, "retain-hosted:before"), `${previous.pid}:retain-hosted:before`);
+             if (retainHostedRepro) assert.equal(await retainedSeatReply(caller, previous.id, "retain-hosted:before"), `${previous.pid}:retain-hosted:before`);
+             if (retainedWorkerDeath) {
+               assert.ok(workerBefore && watcher);
+               await promisify(execFile)("/usr/bin/systemctl", ["--user", "kill", "--kill-whom=main", "--signal=SIGKILL", workerBefore.unit], { env: realNativeEnv });
+               const deadline = Date.now() + 30_000;
+               let workerAfter: Awaited<ReturnType<typeof fixtureWorkers>>[number] | undefined;
+               while (Date.now() < deadline) {
+                 workerAfter = (await fixtureWorkers()).find(row => row.unit === workerBefore.unit && row.pid !== workerBefore.pid);
+                 if (workerAfter) {
+                   const reply = await probeVerifiedClient(paths);
+                   if (!reply.generation && reply.managers?.some(row => row.pid === manager.pid && row.state === "answering")) break;
+                 }
+                 await sleep(100);
+               }
+               assert.ok(workerAfter && Date.now() < deadline, "systemd did not return an answering worker");
+               watcher.checkWorkerRestart();
+               await desktopWatch!.check("0.151.2", 1000);
+               endObservation.abort();
+               const reports = await Promise.all(observations);
+               for (const { failures } of reports) assert.deepEqual(failures, []);
+               console.log("RH worker restart", JSON.stringify({ before: workerBefore, after: workerAfter, reports }));
+               check("RH systemd restarted the worker without interrupting watches or machine bindings", true);
+               return;
+             }
             if (retainedReadOnlyInstall) {
               check("RH a read-only global installation hosts an answering Manager and live seat", true);
               return;
@@ -6389,7 +6452,11 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
               assert.equal(code, 0, `occupied cotal update --self must succeed without stopping agents or asking for consent: ${output.trim()}`);
               assert.doesNotMatch(output, /stop (?:these |the )?(?:running )?agents|waiting for (?:1|\d+) seat/i);
               if (!occupiedBridgeRepro) assert.doesNotMatch(output, /activation deferred/i);
-            } else await npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", join(upgradeFixture!, "cotal-ai-0.151.3.tgz")]);
+             } else {
+               const installB = npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", join(upgradeFixture!, "cotal-ai-0.151.3.tgz")]);
+               if (retainedRenewal && renewalGate) await Promise.all([installB, Promise.race([renewalGate.entered, sleep(55_000).then(() => { throw new Error("fixture did not observe machine credential renewal"); })])]);
+               else await installB;
+             }
             if (retainedNativeIdentity) {
               try {
                 await sleep(12_000);
@@ -6397,7 +6464,8 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
                 assert.equal(whileUnverified.pid, before.pid, "the daemon must keep serving until systemd confirms its Manager identity");
               } finally { rmSync(join(root, "unit-identity-withheld")); }
             }
-            const after = await readyAfter("0.151.3", before.pid);
+             const rolling = realManagerUnits && retainedServiceConnection;
+             const after = await readyAfter("0.151.3", before.pid, rolling);
             releaseRequests?.();
             const frames = await desktop();
             const bridge = frames.at(-1);
@@ -6414,14 +6482,21 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
               return;
             }
             assert.equal(after.version, "0.151.3", `installed service must activate B while its seat is live; generation=${JSON.stringify(after.generation)}; desktop=${JSON.stringify(bridge?.error)}`);
-            assert.notEqual(after.pid, before.pid, "the service must have switched daemon processes");
+             if (rolling) {
+               assert.equal(after.pid, before.pid, "the connection owner must keep its PID");
+               const workerAfter = (await fixtureWorkers()).find(row => row.unit !== workerBefore!.unit);
+               assert.ok(workerAfter && workerAfter.pid !== workerBefore!.pid, "B must be a new systemd worker process");
+               console.log("RH worker activation", JSON.stringify({ before: { ...workerBefore, version: before.version }, after: { ...workerAfter, version: after.version }, owner: after.pid }));
+             }
+             else assert.notEqual(after.pid, before.pid, "the service must have switched daemon processes");
             assert.equal(bridge?.ok, true, JSON.stringify(frames));
-            if (watcher) {
-              endObservation.abort();
-              const reports = await Promise.all(observations);
-              console.log("RH connection observations", JSON.stringify({ machineCalls: reports[0], newClients: reports[1], machineBindings: reports[2] }));
-              const streams = await Promise.allSettled([watcher.checkB(), desktopWatch!.check("0.151.3", 1000), ...(heldRequests ? [heldRequests.results()] : [])]);
-              console.log("RH stream observations", JSON.stringify(streams.map(result => result.status === "fulfilled" ? "open" : (result.reason as Error).message)));
+             if (watcher) {
+               const streams = await Promise.allSettled([watcher.checkB(), desktopWatch!.check("0.151.3", 1000), ...(heldRequests ? [heldRequests.results()] : [])]);
+               console.log("RH stream observations", JSON.stringify(streams.map(result => result.status === "fulfilled" ? "open" : (result.reason as Error).message)));
+               await finishRenewal?.();
+               endObservation.abort();
+               const reports = await Promise.all(observations);
+               console.log("RH connection observations", JSON.stringify({ machineCalls: reports[0], newClients: reports[1], machineBindings: reports[2], describeCalls: reports[3] }));
               for (const stream of streams) if (stream.status === "rejected") throw stream.reason;
               for (const { successes, failures } of reports) {
                 assert.ok(successes > 1, "probe must answer repeatedly during activation");
@@ -6513,11 +6588,12 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             watcher?.close();
             desktopWatch?.close();
             heldRequests?.close();
-            if (releaseRequests) {
+             if (releaseRequests) {
               deviceTokenGate = undefined;
               authorityGates.delete(DENY);
-              releaseRequests();
-            }
+               releaseRequests();
+             }
+             if (renewalGate) { connectGates.delete(ON); renewalGate.release(); }
             await Promise.all(observations);
             await machineProbe?.stop();
             await call("stop", { name }).catch(() => {});

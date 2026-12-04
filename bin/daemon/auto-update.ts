@@ -47,6 +47,7 @@ function settledAttempt(before: Attempt, recorded: Attempt, ended: { code: numbe
 }
 interface UpdateHost {
   version: string;
+  node?: string;
   eligible(): boolean | "pending";
   prepare(): Promise<void>;
   workflowWait?(): Promise<string | undefined>;
@@ -211,7 +212,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         observeWrite(observe, home, () => ftruncateSync(outputFd, 0));
         // A daemon loaded from a retained generation starts the updater at the installed entry: the
         // generation's own bootstrap is not an installation, and its updater refuses to stage from it.
-        child = spawn(process.execPath, [logicalExecutionEntry() ?? fileURLToPath(new URL("../cotal.js", import.meta.url)), "update", "--self"], { env: { ...process.env, COTAL_NO_UPDATE_CHECK: "1", COTAL_AUTO_UPDATE: "1" }, stdio: ["ignore", outputFd, outputFd], detached: true, windowsHide: true });
+        child = spawn(host.node ?? process.execPath, [logicalExecutionEntry() ?? fileURLToPath(new URL("../cotal.js", import.meta.url)), "update", "--self"], { env: { ...process.env, COTAL_NO_UPDATE_CHECK: "1", COTAL_AUTO_UPDATE: "1" }, stdio: ["ignore", outputFd, outputFd], detached: true, windowsHide: true });
         closeSync(outputFd);
         const readOutput = () => { try { return readFileSync(logPath, "utf8").slice(-4000); } catch { return "update log unavailable"; } };
         child.once("error", error => resolve({ code: null, output: error.message }));

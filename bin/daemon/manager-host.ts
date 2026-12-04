@@ -8,6 +8,12 @@ export type ManagerLocation = { file: string; identity: string; socket: string; 
 export type ManagerLaunch = { node: string; args: string[]; root: string; env: NodeJS.ProcessEnv };
 export type ManagerPeer = { pid: number; birth?: string };
 
+export interface DaemonWorkerHost {
+  launch(unit: string, ownerUnit: string, launch: ManagerLaunch): Promise<void>;
+  verify(unit: string, identity: { pid: number; birth: string; invocation: string }): Promise<void>;
+  stop(unit: string): Promise<void>;
+}
+
 /** Native ownership and local transport for one independently hosted Manager. */
 export interface ManagerHost {
   location(home: string, space: string, paths: DaemonPaths, ticket?: ManagerTicket): ManagerLocation;

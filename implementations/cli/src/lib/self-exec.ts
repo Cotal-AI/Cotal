@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
-import { cmdSpawnSpec, codeSpan, isWorkspaceTargetError, logicalExecutionEntry, resolveOnPath, windowsShellWord } from "@cotal-ai/workspace";
+import { cmdSpawnSpec, codeSpan, executionIdentity, isWorkspaceTargetError, logicalExecutionEntry, resolveOnPath, windowsShellWord } from "@cotal-ai/workspace";
 import { cliPackageRoot, entryScript, seedWriterKind } from "../seed/paths.js";
 import { shellWord } from "./endpoint-errors.js";
 import { workingFolderRemoved } from "./paths.js";
@@ -113,7 +113,7 @@ export function connectorArgv(): string[] {
  *  still wins. */
 export function daemonArgv(): string[] {
   const [node, ...self] = persistentArgv(false);
-  return [node!, ...DAEMON_NODE_FLAGS, ...self];
+  return [executionIdentity()?.daemonRuntimeNode ?? node!, ...DAEMON_NODE_FLAGS, ...self];
 }
 
 /** True when launched via `npx` — the package is unpacked under `~/.npm/_npx/<hash>/…`. */

@@ -50,6 +50,11 @@ export async function watchUpdateConnections(paths: DaemonPaths) {
 
   return {
     async checkA() { await receive("0.151.2", watchId, true, 5000); },
+    checkWorkerRestart() {
+      assert.equal(closed, false, "worker death ended the authenticated status watch");
+      assert.deepEqual(errors, []);
+      assert.ok(frames.some(frame => frame.ok && "event" in frame && frame.event === "status" && frame.result.generation?.waiting.includes("worker exited")), "worker death did not publish the unavailable state on the original watch");
+    },
     async checkB() {
       await receive("0.151.3", watchId, true, 1000);
       const current = statSync(paths.socket);

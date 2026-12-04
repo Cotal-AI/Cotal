@@ -24,7 +24,7 @@ import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, as
 import { claimSocketPath, generationOf, holdLifetime, processBirth, type DaemonPeerLifetime, type HeldLifetime } from "./lifetime.js";
 import { encode, parseRequest, type DaemonResponse, type DaemonStatus } from "./protocol.js";
 import type { LoginCoordinator } from "./login.js";
-import { createServiceConnections } from "./service.js";
+import { createServiceConnections, type ServiceConnections } from "./service.js";
 import { homeCotalDir } from "@cotal-ai/workspace";
 import { idpTimeoutMs, withIdpSessionDir } from "@cotal-ai/auth";
 import { createDiskFullState } from "./disk-state.js";
@@ -71,6 +71,7 @@ export interface RunningDaemon {
   abortGenerationRestart(): Promise<void>;
   close(retainManagers?: boolean): Promise<void>;
   readonly stopped: Promise<void>;
+  readonly workerReady?: Promise<void>;
 }
 
 export interface ServeOptions {
@@ -94,7 +95,13 @@ export interface ServeOptions {
   /** Native startup admission, checked under the lifetime lock before publishing an endpoint. */
   readonly admit?: () => void;
   readonly independentManagerUnits?: boolean;
+  readonly worker?: (opts: ServeOptions, home: string, services: ServiceConnections, notify: () => void) => Promise<DaemonRequestWorker>;
 }
+
+export type DaemonRequestWorker = Pick<Awaited<ReturnType<typeof createDaemonWorker>>,
+  "status" | "snapshotStatus" | "handle" | "cancelLogin" | "holdServiceAdmission" |
+  "generationSeats" | "prepareHostedHandoff" | "abortHostedHandoff" | "generationPending" |
+  "prepareGenerationRestart" | "abortGenerationRestart" | "start" | "close" | "settled">;
 
 /** A published endpoint: closing it stops new connections and removes only what it published. */
 interface Endpoint {
@@ -166,7 +173,9 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   let notifyStatusWatchers = (): void => {};
   let restoreLifetime: (() => boolean) | undefined;
   const services = createServiceConnections(machineHome, observeDiskFull);
-  const worker = await createDaemonWorker(DAEMON_OWNER_PROTOCOLS, { opts, machineHome, services, diskFull, counters, notifyStatusWatchers: () => notifyStatusWatchers() });
+  const notify = () => notifyStatusWatchers();
+  const worker = opts.worker ? await opts.worker(opts, machineHome, services, notify)
+    : await createDaemonWorker(DAEMON_OWNER_PROTOCOLS, { opts, machineHome, services, diskFull, counters, notifyStatusWatchers: notify });
   const { status, snapshotStatus } = worker;
   const statusWatchKey = (s: DaemonStatus): string => {
     const normAccount = (a: DaemonStatus["account"]) => a ? {
@@ -345,7 +354,10 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         return;
       }
       worker.handle(req, { write, replyTask, restartOwner,
-        loginStarted: attempt => { owned.add(attempt); },
+        loginStarted: attempt => {
+          if (sock.destroyed) void worker.cancelLogin(attempt).catch(() => {});
+          else owned.add(attempt);
+        },
         loginFinished: attempt => { owned.delete(attempt); },
       });
     };
@@ -460,7 +472,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       await worker.close(() => !explicitShutdown);
       // Every service connection, its endpoint and its renewal source close before the socket does.
       await servicesClosed;
-      await worker.settled();
+      await worker.settled().catch(error => { if (!opts.worker) throw error; });
       if (opts.independentManagerUnits && explicitShutdown) await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, opts.sessionDir);
       for (const s of sockets) s.destroy();
       await endpoint.close();
@@ -474,6 +486,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   };
 
   return { paths, counters, dirOutcome, status, close, stopped, observeDiskFull,
+    ...(opts.worker ? { workerReady: worker.settled() } : {}),
     generationSeats: worker.generationSeats,
     prepareHostedHandoff: worker.prepareHostedHandoff,
     abortHostedHandoff: worker.abortHostedHandoff,

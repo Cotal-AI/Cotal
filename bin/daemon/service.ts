@@ -151,6 +151,7 @@ export interface ServiceConnections {
   connect(space: string): Promise<ServiceConnectionResult>;
   disconnect(space: string): Promise<ServiceConnectionResult>;
   status(space: string): ServiceConnectionResult;
+  snapshot?(): readonly ServiceConnectionResult[];
   /** Connect every space with a recorded intent. Resolves with the spaces that reached `connected`. */
   resume(): Promise<readonly string[]>;
   /** Cancel retries and close every connection, source and endpoint. Used at daemon shutdown. */
@@ -472,6 +473,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
       });
     },
     status: (space) => result(space),
+    snapshot: () => [...live.keys()].map(result),
     async resume() {
       let entries: string[];
       try { entries = readdirSync(join(home, "daemon")); } catch { return []; }

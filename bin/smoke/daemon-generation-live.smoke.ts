@@ -170,7 +170,7 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
 } else {
   const serviceConnectionFlags = ["--retain-hosted-repro", "--retained-service-connection", "--real-manager-units"];
   const cases = args.includes("--service-connection-repros")
-    ? [[...serviceConnectionFlags, "--retained-self-update"], [...serviceConnectionFlags, "--retained-auto-update"]]
+    ? [[...serviceConnectionFlags, "--retained-self-update"], [...serviceConnectionFlags, "--retained-auto-update"], [...serviceConnectionFlags, "--retained-worker-death"], [...serviceConnectionFlags, "--retained-service-renewal"]]
     : args.includes("--manual-admission-repros")
     ? [["--update-repro", "--manual-admission-race-repro"], ["--update-repro", "--manual-admission-empty-repro"],
        ["--update-repro", "--manual-admission-empty-repro", "--round-three-rollback-private"],

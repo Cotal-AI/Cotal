@@ -23,6 +23,7 @@ import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { runDaemonLogout } from "./logout-computer.js";
 import { agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
+import type { ManagerControl } from "./manager-unit.js";
 
 type ManagerResult = DaemonStatus | HostedManager | ServiceConnectionResult | { argv: string[] };
 export function managerResultError(op: string, error: unknown, log: (message: string) => void) {
@@ -295,25 +296,28 @@ function workerRequests(deps: WorkerRequestDependencies) {
   };
 }
 
-export async function createDaemonWorker(ownerProtocols: readonly number[], { opts, machineHome, services, diskFull, counters, notifyStatusWatchers }: {
+export async function createDaemonWorker(ownerProtocols: readonly number[], { opts, machineHome, services, diskFull, counters, notifyStatusWatchers, control, deferWithdrawals }: {
   opts: ServeOptions;
   machineHome: string;
   services: ServiceConnections;
   diskFull: ReturnType<typeof createDiskFullState>;
   counters: ServerCounters;
   notifyStatusWatchers: () => void;
+  control?: ManagerControl;
+  deferWithdrawals?: boolean;
 }) {
   negotiateDaemonWorkerProtocol(ownerProtocols, DAEMON_WORKER_PROTOCOLS);
   const log = opts.log ?? (() => {});
   const { paths } = opts;
   const records = join(machineHome, "daemon");
-  const remoteWithdrawals = opts.independentManagerUnits ? await resumeIndependentWithdrawals(paths, machineHome, log) : [];
+  const withdrawals = () => opts.independentManagerUnits ? resumeIndependentWithdrawals(paths, machineHome, log) : Promise.resolve([]);
+  const remoteWithdrawals = deferWithdrawals ? undefined : await withdrawals();
   const observeDiskFull = diskFull.observe;
   const observeRequest = (error: unknown, space?: string) => {
     if (isDiskFull(error)) observeDiskFull(error, writeDirectory(error, space === undefined ? records : join(records, spaceSegment(space))));
   };
   const login = opts.login ?? createLoginCoordinator({ sessionDir: machineHome });
-  const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined);
+  const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined, control);
   const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull);
   const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
   const startedAt = new Date();
@@ -338,11 +342,12 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
   let attached: Promise<void>;
   let resumed: Promise<void>;
   function start(isClosed: () => boolean, resumeServices: () => Promise<void>): void {
-    attached = managers.attachUnits();
+    attached ??= managers.attachUnits();
     resumed = attached.then(() => account.start()).then(() => reconciler.serial(async () => {
       if (isClosed()) return;
       await Promise.all([
-        managers.resume(remoteWithdrawals).catch(() => { log("daemon: hosted Manager records could not be resumed; inspect daemon status and the hosting records"); }),
+        (remoteWithdrawals ? managers.resume(remoteWithdrawals) : withdrawals().then(groups => managers.resume(groups)))
+          .catch(() => { log("daemon: hosted Manager records could not be resumed; inspect daemon status and the hosting records"); }),
         resumeServices(),
       ]);
       if (process.platform === "win32" && opts.independentManagerUnits && managers.all().every(manager => !manager.hostingIntent || manager.state === "answering"))
@@ -361,6 +366,19 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
 
   return {
     start, close, settled: () => resumed, status, snapshotStatus,
+    async preflight() {
+      attached ??= managers.attachUnits();
+      await attached;
+      if (!await managers.prepareHandoff()) throw new Error("Could not adopt the hosted Managers");
+      return snapshotStatus(true);
+    },
+    async quiesce() {
+      await resumed;
+      await account.pause();
+      if (!await managers.prepareHandoff()) throw new Error("Could not fence the hosted Managers");
+    },
+    resume() { managers.abortHandoff(); account.resume(); },
+    releaseHandoff: managers.abortHandoff,
     handle: workerRequests({ opts, machineHome, services, diskFull, counters, notifyStatusWatchers, login, managers,
       reconciler, account, status, snapshotStatus, observeRequest, resumed: () => resumed }),
     cancelLogin: login.cancel,
