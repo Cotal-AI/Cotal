@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, cpSync, readFileSync, readdirSync, realpathSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -68,6 +69,17 @@ function checkBundledNpm() {
   assert.equal(spawnSync(node, [npmEntry, '--version'], options).stdout.trim(), npmVersion);
   rmSync(join(home, '.npmrc'));
   console.log('PASS relocated npm preserves PATH priority, missing-npm refusal and user npm configuration');
+}
+
+async function localBrokerPort() {
+  const listener = createServer();
+  await new Promise((ready, reject) => {
+    listener.once('error', reject);
+    listener.listen(0, '127.0.0.1', ready);
+  });
+  const { port } = listener.address();
+  await new Promise((closed, reject) => listener.close(error => error ? reject(error) : closed()));
+  return port;
 }
 
 try {
@@ -155,7 +167,8 @@ try {
   const noBrokerBin = join(scratch, 'empty-bin'); mkdirSync(noBrokerBin, { mode: 0o700 });
   const projDir = join(scratch, 'local-proj'); mkdirSync(projDir, { mode: 0o700 });
   const manifestYaml = join(projDir, 'cotal.yaml');
-  writeFileSync(manifestYaml, 'apiVersion: cotal/v1\nkind: Mesh\nspace: localcheck\nchannels:\n  main: {}\n', { mode: 0o600 });
+  const port = await localBrokerPort();
+  writeFileSync(manifestYaml, `apiVersion: cotal/v1\nkind: Mesh\nspace: localcheck\nbroker:\n  servers: nats://127.0.0.1:${port}\n  auth: false\nchannels:\n  main: {}\n`, { mode: 0o600 });
   const noBrokerEnv = { ...env, PATH: noBrokerBin };
   // Admit setup's preflight without installing or launching a harness.
   const setupProject = join(scratch, 'setup-proj'); mkdirSync(setupProject, { mode: 0o700 });
@@ -163,20 +176,25 @@ try {
   const core = pathToFileURL(join(relocated, 'node_modules/@cotal-ai/core/dist/index.js')).href;
   writeFileSync(setupConnector, `import { registry } from ${JSON.stringify(core)};
 registry.register({ kind: 'connector', name: 'setup-smoke', requires: [], buildLaunch() { throw new Error('unexpected harness launch'); } });\n`);
-  const localUp = run(['up', '-f', manifestYaml], undefined, noBrokerEnv);
-  const programUp = spawnSync(node, [join(relocated, 'dist/cotal-program.js'), 'up', '-f', manifestYaml],
-    { cwd: scratch, env: noBrokerEnv, encoding: 'utf8', timeout: 30000 });
-  const localSetup = spawnSync(node, ['--import', pathToFileURL(setupConnector).href, cli,
-    'setup', '--destination', 'local', '--harness', 'setup-smoke', '--project', setupProject, '--space', 'localcheck', '--yes', '--start', '--detach', '--json',
-  ], { cwd: scratch, env: noBrokerEnv, encoding: 'utf8', timeout: 30000 });
-  for (const result of [localUp, programUp, localSetup]) {
+  const checkMissingBroker = (args, cwd) => {
+    const result = spawnSync(node, args, { cwd, env: noBrokerEnv, encoding: 'utf8', timeout: 30000 });
     const output = result.stdout + result.stderr;
+    if (result.status === 0) {
+      const stopped = spawnSync(node, [cli, 'down', '--yes'], { cwd, env: noBrokerEnv, encoding: 'utf8', timeout: 30000 });
+      assert.equal(stopped.status, 0, stopped.stdout + stopped.stderr);
+    }
     assert.equal(result.status, 2, output);
     assert.match(output, /DEPENDENCY_UNAVAILABLE/);
     assert.match(output, /Cotal Desktop does not include a local broker/);
     assert.match(output, /install nats-server \d+\.\d+ or newer .* and put it on PATH/);
     assert.doesNotMatch(output, /\b(?:Node|npm|npx)\b/);
-  }
+    return result;
+  };
+  checkMissingBroker([cli, 'up', '-f', manifestYaml], scratch);
+  checkMissingBroker([join(relocated, 'dist/cotal-program.js'), 'up', '-f', manifestYaml], scratch);
+  const localSetup = checkMissingBroker(['--import', pathToFileURL(setupConnector).href, cli,
+    'setup', '--destination', 'local', '--harness', 'setup-smoke', '--project', setupProject, '--space', 'localcheck', '--yes', '--start', '--detach', '--json',
+  ], setupProject);
   const setupReceipt = JSON.parse(localSetup.stdout);
   assert.equal(setupReceipt.target.space, 'localcheck');
   assert.equal(existsSync(join(setupProject, '.cotal')), false);
