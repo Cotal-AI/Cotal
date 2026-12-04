@@ -73,8 +73,9 @@ sleep before touching the process if it cannot establish the expiry or there are
 minutes available. On a local user-auth mesh, the auth service reads the expiry from its existing
 lifecycle registry. On restart, the Manager restores sleeping seats without launching them. If a
 wake was interrupted while the record still shows that no launch was attempted, the Manager puts
-the seat back to sleep. It keeps the name reserved and starts no keeper while a wake process may
-still exist.
+the seat back to sleep. If the runtime reports that it could not start a child, the seat can be
+woken again or stopped. The Manager keeps the name reserved and starts no keeper while a wake
+process may still exist.
 
 
 ### Signer custody

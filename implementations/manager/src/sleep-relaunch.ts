@@ -499,7 +499,9 @@ async function spawnWokenProcess(
       spawnDispatched = true;
     });
   } catch (error) {
-    if (!spawnDispatched || error instanceof SpawnRefused) return { ok: false, error: rejectionText(error) };
+    if (!spawnDispatched || error instanceof SpawnRefused) {
+      return { ok: false, error: `${wakeEntry.name}'s wake did not start: ${rejectionText(error)}` };
+    }
     return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${wakeEntry.name}'s wake process did not start: ${rejectionText(error)}` };
   }
   const idObj = record.agent.identity;

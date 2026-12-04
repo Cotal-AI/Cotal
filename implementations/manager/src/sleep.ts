@@ -151,11 +151,8 @@ export class ManagerSleep {
       }
       const entry: AsleepSeatEntry = { name, record: record as AsleepSeatRecord };
       this.asleep.set(name, entry);
-      // Wake and stop must join the keeper restore for the entry they can now see.
-      await this.serializeSeat(name, async () => {
-        if (entry.record.state === "waking" && !this.restoreInterruptedWake(entry)) return;
-        await this.restoreBootKeeper(entry);
-      });
+      if (entry.record.state === "waking" && !this.restoreInterruptedWake(entry)) continue;
+      await this.restoreBootKeeper(entry);
     }
   }
 

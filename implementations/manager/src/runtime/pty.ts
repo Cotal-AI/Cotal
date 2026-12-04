@@ -16,6 +16,19 @@ import { preparePtyLaunch } from "./windows-launch.js";
 import { WindowsSeatStop } from "./windows-stop.js";
 import { spawnHeadless } from "./headless.js";
 
+function spawnTerminal(command: string, args: string[] | string, options: pty.IPtyForkOptions): pty.IPty {
+  try {
+    return pty.spawn(command, args, options);
+  } catch (error) {
+    // On Linux the pinned node-pty emits this exact error only when forkpty returns -1.
+    // The same spawn call can also throw after forking, so other errors are ambiguous.
+    if (process.platform === "linux" && error instanceof Error && error.message === "forkpty(3) failed.") {
+      throw new SpawnRefused(error.message);
+    }
+    throw error;
+  }
+}
+
 /**
  * In-process node-pty ownership. The worker is the child's parent, so killing
  * the worker kills the seat. `createRuntime("pty")` spawns here on every
@@ -45,7 +58,7 @@ export class LegacyPtyRuntime implements Runtime {
     } catch (err) {
       throw new SpawnRefused((err as Error).message);
     }
-    const proc = pty.spawn(command, args, {
+    const proc = spawnTerminal(command, args, {
       name: "xterm-256color",
       cols: DEFAULT_COLS,
       rows: DEFAULT_ROWS,
