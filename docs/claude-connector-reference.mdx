@@ -541,6 +541,9 @@ delivers, the other only wakes:
   This errs toward **at-least-once**: if a reply lands but its confirmation does not, the batch is
   surfaced again and flagged as a possible repeat. A duplicate injection is noise; a buried DM stops
   the peer answering at all.
+  A main-agent `PreToolUse` can also carry a pending once task as `additionalContext` in a classic
+  hook session. Only one frame can claim the task, and only the relay's handoff receipt confirms it.
+  These tool hooks leave peer messages and ordinary run turns for their usual delivery paths.
 - **Channel nudge (wake).** An arriving message fires a `notifications/claude/channel`
   event that wakes an *idle* session into a turn, so the drain runs *now* instead of at
   the next prompt. The nudge never acks anything. A nudge that the host rejects is retried with a

@@ -497,19 +497,17 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     return peek.text;
   };
 
-  /** One injectable frame. A once task takes the hook budget first; the card and briefing that still
-   *  fit come next, then peer messages in what is left. The task is claimed once the text is fixed,
-   *  with nothing awaited between the claim and the reply. A task that does not fit, whose claim
-   *  fails, or whose frame a terminal overtook since `begun` leaves the frame without it, claimed by
-   *  nothing. Taking the role requests the messages carry is the one await, and it comes before the
-   *  claim, so a terminal during it is one that overtook the frame. */
+  /** A once task takes the hook budget first. Session and prompt hooks can also carry other context;
+   *  tool hooks carry only the once task. Claim after the text is fixed and only if a terminal has
+   *  not overtaken the frame. Nothing awaits between the claim and the reply. */
   const injectFrame = async (agent: MeshAgent, ev: HookEvent, event: string, extras: (string | undefined)[], begun: number): Promise<Record<string, unknown>> => {
     const peek = agent.peekPendingTurns();
+    const onceOnly = event === "PreToolUse";
     if (peek?.once && peek.text.length <= HOOK_CONTEXT_CHARS) {
       const join = (parts: (string | undefined)[]): string => parts.filter(Boolean).join("\n\n");
       const kept: string[] = [];
       for (const x of extras) if (x && join([...kept, x, peek.text]).length <= HOOK_CONTEXT_CHARS) kept.push(x);
-      const messages = await surfaceAutomatic(agent, ev, join([...kept, peek.text]).length + 2);
+      const messages = onceOnly ? undefined : await surfaceAutomatic(agent, ev, join([...kept, peek.text]).length + 2);
       const text = join([...kept, messages, peek.text]);
       if (terminals === begun && text.length <= HOOK_CONTEXT_CHARS && agent.claimTurns(peek.goalIds)) {
         const rec = inFlight.get(ev);
@@ -520,6 +518,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
       }
       return withContextFor(agent, ev, event, join([...kept, messages]) || undefined);
     }
+    if (onceOnly) return {};
     // surfaceAutomatic first: it creates this frame's inFlight record, and surfaceTurns extends it.
     const reserved = extras.reduce((n, x) => n + (x?.length ?? 0) + 2, 0) + (peek && !peek.once ? peek.text.length + 2 : 0);
     const messages = await surfaceAutomatic(agent, ev, reserved);
@@ -611,21 +610,21 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           const card = cardOwed ? await orientation() : undefined;
           return await injectFrame(agent, ev, event, [card], begun);
         }
-        case "PreToolUse":
-          // A channel-started turn can reach its first tool without UserPromptSubmit. The
-          // main agent's tool is evidence of work; a successful nudge alone is not. Do not
-          // let a subagent open the main turn or a later tool clear an unresolved prompt.
+        case "PreToolUse": {
+          const begun = terminals;
+          // A channel-started turn can reach its first tool without UserPromptSubmit. Only a
+          // main-agent tool can open that turn; later tools must not clear an unresolved prompt.
           if (!turnOpen && ev.agent_id === undefined) {
             turnOpen = true;
             watchTurn(agent, ev.transcript_path);
             promptOpen = false;
             await safeStatus(agent, "working");
           }
-          // Remember what Claude is about to do; if it needs permission, the Notification
-          // below names it without publishing its input. Auto-approved tools overwrite it.
+          // Keep the tool name for a permission Notification without exposing its input.
           pendingTool = typeof ev.tool_name === "string" && ev.tool_name ? ev.tool_name : undefined;
           flushEvents(ev.transcript_path); // near-live: each tool boundary ships the turn so far
-          return {};
+          return ev.agent_id === undefined && deps.delivery !== false ? await injectFrame(agent, ev, event, [], begun) : {};
+        }
         case "PostToolBatch":
           // Every tool in the batch resolved, so a prompt raised during it was answered and the turn
           // went on. Left `waiting`, its Stop would be `waiting → idle`, which is no turn boundary:
