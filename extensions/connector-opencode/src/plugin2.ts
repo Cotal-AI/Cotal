@@ -56,7 +56,7 @@ import { readSettledModels } from "./settled-models.js";
 import { resolveManagedSession } from "./session-continuation.js";
 import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
-import { opencode2Launch, resolveOpencode2Root } from "./opencode2-launch.js";
+import { clearOpencode2Launch, opencode2Launch, resolveOpencode2Root } from "./opencode2-launch.js";
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -120,6 +120,7 @@ const PLUGIN_RELOAD_GRACE_MS = 5_000;
 function exitUnlessOpenCodeSetsUp(message: string): void {
   guard.__cotalOpencodeReload = setTimeout(() => {
     log(message);
+    clearOpencode2Launch();
     process.exit(1);
   }, PLUGIN_RELOAD_GRACE_MS).unref();
 }
@@ -206,7 +207,8 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
 
   const selectedModel = process.env.COTAL_MODEL?.trim();
   const modelReady = (async () => {
-    if (!selectedModel) return;
+    // The existing root passed preflight. OpenCode can expose a partial catalog during reload.
+    if (!selectedModel || reattaching) return;
     await verifyServerModel2(serverUrl, serverAuth, selectedModel, modelListBudget());
   })();
 
@@ -741,7 +743,10 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   const teardown = () => stopping ??= stopSession();
 
   function shutdown(code: number): void {
-    if (!controller.signal.aborted) void teardown().finally(() => process.exit(code));
+    if (!controller.signal.aborted) void teardown().finally(() => {
+      clearOpencode2Launch();
+      process.exit(code);
+    });
   }
 
   async function stopSession(): Promise<void> {

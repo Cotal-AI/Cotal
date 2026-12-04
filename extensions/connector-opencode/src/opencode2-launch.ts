@@ -9,7 +9,13 @@ import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
 
 interface RootSession { id?: string | undefined; directory?: string | undefined }
 type Launch = ReturnType<typeof readLaunch> & { root?: Promise<RootSession>; bootSent?: true };
-let retained: { key: string; launch: Launch } | undefined;
+// An edited local plugin gets a new module instance in the same server process.
+const custodyKey = Symbol.for("cotal.opencode2.launch");
+const custody = globalThis as { [custodyKey]?: { key: string; launch: Launch } };
+
+export function clearOpencode2Launch(): void {
+  delete custody[custodyKey];
+}
 
 function readLaunch() {
   const config = configFromEnv();
@@ -33,9 +39,11 @@ export function opencode2Launch(serverUrl: string): Launch {
   if (!uid || !/^(?:opencode\s+)?v?2\.4\.3$/i.test(process.env.COTAL_OPENCODE_VERSION?.trim() ?? "")) return readLaunch();
   const key = JSON.stringify([serverUrl, uid, process.env.COTAL_SPACE, process.env.COTAL_NAME,
     process.env.COTAL_ID, process.env.COTAL_AGENT_FILE]);
+  const retained = custody[custodyKey];
   if (retained?.key === key && !process.env[LAUNCH_MATERIAL_ENV]) return retained.launch;
   const launch = readLaunch();
-  retained = { key, launch };
+  Object.defineProperty(custody, custodyKey, { value: { key, launch }, configurable: true });
+  if (!retained) process.once("exit", clearOpencode2Launch);
   return launch;
 }
 

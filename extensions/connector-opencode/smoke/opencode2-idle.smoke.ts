@@ -125,7 +125,7 @@ async function main(): Promise<void> {
     // Launch artifacts follow tmpdir(), so pin that before the connector creates any.
     process.env.TMPDIR = root;
     const launch = opencodeConnector.buildLaunch({ name: "idle_seat", id: "idle_seat", space, servers, workspaceRoot: root,
-      events: false, lifecycleUid: mintLifecycleUid() });
+      events: false, model: "smoke/echo", lifecycleUid: mintLifecycleUid() });
     artifacts = launch.artifacts ?? [];
     const childEnv = { ...launch.env, ...env };
     const pluginEntry = prepareReload(childEnv, root);
@@ -168,12 +168,19 @@ async function main(): Promise<void> {
     assert.ok(!evicted && row() && alive, "idle expiry must leave the seat available on the mesh");
     await dm("IDLE_PROBE_AFTER");
 
-    appendFileSync(pluginEntry, '\nconsole.error("[idle-smoke] plugin revision loaded");\n');
+    appendFileSync(pluginEntry, `
+console.error("[idle-smoke] plugin revision loaded");
+process.once("exit", () => {
+  const cleared = !Object.hasOwn(globalThis, Symbol.for("cotal.opencode2.launch"));
+  console.error("[idle-smoke] launch custody cleared=" + cleared);
+});
+`);
     await until(() => (output.match(/\[cotal-session\]/g)?.length ?? 0) >= 2, "OpenCode reloaded the edited plugin");
     assert.match(output, /\[idle-smoke\] plugin revision loaded/);
     const timing = output.match(/\[idle-smoke\] reload setup complete: gap_ms=\d+ total_ms=\d+/);
     assert.ok(timing, "reload setup timing was recorded");
     console.log(timing[0]);
+    assert.doesNotMatch(output, /COTAL_CONTROL_SOCKET is set but no control key could be resolved/, "the edited module must reuse launch custody without fallback");
     assert.deepEqual([...output.matchAll(/\[cotal-session\] (\S+)/g)].map((match) => match[1]), [session, session]);
     await until(row, "reloaded plugin rejoined the mesh");
     // Let the original grace expire: setup must have cancelled the exit timer.
@@ -186,6 +193,7 @@ async function main(): Promise<void> {
     await until(() => child.exitCode !== null && !row(), "explicit location disposal exits the seat and removes presence");
     assert.equal(child.exitCode, 1);
     assert.match(output, /OpenCode unloaded the Cotal plugin without a replacement; the seat is exiting/);
+    assert.match(output, /\[idle-smoke\] launch custody cleared=true/);
     console.log(`explicit location disposal: roster=absent launcher pid=${child.pid} exit=${child.exitCode}`);
   } catch (error) {
     console.error(output.slice(-20000));
