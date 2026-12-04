@@ -1,5 +1,28 @@
 # cotal-ai
 
+## 0.195.0
+
+### Minor Changes
+
+- 2d95004: Windows background service updates can keep hosted Managers and their agents running. Managers started by the new service run in separate scheduled tasks and keep their mesh leases across service replacement or recovery. A first update from an older Windows service still waits for its agents to finish.
+
+### Patch Changes
+
+- 971ce04: Desktop updates now finish on slow connections, and interrupted downloads can be retried in the app. Cotal offers to restart only after the download has been verified.
+- Updated dependencies [2b058ea]
+- Updated dependencies [2d95004]
+  - @cotal-ai/auth@0.195.0
+  - @cotal-ai/workspace@0.195.0
+  - @cotal-ai/connector-core@0.195.0
+  - @cotal-ai/cli@0.195.0
+  - @cotal-ai/manager@0.195.0
+  - @cotal-ai/delivery@0.195.0
+  - @cotal-ai/runtime@0.195.0
+  - @cotal-ai/registry@0.195.0
+  - @cotal-ai/core@0.195.0
+  - @cotal-ai/owner-session@0.195.0
+  - @cotal-ai/seat@0.195.0
+
 ## 0.194.0
 
 ### Minor Changes

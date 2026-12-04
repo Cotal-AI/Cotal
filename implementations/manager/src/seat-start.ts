@@ -967,7 +967,7 @@ export class SeatStart {
         if (this.delegatedLaunched.has(lifecycleUid))
           throw new Error(`lifecycle ${lifecycleUid} was already handed to runtime "${runtime.kind}"; a lifecycle is handed off at most once`);
         this.delegatedLaunched.add(lifecycleUid);
-        const holder = retainConnectorSeat(this.managerInstanceId, name);
+        const holder = await retainConnectorSeat(this.managerInstanceId, name);
         handle = runtime.spawnDelegated(
           { agent, persona: readFileSync(configPath, "utf8"), managerInstanceId: this.managerInstanceId, role, model, variant, prompt, launchOptions: launchOptions as Record<string, string> | undefined, events, eventPayloads },
           handoff,

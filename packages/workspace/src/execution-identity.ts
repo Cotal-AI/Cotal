@@ -7,6 +7,8 @@ export interface ExecutionIdentity {
   readonly loadedEntry: string;
   readonly launchEntry?: string;
   readonly hostedManagerHome?: string;
+  readonly daemonRuntimeHome?: string;
+  readonly daemonRuntimeNode?: string;
 }
 
 function privateWindowsHostedDirectories(dirs: readonly string[]): boolean {
@@ -19,10 +21,10 @@ function privateWindowsHostedDirectories(dirs: readonly string[]): boolean {
   });
 }
 
-function privateHostedRuntime(home: string, loaded: string): boolean {
-  const windows = process.platform === "win32";
-  if ((!windows && process.platform !== "linux" && process.platform !== "darwin") || !isAbsolute(home) || realpathSync.native(home) !== home) return false;
-  const store = join(home, "daemon", windows ? "mr" : "app-manager-runtimes");
+function privateRuntime(home: string, loaded: string, storeName: string): boolean {
+  const windows = process.platform === "win32" && storeName === "app-manager-runtimes";
+  if ((!windows && process.platform !== "linux" && !(process.platform === "darwin" && storeName === "app-manager-runtimes")) || !isAbsolute(home) || realpathSync.native(home) !== home) return false;
+  const store = join(home, "daemon", windows ? "mr" : storeName);
   const [hash, name, extra] = relative(store, loaded).split(sep);
   if (!hash || !(windows ? /^[a-f0-9]{24}$/ : /^[a-f0-9]{64}$/).test(hash) || name !== "runtime" || extra !== undefined) return false;
   const directories = [home, join(home, "daemon"), store, join(store, hash)];
@@ -43,7 +45,8 @@ export function executionIdentity(): ExecutionIdentity | undefined {
     if (typeof entry !== "string" || !isAbsolute(entry) || resolve(entry) !== entry || entry !== join(dirname(dirname(entry)), "dist", "cotal.js")) throw new Error("invalid execution entry identity");
   }
   const logical = dirname(dirname(record.logicalEntry)), loaded = dirname(dirname(record.loadedEntry));
-  const hosted = typeof record.hostedManagerHome === "string" && privateHostedRuntime(record.hostedManagerHome, loaded);
+  const hosted = (typeof record.hostedManagerHome === "string" && privateRuntime(record.hostedManagerHome, loaded, "app-manager-runtimes"))
+    || (typeof record.daemonRuntimeHome === "string" && privateRuntime(record.daemonRuntimeHome, loaded, "daemon-runtimes"));
   for (const entry of [record.logicalEntry, record.loadedEntry]) {
     if (hosted && entry === record.logicalEntry && entry !== record.loadedEntry) continue;
     if (realpathSync.native(entry) !== entry) throw new Error("invalid execution entry identity");

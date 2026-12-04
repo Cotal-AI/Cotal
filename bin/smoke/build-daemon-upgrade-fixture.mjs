@@ -196,6 +196,13 @@ for (const version of versions) {
     await materialize(src, dst, closure);
   }
   run(process.execPath, [join(repo, 'node_modules/typescript/bin/tsc'), '-p', join(repo, 'bin/tsconfig.json'), '--outDir', join(build, 'dist')]);
+  if (version === '0.151.3' && process.env.COTAL_SMOKE_INCOMPATIBLE_WORKER === '1') {
+    const protocol = join(build, 'dist/daemon/worker-protocol.js');
+    const source = readFileSync(protocol, 'utf8');
+    const changed = source.replace('DAEMON_WORKER_PROTOCOLS = [1]', 'DAEMON_WORKER_PROTOCOLS = [2]');
+    if (source === changed) throw new Error('The incompatible worker fixture could not set protocol 2');
+    writeFileSync(protocol, changed);
+  }
   const pack = ['pack', '--ignore-scripts', '--offline', '--pack-destination', out];
   if (windows) run(process.execPath, [join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'), ...pack], build);
   else run('npm', pack, build);

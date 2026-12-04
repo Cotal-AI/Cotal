@@ -1,5 +1,16 @@
 # @cotal-ai/auth
 
+## 0.195.0
+
+### Patch Changes
+
+- 2b058ea: The auth service keeps sweeping expired chat sessions when it finds an unreadable or invalid session file. It logs the refused file and continues with the remaining sessions.
+  If the session directory itself is unreadable, the sweep reports the error and continues checking holder indexes and quotas.
+- Updated dependencies [2d95004]
+  - @cotal-ai/workspace@0.195.0
+  - @cotal-ai/core@0.195.0
+  - @cotal-ai/lang@0.195.0
+
 ## 0.194.0
 
 ### Patch Changes
