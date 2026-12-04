@@ -9,6 +9,7 @@
  *      and its retirement completes.
  *   B. a managed agent enrolled and prepared for retirement through the plane, by a manager whose
  *      registration the real gate holds, leaves no membership row of its uid.
+ *   C. the scheduled sweep retires an expired chat session behind refused row files.
  *
  * The evictor is the barrier's smoke override: the session never connects, so there is nothing to
  * evict, and eviction is not what this suite measures.
@@ -31,6 +32,7 @@ import { deriveOwnerToken, newActorToken, openAuthAuthorityPlane, remoteManagerC
 import { openAuthorityClient } from "../src/authority-client.js";
 import { chatHolderHash } from "../src/chat-session-authority.js";
 import { CHAT_PARENT_ACTOR } from "../src/chat-parent-pin.js";
+import { readChatSessionRow } from "../src/chat-session-row.js";
 import { grantActor } from "../src/ledger.js";
 import { openLifecycleRegistry } from "../src/lifecycle-registry.js";
 import { ensureRootCredential, ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
@@ -86,7 +88,7 @@ try {
   closers.push(() => membership.close());
   const members = await new Kvm(membership).open(membersBucket(space));
 
-  const plane = await openAuthAuthorityPlane({ server: SERVERS, space, dir, identityRoot: dir, dataAccount, log: (l) => lines.push(l), probeEvictor: okEvictor });
+  const plane = await openAuthAuthorityPlane({ server: SERVERS, space, dir, identityRoot: dir, dataAccount, log: (l) => lines.push(l), probeEvictor: okEvictor, chatSweepMs: 150 });
   closers.push(() => plane.close());
 
   // ---- A. a chat session ----
@@ -142,6 +144,21 @@ try {
   check("the managed agent's retirement is prepared", prepared.kind === "manager-managed-agent-prepare-retirement" && prepared.target.lifecycleUid === workerUid, prepared);
   const workerLeft = await listLifecycleMemberChannels(members, workerPrincipal, workerUid);
   check("no membership row of the prepared agent's uid is left, of the 3 it held", workerLeft.length === 0, workerLeft);
+
+  // ---- C. malformed files in the scheduled chat sweep ----
+  console.log("\nC. the scheduled chat sweep keeps going after refusing individual files:");
+  const rows = join(dir, "chat-sessions");
+  const stray = "stray.json";
+  const badVersion = `u_${"2".repeat(26)}.chat_${"a".repeat(26)}.json`;
+  writeFileSync(join(rows, stray), "{}", { mode: 0o600 });
+  writeFileSync(join(rows, badVersion), JSON.stringify({ ver: { toString: null } }), { mode: 0o600 });
+  const expiring = await plane.openChatSession({ owner: OWNER, holderHash: chatHolderHash(randomUUID()), read: READ, post: [], ttlSec: 2 });
+  const state = () => readChatSessionRow(dir, OWNER, expiring.actor)?.row.state;
+  for (let i = 0; i < 100 && state() !== "retired"; i++) await wait(100);
+  for (const name of [stray, badVersion]) {
+    check(`the sweep logs the refused file ${name}`, lines.some((line) => line.includes("chat sweep skipped") && line.includes(name)), lines);
+  }
+  check("the scheduled sweep retired the expired session behind both refused files", state() === "retired", state());
 } catch (e) {
   check(`the scenario ran without throwing: ${(e as Error).message}`, false, (e as Error).stack);
 } finally {

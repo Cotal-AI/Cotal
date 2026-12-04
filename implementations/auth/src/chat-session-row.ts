@@ -102,8 +102,15 @@ const PIN_FIELDS = ["actor", "lifecycleUid", "headRevision", "rowDigest"];
 const isRec = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const epochMs = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 
+/** A refusal specific to one entry, rather than a failure of the row space. */
+export class ChatSessionRowError extends EpEnvelopeError {
+  constructor(message: string) {
+    super("failed-precondition", message);
+  }
+}
+
 function refuse(path: string, why: string): never {
-  throw new EpEnvelopeError("failed-precondition", `${path}: chat-session row ${why} - a chat row outside the closed contract never authorizes`);
+  throw new ChatSessionRowError(`${path}: chat-session row ${why} - a chat row outside the closed contract never authorizes`);
 }
 
 export function assertChatActor(actor: unknown): string {
@@ -180,7 +187,7 @@ function assertSessionsDirectory(dir: string): string | undefined {
 /** Validate parsed JSON against the closed contract. The reader also binds the file name. */
 function parseChatSessionRecord(raw: unknown, path: string): ChatSessionRecord {
   if (!isRec(raw)) refuse(path, "is not an object");
-  if (raw.ver !== CHAT_ROW_VER) refuse(path, `has unknown version ${String(raw.ver)}`);
+  if (raw.ver !== CHAT_ROW_VER) refuse(path, `has unknown version (${typeof raw.ver === "number" ? raw.ver : typeof raw.ver})`);
   const keys = Object.keys(raw);
   try {
     assertDerivedOwnerToken(raw.owner as string);
@@ -213,7 +220,8 @@ function parseChatSessionRecord(raw: unknown, path: string): ChatSessionRecord {
   if (!epochMs(raw.admittedAt) || (raw.expiresAt as number) <= raw.admittedAt || (raw.expiresAt as number) - raw.admittedAt > CHAT_SESSION_MAX_TTL_MS)
     refuse(path, "admittedAt/expiresAt do not form a bounded session (<= 8 h)");
   try { parseChatParentPin(raw.parentPin, "parentPin"); } catch (e) { refuse(path, (e as Error).message); }
-  if (raw.state !== "pending" && raw.state !== "active" && raw.state !== "retired") refuse(path, `has unknown state ${String(raw.state)}`);
+  if (raw.state !== "pending" && raw.state !== "active" && raw.state !== "retired")
+    refuse(path, `has unknown state (${typeof raw.state === "string" ? raw.state : typeof raw.state})`);
   if (raw.state === "retired") {
     if (!epochMs(raw.retiredAt) || typeof raw.retireOutcome !== "string" || !RETIRE_OUTCOMES.has(raw.retireOutcome))
       refuse(path, "is retired without retiredAt and a recorded outcome");
@@ -229,20 +237,18 @@ function parseChatSessionRecord(raw: unknown, path: string): ChatSessionRecord {
 export function readChatSessionRow(dir: string, owner: string, actor: string): ChatSessionRecord | undefined {
   const path = chatRowPath(dir, owner, actor);
   if (!assertSessionsDirectory(dir)) return undefined;
-  let present: boolean;
+  let stat: Stats | undefined;
   try {
-    lstatSync(path);
-    present = true;
+    stat = lstatSync(path, { throwIfNoEntry: false });
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-    present = false;
+    refuse(path, `cannot be inspected (${e instanceof Error ? e.message : String(e)})`);
   }
-  if (!present) return undefined;
+  if (!stat) return undefined;
+  if (!stat.isFile()) refuse(path, "must be a regular non-symlink file");
   let raw: unknown;
   let fd: number | undefined;
   try {
-    if (lstatSync(path).isSymbolicLink()) throw new Error("must be a regular non-symlink file");
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     if (!fstatSync(fd).isFile()) throw new Error("must be a regular non-symlink file");
     raw = JSON.parse(readFileSync(fd, "utf8"));
   } catch (e) {
@@ -379,6 +385,6 @@ export function listChatSessionRowNames(dir: string, after: string, limit: numbe
 /** Parse a row filename back to its principal; anything else in the space refuses. */
 export function parseChatSessionRowFilename(name: string): { owner: string; actor: string } {
   const m = /^(u_[a-z2-7]{26})\.(chat_[a-z2-7]{26})\.json$/.exec(name);
-  if (!m) throw new EpEnvelopeError("failed-precondition", `${CHAT_SESSIONS_DIR}/${name} is not a chat-session row name`);
+  if (!m) throw new ChatSessionRowError(`${CHAT_SESSIONS_DIR}/${name} is not a chat-session row name`);
   return { owner: m[1], actor: m[2] };
 }

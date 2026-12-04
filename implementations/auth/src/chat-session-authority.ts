@@ -28,6 +28,7 @@ import { EpEnvelopeError, assertDerivedOwnerToken, assertLifecycleToken, isConcr
 import {
   CHAT_LABEL_MAX,
   CHAT_SESSION_MAX_TTL_MS,
+  ChatSessionRowError,
   advanceChatSessionRow,
   assertChatActor,
   assertChatList,
@@ -849,7 +850,12 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
       const names = listChatSessionRowNames(dir, cursor.rowName, asked);
       let blocked = false;
       for (const name of names) {
-        if ((await sweepRow(name, b)) === "blocked") { blocked = true; break; }
+        try {
+          if ((await sweepRow(name, b)) === "blocked") { blocked = true; break; }
+        } catch (e) {
+          if (!(e instanceof ChatSessionRowError)) throw e;
+          deps.log(`auth-service: chat sweep skipped a refused file: ${JSON.stringify(e.message)}`);
+        }
         rowName = name;
       }
       // Fewer names than asked, all done: the end of the row space was reached.
