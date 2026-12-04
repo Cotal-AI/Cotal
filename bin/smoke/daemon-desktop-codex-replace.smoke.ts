@@ -40,6 +40,8 @@ async function request(replace?: true): Promise<Frame[]> {
   const frames = output.trim().split("\n").map(line => JSON.parse(line) as Frame);
   assert.equal(frames.at(-1)?.event, "result", output);
   assert.match(frames[0]?.line ?? "", /^Downloading the Codex installer from chatgpt\.com$/);
+  const failure = frames.at(-1)?.error;
+  assert.ok(!`${failure?.message ?? ""}\n${failure?.native?.detail ?? ""}`.includes("download OpenAI’s Codex installer"), `Could not download OpenAI’s Codex installer from https://chatgpt.com/codex/install.ps1:\n${output}`);
   return frames;
 }
 
@@ -65,9 +67,9 @@ try {
   rmSync(extra);
 
   const frames = await request(true);
-  assert.ok(frames.some(frame => frame.line === "Replacing the older Codex installation…"));
   const done = frames.at(-1)!;
   assert.equal(done.ok, true, JSON.stringify(done));
+  assert.ok(frames.some(frame => frame.line === "Replacing the older Codex installation…"));
   assert.equal(done.result?.app?.name, "codex");
   assert.match(done.result?.app?.version ?? "", /^\d+\.\d+\.\d+/);
   assert.ok(lstatSync(bin).isSymbolicLink(), "OpenAI's installer replaced the original folder with its junction");
