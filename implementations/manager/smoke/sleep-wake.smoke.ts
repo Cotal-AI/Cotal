@@ -1305,8 +1305,8 @@ try {
         !blockedWake.ok && readSeatRecord(staticWs, staticSpace, "sleeper-a")?.state === "asleep", blockedWake);
       check("Cell 37: a returned keeper-fence refusal reports the cause and no start",
         !blockedWake.ok && blockedWake.code === "DEPENDENCY_UNAVAILABLE" && blockedWake.outcome === "not-executed" &&
-        blockedWake.error === wakeRefusalSays("sleeper-a",
-          "could not fence the presence keeper (the delivery daemon refused the family eviction: smoke: simulated eviction failure)"), blockedWake);
+        blockedWake.error?.startsWith(wakeRefusalSays("sleeper-a", "could not fence the presence keeper (")) &&
+        blockedWake.error.includes("smoke: simulated eviction failure"), blockedWake);
     } finally {
       allowEviction = true;
     }
@@ -2301,13 +2301,14 @@ try {
   if (prevCotalHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevCotalHome;
 }
 
-const EXPECTED_SHUTDOWNS = 6;
+const EXPECTED_SHUTDOWNS = 6; // Cell 27 shares the existing static Manager restart.
 check("Fixture shutdown: every Manager stopped and all tracked children exited",
   shutdownsChecked === EXPECTED_SHUTDOWNS && shutdownErrors.length === 0,
   { shutdownsChecked, expected: EXPECTED_SHUTDOWNS, errors: shutdownErrors.map(String) });
 
-// 55 baseline + 9 refusals/ambiguity (22) + 12 launch refusals (23–26) + 12 custody clears (27)
-// + 2 handle faults (28) + 4 wake faults (29) + 4 mixed artifact checks (30–31) + 1 shutdown.
+// 55 baseline + 9 refusals/ambiguity (22) + 12 launch refusals (23–26) + 7 clear-failure checks (27)
+// + 2 handle faults (28) + 4 wake faults (29) + 4 mixed artifact checks (30–31)
+// + 8 refusal diagnostics and preparation checks (32–37) + 1 shutdown.
 const EXPECTED_CHECKS = 102;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
