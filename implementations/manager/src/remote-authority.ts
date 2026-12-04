@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { lstatSync, readFileSync } from "node:fs";
 import {
   assertLifecycleToken,
+  credentialIdOf,
   credsFromJwt,
   admissionSnapshot,
   revocationSnapshot,
@@ -18,6 +19,8 @@ import {
   parseOptionalRootExpiresAt,
   parseRemoteManagedAgentRuntimeResult,
   remoteManagerActors,
+  remoteManagerKeeperPrincipal,
+  remoteManagerRegistrationProof,
   remoteManagerParticipationAuthorizationRequest as coreParticipationAuthorizationRequest,
   remoteManagerParticipationAuthorized as coreParticipationAuthorized,
   REMOTE_MANAGER_IDENTITY_NAMES,
@@ -365,9 +368,9 @@ export function remoteManagerAuthorityRequest(
   state: RemoteManagerIdentityState,
   actor: string,
   operation: RemoteManagerAuthorityRequest["operation"],
-  coordinates: Pick<RemoteManagerAuthorityRequest, "registrationProof" | "contractArtifacts" | "session" | "retirement" | "transferReader"> = {},
+  coordinates: Pick<RemoteManagerAuthorityRequest, "registrationProof" | "contractArtifacts" | "session" | "retirement" | "transferReader" | "serveEpoch" | "keeper"> = {},
 ): RemoteManagerAuthorityRequest {
-  const { registrationProof, contractArtifacts, session, retirement, transferReader } = coordinates;
+  const { registrationProof, contractArtifacts, session, retirement, transferReader, serveEpoch, keeper } = coordinates;
   const requestId = `${operation}${mintLifecycleUid()}`;
   return {
     v: 1,
@@ -383,6 +386,8 @@ export function remoteManagerAuthorityRequest(
     ...(session ? { session } : {}),
     ...(retirement ? { retirement } : {}),
     ...(transferReader ? { transferReader } : {}),
+    ...(serveEpoch !== undefined ? { serveEpoch } : {}),
+    ...(keeper ? { keeper } : {}),
     identities: publicIdentities(state),
   };
 }
@@ -880,4 +885,46 @@ export function remoteManagedAgentRuntimeState(
   request: RemoteManagedAgentRuntimeRequest,
 ): RemoteManagedAgentRuntimeResult {
   return parseRemoteManagedAgentRuntimeResult(result, request);
+}
+
+/** Issue and verify-evict host-ledgered `presenceKeeper` credentials for a remote Manager. */
+export function remotePresenceKeeperAuthority(args: {
+  state: RemoteManagerIdentityState;
+  owner: string;
+  call: (request: RemoteManagerAuthorityRequest) => Promise<RemoteManagerAuthorityMaterial>;
+  maintain: (request: RemoteManagerMaintenanceRequest) => Promise<RemoteManagerMaintenanceResult>;
+}) {
+  const { state, owner, call, maintain } = args;
+  const proof = remoteManagerRegistrationProof(owner, state);
+  return {
+    keepPresence: async ({ identity, target, serveEpoch }: {
+      identity: Identity;
+      target: { owner: string; actor: string; lifecycleUid: string };
+      serveEpoch: number;
+    }): Promise<{ creds: string; credentialId: string; holderPrincipal: string; exp: number }> => {
+      const request = remoteManagerAuthorityRequest(state, "cli", "keepPresence", {
+        registrationProof: proof,
+        serveEpoch,
+        keeper: { id: identity.id, target },
+      });
+      const material = await call(request);
+      if (material.operation !== "keepPresence" || material.owner !== owner || material.serveEpoch !== serveEpoch ||
+          JSON.stringify(material.keeper) !== JSON.stringify(request.keeper) ||
+          Object.keys(material.credentials).join(",") !== "presenceKeeper")
+        throw new Error("manager-service presence keeper returned different target or epoch coordinates");
+      const entry = material.credentials.presenceKeeper!;
+      const creds = materialCredential(material, "presenceKeeper", identity);
+      return {
+        creds,
+        credentialId: credentialIdOf(entry.jwt),
+        holderPrincipal: remoteManagerKeeperPrincipal(owner, state.instanceId, target.actor),
+        exp: entry.exp,
+      };
+    },
+    evictPresenceKeeper: async (holderPrincipal: string): Promise<boolean> => {
+      const request = remoteManagerMaintenanceRequest(state, "cli", "evict-family-principal", state.instanceId, [holderPrincipal]);
+      const result = remoteManagerMaintenanceResult(await maintain(request), request, owner);
+      return result.evictions?.[0]?.verifiedGone === true;
+    },
+  };
 }

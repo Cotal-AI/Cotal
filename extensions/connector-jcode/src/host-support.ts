@@ -34,12 +34,11 @@ export const RUN_ACCEPT_WINDOW_MS = 10_000;
  *  host the same window instead of a shorter guess. */
 export const BRIDGE_RECOVERY_WINDOW_MS = 60_000;
 
-/** The SDK names the bridge crate, not the launched Jcode release. Only the qualified releases
- *  serve the marked history view. Probe the same binary without waiting past the launch budget. */
-export function qualifiedJcodeHistory(binary: string, remaining?: number): Promise<boolean> {
+/** The SDK names the bridge crate. Read the selected Jcode release from the launched binary. */
+export function probeJcodeRelease(binary: string, remaining?: number): Promise<string | undefined> {
   return new Promise((resolve) => execFile(binary, ["--version"], {
     env: { ...noCotalEnv(), JCODE_NO_AUTO_UPDATE: "1" }, timeout: Math.min(2_000, remaining ?? 2_000), maxBuffer: 4096, windowsHide: true,
-  }, (error, stdout) => resolve(!error && /^jcode v(?:0\.99\.0|1\.3\.2)(?: \([0-9a-f]+\))?$/.test(stdout.trim()))));
+  }, (error, stdout) => resolve(error ? undefined : /^jcode v(\d+\.\d+\.\d+)(?: \([0-9a-f]+\))?$/.exec(stdout.trim())?.[1])));
 }
 
 export function readinessTurnTimeoutMs(): number {

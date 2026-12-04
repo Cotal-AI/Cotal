@@ -27,7 +27,7 @@ class BasePlatformAdapter:
         pass
 
     def build_source(self, **kw):
-        return types.SimpleNamespace(**kw)
+        return types.SimpleNamespace(platform=types.SimpleNamespace(value="cotal"), **kw)
 
 
 class MessageEvent:
@@ -97,7 +97,23 @@ _commands.resolve_command = lambda name: next((c for c in _commands.COMMAND_REGI
 _commands.is_gateway_known_command = lambda name: name in {c.name for c in _commands.COMMAND_REGISTRY}
 
 _skills = types.ModuleType("agent.skill_commands")
-_skills.get_skill_commands = lambda: {"/release-notes": {"description": "Write release notes"}, "/blank": {}}
+_skills.get_skill_commands = lambda: {
+    "/release-notes": {"name": "release-notes", "description": "Write release notes"},
+    "/blank": {},
+    "/cotal-only": {"name": "cotal_only"},
+}
+_skill_utils = types.ModuleType("agent.skill_utils")
+SKILL_PLATFORMS = []
+
+
+def get_disabled_skill_names(platform=None):
+    SKILL_PLATFORMS.append(platform)
+    return {"cotal_only", "not-installed"} if platform == "cotal" else set()
+
+
+_skill_utils.get_disabled_skill_names = get_disabled_skill_names
+_plugins = types.ModuleType("hermes_cli.plugins")
+_plugins.get_plugin_manager = lambda: types.SimpleNamespace(list_plugins=lambda: [])
 
 POLICY = {"enabled": False}
 SEEN = []
@@ -129,8 +145,10 @@ sys.modules.update(
         "gateway.slash_access": _access,
         "hermes_cli": types.ModuleType("hermes_cli"),
         "hermes_cli.commands": _commands,
+        "hermes_cli.plugins": _plugins,
         "agent": types.ModuleType("agent"),
         "agent.skill_commands": _skills,
+        "agent.skill_utils": _skill_utils,
     }
 )
 
@@ -154,5 +172,7 @@ adapter.gateway_runner = types.SimpleNamespace(config="the-gateway-config")
 out["open"] = asyncio.run(adapter._commands())["commands"]
 POLICY["enabled"] = True
 out["gated"] = asyncio.run(adapter._commands())["commands"]
+out["extensions"] = asyncio.run(adapter._native({"t": "native", "kind": "extensions"}))["rows"]
+out["skillPlatforms"] = SKILL_PLATFORMS
 out["seen"] = SEEN
 print("RESULT " + json.dumps(out))

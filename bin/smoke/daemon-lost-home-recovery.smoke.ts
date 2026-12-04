@@ -1,0 +1,85 @@
+/** The shipped install and client against a live daemon, with a recording systemd runner. */
+import assert from "node:assert/strict";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
+
+if (process.platform !== "linux") skipSuite("daemon lost-home recovery requires Linux");
+const root = mkdtempSync(join(tmpdir(), "lost-home-"));
+const runtime = mkdtempSync("/tmp/cotal-rt-");
+const home = join(root, "daemon");
+const receipt = join(home, "service-unit.json");
+const native = lostHomeNativeFixture(root, home, join(root, "home"));
+const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+const env = { ...native.env, HOME: join(root, "home"), USER: process.env.USER, LOGNAME: process.env.LOGNAME, COTAL_HOME: join(root, "home", ".cotal"), XDG_RUNTIME_DIR: runtime, XDG_STATE_HOME: join(root, "state"), DO_NOT_TRACK: "1" };
+const args = (op: string) => [cli, "daemon", op, "--daemon-home", home];
+
+function call(op: string, ...flags: string[]) {
+  const child = spawnSync(process.execPath, [...args(op), "--json", ...flags], { env, cwd: root, encoding: "utf8", timeout: 20_000 });
+  assert.ok(child.stdout, child.stderr || child.error?.message);
+  return JSON.parse(child.stdout) as { result?: { state?: string; recovered?: boolean; pid?: number; startedAt?: string }; error?: { code: string; cause?: { code: string } } };
+}
+
+function desktop(request: Record<string, unknown>) {
+  const child = spawnSync(process.execPath, args("desktop"), { env, cwd: root, encoding: "utf8", input: `${JSON.stringify(request)}\n`, timeout: 20_000 });
+  assert.equal(child.status, 0, child.stderr);
+  return JSON.parse(child.stdout.trim().split("\n").at(-1)!) as { ok?: boolean; result?: { digest?: string; steps?: { step: string; outcome?: string; changed?: string; failed?: string }[] } };
+}
+
+let daemon: ChildProcess | undefined;
+try {
+  for (const dir of [home, env.HOME, env.COTAL_HOME, env.XDG_STATE_HOME]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+
+  assert.equal(call("install").result?.state, "installed");
+  daemon = spawn(process.execPath, args("serve"), { env, cwd: root, stdio: ["ignore", "ignore", "inherit"] });
+  let incumbent = call("status");
+  for (let attempt = 0; incumbent.result?.pid === undefined && attempt < 20; attempt++) {
+    await delay(250);
+    incumbent = call("status");
+  }
+  assert.equal(incumbent.result?.pid, daemon.pid, JSON.stringify(incumbent));
+  assert.ok(incumbent.result?.startedAt);
+  native.running(daemon.pid!, undefined, 0);
+  const before = readFileSync(native.calls, "utf8").length;
+  rmSync(home, { recursive: true });
+  assert.equal(call("install", "--dry-run").result?.recovered, true);
+  assert.equal(call("install").result?.recovered, true);
+  assert.ok(existsSync(receipt));
+
+  const restored = call("status");
+  assert.equal(restored.result?.pid, daemon.pid, `restored service status: ${JSON.stringify(restored)}`);
+  assert.equal(restored.result?.startedAt, incumbent.result.startedAt);
+  rmSync(join(home, "daemon.lock"));
+  const plan = desktop({ op: "repair-plan" });
+  assert.equal(plan.ok, true);
+  assert.deepEqual(plan.result?.steps?.map(({ step, outcome }) => ({ step, outcome })), [{ step: "service-owner", outcome: "fix" }]);
+  const repaired = desktop({ op: "repair-apply", digest: plan.result?.digest, consent: [] });
+  assert.equal(repaired.ok, true);
+  assert.equal(repaired.result?.steps?.[0]?.changed, "The running background service's record was restored.", JSON.stringify(repaired));
+  assert.equal(call("status").result?.pid, daemon.pid);
+  rmSync(home, { recursive: true });
+  native.running(daemon.pid!, "!/unexpected-directory");
+  const overridden = call("install");
+  assert.equal(overridden.error?.cause?.code, "LIFETIME_RESTORE_UNAVAILABLE", JSON.stringify(overridden));
+  assert.equal(existsSync(receipt), false);
+  native.running(daemon.pid!, undefined, process.pid);
+  const mismatchedExec = call("install");
+  assert.equal(mismatchedExec.error?.cause?.code, "LIFETIME_RESTORE_UNAVAILABLE", JSON.stringify(mismatchedExec));
+  assert.equal(existsSync(receipt), false);
+  native.running(process.pid, undefined, 0);
+  const refused = call("install");
+  assert.equal(refused.error?.code, "TARGET_UNAVAILABLE", JSON.stringify(refused));
+  assert.equal(existsSync(receipt), false);
+  assert.equal(daemon.exitCode, null, "the incumbent is left running when native identity cannot be verified");
+  assert.doesNotMatch(readFileSync(native.calls, "utf8").slice(before), /"operation":"(?:start|stop|restart|enable|disable|daemon-reload)"/);
+  console.log("lost-home recovery: stock client verifies the same daemon and refuses an unverified native owner");
+} finally {
+  if (daemon?.pid && daemon.exitCode === null && daemon.signalCode === null) await killAndAwaitExit(daemon, "SIGTERM");
+  rmSync(root, { recursive: true, force: true });
+  rmSync(runtime, { recursive: true, force: true });
+}

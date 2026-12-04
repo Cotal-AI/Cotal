@@ -30,7 +30,7 @@ export interface ManagerConfig {
   maxAgentsWarning?: string;
   readonly maxAgentsReady?: () => boolean;
   /** The operator-set per-owner seat ceiling (see {@link ManagerOptions.seatCap}). */
-  readonly seatCap: SeatCap;
+  seatCap: SeatCap;
   /** The ONE secret store for every kind this manager touches (daemon-cred remint + agent kinds).
    *  See {@link ManagerOptions.secretStore}. */
   readonly secrets: SecretStore;
@@ -53,6 +53,8 @@ export interface ManagerConfig {
   readonly shutdownReadiness: AbortController;
   readonly resumeAttemptId?: string;
   readonly preserveStopTimeoutMs: number;
+  readonly sleepStopTimeoutMs?: number;
+  readonly sleepMaxDurationMs: number;
   /** Readiness-race backstop: the READINESS_TIMEOUT_MS constant, writable so a test can
    *  shorten it (the join/exit signals are event-driven; only the backstop is timed). Production
    *  leaves it at the constant. */

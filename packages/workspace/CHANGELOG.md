@@ -1,5 +1,55 @@
 # @cotal-ai/workspace
 
+## 0.193.1
+
+### Patch Changes
+
+- 5076c22: On Linux and macOS, the desktop app's Repair and its connector setup after an app update are no longer refused while agents or a Manager run. They write the connectors beside the copy running agents use, as an installed CLI does, and running agents keep their copy until they restart.
+- @cotal-ai/core@0.193.1
+  - @cotal-ai/owner-session@0.193.1
+
+## 0.193.0
+
+### Minor Changes
+
+- dc71cca: Use `cotal manager set --max-agents <n>` to save a new slot limit on a running Manager without stopping its agents.
+
+### Patch Changes
+
+- 5731bb2: When symbolic links prevent reading the local broker PID file, identify the path conflict and keep the rest of the status report.
+- 3ee646e: When a directory occupies the local broker PID file path, roster and history reads identify the conflict and name the path to inspect without inferring the broker's state.
+- 442a616: Connector seeds, repairs, adds and removals no longer change the connectors that running agents use. They work on a copy that new launches switch to when the change is complete, and Cotal removes an earlier copy once no running process uses it.
+- 340c237: An offline update repairs connectors again instead of stopping with "extension set requires its caller's prefix writer lock". A connector change no longer makes the next check treat every built-in connector as damaged.
+- 2e030f0: A connector change from one Cotal home no longer removes the connector copy that a Manager of another home is starting from.
+- 07a5b9a: A connector Repair or extension change that fails because Cotal cannot record which copy the process is using no longer blocks later changes. Before, a long-running host kept the lock after that failure, so the next Repair on the same computer waited for the host to exit, and the host's own next change skipped the side-by-side copy.
+- 0bafb85: After Cotal sets aside an unreadable connector selection, it no longer removes the connector copy that record named. Before, the next connector change or a rolled-back update deleted that copy. Cleanup now removes only copies that a connector change made or replaced.
+- 19ca372: Honor the selected space in a legacy broker folder with multiple accounts and report ambiguous supervisor targets without guessing a tenant.
+- 8847fce: When a published manager command misses its reply deadline, report the missing reply without suggesting that no manager was reachable.
+- 1165bfa: When `--server` selects a different broker, check that address without using the original broker's local process records.
+- b160b3c: Reclaim unused older connector sets after an update commits, and explain why any sets stay without asking you to run another command.
+- 9cf50b0: Keep the Manager responsive while a spawn waits for another command to finish changing installed extensions.
+- c5b90f0: Back off after a failed automatic update and stop after two attempts at the same release, even when old recovery records must be retained.
+- 7413e98: Keep workflows and agents running during an update, name the workflow holding activation back, and activate the installed release when the service is idle.
+- 77b1120: Keep the mesh's recorded TLS requirement on follow-up connections, including the console observer, and expose an optional `tls` setting on workspace observers and agent callers.
+- 0752230: Keep the running CLI version readable when the update cache contains a non-string version. The version command leaves the cache unchanged and reports the update status as unknown.
+- Updated dependencies [93b87ad]
+- Updated dependencies [8e93317]
+- Updated dependencies [253ee13]
+- Updated dependencies [0a93307]
+- Updated dependencies [75d84a4]
+- Updated dependencies [dc71cca]
+- Updated dependencies [266fb23]
+- Updated dependencies [0649c1b]
+- Updated dependencies [7cfb917]
+- Updated dependencies [418acaa]
+- Updated dependencies [77b1120]
+- Updated dependencies [329441e]
+- Updated dependencies [5f78961]
+- Updated dependencies [6ba071c]
+- Updated dependencies [9b67c97]
+  - @cotal-ai/core@0.193.0
+  - @cotal-ai/owner-session@0.193.0
+
 ## 0.192.0
 
 ### Minor Changes

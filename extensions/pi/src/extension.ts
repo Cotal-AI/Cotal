@@ -24,6 +24,7 @@ import { PiEvents } from "./events.js";
 import { askBeforeTools } from "./approvals.js";
 import { piOptionDispatcher, type AskGate } from "./options.js";
 import { piCommandDispatcher, piRunsCommands, piSwitchesModels, type PiCommandHost } from "./commands.js";
+import { listPiModelChoices, piModelCatalogVersion } from "./model-choices.js";
 import { piNativeControls } from "./native-controls.js";
 import { savedProjectTrust } from "./trust.js";
 
@@ -166,7 +167,9 @@ function createRuntime(
     context: () => runtime?.session,
     custody,
   }) : undefined;
-  const mesh = new MeshAgent(config, undefined, { commands: { ...commands, options, native } });
+  const listModelChoices = custody && piModelCatalogVersion(piVersion)
+    ? (signal: AbortSignal) => listPiModelChoices(() => runtime?.session, custody, signal) : undefined;
+  const mesh = new MeshAgent(config, undefined, { commands: { ...commands, options, native, ...(listModelChoices ? { listModelChoices } : {}) } });
   const driver = new PiDriver(mesh);
   runtime = {
     config,

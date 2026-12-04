@@ -207,7 +207,7 @@ On an authenticated mesh, a managed pi seat running 0.84.3 or later can serve `n
 
 | Kind | What pi reads |
 | --- | --- |
-| `extensions` | Skills available in the active session and loaded extensions that register commands. This is not a package catalog. Paths and package metadata are not returned. |
+| `extensions` | Skills available in the active session and loaded extensions that register commands. Each extension row lists up to three short command names. Paths, command descriptions and package metadata are not returned. |
 | `sessions` | The session pinned by the launcher, while it is open. Other sessions in the same pi profile or working directory are not listed. |
 | `history` | Text from user and assistant messages on the active conversation branch of that session. Tool payloads, extension messages, images, and reasoning are not returned. |
 | `checkpoints` | Conversation points on that branch. They do not represent file snapshots or undo operations. |
@@ -218,7 +218,14 @@ and 1.7.0, a second Pi process can rename the same journal without updating the 
 title. Pi's title setter cannot check the current saved title before writing, so Cotal does not
 offer a remote rename. Pi's own `/name` command is unchanged.
 
-Pi's resource reload can replace the Cotal extension.
+In Pi 1.7.0, changing automatic compaction or retry in Pi updates the profile. A trusted project
+setting can still override it. Pi sends no settings change notification to the extension for these
+switches. Read Settings again from the first page to see the running session's effective values.
+
+After a local resource reload on Pi 0.84.3 or 1.7.0, use **Refresh** in Extensions and skills if an
+extension contributed new skills. Pi announces discovery before adding those skills to the running
+session and sends no separate completion event to the extension. Cotal does not offer remote reload.
+
 `native-controls` does not expose host provider accounts, other configuration, tasks, permission
 rules, hooks, or rate limits. Use `usage` for context and cost, and `options` for `ask-before-tools`.
 

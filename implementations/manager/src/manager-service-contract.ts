@@ -1383,9 +1383,11 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  60 = `status` reports the Manager slot limit to operators and `prepare-preservation` accepts
  *  an optional resume inventory version for wide cuts.
  *
- *  61 = `set-limits` records and applies the running Manager's new-spawn ceiling. */
+ *  61 = `set-limits` records and applies the running Manager's new-spawn ceiling.
+ *
+ *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 61, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 62, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

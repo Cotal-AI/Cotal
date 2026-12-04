@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { registry, type Connector, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo } from "@cotal-ai/core";
+import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo } from "@cotal-ai/core";
+import { approvedForkLaunch } from "./approved-fork2.js";
+import { FORK_FILE_ENV, FORK_FILE_NAME, FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
 import { listOpenCode2Models } from "./catalog2.js";
 import { openCodeCommandCatalog } from "./command-catalog.js";
@@ -173,19 +175,12 @@ export const opencodeConnector: Connector = {
   // The mappers publish reasoning as REASONING_* when the launch material asks (agui-map.ts, agui-map2.ts).
   supportsReasoningEvents: true,
   supportsLaunchValidation: true,
+  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     // Exact-session continuation: `assertContinuationLaunch` (session-continuation.ts)
     // holds the one definition of a legal continued/reopened launch.
     assertContinuationLaunch(opts);
-    // Resuming an existing session isn't wired for opencode: the connector runs `opencode serve` +
-    // a plugin that CREATES its own session then attaches a TUI, so a fork must plumb into
-    // session-creation (SDK fork / the serve attach), not argv. Throw rather than spawn fresh
-    // silently (no fallbacks). Tracked as a follow-up (issue #154).
-    if (opts.resume)
-      throw new Error(
-        "opencode connector: resuming an existing session (resume) is not implemented — it needs " +
-          "session-creation plumbing (SDK fork), not an argv flag. Tracked in issue #154.",
-      );
+    const fork = approvedForkLaunch(opts);
     // Tool-sharing isn't wired for opencode: its OPENCODE_CONFIG_CONTENT is a merge layer, so an
     // opencode agent already INHERITS the operator's MCP servers (the opposite default to Claude's
     // strict isolation). A `connectors.opencode.mcpServers` entry would need inverse (opt-OUT)
@@ -292,6 +287,10 @@ export const opencodeConnector: Connector = {
     // the reader; it runs no tools of its own.
     Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
     Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
+    if (fork) {
+      env[FORK_FILE_ENV] = writeLaunchArtifact(artifacts, "cotal-opencode-fork-", FORK_FILE_NAME, fork.text);
+      env[FORK_REVISION_ENV] = fork.revision;
+    }
 
     // Run the shim (node dist/serve.js): `opencode serve` + an attached foreground TUI.
     return {

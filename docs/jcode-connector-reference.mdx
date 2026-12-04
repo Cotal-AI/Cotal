@@ -322,12 +322,16 @@ other Jcode process or daemon to do so.
 | `sessions` | The saved sessions of the seat's private Jcode home in the seat's folder, with Jcode's titles. The session the seat runs comes first, as `active` and `current`. An archived session reads `archived`. |
 | `history` | The user and assistant messages of the session the seat runs, in Jcode's order. Tool output is not returned. A message longer than 4096 characters is cut and marked. |
 | `checkpoints` | On Jcode 0.99.0 and 1.3.2, the idle session's latest 256 confirmed conversation points, newest first. Only final assistant replies with Jcode's recorded completion statistics count. The read refuses a transcript over 4096 messages. |
-| `extensions` | The skills Jcode has loaded, as `skill` rows: `project` for a skill under the folder's `.jcode/skills`, `profile` otherwise. A description that holds a link, an address or a path is left out. Served only while Jcode's bridge advertises `runtime_commands`. |
+| `extensions` | The skills Jcode has loaded, as `skill` rows. A skill from `.jcode/skills`, `.agents/skills` or `.claude/skills` in the seat's working folder reads `project`. Other loaded skills read `profile`. A description that holds a link, an address or a path is left out. Served only while Jcode's bridge advertises `runtime_commands`. |
 | `settings` | Whether memory, automatic review, and automatic judging are enabled for the running session. This read-only view uses explicit `status` calls on an idle seat with `runtime_commands`. It starts no turn and returns no activity or profile details. |
 | `tasks` | The attached idle session's latest recorded Overnight run, from an explicit `overnight status` read with `runtime_commands`. No run gives an empty view. A cancellation request reads `unknown` until Jcode reports a final state. The view offers no actions. |
 
 No row carries a Jcode session id, a working folder or a skill path. Overnight rows carry no
 mission, run ID, log, or provider details.
+
+Cloud Session does not offer Stop for an Overnight run. On Jcode 0.99.0 and 1.3.2, the native
+bridge requests cancellation of the session's latest run and refuses a run ID. It could act on a
+newer run than the owner selected. The reply confirms only that cancellation was requested.
 
 `native-action` offers `session-rename` on the row of the session the seat runs. The title is one
 line of at most 120 characters that does not start with `/` and holds no link. The seat renames

@@ -10,13 +10,18 @@ function safeName(value: unknown, pattern: RegExp): value is string {
   return typeof value === "string" && value.length <= 120 && pattern.test(value) && !/[\r\n]/.test(value);
 }
 
-/** Record only the first bounded, top-level init for this seat. Undefined means not observed. */
+/** Retain a bounded, top-level init for this seat. A possible reload retires the old inventory. */
 export function structuredExtensions(threadId: string, cwd: string) {
   let items: readonly ExtensionItem[] | undefined;
   let changed: (() => void) | undefined;
   return {
     get items() { return items; },
     watch(listener: () => void) { changed = listener; },
+    invalidate() {
+      if (!items) return;
+      items = undefined;
+      changed?.();
+    },
     observe(frame: Record<string, unknown>) {
       if (items || frame.type !== "system" || frame.subtype !== "init" || frame.session_id !== threadId ||
           frame.parent_tool_use_id != null || frame.cwd !== cwd || frame.claude_code_version !== STRUCTURED_VERSION) return;

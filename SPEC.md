@@ -875,6 +875,28 @@ inherits none of its predecessor's pending state: its consumers start after its 
 activation frontier (which is ≥ the predecessor's retirement cutoff), the cutoffs bound the
 predecessor's interval, they are never the successor's start.
 
+A host MAY resolve an approved offline agent name for a signed-in sender within the sender's own
+space and owner. Presence expiry alone MUST NOT retire an address. The issuer MUST NOT resolve an
+ambiguous name, a closed conversation retained for its children, or a retired lifecycle. No lookup
+may return credentials. This lookup is optional; a sender without it MUST NOT guess a principal.
+
+In the JetStream binding, the issuer records a positive DM stream sequence for an activation marker
+on `cotal.<space>.inst.dm-fence.<owner>-<actor>-<lifecycleUid>`. The marker is not a DM. Before
+activating a successor, the issuer MUST invalidate the predecessor's marker. Before releasing the
+new address or credentials, it MUST verify that the successor's original inbox starts strictly
+after the new activation marker. Binding again to the same durable does not move its start. A
+restore may recreate the durable at a later acknowledgement checkpoint. That checkpoint does not
+prove when the address was issued. Before admitting senders to a restored DM stream, the host MUST
+reconcile its restored markers with current issuer state and invalidate any superseded revisions.
+Closing the address MUST invalidate it even if the host keeps other resources for children. A host
+that cannot enforce these conditions across issuance, retirement and restore MUST NOT enable lookup.
+
+The sender publishes the DM on the ordinary unicast subject under its own identity. The broker MUST
+compare the current sequence of the recipient's marker with the resolved sequence in the same
+operation that appends the DM. A failed comparison stores nothing. A missing marker, an uncertain
+lookup, or a broker refusal MUST NOT lead to an unconditional send. A storage acknowledgement does
+not confirm delivery; a missing acknowledgement leaves the outcome unknown.
+
 **Durable backstop (§4).** The per-subscriber durable copy is a delivery contract, not a pinned
 layout: each member has a private durable store, written on publish for a `durable` channel's current
 members and, for an `@mention` on a `live` channel, for each mentioned target authorized to read that
@@ -1275,6 +1297,8 @@ Revision 59 adds the `harness-sessions` launch read, defined with the agent's co
 saved sessions before launch), and the connector-owned `launchOptions["seat-mode"]` value it lists.
 Every revision 58 command keeps its schemas, digests and capability. `spawn`'s schema is unchanged:
 its `resume` MAY name an `ncs1_` handle, and its `launchOptions` MAY carry `seat-mode`.
+Revision 62 adds an optional live `source` pin to `harness-sessions`. It changes no other command
+or grant.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
@@ -6854,7 +6878,7 @@ validators of §13.2, so `<pUid>` is a lifecycle UID and no row can name the sen
 | Mint | Serve rows | Caller rows |
 | --- | --- | --- |
 | User-auth, ledger row of kind `managed-agent` | yes | none |
-| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe` and for every `agent` command whose declaration admits `owner` (§13.22): at revision 11 `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action` and `native-action-state`, and the reply read |
+| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe` and for every `agent` command whose declaration admits `owner` (§13.22): at revision 12 `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`, `native-action-state` and `model-choices`, and the reply read |
 | Static `agent` mint | yes, unless the issuance it renews was made without them (§13.15) | none |
 | Static `agent-caller` mint | no | the same `owner` rows and the reply read |
 | Open mesh | no rows exist | |
@@ -6998,14 +7022,14 @@ about the harness commands and skills it runs, about its turns, about what its h
 its usage, about the model it runs, about its display name and label, about what its owner sent
 it, about the turn it is running, about its harness's settings, and about its harness's native
 controls. Its contract is a core constant:
-cluster URN `ai.cotal.agent`, revision 11, every schema closed and frozen, nothing published
+cluster URN `ai.cotal.agent`, revision 12, every schema closed and frozen, nothing published
 to the contract store. A caller embeds the artifacts and pins their digests. Every command is
 ephemeral and untargeted. The prompt commands declare `authorities: ["owner", "grant"]`; `commands`,
 `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`,
 `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`
-and `native-action-state` declare `authorities: ["owner"]`,
+`native-action-state` and `model-choices` declare `authorities: ["owner"]`,
 so only the owner runs an agent's commands, gives it a turn, steers its turn, stops its turn, reads
-its usage, switches its model, reads or changes its settings, reads or acts on its native controls,
+its usage, lists or switches models, reads or changes its settings, reads or acts on its native controls,
 renames it, labels it or reads back what it sent. The owner
 calls from an interactive session on a user-auth space and from its `agent-caller` on a static space;
 on an open mesh any client calls (§13.21).
@@ -7013,8 +7037,8 @@ on an open mesh any client calls (§13.21).
 Revision 2 adds `commands`, `command`, `command-cancel` and `command-state`, revision 3 adds
 `interrupt`, revision 4 adds `set-name`, revision 5 adds `turn` and `usage`, revision 6 adds
 `set-model`, revision 7 adds `set-label`, revision 8 adds `sent` and `sent-item`, revision 9 adds
-`steer`, revision 10 adds `options` and `set-option`, and revision 11 adds `native-controls`,
-`native-action` and `native-action-state`. The earlier commands and their digests are
+`steer`, revision 10 adds `options` and `set-option`, revision 11 adds `native-controls`,
+`native-action` and `native-action-state`, and revision 12 adds `model-choices`. The earlier commands and their digests are
 unchanged, so a caller pinned to an earlier revision still calls them. An agent that serves an earlier
 revision
 answers a command it lacks with `unimplemented`, `not-executed`.
@@ -7043,6 +7067,7 @@ answers a command it lacks with `unimplemented`, `not-executed`.
 | `native-controls` | `agent.native.read` | `{ runtimeId, kind, resourceId?, cursor?, limit? }` | `{ runtime, kind, revision, items, nextCursor? }` |
 | `native-action` | `agent.native.write` | `{ runtimeId, revision, key, action, resourceId, args }` | `{ runtime, key, state: NativeActionState }` |
 | `native-action-state` | `agent.native.read` | `{ runtimeId, key }` | `{ runtime, key, state: NativeActionState }` |
+| `model-choices` | `agent.model.read` | `{ query? }` | `{ runtime, items: { model, variants: string[] }[], more }` |
 
 `prompts` lists at most 32 prompts in `open`, those that are `open` or `sent`, and at most 32 in
 `closed`, the last prompts of this runtime to close. `runtime` is the `id` and `startedAt` of the
@@ -7484,7 +7509,21 @@ session's cost so far, `amount` a non-negative number and `currency` an ISO 4217
 harness has not reported yet is absent, so `{ supported: true }` alone means nothing is known yet. The
 agent waits at most 10 s for the harness.
 
-**Models.** `set-model` switches the model and the variant the agent's harness runs, from its next
+**Models.** `model-choices` searches the selectable model IDs of the launch-owned running harness.
+It does not start a harness, make a model request, select a model, or reuse a launch or machine catalog.
+`query` has at most 256 characters and no control, format or line separator characters. Trim its
+leading and trailing spaces and match a case-insensitive substring. With no query all models match.
+An exact case-sensitive match comes first, then model IDs in string order. At most 32 distinct models
+are returned. `more` means other models match, and the caller can refine the search. Each model row
+contains only its model ID and at most 16 distinct explicit variant IDs in string order. An empty
+variant list still permits the model default. The ID bounds match `set-model`. The reply names the
+addressed runtime and is at most 192 KiB. No response includes provider settings, keys, headers,
+location or raw errors. Unsupported connectors and open meshes answer `unimplemented`; a model
+locked by launch policy answers `failed-precondition`; an unreadable or displaced inventory answers
+`unavailable`. An answer too large to represent is `resource-exhausted`. These refusals are
+`not-executed`. The read authorizes nothing about a later write.
+
+`set-model` switches the model and the variant the agent's harness runs, from its next
 turn at the latest. A harness that takes the switch within a running turn runs the rest of that turn
 on it from its next model request. `model` is at most 256 characters and `variant` at most
 64, neither holding whitespace or a Unicode category C character. An absent `model` keeps the model
@@ -7813,8 +7852,9 @@ that never serves its endpoint never runs it, and `command-state` then gets no a
 
 **Saved sessions before launch.** A launcher lists the saved sessions a harness keeps for a directory,
 and forks one into a new agent, through the Manager that launches it. Both are part of the Manager
-contract, revision 59 (§13.6). A connector lists sessions only when it implements `Connector.sessions`.
-For any other connector the read answers `supported: false`.
+contract (§13.6). A connector lists saved stores only when it implements `Connector.sessions`.
+Revision 62 also lets a connector with `supportsSnapshotFork` offer a live source. Without a
+supported store or live source the read answers `supported: false`.
 
 The Manager command `harness-sessions` is an untargeted ephemeral read with capability
 `manager.sessions.read`. It MUST be minted only into a `manager-caller` view issued from an
@@ -7823,10 +7863,11 @@ MUST NOT be minted into a managed agent's view, a static mint, an operator instr
 standing or workflow grant. The Manager MUST answer it only when the caller's owner is the owner it
 is registered for. A Manager registered for no single owner, a runtime that starts seats outside its
 host and NONE answer `unimplemented`, `not-executed`. Its closed input is
-`{ agent: string, cwd: string, cursor?: string, limit?: integer }`: `agent` is 1 to 64 characters,
-`cwd` an absolute directory on the Manager's host of at most 1024 characters that it resolves as
-`resolve-cwd` does, `cursor` 24 to 96 base64url characters, and `limit` 1 to 32, default 20. Its
-closed output is:
+`{ agent: string, cwd: string, cursor?: string, limit?: integer, source?: { actor, uid, runtimeId } }`.
+`agent` is 1 to 64 characters, `cwd` an absolute directory on the Manager's host of at most 1024
+characters that it resolves as `resolve-cwd` does, `cursor` 24 to 96 base64url characters, and `limit`
+1 to 32, default 20. `source` uses the principal actor, lifecycle UID and runtime token grammars
+(§13.1, §13.22). It cannot be combined with `cursor`. Its closed output is:
 
 ```ts
 {
@@ -7866,8 +7907,8 @@ write to the record. Neither leaves the Manager's host. A listing without a stor
 `resume` starts with `ncs1_` names a handle. Before anything is provisioned, the Manager MUST resolve
 it to the session it was issued for only when that same Manager process issued it within 120 s, to
 the same caller triple, for the connector and canonical `cwd` the spawn resolves, and either no
-spawn request took it or this same request took it. The Manager MUST then list the connector's
-sessions again and refuse when the listing names another store or none, or that session is gone, or
+spawn request took it or this same request took it. For a store listing, the Manager MUST then list
+the connector's sessions again and refuse when the listing names another store or none, or that session is gone, or
 its revision or `updatedAt` changed. The Manager claims the handle for the request before that
 listing and, after it, MUST check again that the handle is still held, still claimed by this request
 and not expired, so two requests at once never both resolve it and a listing that ends after the
@@ -7880,6 +7921,16 @@ If the connector supports side-effect-free launch validation, the Manager valida
 handle launch before provisioning the seat.
 The resolved id forks as any `resume` does: the source session is not written. A Manager that
 restarts holds no handle. A `resume` that does not start with `ncs1_` is unchanged.
+
+A live `source` MUST name a seat that the answering Manager runs on its host for this owner,
+connector and canonical directory. The Manager MUST verify the runtime on the seat's authenticated
+local control endpoint. A live read yields one opaque row and no cursor, or `supported: false` if
+that source is unavailable. The handle binds the same caller and spawn request as a store handle,
+plus the seat's lifecycle, runtime and export digest. On redemption the Manager MUST obtain bytes
+matching that digest and confirm it is still the same local seat before provisioning. If the source
+changed or is unavailable, the handle is revoked and the caller must list again. The connector forks
+the captured bytes in an independent destination. The source ID, export digest and bytes MUST NOT
+appear in mesh replies or retained launch state. Recovery reopens the destination only.
 
 A `spawn` that names `launchOptions["seat-mode"]` MUST be refused before anything is provisioned
 when the connector lists no seat modes or does not list that value, and when the value is not the
@@ -8737,7 +8788,7 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
 - with the serve row above: `P.ep.prin-reply.agent.<owner>.<actor>.<uid>.*.*.*.*.*`,
   replies under its own principal-route head; from an `interactive` row also
   `P.ep.prin.agent.<owner>.*.*.*.<command>.owner.<owner>.<actor>.<uid>.*` for each of `describe`,
-  `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options` and `set-option`. The kind is the ledger row's, never a scope token's. A
+  `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`, `native-action-state` and `model-choices`. The kind is the ledger row's, never a scope token's. A
   static mint holds no caller row. A principal outside the ledger's row spaces such as a chat
   session, every view, and every observer, admin, delivery, supervisor, serve and infrastructure
   profile hold no principal-route row; the static `agent-caller` profile (below) holds the caller rows

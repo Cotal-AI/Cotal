@@ -13,6 +13,7 @@
 import { CommandRefused, type CommandDispatcher } from "@cotal-ai/connector-core";
 import type { CommandEntry } from "@cotal-ai/core";
 import { AppServerRpcError, type AppServerDriver, type CodexSkill } from "./app-server.js";
+import { listModelChoices } from "./model-choices.js";
 import { switchModel } from "./model-switch.js";
 import { codexNative, type NativeHost } from "./native.js";
 import { codexOptionDispatcher, type SettingsHost } from "./options.js";
@@ -20,7 +21,7 @@ import type { FixedPolicy } from "./fixed-options.js";
 import { codexSkillEntries, enabledSkills } from "./skills.js";
 import { codexSteer, type CodexSteerHost } from "./steer.js";
 
-type ThreadHost = Pick<AppServerDriver, "listSkills" | "startSkillTurn" | "startTurn" | "interruptTurn" | "contextUsage" | "model" | "listModels" | "switchModel" | "thread" | "steerTurn"> & SettingsHost & NativeHost;
+type ThreadHost = Pick<AppServerDriver, "listSkills" | "startSkillTurn" | "startTurn" | "interruptTurn" | "contextUsage" | "model" | "listModels" | "qualifiedModelProvider" | "switchModel" | "thread" | "steerTurn" | "gen" | "isCurrent"> & SettingsHost & NativeHost;
 
 /** Start a turn. An error answer means Codex refused it; a request it never answered may have
  *  started one. Resolves with what `start` resolved with. */
@@ -66,6 +67,7 @@ export function codexCommands(host: () => ThreadHost, steer?: Omit<CodexSteerHos
       return context ? { context } : {};
     },
     setModel: (model, variant) => switchModel(host(), model, variant),
+    listModelChoices: signal => listModelChoices(host(), signal),
     ...(steer ? { steer: codexSteer({ ...steer, driver: host }) } : {}),
     options: codexOptionDispatcher(host, policy),
     native: codexNative(host),

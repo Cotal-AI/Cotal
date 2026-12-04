@@ -256,7 +256,10 @@ async function checkInstalledSeedCollection(): Promise<void> {
     }
     const automatic = invoke(["ext", "remove", "@fixture/absent"], true);
     assert.equal(automatic.status, 0, automatic.stdout + automatic.stderr);
-    assert.equal(JSON.parse(readFileSync(join(own, "cotal/seed/stamp.json"), "utf8")).generation, version);
+    // The seed writes a new copy beside the old one and selects it, so read the stamp from the selected copy.
+    const selectedRoot = JSON.parse(readFileSync(join(own, "selection.json"), "utf8")).root as string;
+    assert.equal(dirname(selectedRoot), own, "the selected connector copy stays inside this installation's set");
+    assert.equal(JSON.parse(readFileSync(join(selectedRoot, "seed/stamp.json"), "utf8")).generation, version);
     const afterAutomatic = invoke(["status", "--json"]);
     reclaimedOrUnknown(idleSet, afterAutomatic);
     assert.ok([fdSet, cwdSet].every(existsSync), "automatic seed keeps the marked sets open in a process or in use as its working directory");
@@ -291,7 +294,8 @@ async function checkInstalledSeedCollection(): Promise<void> {
     for (const set of [fdSet, cwdSet, mapSet, unknownSet]) reclaimedOrUnknown(set, status);
     assert.equal(status.status, 0, status.stderr);
     const result = JSON.parse(status.stdout).result;
-    assert.match(result.hints.join("\n"), /Connector set 0\.0\.3 kept \((?:1\.\d MiB on disk|size unavailable)\): (?:holder or connector state could not be read|local process liveness could not be verified|the process check reached its time limit|a Cotal process is running under another account)/);
+    // A holder that can't be parsed counts as one whose exit can't be verified, so its set is kept for its holder.
+    assert.match(result.hints.join("\n"), /Connector set 0\.0\.3 kept \((?:1\.\d MiB on disk|size unavailable)\): (?:a seat holder is live or its exit cannot be verified|local process liveness could not be verified|the process check reached its time limit|a Cotal process is running under another account)/);
     assert.equal(manager.exitCode, null, "collection must not stop the foreign process");
     await stop(legacy);
     const retry = invoke(["ext", "seed"]);

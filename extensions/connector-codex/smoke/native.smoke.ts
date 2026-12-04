@@ -42,6 +42,7 @@ class FakeHost extends EventEmitter implements NativeHost {
   readonly cwd = CWD;
   busy = false;
   supportsCheckpoints = false;
+  supportsSubagentTasks = false;
   /** The name Codex keeps for the seat's thread, and how `thread/name/set` answers. */
   name: string | null = null;
   nameAnswer: "ok" | "rpc-error" | "lost" | "ignored" = "ok";
@@ -199,6 +200,48 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   check("mcp: a configured server whose layer is unreported or unknown is left out", JSON.stringify(placed) === JSON.stringify(["fixture"]), placed);
 }
 
+{
+  const config = structuredClone(fixtures["config/read"]) as { config: { mcp_servers: Record<string, { url?: string; enabled?: boolean }> } };
+  const web = config.config.mcp_servers.web!;
+  const lane = laneFor(new FakeHost({ ...base(), "config/read": () => config }));
+  const first = await page(lane, "mcp", { limit: 1 });
+  if (!first.nextCursor) throw new Error("missing MCP fixture cursor");
+  const seq = lane.seq;
+  web.url = "http://127.0.0.1:1/unprojected";
+  const same = await page(lane, "mcp", { cursor: first.nextCursor });
+  check("mcp: an unprojected endpoint change does not invalidate a page", same.revision === first.revision && !leaks(same).length);
+  web.enabled = false;
+  const stale = await read(lane, "mcp", { cursor: first.nextCursor });
+  const fresh = await page(lane, "mcp");
+  const row = fresh.items.find(r => r.title === "web");
+  check("mcp: a changed row invalidates an earlier cursor without a native notification", !stale.ok && stale.code === "failed-precondition" &&
+    fresh.revision !== first.revision && row?.origin === "configured" && row.enabled === false && lane.seq === seq && !leaks(fresh).length);
+}
+
+{
+  const data = Array.from({ length: 105 }, (_, i) => ({ name: `fixture_${String(i + 1).padStart(3, "0")}`, runtimeStatus: "disabled" }));
+  const host = new FakeHost({ ...base(), "mcpServerStatus/list": ({ limit }) => ({
+    data: data.slice(0, Number(limit)), nextCursor: Number(limit) < data.length ? "native-cursor" : null,
+  }) });
+  const lane = laneFor(host);
+  const seen: string[] = [];
+  let cursor: string | undefined, revision: string | undefined;
+  for (let n = 0; n < 4; n++) {
+    const out = await page(lane, "mcp", cursor ? { cursor } : { limit: 30 });
+    revision ??= out.revision;
+    if (out.revision !== revision || !valid(out)) throw new Error("invalid or inconsistent MCP page");
+    seen.push(...out.items.map(row => row.title));
+    cursor = out.nextCursor;
+    if (!cursor) break;
+  }
+  check("mcp: the signed view pages all rows beyond the old 100-server cutoff", !cursor && JSON.stringify(seen) === JSON.stringify(data.map(({ name }) => name)));
+  for (const answer of [{ data, nextCursor: "native-cursor" }, { data }, { data: Array(257).fill(data[0]), nextCursor: null }]) {
+    host.answers["mcpServerStatus/list"] = () => answer;
+    const out = await read(lane, "mcp");
+    check(`mcp: refuses an incomplete or oversized native response (${answer.data.length}, ${typeof answer.nextCursor})`, !out.ok && out.code === "unavailable");
+  }
+}
+
 // ---- settings ---------------------------------------------------------------------------------------
 {
   const config = { model_verbosity: "low", check_for_update_on_startup: false, web_search: "cached", model: CWD, auth_token: SECRETS[3] };
@@ -245,6 +288,31 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   check("extensions: Codex's system skills are builtin skills, enabled, profile scope",
     skills.length === 6 && skills.every((s) => s.origin === "builtin" && s.enabled === true && s.scope === "profile"), skills.map((s) => s.title));
   check("extensions: no skill or plugin path reaches the row", leaks(out).length === 0, leaks(out));
+  const lane = laneFor(host);
+  host.answers["plugin/installed"] = () => ({ marketplaces: [], marketplaceLoadErrors: [] });
+  const healthy = await page(lane, "extensions");
+  check("extensions: a healthy empty plugin inventory still returns skills", healthy.items.length === 6 && healthy.items.every(r => r.category === "skill"));
+  host.calls.length = 0;
+  const first = await page(lane, "extensions", { limit: 1 });
+  if (!first.nextCursor) throw new Error("fixture must include an Extensions continuation");
+  const next = await page(lane, "extensions", { cursor: first.nextCursor });
+  const skillCalls = host.calls.filter(c => c.method === "skills/list").map(c => c.params);
+  check("extensions: only the first page forces skill discovery and an unchanged continuation keeps its revision",
+    JSON.stringify(skillCalls) === JSON.stringify([{ cwds: [CWD], forceReload: true }, { cwds: [CWD] }]) && next.revision === first.revision, skillCalls);
+  host.answers["plugin/installed"] = () => ({ marketplaces: [], marketplaceLoadErrors: [{ marketplacePath: CWD, message: "private fixture error" }] });
+  const broken = await read(lane, "extensions");
+  check("extensions: a marketplace load failure refuses the inventory without private details", !broken.ok && broken.code === "unavailable" &&
+    !leaks(broken).length && !JSON.stringify(broken).includes("private fixture error"));
+  host.answers["plugin/installed"] = () => ({ marketplaces: [], marketplaceLoadErrors: [] });
+  const skillList = fx("skills/list")() as { data: Record<string, unknown>[] };
+  if (!skillList.data.length) throw new Error("fixture must include one working directory");
+  host.answers["skills/list"] = () => ({ data: skillList.data.map(entry => ({ ...entry, errors: [{ path: CWD, message: "private skill error" }] })) });
+  const skillFailure = await read(lane, "extensions");
+  check("extensions: a skill discovery failure refuses the inventory without private details", !skillFailure.ok && skillFailure.code === "unavailable" &&
+    !leaks(skillFailure).length && !JSON.stringify(skillFailure).includes("private skill error"));
+  host.answers["skills/list"] = () => ({ data: skillList.data.map(entry => ({ ...entry, errors: undefined })) });
+  const malformed = await read(lane, "extensions");
+  check("extensions: a missing skill error list cannot claim a complete read", !malformed.ok && malformed.code === "unavailable");
 }
 
 // ---- sessions and history ------------------------------------------------------------------------
@@ -296,6 +364,55 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
 }
 
 // ---- tasks, accounts, limits, hooks -------------------------------------------------------------
+{
+  const message = "goals feature is disabled";
+  const host = new FakeHost({ ...base(),
+    "thread/backgroundTerminals/list": () => ({ data: [{ processId: "fixture-terminal" }], nextCursor: null }),
+    "thread/goal/get": () => { throw new AppServerRpcError(-32600, message); },
+  });
+  const lane = laneFor(host);
+  const withoutGoals = await page(lane, "tasks");
+  check("tasks: a native Goals-disabled reply omits only the goal", valid(withoutGoals) && withoutGoals.items.length === 1 &&
+    withoutGoals.items[0]?.taskType === "terminal" && withoutGoals.items[0].actions.length === 0, withoutGoals.items);
+  for (const [label, error] of [
+    ["another invalid request", new AppServerRpcError(-32600, "thread not found")],
+    ["the same message with a different RPC code", new AppServerRpcError(-32601, message)],
+    ["a local failure with the same message", new Error(message)],
+  ] as const) {
+    host.answers["thread/goal/get"] = () => { throw error; };
+    const r = await read(lane, "tasks");
+    check(`tasks: ${label} is unavailable`, !r.ok && r.code === "unavailable", r);
+  }
+}
+{
+  let state = "active", childParent = THREAD, nextCursor: string | null = null;
+  const spawned = (id: string, status: string, parent = THREAD) => ({ id, parentThreadId: parent, status: { type: status },
+    source: { subAgent: { thread_spawn: { parent_thread_id: parent } } }, preview: "private-worker-prompt" });
+  const host = new FakeHost({ ...base(),
+    "thread/loaded/list": () => ({ data: [THREAD, "active-worker-id", "idle-worker-id", "foreign-worker-id"], nextCursor }),
+    "thread/list": () => ({ data: [spawned("active-worker-id", state, childParent), spawned("idle-worker-id", "idle")], nextCursor: null }),
+  });
+  const lane = laneFor(host);
+  const unqualified = await page(lane, "tasks");
+  check("tasks: unqualified builds do not ask for loaded threads", !host.calls.some(call => call.method === "thread/loaded/list") && !unqualified.items.some(r => r.taskType === "agent"));
+  host.supportsSubagentTasks = true;
+  const active = await page(lane, "tasks");
+  const rows = active.items.filter(r => r.taskType === "agent");
+  const query = host.calls.find(call => call.method === "thread/list")?.params;
+  check("tasks: bounded direct-child read projects only active spawned workers", rows.length === 1 && rows[0]?.title === "Subagent" && rows[0].state === "running" && rows[0].scope === "session" && !rows[0].actions.length &&
+    query?.parentThreadId === THREAD && query.limit === 100 && query.archived === false && Array.isArray(query.includedThreadIds) && query.includedThreadIds.includes("active-worker-id"));
+  check("tasks: active worker rows carry no native ids or prompts", valid(active) && !/active-worker-id|idle-worker-id|private-worker-prompt/.test(JSON.stringify(active)));
+  state = "idle";
+  const retired = await page(lane, "tasks");
+  check("tasks: idle transitions retire the worker and change the revision", active.revision !== retired.revision && !retired.items.some(r => r.taskType === "agent"));
+  childParent = "unrelated-parent";
+  const foreign = await read(lane, "tasks");
+  check("tasks: a loaded thread with a different parent refuses the read", !foreign.ok && foreign.code === "unavailable");
+  nextCursor = "another-loaded-page";
+  const wide = await read(lane, "tasks");
+  check("tasks: a partial loaded inventory refuses the read", !wide.ok && wide.code === "unavailable");
+}
+
 {
   let terminalOpen = true, cpuPercent = 1;
   const host = new FakeHost({ ...base(),
@@ -353,6 +470,58 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   } });
   const scoped = (await page(laneFor(sources), "hooks")).items.map((r) => r.scope);
   check("hooks: a managed source is managed, a source the seat cannot place is left out", JSON.stringify(scoped) === JSON.stringify(["managed", "managed"]), scoped);
+}
+
+{
+  const reply = structuredClone(fixtures["hooks/list"]) as { data: { hooks: unknown[]; warnings: string[] }[] };
+  const entry = reply.data[0]!;
+  const lane = laneFor(new FakeHost({ ...base(), "hooks/list": () => reply }));
+  for (const prefix of ["failed to parse hooks config", "failed to parse plugin hooks config"]) {
+    entry.warnings = [`${prefix} /home/someone/private/hooks.json: fixture parser failure`];
+    const incomplete = await read(lane, "hooks");
+    check(`hooks: ${prefix} refuses a partial inventory without a diagnostic`,
+      !incomplete.ok && incomplete.code === "unavailable" && leaks(incomplete).length === 0 && !JSON.stringify(incomplete).includes("fixture parser failure"), incomplete);
+  }
+  const healthy = entry.hooks;
+  entry.hooks = [];
+  const broken = await read(lane, "hooks");
+  check("hooks: a failed load is not an empty inventory", !broken.ok && broken.code === "unavailable");
+  entry.warnings = [];
+  check("hooks: a genuinely empty inventory is served", (await page(lane, "hooks")).items.length === 0);
+  entry.hooks = healthy;
+  entry.warnings = ["loading hooks from both /home/someone/private/hooks.json and /home/someone/private/config.toml; prefer a single representation for this layer"];
+  const both = await page(lane, "hooks");
+  check("hooks: advice about using both formats does not hide a complete inventory", both.items.length === 1 && leaks(both).length === 0);
+}
+
+{
+  const codex = { primary: { usedPercent: 20, windowDurationMins: 300 }, secondary: { usedPercent: 5, windowDurationMins: 10080 } };
+  const other = { limitName: "Other policy", primary: { usedPercent: 8, windowDurationMins: 60 } };
+  const response = { rateLimitsByLimitId: { codex, other }, rateLimitResetCredits: { availableCount: 1 } };
+  const host = new FakeHost({ ...base(), "account/rateLimits/read": () => response });
+  const lane = laneFor(host);
+  const first = await page(lane, "limits", { limit: 1 });
+  if (!first.nextCursor) throw new Error("missing Rate limits fixture cursor");
+  const seq = lane.seq;
+  const next = await page(lane, "limits", { cursor: first.nextCursor });
+  response.rateLimitsByLimitId = { other, codex };
+  response.rateLimitResetCredits.availableCount = 8;
+  const same = await page(lane, "limits", { cursor: first.nextCursor });
+  check("limits: reversing native policy order and changing private credits preserves the page",
+    same.revision === first.revision && next.items[0]?.id === same.items[0]?.id && next.items[0]?.id !== first.items[0]?.id);
+  codex.primary.usedPercent = 60;
+  codex.secondary.usedPercent = 17;
+  const stale = await read(lane, "limits", { cursor: first.nextCursor });
+  check("limits: a silent change refuses the old cursor", lane.seq === seq && !stale.ok && stale.code === "failed-precondition", stale);
+  const fresh = await page(lane, "limits", { limit: 1 });
+  if (!fresh.nextCursor) throw new Error("missing refreshed Rate limits cursor");
+  const freshNext = await page(lane, "limits", { cursor: fresh.nextCursor });
+  check("limits: a fresh read offers a continuation for the new measurements",
+    fresh.revision !== first.revision && fresh.revision === freshNext.revision && fresh.items[0]?.id === first.items[0]?.id &&
+    freshNext.items[0]?.id === next.items[0]?.id && !JSON.stringify(fresh).includes("availableCount"));
+  host.emit("native", "account/rateLimits/updated", {});
+  const invalidated = await read(lane, "limits", { cursor: fresh.nextCursor });
+  check("limits: a native notification still retires a cursor", lane.seq === seq + 1 && !invalidated.ok && invalidated.code === "not-found");
 }
 
 // ---- failures, staleness, and the driver's read gate --------------------------------------------

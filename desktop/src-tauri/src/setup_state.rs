@@ -1,5 +1,26 @@
 use std::path::Path;
 
+/// Whether a Cotal setup is running now for this user. Setup creates the named mutex
+/// `Local\CotalDesktopSetup` at its start and keeps its handle until it exits (hooks.nsh, created unowned),
+/// so the mutex exists exactly while a setup runs. Opening it never creates it. A window opened while setup
+/// runs sees the handover open too, but that is an update in progress, not an interrupted one.
+/// The `windows` crate comes with the `desktop` feature, and only desktop code calls this.
+#[cfg(feature = "desktop")]
+pub fn running() -> bool {
+    #[cfg(not(windows))]
+    { false }
+    #[cfg(windows)]
+    {
+        use windows::core::w;
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+        match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("Local\\CotalDesktopSetup")) } {
+            Ok(handle) => { unsafe { let _ = CloseHandle(handle); } true }
+            Err(_) => false,
+        }
+    }
+}
+
 pub fn interrupted(install: &Path) -> Result<bool, String> {
     #[cfg(not(windows))]
     { let _ = install; Ok(false) }

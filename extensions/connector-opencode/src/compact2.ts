@@ -9,14 +9,14 @@ export const COMPACT2: CommandEntry = {
   target: "command", name: "compact", description: "Compact the conversation in OpenCode. No arguments.",
 };
 
-export const supportsCompact2 = (version: string | undefined): boolean => /^(?:opencode\s+)?v?2\.4\.3$/i.test(version?.trim() ?? "");
+export const supportsCompact2 = (version: string | undefined): boolean => /^(?:opencode\s+)?v?(2\.0\.20|2\.4\.3)$/i.test(version?.trim() ?? "");
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const READ_MS = 8500;
 const TOTAL_MS = 90_000;
 type Envelope = { data?: { id?: unknown; sessionID?: unknown; type?: unknown; delivery?: unknown; reason?: unknown; status?: unknown } };
 
-/** A successful POST only queues work. The exact accepted ID names the durable outcome on 2.4.3. */
+/** A successful POST only queues work. The exact accepted ID names the durable outcome on both supported builds. */
 export async function compactOpenCode2(
   api: OpenCodeApi, current: () => string | undefined, teardown: AbortSignal, args?: string,
 ): Promise<{ output: string }> {

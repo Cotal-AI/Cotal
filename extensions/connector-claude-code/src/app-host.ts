@@ -92,6 +92,8 @@ async function savedApprovalFor(bindings: ReadonlyMap<string, NativeBinding>, he
 interface Watch {
   watchOnly?: true;
   name: string;
+  space?: string;
+  selection?: ConversationSelection;
   args: string[];
   approval: ConversationApprovalPending;
   timer?: NodeJS.Timeout;
@@ -239,11 +241,11 @@ export function createAppHost(o: AppHostOptions): AppHost {
       w.timer.unref();
     });
   };
-  const startWatch = (session: string, name: string, args: string[], approval: ConversationApprovalPending, watchOnly?: true): void => {
+  const startWatch = (session: string, request: Omit<Watch, "stopped">): void => {
     const current = watches.get(session);
-    if (current && current.approval.id === approval.id && !current.stopped) { current.approval = approval; return; }
+    if (current && current.approval.id === request.approval.id && !current.stopped) { current.approval = request.approval; return; }
     stopWatch(session);
-    const w: Watch = { name, args, approval, watchOnly, stopped: false };
+    const w: Watch = { ...request, stopped: false };
     watches.set(session, w);
     w.timer = setTimeout(() => replay(session, w), watch.pollMs);
     w.timer.unref();
@@ -265,6 +267,12 @@ export function createAppHost(o: AppHostOptions): AppHost {
     const watched = context ? watches.get(context) : undefined;
     if (approvalId !== undefined && watched && watched.approval.id !== approvalId)
       throw new Error("approval_id does not name this conversation's pending request; nothing was connected. Call cotal_connect with the approval_id from this conversation's own pending result, or without one");
+    // A decision notice names the request, not every argument of the original call.
+    // Fill only omitted choices from this session's matching watch; the full comparison below still applies.
+    if (approvalId !== undefined && watched) {
+      space ??= watched.space;
+      selection ??= watched.selection;
+    }
     const prior = context ? [...held].find(([, h]) => h.session === context) : undefined;
     if (prior && !prior[1].stopped) throw new Error("this native conversation already has a connection; disconnect it before connecting again");
     // Retry the stopped connection's original cleanup without turning release into retirement.
@@ -292,7 +300,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     if (!reply.ok) {
       if (reply.pending) {
         // A bound session can be told the decision, so the host follows the request for it.
-        if (binding) startWatch(binding.session, name, args, reply.approval, reply.watchOnly);
+        if (binding) startWatch(binding.session, { name, args, space, selection, approval: reply.approval, watchOnly: reply.watchOnly });
         throw new ApprovalRequired({ requestId: reply.requestId, approval: reply.approval, proposed: reply.proposed }, space, reply.error);
       }
       if ((reply.refused || reply.retryable === false) && binding) stopWatch(binding.session);

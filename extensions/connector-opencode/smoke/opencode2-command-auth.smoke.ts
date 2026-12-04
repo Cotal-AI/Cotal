@@ -48,7 +48,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,6 +58,7 @@ import {
   AGENT_CONTRACTS, AGENT_ENDPOINT, CotalEndpoint, EpEnvelopeError, createSpaceAuth, epPrincipalCallerReplyFilter,
   epPrincipalNoRespondersSubject, epPrincipalReplySubject, epPrincipalRequestSubject, isReachable, mintCreds, mintLifecycleUid,
   newIdentity, presenceBucket, processRuntime, provisionAgentDurables, serverConfig, setupSpaceStreams,
+  discardLaunchMaterial, LAUNCH_MATERIAL_ENV, writeLaunchMaterial,
   type CommandEntry, type CommandState, type EndpointReply, type EpPrincipal, type Presence,
 } from "@cotal-ai/core";
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
@@ -66,44 +67,291 @@ import { opencodeConnector } from "../src/extension.js";
 import { openCodeHistoryRows } from "../src/native-history2.js";
 import { nativeHeaders } from "../src/native-rows2.js";
 import { opencodeNative2 } from "../src/native2.js";
+import { openCodeForkSource } from "../src/fork-source2.js";
+import { forkApprovedOpenCodeSession } from "../src/approved-fork2.js";
+import { nativeShellStop } from "../src/native-shell-stop2.js";
 import { compactOpenCode2, supportsCompact2 } from "../src/compact2.js";
 import { OpenCodeHttpError } from "../src/opencode2-http.js";
-import { CommandRefused } from "@cotal-ai/connector-core";
+import { opencode2Launch, resolveOpencode2Root } from "../src/opencode2-launch.js";
+import { CommandRefused, NativeRefused, type NativeSettlement } from "@cotal-ai/connector-core";
 import { bootPlugin2, fakeOpenCode2Context } from "./_boot-plugin.js";
 
 const { check, finish } = createSuite();
+
+async function checkReloadCustody(): Promise<void> {
+  const material = writeLaunchMaterial({ servers: "nats://127.0.0.1:4222", reasoningEvents: true });
+  const env = { [LAUNCH_MATERIAL_ENV]: material, COTAL_NAME: "reload-fixture", COTAL_SPACE: "reload-fixture",
+    COTAL_LIFECYCLE_UID: mintLifecycleUid(), COTAL_OPENCODE_VERSION: "opencode v2.4.3" };
+  const saved = Object.keys(env).map(key => [key, process.env[key]] as const);
+  try {
+    Object.assign(process.env, env);
+    const server = "http://127.0.0.1:14139";
+    const initial = opencode2Launch(server);
+    const retained = opencode2Launch(server);
+    check("a managed reload reuses parsed settings without recreating the launch material", retained === initial &&
+      retained.config.reasoningEvents === true && !existsSync(material) && process.env[LAUNCH_MATERIAL_ENV] === undefined);
+    const calls: string[] = [];
+    let directory = "/fixture/root", missing = false;
+    const api = async <T>(path: string, init?: RequestInit): Promise<T> => {
+      calls.push(`${init?.method ?? "GET"} ${path}`);
+      if (missing) throw new OpenCodeHttpError(404, undefined, undefined, "fixture missing");
+      return { data: { id: "ses_fixture_reload", location: { directory } } } as T;
+    };
+    const first = await resolveOpencode2Root(initial, api, "fixture");
+    const again = await resolveOpencode2Root(retained, api, "fixture");
+    check("a managed reload looks up the original session instead of creating another", first.id === again.id &&
+      calls.join(",") === "POST /api/session,GET /api/session/ses_fixture_reload");
+    directory = "/fixture/other";
+    const foreign = await resolveOpencode2Root(retained, api, "fixture").then(() => false, () => true);
+    missing = true;
+    const gone = await resolveOpencode2Root(retained, api, "fixture").then(() => false, () => true);
+    check("a moved or missing session cannot authorize a fresh root", foreign && gone && calls.length === 4 &&
+      calls.slice(2).every(call => call === "GET /api/session/ses_fixture_reload"));
+    process.env.COTAL_OPENCODE_VERSION = "opencode v2.0.20";
+    check("unqualified hot reload versions do not reuse the managed launch cache", opencode2Launch(server) !== retained);
+  } finally {
+    discardLaunchMaterial(material);
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+await checkReloadCustody();
+
 for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.3", true], ["opencode v2.4.2", false], ["opencode v2.4.3-rc.1", false]] as const) {
+  let title: string | undefined = "Owner\n\u001b" + "🧭".repeat(123);
+  let directory: string | undefined = "/work/fixture";
+  const { dispatcher, event } = opencodeNative2({
+    api: async <T>(path: string): Promise<T> => {
+      if (path !== "/api/session/ses_fixture") throw new Error("unexpected native read");
+      return { data: { id: "ses_fixture", title, time: {}, location: { directory } } } as T;
+    },
+    version, signal: new AbortController().signal, profileOwned: false, localDirectory: () => "/work/fixture",
+    session: () => "ses_fixture", sessionReady: async () => "ses_fixture", running: () => false,
+  });
+  const current = version === "opencode v2.4.3";
+  check(`${version}: Checkpoints requires a qualified build and task Stop still requires 2.4.3`,
+    dispatcher.kinds.size === (qualified ? (current ? 8 : 7) : 0) && dispatcher.kinds.has("tasks") === current && dispatcher.kinds.has("checkpoints") === qualified &&
+    !dispatcher.kinds.has("accounts") && (dispatcher.actions?.size ?? 0) === Number(current) &&
+    Boolean(dispatcher.actions?.has("task-stop")) === current && (dispatcher.unsupported?.() === undefined) === qualified);
+  let hints = 0;
+  dispatcher.watchNative?.(() => { hints++; });
+  for (const [type, seq] of [["session.archived", 1], ["session.unarchived", 2]] as const) {
+    event({ type, durable: { aggregateID: "ses_fixture", seq }, data: { sessionID: "ses_fixture" } });
+  }
+  check(`${version}: only 2.4.3 forwards both typed archive states`, hints === 2 * Number(current));
+  event({ type: "session.revert.unknown", durable: { aggregateID: "ses_fixture", seq: 3 }, data: { sessionID: "ses_fixture" } });
+  check(`${version}: an unrecognized revert event does not invalidate`, hints === 2 * Number(current));
+  for (const [type, payload] of [["session.renamed", { title }], ["session.permissions", { permissions: [] }],
+    ["session.revert.staged", { revert: {} }], ["session.revert.cleared", {}], ["session.revert.committed", { to: "msg_fixture" }]] as const) {
+    const before = hints;
+    for (const [aggregateID, sessionID] of [["ses_fixture", "ses_other"], ["ses_other", "ses_fixture"], ["ses_fixture", undefined]] as const) {
+      event({ type, durable: { aggregateID, seq: 3 }, data: { sessionID, ...payload } });
+    }
+    event({ type, data: { sessionID: "ses_fixture", ...payload } });
+    check(`${version}: ${type} needs both launch-session identities`, hints === before);
+    event({ type, durable: { aggregateID: "ses_fixture", seq: 4 }, data: { sessionID: "ses_fixture", ...payload } });
+    check(`${version}: only qualified builds forward ${type}`, hints - before === Number(qualified));
+  }
+  for (const [type, data] of [["skill.updated", {}], ["mcp.status.changed", { server: "fixture-mcp" }]] as const) {
+    const before = hints;
+    event({ type, data });
+    event({ type, data, location: { directory: "/work/other" } });
+    event({ type, data, location: { directory: "/work/fixture", workspaceID: "other-workspace" } });
+    check(`${version}: ${type} needs the launch directory without a workspace ID`, hints === before);
+    event({ type, data, location: { directory: "/work/fixture" } });
+    check(`${version}: both qualified builds forward launch-directory ${type}`, hints - before === Number(qualified));
+  }
+  const beforeConfig = hints;
+  event({ type: "config.updated", location: { directory: "/work/fixture" } });
+  check(`${version}: launch-directory config notices still require 2.4.3`, hints - beforeConfig === Number(current));
+  if (!qualified) {
+    check(`${version}: an unqualified build cannot read the session title`,
+      await dispatcher.read({ kind: "sessions", limit: 1 }).then(() => false, () => true));
+    continue;
+  }
+  const query = { kind: "sessions", limit: 1 } as const;
+  const view = await dispatcher.read(query);
+  check(`${version}: the owned session title is bounded, one line and read-only`, view.items.length === 1 &&
+    view.items[0]?.title === `Owner ${"🧭".repeat(113)}…` && !view.items[0].actions.length &&
+    AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "sessions", revision: "test-revision-1234", items: view.items }));
+  title = undefined;
+  const withoutTitle = await dispatcher.read(query);
+  check(`${version}: a missing title keeps the same opaque row with a generic label`, withoutTitle.items[0]?.title === "Current session" &&
+    withoutTitle.items[0]?.id === view.items[0]?.id && withoutTitle.snapshot !== view.snapshot);
+  for (const nativeDirectory of ["/work/moved", undefined]) {
+    directory = nativeDirectory;
+    const denied = await Promise.all((["sessions", "rules"] as const).map(kind =>
+      dispatcher.read({ kind, limit: 1 }).then(() => false, () => true)));
+    check(`${version}: ${directory ? "moved" : "missing"} location refuses the same native ID in Sessions and Rules`, denied.every(Boolean));
+  }
+  directory = "/work/fixture";
+  check(`${version}: restoring the launch location restores the opaque row`, (await dispatcher.read(query)).items[0]?.id === view.items[0]?.id);
+}
+
+for (const version of ["2.0.20", "2.4.3"]) {
+  const modern = version === "2.4.3";
+  let title = "Résumé Helper";
   const { dispatcher } = opencodeNative2({
-    api: async () => { throw new Error("catalog admission must not call OpenCode"); },
+    api: async <T>(path: string): Promise<T> => {
+      if (path !== "/api/mcp") throw new Error("unexpected native read");
+      return { data: [
+        { name: "fixture-mcp", title, status: { status: "connected" } },
+        { name: "other-mcp", title: "Stale display title", status: { status: "failed", error: "private error" } },
+      ] } as T;
+    },
     version, signal: new AbortController().signal, profileOwned: false,
     session: () => undefined, sessionReady: async () => undefined, running: () => false,
   });
-  const current = version === "opencode v2.4.3";
-  check(`${version}: only qualified builds advertise native reads and never shared-profile accounts or writes`,
-    dispatcher.kinds.size === (qualified ? (current ? 8 : 6) : 0) && dispatcher.kinds.has("tasks") === current && dispatcher.kinds.has("checkpoints") === current &&
-    !dispatcher.kinds.has("accounts") && !dispatcher.actions?.size && (dispatcher.unsupported?.() === undefined) === qualified);
+  const query = { kind: "mcp", limit: 2 } as const;
+  const view = await dispatcher.read(query);
+  check(`${version}: only a connected 2.4.3 server shows its plain display title separately`,
+    view.items[0]?.title === "fixture-mcp" && view.items[0]?.description === (modern ? title : undefined) &&
+    view.items[1]?.description === undefined && !JSON.stringify(view.items).includes("private error") &&
+    AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "mcp", revision: "test-revision-1234", items: view.items }));
+  title = "https://private.fixture.invalid/raw";
+  const changed = await dispatcher.read(query);
+  check(`${version}: omitting an unsafe title keeps the registration and ID`, changed.items[0]?.description === undefined &&
+    changed.items[0]?.id === view.items[0]?.id && (changed.snapshot !== view.snapshot) === modern);
 }
+
+async function checkNativePluginStatus(): Promise<void> {
+  for (const version of ["opencode v2.0.20", "opencode v2.4.3"]) {
+    let state: { status: "active" | "failed"; error?: string } = { status: "active" };
+    const { dispatcher } = opencodeNative2({
+      api: async <T>(path: string): Promise<T> => {
+        if (path === "/api/skill") return { data: [] } as T;
+        if (path !== "/api/plugin") throw new Error("unexpected native read");
+        return { data: [{ id: "fixture-plugin", state, source: { type: "local", path: "/private/plugin.ts" } }] } as T;
+      },
+      version, signal: new AbortController().signal, profileOwned: false,
+      session: () => "ses_fixture", sessionReady: async () => "ses_fixture", running: () => false,
+    });
+    const query = { kind: "extensions", limit: 1 } as const;
+    const active = await dispatcher.read(query);
+    state = { status: "failed", error: "private error one" };
+    const failed = await dispatcher.read(query);
+    state = { status: "failed", error: "private error two" };
+    const repeated = await dispatcher.read(query);
+    const before = active.items[0], row = failed.items[0];
+    check(`${version}: a failed plugin is labelled without leaking its source or claiming it is off`,
+      before !== undefined && "category" in before && before.enabled === true && !before.description &&
+      row !== undefined && "category" in row && row.enabled === undefined && row.description === "Failed to load" && !row.actions.length &&
+      row.id === before.id && !JSON.stringify(row).includes("private") &&
+      AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "extensions", revision: "test-revision-1234", items: failed.items }));
+    check(`${version}: only a projected plugin status change alters the inventory snapshot`,
+      active.snapshot !== failed.snapshot && failed.snapshot === repeated.snapshot);
+  }
+}
+await checkNativePluginStatus();
+
+async function checkNativeSkillNames(): Promise<void> {
+  for (const version of ["opencode v2.0.20", "opencode v2.4.3"]) {
+    let name = "Review Assistant";
+    let description = "Review diffs.\nFlag defects.\u0000";
+    const { dispatcher } = opencodeNative2({
+      api: async <T>(path: string): Promise<T> => {
+        if (path === "/api/plugin") return { data: [] } as T;
+        if (path !== "/api/skill") throw new Error("unexpected native read");
+        return { data: [
+          { id: "stored-skill", name, description, path: "/private/skill/SKILL.md", content: "private skill body" },
+          { id: "unsafe-label", name: "https://private.invalid/skill", description: "See /private/skill/SKILL.md" },
+          { id: "long-label", name: "a".repeat(121), description: "🧭".repeat(241) },
+          { id: "/private/native-id", name: "/private/native-label", description: "Use file:private-resource" },
+        ] } as T;
+      },
+      version, signal: new AbortController().signal, profileOwned: false,
+      session: () => undefined, sessionReady: async () => undefined, running: () => false,
+    });
+    const query = { kind: "extensions", limit: 20 } as const;
+    const first = await dispatcher.read(query);
+    check(`${version}: plain skill labels replace storage IDs without exposing paths, URLs or content`,
+      first.items.map(row => row.title).join("|") === "Review Assistant|Skill|long-label|unsafe-label" &&
+      first.items.every(row => !row.actions.length) && !JSON.stringify(first.items).includes("private") &&
+      AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "extensions", revision: "test-revision-1234", items: first.items }));
+    const before = first.items.find(row => row.title === "Review Assistant");
+    check(`${version}: summaries are one line, bounded by code points, and omit path and address syntax`,
+      before?.description === "Review diffs. Flag defects." && first.items.find(row => row.title === "long-label")?.description === `${"🧭".repeat(239)}…` &&
+      first.items.filter(row => row.description !== undefined).length === 2);
+    description = "Review for regressions.";
+    const described = await dispatcher.read(query);
+    const newSummary = described.items.find(row => row.id === before?.id);
+    check(`${version}: changing only the summary updates the snapshot without replacing its row`,
+      newSummary?.description === description && newSummary.title === name && described.snapshot !== first.snapshot);
+    name = "Résumé Helper";
+    const updated = await dispatcher.read(query);
+    const after = updated.items.find(row => row.title === name);
+    check(`${version}: changing a reported skill label keeps its opaque ID and changes the view snapshot`,
+      before !== undefined && after?.id === before.id && updated.snapshot !== first.snapshot);
+  }
+}
+await checkNativeSkillNames();
+
+async function checkNativeBundledSkills(): Promise<void> {
+  for (const version of ["opencode v2.0.20", "opencode v2.4.3"]) {
+    const current = version.endsWith("2.4.3");
+    const bundledPath = current ? "skill://opencode/SKILL.md" : "/builtin/opencode.md";
+    let path = bundledPath;
+    const { dispatcher } = opencodeNative2({
+      api: async <T>(route: string): Promise<T> => {
+        if (route === "/api/plugin") return { data: [] } as T;
+        if (route !== "/api/skill") throw new Error("unexpected native read");
+        return { data: [
+          { id: "opencode", name: "OpenCode", path },
+          { id: "project-open", name: "OpenCode", path: "/private/opencode/SKILL.md" },
+          { id: "browser", name: "Browser", path: "skill://browser/SKILL.md" },
+          { id: "report", name: "Report", path: current ? "/builtin/report.md" : "skill://report/SKILL.md" },
+          { id: "other", name: "Other", path: current ? "skill://other/SKILL.md" : "/builtin/other.md" },
+        ] } as T;
+      },
+      version, signal: new AbortController().signal, profileOwned: false,
+      session: () => undefined, sessionReady: async () => undefined, running: () => false,
+    });
+    const query = { kind: "extensions", limit: 20 } as const;
+    const first = await dispatcher.read(query);
+    const bundled = first.items.filter(row => "origin" in row && row.origin === "builtin");
+    check(`${version}: only known bundled coordinates get a Built in label`,
+      bundled.map(row => row.title).join("|") === (current ? "Browser|OpenCode" : "OpenCode") &&
+      bundled.every(row => row.scope === "managed" && !row.actions.length) &&
+      first.items.filter(row => row.title === "OpenCode" && row.scope === "project").length === 1 &&
+      !/skill:\/\/|\/builtin\/|\/private\//.test(JSON.stringify(first.items)) &&
+      AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "extensions", revision: "test-revision-1234", items: first.items }));
+    const id = bundled.find(row => row.title === "OpenCode")?.id;
+    path = "/private/replacement/SKILL.md";
+    const changed = await dispatcher.read(query);
+    const replacement = changed.items.find(row => row.id === id);
+    check(`${version}: a project registration using the same native ID is not labelled built in`,
+      replacement?.scope === "project" && !("origin" in replacement) && changed.snapshot !== first.snapshot);
+  }
+}
+await checkNativeBundledSkills();
 
 async function checkNativeGoal(): Promise<void> {
   const sessionId = "ses_private_native_fixture";
   let current = sessionId, changeSession = false;
   let output: unknown = { id: "private-native-goal", status: "active", objective: "private objective", reason: "private reason" };
+  let jobs: unknown = [];
+  let shells: unknown = [];
   const calls: unknown[] = [];
-  const { dispatcher } = opencodeNative2({
+  const { dispatcher, event } = opencodeNative2({
     api: async <T>(path: string, init?: RequestInit): Promise<T> => {
       calls.push([path, init?.method, init?.body]);
-      if (init?.method === "GET") return { data: { id: sessionId } } as T;
+      if (path.startsWith("/api/experimental/job?")) return { data: path.includes("&kind=shell&") ? shells : jobs } as T;
+      if (init?.method === "GET") return { data: { id: sessionId, location: { directory: "/work/fixture" } } } as T;
       if (changeSession) current = "ses_other";
       return { output } as T;
     },
     version: "opencode v2.4.3", signal: new AbortController().signal, profileOwned: false,
-    session: () => current, sessionReady: async () => current, running: () => false,
+    session: () => current, sessionReady: async () => current, running: () => false, localDirectory: () => "/work/fixture",
   });
   const query = { kind: "tasks", limit: 1 } as const;
   const active = await dispatcher.read(query);
-  check("OpenCode reads the goal only through the fixed method on the launch-owned session",
+  check("OpenCode reads the goal and both job kinds only on the launch-owned session",
     JSON.stringify(calls) === JSON.stringify([[`/api/session/${sessionId}`, "GET", undefined],
-      ["/api/rpc/opencode.goal/get", "POST", JSON.stringify({ input: { sessionID: sessionId } })]]));
+      ["/api/rpc/opencode.goal/get", "POST", JSON.stringify({ input: { sessionID: sessionId } })],
+      [`/api/experimental/job?sessionID=${sessionId}&kind=subagent&descendants=false`, "GET", undefined],
+      [`/api/experimental/job?sessionID=${sessionId}&kind=shell&descendants=false`, "GET", undefined]]));
   const row = active.items[0];
   check("the goal row is schema-closed and contains no native goal or session data",
     active.items.length === 1 && row !== undefined && "taskType" in row && row.taskType === "goal" && row.state === "running" && !row.actions.length &&
@@ -118,47 +366,242 @@ async function checkNativeGoal(): Promise<void> {
   output = undefined;
   check("a missing goal envelope does not read as empty", await dispatcher.read(query).then(() => false, () => true));
   output = null;
+  const job = { kind: "subagent", sessionID: sessionId, id: "ses_private_child", childSessionID: "ses_private_child", status: "running",
+    time: { started: 1_767_225_600_000 }, title: "private job title", description: "private job description" };
+  jobs = [job];
+  const running = await dispatcher.read(query);
+  jobs = [{ ...job, status: "completed", time: { ...job.time, completed: 1_767_225_600_050 } }];
+  const terminal = await dispatcher.read(query);
+  const agent = running.items[0], done = terminal.items[0];
+  check("the direct subagent row is private, read-only and keeps its ID through completion", agent !== undefined && "taskType" in agent &&
+    agent.taskType === "agent" && agent.state === "running" && agent.title === "Background subagent" && !agent.actions.length &&
+    done?.id === agent.id && "state" in done && done.state === "completed" && running.snapshot !== terminal.snapshot &&
+    !JSON.stringify(running).includes("private") && AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "tasks", revision: "test-revision-1234", items: running.items }));
+  jobs = [{ ...job, status: "cancelled", time: { started: job.time.started + 100 } }];
+  const cancelled = (await dispatcher.read(query)).items[0];
+  check("a later job reusing a child ID has a new task ID, and cancellation is not confirmed stopped",
+    cancelled !== undefined && cancelled.id !== agent?.id && "state" in cancelled && cancelled.state === "unknown");
+  jobs = [{ ...job, sessionID: "ses_other" }];
+  check("a foreign job in the scoped inventory refuses the view", await dispatcher.read(query).then(() => false, () => true));
+  const shellId = `sh_${"a".repeat(26)}`;
+  const shell = { ...job, kind: "shell", id: shellId, shellID: shellId, command: "private command", output: "private output" };
+  jobs = [job];
+  shells = [shell];
+  const mixed = await dispatcher.read({ ...query, limit: 2 });
+  const command = mixed.items[1];
+  check("only the exact running shell row offers Stop, without raw command data or IDs", command !== undefined && "taskType" in command &&
+    command.taskType === "terminal" && command.state === "running" && command.title === "Background command" &&
+    JSON.stringify(command.actions) === JSON.stringify([{ action: "task-stop", availability: "enabled" }]) && !mixed.items[0]?.actions.length &&
+    mixed.items[0]?.id === agent?.id && command.id !== agent?.id && !JSON.stringify(mixed).includes("private") && !JSON.stringify(mixed).includes(shellId) &&
+    AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "tasks", revision: "test-revision-1234", items: mixed.items }));
+  shells = [{ ...shell, status: "error" }];
+  const failed = (await dispatcher.read({ ...query, limit: 2 })).items[1];
+  check("a failed background command keeps its opaque ID and loses Stop", failed !== undefined && "state" in failed && failed.state === "failed" && failed.id === command?.id && !failed.actions.length);
+  const directRefusal = await dispatcher.act!({ action: "task-stop", kind: "tasks", resourceId: agent!.id, key: "fixture-subagent", args: {} }, () => {})
+    .then(() => false, (err: unknown) => err instanceof NativeRefused && err.code === "failed-precondition");
+  check("the stop dispatcher never treats a subagent row as a shell command", directRefusal);
+  shells = [{ ...shell, sessionID: "ses_other" }];
+  check("foreign shell jobs cannot enter the scoped task view", await dispatcher.read(query).then(() => false, () => true));
+  jobs = [];
+  shells = [];
+  let hints = 0;
+  dispatcher.watchNative?.(() => { hints++; });
+  const jobEvent = { type: "experimental.job.updated", data: { info: job } };
+  event({ ...jobEvent, data: { info: { ...shell, sessionID: "ses_other" } } });
+  event({ ...jobEvent, data: { info: { ...job, kind: "video" } } });
+  event({ ...jobEvent, location: { directory: "/work/other" } });
+  check("foreign, other-kind, or different-location jobs do not send a native view hint", hints === 0);
+  event(jobEvent);
+  check("a native job event for the direct subagent sends one view hint", Number(hints) === 1);
+  event({ ...jobEvent, data: { info: shell }, location: { directory: "/work/fixture" } });
+  check("an owned shell event sends a view hint without a command or output", Number(hints) === 2);
   changeSession = true;
-  check("a replaced session invalidates a goal read already in flight", await dispatcher.read(query).then(() => false, () => true));
+  check("a replaced session invalidates a task read already in flight", await dispatcher.read(query).then(() => false, () => true));
 }
 await checkNativeGoal();
 
-async function checkNativeCheckpoints(): Promise<void> {
+async function checkNativeStop(): Promise<void> {
+  const id = `sh_${"a".repeat(26)}`;
+  const sessionID = "ses_owned_fixture", directory = "/work/fixture", at = 1_767_225_600_000;
+  const request = { action: "task-stop", kind: "tasks", resourceId: "opaque-fixture", key: "fixture-action-key", args: {} } as const;
+  function rig() {
+    const state = { status: "running", signal: undefined as string | undefined, completed: undefined as number | undefined, started: at,
+      responseLocation: directory, attempted: 0, reads: 0, afterWrite: () => {} };
+    const settlements: NativeSettlement[] = [];
+    const stop = nativeShellStop({
+      session: () => sessionID, localDirectory: () => directory, signal: new AbortController().signal,
+      api: async <T>(path: string, init?: RequestInit): Promise<T> => {
+        if ((init?.headers as Record<string, string> | undefined)?.["x-opencode-directory"] !== directory) throw new Error("missing directory pin");
+        if (path === `/api/experimental/job/${id}/cancel` && init?.method === "POST") {
+          state.attempted++; state.afterWrite(); return undefined as T;
+        }
+        if (path !== `/api/shell/${id}` || init?.method !== "GET") throw new Error("unexpected route");
+        state.reads++;
+        return { location: { directory: state.responseLocation }, data: { id, status: state.status, signal: state.signal,
+          metadata: { sessionID }, time: { started: state.started, completed: state.completed } } } as T;
+      },
+    }, async (_get, session, resourceId) => session === sessionID && resourceId === request.resourceId ? id : undefined);
+    const act = () => stop.act(request, result => settlements.push(result));
+    return { state, settlements, stop, act };
+  }
+  const unknown = rig();
+  unknown.state.afterWrite = () => { throw new Error("response lost"); };
+  const leftUnknown = await unknown.act().then(() => false, (err: unknown) => !(err instanceof NativeRefused));
+  check("a lost or empty stop response without native exit evidence remains unknown and sends one write",
+    leftUnknown && unknown.state.attempted === 1 && unknown.settlements.length === 0);
+  const event = { type: "shell.exited", data: { id }, location: { directory } };
+  const readCount = unknown.state.reads;
+  unknown.stop.event({ ...event, location: { directory: "/work/other" } });
+  unknown.stop.event({ ...event, data: { id: `sh_${"b".repeat(26)}` } });
+  check("foreign location or shell exit does not reconcile the action", unknown.state.reads === readCount);
+  Object.assign(unknown.state, { status: "killed", completed: at + 100 });
+  unknown.stop.event(event);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  check("a killed state without an observed exit or signal cannot claim application", unknown.settlements.length === 0);
+  Object.assign(unknown.state, { signal: "SIGTERM", started: at + 1 });
+  unknown.stop.event(event);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  check("read-back for a different native start cannot settle the action", unknown.settlements.length === 0);
+  unknown.state.started = at;
+  unknown.stop.event(event);
+  unknown.stop.event(event);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  check("the exact late exit settles once without reissuing the native write", unknown.state.attempted === 1 &&
+    Number(unknown.settlements.length) === 1 && unknown.settlements[0]?.status === "applied");
+
+  const mismatch = rig();
+  mismatch.state.responseLocation = "/work/other";
+  const refused = await mismatch.act().then(() => false, (err: unknown) => err instanceof NativeRefused);
+  check("a mismatched native shell record refuses before dispatch", refused && mismatch.state.attempted === 0);
+  const natural = rig();
+  natural.state.afterWrite = () => Object.assign(natural.state, { status: "exited", signal: "SIGTERM", completed: at + 1 });
+  await natural.act();
+  check("a 204 with a natural exit is a refusal rather than a confirmed Stop", natural.settlements[0]?.status === "refused");
+  const applied = rig();
+  applied.state.afterWrite = () => Object.assign(applied.state, { status: "killed", signal: "SIGTERM", completed: at + 1 });
+  await applied.act();
+  check("an immediate pinned killed read-back confirms the Stop", applied.state.attempted === 1 && applied.settlements[0]?.status === "applied");
+}
+await checkNativeStop();
+
+async function checkNativeCheckpoints(version: string): Promise<void> {
   const id = "ses_private_checkpoints";
   let staged = false, change = false, running = false, readCount = 0;
+  let directory = "/work/fixture", moveDuringRead = false;
   const { dispatcher } = opencodeNative2({
     api: async <T>(path: string): Promise<T> => {
       readCount++;
-      if (path === `/api/session/${id}`) return { data: { id, time: { updated: 5000 }, ...(staged && { revert: {} }) } } as T;
+      if (path === `/api/session/${id}`) return { data: { id, time: { updated: 5000 }, location: { directory }, ...(staged && { revert: {} }) } } as T;
       if (!path.startsWith(`/api/session/${id}/message?`)) throw new Error("unexpected checkpoint route");
       if (change) staged = true;
+      if (moveDuringRead) directory = "/work/moved";
       return { data: [
         { id: "msg_private_user", type: "user", text: "private prompt", time: { created: 3000 } },
         { id: "msg_private_assistant", type: "assistant", content: [{ type: "tool", input: "private input" }] },
         { id: "msg_private_compaction", type: "compaction", summary: "private summary" },
       ], cursor: {} } as T;
     },
-    version: "opencode v2.4.3", signal: new AbortController().signal, profileOwned: false,
+    version, signal: new AbortController().signal, profileOwned: false, localDirectory: () => "/work/fixture",
     session: () => id, sessionReady: async () => id, running: () => running,
   });
   const query = { kind: "checkpoints", limit: 1 } as const;
   const list = await dispatcher.read(query);
   const session = await dispatcher.read({ kind: "sessions", limit: 1 });
   const row = list.items[0];
-  check("OpenCode checkpoints expose only a private conversation boundary with its opaque session row",
+  check(`${version}: checkpoints expose only a private conversation boundary with its opaque session row`,
     list.items.length === 1 && row !== undefined && "checkpointType" in row && row.checkpointType === "conversation" &&
     row.sessionId === session.items[0]?.id && row.scope === "session" && !row.actions.length && !JSON.stringify(list).includes("private") &&
     AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "checkpoints", revision: "test-revision-1234", items: list.items }));
   running = true;
   const before = readCount;
   const denied = () => dispatcher.read(query).then(() => false, () => true);
-  check("OpenCode does not read checkpoints of a running session", await denied() && readCount === before);
+  check(`${version}: does not read checkpoints of a running session`, await denied() && readCount === before);
   running = false; staged = true;
-  check("OpenCode refuses a staged revert rather than advertising hidden points", await denied());
+  check(`${version}: refuses a staged revert rather than advertising hidden points`, await denied());
   staged = false; change = true;
-  check("OpenCode refuses a revert staged while paging its checkpoint source", await denied());
+  check(`${version}: refuses a revert staged while paging its checkpoint source`, await denied());
+  staged = false; change = false; moveDuringRead = true;
+  check(`${version}: refuses checkpoints if the current session moves during the read`, await denied());
 }
-await checkNativeCheckpoints();
+for (const version of ["2.0.20", "2.4.3"]) await checkNativeCheckpoints(version);
+
+async function checkForkSource() {
+  const id = "ses_owned";
+  const directory = "/work/fixture";
+  let nativeDirectory = directory;
+  let connectorBusy = false, nativeBusy = false, staged = false, moveDuringExport = false;
+  let exports = 0;
+  const info = () => ({ id, location: { directory: nativeDirectory }, time: { updated: 100 }, ...(staged && { revert: {} }) });
+  const bytes = () => Buffer.from(JSON.stringify({ data: { info: info(), messages: [] } }));
+  const signal = new AbortController().signal;
+  const forkSource = openCodeForkSource({
+    api: async <T>(path: string) => {
+      if (path === "/api/session/active") return { data: nativeBusy ? { [id]: {} } : {} } as T;
+      if (path !== `/api/session/${id}`) throw new Error("unexpected fork source route");
+      return { data: info() } as T;
+    },
+    exportBytes: async (target, _signal, limit) => {
+      if (target !== id || limit !== 2 * 1024 * 1024) throw new Error("unexpected fork source scope");
+      exports++;
+      const captured = bytes();
+      if (moveDuringExport) nativeDirectory = "/work/moved";
+      return captured;
+    },
+    signal, root: () => ({ id, directory }), runtimeId: () => "fork-runtime", busy: () => connectorBusy,
+  });
+  const request = { op: "fork-source", directory };
+  const read = (options = {}) => forkSource({ ...request, ...options }, signal);
+  const prepared = await read();
+  check("fork source prepares only a digest and capture returns exactly its bytes", prepared.ok === true &&
+    typeof prepared.revision === "string" && prepared.snapshot === undefined && (await read({ revision: prepared.revision })).snapshot === bytes().toString("base64"));
+  const before = exports;
+  connectorBusy = true;
+  check("fork source does not export a busy connector session", (await read()).ok === false && exports === before);
+  connectorBusy = false; nativeBusy = true;
+  check("fork source does not export a natively running session", (await read()).ok === false && exports === before);
+  nativeBusy = false; staged = true;
+  check("fork source does not export while a revert is staged", (await read()).ok === false && exports === before);
+  staged = false;
+  check("fork source rejects directory and selector overrides without exporting", (await read({ directory: "/work/other" })).ok === false &&
+    (await read({ sessionId: "ses_other" })).ok === false && exports === before);
+  moveDuringExport = true;
+  check("fork source discards export if the root moves during the read", (await read({ revision: prepared.revision })).ok === false && exports === before + 1);
+}
+await checkForkSource();
+
+async function checkApprovedForkDestination() {
+  const id = "ses_source";
+  const directory = "/work/fixture";
+  const source = { id, directory, data: { info: { id }, messages: [] } };
+  let imported = false, failFork = false, movedFork = false;
+  let mutations: string[] = [];
+  const session = (sessionId: string, cwd = directory) => ({ data: { id: sessionId, location: { directory: cwd } } });
+  const fork = () => forkApprovedOpenCodeSession(async <T>(path: string, init?: RequestInit) => {
+    if (init?.method) mutations.push(`${init.method} ${path}`);
+    if (path === "/api/experimental/session/import") { imported = true; return session(id) as T; }
+    if (path === `/api/session/${id}/fork`) {
+      if (failFork) throw new Error("fixture fork refusal");
+      return session("ses_forked") as T;
+    }
+    if (path === `/api/session/${id}`) {
+      if (init?.method === "DELETE") { imported = false; return undefined as T; }
+      if (imported) return session(id) as T;
+      throw new OpenCodeHttpError(404, undefined, undefined, "fixture missing session");
+    }
+    if (path === "/api/session/ses_forked") return session("ses_forked", movedFork ? "/work/other" : directory) as T;
+    throw new Error("unexpected fork destination route");
+  }, source);
+  check("approved fork adopts the verified new native ID after deleting the import", (await fork()).id === "ses_forked" && !imported && mutations.length === 3);
+  const refused = () => fork().then(() => false, () => true);
+  mutations = []; imported = true;
+  check("approved fork refuses an existing source ID without writing to that store", await refused() && mutations.length === 0);
+  imported = false; failFork = true;
+  check("approved fork removes its temporary import on native fork refusal without creating a fallback session", await refused() && !imported && mutations.length === 3);
+  failFork = false; movedFork = true;
+  check("approved fork refuses a new ID at a different native location", await refused() && !imported);
+}
+await checkApprovedForkDestination();
+
 const historyPaths: string[] = [];
 const historyRows = await openCodeHistoryRows(async (path) => {
   historyPaths.push(path);
@@ -224,8 +667,8 @@ async function checkCompact(): Promise<void> {
     check(`OpenCode Compact cannot confirm a ${kind === "move" ? "replaced session" : "different record"}`, !result.ok &&
       result.error instanceof Error && result.error.message === "OpenCode did not confirm the result of Compact.");
   }
-  check("only the exact OpenCode 2.4.3 build qualifies for Compact", supportsCompact2("opencode v2.4.3") &&
-    [undefined, "2.4.2", "2.0.20", "2.4.3-rc.1", "2.4.4"].every(v => !supportsCompact2(v)));
+  check("only the qualified OpenCode builds offer Compact", ["opencode v2.0.20", "opencode v2.4.3"].every(supportsCompact2) &&
+    [undefined, "2.0.19", "2.0.20-rc.1", "2.4.2", "2.4.3-rc.1", "2.4.4"].every(v => !supportsCompact2(v)));
 }
 await checkCompact();
 const WAIT = 15_000;
@@ -472,8 +915,8 @@ try {
   check("the plugin came online and serves its agent endpoint", served);
   await sleep(300);
   const row = webEp.getRoster().find((p: Presence) => p.card.id === `${A}.cody`);
-  check("presence says it serves interrupt, the owner's turns with images, usage, the model switch and the read-back",
-    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: true, nativeActions: false }), row?.agentEndpoint);
+  check("presence advertises the supported owner methods and native action read-back",
+    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: true, nativeActions: true }), row?.agentEndpoint);
 
   const nativeArgs = { runtimeId: addressOf(W.cody).runtimeId! };
   const [accounts, empty, failed, nativeSibling] = await Promise.all([
@@ -488,6 +931,9 @@ try {
     verdict(failed) === "unavailable/not-executed" && verdict(nativeSibling) === "permission-denied/not-executed" &&
     !nativeWire.includes("never-forward-this-value") && calls.length === 0,
     [verdict(accounts), verdict(empty), verdict(failed), verdict(nativeSibling)]);
+  const siblingStop = await call(siblingEp, "native-action", { ...nativeArgs, revision: "scope-rev-0123456",
+    key: "scope-key-0123456789", action: "task-stop", resourceId: "scope-resource-012345", args: {} });
+  check("a sibling principal cannot reach native Stop", verdict(siblingStop) === "permission-denied/not-executed" && calls.length === 0, verdict(siblingStop));
   const nativeHint = () => webEp.getRoster().find((p: Presence) => p.card.id === `${A}.cody`)?.nativeControls;
   const initialHint = nativeHint();
   const mcpEvent = { type: "mcp.status.changed", data: { server: "native-name-not-for-presence" } };
@@ -501,6 +947,58 @@ try {
   const advanced = await until(() => (nativeHint()?.seq ?? -1) > (initialHint?.seq ?? -1), 5_000);
   check("OpenCode MCP status events in the launch location publish only the owner counter",
     advanced && same(Object.keys(nativeHint() ?? {}), ["seq"]));
+
+  const beforeSkill = nativeHint();
+  const skillEvent = { type: "skill.updated", data: {} };
+  ctx.feed({ ...skillEvent, location: { directory: "/work/other" } });
+  ctx.feed({ ...skillEvent, location: { ...location, workspaceID: "another-workspace" } });
+  ctx.feed(skillEvent);
+  await sleep(250);
+  check("OpenCode skill events outside the launch location do not advance the owner counter",
+    beforeSkill !== undefined && same(nativeHint(), beforeSkill));
+  ctx.feed({ ...skillEvent, location });
+  const skillChanged = await until(() => (nativeHint()?.seq ?? -1) > (beforeSkill?.seq ?? -1), 5_000);
+  check("OpenCode skill changes in the launch location publish only the owner counter",
+    skillChanged && same(Object.keys(nativeHint() ?? {}), ["seq"]));
+
+  const beforeConfig = nativeHint();
+  const configEvent = { type: "config.updated", data: {} };
+  ctx.feed({ ...configEvent, location: { directory: "/work/other" } });
+  ctx.feed({ ...configEvent, location: { ...location, workspaceID: "another-workspace" } });
+  ctx.feed(configEvent);
+  await sleep(250);
+  check("OpenCode config events outside the launch location do not advance the owner counter",
+    beforeConfig !== undefined && same(nativeHint(), beforeConfig));
+  ctx.feed({ ...configEvent, location });
+  const configChanged = await until(() => (nativeHint()?.seq ?? -1) > (beforeConfig?.seq ?? -1), 5_000);
+  check("OpenCode config changes in the launch location publish only the owner counter",
+    configChanged && same(Object.keys(nativeHint() ?? {}), ["seq"]));
+
+  const beforeRules = nativeHint();
+  const rulesData = { sessionID: SID, permissions: [{ action: "fixture", resource: "private-matcher-not-for-presence", effect: "deny" }] };
+  ctx.feed({ type: "session.permissions", durable: { aggregateID: "ses_sibling", seq: ++seq }, data: rulesData });
+  ctx.feed({ type: "session.permissions", durable: { aggregateID: SID, seq: ++seq }, data: { ...rulesData, sessionID: "ses_sibling" } });
+  ctx.feed({ type: "session.permissions", data: rulesData });
+  await sleep(250);
+  check("OpenCode permission events without both launch-session identities do not advance the counter",
+    beforeRules !== undefined && same(nativeHint(), beforeRules));
+  ctx.feed({ type: "session.permissions", durable: { aggregateID: SID, seq: ++seq }, data: rulesData });
+  const rulesChanged = await until(() => (nativeHint()?.seq ?? -1) > (beforeRules?.seq ?? -1), 5_000);
+  check("OpenCode permission changes for the launch session publish only the owner counter",
+    rulesChanged && same(Object.keys(nativeHint() ?? {}), ["seq"]));
+
+  for (const [type, label] of [["session.archived", "archive"], ["session.unarchived", "restore"]] as const) {
+    const before = nativeHint();
+    ctx.feed({ type, durable: { aggregateID: "ses_sibling", seq: ++seq }, data: { sessionID: "ses_sibling" } });
+    ctx.feed({ type, durable: { aggregateID: SID, seq: ++seq }, data: { sessionID: "ses_sibling" } });
+    ctx.feed({ type, data: { sessionID: SID } });
+    await sleep(250);
+    check(`OpenCode ${label} events without both launch-session identities leave the counter unchanged`,
+      before !== undefined && same(nativeHint(), before));
+    ctx.feed({ type, durable: { aggregateID: SID, seq: ++seq }, data: { sessionID: SID } });
+    const moved = await until(() => (nativeHint()?.seq ?? -1) > (before?.seq ?? -1), 5_000);
+    check(`OpenCode ${label} of the launch session publishes only the owner counter`, moved && same(Object.keys(nativeHint() ?? {}), ["seq"]));
+  }
 
   const beforeGoal = nativeHint();
   const goalEvent = { type: "rpc.opencode.goal.changed", data: { sessionID: SID, goal: { objective: "private-native-objective" } } };

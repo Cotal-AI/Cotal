@@ -425,6 +425,8 @@ export interface IssuedBinding {
 
 /** Options shaping a minted user's permissions. */
 export interface MintOpts {
+  /** Opt-in issuance or teardown write to one offline-address lifecycle marker. */
+  dmAddressFence?: { owner: string; actor: string; lifecycleUid: string };
   /** Routing decision from trusted space state. Omission preserves legacy channel grants. */
   pluginChannelsEnabled?: boolean;
   /** One-shot provisioner mint for creating the disabled channel-routing record. */

@@ -45,6 +45,7 @@ export interface FixtureRequest {
   decidedAt?: string;
   actor?: string;
   lifecycleUid?: string;
+  dmAddressFenceSequence?: number;
   material?: Record<string, unknown>;
   phase?: "live" | "retired" | "terminal";
 }
@@ -85,7 +86,7 @@ const contractGrant = (owner: string, actor: string, s: Approved) => ({
 });
 
 /** `human` is the fixture human session every authenticated request must present. */
-export async function startApprovalAuthority(o: { home: string; human: string }): Promise<ApprovalAuthority> {
+export async function startApprovalAuthority(o: { home: string; human: string; reuseTerminalNameActor?: boolean; openDmAddress?: (binding: {space:string;owner:string;actor:string;lifecycleUid:string}) => Promise<number> }): Promise<ApprovalAuthority> {
   // The replay's registry rows land under COTAL_HOME, so it must already be this fixture's home.
   if (process.env.COTAL_HOME !== o.home) throw new Error("start the approval authority only after process.env.COTAL_HOME is set to its home");
   const key = join(o.home, "authority.key"), caFile = join(o.home, "authority.crt");
@@ -108,16 +109,29 @@ export async function startApprovalAuthority(o: { home: string; human: string })
     (mesh.local ? !!findManagedActor(mesh.local.stateDir, mesh.owner, row.actor) : row.phase === "live"));
 
   const issue = async (row: FixtureRequest, mesh: Mesh) => {
-    const actor = row.actor ?? `pa_${base32(26)}`;
+    // Optional hosted-name behavior: a newly approved request can retain a terminal predecessor's
+    // actor, but never its lifecycle or secret. Existing fixture users retain the random-actor mode.
+    const prior = o.reuseTerminalNameActor ? [...requests.values()].reverse().find(r => r.space === row.space && r.label === row.label && r.phase === "terminal") : undefined;
+    const actor = row.actor ?? prior?.actor ?? `pa_${base32(26)}`;
     const lifecycleUid = row.lifecycleUid ?? mintLifecycleUid(), owner = mesh.owner;
     Object.assign(row, { actor, lifecycleUid, phase: "live" });
     const grant = contractGrant(owner, actor, row.approved!);
+    if (o.openDmAddress && row.dmAddressFenceSequence === undefined) {
+      if (!mesh.local) throw new Error("offline address issuance requires a broker provisioner");
+      row.dmAddressFenceSequence = await o.openDmAddress({ space: row.space, owner, actor, lifecycleUid });
+    }
     if (mesh.local) {
       const next = { scope: grant.scope, ...(grant.role ? { role: grant.role } : {}),
         allowSubscribe: grant.allowSubscribe, allowPublish: grant.allowPublish, tokenHash: row.tokenHash, lifecycleUid };
-      grantManagedActor(mesh.local.stateDir, { ...next, owner, actor, parent: `${owner}.cli`, label: row.label, custody: { kind: "foreground" } });
-      await provisionAgentDurables(mesh.local.provisioner, { owner, actor, lifecycleUid },
+      const local = mesh.local;
+      const grantActor = () => grantManagedActor(local.stateDir, { ...next, owner, actor, parent: `${owner}.cli`, label: row.label, custody: { kind: "foreground" } });
+      if (row.dmAddressFenceSequence === undefined) grantActor();
+      await provisionAgentDurables(local.provisioner, { owner, actor, lifecycleUid },
         { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) });
+      if (row.dmAddressFenceSequence !== undefined) {
+        await local.provisioner.assertDmAddressInbox(owner, actor, lifecycleUid, row.dmAddressFenceSequence);
+        grantActor();
+      }
     }
     Object.assign(row, { state: "issued", actor, lifecycleUid, phase: "live", material: {
       v: 1, requestId: row.requestId, space: row.space, owner, actor, lifecycleUid, grant, policy: eventPolicy(row.space),
@@ -137,8 +151,8 @@ export async function startApprovalAuthority(o: { home: string; human: string })
     if (row.phase === "retired" && retirement.driverRan) {
       if (mesh.local) {
         const target = principalKey(mesh.owner, row.actor!).key;
-        const creds = await mintCreds(mesh.local.auth, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: target, lifecycleUid: row.lifecycleUid! } });
-        await deprovisionAgent({ servers: mesh.local.servers, space: row.space, targetId: target, lifecycleUid: row.lifecycleUid!, creds });
+        const creds = await mintCreds(mesh.local.auth, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: target, lifecycleUid: row.lifecycleUid! }, ...(row.dmAddressFenceSequence === undefined ? {} : {dmAddressFence: {owner: mesh.owner, actor: row.actor!, lifecycleUid: row.lifecycleUid!}}) });
+        await deprovisionAgent({ servers: mesh.local.servers, space: row.space, targetId: target, lifecycleUid: row.lifecycleUid!, dmAddressFenceSequence: row.dmAddressFenceSequence, creds });
       }
       row.phase = "terminal";
     }

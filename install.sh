@@ -1266,6 +1266,71 @@ report_path_setup() {
 }
 
 # The child shell can inspect PATH, but cannot clear its parent's command cache or aliases.
+# The Cotal app's Linux package carries Cotal itself: its bundled CLI on its own Node, linked
+# as /usr/bin/cotal. One computer runs one Cotal, so with the app installed this installer
+# adds no second copy and the app's updates keep the terminal command current.
+desktop_command() {
+  if [ "$OS" = linux ]; then
+    [ -e /usr/lib/Cotal/runtime/desktop-runtime.json ] && printf '%s\n' /usr/lib/Cotal/bin/cotal
+    return $?
+  fi
+  [ "$OS" = darwin ] || return 1
+  _record="$HOME/Library/Application Support/ai.cotal.desktop/command-line.json"
+  _record_bin=$(/usr/bin/plutil -extract bin raw -o - -- "$_record" 2>/dev/null) || _record_bin=""
+  for _candidate in "$_record_bin" "$HOME/Applications/Cotal.app/Contents/Resources/bin" /Applications/Cotal.app/Contents/Resources/bin; do
+    case "$_candidate" in /*.app/Contents/Resources/bin) ;; *) continue ;; esac
+    _resources=$(cd -P "$_candidate/.." 2>/dev/null && pwd -P) || continue
+    case "$_resources/" in */AppTranslocation/*) continue ;; esac
+    [ -e "$_resources/runtime/desktop-runtime.json" ] || continue
+    _mount=$(/usr/bin/stat -f %m "$_resources" 2>/dev/null) || continue
+    if [ "$_mount" != / ] && /sbin/mount | awk -v where="$_mount" '
+      { start = index($0, " on " where " ("); if (start && substr($0, start) ~ /[, (]read-only[,)]/) found = 1 }
+      END { exit !found }'; then continue; fi
+    printf '%s\n' "$_resources/bin/cotal"
+    return 0
+  done
+  return 1
+}
+
+use_desktop_command() {
+  _app=$1
+  [ -f "${_app%/bin/cotal}/runtime/desktop-runtime.json" ] && [ -f "$_app" ] && [ -x "$_app" ] ||
+    die "The Cotal app is installed, but its cotal command is missing or damaged." \
+      "Reinstall the Cotal app, then run this installer again."
+  _app_version=$(COTAL_SKIP_CONNECTOR_SEED=1 COTAL_NO_UPDATE_CHECK=1 "$_app" --version 2>/dev/null | sed -n '1s/^cotal-ai //p')
+  [ -n "$_app_version" ] || die "The Cotal app is installed, but its cotal command did not start." \
+    "Reinstall the Cotal app, then run this installer again."
+  if [ "$OPT_VERSION" != latest ] && [ "$OPT_VERSION" != "$_app_version" ]; then
+    die "The Cotal app on this computer provides Cotal $_app_version, so this installer will not add Cotal $OPT_VERSION beside it." \
+      "Cotal updates with the app. Use the app's update to change versions."
+  fi
+  _app_entry=$(resolved_target "$_app") || _app_entry=""
+  # The app already moved this launcher onto its own command: that is the app's cotal, not a second one.
+  if [ -L "$BIN_DIR/cotal" ] && _own=$(resolved_target "$BIN_DIR/cotal") && [ -n "$_app_entry" ] && [ "$_own" = "$_app_entry" ]; then
+    :
+  elif [ "$OS" = darwin ] && [ -f "$BIN_DIR/cotal" ] && [ ! -L "$BIN_DIR/cotal" ] &&
+    printf '#!/bin/sh\n# Cotal app command\nexec %s "$@"\n' "$(shquote "$_app")" | cmp -s - "$BIN_DIR/cotal"; then
+    :
+  elif [ -e "$BIN_DIR/cotal" ] || [ -L "$BIN_DIR/cotal" ]; then
+    die "This computer has two Cotal installations: the Cotal app and $(tildify "$BIN_DIR/cotal")." \
+      "Open the Cotal app; it moves the terminal command onto its own installation."
+  fi
+  if [ "$OS" = darwin ]; then
+    ok_line "$PLATFORM_LABEL"
+    ok_line "Cotal $_app_version $S_SEP installed with the Cotal app"
+    dim_line "The cotal command is $(tildify "$_app") and updates with the app. Nothing else was installed."
+    return 0
+  fi
+  _linked=$(resolved_target /usr/bin/cotal) || _linked=""
+  if [ -z "$_linked" ] || [ "$_linked" != "$_app_entry" ]; then
+    die "The Cotal app is installed, but /usr/bin/cotal does not run it." \
+      "Reinstall the Cotal app package so it links /usr/bin/cotal, then run this installer again."
+  fi
+  ok_line "$PLATFORM_LABEL"
+  ok_line "Cotal $_app_version $S_SEP installed with the Cotal app"
+  dim_line "The cotal command is /usr/bin/cotal and updates with the app. Nothing else was installed."
+}
+
 report_path_selection() {
   _selected=$(command -v cotal 2>/dev/null || true)
   _selected_target=""
@@ -1488,6 +1553,11 @@ main() {
   if [ -d "$BIN_DIR/cotal" ]; then
     die "$(shquote "$BIN_DIR/cotal") is a directory." \
       "Move the directory aside or set COTAL_BIN_DIR to a different launcher directory."
+  fi
+
+  if _desktop=$(desktop_command); then
+    use_desktop_command "$_desktop"
+    exit 0
   fi
 
   # A recorded service may still run the npm installation after the shell install. Do not

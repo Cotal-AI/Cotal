@@ -64,7 +64,10 @@ const bridge = {
       case "extensions": return { rows: [
         { key: "plugin:cotal", category: "plugin", name: "cotal", description: "Cotal mesh", version: "0.1.0", enabled: true, source: "user" },
         { key: "plugin:irc", category: "plugin", name: "irc", description: null, version: "", enabled: false, source: "bundled" },
+        { key: "plugin:unready", category: "plugin", name: "unready", description: "Plugin description", enabled: false, loadFailed: true,
+          error: "/var/tmp/private diagnostic", source: "user" },
         { key: "skill:/notes", category: "skill", name: "notes", description: "Write notes" },
+        { key: "skill:/disabled-on-cotal", category: "skill", name: "disabled-on-cotal", enabled: false },
       ] };
       case "sessions": return { rows: store.sessions.map((s) => ({ ...s })) };
       case "history": {
@@ -121,9 +124,17 @@ check("no MCP row offers an action, and none carries a command, URL or native na
 const ext = await read(managed, "extensions");
 const plugins = ext.items.filter((r) => r.category === "plugin");
 check("plugins and skills are told apart, a bundled plugin is builtin, an empty version is absent",
-  plugins.length === 2 && ext.items.filter((r) => r.category === "skill").length === 1
+  plugins.length === 3 && ext.items.filter((r) => r.category === "skill").length === 2
   && plugins.find((r) => r.title === "irc")?.origin === "builtin" && !("version" in plugins.find((r) => r.title === "irc")!)
-  && plugins.find((r) => r.title === "cotal")?.version === "0.1.0" && !("enabled" in ext.items.find((r) => r.category === "skill")!), ext.items);
+  && plugins.find((r) => r.title === "cotal")?.version === "0.1.0" && !("enabled" in ext.items.find((r) => r.title === "notes")!), ext.items);
+const offSkill = ext.items.find((r) => r.title === "disabled-on-cotal");
+check("a known disabled skill stays read-only and carries the native Off state",
+  offSkill?.category === "skill" && offSkill.enabled === false && (offSkill.actions as unknown[]).length === 0, offSkill);
+const failedPlugin = plugins.find((r) => r.title === "unready");
+check("a plugin load failure is distinct from Off and never exposes native diagnostic details or actions",
+  failedPlugin?.description === "Failed to load" && !("enabled" in failedPlugin) && (failedPlugin.actions as unknown[]).length === 0 &&
+  plugins.find((r) => r.title === "irc")?.enabled === false && plugins.find((r) => r.title === "cotal")?.enabled === true &&
+  !JSON.stringify(ext).includes("private diagnostic") && !JSON.stringify(ext).includes("loadFailed"), ext.items);
 
 const settings = await read(managed, "settings");
 check("the approval mode is read back and not editable", settings.items.length === 1 && settings.items[0]!.value === "manual"

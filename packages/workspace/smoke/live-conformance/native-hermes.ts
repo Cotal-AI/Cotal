@@ -11,7 +11,7 @@ import { appendFileSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, type ModelChoicesOutput, type NativeActionOutput, type NativeControlsOutput } from "@cotal-ai/core";
 import { AgentCallFailed } from "../../src/owner-session/index.js";
 import type { CellResult, RunCtx, SeatProbe } from "./cells.js";
 
@@ -417,6 +417,31 @@ async function writes(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   return result(24, name, ok ? "pass" : "fail", `${notes.join("; ")}; two owners one key: applied ${applied}, repeat refused ${repeat}, state ${stateRead}, second owner read-back ${readBack}; state.db: one session renamed ${renamed.length === 1}, others unchanged ${othersSame}, archive ${archived ? stateOf(archived) : "-"} on that session only ${archivedOnDisk.length === 1}, unarchive ${unarchived ? stateOf(unarchived) : "-"} restored ${restored}`);
 }
 
+async function modelChoices(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "Hermes live model choices";
+  if (!p.providerSaw || !ctx.nativeObserverRefused) return result(28, name, "no-evidence", "requires the scripted provider and static auth");
+  const since = Date.now();
+  const frames = p.frames().length;
+  const first = await call<ModelChoicesOutput>(p, "model-choices", { query: " MOCK-MODEL " });
+  if (!first.ok) return result(28, name, "fail", `model-choices ${refusal(first)}: ${first.error}`);
+  const pinned = AGENT_CONTRACTS["model-choices"].output.validate(first.data) && first.data.runtime.id === runtime(p);
+  const listed = first.data.items.map((row) => row.model).join(",") === "mock-model,mock-model-2" && !first.data.more;
+  const efforts = first.data.items.every((row) => row.variants.join(",") === "high,low,max,medium,minimal,none,ultra,xhigh");
+  const missing = await call<ModelChoicesOutput>(p, "model-choices", { query: "unlisted-fixture-model" });
+  const empty = missing.ok && missing.data.items.length === 0 && !missing.data.more;
+  const other = await ctx.connectOwner();
+  const agrees = await (async () => {
+    try {
+      const again = await call<ModelChoicesOutput>({ ...p, mesh: other }, "model-choices", { query: "mock-model" });
+      return again.ok && JSON.stringify(again.data) === JSON.stringify(first.data);
+    } finally { await other.close(); }
+  })();
+  const denied = await ctx.nativeObserverRefused(p.seat, runtime(p), "model-choices");
+  const quiet = p.providerSaw(since).length === 0 && !p.frames().slice(frames).some((f) => f.plane === "events" && f.events.some((e) => e.type === "RUN_STARTED"));
+  return result(28, name, pinned && listed && efforts && empty && agrees && denied && quiet ? "pass" : "fail",
+    `closed and pinned ${pinned}; provider IDs ${listed}; gateway efforts ${efforts}; empty search ${empty}; second owner ${agrees}; observer refused ${denied}; no turn ${quiet}`);
+}
+
 export const HERMES_NATIVE_CELLS: readonly Cell[] = [
   [16, "Hermes native discovery and a second owner", discovery],
   [17, "Hermes native controls answer only the owner, privately", admission],
@@ -427,4 +452,5 @@ export const HERMES_NATIVE_CELLS: readonly Cell[] = [
   [22, "Hermes approval mode read back; /yolo and remembering approvals refused", settingsAndWidening],
   [23, "Hermes lists the current session’s background delegations", tasks],
   [24, "Hermes session writes land in state.db once; stale and foreign refused", writes],
+  [28, "Hermes live model choices", modelChoices],
 ];
