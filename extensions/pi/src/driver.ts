@@ -118,6 +118,13 @@ export class PiDriver {
     return this._state;
   }
 
+  /** Pi and this driver have no turn, batch, take or command in flight, so Pi is not writing its
+   *  session file. */
+  get forkIdle(): boolean {
+    return this._state === "idle" && this.context !== undefined && !this.running && this.context.isIdle() &&
+      this.batches.length === 0 && !this.taking && !this.commandTaking && this.mesh.queuedCommands === 0;
+  }
+
   /** Cooperative sleep gate: verify Pi and this driver have no turn, batch, take, or command in flight,
    *  and no workflow turn or turn pull is held on the mesh side. The synchronous checkpoint runs
    *  only before a new latch, so a failed write leaves the gate down. */

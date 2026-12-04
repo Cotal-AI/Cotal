@@ -1393,6 +1393,8 @@
     "smoke:pi-list-models": "tsx extensions/pi/smoke/list-models.smoke.ts",
     "smoke:pi-role-hold": "tsx extensions/pi/smoke/role-hold.smoke.ts",
     "smoke:pi-mention-label": "tsx extensions/pi/smoke/mention-label.smoke.ts",
+    "smoke:pi-live-fork": "tsx extensions/pi/smoke/live-fork.smoke.ts",
+    "smoke:pi-live-fork-host": "tsx extensions/pi/smoke/live-fork-host.smoke.ts",
     "smoke:pi-events-reestablish": "pnpm --filter @cotal-ai/connector-core build && tsx extensions/pi/smoke/events-reestablish.smoke.ts",
     "smoke:pi-agui-payloads": "tsx extensions/pi/smoke/agui-payloads.smoke.ts",
     "smoke:pi-approvals": "tsx extensions/pi/smoke/approvals.smoke.ts",
