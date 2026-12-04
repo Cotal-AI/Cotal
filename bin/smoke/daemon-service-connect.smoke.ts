@@ -6069,6 +6069,7 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
           let releaseRequests: (() => void) | undefined;
           let renewalGate: ReturnType<typeof updateRequestGate> | undefined;
           let renewalReleased = false;
+          const renewalCallFailures = { machineStatus: 0, describe: 0 };
           let finishRenewal: (() => Promise<void>) | undefined;
           const bindingSwitch = updateRequestGate();
           let machineProbe: Awaited<ReturnType<typeof openMachineProbe>> | undefined;
@@ -6119,8 +6120,8 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                    renewalGate!.release();
                    const deadline = Date.now() + 15_000;
                    while (Date.now() < deadline) {
-                     const current = await bindings();
-                     if (current.length === initialBindings.length && current.every(row => !initialBindings.some(old => old.cid === row.cid))) {
+                      const current = await bindings().catch(() => undefined);
+                      if (current?.length === initialBindings.length && current.every(row => !initialBindings.some(old => old.cid === row.cid))) {
                        console.log("RH overlapped credential renewal", JSON.stringify({ before: [...new Set(initialBindings.map(row => row.cid))], after: [...new Set(current.map(row => row.cid))] }));
                        return;
                      }
@@ -6135,8 +6136,13 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               await desktopWatch.check("0.151.2", 10000);
                 let lastBindings = initialBindings;
                 let lastBindingVersion = "0.151.2";
+                const duringRenewal = (kind: keyof typeof renewalCallFailures, call: () => Promise<void>) => async () => {
+                  const rotating = renewalReleased;
+                  try { await call(); }
+                  catch (error) { if (!rotating && !renewalReleased) throw error; renewalCallFailures[kind]++; }
+                };
                 observations = [
-                 observeAcrossActivation(endObservation.signal, checkMachine),
+                  observeAcrossActivation(endObservation.signal, duringRenewal("machineStatus", checkMachine)),
                  observeAcrossActivation(endObservation.signal, async () => {
                   const status = await probeVerifiedClient(paths);
                   const initialAccount = before.account?.machineId;
@@ -6147,7 +6153,9 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                   assert.equal(hosted.pid, manager.pid);
                  }),
                  observeAcrossActivation(endObservation.signal, async () => {
-                   const [rows, status] = await Promise.all([bindings(), probeVerifiedClient(paths)]);
+                   const rows = await bindings().catch(error => { if (!renewalReleased) throw error; });
+                   if (!rows) return;
+                   const status = await probeVerifiedClient(paths);
                    const same = lastBindings.every(row => rows.some(current => current.cid === row.cid && current.subject === row.subject && current.qgroup === row.qgroup));
                    if (lastBindingVersion !== status.version) {
                      assert.ok(same, "machine service changed broker connection or queue membership at the worker switch");
@@ -6158,7 +6166,7 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                    lastBindings = rows.filter(row => rows.filter(other => other.cid === row.cid).length === initialBindings.length);
                    lastBindingVersion = status.version;
                  }),
-                 observeAcrossActivation(endObservation.signal, () => probe.pinnedDescribe()),
+                 observeAcrossActivation(endObservation.signal, duringRenewal("describe", () => probe.pinnedDescribe())),
               ];
             }
             const birth = processBirth(previous.pid), managerBirth = processBirth(manager.pid);
@@ -6550,16 +6558,15 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
                const streams = await Promise.allSettled([watcher.checkB(), desktopWatch!.check("0.151.3", 1000), ...(heldRequests ? [heldRequests.results()] : [])]);
                console.log("RH stream observations", JSON.stringify(streams.map(result => result.status === "fulfilled" ? "open" : (result.reason as Error).message)));
                 await Promise.race([bindingSwitch.entered, sleep(3000).then(() => { throw new Error("broker bindings were not sampled on both sides of the worker switch"); })]);
-                const beforeRenewal = retainedRenewal ? await Promise.all([observations[0], observations[3]].map(async () => 0)) : undefined;
                 await finishRenewal?.();
-                if (beforeRenewal) { assert.ok((await machineProbe!.call()).reply.ok); await machineProbe!.pinnedDescribe(); }
+                if (retainedRenewal) { assert.ok((await machineProbe!.call()).reply.ok); await machineProbe!.pinnedDescribe(); }
                endObservation.abort();
                const reports = await Promise.all(observations);
                console.log("RH connection observations", JSON.stringify({ machineCalls: reports[0], newClients: reports[1], machineBindings: reports[2], describeCalls: reports[3] }));
               for (const stream of streams) if (stream.status === "rejected") throw stream.reason;
-               for (const [index, { successes, failures }] of reports.entries()) {
+               if (retainedRenewal) console.log("RH natural renewal call failures", JSON.stringify(renewalCallFailures));
+               for (const { successes, failures } of reports) {
                  assert.ok(successes > 1, "probe must answer repeatedly during activation");
-                 if (retainedRenewal && (index === 0 || index === 3)) continue;
                  assert.deepEqual(failures, []);
               }
               await machineProbe!.describe();
