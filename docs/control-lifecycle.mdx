@@ -366,3 +366,7 @@ messages, or reply for the seat.
 Closing or evicting the keeper connection does not revoke its preloaded JWT. Before waking,
 retiring, or handing off the alias, the Manager and authority need expiry evidence or confirmed
 revocation and eviction for the keeper credentials that could still write the key.
+If the fence cannot be verified during wake, the Manager leaves the seat asleep and restores
+its presence without launching a process. It reports separately if presence cannot be restored.
+An aborted sleep reports an unknown outcome if the Manager cannot confirm that delivery resumed
+or that the staged keeper was fenced. The Manager retains the seat record in that case.

@@ -41,6 +41,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,6 +51,7 @@ import { Kvm } from "@nats-io/kv";
 import {
   CotalEndpoint,
   DEV_OWNER,
+  controlCall,
   createSpaceAuth,
   credRowKey,
   epAuthBucket,
@@ -64,6 +66,7 @@ import {
   recordsBucket,
   registry,
   resolveService,
+  serverExchange,
   setupSpaceStreams,
   standaloneConnectOpts,
   type AgentHandle,
@@ -299,6 +302,86 @@ function writePersona(workspaceRoot: string, name: string, extraFrontmatter = ""
   );
 }
 
+async function checkPrepareRollback(
+  mgr: Manager,
+  peer: CotalEndpoint,
+  provider: LocalPiProvider,
+  workspaceRoot: string,
+  space: string,
+  socketPath: string,
+  setEviction: (allowed: boolean) => void,
+): Promise<void> {
+  const name = "rollback-seat";
+  writePersona(workspaceRoot, name);
+  assert.ok((await mgr.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false })).ok);
+  const agent = mgr["agents"].get(name)!;
+  const control = agent.control;
+  assert.ok(control);
+  const proxy = { ...control, path: socketPath };
+  let refuseUnquiesce = false;
+  let unquiesceRefusals = 0;
+  const server = createNetServer((socket) => serverExchange(socket, proxy, ({ request, seal }) => {
+    const frame = JSON.parse(request) as Record<string, unknown>;
+    void (async () => {
+      if (frame.op === "unquiesce" && refuseUnquiesce) {
+        unquiesceRefusals++;
+        socket.end(seal(JSON.stringify({ ok: false, reason: "simulated unquiesce refusal" })).line);
+      } else {
+        const reply = await controlCall(control, frame, { timeoutMs: 4_000, maxReplyBytes: 16_384 });
+        socket.end(seal(reply).line);
+      }
+    })().catch(() => socket.destroy());
+  }));
+  await new Promise<void>((ready, reject) => server.once("error", reject).listen(socketPath, ready));
+  const dial = mgr["dial"].bind(mgr);
+  mgr["dial"] = (opts) => {
+    if (opts?.maxReconnectAttempts === -1) throw new Error("simulated presence-keeper dial failure");
+    return dial(opts);
+  };
+  agent.control = proxy;
+  try {
+    const observe = () => peer.getRoster().find((row) => row.card.name === name);
+    assert.ok(await until(() => observe()?.status === "idle", 15_000));
+    const clean = await mgr.sleep(name);
+    const message = "DM_AFTER_CONFIRMED_SLEEP_ROLLBACK";
+    await sendPeerDm(peer, name, message);
+    const taken = await until(() => provider.turns.some((turn) => turn.lastUserText.includes(message)), 12_000);
+    check("Prepare rollback with confirmed unquiesce refuses cleanly and the agent takes another turn",
+      !clean.ok && clean.outcome === "not-executed" && clean.error?.includes("simulated presence-keeper dial failure") && taken, clean);
+    assert.ok(await until(() => provider.inFlightRequests === 0 && observe()?.status === "idle", 15_000));
+
+    refuseUnquiesce = true;
+    setEviction(false);
+    const uncertain = await mgr.sleep(name);
+    const before = observe();
+    assert.ok(before);
+    const stalledMessage = "DM_AFTER_UNCONFIRMED_SLEEP_ROLLBACK";
+    await peer.unicastAttributed(before.card.id, stalledMessage);
+    await wait(8_000);
+    const stalled = !provider.turns.some((turn) => turn.lastUserText.includes(stalledMessage));
+    const presence = observe()?.status;
+    const heldRecord = readSeatRecord(workspaceRoot, space, name);
+    check("Prepare rollback with refused unquiesce reports unknown and retains the unfenced keeper",
+      unquiesceRefusals === 1 && stalled && presence === "offline" && agent.handle.status() === "running" &&
+        !uncertain.ok && uncertain.code === "OPERATION_UNKNOWN" && uncertain.outcome === "unknown" &&
+        uncertain.error?.includes("simulated unquiesce refusal") && uncertain.error.includes("could not fence presence-keeper") &&
+        heldRecord?.version === "cotal-seat-record/v2" && heldRecord.state === "waking" && heldRecord.sleep?.keepers?.length === 1,
+      { uncertain, unquiesceRefusals, stalled, presence, recordState: heldRecord?.state });
+
+    refuseUnquiesce = false;
+    setEviction(true);
+    const recovered = await mgr.wake(name);
+    const delivered = await until(() => provider.turns.some((turn) => turn.lastUserText.includes(stalledMessage)), 12_000);
+    check("Wake retries a held rollback, restores delivery and keeps the original process",
+      recovered.ok && delivered && mgr["agents"].get(name) === agent && !mgr["sleepComponent"].hasAsleep(name), recovered);
+  } finally {
+    setEviction(true);
+    mgr["dial"] = dial;
+    agent.control = control;
+    await new Promise<void>((done) => server.close(() => done()));
+  }
+}
+
 async function wakeCrashHost(): Promise<void> {
   const [workspaceRoot, space, servers, custodyRoot] = process.argv.slice(2);
   const manager = new Manager({ workspaceRoot: workspaceRoot!, space: space!, servers, runtime: "pty" });
@@ -504,17 +587,18 @@ try {
       lifecycleUid: peerBUid,
     });
     await provEp.stop().catch(() => {});
-    peerB = new CotalEndpoint({
+    const peerBOptions = {
       space: staticSpace,
       servers: staticBroker.servers,
       creds: peerBCreds,
       lifecycleUid: peerBUid,
-      card: { id: peerBId.id, name: "peer-b", kind: "agent" },
+      card: { id: peerBId.id, name: "peer-b", kind: "agent" as const },
       channels: ["general"],
       consume: false,
       heartbeatMs: 500,
       ttlMs: 6_000,
-    });
+    };
+    peerB = new CotalEndpoint(peerBOptions);
     peerB.on("error", () => {});
     await peerB.start();
     await peerB.waitForPresenceSnapshot();
@@ -541,6 +625,16 @@ try {
     check("Addendum 1a: Wake fails closed and keeps seat asleep when non-expired keeper eviction is not verified",
       blockedWake?.ok === false && readSeatRecord(staticWs, staticSpace, "sleeper-a")?.state === "asleep",
       blockedWake);
+    await wait(8_000); // Beyond the presence bucket's six-second TTL.
+    await peerB.stop();
+    peerB = new CotalEndpoint(peerBOptions);
+    peerB.on("error", () => {});
+    await peerB.start();
+    await peerB.waitForPresenceSnapshot();
+    const afterRefusal = [peerA, peerB].map((peer) => peer.getRoster().find((row) => row.card.name === "sleeper-a"));
+    check("A refused wake keeps the same sleeper visible past the presence TTL to an existing and a fresh observer",
+      afterRefusal.every((row) => row?.status === "asleep" && row.lifecycleUid === initialUid),
+      afterRefusal.map((row) => row?.status ?? "absent"));
     allowEviction = true;
 
     const turnsBeforeWake = provider.turns.length;
@@ -875,6 +969,8 @@ try {
       !sleepThenDespawn.ok && sleepThenDespawn.outcome === "unknown" && keptUntilExit && terminalReply.ok && despawnRetired,
       { sleepThenDespawn, keptUntilExit, terminalReply, despawnRetired, stopCalls });
 
+    await checkPrepareRollback(mgr, peerA, provider, staticWs, staticSpace, join(scratch, "rollback.sock"), (allowed) => { allowEviction = allowed; });
+
     // --- Cell 5 & Cell 20: Sleep, stop Manager (and expire static seat credential for expired-cred-seat), restart Manager, wake both ---
     const expSpawn = await mgr.startAgent({ name: "expired-cred-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
     check("Cell 20a: expired-cred-seat spawns on static mesh", expSpawn.ok, expSpawn);
@@ -1187,7 +1283,6 @@ try {
       };
 
       // --- Addendum 3: a 0.192.0-shaped loopback service has no retained expiry route ---
-      const { createServer: createNetServer } = await import("node:net");
       const unknownUid = await spawnUserSeat("user_unknown_exp");
       const unknownManaged = (userMgr.manager as unknown as {
         agents: Map<string, {
@@ -1364,7 +1459,7 @@ try {
   if (prevCotalHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevCotalHome;
 }
 
-const EXPECTED_CHECKS = 55;
+const EXPECTED_CHECKS = 59;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

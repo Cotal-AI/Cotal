@@ -508,7 +508,7 @@ export class SeatStop {
     const sleep = this.deps.sleep();
     const sleeping = sleep.asleepEntry(a.name);
     if (sleeping && sleeping.record.agent.identity.lifecycleUid === a.lifecycleUid) {
-      return sleep.despawnAsleepAuthorized(sleeping, graceful);
+      return sleep.despawnAsleepAuthorized(sleeping, graceful, caller);
     }
     const live = this.agents.get(a.name);
     if (!live || live.lifecycleUid !== a.lifecycleUid) return { ok: false, error: `no agent "${a.name}"` };

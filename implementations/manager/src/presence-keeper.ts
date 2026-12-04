@@ -1,5 +1,6 @@
 import { hostname } from "node:os";
 import { resolve } from "node:path";
+import { jetstream } from "@nats-io/jetstream";
 import { headers as natsHeaders, type NatsConnection } from "@nats-io/transport-node";
 import type { KV } from "@nats-io/kv";
 import {
@@ -257,7 +258,8 @@ export class PresenceKeeper {
 
   /** Publish one `status: "asleep"` KV entry via JetStream acked request. */
   async writeAsleep(): Promise<void> {
-    if (this.closed || !this.nc || this.nc.isClosed()) return;
+    if (this.closed) return;
+    if (!this.nc || this.nc.isClosed()) throw new Error("presence-keeper connection is closed");
     const key = principalKey(this.target.owner, this.target.actor).key;
     const row: Presence = {
       card: { ...this.target.card, id: key },
@@ -268,7 +270,7 @@ export class PresenceKeeper {
     };
     assertPresenceRow(row, key);
     const subj = presenceAsleepKeySubject(this.deps.space, this.target.owner, this.target.actor);
-    await this.nc.request(subj, enc.encode(JSON.stringify(row)), { timeout: 2_000 });
+    await jetstream(this.nc).publish(subj, enc.encode(JSON.stringify(row)), { timeout: 2_000 });
   }
 
   /** Stop timers and drain/close the standalone NATS connection locally (Manager shutdown or before fencing). */
@@ -391,9 +393,11 @@ export async function callControlQuiesce(endpoint: ControlEndpoint): Promise<
 }
 
 export async function callControlUnquiesce(endpoint: ControlEndpoint): Promise<void> {
-  try {
-    await controlCall(endpoint, { op: "unquiesce" }, { timeoutMs: QUIESCE_CALL_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES });
-  } catch { /* best-effort unquiesce on pre-stop abort */ }
+  const raw = await controlCall(endpoint, { op: "unquiesce" }, { timeoutMs: QUIESCE_CALL_TIMEOUT_MS, maxReplyBytes: MAX_CONTROL_REPLY_BYTES });
+  const reply = JSON.parse(raw) as { ok?: unknown; reason?: unknown } | null;
+  if (reply?.ok !== true) {
+    throw new Error(reply?.ok === false && typeof reply.reason === "string" && reply.reason.trim() ? reply.reason : "connector did not confirm unquiesce");
+  }
 }
 
 /** Read the exact seat's retained root expiry before quiescing or stopping it. */
