@@ -26,8 +26,8 @@
  *      apply replayed at a new revision runs only against a fresh, matching plan;
  *  R7  (S1) A's document listing B's space, or a name nothing here holds, gets no step and starts
  *      nothing, and A's answer is the same either way: scope comes from this computer's custody;
- *  R8  the connectors step from the account: with A's spaces stopped on connector setup and no agent
- *      host live here, A's plan offers it, and the apply sends the service 1 real `connectors-repair`.
+ *  R8  the connectors step from the account: with A's spaces stopped on connector setup, A's plan
+ *      offers it, and the apply sends the service 1 real `connectors-repair`.
  *      That repair refuses from a source checkout, so the step fails once and is answered failed (not
  *      waiting, so it is never retried by itself), no space is started and B's records are untouched;
  *  R9  a real `stale-registration` step: A's space refused with the stale-cleanup reason gives A one step
