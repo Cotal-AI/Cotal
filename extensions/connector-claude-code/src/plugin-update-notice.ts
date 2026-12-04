@@ -10,7 +10,9 @@ const RELEASE = /^(\d{1,9}\.\d{1,9}\.\d{1,9})$/;
 
 function installedRelease(root: string): string | undefined {
   const { version } = JSON.parse(readFileSync(join(root, ".claude-plugin", "plugin.json"), "utf8")) as { version?: unknown };
-  return typeof version === "string" && /^(\d{1,9}\.\d{1,9}\.\d{1,9})\+[0-9a-f]{12}$/.exec(version)?.[1] || undefined;
+  // The Git marketplace stamps the release alone. Setup appends an asset digest.
+  const release = typeof version === "string" ? /^(\d{1,9}\.\d{1,9}\.\d{1,9})(?:\+[0-9a-f]{12})?$/.exec(version)?.[1] : undefined;
+  return release === "0.0.0" ? undefined : release;
 }
 
 /** Use Claude's PID, not the command hook's PID or its launching shell. Never guess an identity. */

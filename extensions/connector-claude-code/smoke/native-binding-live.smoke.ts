@@ -87,6 +87,13 @@ async function checkUpdateNotice() {
   await end(before, "prompt_input_exit");
   assert.equal(readdirSync(updates).length, 1);
   console.log("  ✓ the installed command hook preserves its baseline in one host and starts fresh in a different host");
+
+  install("0.193.0");
+  assert.equal(await start(before, "startup"), "");
+  install("0.194.0");
+  assert.equal(JSON.parse(await prompt(before)).systemMessage,
+    "This conversation is running Cotal plugin 0.193.0. Restart this conversation to load the installed version 0.194.0.");
+  console.log("  ✓ the command hook recognizes version stamps from the Git marketplace");
 }
 
 /** Use a separate live host PID without sending SessionEnd on teardown. */
