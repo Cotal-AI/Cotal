@@ -9,11 +9,12 @@ import type { ManagerBinding, ManagerInvocation } from "./manager-withdrawal.js"
 import type { ManagerHost, ManagerIdentity as Identity, ManagerLocation, ManagerTicket as Ticket } from "./manager-host.js";
 import { platformManagerHost } from "./manager-host-platform.js";
 import { logManagerUnit } from "./manager-unit-log.js";
+import { ManagerStartProgress } from "./manager-start-progress.js";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-export const managerStartBudgetMs = 90_000;
+const managerIdentityWaitMs = 90_000;
 export class ManagerUnitIdentityTimeout extends Error {
-  constructor() { super("The hosted Manager unit did not publish its process identity"); }
+  constructor() { super(`The hosted Manager unit did not publish its process identity within ${managerIdentityWaitMs / 1000} seconds; the background service kept the unit`); }
 }
 type Frame = Record<string, unknown>;
 export type ManagerControl = (space: string, launch: string, frame: object) => Promise<Frame>;
@@ -206,7 +207,7 @@ export async function launchManagerUnit(home: string, space: string, paths: Daem
   if (lstatSync(where.file, { throwIfNoEntry: false })) throw new Error("A hosted Manager unit record is already present");
   writeSecretFileCreateOnly(where.file, JSON.stringify(ticket));
   await host.launch(where, launch, ticket);
-  const deadline = Date.now() + managerStartBudgetMs;
+  const deadline = performance.now() + managerIdentityWaitMs;
   do {
     if (existsSync(where.identity)) {
       const id = readIdentity(host, where.identity, ticket);
@@ -220,7 +221,7 @@ export async function launchManagerUnit(home: string, space: string, paths: Daem
       if (info?.isFile() && info.size <= 4096) throw new Error(`Windows Manager task: ${readFileSync(failure, "utf8")}`);
     }
     await pause(50);
-  } while (Date.now() < deadline);
+  } while (performance.now() < deadline);
   throw new ManagerUnitIdentityTimeout();
 }
 
@@ -279,7 +280,10 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
   });
   const identity = { ...native, pid: process.pid, birth, launch: launchId(ticket) };
   writeSecretFileCreateOnly(where.identity, JSON.stringify(identity));
-  const flushLog = logManagerUnit(process.cwd(), line => observations.set("manager-startup-line", { kind: "manager-startup-line", line }));
+  const startup = new ManagerStartProgress();
+  const flushLog = logManagerUnit(process.cwd(), line => {
+    if (startup.line(line)) observations.set("manager-startup-line", { kind: "manager-startup-line", line });
+  });
   process.once("exit", (code) => {
     try { writeSecretFileCreateOnly(exitFile(where), JSON.stringify({ pid: identity.pid, birth, launch: identity.launch, code, stderr: flushLog() })); }
     catch { /* Exit diagnostics cannot affect the Manager's exit. */ }
@@ -288,6 +292,7 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
     withdrawalTarget: (): ManagerInvocation | undefined => ticket.binding && native.invocation ? { unit, invocation: native.invocation, launch: launchId(ticket), binding: ticket.binding } : undefined,
     send(frame: object) {
       const { attemptId, kind } = frame as Frame;
+      if (kind === "manager-ready") startup.seal();
       const socket = pending.get(attemptId);
       if (socket) { pending.delete(attemptId); answer(socket, frame); }
       else if (typeof kind === "string" && kind.startsWith("manager-")) observations.set(kind, frame);

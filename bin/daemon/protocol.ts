@@ -195,6 +195,7 @@ export interface HostedManager {
   readonly hostingIntent?: boolean;
   readonly pid?: number;
   readonly restarts: number;
+  readonly startup?: { readonly elapsedSeconds: number; readonly progress: number; readonly lastLine?: string };
   readonly reason?: string;
   readonly lastRefusal?: string;
   readonly next?: string;

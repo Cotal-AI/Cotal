@@ -22,7 +22,7 @@ export class HostedWorkflowsActive extends Error {
 }
 
 export type HostedGenerationWork = { seats: number; workflowsActive: boolean; runId?: string };
-type StartupDeadline = { ms: number; lastLine?: string; log: (reason: string) => void };
+type StartupDeadline = { reason: string; lastLine?: string; log: (reason: string) => void };
 export interface HostedManagerChildren {
   generationCall: (child: ManagerChild, attemptId: string, op: "inspect" | "hold-workflows" | "hold-service" | "prepare" | "abort") => Promise<HostedGenerationWork | undefined>;
   isRateLimited: (error: unknown) => boolean;
@@ -112,8 +112,7 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     }
     l.child = undefined;
     l.agents = undefined;
-    const deadlineReason = requested && deadline
-      ? `The background service stopped the Manager after its ${deadline.ms / 1000}-second startup deadline` : undefined;
+    const deadlineReason = requested ? deadline?.reason : undefined;
     if (deadline && deadlineReason) {
       const detail = deadline.lastLine ? `${deadlineReason}. Last startup line: ${deadline.lastLine}` : deadlineReason;
       l.view = { ...l.view, lastExit: detail };
