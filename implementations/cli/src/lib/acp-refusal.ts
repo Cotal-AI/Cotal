@@ -2,7 +2,6 @@ import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { ExtensionVersionSkew, OFFICIAL_COMMANDS } from "../ext-loader.js";
 import { selfArgv } from "./self-exec.js";
-import { stderrLine } from "../ui.js";
 import { cliVersion } from "./version.js";
 
 /**
@@ -26,7 +25,7 @@ export async function acpLoadFailure(pkg: string | undefined, error: unknown, wo
     return 1;
   }
   if (!fix) return undefined;
-  stderrLine("", `Bringing ${pkg} to this Cotal's version with \`cotal ${fix.join(" ")}\`, then signing in.`);
+  process.stderr.write(`Bringing ${pkg} to this Cotal's version with \`cotal ${fix.join(" ")}\`, then signing in.\n`);
   const [node, ...entry] = selfArgv();
   const fixed = spawnSync(node!, [...entry, ...fix], { stdio: "inherit" });
   if (fixed.error) throw fixed.error;
