@@ -22,7 +22,7 @@ import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.j
 import { connectorConfigDir, findMesh, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath } from "@cotal-ai/workspace";
 import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
-import { releaseWatcherActivation, waitForLegacySeats } from "./update-watcher-admission.js";
+import { releaseWatcherActivation, usesHostedGenerationWatcher, waitForLegacySeats } from "./update-watcher-admission.js";
 import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLifecycle } from "./update-generation-win32.js";
 import { assertUpdateDaemon, hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { reclaimInterruptedUpdateSnapshots } from "./update-snapshot-cleanup.js";
@@ -411,7 +411,7 @@ const composed: Command = { ...command, async run(args) {
   };
   const consumeAdmission = async (flags: Record<string, unknown>): Promise<boolean | string> => {
     if (admission?.disposition !== "consent-stop") return false;
-    if (process.platform === "linux") {
+    if (usesHostedGenerationWatcher()) {
       const reason = waitForLegacySeats;
       deferActivation(reason, admission.occupied);
       return reason;
@@ -482,7 +482,7 @@ const composed: Command = { ...command, async run(args) {
   const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux", spawnGlobal: spawnWithWindowsDeferral,
     finishDeferredActivation(version: string) {
       const entry = logicalExecutionEntry();
-      if (process.platform === "linux" && entry) releaseWatcherActivation(entry, version);
+      if (usesHostedGenerationWatcher() && entry) releaseWatcherActivation(entry, version);
     },
     async collectCompletedConnectorSets(version: string) { connectorSetsCollected = true; await collectConnectorSets(args.values, version); },
     claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => {
@@ -668,7 +668,7 @@ const composed: Command = { ...command, async run(args) {
     if (hasParkedNativeStartupRollback(version)) return;
     if (admission?.disposition === "deferred") {
       const entry = logicalExecutionEntry();
-      if (process.platform === "linux" && entry && (!recoveryAdmission || recoveryAdmission.phase !== "restoring")) releaseWatcherActivation(entry, version);
+      if (usesHostedGenerationWatcher() && entry && (!recoveryAdmission || recoveryAdmission.phase !== "restoring")) releaseWatcherActivation(entry, version);
       // The reconcile child must finish successfully. The publishing parent owns the final outcome.
       if (!systemdActivationDeferred() || !targetReceipt?.daemon) return;
       const pid = targetReceipt.daemon.pid;
@@ -832,7 +832,7 @@ const composed: Command = { ...command, async run(args) {
     }
     if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
     if (blockedAgents.length) {
-      if (process.platform === "linux") return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
+      if (usesHostedGenerationWatcher()) return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
       const consent = await consentToStop(flags, () => summary);
       if (!consent) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `cannot preserve running agents on this computer during update (${summary}); restarting would end them`, { remedy: "save their work, then run `cotal update --self --stop-agents` to stop them and finish the update" });
