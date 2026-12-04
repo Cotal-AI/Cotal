@@ -53,7 +53,6 @@ export async function readRecordLeader(
   jsm: JetStreamManager,
   space: string,
   key: string,
-  strict = false,
 ): Promise<{ value: unknown; revision: number } | undefined> {
   const bucket = recordsBucket(space);
   let m;
@@ -64,12 +63,10 @@ export async function readRecordLeader(
     throw e;
   }
   if (!m) return undefined;
-  if (strict && (m.subject !== `$KV.${bucket}.${key}` || m.header?.has("KV-Operation")))
-    throw new EpEnvelopeError("failed-precondition", `invalid leader reply or deletion marker for ${key}`);
   const op = m.header?.get("KV-Operation");
   if (op)
     throw new EpEnvelopeError("failed-precondition", `the record ${key} carries a ${op} marker; a deletion is never absence - reconcile the store (SPEC 13.7)`);
-  return { value: decodeRecordJson(m.data, key, strict), revision: m.seq };
+  return { value: decodeRecordJson(m.data, key), revision: m.seq };
 }
 
 // ---- the kind registry (§13.7 "Record kinds and key grammar") -------------------------------
