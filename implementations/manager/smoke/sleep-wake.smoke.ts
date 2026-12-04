@@ -641,7 +641,7 @@ try {
     allowEviction = true;
 
     const turnsBeforeWake = provider.turns.length;
-      const cliWake = commandCells ? await staticCli("wake", "sleeper-a", "--json") : undefined;
+    const cliWake = commandCells ? await staticCli("wake", "sleeper-a", "--json") : undefined;
     const wake1 = cliWake?.status === 0 ? { ok: true, data: cliWake.result } : await mgr.wake("sleeper-a");
     const wake1Data = wake1.data as { name?: string; lifecycleUid?: string; sessionId?: string; conversation?: string; asleepForMs?: number } | undefined;
     check("Cell 1i: wake('sleeper-a') succeeds with same lifecycleUid, same sessionId, and conversation='same'",
