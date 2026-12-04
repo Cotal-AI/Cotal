@@ -80,6 +80,7 @@ export function nativeStub(scenario) {
         if (state.loading) await new Promise(() => {});
         return ok({ version: "0.156.0", machine: state.aboutMachine ?? "Studio-Mac", platform: state.platform ?? "darwin", arch: state.arch ?? "arm64", memoryBytes: 36 * 1024 ** 3 });
       }
+      if (request.op === "command-line") return ok({ launchers: [] });
       if (request.op === "update-policy") { if (state.policyError) throw new Error("Preference unavailable"); if (request.auto !== undefined) state.autoUpdates = request.auto; return ok({ auto: state.autoUpdates !== false }); }
       // The bridge answers update-latest before it looks for the service, as bin/daemon/desktop.ts does.
       if (request.op === "update-latest") {

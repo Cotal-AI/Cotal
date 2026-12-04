@@ -234,6 +234,12 @@ export function loadExtensionsManifest(): ExtensionsManifest {
     }
     throw new CorruptExtensionsManifestError(p, (e as Error).message);
   }
+  return parseExtensionsManifestBytes(bytes, p);
+}
+
+/** The inventory's bytes as a manifest, or CorruptExtensionsManifestError: strict UTF-8 JSON with an extensions
+ *  array whose every entry is well formed. Repair quarantines what this refuses, byte for byte. */
+export function parseExtensionsManifestBytes(bytes: Buffer, p: string): ExtensionsManifest {
   let m: ExtensionsManifest | null;
   try {
     // Keep a leading BOM visible to JSON.parse, as it was before strict decoding.

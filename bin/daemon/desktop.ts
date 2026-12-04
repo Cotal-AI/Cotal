@@ -22,7 +22,7 @@ import type { ServiceOwner } from "./repair.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { readLatestRelease } from "./desktop-latest.js";
-import { adoptInstallerCommands, linuxAppCommand, observeService } from "./desktop-command-line.js";
+import { adoptInstallerCommands, adoptNativeInstallerCommands, linuxAppCommand, observeService } from "./desktop-command-line.js";
 import type { AgentAppRequest } from "./desktop-agent-apps.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import { withAppMutation } from "./agent-app-admission.js";
@@ -558,6 +558,7 @@ async function readReleaseAssets(version: string): Promise<{ name: string; url: 
 }
 
 function desktopCommandLine(opts: DesktopBridgeOptions) {
+  if (process.platform !== "linux") return adoptNativeInstallerCommands(homedir(), () => opts.resolveTarget().paths);
   const app = linuxAppCommand();
   return app ? adoptInstallerCommands(homedir(), app, observeService(opts.resolveTarget().paths), process.env.PATH ?? "") : { state: "app" };
 }
@@ -582,7 +583,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       return;
     }
     if (req.op === "about") { emit({ v: 1, event: "result", ok: true, result: { version: opts.version, machine: defaultComputerName(), platform: platform(), arch: arch(), release: release(), memoryBytes: totalmem() } }); return; }
-    if (req.op === "command-line") { emit({ v: 1, event: "result", ok: true, result: desktopCommandLine(opts) }); return; }
+    if (req.op === "command-line") { emit({ v: 1, event: "result", ok: true, result: await desktopCommandLine(opts) }); return; }
     // These reads work with the service stopped or absent.
     if (req.op === "update-latest") { emit({ v: 1, event: "result", ok: true, result: await readLatestRelease() }); return; }
     if (req.op === "update-release") { emit({ v: 1, event: "result", ok: true, result: { assets: await readReleaseAssets(req.version) } }); return; }

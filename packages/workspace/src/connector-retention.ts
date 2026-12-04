@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
 import { executionIdentity } from "./execution-identity.js";
@@ -14,6 +14,8 @@ import { probeLiveness } from "./liveness.js";
 import { protectedLocalDirectory, protectedResolvedDirectory } from "./protected-records.js";
 import { CommandFailure } from "./output.js";
 import { restoreManifestAccess } from "./manifest-access.js";
+// extensions.js imports this module too; both only call each other's functions at run time, never while loading.
+import { CorruptExtensionsManifestError, parseExtensionsManifestBytes } from "./extensions.js";
 
 interface ConnectorHolder {
   v: 1;
@@ -76,15 +78,18 @@ export function retainConnectorSeat(manager: string, agent: string, localLaunch 
   try {
     if (localLaunch && currentConfig(id) === undefined) return { active: false, launched() {}, ended() {} };
     // The seat launches from the copy this process loaded its connectors from, or the selected one if it has
-    // loaded none yet. Read under the same closure as the reservation, so a switch can't fall between them.
-    const root = pinnedRoot(id) ?? currentConfig(id);
-    if (root !== undefined) holder.root = root;
-    ownedAncestors(id.path);
-    const directory = join(id.path, "holders");
-    mkdirSync(directory, { mode: 0o700, recursive: true });
-    ownedAncestors(directory);
-    file = join(directory, `${randomBytes(16).toString("hex")}.json`);
-    writeFileSync(file, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+    // loaded none yet. Read under the same closure as the reservation, so a switch can't fall between them, and
+    // under the set's pin lock, so another home's prune can't either.
+    file = withSetPin(id, () => {
+      const root = pinnedRoot(id) ?? currentConfig(id);
+      if (root !== undefined) holder.root = root;
+      const directory = join(id.path, "holders");
+      mkdirSync(directory, { mode: 0o700, recursive: true });
+      ownedAncestors(directory);
+      const path = join(directory, `${randomBytes(16).toString("hex")}.json`);
+      writeFileSync(path, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+      return path;
+    });
   } finally { release(); }
   return {
     active: true,
@@ -132,12 +137,38 @@ function retainedSetReason(id: NonNullable<ReturnType<typeof identity>>, path: s
 }
 
 /**
+ * Run `body` holding this set's pin lock. The update closure belongs to one Cotal home, but the copies live in the
+ * shared config folder, where a process of another home (a Manager started with another COTAL_HOME) reads the
+ * selection and writes its holder. This lock sits in the set itself, so reading the selection and writing the holder
+ * that names it is one step for every home, and a prune never runs between them. It is held for milliseconds.
+ */
+function withSetPin<T>(id: { path: string }, body: () => T): T {
+  // Only for a set that exists (a selection was read from it): the lock never creates the set.
+  ownedAncestors(id.path);
+  const lock = acquireLock(join(id.path, ".connector-pin.lock"), { label: "a connector copy pin", waitMs: 60_000 });
+  try { return body(); } finally { lock.release(); }
+}
+
+/** Free earlier copies only if the set's pin lock is free now. A pin in progress keeps its copy, and the next start
+ *  or write frees what is left, so a cleanup never waits on another process (one that may be waiting on this one). */
+function pruneIfPinFree(id: { entry: string; version: string; path: string }): void {
+  let lock: { release(): void };
+  try { lock = acquireLock(join(id.path, ".connector-pin.lock"), { label: "a connector copy pin", waitMs: 0 }); }
+  catch { return; }
+  try { pruneRetiredCopies(id); } finally { lock.release(); }
+}
+
+/**
  * Remove earlier copies of this version's connectors that nothing still uses. A copy goes only when it isn't the
  * selected one, isn't the update rollback's, no live holder names it, and no holder in the set leaves its copy
- * unrecorded. Anything unreadable keeps every copy. Called with the update closure held.
+ * unrecorded. Anything unreadable keeps every copy. Nothing goes while another process is writing this set: its
+ * unpublished working copy is not selected and not yet held. The caller holds this set's pin lock, so no process
+ * of any Cotal home is between reading the selection and writing the holder that names it.
  */
 function pruneRetiredCopies(id: { entry: string; version: string; path: string }): void {
   try {
+    const writer = inspectLock(join(id.path, ".connector-write.lock"));
+    if (writer.state === "active" && writer.owner.pid !== process.pid) return;
     const selected = currentConfig(id);
     if (selected === undefined) return;
     const snapshot = readUpdateRecovery()?.snapshot;
@@ -620,15 +651,19 @@ export function pinConnectorConfig(): string {
   if (pinned) return pinned;
   const release = claimUpdateClosureAccess();
   try {
-    const root = currentConfig(id);
-    if (root === undefined) return selectedConnectorConfig();
-    // Pin only with a holder on disk: an unheld pinned copy could be removed under this process. Without process
-    // identity or a writable holder, the process follows the selection as before and pins nothing.
-    try { pinTo(id, root, true); } catch { /* unpinned: reads follow the selection */ }
-    // A process starting on the selected copy is when an earlier one most often becomes free: a Manager restarted
-    // after a repair. Exit handlers can't wait for the closure, so freeing happens here and at the next write.
-    pruneRetiredCopies(id);
-    return root;
+    // Before any retained set exists there is nothing to pin or prune, and a read must not create the set.
+    if (currentConfig(id) === undefined) return selectedConnectorConfig();
+    return withSetPin(id, () => {
+      const root = currentConfig(id);
+      if (root === undefined) return selectedConnectorConfig();
+      // Pin only with a holder on disk: an unheld pinned copy could be removed under this process. Without process
+      // identity or a writable holder, the process follows the selection as before and pins nothing.
+      try { pinTo(id, root, true); } catch { /* unpinned: reads follow the selection */ }
+      // A process starting on the selected copy is when an earlier one most often becomes free: a Manager restarted
+      // after a repair. Exit handlers can't wait for the closure, so freeing happens here and at the next write.
+      pruneRetiredCopies(id);
+      return root;
+    });
   } finally { release(); }
 }
 
@@ -824,7 +859,8 @@ export function beginConnectorWrite(): boolean {
     let root: string | undefined;
     try {
       root = join(id.path, `cotal-${randomBytes(8).toString("hex")}`);
-      mkdirSync(root, { mode: 0o700 });
+      // Created under the pin lock: a cleanup holding it either saw this write's lock or sees no such copy yet.
+      withSetPin(id, () => mkdirSync(root!, { mode: 0o700 }));
       for (const name of ["seed", "extensions"]) {
         const source = join(from, name), stat = lstatSync(source, { throwIfNoEntry: false });
         if (!stat) continue;
@@ -833,16 +869,91 @@ export function beginConnectorWrite(): boolean {
         cpSync(source, join(root, name), { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE, filter: path => !retentionLockFile(basename(path)) });
       }
       if (realpathSync(root) !== join(realpathSync(id.path), basename(root))) throw new Error("connector working copy resolved through a link");
+      rebaseCopiedManifest(join(root, "extensions", "extensions.json"), from, root);
+      // The holder is recorded before this process counts as writing: a holder that can't be written refuses the
+      // write and leaves neither the copy nor the set lock behind.
+      pinTo(id, root);
     } catch (error) {
       if (root) try { removeRetiredConnectorTree(root); } catch { /* An unselected, unheld copy is removed by the next prune. */ }
       lock.release();
       throw error;
     }
     openWrite = { set: id.path, root, from, lock };
-    pinTo(id, root);
     process.env[CONNECTOR_WRITE_ENV] = root;
     return true;
   } finally { release(); }
+}
+
+/**
+ * A seeded entry records its spec as an absolute path into the copy it was seeded in (`<copy>/seed/store/...`), and
+ * the seed checks that spec against this copy's store. Rewrite those specs to the new copy, so the copy reads as
+ * its own and a later check does not take every built-in for damaged.
+ *
+ * The inventory is read the way the loader reads it. An unreadable file stops the write, as it stops the loader.
+ * Bytes the loader would call corrupt are left exactly as they are, so the seed's repair quarantines them byte for
+ * byte. Only a spec that is a strict descendant of the source copy changes: compared after normalizing, under either
+ * spelling of the config folder (its protected alias or its physical path), without following any link below it.
+ */
+function rebaseCopiedManifest(path: string, from: string, to: string): void {
+  // Read it as the loader does, a regular file checked after a nonblocking open, and never through a link. A link
+  // or a non-regular file is not read and is left exactly as copied, for the seed's repair to handle.
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ELOOP") return;
+    throw error;
+  }
+  let bytes: Buffer | undefined;
+  try { if (fstatSync(fd).isFile()) bytes = readFileSync(fd); }
+  finally { closeSync(fd); }
+  if (!bytes) return;
+  let manifest: ReturnType<typeof parseExtensionsManifestBytes>;
+  try { manifest = parseExtensionsManifestBytes(bytes, path); }
+  catch (error) {
+    if (error instanceof CorruptExtensionsManifestError) return;
+    throw error;
+  }
+  const config = resolve(globalConfigDir());
+  const physical = realpathSync.native(config);
+  const tail = relative(config, from);
+  const sources = [...new Set([from, join(physical, tail)])];
+  let changed = false;
+  const extensions = manifest.extensions.map(entry => {
+    if (typeof entry.spec !== "string" || !isAbsolute(entry.spec)) return entry;
+    const rest = sources.map(source => descendantPart(source, entry.spec as string)).find(part => part !== undefined);
+    // A spec that reaches its target through a link inside the copy (a local extension linked in from elsewhere)
+    // keeps its spelling: its target is not part of the copy.
+    if (rest === undefined || throughLink(from, rest)) return entry;
+    changed = true;
+    return { ...entry, spec: join(to, rest) };
+  });
+  if (!changed) return;
+  const pending = `${path}.${randomBytes(8).toString("hex")}`;
+  writeFileSync(pending, `${JSON.stringify({ ...manifest, extensions }, null, 2)}\n`, { flag: "wx", mode: lstatSync(path).mode & 0o777 });
+  renameSync(pending, path);
+}
+
+/** The part of `path` below `root` when `path` is a strict descendant of it after normalizing (no `..` escape),
+ *  compared case-insensitively on Windows. No link is followed: a spec reaching outside through a link below the
+ *  copy is spelled outside it and is left as it is. */
+function descendantPart(root: string, path: string): string | undefined {
+  const fold = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+  const rel = relative(fold(resolve(root)), fold(resolve(path)));
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+  // Keep the spec's own spelling below the root.
+  return resolve(path).slice(resolve(path).length - rel.length);
+}
+
+/** Whether a path below `root` passes through a link, or a part of it is missing, read without following links. */
+function throughLink(root: string, rest: string): boolean {
+  let at = root;
+  for (const part of rest.split(sep).filter(Boolean)) {
+    at = join(at, part);
+    const stat = lstatSync(at, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink()) return true;
+  }
+  return false;
 }
 
 /** Switch new launches to this process's working copy. The earlier copy stays while anything holds it. */
@@ -860,7 +971,7 @@ export function publishConnectorWrite(): void {
     writeSelection(join(dirname(id.path), "current.json"), record);
     writeSelection(join(id.path, "selection.json"), record);
     endWrite();
-    pruneRetiredCopies(id);
+    pruneIfPinFree(id);
   } finally { release(); }
 }
 
@@ -869,8 +980,9 @@ export function abandonConnectorWrite(): void {
   const write = openWrite;
   if (!write) return;
   const id = identity();
-  if (id && id.path === write.set) pinTo(id, write.from);
-  endWrite();
+  // A holder that can't be moved back still names the working copy, so that copy stays; the write ends either way.
+  try { if (id && id.path === write.set) pinTo(id, write.from); }
+  finally { endWrite(); }
   try { removeRetiredConnectorTree(write.root); }
   catch { console.error(`connector write: could not remove the unpublished copy ${basename(write.root)}; it is removed later`); }
 }

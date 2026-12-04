@@ -38,6 +38,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.smoke.json",
     "build": "tsc -p tsconfig.json && node scripts/write-seeded-installers.mjs",
     "seeded-connectors": "node scripts/copy-seeded-connectors.mjs",
+    "preinstall": "node scripts/desktop-command.cjs",
     "postinstall": "node scripts/pin-npm-node.cjs",
     "prepack": "node scripts/copy-seeded-connectors.mjs",
     "prepublishOnly": "pnpm run build"
@@ -74,6 +75,7 @@
   },
   "files": [
     "dist",
+    "scripts/desktop-command.cjs",
     "scripts/pin-npm-node.cjs",
     "seeded-connectors",
     "README.md",

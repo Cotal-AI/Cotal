@@ -252,25 +252,29 @@ async function repairPackedOffline(assert: typeof strictAssert, repo: string, ve
     await success("ext", "add", `${pkg}@latest`);
     await new Promise<void>(close => registry.close(() => close()));
     env.npm_config_offline = "true";
-    const root = (await success("ext", "root")).stdout.trim();
-    const modules = join(root, "node_modules");
-    const claude = join(modules, "@cotal-ai/connector-claude-code");
-    const tmux = join(modules, pkg, "dist/index.js");
-    const manifestPath = join(root, "extensions.json");
-    const manifest = (): ExtensionsManifest => JSON.parse(readFileSync(manifestPath, "utf8"));
+    // Each write publishes a new connector copy, so these paths read the selected copy whenever they are used.
+    const rootOf = async () => (await success("ext", "root")).stdout.trim();
+    let root = await rootOf();
+    const follow = async () => { root = await rootOf(); };
+    const modules = () => join(root, "node_modules");
+    const claude = () => join(modules(), "@cotal-ai/connector-claude-code");
+    const tmux = () => join(modules(), pkg, "dist/index.js");
+    const manifestPath = () => join(root, "extensions.json");
+    const manifest = (): ExtensionsManifest => JSON.parse(readFileSync(manifestPath(), "utf8"));
     const recordedSpec = () => manifest().extensions.find(entry => entry.pkg === pkg)?.spec;
     const exact = `${pkg}@${version}`;
     assert.equal(recordedSpec(), `${pkg}@latest`);
-    const original = readFileSync(tmux);
+    const original = readFileSync(tmux());
     const local = join(home, "saved-extension");
     mkdirSync(local);
     writeFileSync(join(local, "package.json"), JSON.stringify({ name: "saved-extension", version: "1.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": "*" } }));
     writeFileSync(join(local, "index.js"), 'import { registry } from "@cotal-ai/core"; registry.register({ kind: "command", name: "saved-extension", summary: "Local fixture", run() {} });');
     await success("ext", "add", local);
-    const marker = join(modules, "saved-extension/marker");
-    const peer = join(modules, "saved-extension/node_modules/@cotal-ai/core");
-    writeFileSync(marker, "keep me");
-    const peerTarget = readlinkSync(peer);
+    await follow();
+    const marker = () => join(modules(), "saved-extension/marker");
+    const peer = () => join(modules(), "saved-extension/node_modules/@cotal-ai/core");
+    writeFileSync(marker(), "keep me");
+    const peerTarget = readlinkSync(peer());
     writeFileSync(log, "");
     writeFileSync(join(tools, "npm"), `#!${process.execPath}
 const fs = require('node:fs');
@@ -286,18 +290,18 @@ process.exit(result.status ?? 1);
 `, { mode: 0o700 });
     env.PATH = `${tools}:${env.PATH ?? ""}`;
     const installs = () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as string[]).filter(args => args[0] === "install");
-    const update = () => success("update", "--self");
+    const update = async () => { const result = await success("update", "--self"); await follow(); return result; };
     const docs = ["docs-bundle.bin", "docs-index.bin"];
     for (const file of docs) assert.ok(!existsSync(join(dirname(cliEntry), "../seeded-connectors/claude/dist", file)));
-    rmSync(claude, { recursive: true });
-    truncateSync(tmux, 0);
+    rmSync(claude(), { recursive: true });
+    truncateSync(tmux(), 0);
     const repaired = await update();
     assert.doesNotMatch(repaired.output, /Offline extension repair.*did not finish/);
-    assert.deepEqual(readFileSync(tmux), original);
+    assert.deepEqual(readFileSync(tmux()), original);
     assert.equal(recordedSpec(), exact);
-    for (const file of docs) assert.ok(readFileSync(join(claude, "dist", file)).length > 0);
-    assert.equal(readFileSync(marker, "utf8"), "keep me");
-    assert.equal(readlinkSync(peer), peerTarget);
+    for (const file of docs) assert.ok(readFileSync(join(claude(), "dist", file)).length > 0);
+    assert.equal(readFileSync(marker(), "utf8"), "keep me");
+    assert.equal(readlinkSync(peer()), peerTarget);
     assert.match((await success("runtimes", "--plain")).output, /tmux\s+installed - (?:un)?reachable/);
     const operands = installs().map(args => args.slice(args.indexOf("--update-notifier=false") + 1, args.indexOf("--prefix")));
     assert.deepEqual(operands[0], [join(dirname(root), "seed/store", version, "claude")]);
@@ -316,26 +320,26 @@ process.exit(result.status ?? 1);
       try {
         assert.throws(() => readFileSync(record), { code: "EACCES" });
         // The preceding repair pinned tmux, so this update has work in both repair paths.
-        rmSync(claude, { recursive: true });
-        truncateSync(tmux, 0);
+        rmSync(claude(), { recursive: true });
+        truncateSync(tmux(), 0);
         const combined = await update();
         const admissions = combined.stdout.match(/leaving its records and processes untouched, continuity not checked/g) ?? [];
         assert.equal(admissions.length, 1, combined.output);
-        assert.deepEqual(readFileSync(tmux), original);
-        assert.ok(existsSync(join(claude, "dist/index.js")), combined.output);
+        assert.deepEqual(readFileSync(tmux()), original);
+        assert.ok(existsSync(join(claude(), "dist/index.js")), combined.output);
       } finally { chmodSync(record, 0o600); rmSync(record); }
     }
     for (const spec of [undefined, `${pkg}@^${version}`]) {
       const entries = manifest().extensions.map(entry => entry.pkg === pkg ? { ...entry, spec } : entry);
-      writeFileSync(manifestPath, JSON.stringify({ extensions: entries }));
+      writeFileSync(manifestPath(), JSON.stringify({ extensions: entries }));
       assert.equal(recordedSpec(), spec);
-      truncateSync(tmux, 0);
+      truncateSync(tmux(), 0);
       const result = await update();
       assert.doesNotMatch(result.output, /Offline extension repair.*did not finish/);
-      assert.deepEqual(readFileSync(tmux), original);
+      assert.deepEqual(readFileSync(tmux()), original);
       assert.equal(recordedSpec(), exact);
     }
-    await assertIndependentOfflineRepairs(assert, { root, claude, update, env, waiting, resume, home, cliEntry });
+    await assertIndependentOfflineRepairs(assert, { root: () => root, follow, claude, update, env, waiting, resume, home, cliEntry });
   } finally {
     if (registry.listening) await new Promise<void>(close => registry.close(() => close()));
     rmSync(home, { recursive: true, force: true });
@@ -343,12 +347,12 @@ process.exit(result.status ?? 1);
 }
 
 async function assertIndependentOfflineRepairs(assert: typeof strictAssert, fixture: {
-  root: string; claude: string; update: () => ReturnType<typeof run>; env: NodeJS.ProcessEnv;
+  root: () => string; follow: () => Promise<void>; claude: () => string; update: () => ReturnType<typeof run>; env: NodeJS.ProcessEnv;
   waiting: string; resume: string; home: string; cliEntry: string;
 }): Promise<void> {
-  const { root, claude, update, env, waiting, resume, home, cliEntry } = fixture;
+  const { root, follow, claude, update, env, waiting, resume, home, cliEntry } = fixture;
   const jcodePkg = "@cotal-ai/connector-jcode", piPkg = "@cotal-ai/pi";
-  const jcode = join(root, "node_modules", jcodePkg), pi = join(root, "node_modules", piPkg);
+  const jcode = () => join(root(), "node_modules", jcodePkg), pi = () => join(root(), "node_modules", piPkg);
   const cli = (...args: string[]) => run([cliEntry, ...args], home, env);
   const tools = join(home, "tools");
   writeFileSync(join(tools, "claude"), `#!${process.execPath}
@@ -368,10 +372,11 @@ if (args[0] === 'mcp' && args[1] === 'add') {
   mkdirSync(project);
   const setup = await cli("setup", "--destination", "local", "--harness", "claude", "--project", project, "--space", "repair", "--configure-only", "--no-input");
   assert.equal(setup.status, 0, setup.output);
+  await follow();
   for (const file of ["docs-bundle.bin", "docs-index.bin"])
-    assert.deepEqual(readFileSync(join(env.COTAL_HOME!, "claude-plugin/cotal/dist", file)), readFileSync(join(claude, "dist", file)));
+    assert.deepEqual(readFileSync(join(env.COTAL_HOME!, "claude-plugin/cotal/dist", file)), readFileSync(join(claude(), "dist", file)));
 
-  truncateSync(join(claude, "dist/index.js"), 0);
+  truncateSync(join(claude(), "dist/index.js"), 0);
   writeFileSync(waiting, "wait");
   let child: ReturnType<typeof spawn> | undefined;
   const interrupted = run([cliEntry, "update", "--self"], home, env, proc => { child = proc; });
@@ -387,22 +392,23 @@ if (args[0] === 'mcp' && args[1] === 'add') {
   const retry = await cli("update", "--self");
   assert.equal(retry.status, 0, retry.output);
   assert.doesNotMatch(retry.output, /Offline extension repair.*did not finish/);
-  assert.ok(readFileSync(join(claude, "dist/index.js")).length > 0);
+  await follow();
+  assert.ok(readFileSync(join(claude(), "dist/index.js")).length > 0);
 
-  const inventory: ExtensionsManifest = JSON.parse(readFileSync(join(root, "extensions.json"), "utf8"));
+  const inventory: ExtensionsManifest = JSON.parse(readFileSync(join(root(), "extensions.json"), "utf8"));
   const packages = inventory.extensions.map(entry => entry.pkg);
   assert.ok(packages.includes(jcodePkg) && packages.indexOf(jcodePkg) < packages.indexOf(piPkg), packages.join(", "));
-  rmSync(jcode, { recursive: true });
-  rmSync(join(root, "node_modules/@1jehuang/jcode-sdk"), { recursive: true });
-  rmSync(pi, { recursive: true });
+  rmSync(jcode(), { recursive: true });
+  rmSync(join(root(), "node_modules/@1jehuang/jcode-sdk"), { recursive: true });
+  rmSync(pi(), { recursive: true });
   env.npm_config_cache = join(home, "empty-cache");
   const partial = await update();
   const failures = partial.output.split("\n").filter(line => line.includes("Offline extension repair"));
   assert.equal(failures.length, 1, partial.output);
   assert.match(failures[0]!, /for @cotal-ai\/connector-jcode@\S+ did not finish:.*ENOTCACHED.*ext seed --repair/);
-  const piEntry = join(pi, "dist/index.js");
+  const piEntry = join(pi(), "dist/index.js");
   assert.ok(existsSync(piEntry) && readFileSync(piEntry).length > 0, partial.output);
-  assert.ok(!existsSync(jcode));
+  assert.ok(!existsSync(jcode()));
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
