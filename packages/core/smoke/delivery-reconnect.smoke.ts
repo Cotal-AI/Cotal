@@ -27,7 +27,7 @@ import type { EndpointDurableBackstop } from "../src/endpoint-durable-backstop.j
 import type { EndpointHistory } from "../src/endpoint-history.js";
 import { recordsBucket } from "../src/endpoint-records.js";
 import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../src/plugin-channel-projection.js";
-import { pluginChannelSpaceStateSubject } from "../src/plugin-channel-space-state.js";
+import { PLUGIN_CHANNEL_SPACE_STATE_KEY, pluginChannelSpaceStateSubject } from "../src/plugin-channel-space-state.js";
 import { PLUGIN_CHANNEL_ROOT } from "../src/plugin-channel-route.js";
 import { CONTROL_DELIVERY, FANOUT_DURABLE, MENTION_NOTICE_KEY, chatStream, chatSubject, controlServiceSubject,
   dlvStream, dmStream, inboxStream, membersBucket, type CotalMessage, type Delivery, type MessageMeta, type PluginMentionPointer } from "../src/index.js";
@@ -723,7 +723,7 @@ async function checkKnownOffDeliveryAuthority(space: string, auth: Awaited<Retur
       const recovered = await until(() => ready === 1 || wire.isClosed());
       check("native unreadable authority preserves CHAT on the same wire but withholds reserved history", recovered && ready === 1 &&
         state.nc === wire && !wire.isClosed() && state.pluginChannelEpoch === undefined && !state.pluginChannelsEnabled &&
-        warnings.some(({ message }) => message === "plugin channel authority unavailable; continuing CHAT delivery: invalid plugin channel space authority record or deletion marker") &&
+        warnings.some(({ message }) => message === `plugin channel authority unavailable; continuing CHAT delivery: invalid leader reply or deletion marker for ${PLUGIN_CHANNEL_SPACE_STATE_KEY}`) &&
         await reader.readHistory(reserved).then(() => false, refused) && await chatWorks("CHAT after unreadable authority on native reconnect"), warnings);
       const retry = await reader.durableJoinChannel(reserved).then(() => undefined, (error: unknown) => (error as Error).message);
       check("withheld legacy durableJoin names a transient unavailable channel instead of an ACL refusal",
