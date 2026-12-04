@@ -783,7 +783,7 @@ async function serve(args: ParsedArgs): Promise<void> {
   const nativeLaunchd = isDarwinNativeDaemon(home);
   try {
     running = await serveDaemon({ paths, updateCheck: async () => { if (!updates) throw new Error("Update controller is starting."); return updates.check(); }, updateStatus: () => updates?.status() ?? { current: binVersion(), automatic: false, failures: 0, lastResult: "starting" }, version: binVersion(), peerUid, stopAllowed,
-      independentManagerUnits: nativeLaunchd || process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && !!process.env.INVOCATION_ID,
+      independentManagerUnits: nativeLaunchd || process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" || process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && !!process.env.INVOCATION_ID,
       ...(process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" ? { admit: () => admitWindowsNativeDaemon(paths, home) } : {}),
       log: (l) => process.stderr.write(`${l}\n`), ...(home !== undefined ? { sessionDir: home } : {}) });
   } catch (e) {

@@ -211,6 +211,17 @@ function hostedUpdateStatus(reply: { ok: boolean; error?: string; data?: unknown
   return reply.data as { agentCount?: number; custody?: string; version?: unknown };
 }
 
+async function reportWindowsIndependentHost(flags: Record<string, unknown>, spaces: readonly string[], reconcileChild: boolean, readOther: (flags: Record<string, unknown>) => Promise<"none" | "legacy">): Promise<"none" | "legacy"> {
+  if (reconcileChild) { const release = claimUpdateClosureAccess(); release(); }
+  else retainConnectorConfig();
+  if (typeof flags.creds === "string" || typeof flags.space === "string" && !spaces.includes(flags.space)) return readOther(flags);
+  const { readMeshRegistry } = await import("@cotal-ai/workspace");
+  for (const entry of readMeshRegistry().entries) {
+    if (!spaces.includes(entry.space) && await updateRuntime.reportRunningManager({ ...flags, space: entry.space }) === "legacy") return "legacy";
+  }
+  return "none";
+}
+
 function olderHostedManagerSharesPrefix(manager: { instanceId?: string; space: string }, running: unknown, current: string): boolean {
   if (connectorConfigDir() !== globalConfigDir() || running === current) return false;
   const version = typeof running === "string" ? running : "at an unidentified version";
@@ -395,6 +406,8 @@ const composed: Command = { ...command, async run(args) {
     const release = claimUpdateClosureAccess(); release();
     admission = inheritedAdmission;
   }
+  const windowsReconcileChild = process.platform === "win32" && process.env.COTAL_UPDATE_PARENT === String(process.ppid) &&
+    process.env.COTAL_UPDATE_TARGET_VERSION === updateRuntime.version() && recoveryAdmission?.owner?.pid === process.ppid;
   const systemdActivationDeferred = () => process.platform === "linux" && admission?.disposition === "deferred" &&
     admission.reason.startsWith("the systemd user manager did not answer `systemctl --user show-environment`");
   const deferActivation = (reason: string, occupied: number | null = null) => {
@@ -633,7 +646,12 @@ const composed: Command = { ...command, async run(args) {
         throw new Error("machine daemon lifetime changed after target pre-install checks; retry the update");
       retainConnectorConfig();
     }
-    if (admission?.disposition === "deferred" || admission?.disposition === "retain-hosted") { targetAdmissionChecked = true; return async () => {}; }
+    if (admission?.disposition === "deferred" || admission?.disposition === "retain-hosted") {
+      if (process.platform === "win32" && paths && admission.disposition === "retain-hosted")
+        await managerViaDaemon({ paths }, { op: "managers-prepare-restart", checkHostedHandoff: true });
+      targetAdmissionChecked = true;
+      return async () => {};
+    }
     if (!daemonObserved || !paths) {
       targetAdmissionChecked = true;
       return async () => {};
@@ -751,6 +769,12 @@ const composed: Command = { ...command, async run(args) {
     const daemon = await readHostedUpdateStatus(standaloneReconcile, reconcileDaemonObserved);
     if (!daemon) return reportsRetainedExecution() ? retainedReport(flags) : updateRuntime.reportRunningManager(flags);
     daemonObserved = true;
+    if (process.platform === "win32" && daemon.hostedHandoff === true && !standaloneReconcile) {
+      const spaces = (daemon.managers ?? []).filter(manager => manager.pid !== undefined).map(manager => manager.space);
+      hostedSpaces = spaces;
+      admission = { disposition: "retain-hosted", occupied: null, hostedSpaces: spaces };
+      return reportWindowsIndependentHost(flags, spaces, windowsReconcileChild, retainedReport);
+    }
     // Restarting this installation affects hosted Managers even outside the selected space.
     const managers = daemon.managers ?? [];
     for (const manager of managers) {

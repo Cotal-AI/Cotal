@@ -49,7 +49,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "manager-status": { required: ["space"], optional: [] },
   "manager-repair-cleanup": { required: ["space"], optional: [] },
   "managers-stop": { required: [], optional: [] },
-  "managers-prepare-restart": { required: [], optional: ["checkWorkflowsOnly", "holdWorkflowsOnly"] },
+  "managers-prepare-restart": { required: [], optional: ["checkWorkflowsOnly", "holdWorkflowsOnly", "checkHostedHandoff"] },
   "managers-abort-restart": { required: [], optional: [] },
   "connectors-repair": { required: [], optional: ["spaces"] },
   spaces: { required: [], optional: ["refresh"] },
@@ -98,7 +98,7 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-repair-cleanup"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-status"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-stop" }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-prepare-restart"; readonly checkWorkflowsOnly?: true; readonly holdWorkflowsOnly?: true }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-prepare-restart"; readonly checkWorkflowsOnly?: true; readonly holdWorkflowsOnly?: true; readonly checkHostedHandoff?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-abort-restart" }
   /** `spaces`: a request for one account. Launches for these spaces join the repair, launches for other spaces wait
    *  for it to end and then reconcile themselves, and it is refused only while an update is in progress. */
@@ -376,7 +376,8 @@ export function parseRequest(line: string): ParsedRequest {
   if (op === "managers-prepare-restart") {
     if (obj.checkWorkflowsOnly !== undefined && obj.checkWorkflowsOnly !== true) return bad(id, "checkWorkflowsOnly must be true when present");
     if (obj.holdWorkflowsOnly !== undefined && (obj.holdWorkflowsOnly !== true || obj.checkWorkflowsOnly)) return bad(id, "holdWorkflowsOnly must be true and cannot be combined with checkWorkflowsOnly");
-    return { ok: true, request: { v, id, op, ...(obj.checkWorkflowsOnly ? { checkWorkflowsOnly: true } : {}), ...(obj.holdWorkflowsOnly ? { holdWorkflowsOnly: true } : {}) } };
+    if (obj.checkHostedHandoff !== undefined && (obj.checkHostedHandoff !== true || obj.checkWorkflowsOnly || obj.holdWorkflowsOnly)) return bad(id, "checkHostedHandoff must be true and cannot be combined with workflow checks");
+    return { ok: true, request: { v, id, op, ...(obj.checkWorkflowsOnly ? { checkWorkflowsOnly: true } : {}), ...(obj.holdWorkflowsOnly ? { holdWorkflowsOnly: true } : {}), ...(obj.checkHostedHandoff ? { checkHostedHandoff: true } : {}) } };
   }
   if (op === "status" || op === "status-watch" || op === "restore-lifetime" || op === "service-hold-admission" || op === "managers-stop" || op === "managers-abort-restart") return { ok: true, request: { v, id, op } };
   if (op === "login-cancel") {
