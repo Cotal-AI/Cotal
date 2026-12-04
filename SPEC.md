@@ -350,7 +350,9 @@ from its own principal that names those targets. The message has a text part and
 `id`, which is also its JetStream message id, is `mention.<seq>.<id>` for the post's CHAT stream
 sequence and `id`, so a fan-out redelivered after a crash sends a duplicate the DM stream drops. A
 receiver MUST treat it as a notice only under the delivery lease check an anycast notice uses
-(§8.1). A notice is not a question and needs no answer.
+(§8.1). Where §15.13 governs directed mentions, apply its original and lifecycle checks,
+name projection and checked sender-notice path instead of sending the stock DM. A notice is
+not a question and needs no answer.
 
 A message delivered both live and durable is **one logical delivery**: receivers MUST deduplicate
 by `id` across classes (§8); the durable copy owns ack/commit; and a previously seen `id` MUST NOT
@@ -385,7 +387,7 @@ Delivery messages are UTF-8 JSON objects with this shape (`CotalMessage`):
 | `channel` | string | one-of | multicast target |
 | `to` | string | one-of | unicast target instance id |
 | `toService` | string | one-of | anycast target role |
-| `mentions` | string[] | MAY | lowercased peer names; wakes the mentioned peer. On a `live` channel it also routes a durable copy to each mentioned target authorized to read that channel (§4); it never delivers content outside the target's read ACL and is not a routing substitute for `channel`/`to` |
+| `mentions` | string[] | MAY | lowercased peer names; requests a wake. Where §15.13 governs directed mentions, only the checked notice wakes the peer. On a `live` channel it also routes a durable copy to each mentioned target authorized to read that channel (§4); it never delivers content outside the target's read ACL and is not a routing substitute for `channel`/`to` |
 | `parts` | `Part[]` | MUST | content |
 | `replyTo` | string | MAY | id of the message replied to |
 | `contextId` | string | MAY | thread/conversation correlation id |
@@ -775,7 +777,8 @@ retention when `join[S] < s` and, if the interval is closed, `s ≤ leave[S]`. B
 last assigned stream-wide sequences of the same `S`: CHAT for CHAT posts, the scoped event-post
 source for its posts (§15.23). Neither a per-subject count, a consumer sequence nor a later
 copy's sequence participates in this comparison.
-A missing or unverified frontier cannot be substituted from another source or incarnation. Posts
+A missing or unverified frontier cannot be substituted from another source or incarnation.
+When scoped, a replacement source preserves open memberships only through the fenced cut in §15.23. Posts
 outside the interval are not redelivered as durable and are reachable only via an ACL-bounded
 history read (within `allowSubscribe`). A rejoin takes a new join cursor, so messages published during the gap are not durably
 redelivered. A `durable` join is atomic across its two effects: the instance is durable-joined only
@@ -8097,7 +8100,10 @@ and deadline protocol below is unchanged.
 **Turn notices.** A run's `turn` reaches its seat through the hosting manager, and the seat reads
 it with its own self-mode `turn-pending`. The manager MUST publish a turn notice to the seat
 whenever the set that seat's `turn-pending` would answer changes: on accepting a turn, on its
-yield, cancellation or deadline, and once per seat holding a turn after the boot reconcile. The
+yield, cancellation or deadline, and once per seat holding a turn after the boot reconcile.
+Where §15.13 governs a turn, apply its current directed-wake check to these notices too. Removal
+of a withdrawn turn alone sends no final notice to that target. The seat's next independently
+authorized pull reflects the current set; an unrelated eligible turn keeps its own notices. The
 notice is published by the manager's serve connection on the seat's own reply rail (§13.2), under
 the reserved nonce `turn-pending-notice-v1`:
 `ep[.v1].reply.manager.<instanceId>.<epoch>.<owner>.<actor>.<uid>[.<generation>].turn-pending-notice-v1`,
@@ -8936,9 +8942,11 @@ on denied subjects before delivery. An empty allow list MUST NOT become an unres
 For a `call` forbid, the authority MUST enforce the decision on every request form that can reach
 the named instance, including a preexisting class grant. It MUST NOT release a credential whose
 broker access can bypass that decision. If a class request can reach the forbidden instance and
-cannot be confined at the broker, the authority MUST omit that grant or enforce the decision at
-instance admission where §15.20 permits it. The authority MUST also check the decision before
-admitting a template launch.
+cannot be confined at the broker, omit the class grant only if the resulting credential preserves
+all still-authorized held coverage. Only the service owner's own rule may use instance admission
+under §15.20. A caller-side forbid selecting one instance behind an indivisible held class row
+is unsupported there; refuse before changing policy. A later fault enforcing an already supported
+withdrawal follows §15.5. The authority MUST also check the decision before admitting a template launch.
 
 A deny on a live channel subject does not govern JetStream requests or deliveries on other subjects.
 The authority MUST compute the read decision for retained history, replay, mentions carrying
@@ -10044,6 +10052,17 @@ redeem it. If the §13.6 one-use create already won, close the `issuing` row and
 no finalize may release it. Do not claim a session row was consumed before its create. Neither
 response carries replay, terminal output, target or rule detail.
 
+Before releasing a signed governed offer, the issuer records its digest, one-use session ID,
+expiry, authenticated holder and target lifecycles, holder and serving epochs, and the current
+attachment authorization interval in private durable state. This preparation is distinct from
+the §13.6 session row created on redemption. Order offer creation and redemption with the same
+interval fence. Close the interval durably when either required permission is lost; a later
+gain opens a new interval and never validates a signature tied to the old one. Redemption
+must find the unique original offer, verify the live epochs, current interval and permissions,
+and order the one-use §13.6 create and credential release with that check. A lost commit reply
+requires reconciling the recorded offer or session; never issue a second pair. A signature
+or a row restored without interval continuity suffices for neither creation nor redemption.
+
 The authority MUST NOT issue or retain a covering command or session grant unless it verifies
 that every Manager and bridge reachable through that grant enforces these checks. At enablement,
 refuse the whole write if a required path cannot enforce them. Enabling governed attachment
@@ -10082,9 +10101,14 @@ handoff. A missing marker, a missing `pulledAt`, a socket close or a timeout pro
   handoff marker under the same goal fence. If `closed`, finish the `not-executed` branch above
   even if the closer crashed before committing the terminal. If still `unclaimed`, close it
   conditionally and use the winner. If the read confirms no marker or the claim won without
-  a confirmed outcome, do not infer non-execution. Fence further handoffs, expire
-  the §13.6 checkpoint bound to this goal, verify its recorded `expired` settlement and commit
-  the terminal result fact: `state: failed`, `data: {code:"deadline-exceeded",
+  a confirmed outcome, do not infer non-execution. Fence further handoffs, late checkpoint
+  creation and resume effects for this goal. If it has an unsettled §13.6 checkpoint, attempt
+  its one-use `expired` settlement and read the winner. Keep a prior `expired` or `resumed`
+  fact unchanged; `resumed` alone proves neither handoff nor successful completion. If no
+  checkpoint was created, require a leader-confirmed absence under the fence; a failed read
+  cannot stand for absence. Reconcile any earlier independently verifiable terminal before
+  writing. With no winning terminal, commit the terminal result fact at the original deadline
+  (or recover that decision after restart): `state: failed`, `data: {code:"deadline-exceeded",
   handoff:"unconfirmed", reason:"turn-deadline"}`. This says the wait failed; it does not say
   the harness never ran. A lost store reply requires rereading the winning fact. If the store
   cannot be read, return `unavailable` with the original goal reference, never a fabricated terminal.
@@ -10094,7 +10118,9 @@ start a second effect, or extend the deadline. None of these reports names the t
 The once-task `turn-unconfirmed` command is not a run-turn report. Refuse an enabling write that depends
 on a run host unable to record this outcome. After enablement refuse a new unsupported
 admission; a later enforcement failure follows §15.5. No ordinary DM, reverse grant or further
-wake is part of this settlement. Do not recall content already handed over.
+wake is part of this settlement. Suppress §14's terminal set-change notice arising solely from
+that withdrawn turn; a content-free body is still a directed wake. Do not suppress a separately authorized notice for an
+unrelated turn. Do not recall content already handed over.
 
 On a reply path accept only a reply correlated to an open request by responder or holder,
 caller, nonce and request identity, or a trusted notice bound to the admitted work and the
@@ -10115,13 +10141,34 @@ that path. This does not refuse an otherwise supported forbid write or block an 
 to that same lifecycle and the target's current channel read. If publish-time resolution or
 the handoff binding cannot be proved, do not send a directed copy or wake. Never resolve a
 successor from the display name during delayed processing. The ambient post remains. A conforming client MUST wake on the daemon's notice
-only. The raw live post remains ambient, including for a target allowed to read it. Refusal
-produces the ordinary outcome for the directed part and leaves the post in place. The number
-of directed mentions per post MUST be bounded. A later revision specifies the common limit.
-Until it does, conformance checks only that a finite limit is enforced.
-For a target with sessions that wake on a raw mention, report enforcement as pending for
-mention wakes and applied for the other paths once confirmed. Name these targets in preview
-and explanation to their controllers. Do not stop their sessions on that account.
+only. The raw live post remains ambient, including for a target allowed to read it. Its
+publish acknowledgment says nothing about mention resolution, copy or wake. Before looking up
+names, apply the deployment's finite per-post limit to the number of submitted mention entries,
+including repeats. If exceeded, produce no directed effect for the post; do not choose a
+prefix. A later revision fixes a common limit. In the admitted set, an absent, hidden,
+ambiguous, unproved or message-forbidden target produces no targeted copy, wake or identifying
+sender notice. The ambient post has the same result in every case.
+
+Only §4's independently proved case, a uniquely resolved target the sender may discover and
+message but which may not read the channel, is eligible for a sender notice. Recheck disclosure
+at release. Include only the sender's own channel, message ID and submitted names that still
+qualify; no other roster identity, rule, counts or reason. If none qualify, send no notice.
+Use a checked disposition bound to the original and the sender lifecycle as in §15.14, not an
+unchecked DM or a reply to a caller-chosen destination. Missing evidence makes that notice
+unavailable, not an evaluated denial. A decision about when a sender learns a DM outcome does
+not change the separate channel publish acknowledgment.
+Before enabling a mode that can refuse a directed mention, inventory issued and obtainable
+receiving sessions, including offline clients and queued posts. Require a verified receiving
+path that implements the checked notice as the only protocol-directed wake. An older client
+that automatically wakes on the raw `mentions` field cannot retain that route in the resulting
+mode. Preserve its independently entitled ambient channel read through a supported replacement,
+or refuse the enabling write in full and leave its current session and policy unchanged. Do
+not interrupt the session merely to pass this check. No declaration by another session, and
+no pending label, establishes enforcement. After enablement refuse incompatible admissions and
+renewals. If the check later fails, contain the affected path under §15.5 and report what is
+unconfirmed. Do not suppress an authorized ambient post or loosen the channel's read decision.
+This governs wakes the protocol directs. It cannot stop a recipient from choosing how to react
+to text they are independently entitled to read.
 
 ### 15.14 Direct messages
 
@@ -10383,6 +10430,16 @@ also refuses the whole operation if it would store a forbidden `discover` rule o
 that withholds discovery. Do not ignore that rule and restore the rest. A separately submitted,
 supported unscoped operation keeps its own result.
 
+On a restart of a previously scoped space, retain the committed setting, rules and admissions.
+A restart does not prove that the current binary can serve them. Before opening any scoped
+listener, issuer or reader, verify the stored mode, non-rollback continuity, client declarations
+and all required wire and destination bindings under §15.26. If any is missing, start only in
+fenced recovery: no viewer content, listing, new admission, renewal or bulk fallback. Report
+scoped service unavailable to the operator. Allow independently authenticated repair, isolation
+and supported withdrawals under §15.5 without reopening a read or reporting enforcement that
+has not been verified. If these operations cannot be isolated, refuse service startup entirely.
+Do not overwrite a scoped space with an empty or unscoped one to make it start.
+
 The entry procedure through the end of §15.16 applies only after the event-post binding (§15.22), listing
 schemas and trusted reader (§15.17), and session declaration encoding (§15.26) are specified,
 implemented and verified. Under that later procedure, a new governed space must verify the
@@ -10412,6 +10469,19 @@ agents' events, the admin profile loses its read of every payload, and retained 
 pattern or of event channels go through the trusted reader. Explain that pre-switch posts a
 managed agent made under its own event name count as events, even if intended as ordinary posts.
 
+For that later switch, persist one cut ID and the prospective interruption set before staging.
+Stage the complete replacement, frontiers and mapping behind verified barriers that hold both
+old and new traffic. Reconciliation must distinguish these temporary fences from ending an
+admission. Do not spend the owner's interruption authorization, revoke a holder solely for this
+switch, or irreversibly close its live session before the mode decision. If the placement cannot
+hold the old path safely during final verification without such an interruption, refuse this
+switch without attempting it. An independently authorized lifecycle stop is a separate operation.
+
+Commit the switch, mapping and authorized interruption set together while all affected paths
+remain fenced. If a staged cut is refused, fence any late commit and recover the prior mode and
+still-current admissions; never undo an independent withdrawal. If commit is uncertain, open
+neither path until the cut ID's decision is proved. Once committed, finish the authorized stops
+and recover forward; do not report a refusal that claims the prior admissions remained in place.
 At commit, revoke every credential still carrying a withdrawn read and verify eviction without
 waiting for a batch (§15.5). Include the raw account-info grant and any listing-generation
 bootstrap read that fails §15.10 destination confinement. A read of one's own accepted row
@@ -10592,8 +10662,9 @@ A product making that claim MUST enforce every read in §15.17, including the DM
 paths when their mediation is on, and state its limits. A rule does not promise anonymity,
 suppress names in user-written text, hide the authenticated sender on a
 shared post, or hide positions in shared streams. The three broker cases above, participation by
-an unidentified party in a visible run, mention wakes on old clients and contention for one
-broker account's resources also remain observable. A hide preview MUST identify any applicable
+an unidentified party in a visible run and contention for one broker account's resources also
+remain observable. While directed mentions are ungoverned, an older client can still wake on
+an ambient mention. Such a client is not an enforcement path for a governed wake (§15.13). A hide preview MUST identify any applicable
 broker case and say what the viewer can still observe. These guarantees do not equal isolation
 in a separate space.
 
@@ -10605,7 +10676,14 @@ requires `message`, even without a body. This includes `interrupt` and `command-
 command declares which check it requires through the same capability suffix. Apply the decision
 to each eligible `grant` and `owner` form for that command on the caller's credential. Keep an
 allowed `grant` pin to its original lifecycle or omit it. No target-side check replaces that
-omission.
+omission. Removing the caller's row stops new requests; it does not settle a previously queued
+`turn`. For work still held by the broker or a trusted relay, order the last release to the
+bound target with withdrawal under §15.13; if withdrawal wins, withhold the input and any
+new directed wake. If the bound target already received the input into its own process before
+withdrawal, that handoff has occurred. The target's later local handling of those same bytes
+is not another grant to send or wake. A broker acknowledgment, a relay queue insert or an
+unattributed handler reply does not prove which case occurred. Keep uncertain work fenced;
+never redeliver it to settle the ambiguity.
 
 For a governed §13.21 `owner` caller form, issue only literal target pins, including under
 the stock baseline. This applies to `describe`, reads and acting commands. Do not keep an
@@ -10735,6 +10813,24 @@ in the existing mode still follows §15.5. A forbid committed first precludes ac
 existing durable decision stands: replay it under §13.4, without admitting a second effect. A
 separately governed later handoff still needs its own check.
 
+For an already appended, undecided, valid submission, distinguish the §13.4 decision key from
+proof that the caller may perform the operation. If the canonicalizer can authenticate the
+original position, caller-scoped key and fingerprint but cannot establish the append-time
+ceiling, current permission or executor confinement, decide `rejected` with `unavailable`.
+Do not record an evaluated denial or an authorization revision that was never verified. A
+proved policy denial uses `permission-denied`. Use the usual create-only decision, reconcile
+any winning fact for that key and acknowledge only after fulfilling §13.4 for that winner.
+Never enqueue or effect work on a rejection. Recovery of the missing evidence does not reopen
+that decision. A distinct authorized request follows normal admission and idempotency rules.
+
+If the original or its decision key cannot be authenticated, write no caller-addressed fact
+and do not acknowledge the submission. A missing proof is not malformed input for quarantine.
+Withhold that original and report the unavailable journal to its operator; resume against the
+original after evidence recovers. Process independent submissions where the existing consumer
+can make progress; if its pending bound is reached, report the resulting admission outage.
+Do not skip the stuck original or disable the bound to claim the journal is available. If a
+decision write is uncertain, reconcile the same key before reporting a terminal result.
+
 Fence the superseded binding when a ceiling changes. If the replacement carries a listing
 route, bind it to a fresh eligible generation under §13.15. Never overwrite an immutable
 accepted row or reuse a token for different rights. A profile with no listing entitlement
@@ -10749,9 +10845,17 @@ through class rows changes no caller row.
 A member may forbid their own agents from making calls on the subject side without service or
 operator authority, even for class-wide calls to a single-label endpoint. A caller-side forbid
 needs enforcement on the caller's credential. Only a service owner's rule may narrow at instance
-admission, and only if a class row the ceiling already supplies can carry the request there. Use
-that check when the service owner's rows do not fit. Refuse enablement of a form with neither
-enforcement path. If an already enabled path loses the ability to prove or issue its replacement,
+admission, and only if a class row the ceiling already supplies can carry the request there.
+A caller-side forbid on instance A cannot be enforced by asking A to reject after it receives
+the request. If the caller holds `one` or `all` spanning A and B, removing that indivisible row
+also removes its still-authorized class operation on B. In this binding that combination does
+not support an instance-selective caller-side forbid. Do not enable support over such held
+coverage, grant a new incompatible class row, or store that unsupported operation. State in
+preview that nothing was changed. Do not translate it into `inst`, delete the whole class grant,
+or move the writer's rule to the service-owner side. Removing the entire class right is a
+different, supported withdrawal; an instance-only caller can withdraw its literal A row while
+keeping B. Use service-owner admission only for the service owner's independently authorized
+rule. Refuse enablement of a form with neither enforcement path. If an already enabled path loses the ability to prove or issue its replacement,
 a supported withdrawal follows §15.5; temporary unavailability does not make the form unsupported.
 Tell the caller of a refused call or request without naming the blocking rule.
 
@@ -10835,14 +10939,22 @@ offline members or expose the private position in a reply (§15.23).
 A payload-stream record is an event payload. On the scoped event-post rail only its publisher
 can write its events. For chat records under an event-shaped name, record the cutover position
 only after fencing every old credential that could still publish an event there. After that
-position each chat record is ordinary. For a record at or before it, match the authenticated
+position each chat record is ordinary, including a managed agent's post under its own
+event-shaped name. Prove the CHAT incarnation, the record's position after the fenced cut
+and the authenticated CHAT sender for any sender-bounded read. Apply ordinary channel post
+and read bounds. Neither posting nor reading such a record requires an event-publisher
+interval, event visibility or an EVP grant. This does not open a second path for managed
+event production. On a replacement CHAT source establish its own ordinary-only publication
+fence before its first append; do not compare a position there to the old cut. For a record
+at or before the original cut, match the authenticated
 sender to the principal in the name and resolve that sender by the committed link at the record's
 stream incarnation and sequence. A match to a managed agent makes the record its event even if
 the agent intended an ordinary post. A person's session posting under its own name, or a different
 identified sender posting there, produces an ordinary record. Do not serve an unattributable
-record. Track publisher identity separately for each alias and original source incarnation,
-including historical CHAT and EVP. Before admitting the publisher's first write to that
-source, fence writes as that alias by any other lifecycle and record the source's last assigned sequence
+record. For records classified as events, track publisher identity separately for each alias
+and original source incarnation, including pre-cut CHAT and EVP. Before admitting the
+publisher's first event write to that source, fence event writes as that alias by any other
+lifecycle and record the source's last assigned sequence
 as its opening frontier. When publishing authority for that alias and source is withdrawn from the lifecycle or
 transferred to another lifecycle, fence new writes. Confirm that each pending append under it either settled
 or was rejected by the fence and cannot still append. Record the last assigned sequence as its
@@ -10961,6 +11073,27 @@ cannot admit, queue or hand off a copy and no pending effect from it can still c
 cleanup is uncertain, keep that generation fenced through recovery. Do not report a durable
 join or discard a separately confirmed, still-authorized live subscription (§7).
 
+Replacing a source stream is a new cut, even under the same stream name. A planned replacement
+must keep both sources fenced against publication during the cut. Order it with joins, leaves
+and publisher changes. Settle or prevent late appends on the predecessor, record its final
+stream-wide frontier for every still-open membership, and preserve its within-retention
+originals, queued obligations and ack state. Do not remove the old source while it is needed
+to establish or serve those obligations. On the successor, before admitting any new post,
+establish its identity, its opening head and proof that no post owed during the transition is
+being skipped. In the same durable decision open an interval there for each continuing
+membership, concrete or family, online or offline, with its same lifecycle and generation.
+A previously closed membership gets no new interval. Reopen publication only after verifying
+the entire mapping. No rejoin is required. The old and new intervals remain separate.
+
+Refuse a planned replacement if this cannot be proved. After an unexpected recreation or an
+uncertain transition, fence publication and durable handoff on the affected source, including
+already queued copies whose membership is in doubt; do not acknowledge them. Report the
+backstop unavailable and reconcile that cut from authenticated evidence. Independently proved
+old-source obligations and other sources keep their own intervals. Do not use a new head as
+proof of what preceded it, require a rejoin to erase a gap, or claim a restored backlog that
+was lost. If continuity cannot be established, leave the affected path unavailable. An
+independent withdrawal still commits and is contained; missing frontiers do not reopen access.
+
 For a scoped leave, give the operation one never-reused decision ID and order concurrent
 membership changes and source appends with that decision. Fix the complete set of the principal's
 open generations for the channel and all their source-incarnation frontiers durably before any
@@ -10977,8 +11110,10 @@ the §7 single-source contract; installing this binding does not move its fronti
 
 To serve a retained record, including a queued copy, the trusted reader MUST verify both:
 
-1. Committed policy allows that record under §15.22 for its own publisher, resolved at the
-   record's stream incarnation and sequence, including while the alias is free. Evaluate that
+1. Committed policy allows the original. For ordinary CHAT, apply the record-kind test in
+   §15.22 and the ordinary channel and authenticated sender restrictions, not an event-publisher
+   interval or the current alias holder's visibility. For an event post or payload, resolve its
+   own publisher at the original stream incarnation and sequence, including while the alias is free. Evaluate that
    original permanent agent ID or verified person key and channel name against current policy.
    For a retired publisher use the authenticated owner and controller of that original publisher
    at publication, retained with its source binding, for owner selectors and the §15.22 test
@@ -10992,8 +11127,8 @@ To serve a retained record, including a queued copy, the trusted reader MUST ver
    allows the record. The authority retains that credential's policy revision and issuance
    ceiling. The revision preserves the authority inputs at acceptance, including tag assignments and their
    writers, lineage and the scope of any future cover. Supply the record's independently verified
-   original publisher (step 1) as the target of that fixed entitlement, even for a record created
-   later. An accepted cover proved to include that later publisher suffices if current policy
+   CHAT sender and channel for an ordinary record, or original publisher for an event (step 1),
+   to that fixed entitlement, even for a record created later. An accepted cover proved to include that later publisher suffices if current policy
    also permits the read. Do not import a later grant, tag, or alias occupant to turn an old
    denial or missing proof into permission. A recorded mint, an unaccepted credential and the launch ceiling alone do not suffice.
 
@@ -11131,8 +11266,9 @@ Extend the complete census and admission fence of §15.3 with two independent ch
    establish support for new actions, kinds, selectors, admissions, baselines or settings.
 2. **Serving.** Every process on a path the record changes MUST enforce its meaning. This includes
    issuers, trusted readers, hosted backends, registry answers, direct delivery, role release and
-   outcomes. Check clients where the mode changes what their holders or senders must do, subject
-   to the explicit pending-mention rule in §15.13. Parsing alone cannot enable a mode.
+   outcomes. Check clients where the mode changes what their holders or senders must do,
+   including §15.13's check for a receiving client that wakes on a raw mention. Parsing alone
+   cannot enable a mode.
 
 Run both gates on admission, renewal and restore. Serialize them with enablement and reject
 incompatible starts, reconnects, downgrades and restores before serving. Servers ship before
