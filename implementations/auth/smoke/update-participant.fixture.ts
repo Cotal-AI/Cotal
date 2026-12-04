@@ -131,7 +131,7 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     const selected = findMesh(getCurrent()!);
     assert.equal(selected?.space, account.space, "participant is selected");
     assert.equal(selected?.userAuth?.remote, true, "selected participant uses remote user sign-in");
-    report.participant = { space: account.space, server: fixture.servers, owner, remote: true, selected: true, localManagerStarted: false };
+    report.participant = { space: account.space, server: fixture.servers, owner, idp: `${origin}/api/auth`, remote: true, selected: true, localManagerStarted: false };
     if (observeHostedManager) {
       const writer = new CotalEndpoint({ space: account.space, servers: fixture.servers, creds: provisioner, channels: [],
         consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "update-provisioner", kind: "endpoint" } });
@@ -144,14 +144,16 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
         channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
         card: { name: "update-lease-reader", kind: "endpoint" } });
       await reader.start();
-      const token = await fetch(`${origin}/api/auth/token`, { headers: { authorization: `Bearer ${session}` } });
-      assert(token.ok, "fixture IdP must issue a token to the peer");
-      const { token: idpToken } = await token.json() as { token: string };
-      const exchanged = await fetch(`${exchangeUrl}/exchange`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, actor: "cli" }),
-      });
-      assert(exchanged.ok, `fixture messaging exchange returned ${exchanged.status}`);
-      const { token: bearer } = await exchanged.json() as { token: string };
+      const bearer = async () => {
+        const token = await fetch(`${origin}/api/auth/token`, { headers: { authorization: `Bearer ${session}` } });
+        assert(token.ok, "fixture IdP must issue a token to the peer");
+        const { token: idpToken } = await token.json() as { token: string };
+        const exchanged = await fetch(`${exchangeUrl}/exchange`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, actor: "cli" }),
+        });
+        assert(exchanged.ok, `fixture messaging exchange returned ${exchanged.status}`);
+        return (await exchanged.json() as { token: string }).token;
+      };
       peer = new CotalEndpoint({ space: account.space, servers: fixture.servers, sentinelCreds: bundle.sentinelCreds, bearer,
         lifecycleUid: cliLifecycle, channels: [], registerPresence: false, watchPresence: false, watchChannels: false,
         card: { name: "update-mesh-peer", kind: "endpoint", owner, actor: "cli" } });
