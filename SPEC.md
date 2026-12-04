@@ -369,7 +369,7 @@ Delivery messages are UTF-8 JSON objects with this shape (`CotalMessage`):
 
 | Field | Type | Req | Notes |
 | --- | --- | --- | --- |
-| `id` | string | MUST | unique message id; NATS binding also uses it as `Nats-Msg-Id` |
+| `id` | string | MUST | unique message id; the NATS binding uses it as `Nats-Msg-Id` on the original publish (§8). Mediated DM copies preserve `id` but use §15.14 for transport deduplication |
 | `ts` | number | MUST | epoch ms |
 | `space` | string | MUST | space name |
 | `from` | `EndpointRef` | MUST | `{ id, name, role? }` |
@@ -916,7 +916,8 @@ independently. The reference fan-out and transfer publishes carry no `Nats-Msg-I
 `id: ""` message, so id-less messages are not publish-deduplicated on the durable plane.
 
 Publishers MUST publish channel, unicast, and anycast delivery messages through JetStream and set
-the JetStream message id to `CotalMessage.id` (`Nats-Msg-Id` on the wire). A JetStream publish is
+the JetStream message id to `CotalMessage.id` (`Nats-Msg-Id` on the wire) on the original publish.
+Do not reuse this transport key for the daemon's mediated DM repost (§15.14). A JetStream publish is
 an ordinary subject publish that the stream also captures, so the same message reaches core
 subscribers live (§4 `live`) and is retained for history and the durable backstop in one publish;
 the publish path is unchanged from v0.2; only the live *read* moves to a core subscription.
@@ -1168,9 +1169,10 @@ inbox, which is keyed on the **connection** `<connId>`: the connection nkey (sta
 client-chosen connection name (user mode, §10). This is the one place the wire identity and the connection
 credential diverge (§2): the principal keys subjects/durables/presence; the connId keys the inbox.
 
-These are the stock profiles. When §15 mediation is on, §§15.14–15.15 replace raw reads of DM
-and role bodies in every affected profile, including `agent`, `admin` and `dm-reader`. With
-scoped discovery on, §15.17 replaces raw presence, registry and membership reads even when a
+These are the stock profiles. DM mediation replaces raw DM reads (§15.14). Independently, role
+mediation replaces raw role reads (§15.15). Each restriction applies across all affected profiles,
+including `agent`, `admin` and `dm-reader`, whether or not the other switch is on. With
+scoped discovery on, §15.17 replaces raw presence, registry, chat stream-info and membership reads even when a
 stock profile overlaps several of those grants. Refuse issuance if the profile cannot be confined.
 
 | Profile | Application publish | Read surface | Notes |
@@ -4691,7 +4693,8 @@ deployment's authorization ledger/callout (§9/§10), keyed by the broker-authen
 identity, never against payload- or slot-asserted scope, which is ignored. If the trusted
 view is unavailable or stale beyond its declared freshness bound, describe fails closed
 (`unavailable`) rather than answering from a weaker source; deployments MAY declare an
-endpoint's descriptor public, in which case no view is consulted and the answer says so.
+endpoint's descriptor public, in which case no view is consulted and the answer says so when
+discovery is unscoped. In a scoped space §15.17 applies also to a public descriptor.
 Descriptor visibility is never inferred from reachability of `describe` alone. A KV browse
 index (record kind `contracts`) is an advisory convenience copy; `describe` is authoritative.
 
@@ -7910,7 +7913,8 @@ split, mediated, written by the driver's commit path only.
 **Inventory reads.** The list-only run-operator credential additionally permits
 `$JS.API.DIRECT.GET.KV_cotal_records_<space>` for non-fencing inventory reads. This permission
 MUST NOT be added to single-run read or checkpoint-answer credentials. It grants no consumer
-creation or record writes. Admission and revocation reads MUST remain leader-served.
+creation or record writes. With scoped discovery on, §15.17 requires confinement or withdrawal
+of this inventory read. Admission and revocation reads MUST remain leader-served.
 
 **Native personal participation.** An approved personal native lifecycle MAY opt into workflow
 turns through the manager's self-mode `turn-participate` command. The request body is empty. The
@@ -9271,14 +9275,22 @@ publish identity.
 For an allowed original, store the copy and a private receipt atomically, conditional on no
 prior disposition for that original. The reference DM mechanism uses JetStream atomic batch
 publish. Key settlement by the original intake incarnation and sequence, not by an envelope ID
-or a finite deduplication window. Preserve the envelope ID, verify the original stored headers
-under §5, and honor any authenticated recipient-lifecycle pin. Refuse an incompatible reader
-or unprovable migration rather than readdressing the original. Copying an original does not
-restart its retention period.
+or a finite deduplication window. Preserve the envelope ID and verify the original stored headers
+under §5. Do not copy the sender's transport deduplication header to the repost. If the daemon
+uses a broker deduplication key, distinguish each full intake identity and record kind; two
+originals with the same envelope ID must still settle independently. At ingress preserve any
+authenticated recipient-lifecycle pin, including a pin for an offline recipient, in the original's
+trusted evidence. Refuse a send path or migration that cannot carry it; never resolve the alias
+afresh in its place.
+
+Apply §8's age and count from original intake on the original sender-to-recipient subject.
+Every newer stored original on that subject counts, including one later refused without a copy.
+Private copies, receipts and control records do not advance that count or restart the age.
 
 Before acknowledging a copied original, confirm the exact durable receipt. For an evaluated
-original that gets no copy, confirm a durable terminal disposition under the same original key
-and record any outcome owed to the original sender in that commit. An invalid sender produces
+original that gets no copy, condition its terminal disposition on the same absent disposition
+as the copy commit. Only one can win. Confirm that durable disposition and record any outcome
+owed to the original sender in that commit before acknowledging intake. An invalid sender produces
 no outcome. Unknown provenance is not proof of an invalid sender or absent recipient; hold
 unresolved intake within its retention limits. After an uncertain write, reconcile by reading
 its exact disposition; a missing reply does not authorize repeating the write. Keep the record
@@ -9305,9 +9317,14 @@ Later losses of reach must be ordered against copy release and apply to waiting 
 one alias subject contains several lifecycles' records. Until selective removal is verified, a
 trusted reader MUST control the recipient's read of that subject and withhold disallowed copies.
 If the boundary cannot be verified, keep affected release closed (§15.5).
-Remove an entire subject only if every copy on it is disallowed. Preserve allowed copies and
-their acknowledgement state. Confirm this boundary before reporting success (§15.5). A client
-may already hold a copy. This section does not prescribe an intake subject or stream transform.
+For each disallowed waiting copy, durably record withdrawal against its original identity. It
+cannot be released again after a later gain, even if its bytes are retained. The intake receipt
+remains evidence that the copy was stored. For a copy proved never handed off, commit the owed
+refusal with its withdrawal. A prior or uncertain handoff cannot justify telling the sender that
+nothing reached the recipient; reconcile outstanding attempts without reopening release. A timeout
+alone is not a withdrawal. Remove an entire subject only if every copy on it is disallowed.
+Preserve allowed copies and their acknowledgement state. Confirm this boundary before reporting
+success (§15.5). A client may already hold a copy. This section does not prescribe an intake subject or stream transform.
 
 > **Pending owner decision 3.** The recommendation acknowledges storage at publish and reports a refusal asynchronously after the daemon evaluates the message.
 
@@ -9351,24 +9368,36 @@ When mediation is on, retain each queued request as one item that no holder can 
 The daemon owns the native TASK body read and settlement. It releases a copy only to the
 eligible holder's bound lifecycle and attempt; a holder cannot bind a native consumer to read
 that original or fetch another holder's copy. Withdraw the holder's stock TASK fetch,
-acknowledgment and take grants. Before the denying
-revision can take effect, verify that old consumers and in-flight pulls cannot release unchecked
-work. Account for outstanding copies without treating uncertain work as settled or opening
-direct delivery. Keep release closed if that boundary cannot be verified.
+acknowledgment and take grants. Before committing the switch or a later denial, verify that no
+prior credential, consumer, surviving delivery destination, admitted pull, take or acknowledgment
+can release or settle work outside the new authority. Fence concurrent issuance as in §15.5.
+Keep release closed if any outstanding attempt or destination cannot be accounted for.
 
 Order asks within each role by arrival at the authority. Authenticate the asking holder's
 current lifecycle and role and bind the sender to its original intake lifecycle. For each ask,
 use the lowest original intake sequence still waiting whose sender may message that holder.
 Select, claim and release under the same verified policy revision; if it changes first, do
 not release the old selection. Do not remove an item skipped for that holder. If missing evidence could change which
-item is first, withhold release. This order does not guarantee delivery order across holders.
+item is first, withhold release. A bounded scan may resume past verified skips only while its
+ask, holder, policy, stream incarnation and prefix of queued and claimed work remain valid. Restart
+from the earliest affected position when they change. A scan limit is not an empty queue. A
+retired holder cannot receive a pending release. Never substitute a successor for a retired
+original sender; if its authority no longer permits release, skip that original. Verified loss of
+a queue entry ends its eligibility but does not prove completion. If loss or retirement races an
+admitted handoff, settle or fence it before any reassignment. This order does not guarantee
+delivery order across holders.
 
 Bind each release attempt to the original sender, role, stream incarnation and sequence, the
 holder's lifecycle, and a fresh attempt identity. Claim and cancel contend on the same durable
 record. Confirm the claim before handoff. As in §8.1, the first winning claim ends the sender's
-cancellation window; returning it for redelivery does not reopen cancellation. A verified legacy
-take retains that state at cutover. For the current attempt, return and acknowledgment contend on
-its recorded revision and cannot both win. Expiry or a missing reply alone proves neither result.
+cancellation window; returning it for redelivery does not reopen cancellation. At cutover a
+verified legacy take keeps cancellation closed. It does not confer a mediated attempt: settle
+or fence the legacy handoff and require a fresh authorized claim before any further release.
+For the current attempt, return and acknowledgment contend on its recorded revision and cannot
+both win. After an uncertain transition, read the authoritative claim and removal records for
+that original and attempt before resuming; a timeout authorizes neither a repeat nor a return.
+Apply §8.1's delete/recreate barrier or an equivalent exclusion through the actual deletion.
+Merely comparing creation times before deleting by sequence cannot protect a replacement stream.
 Confirm removal of the exact original in the same stream incarnation before reporting completion.
 Return unacknowledged work only after the old attempt can no longer release or settle. A returned
 request keeps its original position and identity; decide again before releasing a new attempt. A body release does not complete the request. The daemon owns settlement of the
@@ -9446,15 +9475,24 @@ for a command too large to project. Apply §13.20's other-value and wildcard mar
 that authorized domain; neither grants access to a hidden target or instance. Nothing from a
 hidden instance or target may affect these fields. A listed form does not guarantee instance
 admission. Withdraw wildcard endpoint `describe`. Keep concrete `describe` only on a route where
-the caller may call the endpoint; return only declarations the caller may discover on that route. Bootstrapping
-the registry may use its own authorized listing contract, not unrestricted discovery.
+the caller may call the endpoint. Project the instance, clusters, commands, attributes, events,
+record keys, targets and schema references for that viewer before returning a descriptor, even
+one declared public. An inline document and the complete closure reachable from a returned
+digest must meet the same disclosure rule. Do not return an unfiltered cluster digest in place
+of the projection. Never rewrite a command schema under its declared digest. If its authentic
+contract cannot be disclosed safely, withhold that declaration. A cached descriptor is subject
+to the same check at presentation. Bootstrap the registry with the authorized listing command's
+contract only; neither its descriptor nor its references may advertise other surfaces by default.
 
 The following inventory lists the scoped reads this revision specifies. Every row MUST have a
 conformance check. An implementation MUST map every field of an answer a server component writes
 that carries a principal, a channel or an endpoint to a row of this inventory, to a `message`
 path (§15.13) or to an observation §15.18 states, and MUST NOT serve an unmapped field in a
 scoped space. Conformance includes a census of those fields. Projection (§15.18) applies to
-every server answer, listed or not, and to the final answer as well as to its inputs.
+every server answer, listed or not, and to the final answer as well as to its inputs. Inventory
+native broker reads and derived fields for every issued profile, including §14's run-operator
+records Direct Get. If such a read could return an unprojected governed record, withdraw and
+fence it, or enforce an equivalent projection before those bytes reach the viewer.
 
 | Read | Required scoped behavior |
 | --- | --- |
@@ -9502,14 +9540,18 @@ by name. Three cases limit what the broker can hide:
 
 1. A channel `read` or `post` pattern, or a live own-owner event pattern, may cover future names.
    Keep it only where all later targets would be allowed. Within a kept pattern deny a hidden
-   name. The viewer can distinguish the refusal from an unused name under the pattern and see
-   that its credential changed. Content and listings remain protected.
+   name. Before activating a newly hidden name under an existing pattern, apply its denial and
+   verify all prior covering credentials, consumers and admitted releases are fenced (§15.5).
+   If that cannot be confirmed, keep activation closed. The viewer can distinguish the refusal
+   from an unused name under the pattern and see that its credential changed. Content and listings remain protected.
 2. Withdrawing a row tells its former holder the grant changed. A literal `post` on an unused
    channel name can create the channel, so its holder can also distinguish that from refusal.
 3. A service class address contains no owner. A class request can reach an instance whose service
    owner hid it and receive a refusal naming the answering instance and epoch in its reply subject.
-   A hidden instance MUST refuse class and scatter `describe` before building any descriptor. A
-   visible instance decides `describe` separately: forbidding one command does not close it while
+   A hidden instance MUST refuse class and scatter `describe` before building any descriptor.
+   Use the same fixed refusal body for every hidden responder. It carries no instance, epoch,
+   descriptor, contract reference or hidden-dependent reason. The reply-subject exception does
+   not extend to the body. A visible instance decides `describe` separately: forbidding one command does not close it while
    another remains callable.
 
 > **Pending owner decision 2.** The recommendation permits a security-boundary claim for content and server records only after every scoped read enforces the decision and the remaining disclosures are stated.
@@ -9667,6 +9709,11 @@ give the same answer for those records. They remain readable by name where allow
 For a listed name compute counts, watermark, join position and backfill from just the ordinary
 records and present holder's records the viewer may read. Return one reader-issued cursor with
 a position for each source stream. Never compare positions from different streams as one number.
+Only a qualifying visible record may advance its source position, never a hidden append or the
+raw stream head. Use the same initial position for a source with no qualifying record regardless
+of its hidden traffic. For §15.18 compare cursor bytes with the visible records and their native
+positions held fixed. The permitted observation of shared positions covers a change in a visible
+record's own sequence; it does not permit a hidden-only source, count or watermark in the reply.
 
 To serve a retained record, including a queued copy, the trusted reader MUST verify both:
 
@@ -9901,7 +9948,7 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
   subscription to granted `P.epe.…` subtrees within `allowSubscribe` (bytes land only on its
   own subscription, never a caller-chosen subject)
 - `$JS.API.INFO`
-- `$JS.API.STREAM.INFO.<CHAT|KV|CHKV|DLVKV>`: CHAT plus the world-readable presence/registry/lease KVs only; **not** DM/DLV/EPC (an agent reaches those by name — its own pre-created `dmD`/`dlvD`, or a subject-scoped `DIRECT.GET` on EPC — and `subjects_filter` is a request-body field, so INFO there would only leak inbox/delivery subject metadata). `TASK` rides the `role` gate below, not this row.
+- `$JS.API.STREAM.INFO.<CHAT|KV|CHKV|DLVKV>`: CHAT plus the world-readable presence/registry/lease KVs only; **not** DM/DLV/EPC (an agent reaches those by name — its own pre-created `dmD`/`dlvD`, or a subject-scoped `DIRECT.GET` on EPC — and `subjects_filter` is a request-body field, so INFO there would only leak inbox/delivery subject metadata). `TASK` rides the `role` gate below, not this row. With scoped discovery on, withdraw `STREAM.INFO.<CHAT>` as well as the raw presence and registry info rows. The caller obtains visible counts and join positions through `channels` (§15.17).
 - `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.*.*.<ch>>` for every `allowSubscribe` channel (history reads; the single filter the server pins to the body, the agent's only CHAT consumer create. The live tail is the core `sub.allow` subscription above, not a JetStream consumer)
 - from an `interactive` row (§13.21): `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.<owner>.*.events.<owner>.*>`, its one history read of the event channels of the agents under its owner
 - `$JS.API.CONSUMER.INFO.<CHAT>.<chatHistD>`
@@ -10052,10 +10099,10 @@ frame; §13.2, §13.11). Plus DM history read grants:
 - `$JS.API.CONSUMER.DELETE.<DM>.hist_<readerId>_<n>` for each `n` in `0..7`, its DM history readers
 - `$JS.ACK.<DM>.>`
 
-These are stock grants. With message mediation on, an admin profile MUST NOT expose raw DM
-or role intake through its `P.inst.>` or `P.svc.>` tap, the DM history grants above, or any
-existing consumer. Withdraw those paths and fence prior credentials and in-flight reads at
-cutover, or refuse to issue the profile. A dashboard can present a mediated body only through
+These are stock grants. With DM mediation on, withdraw `P.inst.>` and the unchecked DM history
+grants above. With role mediation on, withdraw `P.svc.>` and unchecked TASK reads. Each switch
+also fences existing consumers, destinations, credentials and in-flight reads of its affected
+intake before commit. Refuse to issue an admin profile that cannot meet either applicable restriction. A dashboard can present a mediated body only through
 the trusted reader for the authorized viewer. The unscoped channel event-payload exception in
 §15.21 does not grant access to DM or role intake. Whether a separate, recorded space-owner
 audit power may read blocked DM bodies is pending an owner decision. This draft grants none.
