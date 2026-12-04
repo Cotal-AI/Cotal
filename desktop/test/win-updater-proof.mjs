@@ -285,6 +285,15 @@ try {
     assert.equal(healthy.ok, true);
     assert.equal(healthy.result.version, '0.164.8');
     record(`${control} preserves running N`, { version: installed(), daemon: healthy.result.pid });
+    if (control === 'bad-signature' || control === 'interrupted') {
+      // The failed download offers Retry download. Restart the test app to check a different manifest.
+      await quitApp(`N exited after ${control}`);
+      mode = 'publication';
+      launchApp();
+      await until(`N visible after ${control}`, () => ui('describe'), value => value.visible);
+      await ui('settings');
+      await until(`manifest reset after ${control}`, () => ui('text', 'settings-update-summary'), text => text.includes('still being prepared'));
+    }
   }
 
   mode = 'valid';
@@ -298,7 +307,7 @@ try {
   const occupiedDaemon = (await call('daemon', 'status')).result;
   const preOccupiedApp = await ui('describe');
   await ui('settings');
-  await until('Restart action before occupied seat test', () => ui('text', 'settings-update-summary'), text => text.includes('Download update'));
+  await until('Download action before occupied seat test', () => ui('text', 'settings-update-summary'), text => text.includes('Download update'));
 
   // Automatic apply while an agent is running must leave the app running, launch no installer, and show the waiting reason in Settings.
   await ui('close');

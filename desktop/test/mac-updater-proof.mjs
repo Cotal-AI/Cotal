@@ -242,6 +242,15 @@ try {
     const healthy = await call('daemon', 'status');
     assert.equal(healthy.ok, true); assert.equal(healthy.result.version, '0.164.8');
     record(`${control} preserves running N`, { version: installed(), daemon: healthy.result.pid });
+    if (control === 'bad-signature' || control === 'interrupted') {
+      // The failed download offers Retry download. Restart the test app to check a different manifest.
+      await quitApp(`N exited after ${control}`);
+      mode = 'publication';
+      await run('/usr/bin/open', ['-n', app]);
+      await until(`N visible after ${control}`, () => ax('describe'), value => value.visible);
+      await ax('settings');
+      await until(`manifest reset after ${control}`, () => ax('text', 'settings-update-summary'), text => text.includes('still being prepared'));
+    }
   }
   mode = 'valid';
   await ax('click', 'check-updates');
@@ -253,7 +262,7 @@ try {
   const occupiedDaemon = (await call('daemon', 'status')).result;
   const preApplyApp = await ax('describe');
   await ax('settings');
-  await until('Restart action', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
+  await until('Download action', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   if (hiddenApply) await ax('close');
   else {
     assert.ok((await run(node, [cli, 'update', '--auto', 'off'])).includes('Automatic updates: off'));
