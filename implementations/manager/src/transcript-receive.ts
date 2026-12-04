@@ -100,12 +100,16 @@ export class TranscriptReceiver {
         return { state: "staged", claim: this.issue(input, new Date()), fetched: true };
       }
       if (got.state === "invalid") {
-        this.o.log(`transcript-receive: removed sha256:${input.sha256} from ${this.bucket}: ${got.reason}`);
+        this.logInvalid(input.sha256, got.reason);
         await removeTransfer(nc, this.bucket, input.sha256);
       }
       this.arm(Date.now() + TRANSFER_IDLE_MS);
       return { state: "upload" };
     }));
+  }
+
+  private logInvalid(hex: string, reason: string): void {
+    this.o.log(`transcript-receive: invalid transfer sha256:${hex} in ${this.bucket}: ${reason}`);
   }
 
   /** Look a claim up without spending it, so a launch can be refused before the claim is consumed.
@@ -172,8 +176,9 @@ export class TranscriptReceiver {
     let next: number | undefined;
     for (const t of await listTransfers(nc, this.bucket)) {
       const idleAt = t.lastWrite.getTime() + TRANSFER_IDLE_MS;
-      if (this.stagedSize(t.hex) !== undefined || idleAt <= now) await removeTransfer(nc, this.bucket, t.hex);
-      else next = next === undefined ? idleAt : Math.min(next, idleAt);
+      if (this.stagedSize(t.hex) !== undefined || idleAt <= now) {
+        await removeTransfer(nc, this.bucket, t.hex, (reason) => this.logInvalid(t.hex, reason));
+      } else next = next === undefined ? idleAt : Math.min(next, idleAt);
     }
     if (next !== undefined) this.arm(next);
   }

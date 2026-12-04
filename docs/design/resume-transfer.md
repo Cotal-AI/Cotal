@@ -233,11 +233,13 @@ A hit is checked twice before any chunk is written:
 A transfer is the chain on `$O.<bucket>.C.<hex>` together with the meta record named `sha256:<hex>`.
 It is removed only whole, and only by the target manager:
 
-- A whole removal is the stock `delete` when the transfer has a live meta record (the delete marker,
-  then one filtered `STREAM.PURGE` of the chunk subject the record names). When the record is a delete
-  marker, or there is none, it is that purge alone, issued only when the chunk subject holds a
-  message. One purge removes every chunk on the subject, so a chain either starts at its first chunk
-  or is empty.
+- For a live or malformed meta record, the manager writes a stock-format delete marker with the
+  sequence it inspected as the publish expectation. If another record replaced it, that removal
+  stops. The manager purges only through the chunk heads it read before publishing the marker.
+  When the record is already a delete marker, or there is none, the manager only purges.
+- A malformed meta record is logged as invalid during removal. Its fields do not select any subject
+  to purge; only the chunk subject derived from the transcript digest is used. A receive for that
+  digest can then ask for a new upload, and other transfers and manager startup can proceed.
 - A transfer with no live record and no chunk is already removed, and nothing is written for it. The
   stock `delete` of a deleted record publishes another marker, so repeating it would move the stream
   on every staged hit (hand test H2).
