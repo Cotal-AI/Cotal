@@ -6162,7 +6162,9 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                    if (lastBindingVersion !== status.version) {
                      assert.ok(same, "machine service changed broker connection or queue membership at the worker switch");
                      void bindingSwitch.wait();
-                     console.log("RH worker switch broker CIDs", JSON.stringify({ before: [...new Set(lastBindings.map(row => row.cid))], after: [...new Set(rows.map(row => row.cid))] }));
+                     console.log("RH worker switch broker CIDs", JSON.stringify({ before: [...new Set(lastBindings.map(row => row.cid))], after: [...new Set(rows.map(row => row.cid))], at: Date.now() }));
+                   } else if (!same && !retainedRenewal && !retainedWorkerDeath) {
+                     console.log("RH natural broker CID change", JSON.stringify({ before: [...new Set(lastBindings.map(row => row.cid))], after: [...new Set(rows.map(row => row.cid))], at: Date.now() }));
                    }
                    if (!same && !renewalReleased && (retainedRenewal || retainedWorkerDeath)) assert.fail("machine binding was replaced during the continuity observation");
                    lastBindings = rows.filter(row => rows.filter(other => other.cid === row.cid).length === initialBindings.length);

@@ -89,17 +89,19 @@ export async function observeAcrossActivation(signal: AbortSignal, observe: () =
   const failures = new Set<string>();
   let successes = 0;
   let failedSamples = 0;
+  let firstFailureAt: number | undefined;
   let maxElapsedMs = 0;
   do {
     const start = performance.now();
     try { await observe(); successes++; maxElapsedMs = Math.max(maxElapsedMs, performance.now() - start); }
     catch (error) {
       failedSamples++;
+      firstFailureAt ??= Date.now();
       if (failures.size < 10) failures.add(error instanceof Error ? error.message : String(error));
     }
     if (!signal.aborted) await sleep(100);
   } while (!signal.aborted);
-  return { successes, failedSamples, failures: [...failures], maxElapsedMs: Math.ceil(maxElapsedMs) };
+  return { successes, failedSamples, failures: [...failures], maxElapsedMs: Math.ceil(maxElapsedMs), ...(firstFailureAt === undefined ? {} : { firstFailureAt }) };
 }
 
 export async function probeVerifiedClient(paths: DaemonPaths) {
