@@ -1,7 +1,7 @@
 /**
  * Sleep & Wake Step 5b-1 live smoke suite (`implementations/manager/smoke/sleep-wake.smoke.ts`).
  *
- * Exercises the Manager sleep/wake state machine against a real `nats-server`, real delivery daemon,
+ * Exercises the Manager sleep/wake state machine against a REAL broker (`nats-server`), real delivery daemon,
  * real Pi (`extensions/pi/node_modules/.bin/pi` + local HTTP OpenAI-compatible mock model provider),
  * real `PtyRuntime`, real static-auth broker and real user-auth service:
  *  - Cell 1: Acceptance: spawn Pi, sleep it, peer A (saw it) and peer B (joined later) each DM it,
