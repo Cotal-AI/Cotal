@@ -7,12 +7,17 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
-import { saveIdpSession, requestAccountMachine } from "@cotal-ai/auth";
+import { saveIdpSession, requestAccountMachine, signedInMachineAccounts } from "@cotal-ai/auth";
 import { remoteManagerClient, type ComputerVitals } from "@cotal-ai/manager";
+import { createAccountReconciler } from "../daemon/account-reconcile.js";
+import { pollAccountComputer } from "../daemon/account-retry.js";
+import { ACK_MAX_BYTES, createCloudRepair, type RepairAck } from "../daemon/cloud-repair.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { queryDaemon } from "../daemon/client.js";
-import { accountComputerId } from "../daemon/account-identity.js";
+import { accountComputerId, accountRecordDir } from "../daemon/account-identity.js";
+import type { HostedManager } from "../daemon/protocol.js";
+import { createServiceConnections } from "../daemon/service.js";
 
 const root = mkdtempSync(join(tmpdir(), "dacct-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && !["COTAL_TELEMETRY", "COTAL_SKIP_CONNECTOR_SEED"].includes(key)) delete process.env[key];
@@ -56,16 +61,18 @@ let persistedBeforePut = false;
 let holdGet = false;
 let holdNext = false;
 let heldReply: import("node:http").ServerResponse | undefined;
-const fixture = createServer((req, res) => {
+const fixture = createServer(async (req, res) => {
   res.setHeader("content-type", "application/json");
   assert.equal(req.headers.authorization, "Bearer fixture-session");
   const machine = req.url?.match(/^\/api\/cli\/machines\/([0-9a-f-]+)(\/spaces)?$/);
   if (req.url === "/api/auth/token") { tokens++; res.writeHead(tokenBody.token ? tokenStatus : 401); res.end(JSON.stringify(tokenBody.token ? tokenBody : {})); return; }
   if (!machine) { res.writeHead(404); res.end("{}"); return; }
   if (req.method === "PUT") {
-    let body = "";
-    req.on("data", chunk => { body += String(chunk); });
-    req.on("end", () => { assert.ok(Buffer.byteLength(body) <= 16384); registration = JSON.parse(body) as typeof registration; });
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    assert.ok(body.byteLength <= 16384);
+    registration = JSON.parse(body.toString("utf8")) as typeof registration;
     puts++;
     persistedBeforePut = readdirSync(join(machineHome, "daemon", "accounts"), { recursive: true }).some(path => String(path).endsWith("computer.json"));
     if (mode !== 200 && mode !== 304) { if (retryAfter) res.setHeader("retry-after", retryAfter); res.writeHead(mode); res.end(JSON.stringify(refusal ?? {})); return; }
@@ -152,6 +159,81 @@ async function checkRetryTimers() {
   mode = 200; revision = 1;
   console.log("ok live retry timers stay bounded during a held read and after invalid computer replies");
 }
+
+async function checkOversizedRepairPoll(vitals: ComputerVitals) {
+  const account = signedInMachineAccounts(machineHome)[0]!;
+  const machineId = accountComputerId(machineHome, account);
+  const managers = Array.from({ length: 90 }, (_, i) => ({
+    spaceId: `sp_${String(i).padStart(3, "0")}_${"m".repeat(90)}`,
+    instanceId: String(i).padStart(26, "0"),
+  }));
+  const spaces = managers.map(({ spaceId: id }, i) => ({
+    id, slug: `space-${i}`, name: `Space ${i}`, role: "member", kind: "team", unavailable: "fixture",
+  }));
+  const ack: RepairAck = {
+    revision: 7, state: "planned", completedAt: "2026-12-04T00:00:00.000Z", digest: "a".repeat(64),
+    steps: Array.from({ length: 16 }, (_, i) => ({
+      step: "spaces", outcome: "fix", found: "Some spaces have stopped on this computer.",
+      change: "Start those spaces again.", spaces: [`sp_${i}_${"界".repeat(75)}`],
+    })),
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(ack)) <= ACK_MAX_BYTES);
+  const file = join(accountRecordDir(machineHome, account), "repair.json");
+  const saved = JSON.stringify({ v: 1, handled: ack.revision, ack });
+  writeFileSync(file, saved, { mode: 0o600 });
+  const neverCalled = (): never => { throw new Error("unexpected local operation"); };
+  const managerStatus = (space: string): HostedManager => ({
+    space, state: "answering", restarts: 0, instanceId: managers[Number(space.slice(6))]!.instanceId,
+  });
+  const services = createServiceConnections(machineHome);
+  const reconciler = createAccountReconciler(machineHome, services, {
+    status: managerStatus, startupFailure: neverCalled, hasLiveChild: neverCalled,
+    refresh: neverCalled, start: neverCalled, disconnect: neverCalled,
+  });
+  const repair = createCloudRepair({ plan: neverCalled, apply: neverCalled, busy: neverCalled }, { scope: neverCalled });
+  const context = {
+    state: { mode: "account" as const, hostSupport: "unknown" as const, spaces: [] },
+    lastHeartbeat: 0, abort: new AbortController(), failures: 0, retryAt: 0,
+    snapshot: { v: 1 as const, account, spaces },
+  };
+  const before = { puts, gets };
+  try {
+    const metadata = { name: "repair-capacity", platform: process.platform, daemonVersion: "test", managers, vitals, capabilities: ["repair-v1"] };
+    assert.ok(Buffer.byteLength(JSON.stringify(metadata)) < 16384);
+    assert.ok(Buffer.byteLength(JSON.stringify({ ...metadata, repair: ack })) > 16384);
+    await pollAccountComputer(machineHome, account, machineId, "repair-capacity", "test", vitals, undefined,
+      reconciler, context, context.abort.signal,
+      { beginRetry: neverCalled, finishRetry: () => {}, requireSignIn: neverCalled }, repair);
+    assert.equal(puts, before.puts + 1);
+    assert.equal(gets, before.gets + 1, "the large heartbeat does not stop the desired-spaces GET");
+    assert.deepEqual(registration?.managers, managers);
+    assert.deepEqual(registration?.vitals, vitals);
+    assert.deepEqual(registration?.capabilities, ["repair-v1"]);
+    assert.equal(registration?.managerStartFailures, undefined);
+    const wireAck = registration?.repair as (RepairAck & { trimmed?: true }) | undefined;
+    assert.ok(wireAck?.steps?.length && wireAck.steps.length < ack.steps!.length);
+    const compactSteps = ack.steps!.map(({ change: _change, ...step }) => step);
+    assert.deepEqual(wireAck, {
+      ...ack, trimmed: true, steps: compactSteps.slice(0, wireAck.steps.length),
+    });
+    const next = { ...registration, repair: { ...wireAck, steps: compactSteps.slice(0, wireAck.steps.length + 1) } };
+    assert.ok(Buffer.byteLength(JSON.stringify(next)) > 16384, "every step that fits was sent");
+    assert.equal(readFileSync(file, "utf8"), saved);
+    console.log("ok near-limit heartbeat trims the saved repair ack and still polls desired spaces");
+  } finally { await repair.close(); await services.close(); }
+}
+
+async function checkRepairBudget(identity: string, legacy: NonNullable<Parameters<typeof requestAccountMachine>[0]["metadata"]>) {
+  const full = { ...legacy, name: "", capabilities: ["repair-v1"] };
+  full.name = "x".repeat(16384 - Buffer.byteLength(JSON.stringify(full)));
+  assert.equal(Buffer.byteLength(JSON.stringify(full)), 16384);
+  await requestAccountMachine({ dir: machineHome, idpUrl, machineId: identity, method: "PUT", metadata: {
+    ...full, repair: { revision: 7, state: "planned", completedAt: "2026-12-04T00:00:00.000Z" },
+  } });
+  assert.deepEqual(registration, full, "when the ack cannot fit, all required metadata still goes out");
+  console.log("ok the ack is omitted when required metadata fills the entire budget");
+}
+
 try {
   await until(() => gets > 0 && daemon.status().account?.desiredRevision === 1, "registered and applied complete desired set");
   assert.ok(persistedBeforePut);
@@ -351,5 +433,8 @@ try {
   const refreshed = await queryDaemon({ paths: signedOutPaths });
   assert.ok(refreshed.ok && refreshed.result.account?.mode === "signed-out");
   assert.notEqual(refreshed.result.vitals?.sampledAt, firstSample);
+  holdGet = false;
+  await checkRepairBudget(identity, legacy);
+  await checkOversizedRepairPoll(sized);
   console.log(`account computers smoke passed; retained private fixture ${root}`);
 } finally { await daemon.close(); fixture.closeAllConnections(); await new Promise<void>(resolve => fixture.close(() => resolve())); }
