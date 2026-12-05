@@ -121,7 +121,7 @@ export function resultScreen(result: RepairResultView): RepairResultScreen {
     const action = rowAction(step);
     rows.set(stepKey(step), { key: stepKey(step), text: step.found, outcome: step.outcome, ...(action ? { action } : {}) });
   };
-  if (failed) rows.set(stepKey(failed), { key: stepKey(failed), text: failed.step === "stale-registration" ? removalFailure(failed) : failed.failed!, outcome: "failed", ...(failed.failureReason === "unfinished" && failed.disconnected ? { action: "finish-removal" } : {}) });
+  if (failed) rows.set(stepKey(failed), { key: stepKey(failed), text: failed.step === "stale-registration" ? removalFailure(failed) : failed.step === "service-registration" ? `Repair couldn't finish. ${failed.failed}` : failed.failed!, outcome: "failed", ...(failed.failureReason === "unfinished" && failed.disconnected ? { action: "finish-removal" } : {}) });
   if (remaining) remaining.forEach(add);
   // No new check: a step the run left as it was is still left, never a fix.
   else steps.filter(step => step.changed && leftAsItWas(step.changed)).forEach(add);

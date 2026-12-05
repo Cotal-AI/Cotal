@@ -333,8 +333,8 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     diskFull: diskFull.full(), update: opts.updateStatus, version: opts.version, startedAt, generation,
     vitals: account.vitals(), vitalsError: account.vitalsError(), computer: account.name(), computerNameWarning: account.nameWarning(),
     managers: managers.all(), account: account.status(),
-  }), serviceIdentityRepair: serviceIdentityRepairSpaces(machineHome).map(space => ({ space,
-    ...(services.status(space).registrationRepairUnconfirmed ? { unconfirmed: true as const } : {}),
+  }), serviceIdentityRepair: serviceIdentityRepairSpaces(machineHome).map(row => ({ ...row,
+    ...(services.status(row.space).registrationRepairUnconfirmed ? { unconfirmed: true as const } : {}),
   })), ...(opts.runtimeNotice ? { runtimeNotice: opts.runtimeNotice } : opts.independentManagerUnits ? { hostedHandoff: true as const } : {}) });
   const snapshotStatus = async (cachedAgents: boolean): Promise<DaemonStatus> => {
     const [agents] = await Promise.all([managers.agents(cachedAgents), cachedAgents ? undefined : managers.refreshConnectors()]);

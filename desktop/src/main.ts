@@ -1384,7 +1384,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   if (computerAccount?.hostSupport === "supported" || isSignedOutComputerAccount(computerAccount)) {
     computerRows.clear(); connections.clear();
     const managers = Array.isArray(status.managers) ? status.managers : [];
-    const serviceIdentityRepair = new Map((Array.isArray(status.serviceIdentityRepair) ? status.serviceIdentityRepair : []).map(row => [row.space, row.unconfirmed ? "unconfirmed" as const : "lost" as const]));
+    const serviceIdentityRepair = new Map((Array.isArray(status.serviceIdentityRepair) ? status.serviceIdentityRepair : []).map(row => [row.space, row.unconfirmed ? "unconfirmed" as const : row.damaged ? "damaged" as const : "lost" as const]));
     const stale = new Map(managers.filter(manager => manager.startupFailure === "manager-cleanup-repair-required" || manager.lastRefusal === "Manager cleanup identity differs from its recorded instance").map(manager => [manager.space, manager]));
     const spaces = computerAccount.spaces.map(row => {
       const manager = stale.get(row.space);

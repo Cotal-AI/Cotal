@@ -46,7 +46,7 @@ import { closeLostServiceRegistration, closedProposalReason, DAEMON_REGISTRATION
 import { ACCOUNT_MISMATCH_MESSAGE } from "./connect.js";
 import type { RegisterResult, ServiceConnectionResult, ServiceConnectionState } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
-import { missingRegisteredServiceIdentity, removeServiceRecords } from "./service-records.js";
+import { serviceIdentityRepairState, removeServiceRecords } from "./service-records.js";
 import { observeAsyncWrite, observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 
 /** Map registration outcomes consistently for setup and service status. */
@@ -431,7 +431,8 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
       registering.set(space, abort);
       try {
         if (repair) {
-          if (!missingRegisteredServiceIdentity(space, home))
+          const repairState = serviceIdentityRepairState(space, home);
+          if (!repairState)
             return { outcome: "refused", space, message: "The registration changed while Repair was running." };
           if (live.get(space)?.endpoint) {
             repairUnconfirmed.add(space);
@@ -443,7 +444,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
             return { outcome: "refused", space, message: error instanceof Error && error.message === SERVICE_REGISTRATION_ACTIVE ? SERVICE_REGISTRATION_ACTIVE : SERVICE_REGISTRATION_UNCONFIRMED };
           }
           abort.signal.throwIfAborted();
-          if (!missingRegisteredServiceIdentity(space, home)) return { outcome: "refused", space, message: "The registration changed while Repair was running." };
+          if (JSON.stringify(serviceIdentityRepairState(space, home)) !== JSON.stringify(repairState)) return { outcome: "refused", space, message: "The registration changed while Repair was running." };
           cancelRetry(space);
           removeServiceRecords(home, space);
           live.delete(space);

@@ -1798,7 +1798,7 @@ test("connected and pending spaces retain the connected view and waiting row", a
     assert.equal(a.node("sidebar-status-dot").dataset.tone, "ok");
     assert.equal(a.node("dashboard").hidden, false);
     assert.equal(a.doc.querySelectorAll('[data-testid="connected-space-row"]').length, 2);
-    assert.match(a.node("connected-spaces").textContent!, /Other team.*Waiting for owner approval/);
+    assert.match(a.node("connected-spaces").textContent!, /Other team.*Waiting for (?:the space )?owner (?:to approve|approval)/);
   } finally { a.dom.window.close(); }
 });
 
@@ -1985,7 +1985,7 @@ test("empty catalog, pending approval, offline and version mismatch expose recov
         assert.equal(a.node("apps-panel").hidden, true);
         assert.equal(a.node("dashboard").hidden, true);
         assert.equal(a.node("recovery-panel").hidden, true);
-        assert.match(a.node("connected-spaces").textContent!, /Waiting for owner approval/);
+        assert.match(a.node("connected-spaces").textContent!, /Waiting for (?:the space )?owner (?:to approve|approval)/);
         assert.equal(a.doc.querySelector(".connection-card")!.classList.contains("has-refusal"), false);
         continue;
       }

@@ -27,7 +27,7 @@ test("computer rows use observed account state and actionable refusal", () => {
   const row = { space: "mine", desired: true, observed: "connected" };
   assert.equal(computerSpaceState(row), "Starting");
   assert.equal(computerSpaceState(row, true), "Connected");
-  assert.equal(computerSpaceState({ ...row, observed: "approval-pending" }), "Waiting for owner approval");
+  assert.equal(computerSpaceState({ ...row, observed: "approval-pending" }), "Approval requested. Waiting for the space owner to approve this computer.");
   assert.equal(computerSpaceState({ ...row, observed: "removed on this computer" }), "Removed on this computer");
   // A space that was just turned on reports not-requested until its Manager has booted.
   for (const observed of ["not-requested", "connecting", "starting", "restarting"]) assert.equal(computerSpaceState({ ...row, observed }), "Starting");

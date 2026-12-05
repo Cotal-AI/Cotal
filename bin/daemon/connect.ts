@@ -18,19 +18,14 @@
  */
 import { join } from "node:path";
 import { base64url, decodeJwt, decodeProtectedHeader } from "jose";
-import { assertLifecycleToken, isAccountNkey, mintLifecycleUid, resolveAuthProvider } from "@cotal-ai/core";
+import { mintLifecycleUid, resolveAuthProvider } from "@cotal-ai/core";
 import { claimIdentityRecord, codeSpan, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isDiskFull, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { fetchIdpJwt, IdpRateLimitedError, IdpSessionRejectedError, IdpTokenServerError, IdpUnreachableError, loadIdpSession } from "@cotal-ai/auth";
 import type { ConnectCheckResult } from "./protocol.js";
 import { daemonCommandCopy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import { diskFullRefusal } from "./disk-state.js";
-import { daemonIdentityFile, hasDaemonServiceRegistrationRecords } from "./service-records.js";
+import { DAEMON_ENDPOINT, daemonIdentityFile, hasDaemonServiceRegistrationRecords, parseDaemonServiceIdentity, SERVICE_IDENTITY_KIND, type DaemonServiceIdentity } from "./service-records.js";
 import type { ObserveWrite } from "./write-observation.js";
-
-/** The service name the daemon proposes for itself. Single-label names are reserved for reference
- *  endpoints and a third-party name must be reverse-DNS, so this is the reverse-DNS of cotal.ai.
- *  Binding it still needs the space operator's `name-bind`; the daemon never claims it. */
-export const DAEMON_ENDPOINT = "ai.cotal.machine";
 
 /** Shared diagnosis when the live authority no longer matches the daemon's pinned account. */
 export const ACCOUNT_MISMATCH_MESSAGE = "the space now answers with a different account than this daemon pinned; nothing was changed. Confirm the space was not replaced before removing the daemon's identity for it by hand";
@@ -38,34 +33,11 @@ export const ACCOUNT_MISMATCH_MESSAGE = "the space now answers with a different 
 /** Fixed clock diagnosis for a provider proof already expired on this machine. */
 const IDP_CREDENTIAL_EXPIRED_MESSAGE = "the sign-in provider returned a credential that is expired according to this machine's clock; check this machine's and the authority's clocks, then connect again; nothing is connected";
 
-const KIND = "cotal-daemon-service-identity";
 class MissingRegisteredServiceIdentity extends Error {}
-
-export interface DaemonServiceIdentity {
-  readonly v: 1;
-  readonly kind: typeof KIND;
-  readonly space: string;
-  readonly endpoint: typeof DAEMON_ENDPOINT;
-  readonly instanceId: string;
-  readonly accountPublicKey: string;
-}
-
-function parseIdentity(space: string) {
-  return (raw: unknown): DaemonServiceIdentity | undefined => {
-    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-    const o = raw as Record<string, unknown>;
-    const keys = Object.keys(o).sort().join(",");
-    if (keys !== "accountPublicKey,endpoint,instanceId,kind,space,v") return undefined;
-    if (o.v !== 1 || o.kind !== KIND || o.space !== space || o.endpoint !== DAEMON_ENDPOINT || !isAccountNkey(o.accountPublicKey)) return undefined;
-    if (typeof o.instanceId !== "string") return undefined;
-    try { assertLifecycleToken(o.instanceId, "instanceId"); } catch { return undefined; }
-    return o as unknown as DaemonServiceIdentity;
-  };
-}
 
 /** Read an existing daemon identity without ever minting a replacement. */
 export function readDaemonServiceIdentity(space: string, home: string): DaemonServiceIdentity {
-  return claimIdentityRecord(daemonIdentityFile(space, home), "daemon service identity", parseIdentity(space), () => {
+  return claimIdentityRecord(daemonIdentityFile(space, home), "daemon service identity", parseDaemonServiceIdentity(space), () => {
     throw new Error("the daemon service identity is missing");
   });
 }
@@ -139,9 +111,9 @@ export async function connectCheck(space: string, home: string = homeCotalDir(),
   signal?.throwIfAborted();
   let identity: DaemonServiceIdentity;
   try {
-    identity = claimIdentityRecord(daemonIdentityFile(space, home), "daemon service identity", parseIdentity(space), () => {
+    identity = claimIdentityRecord(daemonIdentityFile(space, home), "daemon service identity", parseDaemonServiceIdentity(space), () => {
       if (hasDaemonServiceRegistrationRecords(space, home)) throw new MissingRegisteredServiceIdentity();
-      return { v: 1, kind: KIND, space, endpoint: DAEMON_ENDPOINT, instanceId: mintLifecycleUid(), accountPublicKey };
+      return { v: 1, kind: SERVICE_IDENTITY_KIND, space, endpoint: DAEMON_ENDPOINT, instanceId: mintLifecycleUid(), accountPublicKey };
     });
   } catch (error) {
     if (error instanceof MissingRegisteredServiceIdentity) return { outcome: "local-state-error", space,
