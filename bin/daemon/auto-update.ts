@@ -49,7 +49,6 @@ function settledAttempt(before: Attempt, recorded: Attempt, ended: { code: numbe
 interface UpdateHost {
   version: string;
   node?: string;
-  linuxUpdateLimitMs?: number;
   testDetachedUpdater?: boolean;
   eligible(): boolean | "pending";
   prepare(): Promise<void>;
@@ -227,7 +226,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       }
       if (process.platform === "linux" && !host.testDetachedUpdater) {
         try {
-          observeWrite(observe, home, () => startLinuxUpdate(host.node ?? process.execPath, logicalExecutionEntry() ?? fileURLToPath(new URL("../cotal.js", import.meta.url)), latest, state.failures, linuxRestore, host.linuxUpdateLimitMs));
+          observeWrite(observe, home, () => startLinuxUpdate(host.node ?? process.execPath, logicalExecutionEntry() ?? fileURLToPath(new URL("../cotal.js", import.meta.url)), latest, state.failures, linuxRestore));
           linuxPending = true;
         } catch (error) {
           linuxPending = linuxUnresolved = existsSync(linuxUpdateReceipt());

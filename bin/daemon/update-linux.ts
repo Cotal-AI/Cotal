@@ -14,7 +14,7 @@ const lockReceipt = () => acquireLock(`${linuxUpdateReceipt()}.lock`, { label: "
 const cgroup = (pid: number) => /^0::(\/[^\n]+)$/m.exec(readFileSync(`/proc/${pid}/cgroup`, "utf8"))?.[1];
 const boot = () => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
 const native = (tool: string, args: string[], env = daemonUserServiceEnv()) => execFileSync(tool, ["--user", tool === "busctl" ? "--no-pager" : "--no-ask-password", ...args], {
-  env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 8000, maxBuffer: 64 * 1024,
+  env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 8000, killSignal: "SIGKILL", maxBuffer: 64 * 1024,
 }).trim();
 function hasRuntimeLimit(r: Receipt): boolean {
   const path = `/org/freedesktop/systemd1/unit/${unit(r).replace(/[-.]/g, c => `_${c.charCodeAt(0).toString(16)}`)}`;
