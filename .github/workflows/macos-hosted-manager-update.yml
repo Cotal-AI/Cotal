@@ -13,7 +13,7 @@ on:
         options: [none, stop, remove, sign-out]
         default: none
       version:
-        description: slow-sign-in only. Published cotal-ai version under test (x.y.z)
+        description: slow-sign-in only. Published cotal-ai version under test (x.y.z), or tree for the checked-out build
         type: string
         default: ''
       signInDelaySeconds:
@@ -62,12 +62,13 @@ jobs:
         shell: bash
         env:
           COORDINATE: ${{ inputs.coordinate || 'retained' }}
+          VERSION_UNDER_TEST: ${{ inputs.version }}
         run: |
           case "$COORDINATE" in
             baseline|retained) versions=0.151.2,0.151.3 ;;
             0.192.0|0.193.1) versions=0.151.2,0.193.2 ;;
             0.195.0) versions=0.151.2,0.196.1 ;;
-            slow-sign-in) exit 0 ;;
+            slow-sign-in) [[ "$VERSION_UNDER_TEST" == tree ]] || exit 0; versions=0.151.2,0.197.2 ;;
             *) exit 1 ;;
           esac
           COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true COTAL_TEST_UPGRADE_FIXTURE_VERSIONS="$versions" node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/hosted-update-packages" --workspace-source
