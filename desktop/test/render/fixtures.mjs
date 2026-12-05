@@ -1513,15 +1513,32 @@ export const scenarios = [
       statusRefusal: { code: "SETUP_RUNNING", message: "Cotal is being updated. This window updates when it finishes." },
       appUpdate: { phase: "idle" } },
     expect: async page => {
-      await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Check again");
+      await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "Cotal is being updated");
       const main = await page.locator("main").innerText();
       assert.match(main, /Cotal is being updated/);
-      assert.match(main, /Setup is still replacing Cotal's files\. Check again once it finishes\./);
+      assert.match(main, /Installing Cotal/);
+      assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), []);
       assert.doesNotMatch(main, /Setup was interrupted|Download installer|didn't finish updating/i);
       assert.equal(await page.locator("#setup-installer").isVisible(), false);
       assert.equal(await page.evaluate(() => (window.__renderState.appApplies ?? []).length), 0);
       assert.equal(await page.evaluate(() => (window.__renderState.openedUrls ?? []).length), 0);
     } },
+  ...[false, true].map(failed => ({ name: `update-starting-spaces${failed ? "-failed" : ""}`, state: {
+    installed: true, signedIn: true, autoUpdates: true,
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
+    account: { mode: "account", hostSupport: "supported", spaces: [
+      { space: "done", desired: true, observed: "connected" },
+      { space: "cotal_cloud", desired: true, observed: failed ? "refused" : "starting" },
+      { space: "later", desired: true, observed: "starting" },
+    ] },
+    managers: [{ space: "done", state: "answering", instanceId: "machine-1", connectors: [{ state: "available" }] }, { space: "cotal_cloud", state: failed ? "refused" : "starting", hostingIntent: true }],
+    agents: [{ space: "cotal_cloud", state: "unreadable" }],
+  }, expect: async page => {
+    const main = await page.locator("main").innerText();
+    assert.doesNotMatch(main, /readable agent inventory|This computer is connected/);
+    assert.match(main, failed ? /Couldn't start cotal_cloud/ : /Starting cotal_cloud \(2 of 3\)/);
+    assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), failed ? ["Repair"] : []);
+  } })),
   ...["checking", "current", "downloading", "ready", "preparing", "unconfigured", "failed", "off"].map(phase => ({
     name: `app-updater-${phase}`,
     state: { installed: true, signedIn: true, connected: true, autoUpdates: phase !== "off", update,

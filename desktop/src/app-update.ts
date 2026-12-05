@@ -1,5 +1,5 @@
 import { agentInventory } from "./agents";
-import { launchReady, TEMPORARY_COPY } from "./model";
+import { launchReady, TEMPORARY_COPY, type ComputerAccount } from "./model";
 
 export type AppUpdatePhase = "unconfigured" | "idle" | "checking" | "current" | "available" | "downloading" | "download-failed" | "ready" | "preparing" | "failed" | "installing";
 export interface AppUpdate {
@@ -68,17 +68,38 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   // The helper's own message names processes, which belong in Details, not on this row (rule 0).
   if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because a Cotal command or program is still running from this installation.${rollbackConfirmed(receipt) ? " Nothing changed." : ""} Close it, then choose Try again.`;
   if (updateStoppedPartway(receipt)) return `Cotal ${receipt.target} stopped partway through installing, so its background service is off. Choose Install again to finish.`;
-  if (receipt.phase === "failed") return `Desktop update failed: ${receipt.reason ?? "Installation did not complete"}. Run the installer or try again.`;
-  if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Run the installer or check again.`;
+  if (receipt.phase === "failed" && /^Setup code 20: \d+ agent\(s\) are running/.test(receipt.reason ?? "")) return `Cotal ${receipt.target} wasn't installed because agents are still running.`;
+  if (receipt.phase === "failed") return `Cotal ${receipt.target} couldn't finish installing.`;
+  if (receipt.phase === "installing") return `Installing Cotal ${receipt.target}…`;
+  if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Download the installer to finish updating.`;
+  return appliedUpdateProgress(receipt, status)?.text ?? `Updated to Cotal ${receipt.target}.`;
+}
+
+export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined): { text: string; failed?: true } | undefined {
+  if (receipt?.phase !== "installed") return;
   const generation = status?.generation as { waiting?: string; reason?: string } | undefined;
-  if (generation?.waiting) return /^The new Cotal version is waiting for /.test(generation.waiting) ? generation.waiting : `Cotal ${receipt.target} is installed. Background service activation: ${generation.waiting}`;
-  if (generation?.reason) return `Cotal ${receipt.target} is installed. Background service activation is unavailable: ${generation.reason}`;
-  if (!status || status.state !== "ready" || status.version !== receipt.target) return `Cotal ${receipt.target} is installed. Waiting for the background service at this version.`;
+  if (generation?.reason || generation?.waiting?.startsWith("activation failed:")) return { text: "Couldn't restart the background service.", failed: true };
+  if (generation?.waiting && /workflow run/.test(generation.waiting)) return { text: "Waiting for a workflow to finish before restarting the background service." };
+  if (generation?.waiting && /running agents|seat\(s\)/.test(generation.waiting)) return { text: "Waiting for running agents to finish before restarting the background service." };
+  if (generation?.waiting || status?.state !== "ready" || status.version !== receipt.target) return { text: "Restarting the background service…" };
+  const account = status.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;
+  const rows = (account?.accounts ?? (account ? [account] : [])).flatMap(item => item.spaces).filter(row => row.desired && row.observed !== "removed on this computer");
+  const managers = (Array.isArray(status.managers) ? status.managers : []).filter(manager => manager?.hostingIntent !== false);
+  const names = [...new Set([...rows.map(row => row.space), ...managers.filter(manager => manager.hostingIntent === true).map(manager => manager.space as string)])];
+  const failed = names.find(space => {
+    const manager = managers.find(item => item.space === space);
+    return manager?.state !== "starting" && manager?.state !== "restarting" && (manager?.state === "refused" || rows.some(row => row.space === space && row.observed === "refused"));
+  });
+  if (failed) return { text: `Couldn't start ${failed}.`, failed: true };
+  const ready = (space: string) => managers.some(manager => manager.space === space && launchReady(manager));
+  const next = names.find(space => !ready(space));
+  if (next) {
+    const position = names.length > 1 ? ` (${names.filter(ready).length + 1} of ${names.length})` : "";
+    return { text: `Starting ${next}${position}…` };
+  }
   const inventory = agentInventory(status);
-  if (!inventory.available || inventory.unreadable.length) return `Cotal ${receipt.target} is installed. Waiting for readable agent inventory.`;
-  if (inventory.agents.some(agent => !Array.isArray(status.managers) || !status.managers.some(manager => manager?.space === agent.space && launchReady(manager)))) return `Cotal ${receipt.target} is installed. Waiting for its agent Managers to be ready.`;
-  if (!Array.isArray(status.managers) || !status.managers.every(launchReady)) return `Cotal ${receipt.target} is installed. Waiting for agent applications to be ready.`;
-  return `Updated to Cotal ${receipt.target}.`;
+  const inUse = (space: string) => names.length === 0 || names.includes(space);
+  if (!inventory.available || inventory.unreadable.some(inUse) || inventory.agents.some(agent => inUse(agent.space) && !ready(agent.space)) || !Array.isArray(status.managers) || (names.length === 0 && !managers.every(launchReady))) return { text: "Checking agent apps…" };
 }
 
 export type AutomaticUpdatePreference = boolean | "unreadable" | undefined;
