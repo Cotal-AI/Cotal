@@ -6192,7 +6192,7 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                heldRequests = await holdUpdateRequests(paths, idpUrl, DENY);
                await heldRequests.prompt();
                await Promise.race([checkRequest.entered, sleep(5000).then(() => { throw new Error("fixture did not hold the in-flight connect-check"); })]);
-               await promisify(execFile)("/usr/bin/systemctl", ["--user", "kill", "--kill-whom=main", "--signal=SIGKILL", workerBefore.unit], { env: realNativeEnv });
+               await promisify(execFile)("/usr/bin/systemctl", ["--user", "kill", "--kill-who=main", "--signal=SIGKILL", workerBefore.unit], { env: realNativeEnv });
                await heldRequests.interrupted();
                const deadline = Date.now() + 30_000;
                let workerAfter: Awaited<ReturnType<typeof fixtureWorkers>>[number] | undefined;

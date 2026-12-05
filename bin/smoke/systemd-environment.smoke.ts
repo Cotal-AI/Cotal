@@ -20,6 +20,7 @@ const argvFile = join(root, "argv.json");
 const stderrFile = join(root, "stderr.txt");
 const seenFile = join(root, "seen.json");
 const child = join(root, "child.cjs");
+const signalFile = join(root, "signal.txt");
 const variables = { COTAL_TEST_TEXT: "  space ' \" \\ $HOME %n café\nnext\tline  ", COTAL_TEST_EMPTY: "", HTTPS_PROXY: "https://proxy:synthetic-password@example.invalid", COTAL_TEST_DOLLAR: "$${HOME}\\q" };
 const systemctl = (...args: string[]) => execFileSync("/usr/bin/systemctl", ["--user", ...args], { encoding: "utf8", timeout: 20_000 });
 
@@ -45,7 +46,7 @@ const originalPath = process.env.PATH;
 try {
   mkdirSync(tools);
   writeFileSync(join(tools, "systemd-run"), `#!${process.execPath}\nconst fs = require('node:fs');\nfs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)), { mode: 0o600 });\nconst result = require('node:child_process').spawnSync('/usr/bin/systemd-run', process.argv.slice(2), { encoding: 'utf8' });\nfs.writeFileSync(${JSON.stringify(stderrFile)}, result.stderr ?? '', { mode: 0o600 });\nprocess.stderr.write(result.stderr ?? '');\nprocess.stdout.write(result.stdout ?? '');\nprocess.exit(result.status ?? 1);\n`, { mode: 0o700 });
-  writeFileSync(child, `const fs = require('node:fs');\nfs.writeFileSync(${JSON.stringify(seenFile)}, JSON.stringify(Object.fromEntries(${JSON.stringify(Object.keys(variables))}.map(key => [key, process.env[key]]))), { mode: 0o600 });\nsetInterval(() => {}, 1000);\n`);
+  writeFileSync(child, `const fs = require('node:fs');\nprocess.once('SIGTERM', () => fs.writeFileSync(${JSON.stringify(signalFile)}, 'SIGTERM'));\nfs.writeFileSync(${JSON.stringify(seenFile)}, JSON.stringify(Object.fromEntries(${JSON.stringify(Object.keys(variables))}.map(key => [key, process.env[key]]))), { mode: 0o600 });\nsetInterval(() => {}, 1000);\n`);
   execFileSync("/usr/bin/systemd-run", ["--user", "--quiet", "--collect", `--unit=${owner}`, "--", "/usr/bin/sleep", "300"]);
   process.env.PATH = `${tools}:${originalPath}`;
   const stale = `cotal-daemon-worker-${randomBytes(6).toString("hex")}-${randomBytes(8).toString("hex")}.service`;
@@ -61,7 +62,7 @@ try {
   assertPrivateLaunch(unit, folder);
   console.log("PASS exact worker environment, private file, no values in argv");
   rmSync(seenFile);
-  systemctl("kill", "--kill-whom=main", "--signal=SIGKILL", unit);
+  systemctl("kill", "--kill-who=main", "--signal=SIGKILL", unit);
   assert.deepEqual(await readChild(), variables);
   assert.ok(existsSync(file));
   console.log("PASS automatic worker restart reloads its environment");
@@ -79,6 +80,11 @@ try {
     await linuxManagerHost.launch(where, managerLaunch, ticket);
     assert.deepEqual(await readChild(), variables);
     assertPrivateLaunch(managerUnit, managerFolder);
+    await linuxManagerHost.signal(where, "SIGTERM", id, "unused", ticket);
+    const signalDeadline = Date.now() + 30_000;
+    while (!existsSync(signalFile)) { assert.ok(Date.now() < signalDeadline, "Manager did not receive SIGTERM"); await pause(100); }
+    assert.equal(readFileSync(signalFile, "utf8"), "SIGTERM");
+    console.log("PASS Manager receives native signal");
     await linuxManagerHost.stop(where, id, "unused", ticket);
     assert.ok(!existsSync(join(managerFolder, `${managerUnit}.env`)));
     systemdEnvironmentProperties(managerFolder, managerUnit, variables);
