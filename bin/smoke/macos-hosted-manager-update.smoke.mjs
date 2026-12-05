@@ -400,6 +400,7 @@ async function rejectStalePid(space, snapshot, other) {
 
 const SERVICE_LABEL = 'ai.cotal.daemon';
 const OBSERVE_AFTER_READY_MS = 45_000;
+const AFTER_SETUP_OBSERVE_MS = 240_000;
 
 function serviceKey() {
   const job = darwinLaunchdJob(SERVICE_LABEL);
@@ -437,6 +438,19 @@ function startSetup(space, lines) {
   return { startedAt, exited };
 }
 
+async function observeAfterSetup(record, space, setupEndedAt) {
+  const timeline = record.afterSetup = { windowMs: AFTER_SETUP_OBSERVE_MS, samples: [] };
+  for (const end = Date.now() + AFTER_SETUP_OBSERVE_MS; Date.now() < end; await delay(10_000)) {
+    const row = await cli('daemon', 'status', '--json');
+    const service = row.code === 0 ? JSON.parse(row.stdout).result : undefined;
+    const manager = service?.managers?.find(item => item.space === space);
+    const sample = { afterSetupMs: Date.now() - setupEndedAt, statusCode: row.code, service: serviceKey() ?? null, managerState: manager?.state ?? null };
+    timeline.samples.push(sample);
+    if (sample.managerState === 'answering') { timeline.answeredByItselfAfterMs = sample.afterSetupMs; break; }
+  }
+  console.log('SLOW SIGN-IN AFTER SETUP', JSON.stringify({ answeredByItselfAfterMs: timeline.answeredByItselfAfterMs ?? null, samples: timeline.samples.length, services: [...new Set(timeline.samples.map(row => row.service))] }));
+}
+
 function judgeSlowSignIn(record, ready, final, space) {
   const manager = final?.managers.find(row => row.space === space);
   const keys = record.identities.map(row => row.key);
@@ -467,7 +481,8 @@ async function slowSignInCase(space) {
   let exit;
   setup.exited.then(row => { exit = row; }, error => { exit = { code: String(error), stdout: '' }; });
   while (!exit) { sample(Date.now() - setup.startedAt); await delay(500); }
-  record.timeToReadyMs = Date.now() - setup.startedAt;
+  const setupEndedAt = Date.now();
+  record.timeToReadyMs = setupEndedAt - setup.startedAt;
   record.setupExit = { code: exit.code, stdout: redactDiagnostic(exit.stdout) };
   const ready = exit.code === 0 ? JSON.parse(exit.stdout).result.manager : undefined;
   console.log('SLOW SIGN-IN SETUP ENDED', JSON.stringify({ code: exit.code, timeToReadyMs: record.timeToReadyMs, delay: signInDelaySeconds }));
@@ -476,6 +491,7 @@ async function slowSignInCase(space) {
   record.launchdRuns = await launchdRuns();
   record.verdicts = judgeSlowSignIn(record, ready, final, space);
   console.log('SLOW SIGN-IN VERDICTS', JSON.stringify(record.verdicts));
+  await observeAfterSetup(record, space, setupEndedAt);
   const failed = Object.entries(record.verdicts).filter(([, row]) => !row.pass).map(([name]) => name);
   report.verdict = failed.length ? `slow sign-in failed: ${failed.join(', ')}` : `service started once and the Manager was ready in ${record.timeToReadyMs}ms with a ${signInDelaySeconds}s slow sign-in`;
   assert.equal(failed.length, 0, report.verdict);
