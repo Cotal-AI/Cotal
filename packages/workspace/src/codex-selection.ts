@@ -1,4 +1,4 @@
-import { lstatSync, readlinkSync, realpathSync, unlinkSync } from "node:fs";
+import { lstatSync, mkdtempSync, readlinkSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { acquireLock, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
@@ -86,6 +86,54 @@ function standaloneFolder(env: NodeJS.ProcessEnv) {
   return base && isAbsolute(base) ? join(base, "Programs", "OpenAI", "Codex", "bin") : undefined;
 }
 
+function alternateWindowsCodexParent(env = process.env): string | undefined {
+  const base = env.LOCALAPPDATA;
+  return base && isAbsolute(base) ? join(base, "Programs", "OpenAI", "Codex") : undefined;
+}
+
+function allowedCodexFolder(folder: string, env: NodeJS.ProcessEnv): boolean {
+  return standaloneFolder(env)?.toLowerCase() === folder.toLowerCase() || ownedAlternateWindowsCodexFolder(env)?.toLowerCase() === folder.toLowerCase();
+}
+
+export function ownedAlternateWindowsCodexFolder(env = process.env): string | undefined {
+  const base = alternateWindowsCodexParent(env);
+  if (!base) return;
+  try {
+    const receipt = JSON.parse(read(join(homeCotalDir(), "codex-alternate.json")) ?? "null");
+    if (typeof receipt?.name !== "string" || !/^cotal-standalone-[A-Za-z0-9]{6}$/.test(receipt.name)) return;
+    const parent = join(base, receipt.name);
+    const stat = lstatSync(parent, { bigint: true });
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return;
+    if (receipt.dev !== String(stat.dev) || receipt.ino !== String(stat.ino)) return;
+    return join(parent, "bin");
+  } catch { return; }
+}
+
+export function reserveAlternateWindowsCodexFolder(env = process.env): string {
+  const base = alternateWindowsCodexParent(env);
+  if (!base) throw new Error("Missing alternate Codex folder");
+  mkSecretDir(homeCotalDir());
+  const lock = acquireLock(selectionLock(), { label: "Codex selection", waitMs: 2000 });
+  try {
+    const existing = ownedAlternateWindowsCodexFolder(env);
+    if (existing && !lstatSync(existing, { throwIfNoEntry: false })) return existing;
+    const parent = mkdtempSync(join(base, "cotal-standalone-"));
+    const stat = lstatSync(parent, { bigint: true });
+    writeSecretFileAtomic(join(homeCotalDir(), "codex-alternate.json"), JSON.stringify({ name: basename(parent), dev: String(stat.dev), ino: String(stat.ino) }));
+    return join(parent, "bin");
+  } finally { lock.release(); }
+}
+
+export function alternateCodexIdentity(env = process.env) {
+  const folder = ownedAlternateWindowsCodexFolder(env);
+  if (!folder) return;
+  try {
+    const root = resolvedCodexInstallRoot(env);
+    const identity = root && codexReplacementIdentity(folder, root, env);
+    if (identity) return { folder, identity };
+  } catch { /* The installer has not published its release yet. */ }
+}
+
 function resolvedCodexInstallRoot(env: NodeJS.ProcessEnv) {
   const profile = env.USERPROFILE;
   const configured = env.CODEX_HOME?.trim();
@@ -95,7 +143,7 @@ function resolvedCodexInstallRoot(env: NodeJS.ProcessEnv) {
 
 /** Identify OpenAI's current standalone release through the installer-owned visible link. */
 export function codexReplacementIdentity(folder: string, root: string, env = process.env, platform = process.platform) {
-  if (platform !== "win32" || standaloneFolder(env)?.toLowerCase() !== folder.toLowerCase()) return;
+  if (platform !== "win32" || !allowedCodexFolder(folder, env)) return;
   try {
     const identity = managedCodexIdentity(folder, root);
     return identity === "unrelated" ? undefined : identity;
@@ -168,7 +216,13 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
   const override = env.COTAL_CODEX_BIN?.trim();
   if (override) return { executable: override };
   const file = recordPath();
-  const folder = standaloneFolder(env);
+  const saved = readSelection(file);
+  if (saved === undefined) return;
+  let folder = standaloneFolder(env);
+  try {
+    const alternate = ownedAlternateWindowsCodexFolder(env);
+    if (alternate && JSON.parse(saved).executable?.toLowerCase() === join(alternate, "codex.exe").toLowerCase()) folder = alternate;
+  } catch { return; }
   if (!folder) return;
   const expected = join(folder, "codex.exe");
   const inspect = (saved: string | undefined) => {
@@ -184,8 +238,6 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
       }
     } catch { /* A missing executable or unreadable junction invalidates the selection. */ }
   };
-  const saved = readSelection(file);
-  if (saved === undefined) return;
   const selected = inspect(saved);
   if (selected === "other-folder") return;
   if (selected) return selected;
