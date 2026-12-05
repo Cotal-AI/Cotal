@@ -1,5 +1,4 @@
 import { randomBytes, createHash } from "node:crypto";
-import { once } from "node:events";
 import type { Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
@@ -11,6 +10,7 @@ import { processBirth } from "./lifetime.js";
 import { executionIdentity } from "@cotal-ai/workspace";
 import { selectExecutionProgram } from "../cotal.js";
 import { linuxDaemonWorkerHost } from "./manager-host-linux.js";
+import { safeDiagnostic } from "./manager-unit-log.js";
 import { relayManagerControl } from "./manager-unit.js";
 import { workerChannel, workerCalls } from "./worker-channel.js";
 import { DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
@@ -79,16 +79,25 @@ function ownerStatus(snapshot: DaemonStatus, startedAt: string, generation?: Dae
 
 async function retainDaemonRuntime(home: string, logicalEntry: string, sourceEntry = logicalEntry): Promise<string> {
   const source = dirname(dirname(sourceEntry));
-  const worker = new Worker(new URL("./manager-runtime-worker.js", import.meta.url), { workerData: { home, source, logicalEntry, daemon: true, daemonRuntimeNode: executionIdentity()?.daemonRuntimeNode ?? process.execPath }, execArgv: [] });
-  const [entry] = await once(worker, "message") as [string];
-  return entry;
+  const identity = executionIdentity();
+  const retainedPnpmRoot = identity?.loadedEntry === sourceEntry ? identity.retainedPnpmRoot : undefined;
+  const worker = new Worker(new URL("./manager-runtime-worker.js", import.meta.url), { workerData: { home, source, logicalEntry, retainedPnpmRoot, daemonRuntimeNode: identity?.daemonRuntimeNode ?? process.execPath }, execArgv: [] });
+  return new Promise<string>((resolve, reject) => {
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", code => reject(new Error(`daemon runtime worker exited without reporting a copy (${code})`)));
+  });
 }
 
-export async function pinDaemonOwner(paths: DaemonPaths, home: string, args: string[]): Promise<void> {
+export async function pinDaemonOwner(paths: DaemonPaths, home: string, args: string[], linked = false): Promise<string | undefined> {
   const identity = executionIdentity();
   if (!identity || identity.daemonRuntimeHome) return;
   ensureStateDir(paths);
-  const entry = await retainDaemonRuntime(home, identity.logicalEntry, identity.loadedEntry);
+  const entry = await retainDaemonRuntime(home, identity.logicalEntry, identity.loadedEntry).catch((error: unknown) => {
+    if (!linked) throw error;
+    return error instanceof Error ? error : new Error(String(error));
+  });
+  if (entry instanceof Error) return safeDiagnostic(entry.message).replace(/\s+/g, " ").trim().slice(0, 500) || "unknown retention error";
   const node = join(dirname(entry), "cotal-node");
   execCurrentProcess([node, ...process.execArgv, entry, ...args]);
 }

@@ -32,7 +32,9 @@ on:
       - 'bin/smoke/daemon-manager-exit.smoke.ts'
       - 'bin/smoke/daemon-manager-progress.smoke.ts'
       - 'bin/smoke/daemon-worker-start-progress.smoke.ts'
+      - 'bin/smoke/daemon-pnpm-runtime.smoke.ts'
       - 'packages/seat/**'
+      - 'packages/workspace/src/execution-identity.ts'
       - 'packages/workspace/native/**'
       - '.github/workflows/desktop.yml'
 permissions:
@@ -161,6 +163,9 @@ jobs:
       - name: Verify macOS hosted Manager connector selection
         if: runner.os == 'macOS'
         run: pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --retained-app-connectors-only
+      - name: Verify retention from a pnpm global installation
+        if: runner.os == 'Linux'
+        run: pnpm exec tsx bin/smoke/daemon-pnpm-runtime.smoke.ts
       - name: Prepare the disposable Linux user manager
         if: runner.os == 'Linux'
         run: |

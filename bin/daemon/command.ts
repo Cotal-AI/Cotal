@@ -749,11 +749,20 @@ async function prepareDaemonStartup(args: ParsedArgs) {
   return { observedLiveUpdater, recoveryRuntime, recoverInterruptedUpdate };
 }
 
-async function nativeRuntimeMode() {
+async function nativeRuntimeMode(paths: DaemonPaths, home: string | undefined) {
   const nativeLinux = process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && !!process.env.INVOCATION_ID;
-  const { linkedRuntimeNotice, usesLinkedLinuxRuntime } = await import("./runtime-layout.js");
-  const runtimeNotice = nativeLinux && usesLinkedLinuxRuntime() ? linkedRuntimeNotice : undefined;
-  const entry = nativeLinux ? logicalExecutionEntry() : undefined;
+  if (!nativeLinux) return { nativeLinux, workerEligible: false };
+  const { linkedRuntimeNotice, linkedLinuxRuntime } = await import("./runtime-layout.js");
+  const entry = logicalExecutionEntry();
+  const linked = linkedLinuxRuntime();
+  let runtimeNotice = linked ? linkedRuntimeNotice : undefined;
+  if (entry && linked !== "unsupported" && readReceipt(paths)) {
+    notifySystemdStartup("Preparing the Linux daemon owner runtime");
+    const reason = await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2), linked === "pnpm");
+    runtimeNotice = reason ? `${linkedRuntimeNotice} Private runtime copy refused: ${reason}` : undefined;
+  } else if (linked === "unsupported") {
+    runtimeNotice = `${linkedRuntimeNotice} Private runtime copy refused: unrecognized virtual store layout.`;
+  }
   return { nativeLinux, runtimeNotice, entry, workerEligible: entry !== undefined && runtimeNotice === undefined };
 }
 
@@ -766,11 +775,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     return runNativeDaemonWorker(paths, home, binVersion(), unit);
   }
   const { paths, home } = resolveTarget(args);
-  const { nativeLinux, runtimeNotice, entry, workerEligible } = await nativeRuntimeMode();
-  if (workerEligible && readReceipt(paths)) {
-    notifySystemdStartup("Preparing the Linux daemon owner runtime");
-    await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2));
-  }
+  const { nativeLinux, runtimeNotice, entry, workerEligible } = await nativeRuntimeMode(paths, home);
   // The app's Background service log reads a private daemon.log; set it up before anything below can fail.
   if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.platform !== "win32") await privateServiceLog(args);
   const { observedLiveUpdater, recoveryRuntime, recoverInterruptedUpdate } = await prepareDaemonStartup(args);
