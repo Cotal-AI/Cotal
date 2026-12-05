@@ -38,6 +38,7 @@ import { connectCheckViaDaemon, daemonConnectionLost, isDaemonConnectBusy, query
 import { confirmStart, watchStartExit } from "./start-confirmation.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, recordedUnit, repairMissingInstalledProgram, startInstalled, stopInstalled } from "./install.js";
 import { verifyStartingLinuxServiceNode } from "./install-service-node.js";
+import { serviceNodeDescription } from "./service-node-migration.js";
 import { isDarwinNativeDaemon } from "./install-darwin.js";
 import { exchangeDesktopRequest, runDesktopBridge } from "./desktop.js";
 import { installedUnitForSetup, listSavedSetupAccounts, runAccountSetup, runSetup } from "./setup.js";
@@ -341,7 +342,11 @@ async function status(args: ParsedArgs): Promise<void> {
   const recovered = recovery?.state === "recovered" ? `The background service started its worker after an earlier launch failure: ${recovery.reason}.` : undefined;
   writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result, ...(warning ? { warnings: [{ code: "TARGET_UNAVAILABLE", target: null, message: warning }] } : {}) }, s => {
     const view = statusView(s);
-    return recovered ? { ...view, sections: [...view.sections, { title: "Service recovery", blocks: [{ kind: "lines", lines: [recovered] }] }] } : view;
+    const node = serviceNodeDescription(paths);
+    return { ...view, sections: [...view.sections,
+      ...(node ? [{ title: "Service startup", blocks: [{ kind: "lines" as const, lines: [node] }] }] : []),
+      ...(recovered ? [{ title: "Service recovery", blocks: [{ kind: "lines" as const, lines: [recovered] }] }] : []),
+    ] };
   });
 }
 
