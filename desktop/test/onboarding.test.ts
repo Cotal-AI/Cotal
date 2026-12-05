@@ -9,6 +9,29 @@ import type { UpdateStatus } from "../src/updates";
 import { COTAL_CLOUD_IDP, refusalView, type Frame, type Request } from "../src/model.ts";
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
+
+test("Settings confirms a live disconnect whose refreshed status is not-requested", async () => {
+  const { space, disconnected, status } = process.env.SETTINGS_DISCONNECT_FIXTURE ? JSON.parse(readFileSync(process.env.SETTINGS_DISCONNECT_FIXTURE, "utf8")) : {
+    space: "team", disconnected: { state: "disconnected" }, status: { state: "not-requested" },
+  };
+  const account = { mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] };
+  const a = await app({ installed: true, account,
+    serviceControl: request => {
+      if (request.op === "service-disconnect") { account.spaces = []; return disconnected; }
+      if (request.op === "service-status") return status;
+    },
+  });
+  try {
+    await a.click("view-settings");
+    await a.click("settings-disconnect");
+    const copy = a.node("account-confirm-copy").textContent ?? "";
+    await a.click("account-confirm");
+    assert.ok(a.calls.some(request => request.op === "service-disconnect"), space);
+    assert.match(a.node("account-outcome").textContent ?? "", /: disconnected\./);
+    assert.doesNotMatch(a.node("account-outcome").textContent ?? "", /incomplete/);
+    assert.equal(copy, "Disconnect these spaces from this computer, one at a time. Agents from these spaces stop running here. You can connect them again later; the space owner will be asked to approve this computer again. This computer stays in your dashboard.");
+  } finally { a.dom.window.close(); }
+});
 // The Manager reason 0.184.1 records, word for word, on a computer with no npm.
 const SEED_REASON = "hosted connector reconciliation failed: replacement connector reconciliation failed (exit 1): × a previous connector seed failed (package \"claude\", phase add): failed to seed connector \"claude\" from /home/person/.config/cotal/seed/store/0.177.0/claude: @cotal-ai/connector-claude-code npm install failed: npm is not on PATH - fix that, then run `cotal ext seed --repair`; run `cotal ext seed --repair` with the installed CLI";
 const settle = async () => { for (let i = 0; i < 25; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
