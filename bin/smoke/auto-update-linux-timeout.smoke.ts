@@ -126,6 +126,7 @@ ${JSON.stringify(systemctl)} "$@" | sed 's/^KillSignal=9$/KillSignal=15/'
   assert.equal(capture(sentinel.pid!), birth);
   const mainExit = root("main-exit.cjs");
   const exitPermit = root("exit-permit");
+  const delayedStop = root("delayed-stop");
   rmSync(marker);
   writeFileSync(mainExit, `const fs = require('node:fs');
 const {spawn} = require('node:child_process');
@@ -138,13 +139,30 @@ const wait = setInterval(() => { if (fs.existsSync(${JSON.stringify(exitPermit)}
   const mainExitGroup = group(JSON.parse(readFileSync(marker, "utf8"))[0]);
   writeFileSync(exitPermit, "");
   await until(() => ctl("show", "-p", "SubState", "--value", ownedUnit!) === "exited" ? true : undefined);
-  try { assert.equal(cleanLinuxUpdate(), "settled"); }
+  // Hold the real stop job briefly after acknowledging its submission, to exercise the settling window.
+  writeFileSync(join(nativeTools, "systemctl"), `#!${process.execPath}
+const { spawn, spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const tool = ${JSON.stringify(systemctl)};
+const marker = ${JSON.stringify(delayedStop)};
+const fs = require('node:fs');
+if (args.includes('stop') && args.includes(${JSON.stringify(ownedUnit)}) && !fs.existsSync(marker)) {
+  fs.writeFileSync(marker, '');
+  spawn('/bin/sh', ['-c', 'sleep 1; exec "$0" "$@"', tool, ...args], {stdio:'ignore', detached:true}).unref();
+} else process.exitCode = spawnSync(tool, args, {stdio:'inherit'}).status ?? 1;
+`, { mode: 0o700 });
+  try {
+    process.env.PATH = `${nativeTools}:${path}`;
+    const started = performance.now();
+    assert.equal(cleanLinuxUpdate(), "settled");
+    if (existsSync(delayedStop)) assert.ok(performance.now() - started >= 1000, "settlement waited for the delayed stop job");
+  }
   catch (error) {
     const state = spawnSync("systemctl", ["--user", "show", "-p", "LoadState,ActiveState,SubState,MainPID,ControlGroup,Result,Job", ownedUnit], { encoding: "utf8", timeout: 8000 });
     const events = `/sys/fs/cgroup${mainExitGroup.slice(3)}/cgroup.events`;
     console.error("Updater observation after failed settlement:", { unit: ownedUnit, state: state.stdout.trim(), stderr: state.stderr.trim(), cgroup: existsSync(events) ? readFileSync(events, "utf8") : "absent" });
     throw error;
-  }
+  } finally { process.env.PATH = path; }
   assert.ok(!existsSync(`/sys/fs/cgroup${mainExitGroup.slice(3)}/cgroup.events`), "main exit drains detached descendants without ExitType=cgroup");
   assert.equal(capture(sentinel.pid!), birth);
   console.log(JSON.stringify({ outcome, interrupted, pids, updaterGroup, sentinel: sentinel.pid, journalPreserved: true, unavailableBusStayedFenced: true, mainExitDrained: true }));

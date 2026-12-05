@@ -13,8 +13,8 @@ const attemptPath = () => join(homeCotalDir(), "update-attempt.json");
 const lockReceipt = () => acquireLock(`${linuxUpdateReceipt()}.lock`, { label: "the automatic update handoff", waitMs: 100 });
 const cgroup = (pid: number) => /^0::(\/[^\n]+)$/m.exec(readFileSync(`/proc/${pid}/cgroup`, "utf8"))?.[1];
 const boot = () => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-const native = (tool: string, args: string[], env = daemonUserServiceEnv()) => execFileSync(tool, ["--user", tool === "busctl" ? "--no-pager" : "--no-ask-password", ...args], {
-  env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 8000, killSignal: "SIGKILL", maxBuffer: 64 * 1024,
+const native = (tool: string, args: string[], env = daemonUserServiceEnv(), timeout = 8000) => execFileSync(tool, ["--user", tool === "busctl" ? "--no-pager" : "--no-ask-password", ...args], {
+  env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout, killSignal: "SIGKILL", maxBuffer: 64 * 1024,
 }).trim();
 function hasRuntimeLimit(r: Receipt): boolean {
   const path = `/org/freedesktop/systemd1/unit/${unit(r).replace(/[-.]/g, c => `_${c.charCodeAt(0).toString(16)}`)}`;
@@ -38,10 +38,10 @@ function receipt(): Receipt | undefined {
   return r;
 }
 
-function unitState(r: Receipt): Map<string, string> | undefined {
+function unitState(r: Receipt, timeout?: number): Map<string, string> | undefined {
   const fields = "Id,LoadState,Description,Transient,ActiveState,SubState,ControlGroup,Result,MainPID,KillMode,KillSignal,Delegate,Restart";
   let show: string;
-  try { show = native("systemctl", ["show", `--property=${fields}`, unit(r)]); }
+  try { show = native("systemctl", ["show", `--property=${fields}`, unit(r)], undefined, timeout); }
   catch (error) {
     const failure = error as { status?: number; stdout?: string };
     if (failure.status !== 4 || !failure.stdout) throw custodyFailure(r, "systemd user manager could not be queried", false);
@@ -71,8 +71,24 @@ function drainExitedUnit(r: Receipt, state: Map<string, string> | undefined): bo
   if (groupEmpty(r)) return true;
   // RemainAfterExit retains the result and can retain descendants on systemd with main exit semantics.
   if (state?.get("ActiveState") !== "active" || state.get("SubState") !== "exited") return false;
-  native("systemctl", ["stop", unit(r)]);
-  return groupEmpty(r);
+  return stopExitedUnit(r);
+}
+
+/** A stop acknowledgement can race with unit garbage collection. Require terminal kernel evidence. */
+function stopExitedUnit(r: Receipt): boolean {
+  const end = performance.now() + 3000;
+  try { native("systemctl", ["stop", "--no-block", unit(r)], undefined, 3000); }
+  catch { /* The job may have been accepted or the unit may already have disappeared. */ }
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    const remaining = Math.ceil(end - performance.now());
+    if (remaining <= 0) return false;
+    const observed = unitState(r, remaining);
+    if ((!observed || identifiesUnit(r, observed) && observed.get("MainPID") === "0" &&
+        ["inactive", "failed"].includes(observed.get("ActiveState") ?? "")) && groupEmpty(r)) return true;
+    if (observed && !identifiesUnit(r, observed)) return false;
+    Atomics.wait(wait, 0, 0, Math.min(50, Math.max(0, end - performance.now())));
+  }
 }
 
 function groupEmpty(r: Receipt): boolean {
