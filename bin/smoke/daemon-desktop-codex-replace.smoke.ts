@@ -7,10 +7,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { mkSecretDir, registry, writeSecretFileCreateOnly, type Connector } from "@cotal-ai/core";
 import { ConnectorInventory } from "../../implementations/manager/src/connector-inventory.js";
-import { homeCotalDir, OFFICIAL_CONNECTORS, resolveOnPath } from "@cotal-ai/workspace";
+import { homeCotalDir, OFFICIAL_CONNECTORS, resolveOnPath, win32ProcessBinding, type Win32ProcessPin } from "@cotal-ai/workspace";
+import { skipSuite } from "@cotal-ai/smoke-kit";
 import { desktopAppBinary } from "../daemon/desktop-agent-apps.js";
 import { resolveHarness } from "../../implementations/manager/src/harness-resolution.js";
 import { windowsApplicationPath } from "../daemon/desktop-path.js";
@@ -19,9 +20,9 @@ import { windowsManagerHost } from "../daemon/manager-host-win32.js";
 import type { ManagerTicket } from "../daemon/manager-host.js";
 import { watchCodexProcesses } from "./codex-windows-process-census.js";
 
-assert.equal(process.platform, "win32");
-assert.equal(process.env.GITHUB_ACTIONS, "true");
-assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
+if (process.platform !== "win32" || process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted") {
+  skipSuite("The real Codex installer changes the Windows user Path; this smoke requires a disposable GitHub-hosted Windows runner");
+}
 const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-codex-replace-")));
 const daemonHome = join(root, "daemon");
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
@@ -158,6 +159,19 @@ try {
   rmSync(extra);
 
   const approvalJournal = join(env.COTAL_HOME!, "codex-replacement.json");
+  const standalone = join(env.CODEX_HOME!, "packages", "standalone");
+  mkdirSync(standalone, { recursive: true });
+  for (const [label, line, recovery, reason] of [
+    ["managed current is non-empty", `Refusing to replace non-empty directory at ${join(standalone, "current")} with a junction.`, undefined, /stopped before completing/],
+    ["unrelated sharing violation", `The process cannot access '${join(standalone, "current")}' because it is being used by another process.`, undefined, /stopped before completing/],
+    ["visible folder sharing violation", `The process cannot access '${bin.toUpperCase()}' because it is being used by another process.`, undefined, /Close any running Codex/],
+    ["visible folder is non-empty", `Refusing to replace non-empty directory at ${bin.toUpperCase()} with a junction.`, "folder", /Move any unrelated files/],
+  ] as const) {
+    const result = (await request(census, label, { replace: true, fault: interruptionPreload("before-swap", "", approvalJournal, line) })).at(-1);
+    assert.equal(result?.error?.native?.code, "CODEX_REPLACE_FAILED");
+    assert.equal(result?.error?.native?.detail?.recovery, recovery);
+    assert.match(result?.error?.message ?? "", reason);
+  }
   const failedBeforeSwap = await request(census, "approved fixture fails before swap", {
     replace: true, fault: interruptionPreload("before-swap", "", approvalJournal),
   });
@@ -169,6 +183,7 @@ try {
   assert.match(String(failureDetail), /Fixture stopped after verifying the approval journal and before swapping/);
   assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "old Codex fixture");
   assert.ok(!existsSync(approvalJournal), "a failure after approval and before the swap clears its journal");
+  await verifyInstallerJobCloses(census);
 
   const npm = await seedNpmConflict();
   delete env.COTAL_HOME;
@@ -235,6 +250,64 @@ try {
 } finally {
   await census?.close();
   rmSync(root, { force: true, recursive: true });
+}
+
+/** Close the only job handle while the real installer console is live. */
+async function verifyInstallerJobCloses(census: Awaited<ReturnType<typeof watchCodexProcesses>>) {
+  const log = join(root, "closed-installer-job.log");
+  writeFileSync(log, "");
+  const workspace = new URL("../../packages/workspace/dist/index.js", import.meta.url).href;
+  const daemon = pathToFileURL(join(dirname(cli), "daemon", "desktop.js")).href;
+  const endpoint = pathToFileURL(join(dirname(cli), "daemon", "endpoint.js")).href;
+  const bridge = `
+    import { Readable } from 'node:stream';
+    import { runDesktopBridge } from ${JSON.stringify(daemon)};
+    import { daemonPathsFor } from ${JSON.stringify(endpoint)};
+    import { readFileSync } from 'node:fs';
+    const version = JSON.parse(readFileSync(${JSON.stringify(join(dirname(dirname(cli)), "package.json"))}, 'utf8')).version;
+    const home = ${JSON.stringify(daemonHome)};
+    await runDesktopBridge({version, resolveTarget: () => ({paths: daemonPathsFor(home), home}),
+      input: Readable.from(['{"op":"agent-app-install","name":"codex","replace":true}\\n'])});
+  `;
+  const owner = `
+    import { win32ProcessBinding, windowsCommandLine, windowsEnvironmentBlock } from ${JSON.stringify(workspace)};
+    const job = win32ProcessBinding();
+    const args = ['--input-type=module', '-e', ${JSON.stringify(bridge)}];
+    const child = job.launch({ application: process.execPath, commandLine: windowsCommandLine(process.execPath, args),
+      cwd: process.cwd(), environment: windowsEnvironmentBlock(process.env), log: ${JSON.stringify(log)} });
+    if (!job.inJob(child.pid)) throw new Error('Bridge is outside the installer job');
+    console.log(child.pid);
+    process.stdin.resume();
+  `;
+  const startedAt = Date.now();
+  const child = spawn(process.execPath, ["--input-type=module", "-e", owner], {
+    env: { ...env, NODE_OPTIONS: "" }, windowsHide: true, timeout: 180_000, stdio: ["pipe", "pipe", "inherit"],
+  });
+  const exited = once(child, "exit");
+  let bridgePin: Win32ProcessPin | undefined;
+  try {
+    const [chunk] = await Promise.race([once(child.stdout!, "data"), exited.then(([code]) => { throw new Error(`Installer job owner exited early (${code})`); })]);
+    const pid = Number(String(chunk).trim());
+    assert.ok(Number.isSafeInteger(pid) && pid > 0);
+    bridgePin = win32ProcessBinding().pinProcess(pid);
+    let closed = false;
+    await census.inspect("installer job closed mid-run", pid, startedAt, exited, "required", () => {
+      if (closed) return;
+      closed = true;
+      child.stdin!.end(); // The owner exits, closing the only job handle.
+    });
+    assert.equal(closed, true, "OpenConsole was live before the job handle closed");
+    assert.equal((await exited)[0], 0);
+    assert.ok(bridgePin.exited(), "Closing the job terminated the bridge");
+    const output = readFileSync(log, "utf8");
+    assert.match(output, /Starting OpenAI’s installer/);
+    assert.doesNotMatch(output, /"event":"result"/, "the job closed before the bridge completed naturally");
+    assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "old Codex fixture");
+  } finally {
+    bridgePin?.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  }
 }
 
 /** A selected Codex at boot must not become an ordinary pinned Path executable on refresh. */
@@ -355,6 +428,7 @@ async function verifyInterruptedReplacements(census: Awaited<ReturnType<typeof w
     writeFileSync(join(bin, "rg.exe"), "old ripgrep fixture");
     const interrupted = (await request(census, `interrupted after swap: ${fault}`, { replace: true, fault: interruptionPreload(fault, link) })).at(-1);
     assert.equal(interrupted?.error?.native?.code, "CODEX_REPLACE_FAILED");
+    if (fault === "question") assert.equal(interrupted?.error?.native?.detail?.recovery, "check-again");
     assert.match(interrupted?.error?.message ?? "", reason);
     assert.ok(lstatSync(bin).isSymbolicLink(), "the interruption happened after the swap");
     assert.ok(!existsSync(record), "a failed update did not publish the record");
@@ -362,11 +436,17 @@ async function verifyInterruptedReplacements(census: Awaited<ReturnType<typeof w
     assert.equal(approval.folder, bin);
     assert.ok(Number.isFinite(Date.parse(approval.time)));
     assert.match(approval.runId, /^[0-9a-f-]{36}$/);
-    const reopened = (await request(census, `inventory after interruption: ${fault}`, { inventory: true })).at(-1)?.result?.apps;
-    assert.equal(reopened?.find(app => app.name === "codex")?.pendingCodexUpdate, bin);
-    const retry = await request(census, `finish without reinstalling: ${fault}`, {
-      replace: true, resume: true, ...(fault === "version" ? { fault: delayedVersionPreload() } : {}),
-    });
+    assert.equal(approval.root, realpathSync.native(join(env.CODEX_HOME!, "packages", "standalone")));
+    const codexHome = env.CODEX_HOME;
+    let retry;
+    try {
+      env.CODEX_HOME = join(root, "different-codex-home");
+      const reopened = (await request(census, `inventory after interruption: ${fault}`, { inventory: true })).at(-1)?.result?.apps;
+      assert.equal(reopened?.find(app => app.name === "codex")?.pendingCodexUpdate, bin);
+      retry = await request(census, `finish without reinstalling: ${fault}`, {
+        replace: true, resume: true, ...(fault === "version" ? { fault: delayedVersionPreload() } : {}),
+      });
+    } finally { env.CODEX_HOME = codexHome; }
     assert.equal(retry.at(-1)?.ok, true, JSON.stringify(retry.at(-1)));
     assert.equal(retry.at(-1)?.result?.app?.version, version);
     assert.equal(JSON.parse(readFileSync(record, "utf8")).executable, join(bin, "codex.exe"));
@@ -392,7 +472,7 @@ function delayedVersionPreload(): string {
   `)}`;
 }
 
-function interruptionPreload(fault: string, link: string, approvalJournal = journal): string {
+function interruptionPreload(fault: string, link: string, approvalJournal = journal, failure = "Fixture stopped after verifying the approval journal and before swapping."): string {
   // Keep the bridge, prompt parser, timeout and record writer real. Control only its child processes.
   return `data:text/javascript,${encodeURIComponent(`
     import child from 'node:child_process';
@@ -418,7 +498,7 @@ function interruptionPreload(fault: string, link: string, approvalJournal = jour
         if (approval.folder !== dir || !approval.runId) throw new Error('Approval was sent before journaling');
         if (fault === 'before-swap') {
           setImmediate(() => {
-            data('y\\r\\nFixture stopped after verifying the approval journal and before swapping.\\r\\n');
+            data('y\\r\\n' + ${JSON.stringify(failure)} + '\\r\\n');
             exit(1);
           });
           return;

@@ -185,8 +185,9 @@ function canReplaceCodex(app: Declared, installer: HarnessInstaller | undefined)
 }
 
 function pendingCodexReplacement(folder: string) {
-  if (!readCodexReplacementJournal(folder)) return;
-  const identity = codexReplacementIdentity(folder);
+  const root = readCodexReplacementJournal(folder);
+  if (!root) return;
+  const identity = codexReplacementIdentity(folder, root);
   if (identity) return { folder, identity };
 }
 
@@ -411,7 +412,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
   }
   if (replace) {
     const dir = folder(installer.binDir);
-    return await finishCodexReplacement(app, dir, ran.tail.join("\n"), download, codexReplacementIdentity(dir));
+    return await finishCodexReplacement(app, dir, ran.tail.join("\n"), download, pendingCodexReplacement(dir)?.identity);
   }
   let path = await accountPath();
   let pathAdded: string | undefined;

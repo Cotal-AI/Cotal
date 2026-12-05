@@ -118,11 +118,16 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
     }
   }
   if (result.differentFolder) throw codexReplacementFailure("OpenAI’s installer found older Codex in a different folder. Choose Check again.", detail, "check-again");
-  if (result.unexpectedPrompt) throw codexReplacementFailure("Cotal stopped because OpenAI’s installer asked a question it could not approve.", `${result.unexpectedPrompt}\n${detail}`);
+  if (result.unexpectedPrompt) throw codexReplacementFailure("Cotal stopped because OpenAI’s installer asked a question it could not approve. Choose Check again.", `${result.unexpectedPrompt}\n${detail}`, "check-again");
   if (detail.includes("Could not download OpenAI’s Codex installer")) throw codexReplacementFailure("Check your internet connection because Cotal couldn’t download OpenAI’s Codex installer.", detail);
   if (result.timedOut) throw codexReplacementFailure("OpenAI’s installer took too long and was stopped.", detail);
-  if (detail.includes("Refusing to replace non-empty directory")) throw codexReplacementFailure("Move any unrelated files out of the older Codex folder before updating it.", detail, "folder");
-  if (/being used by another process|sharing violation/i.test(detail)) throw codexReplacementFailure("Close any running Codex processes before updating the older installation.", detail);
+  const nonEmpty = `Refusing to replace non-empty directory at ${dir} with a junction.`.toLowerCase();
+  if (result.lines.some(line => line.toLowerCase() === nonEmpty || `${line.toLowerCase()}.` === nonEmpty)) throw codexReplacementFailure("Move any unrelated files out of the older Codex folder before updating it.", detail, "folder");
+  const folderPath = dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const locksFolder = new RegExp(`(?:^|[\\s'\"])${folderPath}(?=$|[\\s'\"\\\\])`, "i");
+  if (result.lines.some(line => locksFolder.test(line) && /being used by another process|sharing violation/i.test(line))) {
+    throw codexReplacementFailure("Close any running Codex processes before updating the older installation.", detail);
+  }
   if (detail.includes(codexReplaceBlocked)) throw codexReplacementFailure("OpenAI’s installer did not accept the replacement confirmation.", detail);
   // Stopping the optional launch offer can exit nonzero after the success line. Still require
   // a confirmed stop above, the replacement junction below, and the caller's executable verification.
@@ -166,7 +171,7 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
   const prompts = codexReplacementConsole(dir, input => {
     if (journalFailed) return;
     if (input === "y\r") {
-      try { writeCodexReplacementJournal(dir, runId); }
+      try { writeCodexReplacementJournal(dir, runId, env); }
       catch { journalFailed = true; return; }
     }
     proc.write(input);
@@ -174,7 +179,7 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     try { return lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true && lstatSync(win32.join(dir, "codex.exe"), { throwIfNoEntry: false })?.isFile() === true; }
     catch { return false; }
   });
-  return new Promise<{ code: number; timedOut: boolean; confirmed: boolean; installed: boolean; tail: string[]; unexpectedPrompt?: string; stopFailure?: string; differentFolder?: boolean }>(resolve => {
+  return new Promise<{ code: number; timedOut: boolean; confirmed: boolean; installed: boolean; tail: string[]; lines: string[]; unexpectedPrompt?: string; stopFailure?: string; differentFolder?: boolean }>(resolve => {
     let output = "", timedOut = false, stopping = false, installed = false;
     let unexpectedPrompt: string | undefined;
     let differentFolder: boolean | undefined;
@@ -186,7 +191,9 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
       clearTimeout(timer);
       clearTimeout(promptTimer);
       clearInterval(watch);
-      resolve({ code, stopFailure, timedOut, confirmed: prompts.confirmed, installed, unexpectedPrompt, differentFolder, tail: stripVTControlCharacters(output).split(/[\r\n]+/).map(clean).filter(line => line && !/^==> (?:Current PowerShell session:|Future PowerShell windows:)/i.test(line)).slice(-40) });
+      const lines = stripVTControlCharacters(output).split(/[\r\n]+/).map(line => line.trim()).filter(Boolean);
+      const tail = lines.map(clean).filter(line => line && !/^==> (?:Current PowerShell session:|Future PowerShell windows:)/i.test(line)).slice(-40);
+      resolve({ code, stopFailure, timedOut, confirmed: prompts.confirmed, installed, unexpectedPrompt, differentFolder, lines, tail });
     };
     const stop = () => {
       if (stopping) return;
