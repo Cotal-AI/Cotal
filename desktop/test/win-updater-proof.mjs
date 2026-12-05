@@ -171,7 +171,7 @@ async function interruptCopy(previousApp) {
   try {
     await ui('click', 'restart-update');
     await hold;
-    await until('setup stopped partway with code 25', async () => readSetupResult(), value => value?.toVersion === '0.164.10' && value.code === 25);
+    await until('setup stopped partway with code 25', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 25);
     const held = await until('setup identifies the held file and process', async () => readFileSync(join(setupHome, 'stopped-partway.txt'), 'utf8'), text => text.split(/\r?\n/).some(line => line.startsWith('runtime\\package.json: ') && line.endsWith(`(${holder.pid})`)));
     record('interrupted copy evidence', { held, handover: readHandover() });
     assert.equal(readHandover()?.phase, 'copying');
@@ -185,7 +185,7 @@ async function interruptCopy(previousApp) {
     }
   }
   const reopened = await until('interrupted update reopened visible app', () => ui('describe'), value => value.visible && value.pid !== previousApp.pid);
-  assert.equal(installed(), '0.164.9');
+  assert.equal(installed(), '0.164.8');
   const service = await call('daemon', 'status');
   record('service after interrupted copy', service);
   assert.ok(!(service.ok && service.result?.state === 'ready'), 'Service must remain off during a partial installation');
@@ -202,7 +202,7 @@ async function recoverInterruptedCopy() {
       const setup = readSetupResult();
       const service = await call('daemon', 'status');
       return { setup, service, handover: readHandover() };
-    }, value => value.setup?.toVersion === '0.164.10' && value.setup.code === 0 && value.service.ok && value.service.result.version === '0.164.10' && value.service.result.state === 'ready' && (!value.handover || value.handover.phase === 'ready'), 240_000);
+    }, value => value.setup?.toVersion === '0.164.9' && value.setup.code === 0 && value.service.ok && value.service.result.version === '0.164.9' && value.service.result.state === 'ready' && (!value.handover || value.handover.phase === 'ready'), 240_000);
   } finally {
     record('Install again download requests', { before: priorDownloads, after: requests.filter(item => item.path === '/update.exe').length });
     record('Install again final setup', { setup: readSetupResult(), handover: readHandover(), version: installed() });
@@ -216,7 +216,7 @@ let seatStarted = false;
 let serviceInstalled = false;
 let appInstalled = false;
 let cleanupError;
-try {
+proof: try {
   assert.equal(existsSync(installDir), false, 'Hosted app destination must be absent');
   await run(join(root, 'N-setup.exe'), ['/S']);
   appInstalled = true;
@@ -240,6 +240,22 @@ try {
     return (await run(node, ['--input-type=module', '-e', script])).trim();
   };
   record('service N kernel lifetime', { pid: before.result.pid, birth: await processBirth(before.result.pid) });
+  if (installAgainProof) {
+    mode = 'valid';
+    launchApp();
+    const app = await until('visible N app', () => ui('describe'), value => value.visible);
+    await ui('settings');
+    await ui('click', 'check-updates');
+    await until('N1 update candidate', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
+    await ui('click', 'restart-update');
+    await until('verified N1 before restart', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+    await interruptCopy(app);
+    await recoverInterruptedCopy();
+    assert.equal(installed(), '0.164.9');
+    await until('app confirms recovered update', () => ui('text', 'applied-update'), text => text === 'Updated to Cotal 0.164.9.');
+    writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, interruptedCopy: true }, null, 2));
+    break proof;
+  }
 
   const fixtureRoot = resolve(process.env.COTAL_WIN_FIXTURE_ROOT ?? '.');
   assert.ok(existsSync(join(fixtureRoot, 'bin/smoke/_fixture-seat.mjs')), 'Shared fixture must exist in the checkout');
@@ -455,17 +471,11 @@ try {
   await until('Hop 2 N2 candidate with automatic updates off', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.10') && text.includes('Automatic updates are off. Choose Download update.'));
   await ui('click', 'restart-update');
   await until('verified N2 before restart', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
-  let hop2PreviousApp = secondN1App;
-  if (installAgainProof) {
-    hop2PreviousApp = await interruptCopy(secondN1App);
-    await recoverInterruptedCopy();
-  } else {
-    await ui('click', 'restart-update');
-  }
+  await ui('click', 'restart-update');
   await until('Hop 2 N2 installed on disk', async () => installed(), version => version === '0.164.10');
   const hop2Setup = await until('Hop 2 setup result updated to 0.164.10', async () => readSetupResult(), value => value && value.toVersion === '0.164.10' && value.outcome === 'updated' && value.code === 0);
   assert.equal(hop2Setup.fromVersion, '0.164.9');
-  const hop2VisibleApp = await until('Hop 2 relaunched 0.164.10 app opens visible automatically', () => ui('describe'), value => value.pid !== hop2PreviousApp.pid && value.birth !== hop2PreviousApp.birth && value.visible === true);
+  const hop2VisibleApp = await until('Hop 2 relaunched 0.164.10 app opens visible automatically', () => ui('describe'), value => value.pid !== secondN1App.pid && value.birth !== secondN1App.birth && value.visible === true);
   const hop2Service = await until('Hop 2 service and Manager ready on 0.164.10', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.10' && reply.result.state === 'ready' && reply.result.managers?.every(item => item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')));
   await until('Hop 2 app confirms Updated to Cotal 0.164.10.', () => ui('text', 'applied-update'), text => text === 'Updated to Cotal 0.164.10.');
   await ui('settings');
@@ -514,7 +524,6 @@ try {
       'hidden-automatic-hop1',
       'second-start-result-retired',
       'explicit-restart-hop2',
-      ...(installAgainProof ? ['interrupted-copy-install-again'] : []),
       'target-service-and-manager-ready',
     ],
   }, null, 2));
