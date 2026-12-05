@@ -3325,8 +3325,8 @@ process.stdin.once('data', () => {
                 accountRepairPlan = true;
                 await poll(() => accountRegistration?.repair?.state === "planned", "the account receives a repair plan", 25_000);
                 const accountSteps = accountRegistration?.repair?.steps ?? [];
-                check("account Repair names the space and asks for connector repair on this computer",
-                  accountSteps.some(step => step.step === "connectors" && step.outcome === "needs-you")
+                check("account Repair names the space and offers connector repair for its own stopped space",
+                  accountSteps.some(step => step.step === "connectors" && step.outcome === "fix")
                   && accountSteps.some(step => step.step === "spaces" && step.outcome === "fix" && step.spaces?.join() === spaceId), accountSteps);
                 const applied = await cli("repair", "--apply", plan.digest);
                 const result = applied.doc.result as import("../daemon/repair.js").RepairResult | undefined;
