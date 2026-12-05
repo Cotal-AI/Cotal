@@ -4625,8 +4625,8 @@ process.stdin.once('data', () => {
               check("the replacement reconnects without another update", recovered?.pid === after?.pid && recovered?.managers?.find(row => row.space === ON)?.state === "answering", recovered);
             } else {
               check("a broken Manager with a reachable broker restores the previous generation", code === 1 && after?.version === "0.151.2" && after.update?.automatic === true && brokerReachable && after.managers?.find(row => row.space === ON)?.state === "answering", output);
-              assert.match(output, /did not become ready within 120s: hosted Manager/);
-              if (invalidManagerRepro) assert.match(output, /seat-cap record .*is not valid JSON/);
+              if (invalidManagerRepro) assert.match(output, /hosted Manager .*: .*seat-cap record .*is not valid JSON/);
+              else assert.match(output, /no convergence progress for 120s.*: hosted Manager/);
               assert.doesNotMatch(output, /hosted Manager for .* is not connected/);
               assert.match(output, /Restoring verified cotal-ai@0\.151\.2/);
             }

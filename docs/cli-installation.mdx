@@ -396,9 +396,10 @@ the install, it can find that same Node as `node` without changes to the caller'
 Removing an unrelated working folder before or during update does not block it or its npm and
 reconciliation children. A relative `--creds` path keeps its meaning from the original folder.
 
-After `update --self` replaces the installation, its verified replacement waits up to 120 seconds
+After `update --self` replaces the installation, its verified replacement waits
 for the recorded same-installation daemon to load the new version and its intended hosted Managers
-to answer. It prints this wait before the continuity check. The daemon owns its automatic restart;
+to answer. New startup progress renews the 120-second wait. A definitive refusal ends the wait
+immediately and reports its reason. It prints this wait before the continuity check. The daemon owns its automatic restart;
 the updater does not start a competing native job. On Linux, after a manual update verifies and
 reconciles the replacement, it asks the prepared daemon to exit so systemd can start the new version.
 Hosted Managers can prepare the installed Claude Code connector during startup without waiting for
@@ -504,7 +505,7 @@ within one shared 120-second budget. The command reports the host and the remain
 HTTP 4xx responses, including credential denials and rate limits, fail without retry. If the host
 does not recover before the deadline, restore its connection and run `cotal update` again.
 Reconciliation still requires a fresh status answer from each pinned Manager.
-After reconciliation, update waits up to 120 seconds
+After reconciliation, update uses the same progress-based wait
 for the matching daemon version and the previously active hosted spaces to report answering
 Managers. On services without retention, update prepares every hosted child through the local
 preservation guard before restarting the recorded native service. A refused preparation leaves

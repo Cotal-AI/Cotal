@@ -67,14 +67,14 @@ export function closeWindowsGeneration(): void {
 }
 
 /** Native supervision after a published Windows daemon exits successfully needs an explicit Run. */
-export async function windowsGenerationLifecycle(paths: DaemonPaths, deadline: number, quiet = false): Promise<{ poll(remainingMs: number): Promise<boolean | void>; close(): void }> {
+export async function windowsGenerationLifecycle(paths: DaemonPaths, remainingMs: () => number, quiet = false): Promise<{ poll(remainingMs: number): Promise<boolean | void>; close(): void }> {
   if (process.platform === "win32" && !captured) await captureWindowsGeneration(paths);
   if (process.platform !== "win32" || !captured || captured.paths.lock !== paths.lock)
     throw new Error("the Windows update has no retained authenticated daemon lifetime");
   const retained = captured;
   let started = false;
   const run: NativeRun = (file, args, env) => {
-    const remaining = deadline - Date.now();
+    const remaining = remainingMs();
     if (remaining <= 0) throw new Error("Windows generation startup exceeded the update readiness deadline");
     const result = spawnSync(file, args, { env, encoding: "utf8", timeout: Math.min(30_000, remaining), maxBuffer: 256 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     if (result.error || result.signal) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Windows generation inspection could not complete within the update readiness deadline");

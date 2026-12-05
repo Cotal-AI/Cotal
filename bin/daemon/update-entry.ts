@@ -14,7 +14,7 @@ import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } 
 import { managerViaDaemon, pendingHostedWorkflow, queryDaemon } from "./client.js";
 import { installedDaemonIdentity, linuxMissingProgram, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
-import { hostedContinuitySettled, isDaemonStatusInterrupted, legacyMachineConnectionNotice, legacyMachineConnectionVersion, waitForInstalledDaemonGeneration } from "./update-generation.js";
+import { isDaemonStatusInterrupted, legacyMachineConnectionNotice, legacyMachineConnectionVersion, waitForHostedGeneration, waitForInstalledDaemonGeneration } from "./update-generation.js";
 import { cleanupExecutionStore } from "../execution-store.js";
 import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
@@ -56,7 +56,7 @@ function generationWaitOwnership(journaled: boolean) {
 function reconcileGenerationWait(version: string, journaled: boolean, restartPrepared: boolean): Promise<void> {
   const { currentParent, parentConfirmsBroker } = generationWaitOwnership(journaled);
   return waitForInstalledDaemonGeneration(version, {
-    lifecycle: (paths, deadline) => process.platform === "win32" ? windowsGenerationLifecycle(paths, deadline, currentParent) : posixGenerationLifecycle(paths, currentParent),
+    lifecycle: (paths, remaining, onStartupProgress) => process.platform === "win32" ? windowsGenerationLifecycle(paths, remaining, currentParent) : posixGenerationLifecycle(paths, currentParent, onStartupProgress),
     quiet: currentParent,
     reportConnection: !parentConfirmsBroker,
     parentConfirmsBroker,
@@ -64,7 +64,7 @@ function reconcileGenerationWait(version: string, journaled: boolean, restartPre
   });
 }
 
-async function posixGenerationLifecycle(paths: DaemonPaths, quiet = false): Promise<{ poll(): Promise<boolean | void>; close(): void }> {
+async function posixGenerationLifecycle(paths: DaemonPaths, quiet = false, onStartupProgress?: () => void): Promise<{ poll(): Promise<boolean | void>; close(): void }> {
   const initial = readLifetimeRecord(paths.lock);
   let observedLive = Boolean(initial?.start && processBirth(initial.pid) === initial.start);
   let started = false;
@@ -83,7 +83,7 @@ async function posixGenerationLifecycle(paths: DaemonPaths, quiet = false): Prom
         return false;
       }
       started = true;
-      const outcome = await startEnabledInstalled(paths, undefined);
+      const outcome = await startEnabledInstalled(paths, undefined, onStartupProgress);
       if (!outcome.started) {
         if (!quiet) console.log(`machine daemon: ${outcome.unit}: service is ${outcome.state}; not started`);
         return false;
@@ -396,20 +396,6 @@ async function stopConsentInventory(plan: Extract<UpdateAdmission, { disposition
       if (!result.ok) throw new Error(result.error ?? `could not stop ${agent.name}`);
     }
   });
-}
-
-async function waitForHostedGeneration(paths: DaemonPaths, expectedVersion: string, hostedSpaces: readonly string[], reportConnection: boolean, parentConfirmsBroker: boolean): Promise<void> {
-  const deadline = Date.now() + 120_000;
-  for (;;) {
-    try {
-      const reply = await queryDaemon({ paths, timeoutMs: Math.min(20_000, Math.max(1, deadline - Date.now())) });
-      if (reply.ok && reply.result.version === expectedVersion && await hostedContinuitySettled(reply.result.managers, hostedSpaces, reportConnection, deadline, parentConfirmsBroker)) return;
-    } catch (error) {
-      if (!isDaemonStatusInterrupted(error) && !(error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code))) throw error;
-    }
-    if (Date.now() >= deadline) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the updated daemon did not restore its hosted Managers before the deadline", { remedy: "read \`cotal daemon status\` and the recorded daemon user service" });
-    await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(0, deadline - Date.now()))));
-  }
 }
 
 const spawnWithWindowsDeferral: typeof updateRuntime.spawnGlobal = (...args) => {
@@ -987,7 +973,7 @@ const composed: Command = { ...command, async run(args) {
   if (!daemonObserved) {
     if ((args.values.self === true || process.env.COTAL_INSTALL_RECONCILE === "1") && runtime.generationWaited !== true) {
       await waitForInstalledDaemonGeneration(expectedVersion, {
-        lifecycle: (paths: DaemonPaths, deadline: number) => process.platform === "win32" ? windowsGenerationLifecycle(paths, deadline) : posixGenerationLifecycle(paths),
+        lifecycle: (paths, remaining, onStartupProgress) => process.platform === "win32" ? windowsGenerationLifecycle(paths, remaining) : posixGenerationLifecycle(paths, false, onStartupProgress),
       });
     }
     return;
