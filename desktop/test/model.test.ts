@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { accountPickerLabels } from "../src/model.ts";
 import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
+
+test("the account picker distinguishes two unlabeled providers on one host", () => {
+  const accounts = ["first", "second"].map(path => ({ provider: `https://provider.example/${path}`, host: "provider.example" }));
+  assert.deepEqual(accountPickerLabels(accounts), ["https://provider.example/first", "https://provider.example/second"]);
+  assert.deepEqual(accountPickerLabels(accounts.map((account, index) => ({ ...account, label: ["Work", "Personal"][index] }))), ["provider.example · Work", "provider.example · Personal"]);
+});
 
 test("a blank space label is the space id and a label with a character stays", () => {
   assert.equal(shownSpaceLabel(" ", "team"), "team");
