@@ -26,7 +26,7 @@ import { spawnSync } from "node:child_process";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registry, type Command, type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
-import { systemdUserUnitDirectory } from "@cotal-ai/cli";
+import { crossFolderRemedy, systemdUserUnitDirectory } from "@cotal-ai/cli";
 import { CommandFailure, logicalExecutionEntry, codeSpan, homeCotalDir, keptCatalogCredentials, jsonFlag, plainFlag, presentationOf, recordOperationContext, renderReport, writeResult, type Report } from "@cotal-ai/workspace";
 import { cloudAuthUrl, isCotalCloudIdp, openLoginBrowser, isDiscoveryName, resolveDiscoveryLogin } from "@cotal-ai/workspace";
 import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@cotal-ai/auth";
@@ -166,7 +166,7 @@ function statusView(s: DaemonStatus): Report {
 function stoppedLinuxDaemonFailure(error: EndpointRefusal, paths: DaemonPaths, home?: string): CommandFailure {
   const failure = (remedy: string, message = error.message) => new CommandFailure("refused", "TARGET_UNAVAILABLE", message, { remedy, native: { code: error.code } });
   if (daemonServiceRequirement(home)) {
-    return failure(`The background service requires a running systemd and systemctl on PATH. To run the daemon in the foreground, use ${codeSpan(daemonCommandCopy("serve", home))}.`);
+    return failure(crossFolderRemedy(`The background service requires a running systemd and systemctl on PATH. To run the daemon in the foreground, use ${codeSpan(daemonCommandCopy("serve", home))}.`));
   }
   const receipt = readReceipt(paths);
   if (receipt && (receipt.daemonHome !== home || (receipt.mechanism ?? "systemd-user") !== "systemd-user" || !/^cotal-daemon(?:-[a-f0-9]{16})?\.service$/.test(receipt.unit))) {
