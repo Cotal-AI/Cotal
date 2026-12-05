@@ -1,0 +1,42 @@
+{
+  "name": "@cotal-ai/artifact-store-s3",
+  "description": "Cotal artifact store for any S3-compatible service: artifact bytes go straight between clients and the bucket by short-lived signed link, never through the delivery daemon or the broker.",
+  "version": "0.197.1",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Cotal-AI/Cotal.git",
+    "directory": "extensions/artifact-store-s3"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "test": "pnpm run build && tsx smoke/keys.smoke.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.smoke.json",
+    "build": "tsc -p tsconfig.json",
+    "prepublishOnly": "pnpm run build"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "3.1183.0",
+    "@aws-sdk/s3-request-presigner": "3.1183.0"
+  },
+  "peerDependencies": {
+    "@cotal-ai/core": "*"
+  },
+  "devDependencies": {
+    "@cotal-ai/core": "workspace:*"
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

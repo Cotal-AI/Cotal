@@ -27,7 +27,8 @@
     "extensions/herdr",
     "extensions/orca",
     "extensions/pi",
-    "extensions/tmux"
+    "extensions/tmux",
+    "extensions/artifact-store-s3"
   ],
   "out": "website/typedoc",
   "readme": "website/src/content/api-overviews/typescript.md",
