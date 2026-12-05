@@ -150,7 +150,46 @@ let seatStarted = false;
 let serviceInstalled = false;
 let appInstalled = false;
 let cleanupError;
-try {
+const resumeServiceProof = process.env.WIN_UPDATER_RESUME_SERVICE === '1';
+async function nativeService() {
+  const script = fileURLToPath(new URL('../src-tauri/installers/service-task.ps1', import.meta.url));
+  return JSON.parse(await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'inspect'], { env: { ...env, COTAL_SETUP_ROOT: installDir, COTAL_SETUP_VERSION: '0.164.9' } }));
+}
+async function proveResumeService() {
+  const target = join(root, 'N1-setup.exe');
+  const marker = join(out, 'finish-interruption.json');
+  const preload = new URL('win-updater-interrupt-finish.mjs', import.meta.url).href;
+  const initial = await nativeService();
+  assert.ok(initial.installed && initial.enabled && initial.instances === 1);
+  let firstCode = 0;
+  try {
+    await run(target, ['/S', '/UPDATE'], { env: { ...env, NODE_OPTIONS: `--import=${preload}`, WIN_UPDATER_INTERRUPT_MARKER: marker }, timeout: 420_000 });
+  } catch (error) {
+    firstCode = error.code;
+  }
+  assert.ok(existsSync(marker), `Installer never reached the pre-enable interruption; exit ${firstCode}`);
+  assert.notEqual(firstCode, 0);
+  const interrupted = JSON.parse(readFileSync(marker, 'utf8'));
+  const statePath = join(setupHome, 'service-update.json');
+  const handover = JSON.parse(readFileSync(statePath, 'utf8'));
+  const disabled = await nativeService();
+  record('interrupted finish before enabling service', { firstCode, interrupted, handover, disabled, setup: readSetupResult() });
+  assert.ok(handover.running && handover.taskEnabled);
+  assert.equal(disabled.enabled, false);
+  assert.equal(disabled.instances, 0);
+  assert.equal(installed(), '0.164.9');
+  await run(target, ['/S', '/UPDATE'], { timeout: 420_000 });
+  const rerun = readSetupResult();
+  const native = await nativeService();
+  const service = await call('daemon', 'status');
+  record('installer rerun after interrupted finish', { rerun, native, service, handover: existsSync(statePath) ? JSON.parse(readFileSync(statePath, 'utf8')) : null });
+  assert.equal(rerun?.code, 0);
+  assert.equal(native.enabled, true, `Rerun must enable the original service: ${JSON.stringify({ rerun, native, service })}`);
+  await until('rerun restored ready service', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.state === 'ready');
+  assert.equal(existsSync(statePath), false);
+  writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, rerun, native }, null, 2));
+}
+proof: try {
   assert.equal(existsSync(installDir), false, 'Hosted app destination must be absent');
   await run(join(root, 'N-setup.exe'), ['/S']);
   appInstalled = true;
@@ -174,6 +213,10 @@ try {
     return (await run(node, ['--input-type=module', '-e', script])).trim();
   };
   record('service N kernel lifetime', { pid: before.result.pid, birth: await processBirth(before.result.pid) });
+  if (resumeServiceProof) {
+    await proveResumeService();
+    break proof;
+  }
 
   const fixtureRoot = resolve(process.env.COTAL_WIN_FIXTURE_ROOT ?? '.');
   assert.ok(existsSync(join(fixtureRoot, 'bin/smoke/_fixture-seat.mjs')), 'Shared fixture must exist in the checkout');
