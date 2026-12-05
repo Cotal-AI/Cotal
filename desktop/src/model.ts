@@ -286,6 +286,20 @@ export function localOnlyLogoutNotice(result: Record<string, unknown>): string {
   return `Signed out on this computer. Your provider session was not revoked.${uncertain ? " Cotal couldn't confirm that all saved conversations ended." : ""}`;
 }
 
+export function conversationLogoutNotice(result: Record<string, unknown>): string {
+  const count = result.unconfirmedConversationCount;
+  const ownersCanHelp = result.unconfirmedConversationsAllMemberSpaces === true;
+  const left = typeof count === "number" && Number.isSafeInteger(count) && count > 0
+    ? count === 1
+      ? `Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space.${ownersCanHelp ? " Its space owner can end it." : ""}`
+      : `Cotal couldn't confirm that ${count} saved conversations ended, so they may still be able to use their spaces.${ownersCanHelp ? " Their space owners can end them." : ""}`
+    : "";
+  const unavailable = result.conversationCheck === "unavailable"
+    ? "Cotal couldn't check all saved conversations, so some may still be able to use their spaces."
+    : "";
+  return [left, unavailable].filter(Boolean).join(" ");
+}
+
 function cleanDetailText(text: string): string {
   return text
     .replace(/\n*Next:\s*[\s\S]*$/i, "")

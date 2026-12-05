@@ -7,7 +7,7 @@ import { updateNotice, updatePolicy, updateSummary, releaseUpdateRow, newerVersi
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
-import { forTerminal, setupDetailLine, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, localOnlyLogoutNotice, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, spaceConnectionRefused, closedApproval, approvalFailure, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, accountPickerLabels, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
+import { forTerminal, setupDetailLine, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, localOnlyLogoutNotice, conversationLogoutNotice, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, spaceConnectionRefused, closedApproval, approvalFailure, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, accountPickerLabels, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
@@ -595,7 +595,7 @@ async function runAccountAction(): Promise<void> {
   const spaceLabel = (space: string): string => spaceLabels.get(space) ?? space;
   const acknowledged = new Set<string>();
   let catalogRefreshed = false;
-  let signedOutSuccess = false, logoutDetail = "";
+  let signedOutSuccess = false, logoutDetail = "", logoutNotice = "";
   try {
     if (target.kind === "logout") {
       try {
@@ -609,7 +609,7 @@ async function runAccountAction(): Promise<void> {
         if (result.localLoginCleared === false) outcomes.push("You're still signed in. Cotal kept the newer sign-in.");
         else {
           if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new Error("Sign-out was not confirmed. Refresh and check before retrying.");
-          if (target.localOnly) notice(localOnlyLogoutNotice(result));
+          logoutNotice = target.localOnly ? localOnlyLogoutNotice(result) : conversationLogoutNotice(result);
           const signedOutSpaces = target.localOnly && Array.isArray(result.disconnectedSpaces) ? result.disconnectedSpaces : target.spaces;
           recordSignedOut(target, signedOutSpaces);
           signedOutSuccess = true;
@@ -682,6 +682,7 @@ async function runAccountAction(): Promise<void> {
       }
       clearAccountOutcomeState(); listOpened = true;
       selectView("view-connection"); buttons(); showStage("finished", true);
+      if (logoutNotice) notice(logoutNotice);
     } else {
       accountOutcomeDetail = logoutDetail; text("account-outcome", outcomes.join("\n")); accountOutcomeOpen = true;
       buttons(); renderSettings(); el("account-outcome").focus();

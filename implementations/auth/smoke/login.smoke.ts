@@ -1153,9 +1153,19 @@ console.log("E) hostile-IdP responses");
   // so revokeIdpSession must throw loudly — this is the signal `cotal logout` keys off to KEEP the
   // local session for a retry rather than silently dropping the handle.
   let signOuts = 0;
-  const so = createServer((_req, res) => { signOuts++; res.writeHead(503, { "content-type": "application/json" }).end("{}"); });
+  let redirect = false;
+  let maintenance = 0;
+  const so = createServer((req, res) => {
+    if (req.url === "/maintenance") { maintenance++; res.writeHead(200).end("Maintenance"); return; }
+    if (redirect) { res.writeHead(302, { location: "/maintenance" }).end(); return; }
+    signOuts++; res.writeHead(503, { "content-type": "application/json" }).end("{}");
+  });
   await new Promise<void>((r) => so.listen(0, "127.0.0.1", r));
   const soBase = `http://127.0.0.1:${(so.address() as AddressInfo).port}/api/auth`;
+  redirect = true;
+  await rejects("sign-out refuses a redirect to a successful response", () => revokeIdpSession(soBase, "sess"), "HTTP 302");
+  check("the redirect target received nothing", maintenance === 0);
+  redirect = false;
   await rejects("a non-401 sign-out failure is a loud throw (server-side session may still be alive)",
     () => revokeIdpSession(soBase, "sess"), "may still be alive");
   // The command keeps the login on that failure and names `--local`, which clears it here without

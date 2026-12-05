@@ -1,12 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { accountPickerLabels } from "../src/model.ts";
+import { accountPickerLabels, conversationLogoutNotice } from "../src/model.ts";
 import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
 
 test("the account picker distinguishes two unlabeled providers on one host", () => {
   const accounts = ["first", "second"].map(path => ({ provider: `https://provider.example/${path}`, host: "provider.example" }));
   assert.deepEqual(accountPickerLabels(accounts), ["https://provider.example/first", "https://provider.example/second"]);
   assert.deepEqual(accountPickerLabels(accounts.map((account, index) => ({ ...account, label: ["Work", "Personal"][index] }))), ["provider.example · Work", "provider.example · Personal"]);
+});
+
+test("sign-out identifies one or several unconfirmed conversations and an unavailable check", () => {
+  assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 1, unconfirmedConversationsAllMemberSpaces: true }), "Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space. Its space owner can end it.");
+  assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 2, unconfirmedConversationsAllMemberSpaces: true }), "Cotal couldn't confirm that 2 saved conversations ended, so they may still be able to use their spaces. Their space owners can end them.");
+  assert.equal(conversationLogoutNotice({ conversationCheck: "unavailable" }), "Cotal couldn't check all saved conversations, so some may still be able to use their spaces.");
+  assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 1 }), "Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space.");
+  assert.equal(conversationLogoutNotice({}), "");
 });
 
 test("a blank space label is the space id and a label with a character stays", () => {
