@@ -906,6 +906,35 @@ async function checkWakeSessionScanFault(manager: Manager, home: string): Promis
   }
 }
 
+async function checkInitialWakeSessionScanFault(manager: Manager, workspace: string, space: string, home: string, sessionId: string): Promise<void> {
+  const name = "wake-initial-session-scan";
+  const path = join(home, ".pi", "agent", "sessions");
+  const saved = `${path}.smoke-saved`;
+  assert.ok(findPiSessionFile(home, sessionId));
+  renameSync(path, saved);
+  let first;
+  let thrown: string | undefined;
+  try {
+    writeFileSync(path, "not a directory");
+    try {
+      first = await manager.wake(name);
+    } catch (error) {
+      thrown = String(error);
+    }
+  } finally {
+    rmSync(path, { force: true });
+    renameSync(saved, path);
+  }
+  const state = readSeatRecord(workspace, space, name)?.state;
+  const retry = await manager.wake(name);
+  check("Cell 29f: a failed initial session scan after restart leaves the seat asleep and lets it wake again",
+    first?.ok === false && first.code === "DEPENDENCY_UNAVAILABLE" && first.outcome === "not-executed" &&
+    first.error?.startsWith(wakeRefusalSays(name, "ENOTDIR:")) && state === "asleep" &&
+    retry.ok && (retry.data as { sessionId?: string } | undefined)?.sessionId === sessionId,
+    { first, thrown, state, retry });
+  await manager["opStop"]({ name }, "operator", true);
+}
+
 async function checkWakeAsleepRecordFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string): Promise<void> {
   const name = "wake-record-asleep";
   await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
@@ -1829,6 +1858,7 @@ try {
     await checkWakeAsleepRecordFault(mgr, peerA, staticWs, staticSpace);
     const scanSession = await prepareWakeFaultSleeper(mgr, peerA, staticWs, "wake-session-scan", true);
     assert.ok(findPiSessionFile(sandboxHome, scanSession));
+    const initialScanSession = await prepareWakeFaultSleeper(mgr, peerA, staticWs, "wake-initial-session-scan", true);
     const expSpawn = await mgr.startAgent({ name: "expired-cred-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
     check("Cell 20a: expired-cred-seat spawns on static mesh", expSpawn.ok, expSpawn);
     await until(() => peerA!.getRoster().find((p) => p.card.name === "expired-cred-seat" && p.status === "idle"), 20_000);
@@ -1870,6 +1900,7 @@ try {
     await mgr.start();
     await checkFailedCustodyClearAfterBoot(mgr, staticWs, staticSpace, clearFaultBoot);
     await checkWakeSessionScanFault(mgr, sandboxHome);
+    await checkInitialWakeSessionScanFault(mgr, staticWs, staticSpace, sandboxHome, initialScanSession);
 
     check("Cell 5b: Restarted Manager neither adopts into live agents nor retires sleeping seats at boot",
       !(mgr as unknown as { agents: Map<string, unknown> }).agents.has("sleeper-a") &&
@@ -2345,9 +2376,9 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
   { shutdownsChecked, expected: EXPECTED_SHUTDOWNS, errors: shutdownErrors.map(String) });
 
 // 55 baseline + 9 refusals/ambiguity (22) + 12 launch refusals (23–26) + 7 clear-failure checks (27)
-// + 2 handle faults (28) + 5 wake faults (29) + 4 mixed artifact checks (30–31)
+// + 2 handle faults (28) + 6 wake faults (29) + 4 mixed artifact checks (30–31)
 // + 8 refusal diagnostics and preparation checks (32–37) + 1 shutdown.
-const EXPECTED_CHECKS = 103;
+const EXPECTED_CHECKS = 104;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

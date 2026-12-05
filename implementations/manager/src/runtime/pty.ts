@@ -1,7 +1,7 @@
 import * as pty from "@lydell/node-pty";
 import Headless from "@xterm/headless";
 import { SerializeAddon } from "@xterm/addon-serialize";
-import { rejectionText, SpawnRefused, type AgentHandle, type AttachSession, type LaunchSpec, type Runtime, type RuntimeReference } from "@cotal-ai/core";
+import { SpawnRefused, type AgentHandle, type AttachSession, type LaunchSpec, type Runtime, type RuntimeReference } from "@cotal-ai/core";
 import {
   ConnectorDiagnosticReader,
   DEFAULT_COLS,
@@ -49,7 +49,7 @@ export class LegacyPtyRuntime implements Runtime {
       if ((spec.confirmBefore?.length || spec.confirmReady?.length || spec.confirmBlockers?.length) && spec.confirm === undefined) throw new Error("startup choices require a final confirmation prompt");
       confirmGate = spec.confirm === undefined ? undefined : new StartupConfirmGate(spec.confirm, spec.confirmBefore, spec.confirmReady, spec.confirmBlockers, spec.confirmNotice);
     } catch (err) {
-      throw new SpawnRefused(rejectionText(err));
+      throw new SpawnRefused((err as Error).message);
     }
     const proc = pty.spawn(launch.command, launch.args, {
       name: "xterm-256color",
