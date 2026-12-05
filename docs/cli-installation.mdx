@@ -313,10 +313,11 @@ and asks for `cotal update --self`; unattended updates remain paused until manua
 A daemon that starts while an update is paused keeps running. `cotal daemon status` names the pause
 and the repair command, and the daemon loads no new version until the repair succeeds.
 
-From 0.167.1 on Linux, an automatic updater and its reconcile child move into an authenticated
-sibling systemd scope. After reconciliation, the updater restarts the owned service and waits
-for the target daemon. A failed activation restores and verifies the previous generation before
-recording the failed attempt. macOS and Windows retain their separate activation behavior.
+On Linux, automatic update work starts in a separate systemd user unit with a 30-minute limit.
+If the attempt times out, the daemon keeps serving and retains the update journal and snapshot.
+`cotal daemon status` reports the timeout and counts it once. When systemd confirms no updater
+processes remain, the next scheduled attempt restores the interrupted update and can retry.
+If custody is unresolved, run `cotal update --self` to recheck it. Activation waits for custody to clear.
 On Linux, rerun `cotal update --self` after an interruption. The update resumes when it can prove
 the previous updater died before its child was allowed to start, or that the recorded child and
 its process group are gone. A live writer or unreadable evidence leaves the record intact.

@@ -2723,6 +2723,17 @@ process.stdin.once('data', () => {
       if (upgrading) {
         await npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", join(upgradeFixture!, "cotal-ai-0.151.2.tgz")]);
         cliEntry = join(globalPrefix, "lib/node_modules/cotal-ai/dist/cotal.js");
+        if (process.platform === "linux" && restoreBound && !realManagerUnits) {
+          // This fixture mocks native service ownership and has no systemd bus at its private socket runtime.
+          // Set the scheduler's existing fixture option only in this disposable installed copy.
+          const scheduler = join(globalPrefix, "lib/node_modules/cotal-ai/dist/daemon/auto-update.js");
+          const source = readFileSync(scheduler, "utf8");
+          const entry = "function automaticUpdates(host, observe) {";
+          if (source.includes("host.testDetachedUpdater")) {
+            assert.equal(source.split(entry).length, 2, "expected one installed automatic update scheduler entry");
+            writeFileSync(scheduler, source.replace(entry, `${entry}\n    host = { ...host, testDetachedUpdater: true };`));
+          }
+        }
         if (process.argv.includes("--desktop-update-repro")) {
           writeFileSync(join(globalPrefix, "lib/node_modules/cotal-ai/desktop-runtime.json"), "{}\n");
           writeFileSync(join(home, "update-attempt.log"), "desktop fixture retained log\n");
