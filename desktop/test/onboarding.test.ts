@@ -572,7 +572,7 @@ test("automatic tick retries wait ten minutes but hide, fresh check and button a
   } finally { a.dom.window.close(); }
 });
 
-test("relaunch after a refused Windows setup shows code 20 in Settings without immediately re-running apply", async () => {
+test("relaunch after a refused Windows setup names running agents without immediately re-running apply", async () => {
   const reason = "Setup code 20: 1 agent(s) are running. Stop them and choose Retry.";
   const a = await app({
     installed: true,
@@ -583,7 +583,7 @@ test("relaunch after a refused Windows setup shows code 20 in Settings without i
   });
   try {
     assert.equal(a.applyArgs.length, 0, "post-refusal relaunch must not immediately re-invoke apply on startup");
-    assert.match(a.node("applied-update").textContent!, /Setup code 20: 1 agent\(s\) are running/);
+    assert.match(a.node("applied-update").textContent!, /wasn't installed because agents are still running/);
     for (let i = 0; i < 30; i++) { a.advance(1000); await a.tick(); }
     assert.equal(a.applyArgs.length, 0, "tick cooldown holds after a refused setup relaunch");
     await a.emit("desktop-open-settings");
@@ -671,7 +671,7 @@ test("a window opened during a running setup says the update is in progress, not
   try {
     assert.equal(a.node("connection-title").textContent, "Cotal is being updated");
     assert.doesNotMatch(a.doc.body.textContent ?? "", /Setup was interrupted/);
-    assert.equal(a.node("recover").textContent, "Check again");
+    assert.equal(a.node("recovery-panel").hidden, true);
     assert.equal(a.node("machine-details").textContent, "Computer information is unavailable while setup is incomplete.");
     assert.equal(a.calls.some(call => call.op === "install" || call.op === "status"), false);
   } finally { a.dom.window.close(); }
