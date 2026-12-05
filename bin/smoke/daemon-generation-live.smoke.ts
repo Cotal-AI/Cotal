@@ -304,9 +304,10 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
   console.log("daemon-generation-live: retired app runtime acceptance passed");
   process.exit(0);
 } else {
+  const directInstall = ["--retain-hosted-repro", "--real-manager-units"];
   const serviceConnectionFlags = ["--retain-hosted-repro", "--retained-service-connection", "--real-manager-units"];
   const cases = args.includes("--service-connection-repros")
-    ? [[...serviceConnectionFlags, "--retained-self-update"], [...serviceConnectionFlags, "--retained-auto-update"], [...serviceConnectionFlags, "--retained-worker-death"], [...serviceConnectionFlags, "--retained-service-renewal"]]
+    ? [directInstall, [...serviceConnectionFlags, "--retained-self-update"], [...serviceConnectionFlags, "--retained-auto-update"], [...serviceConnectionFlags, "--retained-worker-death"], [...serviceConnectionFlags, "--retained-service-renewal"]]
     : args.includes("--manual-admission-repros")
     ? [["--update-repro", "--manual-admission-race-repro"],
        ["--update-repro", "--manual-admission-race-repro", "--replacement-manager-identity"],
@@ -324,7 +325,8 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
        ["--update-repro", "--live-broker-update-repro"], ["--update-repro", "--invalid-manager-update-repro"],
        ["--update-repro", "--service-dns-update-repro"], ["--update-repro", "--proxy-update-repro"],
        ["--update-repro", "--live-wss-update-repro"]]
-     : args.length ? [args] : [["--upgrade-active-repro", "--watcher-seat-repro"], ["--retain-hosted-repro"]];
+     : args.length === 1 && args.includes("--retain-hosted-repro") ? [directInstall]
+      : args.length ? [args] : [["--upgrade-active-repro", "--watcher-seat-repro"]];
   const failures: unknown[] = [];
   for (const flags of cases) {
     try {

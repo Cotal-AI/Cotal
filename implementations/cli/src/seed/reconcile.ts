@@ -816,7 +816,7 @@ async function installVerifiedSet(
   const { installExtensionSet } = await import("../commands/ext.js");
   for (const { pkg } of operators) console.error(c.dim(`Reconciling extension ${pkg}@${generation}`));
   try {
-    await installExtensionSet([...builtIns, ...operators], console.error, { verifyOfflineReleases: true });
+    await installExtensionSet([...builtIns, ...operators], console.error, { isolate: true, verifyOfflineReleases: true });
   } catch (error) {
     if (builtIns.length || !operators.length || !(error instanceof Error)) throw error;
     const detail = `${operators.map(({ pkg }) => pkg).join(", ")}: ${error.message}`;

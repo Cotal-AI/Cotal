@@ -861,7 +861,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         if (deferred) return refuse(l, deferred.reason, deferred.next, "update-pending", error.installed);
         const paths = daemonHome === undefined ? daemonPaths(process.env, home) : daemonPathsFor(daemonHome);
         let next: string;
-        if (daemonStartedByOwnedService(paths, daemonHome)) {
+        if (daemonStartedByOwnedService(paths, daemonHome).state === "owned") {
           next = `the verified recorded native service will activate installed CLI ${error.installed} automatically after all hosted seats stop; read \`cotal daemon status --space ${space}\``;
         } else if (existsSync(unitReceiptFile(paths))) {
           let evidence: string;

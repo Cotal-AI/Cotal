@@ -88,7 +88,7 @@
  * Manual empty-legacy admission: --hosting-only --update-repro --manual-admission-race-repro.
  * Add --manual-admission-empty-repro instead for empty admission fencing and failure release.
  * Uses private same-source upgrade archives and holds then fails npm before replacement.
- * Occupied service handoff: daemon-generation-live.smoke.ts --retain-hosted-repro.
+ * Occupied service handoff: daemon-generation-live.smoke.ts --retain-hosted-repro, with a real systemd user manager.
  * Add --retained-service-connection for the machine endpoint, client sockets and push watches;
  * add --retained-service-requests to hold device login and a finite authority check at activation.
  * Credential expiry regression only: add --credential-expiry-only (C1, C2, C7, C10, C15 and C18).
@@ -2743,7 +2743,15 @@ process.stdin.once('data', () => {
         }
         seedUnitReceipt(cliEntry, true);
       }
-      const connectorUpgrade = process.argv.includes("--upgrade-connectors-repro");
+       const connectorUpgrade = process.argv.includes("--upgrade-connectors-repro");
+       const installedExtensionRoot = () => {
+         const result = spawnSync(cliNode, [cliEntry, "ext", "root"], { cwd: root, env, encoding: "utf8" });
+         assert.ifError(result.error);
+         assert.equal(result.status, 0, result.stderr);
+         const directory = result.stdout.trim();
+         assert.ok(directory.startsWith(`${root}/`), result.stdout);
+         return directory;
+       };
       let repairedAppSelection: string | undefined;
       let originalAppSet: string | undefined;
       const hostedRepairRefusal = process.argv.includes("--hosted-repair-refusal");
@@ -2796,7 +2804,7 @@ process.stdin.once('data', () => {
         const seedChild = spawn(process.execPath, [cliEntry, "ext", "seed"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let output = ""; seedChild.stdout.on("data", (b) => { output += String(b); }); seedChild.stderr.on("data", (b) => { output += String(b); });
         const code = await new Promise<number | null>((resolve) => seedChild.once("exit", resolve));
-        const installed = JSON.parse(readFileSync(join(prefix, "extensions.json"), "utf8")).extensions;
+         const installed = JSON.parse(readFileSync(join(installedExtensionRoot(), "extensions.json"), "utf8")).extensions;
         check("U0 actual seed installs one current-generation stock connector", code === 0 && installed.some((entry: { pkg: string; source?: string; version: string }) => entry.pkg === "@cotal-ai/connector-claude-code" && entry.source === "seeded" && entry.version === "0.151.2"), { code, output });
         }
       }
@@ -2936,7 +2944,7 @@ process.stdin.once('data', () => {
        const recoveryBin = join(root, "application-bin");
        mkdirSync(recoveryBin, { mode: 0o700 });
        env.PATH = `${recoveryBin}:${env.PATH}`;
-       if (retainHostedRepro) env.INVOCATION_ID = "00000000000000000000000000000001";
+        if (retainHostedRepro && !realManagerUnits) env.INVOCATION_ID = "00000000000000000000000000000001";
        if (realManagerUnits) env.DBUS_SESSION_BUS_ADDRESS = realUserBus;
        if (realManagerUnits && retainedAutoUpdate) env.npm_config_prefix = globalPrefix;
        if (retainedReadOnlyInstall) chmodSync(join(globalPrefix, "lib/node_modules"), 0o555);
@@ -4423,6 +4431,10 @@ process.stdin.once('data', () => {
               const pluginRoot = readFileSync(join(home, "claude-generated-plugin-root"), "utf8");
               const types = join(pluginRoot, ".claude-plugin", "types");
               assert.ok(existsSync(join(types, "claude-code", "index.d.ts")));
+              // The metadata controls target the selected copy; they do not verify the copy held by the running seat.
+              const installKey = createHash("sha256").update(realpathSync(cliEntry)).digest("hex");
+              const selection = join(env.XDG_CONFIG_HOME!, "cotal", "installs", installKey, "sets", fixtureVersion, "selection.json");
+              const selectedPlugin = () => join(JSON.parse(readFileSync(selection, "utf8")).root, "extensions/node_modules/@cotal-ai/connector-claude-code");
               const sameSeat = async () => {
                 assert.deepEqual(await seat(), before);
                 const currentManager = await status();
@@ -4438,10 +4450,15 @@ process.stdin.once('data', () => {
                 await sameSeat();
                 check(`current update ${args.join(" ")} preserves the joined Claude connector seat`, true);
               };
-              for (const file of [undefined, join(types, "future-editor-metadata.json")]) {
-                if (file) writeFileSync(file, "{}\n");
-                await currentUpdate([], /connector integrations refreshed/);
+              const metadataFile = ".claude-plugin/types/future-editor-metadata.json";
+              for (const withMetadata of [false, true]) {
+                if (withMetadata) {
+                  const file = join(selectedPlugin(), metadataFile);
+                  mkdirSync(dirname(file), { recursive: true });
+                  writeFileSync(file, "{}\n");
+                }
                 await currentUpdate(["--self"], /installed package closure is current/);
+                await currentUpdate([], /connector integrations refreshed/);
                 const checked = await run("update", "--check", "--json");
                 assert.equal(checked.code, 0, checked.out + checked.err);
                 const { result } = JSON.parse(checked.out);
@@ -4452,31 +4469,35 @@ process.stdin.once('data', () => {
                 assert.equal(result.processesRestarted, false);
                 await sameSeat();
                 assert.ok(existsSync(join(types, "claude-code", "index.d.ts")));
-                if (file) assert.equal(readFileSync(file, "utf8"), "{}\n");
+                if (withMetadata) assert.equal(readFileSync(join(selectedPlugin(), metadataFile), "utf8"), "{}\n");
                 const refreshed = join(home, "claude-plugin", "cotal", ".claude-plugin");
                 assert.ok(existsSync(join(refreshed, "plugin.json")));
                 assert.ok(!existsSync(join(refreshed, "types")), "refresh does not copy Claude's generated editor metadata");
               }
-              const shipped = join(pluginRoot, "hooks", "hooks.json");
-              const original = readFileSync(shipped);
-              for (const [file, plant] of [
-                [join(types, "unexpected.js"), (file: string) => writeFileSync(file, "")],
-                [join(types, "linked.d.ts"), (file: string) => symlinkSync(shipped, file)],
-                [join(pluginRoot, "unshipped.json"), (file: string) => writeFileSync(file, "{}")],
-                [shipped, (file: string) => writeFileSync(file, `${original.toString()}\n`)],
+              const hooksFile = "hooks/hooks.json";
+              for (const [relative, plant] of [
+                [".claude-plugin/types/unexpected.js", (file: string) => writeFileSync(file, "")],
+                [".claude-plugin/types/linked.d.ts", (file: string, shipped: string) => symlinkSync(shipped, file)],
+                ["unshipped.json", (file: string) => writeFileSync(file, "{}")],
+                [hooksFile, (file: string) => writeFileSync(file, `${readFileSync(file, "utf8")}\n`)],
               ] as const) {
-                plant(file);
-                try {
-                  for (const args of [[], ["--self"]]) {
-                    const changed = await run("update", ...args);
-                    assert.equal(changed.code, 1, changed.out + changed.err);
-                    assert.match(changed.out + changed.err, /cannot preserve running agents/);
-                    await sameSeat();
-                  }
-                } finally {
-                  if (file === shipped) writeFileSync(shipped, original);
-                  else rmSync(file);
-                }
+                const selected = selectedPlugin();
+                const shipped = join(selected, hooksFile);
+                const original = readFileSync(shipped);
+                const file = join(selected, relative);
+                mkdirSync(dirname(file), { recursive: true });
+                plant(file, shipped);
+                const guarded = await run("update", "--self");
+                assert.equal(guarded.code, 1, `update --self (${relative}) exited ${guarded.code}: ${guarded.err}\n${guarded.out}`);
+                assert.match(guarded.err, /will switch to the new version after the running agents finish/);
+                assert.equal(selectedPlugin(), selected);
+                await sameSeat();
+                const repaired = await run("update");
+                assert.equal(repaired.code, 0, `update (${relative}) exited ${repaired.code}: ${repaired.err.trim().split("\n").slice(-5).join("\n")}`);
+                assert.match(repaired.out, /connectors reconciled - .*refreshed claude/);
+                assert.deepEqual(readFileSync(join(selectedPlugin(), hooksFile)), original);
+                if (relative !== hooksFile) assert.equal(existsSync(join(selectedPlugin(), relative)), false);
+                await sameSeat();
               }
               check("only Claude's unshipped generated files are ignored by update", true);
             } finally {
@@ -6625,7 +6646,9 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             const recovered = await readyAfter("0.151.3", after.pid);
             assert.equal(recovered.version, "0.151.3");
             assert.notEqual(recovered.pid, after.pid);
-            assert.equal(recovered.managers?.find((row: any) => row.space === ON)?.pid, manager.pid);
+            const adopted = recovered.managers?.find((row: any) => row.space === ON);
+            assert.equal(adopted?.pid, manager.pid);
+            assert.equal(adopted?.instanceId, manager.instanceId);
             assert.equal(processBirth(manager.pid), managerBirth);
             assert.deepEqual(await seat(), previous);
             assert.deepEqual(await lease(), leaseBefore);
@@ -7012,34 +7035,66 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             const secondAfter = resultOf(await ask(paths.socket, { op: "manager-status", space: OFF }));
             check("U2 update waits for both hosted Managers to answer again", secondAfter.state === "answering");
           } else {
-            await npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", join(upgradeFixture!, "cotal-ai-0.151.3.tgz")]);
-            if (process.argv.includes("--generation-cold-seed-repro")) {
-              const payload = join(globalPrefix, "lib/node_modules/cotal-ai/seeded-connectors/claude");
-              renameSync(payload, `${payload}.held`);
-              try {
-                await sleep(8000);
-                const held = await cli("status", "--space", ON);
-                const row = held.doc.result?.managers?.[0];
-                check("3A replacement restarts before reconcile and refuses stale connectors without an old Manager", held.doc.result?.version === "0.151.3" && row?.state === "refused" && row?.pid === undefined && /reconcil|seed/i.test(String(row?.reason)), held);
-              } finally { renameSync(`${payload}.held`, payload); }
-              // Recovery must happen on the daemon's backed-off retry, without another setup.
-              let recovered: Awaited<ReturnType<typeof cli>> | undefined;
-              for (let i = 0; i < 240; i++) {
-                recovered = await cli("status", "--space", ON);
-                if (recovered.doc.result?.managers?.[0]?.state === "answering") break;
-                await sleep(500);
-              }
-              check("3A failed startup reconciliation retries into an answering new-generation Manager", recovered?.doc.result?.version === "0.151.3" && recovered?.doc.result?.managers?.[0]?.state === "answering", recovered);
-              return;
-            }
+            const archive = join(upgradeFixture!, "cotal-ai-0.151.3.tgz");
+            const coldSeed = process.argv.includes("--generation-cold-seed-repro");
             if (connectorUpgrade) {
-              const payload = join(globalPrefix, "lib/node_modules/cotal-ai/seeded-connectors/claude");
-              renameSync(payload, `${payload}.held`);
+              const stagedPrefix = join(root, "staged-upgrade");
+              const staged = join(stagedPrefix, "lib/node_modules/cotal-ai");
+              const installed = dirname(dirname(cliEntry));
+              await npmRun(["install", "-g", "--prefix", stagedPrefix, "--ignore-scripts", archive]);
+              const payload = "seeded-connectors/claude";
+              const program = "dist/cotal-program.js";
+              const hold = (relative: string) => renameSync(join(staged, relative), join(staged, `${relative}.held`));
+              const release = (relative: string) => renameSync(join(installed, `${relative}.held`), join(installed, relative));
+              hold(payload);
+              if (!coldSeed) hold(program);
+              const before = resultOf(await ask(paths.socket, { op: "status" }));
+              const waitForStatus = async (matches: (status: Record<string, any>) => boolean) => {
+                const deadline = Date.now() + 120_000;
+                let observed: Record<string, any> = {};
+                do {
+                  const frame = await ask(paths.socket, { op: "status" }, 1000).catch(() => undefined);
+                  if (frame?.ok) {
+                    observed = resultOf(frame);
+                    if (matches(observed)) return observed;
+                  }
+                  await sleep(250);
+                } while (Date.now() < deadline);
+                throw new Error(`expected replacement state was not observed: ${JSON.stringify(observed)}`);
+              };
+              const managerIn = (status: Record<string, any>) => status.managers?.find((row: any) => row.space === ON);
+              const hasRunningSeats = (status: Record<string, any>) => status.agents?.some((row: any) =>
+                row.space === ON && row.agents?.some((agent: any) => agent.state === "running")) ?? false;
+              const persona = join(daemonManagerRoot(ON, home), ".cotal", "agents", "default.md");
+              const personaBefore = readFileSync(persona, "utf8");
+              assert.equal(hasRunningSeats(before), false);
+              // Publish B only after both obstructions are in place.
+              renameSync(installed, join(stagedPrefix, "previous"));
+              renameSync(staged, installed);
               try {
-                await sleep(5000);
-                const held = await cli("status", "--space", ON);
-                check("U0 missing replacement connector blocks activation without stopping old daemon", held.doc.result?.version === "0.151.2" && held.doc.result?.managers?.[0]?.state === "answering", held);
-              } finally { renameSync(`${payload}.held`, payload); }
+                if (!coldSeed) {
+                  try {
+                    const held = await waitForStatus(status => status.generation?.installed === "0.151.3"
+                      && status.generation.waiting.includes("entry verification did not confirm its version"));
+                    const row = managerIn(held);
+                    check("U0 an unverifiable replacement leaves the original daemon and Manager answering",
+                      held.version === "0.151.2" && held.pid === before.pid && row?.state === "answering"
+                      && row.pid === manager.pid && row.instanceId === manager.instanceId && !hasRunningSeats(held), held);
+                  } finally { release(program); }
+                }
+                const held = await waitForStatus(status => status.version === "0.151.3" && managerIn(status)?.state === "refused");
+                const row = managerIn(held);
+                check("3A replacement restarts before reconcile and refuses stale connectors without an old Manager",
+                  held.pid !== before.pid && row.pid === undefined && row.hostingIntent === true
+                  && /reconcil|seed/i.test(String(row.reason)) && !hasRunningSeats(held)
+                  && readFileSync(persona, "utf8") === personaBefore, held);
+              } finally { release(payload); }
+              const recovered = await waitForStatus(status => status.version === "0.151.3" && managerIn(status)?.state === "answering");
+              check("3A failed startup reconciliation retries into an answering new-generation Manager",
+                !hasRunningSeats(recovered) && readFileSync(persona, "utf8") === personaBefore, recovered);
+              if (coldSeed) return;
+            } else {
+              await npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", archive]);
             }
           }
           if (activeTarget) {
@@ -7069,9 +7124,10 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
           console.log("  UPGRADE MANAGER", JSON.stringify(reply));
           check("U1 npm upgrade restores answering Manager at installed generation", reply.ok && (reply.data as { version?: string })?.version === "0.151.3");
           if (connectorUpgrade) {
-            const installed = JSON.parse(readFileSync(join(prefix, "extensions.json"), "utf8")).extensions;
+            const installedPrefix = installedExtensionRoot();
+            const installed = JSON.parse(readFileSync(join(installedPrefix, "extensions.json"), "utf8")).extensions;
             check("U0 replacement activation installs core-matched seeded connector", installed.some((entry: { pkg: string; source?: string; version: string }) => entry.pkg === "@cotal-ai/connector-claude-code" && entry.source === "seeded" && entry.version === "0.151.3"));
-            const meta = JSON.parse(readFileSync(join(prefix, "node_modules/@cotal-ai/connector-claude-code/package.json"), "utf8"));
+            const meta = JSON.parse(readFileSync(join(installedPrefix, "node_modules/@cotal-ai/connector-claude-code/package.json"), "utf8"));
             check("U0 installed connector bytes identify replacement generation", meta.version === "0.151.3");
           }
           return;
