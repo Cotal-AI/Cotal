@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
-import { acquireLock, homeCotalDir, readLocalRecordSource, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
+import { acquireLock, homeCotalDir, readLocalRecordSource, readUpdateRecovery, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
 import { daemonUserServiceEnv } from "./endpoint.js";
 
 export const linuxUpdateReceipt = () => join(homeCotalDir(), "update-linux.json");
@@ -43,7 +43,7 @@ function unitState(r: Receipt): Map<string, string> {
   const state = new Map(show.split("\n").map(line => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
   if (state.get("Id") !== unit(r) || state.get("Description") !== description(r) || state.get("Transient") !== "yes" ||
       state.get("KillMode") !== "control-group" || state.get("KillSignal") !== "9" || state.get("ExitType") !== "cgroup" ||
-      state.get("Delegate") !== "no" || state.get("Restart") !== "no" || !["", group(r)].includes(state.get("ControlGroup") ?? "unknown")) throw new Error(linuxUpdateUnresolved);
+      state.get("Delegate") !== "no" || state.get("Restart") !== "no" || !["", group(r)].includes(state.get("ControlGroup") ?? "unknown") || !hasRuntimeLimit(r)) throw new Error(linuxUpdateUnresolved);
   return state;
 }
 
@@ -62,7 +62,8 @@ export function boundedLinuxUpdater(pid = process.pid): boolean {
   const r = receipt();
   if (!r || r.id !== process.env.COTAL_UPDATE_LINUX_UNIT || r.boot !== boot() || cgroup(process.pid) !== group(r) || cgroup(pid) !== group(r)) throw new Error(linuxUpdateUnresolved);
   const fields = unitState(r);
-  if (fields.get("MainPID") !== String(pid) || fields.get("ControlGroup") !== group(r) || !hasRuntimeLimit(r)) throw new Error(linuxUpdateUnresolved);
+  if (fields.get("MainPID") !== String(pid) || fields.get("ControlGroup") !== group(r) ||
+      (process.env.COTAL_UPDATE_LINUX_RESTORE_ONLY === "1") !== r.restoreOnly) throw new Error(linuxUpdateUnresolved);
   return true;
 }
 
@@ -79,6 +80,8 @@ export function startLinuxUpdate(node: string, entry: string, version: string, f
 function launchLinuxUpdate(r: Receipt, node: string, entry: string): void {
   if (receipt()) throw new Error(linuxUpdateUnresolved);
   native("systemctl", ["show-environment"]);
+  const systemd = native("systemctl", ["--version"]);
+  if (Number(/^systemd (\d+)/.exec(systemd)?.[1] ?? 0) < 250) throw new Error("the updater time limit requires systemd 250 or newer (ExitType=cgroup)");
   const log = join(homeCotalDir(), "update-attempt.log");
   writeSecretFileAtomic(log, "");
   writeSecretFileCreateOnly(linuxUpdateReceipt(), `${JSON.stringify(r)}\n`);
@@ -107,20 +110,23 @@ function settleLinuxUpdate(): "absent" | "pending" | "settled" {
   const attempt = JSON.parse(readFileSync(attemptPath(), "utf8")) as Attempt;
   const result = state?.get("Result");
   const drained = terminal && (!sameBoot || groupEmpty(r));
-  if (result === "timeout" || !sameBoot || result !== "success" && !attempt.deferred && attempt.next !== Number.MAX_SAFE_INTEGER) {
-    const failures = Math.max(attempt.failures, (attempt.version === r.version ? r.failures : 0) + 1);
+  if (result === "timeout" || !sameBoot || result !== "success" && (!drained || !attempt.deferred && attempt.next !== Number.MAX_SAFE_INTEGER)) {
     const reason = result === "timeout" ? `${linuxUpdateTimeout}${drained ? "; updater stopped" : ""}` : "Automatic updater ended before completing";
-    if (attempt.result !== reason || attempt.failures !== failures) writeSecretFileAtomic(attemptPath(), `${JSON.stringify({ ...attempt, failures, deferred: undefined, linuxInterrupted: true, result: reason, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
+    recordInterruption(r, reason, attempt);
   }
   if (!drained) throw new Error(linuxUpdateUnresolved);
-  if (result === "success" && r.restoreOnly) {
-    writeSecretFileAtomic(attemptPath(), `${JSON.stringify({ ...attempt, linuxInterrupted: undefined, next: r.failures < 2 ? 0 : Date.now() + UPDATE_DAY_MS })}\n`);
+  if (result === "success" && r.restoreOnly && !readUpdateRecovery()) {
+    writeSecretFileAtomic(attemptPath(), `${JSON.stringify({ ...attempt, linuxInterrupted: undefined, next: Date.now() })}\n`);
   }
   // The empty unit no longer has authority; retire the fence before collecting it.
   rmSync(linuxUpdateReceipt());
-  if (state) {
-    try { native("systemctl", [state.get("ActiveState") === "failed" ? "reset-failed" : "stop", unit(r)]); }
-    catch { /* An empty transient unit can also disappear when its user manager exits. */ }
-  }
+  if (state) try { native("systemctl", [state.get("ActiveState") === "failed" ? "reset-failed" : "stop", unit(r)]); }
+  catch { /* An empty transient unit can also disappear when its user manager exits. */ }
   return "settled";
+}
+
+function recordInterruption(r: Receipt, reason: string, attempt = JSON.parse(readFileSync(attemptPath(), "utf8")) as Attempt): void {
+  const failures = Math.max(attempt.failures, (attempt.version === r.version ? r.failures : 0) + 1);
+  if (attempt.result === reason && attempt.failures === failures) return;
+  writeSecretFileAtomic(attemptPath(), `${JSON.stringify({ ...attempt, failures, deferred: undefined, linuxInterrupted: true, result: reason, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
 }
