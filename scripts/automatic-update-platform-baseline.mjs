@@ -22,6 +22,7 @@ export { hostedManagerRetryAfter } from './candidate-next-evidence.mjs';
 import { matchSource16410Refusal } from './source-16410-refusal.mjs';
 import { matchKnownRefusal } from './upgrade-matrix-refusals.mjs';
 import { prepareProjectTrustMigration } from './project-trust-upgrade.mjs';
+import { foreignRootApplicability, skipReason, startMappingSampler, windowsRollbackResult } from './windows-rollback-cell.mjs';
 
 export function candidateNextOptions(options, disposable = hosted) {
   if (options['candidate-next'] === undefined) {
@@ -269,7 +270,9 @@ export function verifyPublishedInstaller(options) {
   return { path, source: options['installer-source'], sha256 };
 }
 
-export const cellExitCode = report => report.expectedRefusal
+export const cellExitCode = report => report.result === 'skipped'
+  ? (typeof report.skipReason === 'string' && report.skipReason.trim() && report.cleanupSafety?.passed !== false ? 0 : 1)
+  : report.expectedRefusal
   ? (report.expectedRefusal.passed && !report.cleanupFailure && report.cleanupSafety?.passed !== false ? 0 : 1)
   : (['passed', 'excluded'].includes(report.result) && report.cleanupSafety?.passed !== false ? 0 : 1);
 
@@ -491,6 +494,9 @@ export async function matrixCell(options) {
   const projectTrustMigration = options['project-trust-migration'] === 'true';
   if (options['project-trust-migration'] !== undefined) assert.equal(options['project-trust-migration'], 'true', 'project-trust-migration accepts only true');
   if (projectTrustMigration) assert(['linux', 'darwin', 'win32'].includes(process.platform) && layout === 'npm' && state === 'configured' && method === 'self' && options.prepare === undefined, 'project trust migration requires configured npm self-update without a competing composition');
+  const windowsRollback = options['windows-rollback'] === 'true';
+  if (options['windows-rollback'] !== undefined) assert.equal(options['windows-rollback'], 'true', 'windows-rollback accepts only true');
+  if (windowsRollback) assert(hosted && process.platform === 'win32' && layout === 'npm' && state === 'configured' && method === 'self' && options.prepare === undefined && !projectTrustMigration && !options.configHome, 'Windows rollback cell requires hosted Windows configured npm self-update with no composition');
   const containerManager = options['container-manager'] === 'true';
   if (containerManager) assert(hosted && process.platform === 'linux' && state === 'configured', 'container Manager cell requires disposable hosted Linux configured state');
   if (foreignSnapshot) assert(state === 'recovery' && process.platform === 'linux', 'foreign snapshot cell requires Linux recovery state');
@@ -500,7 +506,7 @@ export async function matrixCell(options) {
   if (windowsPolicy) assert(hosted && process.platform === 'win32' && !options.candidate && source === '0.164.6' && layout === 'npm' && state === 'daemon' && method === 'scheduler', 'Windows policy baseline requires hosted published 0.164.6 npm daemon scheduler');
   const output = resolve(options.output ?? join(process.env.RUNNER_TEMP ?? localMatrixRoot(), 'upgrade-evidence'));
   const variant = [options['stale-version'] ? `stale-${options['stale-version']}` : '', options['prior-status'] === 'true' ? 'prior-status' : '', options['desktop-runtime'] ? 'desktop-beside-cli' : '', options['stopped-daemon-before-update'] === 'true' ? 'stopped-daemon' : '', options['disabled-daemon-before-update'] === 'true' ? 'disabled-daemon' : '', options['stop-agents'] === 'true' ? 'stop-agents' : '', daemonHostedManager ? 'daemon-hosted-manager' : '', options['other-home-auth'] === 'true' ? 'other-home-auth' : '', options['first-install'] === 'true' ? 'first-install' : '', options['follow-on-action'] ? `follow-on-${options['follow-on-action']}` : '', launchdProof ?? '', windowsPolicy ? 'windows-policy' : ''].filter(Boolean).join('-');
-  const id = `${nextHopMode ? 'candidate-next-' : options.candidate ? `candidate-${options.direction ?? 'B'}-` : 'published-'}${process.platform}-${source}-${layout}-${state}-${method}${variant ? `-${variant}` : ''}${interruptedSnapshot ? '-interrupted-snapshot-copy' : ''}${projectTrustMigration ? '-project-trust-migration' : ''}`;
+  const id = `${nextHopMode ? 'candidate-next-' : options.candidate ? `candidate-${options.direction ?? 'B'}-` : 'published-'}${process.platform}-${source}-${layout}-${state}-${method}${variant ? `-${variant}` : ''}${interruptedSnapshot ? '-interrupted-snapshot-copy' : ''}${projectTrustMigration ? '-project-trust-migration' : ''}${windowsRollback ? '-windows-rollback' : ''}`;
   const report = { tier: nextHopMode ? 'candidate-next (synthetic registry, real native processes)' : options.candidate ? `candidate-${options.direction ?? 'B'} (synthetic registry, real native processes)` : 'published', id, sourceRequested: source, platform: process.platform, layout, state, method, calls: [], assertions: [], startedAt: new Date().toISOString(), harnessSource: process.env.GITHUB_SHA ?? execFileSync('git', ['rev-parse', 'HEAD'], { cwd: resolve(import.meta.dirname, '..'), encoding: 'utf8' }).trim(), harnessSha256: digest(readFileSync(import.meta.filename)) };
   report.agentHost = state === 'agent' ? daemonHostedManager ? 'daemon' : 'standalone' : undefined;
   const omit = aged ? undefined : exclusion({ layout, method, state });
@@ -519,7 +525,8 @@ export async function matrixCell(options) {
   }
   // A Windows cell that does not use the runner profile gets its own folder under that profile,
   // so its config and retention path resolve where a user's do. The runner temp root stays the evidence dir.
-  const windowsCell = process.platform === 'win32' && !aged && !(hosted && (state === 'daemon' || daemonHostedManager))
+  // The rollback cell stays on the runner temp drive on purpose: that drive root is the refusal.
+  const windowsCell = process.platform === 'win32' && !aged && !windowsRollback && !(hosted && (state === 'daemon' || daemonHostedManager))
     ? join(process.env.USERPROFILE || homedir(), '.cotal-cells', basename(root)) : undefined;
   const home = hosted && (state === 'daemon' || daemonHostedManager) ? homedir() : windowsCell ?? join(root, 'home');
   const prefix = layout === 'installer' ? (launchdProof ? join(root, 'installer') : join(home, '.local/share/cotal')) : join(root, 'prefix');
@@ -564,7 +571,7 @@ export async function matrixCell(options) {
   const [npm, npmPrefix] = npmCommand();
   let bootstrapEnvironment;
   let uncertain = false, installedService = false, stackStarted = false, plan, receipt, holderPromise, releaseHolder, overlay, restoreRegistry, launchdObserver, offInventory, killControl, finalDaemon, container, compositionCleanup, compositionCleanupReturned = false;
-  let removeClaudeFixture;
+  let removeClaudeFixture, rollbackSampler;
   const transcript = [];
   async function captureServiceEvidence(stage) {
     if (!installedService) return;
@@ -676,6 +683,15 @@ export async function matrixCell(options) {
     report.resolvedBeforeCell = report.target;
     if (nextHopMode) assertPublishedPairTarget(options, report.resolvedBeforeCell, json(join(options.candidate,'bootstrap.json')).version);
     report.source = source === 'latest' ? report.target : source;
+    if (windowsRollback) {
+      const owner = foreignRootApplicability(root);
+      report.windowsRollback = { owner };
+      if (!owner.applicable) {
+        report.result = 'skipped';
+        report.skipReason = skipReason(owner);
+        return report;
+      }
+    }
     if (publishedLaunchd) assert.notEqual(report.target, report.source, 'next published release is not available yet');
     report.registry = ok(await npmCall('record npm registry', ['config', 'get', 'registry']), 'registry').stdout.trim();
     if (nextHopMode) {
@@ -1049,7 +1065,9 @@ export async function matrixCell(options) {
     if (options['first-install'] === 'true') update = sourceInstall;
     else if (aged) update = await compositionCleanup.automaticUpdate();
     else if (method === 'self') {
+      if (windowsRollback) rollbackSampler = startMappingSampler(prefix);
       update = await cotal('upgrade under test', ['update', '--self', ...(options['stop-agents'] === 'true' ? ['--stop-agents'] : [])]);
+      if (windowsRollback) report.windowsRollback.mapping = await rollbackSampler.stop();
       if (nextHopMode === 'source-0.164.10') {
         const firstCall = report.calls.findLast(row => row.label === 'upgrade under test');
         report.nextHop.firstHop = { update: { ...update, elapsedMs: firstCall.elapsedMs } };
@@ -1334,6 +1352,7 @@ export async function matrixCell(options) {
       const pruned = retained && update.exit === 0 && after.length > 0 && after.every((entry) => entry.sha256 === null) && !existsSync(extensionsBefore.root);
       check('earlier extension prefix unchanged', pruned || JSON.stringify(before) === JSON.stringify(after), { required: retained, pruned, root: extensionsBefore.root, before, after });
     }
+    if (windowsRollback) return await windowsRollbackResult({ report, update, extensionsAfter, pkg, prefix, cotalHome, id, output, cotal, check });
     if (update.exit !== 0) check('source generation unchanged', JSON.stringify(report.sourceInventoryAfterAction) === JSON.stringify(report.sourceInventoryBeforeAction), { before: report.sourceInventoryBeforeAction, after: report.sourceInventoryAfterAction });
     if (policy) {
       report.update = update;
@@ -1556,6 +1575,7 @@ export async function matrixCell(options) {
     }
     report.result = 'failed'; report.refusal = error.message;
   } finally {
+    await rollbackSampler?.stop();
     if (installedService && !report.daemonDiagnostics?.['before-update']) {
       report.daemonDiagnostics ??= {};
       report.daemonDiagnostics['before-update'] = { state: 'not-reached', reason: 'setup failed before the update boundary', observedAt: new Date().toISOString() };
@@ -1692,7 +1712,7 @@ export async function matrixCell(options) {
     save(join(output, `${id}.json`), report);
     writeFileSync(join(output, `${id}.sha256`), `${digest(readFileSync(join(output, `${id}.json`)))}  ${id}.json\n${digest(readFileSync(join(output, `${id}.log`)))}  ${id}.log\n`);
     console.log(JSON.stringify({ tier: report.tier, cell: id, target: report.target, result: report.result, expectedRefusal: report.expectedRefusal, refusal: report.refusal, managerHostMode: report.environment.managerHostMode, cleanupSafety: report.cleanupSafety, evidence: join(output, `${id}.json`) }));
-    if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, `| Cell | Target | Result | Exact refusal |\n|---|---|---|---|\n| ${id} | ${report.target ?? 'unresolved'} | ${report.result} | ${(report.refusal ?? '').replaceAll('|', '\\|').replaceAll('\n', '<br>')} |\n`, { flag: 'a' });
+    if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, `| Cell | Target | Result | Exact refusal |\n|---|---|---|---|\n| ${id} | ${report.target ?? 'unresolved'} | ${report.result} | ${(report.refusal ?? report.skipReason ?? '').replaceAll('|', '\\|').replaceAll('\n', '<br>')} |\n`, { flag: 'a' });
     if (aged && report.cleanupSafety.passed) rmSync(root, { recursive: true });
     // The cell folder sits outside the runner temp root, so the job removes that folder and nothing above it.
     if (windowsCell && basename(dirname(windowsCell)) === '.cotal-cells' && windowsCell !== dirname(dirname(windowsCell))) {
@@ -1886,7 +1906,9 @@ export function summarize(directory) {
   assert(reports.length > 0 || admissions.length > 0, 'no upgrade cell or runner admission evidence found');
   const escape = value => String(value ?? '').replaceAll('|', '\\|').replaceAll('\n', '<br>');
   const table = ['| Tier | Cell | Source | Target | Result | Update call duration (ms) | Exact refusal |', '|---|---|---|---|---|---|---|',
-    ...reports.map(row => `| ${[row.tier, row.id, row.source, row.target, row.result, updateCallDuration(row), row.refusal].map(escape).join(' | ')} |`)];
+    ...reports.map(row => `| ${[row.tier, row.id, row.source, row.target, row.result, updateCallDuration(row), row.refusal ?? row.skipReason].map(escape).join(' | ')} |`)];
+  const skipped = reports.filter(row => row.result === 'skipped');
+  if (skipped.length) table.unshift(`${skipped.length} of ${reports.length} cells skipped:`, ...skipped.map(row => `SKIPPED ${row.id}: ${escape(row.skipReason)}`), '');
   if (admissions.length) table.push('', '| Runner | Admission | Reason |', '|---|---|---|', ...admissions.map(row => `| ${[row.runner, row.result, row.reason].map(escape).join(' | ')} |`));
   const counts = reports.reduce((counts, row) => ({ ...counts, [row.result]: (counts[row.result] ?? 0) + 1 }), {});
   const summary = { counts, unexpectedFailures: reports.filter(row => !row.knownRefusal && cellExitCode(row) !== 0).length, admissions, cells: reports.map(row => { const { tier, id, result, target, harnessSource, harnessSha256, refusal, expectedRefusal, knownRefusal, targetUpgradeAcceptance, installerEscape } = row; return { tier, id, result, target, harnessSource, harnessSha256, refusal, expectedRefusal, ...(knownRefusal ? { knownRefusal } : {}), targetUpgradeAcceptance, installerEscape, updateCallDuration: updateCallDuration(row) }; }) };

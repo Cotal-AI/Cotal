@@ -68,6 +68,7 @@ product coordinates:
 | Linux host update with a foreign-UID container's bare `cotal supervise` | 1 |
 | Linux npm upgrade followed by interruption during a connector snapshot copy and two self-update retries | 1 |
 | Existing project `.cotal` trust across `status`, foreground `spawn`, background Manager `spawn --detach`, prepared spaces, symlinks and untrusted-project refusals on all three platforms, from the frozen predecessor and from pinned 0.182.1 | 6 |
+| Windows npm self-update from pinned source 0.182.1 on a drive root another account owns, refused and rolled back | 1 |
 | The target release's own manual updater to a synthetic next version, with the service installed, on all three platforms | 3 |
 | The target release's own manual updater to a synthetic next version after stopping the installed native service, on all three platforms | 3 |
 | POSIX manual updater to a synthetic next version with the recorded user service disabled (`systemctl --user disable --now` on Linux, `launchctl disable` + `launchctl bootout` on macOS), staying stopped and reporting `service is disabled; not started` | 2 |
@@ -93,6 +94,20 @@ installed), a prepared space that was never started before the update, canonical
 a symbolic link or Windows junction, and refusals for unregistered pre-existing `.cotal` folders and
 projects created after the update. The refusal prints `cotal.cmd trust` on Windows and `cotal trust`
 elsewhere. A failure during preparation still stops every stack the cell started.
+
+The Windows rollback cell stays on the runner's own drive instead of the runner profile. Its root is
+owned by another account, which the published CLI refuses for connector retention after npm has
+replaced the package. The cell requires exit code 1, that refusal, the message that the source
+release was restored and reconciled, the source version selected, every extension at the source
+version, a working `status` and no recovery record. It also records the folders npm left in the
+prefix, with the version each one declares, and every process that mapped a native file under the
+prefix while the update ran. Those two records are not graded, so a leftover folder or a mapped file
+does not fail the cell. The cell proves that a refused update restores the source and leaves it
+working. It does not prove that the prefix is clean afterwards, and it does not show which process
+held a native file. If the runner's drive root is not owned by another account, the cell does not
+run. It reports a skip with the drive and owner as its reason. The summary counts the skip and names
+it in its first lines, a skip does not fail the summary, and it never counts as a full upgrade
+acceptance. Only this cell may report a skip, and only the cell itself sets it.
 
 The killed-updater cells use the installed target's public updater and native service. They hold the
 snapshot owner alive with `SIGSTOP`, verify that custody remains held, then kill that owner.
@@ -241,7 +256,7 @@ Both public latest resolutions must match the frozen target. The published next-
 explicit paired synthetic target while retaining the public source bytes. If a newer release supersedes
 the frozen public target, the cell fails rather than certifying the wrong version.
 
-Each cell runs in a fresh disposable hosted runner. The release matrix admits up to 54 required
+Each cell runs in a fresh disposable hosted runner. The release matrix admits up to 55 required
 product cells concurrently. GitHub runner availability still controls when a job starts. The six native builders
 retain their separate concurrency limit. Artifact timestamps record actual durations; neither the
 workflow limit nor the per-job timeout is a publication-time guarantee.

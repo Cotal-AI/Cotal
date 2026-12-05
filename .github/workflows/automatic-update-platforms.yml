@@ -378,7 +378,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 54
+      max-parallel: 55
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -555,7 +555,7 @@ jobs:
           const states = { fresh: 'fresh', configured: 'configured', 'stale-self': 'stale-extensions', 'configured-rerun': 'configured', 'daemon-scheduler': 'daemon', 'daemon-self': 'daemon', 'candidate-next-daemon-self': 'daemon', 'candidate-next-stopped-daemon-self': 'daemon', 'candidate-next-disabled-daemon-self': 'daemon', 'candidate-next-stopped-desktop-self': 'daemon', 'candidate-next-second-self': 'daemon', 'candidate-next-manual-npm': 'daemon', 'candidate-next-installer-rerun': 'daemon', 'source-0.164.10-daemon-self-chain': 'daemon', 'agent-stop-consent': 'agent', 'standalone-stop-consent': 'agent', 'foreign-config-recovery': 'recovery', 'candidate-next-foreign-config-recovery': 'recovery', 'container-manager': 'configured' };
           const method = cell.scenario === 'configured-rerun' ? 'installer' : ['daemon-scheduler', 'aged-state'].includes(cell.scenario) ? 'scheduler' : 'self';
           if (cell.scenario === 'aged-state') states[cell.scenario] = 'aged-state';
-          if (['interrupted-snapshot-copy', 'project-trust-migration', 'project-trust-migration-0.182.1'].includes(cell.scenario)) states[cell.scenario] = 'configured';
+          if (['interrupted-snapshot-copy', 'project-trust-migration', 'project-trust-migration-0.182.1', 'windows-rollback-0.182.1'].includes(cell.scenario)) states[cell.scenario] = 'configured';
           const args = ['scripts/automatic-update-platform-baseline.mjs', '--source', cell.sourceVersion, '--layout', cell.channel, '--state', (cell.deadUpdater || cell.otherHomeAuth ? 'daemon' : states[cell.scenario]), '--method', method, '--expected-target', cell.targetVersion, '--output', directory];
           const paired = cell.scenario === 'candidate-next-daemon-self' || cell.scenario === 'candidate-next-stopped-daemon-self' || cell.scenario === 'candidate-next-disabled-daemon-self' || cell.scenario === 'candidate-next-stopped-desktop-self' || cell.scenario === 'candidate-next-foreign-config-recovery' || Boolean(cell.followOnAction) || cell.chain === true || cell.deadUpdater === true || cell.otherHomeAuth === true;
           const candidate = process.env.RUNNER_TEMP + '/release-candidate';
@@ -580,6 +580,7 @@ jobs:
           if (cell.scenario === 'container-manager') args.push('--container-manager', 'true');
           if (cell.scenario === 'interrupted-snapshot-copy') args.push('--interrupt-snapshot-copy', 'true');
           if (['project-trust-migration', 'project-trust-migration-0.182.1'].includes(cell.scenario)) args.push('--project-trust-migration', 'true');
+          if (cell.scenario === 'windows-rollback-0.182.1') args.push('--windows-rollback', 'true');
           if (cell.platform === 'darwin' && method === 'scheduler') {
             args.push('--launchd-proof', 'transition');
             if (process.env.PHASE === 'published') args.push('--published-launchd', 'true');
@@ -602,14 +603,14 @@ jobs:
           }
           const report = await matrixCell(options);
           assert.equal(report.environment?.hostedDisposable, true);
-          assert.equal(report.source, cell.sourceVersion);
+          assert.equal(report.source, cell.sourceVersion, report.refusal);
           assert.equal(report.sourceRequested, cell.sourceVersion);
           assert.equal(report.target, cell.finalTargetVersion ?? cell.targetVersion);
           assert.equal(report.platform, cell.platform);
           assert.equal(report.cleanupSafety?.passed, true, 'cleanup must be confirmed before matching');
           assert(!report.cleanupFailure && !report.error, 'harness or cleanup error cannot be an expected refusal');
           if (cell.phase === 'candidate' || paired) assert.equal(report.candidate?.source, cell.sourceSHA);
-          const refusal = cell.chain ? undefined : matchKnownRefusal(cell, report);
+          const refusal = cell.chain || report.result === 'skipped' ? undefined : matchKnownRefusal(cell, report);
           process.exitCode = refusal ? 0 : cellExitCode(report);
           }
           NODE
@@ -790,12 +791,17 @@ jobs:
               const method = cell.scenario === 'configured-rerun' ? 'installer' : ['daemon-scheduler', 'aged-state'].includes(cell.scenario) ? 'scheduler' : 'self';
               if (cell.scenario === 'aged-state') states[cell.scenario] = 'aged-state';
               assert.equal(report.layout, cell.channel);
-              if (['interrupted-snapshot-copy', 'project-trust-migration', 'project-trust-migration-0.182.1'].includes(cell.scenario)) states[cell.scenario] = 'configured';
+              if (['interrupted-snapshot-copy', 'project-trust-migration', 'project-trust-migration-0.182.1', 'windows-rollback-0.182.1'].includes(cell.scenario)) states[cell.scenario] = 'configured';
               assert.equal(report.state, (cell.deadUpdater || cell.otherHomeAuth ? 'daemon' : states[cell.scenario]));
               assert.equal(report.method, method);
               assert.equal(report.environment?.hostedDisposable, true, 'real hosted evidence required');
               assert.equal(report.platform, cell.platform);
               assert.equal(report.sourceRequested, cell.sourceVersion);
+              if (report.result === 'skipped') {
+                assert.equal(report.cleanupSafety?.passed, true, 'cleanup must be confirmed before a skip is counted');
+                actual.push({ id: cell.id, status: 'skipped', skipReason: report.skipReason, assertions: {} });
+                continue;
+              }
               if (report.source === undefined && report.result === 'failed' && typeof report.refusal === 'string' && report.refusal.trim()) {
                 actual.push({ id: cell.id, status: 'failed', assertions: {} });
                 continue;
@@ -805,7 +811,7 @@ jobs:
               const finalTarget = cell.finalTargetVersion ?? cell.targetVersion;
               assert.equal(report.source, cell.sourceVersion);
               assert.equal(report.target, cell.finalTargetVersion ?? cell.targetVersion);
-              if (!paired && !cell.pinnedTrustSource) {
+              if (!paired && !cell.pinnedTrustSource && !cell.windowsRollback) {
                 assert.equal(cell.sourceVersion, cell.scenario === 'aged-state' ? '0.192.0' : plan.sourceVersion);
                 assert.equal(cell.targetVersion, plan.targetVersion);
               }
@@ -891,6 +897,7 @@ jobs:
               const assertions = {
                 ...otherHomeAssertions,
                 ...deadUpdaterEvidence?.assertions,
+                'windows-rollback': cell.windowsRollback === true && ok('update refused for the foreign drive root') && ok('previous version restored and reconciled') && ok('selected CLI is the source version') && ok('every extension is at the source version') && ok('cotal status exits zero after rollback') && ok('no paused recovery record after rollback') && ok('drive root owned by another account'),
                 'project-trust-migrated': projectTrustAssertions?.['project-trust-migrated'] === true && ok('existing project trust migrates and untrusted projects still refuse'),
                 'candidate-source-identity': pairedEvidence?.sourceIdentity === true,
                 'candidate-next-target': report.candidateNext?.targetVersion === (cell.followOnAction ? cell.targetVersion : finalTarget),
@@ -948,7 +955,7 @@ jobs:
           }
           const verdict = verifyResults(plan.cells, actual, { knownRefusals });
           writeFileSync(join(root, 'census.json'), JSON.stringify(verdict, null, 2));
-          appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n## Expected coordinate census\n\n${verdict.passed.length}/${verdict.requiredCount} genuine upgrade passes. ${verdict.knownRefusals.length} expected refusals. Summary acceptance: ${verdict.acceptance}. Full upgrade acceptance: ${verdict.upgradeAcceptance}.\n\n${verdict.knownRefusals.map(r => `${r.id}: expected refusal ${r.issue}`).join('\n')}\n${verdict.failures.join('\n')}\n`);
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n## Expected coordinate census\n\n${verdict.requiredCount} cells: ${verdict.requiredCount - verdict.skipped.length} ran, ${verdict.skipped.length} skipped.${verdict.skipped.map(x => `\nSKIPPED ${x.id}: ${x.reason}`).join('')}\n\n${verdict.passed.length}/${verdict.requiredCount} genuine upgrade passes. ${verdict.knownRefusals.length} expected refusals. Summary acceptance: ${verdict.acceptance}. Full upgrade acceptance: ${verdict.upgradeAcceptance}.\n\n${verdict.knownRefusals.map(r => `${r.id}: expected refusal ${r.issue}`).join('\n')}\n${verdict.failures.join('\n')}\n`);
           if (!verdict.acceptance) process.exitCode = 1;
           NODE
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
