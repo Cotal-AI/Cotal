@@ -9,11 +9,9 @@
  * created first-instance-only, so a name anything else already serves is refused. A peer whose
  * kernel-reported user differs is dropped before one byte of its input is decoded.
  *
- * A restarted daemon comes back by itself. The lifetime lock is kernel-held, so a predecessor
- * killed with SIGKILL has already released it, and the record it left names the socket it published
- * by `(dev, ino)`. Holding the lock, this daemon removes that exact socket and no other (a Windows
- * pipe name dies with its holder), then resumes the service connections its predecessor held (see
- * lifetime.ts, service.ts).
+ * A restarted daemon comes back by itself. The endpoint lock serializes Unix socket recovery
+ * across daemon homes. A socket owned by this uid that no process listens on can be recovered;
+ * the per-home lifetime record still identifies the daemon to clients.
  */
 import { chmodSync, closeSync, linkSync, unlinkSync, lstatSync } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -21,7 +19,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { createServer, type Server, type Socket } from "node:net";
 import { localPeerCredentials, listenPipe, windowsUserSid, type PipeListener, type PipePeer, type PipeRefused } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSocketPathFits, assertSupportedPlatform, checkDir, checkSocket, defaultPeerUid, ensureDir, ensureStateDir, type DaemonPaths, type PeerUid } from "./endpoint.js";
-import { claimSocketPath, generationOf, holdLifetime, processBirth, type DaemonPeerLifetime, type HeldLifetime } from "./lifetime.js";
+import { generationOf, holdLifetime, holdSocketEndpoint, processBirth, reclaimSocket, type DaemonPeerLifetime, type HeldLifetime } from "./lifetime.js";
 import { encode, parseRequest, type DaemonResponse, type DaemonStatus } from "./protocol.js";
 import type { LoginCoordinator } from "./login.js";
 import { createServiceConnections, type ServiceConnections } from "./service.js";
@@ -50,7 +48,7 @@ export interface ServerCounters {
   connectChecksAnswered: number;
   registersAnswered: number;
   serviceAnswered: number;
-  /** Sockets a dead predecessor left that this start recovered: 0 or 1. */
+  /** Dead sockets this start recovered on its selected endpoint: 0 or 1. */
   socketsRecovered: number;
   /** Service connections this start resumed from a recorded intent. */
   connectionsResumed: number;
@@ -131,34 +129,37 @@ export async function serveDaemon(opts: ServeOptions): Promise<RunningDaemon> {
   idpTimeoutMs();
   const uid = process.platform === "win32" ? undefined : (opts.uid ?? process.geteuid!());
   const { paths } = opts;
-  // The lifetime lock comes before any endpoint path, for both daemon forms. A second serve for the
-  // same daemon refuses here and never reaches the socket; and because publishing the socket needs
-  // this lock, holding it is what makes removing a dead predecessor's socket safe below.
+  // The home lock comes first. A second serve for the same home never reaches the endpoint.
   ensureStateDir(paths, uid);
   const lock = holdLifetime(paths.lock);
+  let releaseSocket: (() => void) | undefined;
   try {
     opts.admit?.();
-    return await serveLocked(opts, uid, lock);
+    let dirOutcome: RunningDaemon["dirOutcome"] = "none";
+    if (paths.dir !== undefined) {
+      if (paths.parent !== undefined) ensureDir(paths.parent, uid);
+      dirOutcome = ensureDir(paths.dir, uid);
+      // Worker setup can use a sibling socket. Exclude another home before initializing it.
+      releaseSocket = holdSocketEndpoint(paths.dir, uid!);
+    }
+    const socketRecovered = paths.dir === undefined ? 0 : await prepareSocket(paths, uid!, lock, opts.log);
+    return await serveLocked(opts, uid, lock, dirOutcome, socketRecovered, releaseSocket);
   } catch (e) {
     // A failed start keeps any predecessor socket evidence it has not consumed or rejected.
     // A started daemon releases the lock only in close(), clearing its own record.
-    lock.release({ preservePrevious: true });
+    try { lock.release({ preservePrevious: true }); }
+    finally { releaseSocket?.(); }
     throw e;
   }
 }
 
-async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: HeldLifetime): Promise<RunningDaemon> {
+async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: HeldLifetime, dirOutcome: RunningDaemon["dirOutcome"], socketRecovered: number, releaseSocket?: () => void): Promise<RunningDaemon> {
   let resolveStopped!: () => void;
   const stopped = new Promise<void>(resolve => { resolveStopped = resolve; });
   const log = opts.log ?? (() => {});
   const { paths } = opts;
-  let dirOutcome: RunningDaemon["dirOutcome"] = "none";
-  if (paths.dir !== undefined) {
-    if (paths.parent !== undefined) ensureDir(paths.parent, uid);
-    dirOutcome = ensureDir(paths.dir, uid);
-  }
 
-  const counters: ServerCounters = { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0, connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0 };
+  const counters: ServerCounters = { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0, connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0, socketsRecovered: socketRecovered, connectionsResumed: 0 };
   const machineHome = opts.sessionDir ?? homeCotalDir();
   const diskFull = createDiskFullState(() => notifyStatusWatchers());
   const observeDiskFull = diskFull.observe;
@@ -413,7 +414,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
     });
   } else {
     const peerUid = opts.peerUid ?? defaultPeerUid;
-    endpoint = await publishSocket(paths, uid!, lock, counters, log, (sock) => {
+    endpoint = await bindSocket(paths, uid!, lock, (sock) => {
       track(sock);
       let peer: number;
       try {
@@ -480,7 +481,8 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       // The lock is released only once this daemon's own endpoint is gone. If its socket is still
       // published (its removal threw), the lock stays held until this process exits, so no other
       // serve can start beside a live endpoint.
-      lock.release();
+      try { lock.release(); }
+      finally { releaseSocket?.(); }
       resolveStopped();
     })();
     return closed;
@@ -511,34 +513,28 @@ async function recoverPreviousRuntime(paths: DaemonPaths, uid: number, previous:
     if (paths.parent !== undefined) checkDir(parent, uid);
     checkDir(dir, uid);
     checkSocket(socket.path, uid);
-    if (await claimSocketPath(socket.path, socket) !== "recover") return;
-    const current = lstatSync(socket.path);
-    if (current.isSocket() && current.uid === uid && current.dev === socket.dev && current.ino === socket.ino) unlinkSync(socket.path);
+    const release = holdSocketEndpoint(dir, uid);
+    try { await reclaimSocket(socket.path, uid, socket); }
+    finally { release(); }
   } catch {
     // The old runtime may be gone or inaccessible. It cannot block serving in the selected runtime.
   }
 }
 
-/** Linux and macOS: publish the unix socket, and on close remove it only if it is still ours. */
-async function publishSocket(paths: DaemonPaths, uid: number, lock: HeldLifetime, counters: ServerCounters, log: (line: string) => void, accept: (sock: Socket) => void): Promise<Endpoint> {
-  const server = createServer({ allowHalfOpen: false, pauseOnConnect: true }, accept);
-  // Clear the public path. The lifetime lock is held, so nobody else can be publishing there, and
-  // the only socket this may remove is the exact inode the dead predecessor's record names, once a
-  // connect to it is refused.
-  let claim: "clear" | "recover";
-  try { claim = await claimSocketPath(paths.socket, lock.previous?.socket); }
-  catch (error) {
+async function prepareSocket(paths: DaemonPaths, uid: number, lock: HeldLifetime, log?: (line: string) => void): Promise<number> {
+  const recovered = await reclaimSocket(paths.socket, uid);
+  if (recovered) {
     lock.discardPrevious();
-    throw error;
+    log?.(`daemon: recovered the stale socket at ${paths.socket} (${recovered.ageSeconds}s old): it belonged to this user and no process was listening`);
   }
-  if (claim === "recover") unlinkSync(paths.socket);
   await recoverPreviousRuntime(paths, uid, lock.previous);
   lock.discardPrevious();
-  if (claim === "recover") {
-    counters.socketsRecovered++;
-    log(`daemon: recovered the socket its predecessor left at ${paths.socket} (its lifetime lock was already released)`);
-  }
+  return recovered ? 1 : 0;
+}
 
+/** Publish the Unix socket without replacing another name, and only remove our inode on close. */
+async function bindSocket(paths: DaemonPaths, uid: number, lock: HeldLifetime, accept: (sock: Socket) => void): Promise<Endpoint> {
+  const server = createServer({ allowHalfOpen: false, pauseOnConnect: true }, accept);
   // Bind on a private name inside the verified 0700 directory, then publish it at the fixed path
   // with link(2), which refuses to replace anything already there. Node's server.close() unlinks
   // whatever sits at the path it bound (measured on Node 24), so binding the private name means

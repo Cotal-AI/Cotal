@@ -741,7 +741,9 @@ function showRefusalDetail(error: unknown): void {
 function refusal(error: unknown, fromStatus = false): void {
   agentActionProblem = false;
   showRefusalDetail(error);
-  problem = error instanceof DaemonRefusal ? error.native ?? error.code : "RETRY";
+  problem = error instanceof DaemonRefusal
+    ? error.native === "NOT_ANSWERING" && error.detail?.startupReason === "SOCKET_IN_USE" ? "SOCKET_IN_USE" : error.native ?? error.code
+    : "RETRY";
   statusProblem = fromStatus;
   notice("", true);
   showStage(stage);

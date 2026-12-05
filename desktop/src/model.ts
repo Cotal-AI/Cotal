@@ -482,6 +482,7 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "MOVE_NOT_NEEDED": return { title: "Cotal doesn't need moving", description: "This copy isn't on a disk image or in a temporary App Translocation folder. Check again to continue.", action: "refresh", label: "Check again" };
     case "DAEMON_LOST": return repair("The background service stopped", "The background service stopped before Cotal could confirm the result. Repair checks what changed and starts the service again if needed.");
     case "NOT_ANSWERING": return repair("The background service has not started", "Cotal asked the background service on this computer to start, and it has not answered. Repair checks why and fixes what it can.");
+    case "SOCKET_IN_USE": return repair("The background service could not start", SERVICE_START_SOCKET_IN_USE);
     case "SERVICE_RECORD_UNREADABLE": return repair("The background service record couldn't be read", "Repair checks the existing service and restores its record if Cotal can verify it.");
     case "ANOTHER_INSTALLATION": return repair("Another copy of Cotal runs the background service", "Repair can move it to this app. Your spaces and sign-in stay as they are.");
     // A service started by hand or by a container has no unit Cotal can stop, so no button here can fix it.
@@ -524,12 +525,16 @@ export function forTerminal(text: string): boolean {
   return /`|\bcotal\s|systemctl|loginctl|launchctl|schtasks|https?:\/\/|(?:^|[\s(])(?:\/|~\/|[A-Za-z]:\\)\S/.test(text);
 }
 
+export const SERVICE_START_SOCKET_IN_USE = "Another program is already using the background service's place on this computer, so the service can't start.";
+
 export function requireResult(frame: Frame, power = false): Record<string, unknown> {
   if (frame.v !== 1 || frame.event !== "result" || frame.ok !== true) {
     if (power && (frame.v !== 1 || frame.event !== "result" || frame.ok !== false || !frame.error?.code)) throw new Error("The service did not return a result.");
     const message = frame.error?.message ?? frame.message ?? (power ? "" : "The daemon did not confirm this operation.");
     const remedy = frame.error?.remedy && !forTerminal(frame.error.remedy) && !/[`]|\/|\\/.test(frame.error.remedy) ? frame.error.remedy : undefined;
-    const shown = forTerminal(message) ? power ? "" : "The background service refused this request. Repair shows what it found." : message;
+    const native = frame.error?.native;
+    const socketInUse = native?.code === "SOCKET_IN_USE" || native?.code === "NOT_ANSWERING" && native.detail?.startupReason === "SOCKET_IN_USE";
+    const shown = socketInUse ? SERVICE_START_SOCKET_IN_USE : forTerminal(message) ? power ? "" : "The background service refused this request. Repair shows what it found." : message;
     throw new DaemonRefusal(frame.error?.code ?? "OPERATION_FAILED", [shown, remedy ? `Next: ${remedy}` : ""].filter(Boolean).join("\n"), frame.error?.native?.code, remedy, frame.error?.native?.detail ?? frame.error?.detail, frame.result, frame.error?.agents);
   }
   if (!frame.result || typeof frame.result !== "object" || Array.isArray(frame.result)) throw new Error("The daemon returned an unsupported result.");

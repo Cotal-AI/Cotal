@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +13,7 @@ import { daemonPaths } from "../daemon/endpoint.js";
 import { queryDaemon } from "../daemon/client.js";
 import { excludeLifetime } from "../daemon/lifetime.js";
 import { serveDaemon } from "../daemon/server.js";
-import { refusalView } from "../../desktop/src/model.js";
+import { refusalView, requireResult, SERVICE_START_SOCKET_IN_USE, type Frame as AppFrame } from "../../desktop/src/model.js";
 
 if (process.platform !== "linux") skipSuite("daemon-desktop-install: Linux recording systemd fixture only");
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
@@ -245,7 +245,102 @@ async function checkRestartLog(): Promise<void> {
   }
 }
 
+async function checkRepairReclaimsSocket(): Promise<void> {
+  const target = isolated("repair-socket");
+  const paths = daemonPaths(target.env, target.env.COTAL_HOME);
+  const installed = cliInstall(target);
+  assert.equal(installed.status, 0, installed.stderr || installed.stdout);
+  const original = spawn(process.execPath, [nativeEntry, "daemon", "serve"], { cwd: target.dir, env: target.env, stdio: "ignore" });
+  const pidFile = join(target.dir, "started-pid");
+  try {
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      const status = await queryDaemon({ paths }).catch(() => undefined);
+      if (status?.ok && status.result.pid === original.pid) break;
+      assert.ok(original.exitCode === null && Date.now() < deadline, "the initial daemon must answer");
+      await sleep(50);
+    }
+    await killAndAwaitExit(original, "SIGKILL");
+    const pin = join(target.dir, "dead-socket");
+    linkSync(paths.socket, pin);
+    writeFileSync(paths.lock, "");
+    const file = join(target.dir, "context.json");
+    const context = JSON.parse(readFileSync(file, "utf8"));
+    writeFileSync(file, JSON.stringify({ ...context, nativeEntry }));
+    const socketLock = join(paths.dir!, "daemon.sock.lock");
+    chmodSync(socketLock, 0o644);
+    const refused = await request(target, "install");
+    assert.equal(refused.error?.native?.code, "NOT_ANSWERING");
+    assert.ok(refused.error?.message?.includes(`It refused to start: ${socketLock} is not a private regular file`), JSON.stringify(refused));
+    assert.equal(lstatSync(pin).nlink, 2);
+    assert.equal(lstatSync(socketLock).mode & 0o777, 0o644);
+    chmodSync(socketLock, 0o600);
+    writeFileSync(file, JSON.stringify({ ...context, nativeEntry, startedPidFile: pidFile }));
+    const frame = await request(target, "repair-plan");
+    assert.ok(frame.ok, JSON.stringify(frame));
+    const plan = frame.result as unknown as { digest: string; steps: { step: string; outcome: string }[] };
+    assert.equal(plan.steps.find(step => step.step === "service-running")?.outcome, "fix");
+    const applied = await request(target, { op: "repair-apply", digest: plan.digest, consent: ["start-stopped"] }, 90_000);
+    assert.ok(applied.ok, JSON.stringify(applied));
+    const status = await queryDaemon({ paths });
+    assert.ok(status.ok && status.result.pid === Number(readFileSync(pidFile, "utf8")));
+    assert.equal(lstatSync(pin).nlink, 1);
+    assert.match((await request(target, "log")).result?.text ?? "", /recovered the stale socket.*\(\d+s old\): it belonged to this user and no process was listening/);
+    console.log("Repair: starts the real daemon over its unrecorded stale socket and shows why it recovered");
+  } finally {
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      assert.ok(Number.isSafeInteger(pid) && pid > 1);
+      const current = await queryDaemon({ paths }).catch(() => undefined);
+      if (current?.ok && current.result.pid === pid) process.kill(pid, "SIGTERM");
+      const deadline = Date.now() + 15_000;
+      while (current?.ok && current.result.pid === pid && existsSync(paths.socket)) {
+        assert.ok(Date.now() < deadline, "the repaired daemon must remove its socket when stopped");
+        await sleep(50);
+      }
+    }
+    await killAndAwaitExit(original, "SIGKILL");
+  }
+}
+
+async function checkRepairReportsLiveConflict(): Promise<void> {
+  const target = isolated("repair-conflict");
+  const paths = daemonPaths(target.env, target.env.COTAL_HOME);
+  mkdirSync(paths.dir!, { mode: 0o700 });
+  const listener = spawn(process.execPath, ["-e", `const s=require('node:net').createServer(); s.listen(process.argv[1],()=>{require('node:fs').chmodSync(process.argv[1],0o600); console.log('ready');});`, paths.socket], { stdio: ["ignore", "pipe", "inherit"] });
+  try {
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(paths.socket) || (lstatSync(paths.socket).mode & 0o777) !== 0o600) {
+      assert.ok(listener.exitCode === null && Date.now() < deadline, "the unrelated listener must bind");
+      await sleep(50);
+    }
+    const before = lstatSync(paths.socket);
+    const refused = await request(target, "install");
+    assert.equal(refused.error?.native?.code, "SOCKET_IN_USE");
+    assert.throws(() => requireResult(refused as AppFrame), { message: `${SERVICE_START_SOCKET_IN_USE}\nNext: choose Repair.` });
+    const timedOut: AppFrame = { ...refused as AppFrame, error: { ...refused.error!, code: "DEPENDENCY_UNAVAILABLE", native: { code: "NOT_ANSWERING", detail: { startupReason: "SOCKET_IN_USE" } } } };
+    assert.throws(() => requireResult(timedOut), { message: `${SERVICE_START_SOCKET_IN_USE}\nNext: choose Repair.` });
+    assert.equal(refusalView("SOCKET_IN_USE").label, "Repair");
+    const plan = await request(target, "repair-plan");
+    const steps = (plan.result as { steps?: { outcome: string; found: string }[] } | undefined)?.steps;
+    assert.ok(plan.ok && steps, JSON.stringify(plan));
+    assert.ok(steps.some(step => step.outcome === "cannot" && /can't verify|cannot verify/.test(step.found)), JSON.stringify(plan));
+    assert.ok(!steps.some(step => step.outcome === "fix"), JSON.stringify(plan));
+    assert.equal(lstatSync(paths.socket).ino, before.ino);
+    assert.deepEqual(operations(target.calls).filter(op => nativeChanges.has(op)), []);
+    console.log("Repair: identifies a live foreign listener without taking it over or offering another start");
+  } finally { await killAndAwaitExit(listener, "SIGTERM"); }
+}
+
+if (process.argv.includes("--repair-socket")) {
+  await checkRepairReclaimsSocket();
+  await checkRepairReportsLiveConflict();
+  rmSync(root, { recursive: true, force: true });
+  process.exit(0);
+}
 await checkRestartLog();
+await checkRepairReclaimsSocket();
+await checkRepairReportsLiveConflict();
 
 const powerRefused = isolated("power-refused");
 const stopPreview = await request(powerRefused, "stop");
