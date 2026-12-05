@@ -47,6 +47,7 @@ on:
       - 'implementations/cli/src/lib/status.ts'
       - 'packages/core/src/advisory-lock.ts'
       - 'bin/smoke/daemon-manager-exit.smoke.ts'
+      - 'bin/smoke/daemon-user-environment-size.smoke.ts'
       - 'bin/smoke/daemon-manager-progress.smoke.ts'
       - 'bin/smoke/daemon-worker-start-progress.smoke.ts'
       - 'bin/smoke/daemon-pnpm-runtime.smoke.ts'
@@ -227,6 +228,9 @@ jobs:
       - name: Verify native hosted Manager exit evidence
         if: runner.os == 'Linux'
         run: pnpm exec tsx bin/smoke/daemon-manager-exit.smoke.ts
+      - name: Verify hosted Managers start with an oversized systemd user environment
+        if: runner.os == 'Linux'
+        run: pnpm exec tsx bin/smoke/daemon-user-environment-size.smoke.ts
       - name: Verify the hosted Manager startup silence limit
         if: runner.os == 'Linux'
         run: pnpm exec tsx bin/smoke/daemon-manager-progress.smoke.ts
