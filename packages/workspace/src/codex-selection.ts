@@ -1,7 +1,9 @@
+import { spawnSync } from "node:child_process";
 import { lstatSync, readlinkSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { acquireLock, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
+import { comparePeerVersions } from "./import-diagnosis.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 
 const recordPath = () => join(homeCotalDir(), "codex-selection.json");
@@ -22,10 +24,10 @@ function standaloneFolder(env: NodeJS.ProcessEnv) {
 }
 
 /** Identify OpenAI's current standalone release through the installer-owned visible link. */
-export function codexReplacementIdentity(folder: string) {
-  if (process.platform !== "win32" || standaloneFolder(process.env)?.toLowerCase() !== folder.toLowerCase()) return;
-  const profile = process.env.USERPROFILE;
-  const codexHome = process.env.CODEX_HOME?.trim() || (profile && join(profile, ".codex"));
+export function codexReplacementIdentity(folder: string, env = process.env, platform = process.platform) {
+  if (platform !== "win32" || standaloneFolder(env)?.toLowerCase() !== folder.toLowerCase()) return;
+  const profile = env.USERPROFILE;
+  const codexHome = env.CODEX_HOME?.trim() || (profile && join(profile, ".codex"));
   if (!codexHome || !isAbsolute(codexHome)) return;
   try {
     const root = realpathSync.native(join(codexHome, "packages", "standalone"));
@@ -42,9 +44,22 @@ export function codexReplacementIdentity(folder: string) {
     if (!selection) return;
     const releasePath = relative(realpathSync.native(join(root, "releases")).toLowerCase(), selection.target);
     const [release, ...parts] = releasePath.split(sep);
-    if (!/^\d+\.\d+\.\d+[-.\w]*-(?:x86_64|aarch64)-pc-windows-msvc$/.test(release ?? "")) return;
-    if (parts.join(sep) === (normalized === bin.toLowerCase() ? join("bin", "codex.exe") : "codex.exe")) return selection;
+    const version = /^(\d+\.\d+\.\d+(?:-[0-9a-z.-]+)?)-(?:x86_64|aarch64)-pc-windows-msvc$/.exec(release ?? "")?.[1];
+    if (version && parts.join(sep) === (normalized === bin.toLowerCase() ? join("bin", "codex.exe") : "codex.exe")) return { ...selection, version };
   } catch { /* Missing or unreadable installer links cannot be resumed. */ }
+}
+
+function verifyNewCodexRelease(folder: string, executable: string, saved: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform) {
+  const { target, identity, version, verifiedAt, executable: previous } = JSON.parse(saved);
+  if (typeof target !== "string" || typeof identity !== "string" || typeof version !== "string" || typeof verifiedAt !== "string" || !Number.isFinite(Date.parse(verifiedAt))
+      || typeof previous !== "string" || previous.toLowerCase() !== executable.toLowerCase()) return;
+  const next = codexReplacementIdentity(folder, env, platform);
+  if (!next || next.target === target || comparePeerVersions(next.version, version) !== 1) return;
+  // This resolver is also used by the Manager's bounded status check.
+  const probe = spawnSync(executable, ["--version"], { env, windowsHide: true, timeout: 1_000, killSignal: "SIGKILL", maxBuffer: 8_192, encoding: "utf8" });
+  const checked = codexReplacementIdentity(folder, env, platform);
+  if (probe.status !== 0 || probe.stdout?.trim() !== `codex-cli ${next.version}` || checked?.target !== next.target || checked.identity !== next.identity) return;
+  return { ...next, executable, verifiedAt: new Date().toISOString() };
 }
 
 /** Record the same executable the Windows replacement bridge just verified. */
@@ -96,6 +111,13 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
     if (replacement === "other-folder") return;
     if (replacement) return replacement;
     if (latest !== undefined) {
+      let refreshed;
+      try { refreshed = verifyNewCodexRelease(folder, expected, latest, env, platform); }
+      catch { /* An unreadable record or executable cannot authorize a new selection. */ }
+      if (refreshed) {
+        writeSecretFileAtomic(file, `${JSON.stringify(refreshed)}\n`);
+        return { executable: expected, updated: true };
+      }
       unlinkSync(file);
       process.stderr.write("Cotal dropped its Codex selection because the verified executable is missing or changed. Using Path again.\n");
     }

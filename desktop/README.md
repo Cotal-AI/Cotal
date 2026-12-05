@@ -70,6 +70,8 @@ Before you choose **Install**, each row says where the installer comes from, suc
 
 On Windows, if OpenAI's installer reports an older standalone Codex blocking installation, the Codex row shows its folder and offers **Update Codex**. The update leaves any npm-managed copy installed. Cotal uses the verified updated executable independently of terminal Path order. If unrelated files block the update, open the folder from the row, move the files, then choose **Try again**. If Codex was already replaced, **Try again** verifies and records the new copy without restarting the installer. The row shows verification progress while Windows starts the executable, which can take up to a minute. If the folder is missing, **Check again** shows **Install** when Codex isn't found. **Check again** clears the last install or sign-in result and reads the current status.
 
+Cotal rechecks the executable when OpenAI switches the verified standalone installation to a newer release. A failed check or missing executable returns selection to the normal Windows Path lookup.
+
 ## Design
 
 The cotal.ai site design system is the visual source: cream paper, navy ink, hard offset shadows and the three-ring mark. The app uses one paper theme in either OS appearance. Bricolage Grotesque, Geist and Geist Mono are bundled as latin WOFF2 files with their SIL Open Font License texts in `dist/licenses/`. No font host is contacted. The existing same-origin CSP covers fonts through `default-src 'self'`.

@@ -403,7 +403,7 @@ async function finishCodexReplacement(app: Declared, dir: string, detail: string
     const executable = win32.join(dir, "codex.exe");
     const path = await accountPath();
     const version = await versionOf(executable, path, 60_000);
-    if (!version) throw new Error("The new Codex did not report its version");
+    if (version !== identity.version) throw new Error("The new Codex did not report the expected version");
     saveCodexSelection(dir, version, identity);
     clearCodexReplacementConsent();
     return { app: await row(app, path, version) };

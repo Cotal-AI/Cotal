@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { acquireLock } from "@cotal-ai/core";
 import { preferredWindowsCodex } from "../src/codex-selection.js";
 import { resolveOnPath } from "../src/bin-path.js";
@@ -44,6 +44,26 @@ try {
   finally { process.stderr.write = stderr; }
   assert.equal(existsSync(record), false);
   assert.match(log, /dropped its Codex selection.*missing or changed/);
+  if (process.platform !== "win32") {
+    const current = join(root, "packages", "standalone", "current");
+    const previousRelease = join(dirname(current), "releases", "0.174.0-x86_64-pc-windows-msvc");
+    const next = join(dirname(current), "releases", "0.175.0-x86_64-pc-windows-msvc");
+    mkdirSync(previousRelease, { recursive: true });
+    mkdirSync(next, { recursive: true });
+    const previousExecutable = join(previousRelease, "codex.exe");
+    writeFileSync(previousExecutable, "#!/bin/sh\necho 'codex-cli 0.174.0'\n", { mode: 0o700 });
+    writeFileSync(join(next, "codex.exe"), "#!/bin/sh\necho 'codex-cli 0.175.0'\n", { mode: 0o700 });
+    rmSync(folder);
+    symlinkSync(previousRelease, current, "junction");
+    symlinkSync(current, folder, "junction");
+    const previousStat = statSync(previousExecutable, { bigint: true });
+    writeFileSync(record, JSON.stringify({ target: realpathSync.native(previousExecutable).toLowerCase(), identity: `${previousStat.dev}:${previousStat.ino}:${previousStat.size}:${previousStat.mtimeNs}`, executable, version: "0.174.0", verifiedAt: new Date().toISOString() }), { mode: 0o600 });
+    assert.equal(preferredWindowsCodex(env, "win32"), executable);
+    rmSync(current);
+    symlinkSync(next, current, "junction");
+    assert.equal(preferredWindowsCodex({ ...env, CODEX_HOME: root }, "win32"), executable, "a newer managed release is reverified instead of dropped");
+    assert.equal(JSON.parse(readFileSync(record, "utf8")).version, "0.175.0");
+  }
   console.log("Windows Codex selection: operator override, verified executable, and invalidation passed");
 } finally {
   if (previous === undefined) delete process.env.COTAL_HOME;
