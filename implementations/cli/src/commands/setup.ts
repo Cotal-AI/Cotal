@@ -49,7 +49,7 @@ import {
   type Presentation,
   type Report,
 } from "@cotal-ai/workspace";
-import { resolvedWindowsCodex } from "@cotal-ai/workspace";
+import { preferredWindowsCodex, resolvedWindowsCodex } from "@cotal-ai/workspace";
 import { OFFICIAL_CLIENT_APPS, OFFICIAL_RUNTIMES, OFFICIAL_RUNTIME_TOOLS, extensionNames, materializeExtension, nonReleaseCoreSkew } from "../ext-loader.js";
 import { agentSkillsHome, agentSkillsSkew, canonicalSkillsDir, installAgentSkills, validateAgentSkillsManifest, type AgentSkillsResult } from "../lib/agent-skills.js";
 import { cliVersion } from "../lib/version.js";
@@ -1150,7 +1150,7 @@ export interface SetupConnectorCandidate {
  * requirements apply when no provider overrides them. Names never gate membership. */
 export async function setupConnectorCandidates(
   connectors: readonly Connector[],
-  pathProbe: (bin: string) => boolean = (bin) => !!resolveOnPath(bin),
+  pathProbe: (bin: string) => boolean = (bin) => !!resolveOnPath(bin === "codex" ? preferredWindowsCodex() ?? bin : bin),
   providerFor: (connector: Connector) => Promise<ConnectorSetupProvider | null> = connectorSetupProvider,
 ): Promise<SetupConnectorCandidate[]> {
   return Promise.all([...connectors]

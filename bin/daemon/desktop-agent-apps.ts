@@ -389,10 +389,11 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
 
 async function finishCodexReplacement(app: Declared, dir: string, detail: string) {
   try {
-    const installed = realpathSync.native(win32.join(dir, "codex.exe")).toLowerCase();
-    if (!await versionOf(win32.join(dir, "codex.exe"), await accountPath())) throw new Error("The new Codex did not report its version");
-    saveCodexSelection(dir);
+    const executable = win32.join(dir, "codex.exe");
+    const installed = realpathSync.native(executable).toLowerCase();
     let path = await accountPath();
+    if (!await versionOf(executable, path)) throw new Error("The new Codex did not report its version");
+    saveCodexSelection(dir);
     const findsUpdatedCodex = () => {
       const selected = resolveOnPath("codex", { ...process.env, PATH: path });
       return !!selected && realpathSync.native(selected).toLowerCase() === installed;
