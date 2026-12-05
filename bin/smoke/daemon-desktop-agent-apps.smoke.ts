@@ -18,7 +18,7 @@ import { daemonPaths } from "../daemon/endpoint.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
 import { withAppMutation } from "../daemon/agent-app-admission.js";
 import { daemonAppApproval } from "../daemon/desktop-agent-apps.js";
-import { codexReplacementConsole } from "../daemon/desktop-codex-replace.js";
+import { codexReplacementConsole, stopCodexConsole } from "../daemon/desktop-codex-replace.js";
 import { queryDaemon } from "../daemon/client.js";
 
 if (process.platform === "win32") skipSuite("daemon-desktop-agent-apps: the recording curl and login-shell PATH are POSIX; Windows runs the real installers in the setup proof");
@@ -378,27 +378,58 @@ try {
   for (const runtime of runtimes) rmSync(runtime, { recursive: true, force: true });
 }
 
-async function standardCells() {
+async function codexConsoleCells() {
   const replies: string[] = [], stages: string[] = [];
   const dir = "C:\\Users\\Test User\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin";
-  const replacement = codexReplacementConsole(dir, value => replies.push(value), value => stages.push(value));
-  replacement.push("Diagnostic: Replace it with the current Codex setup now? [y/N]: \r\n");
-  const uninstall = replacement.push("Uninstall the existing npm-managed Codex now? [y/N]: ");
-  check(uninstall?.question.trim() === "Uninstall the existing npm-managed Codex now? [y/N]:" && !uninstall.installed && !replies.length, "the installer stops at the unrelated uninstall prompt without replying");
-  replacement.push(`\r\n==> We found an older Codex install at ${dir}\r\n`);
+  const prompt = "Replace it with the current Codex setup now? [y/N]:";
+  const npm = "Uninstall the existing npm-managed Codex now? [y/N]:";
+  let replaced = false;
+  const consoleFor = () => codexReplacementConsole(dir, value => replies.push(value), value => stages.push(value), () => replaced);
+  const diagnostic = consoleFor().push(`Diagnostic: ${prompt} \r\n`);
+  check(diagnostic?.question === `Diagnostic: ${prompt}` && !replies.length, "a diagnostic containing the prompt is refused without replying");
+  const replacement = consoleFor();
+  const folderLine = `==> We found an older Codex install at ${dir}\r\n`;
+  replacement.push(folderLine);
   replacement.push("Replace it with the current Codex");
   check(!replacement.confirmed && !replies.length, "replacement waits for the full prompt");
   replacement.push(" setup now? \x1b[0m[y/N]: ");
-  const repeated = replacement.push("\r\nReplace it with the current Codex setup now? [y/N]: ");
-  check(repeated?.installed === false, "a repeated replacement question stops the installer");
-  const launch = replacement.push("\r\nCodex CLI 0.174.0 installed successfully.\r\nStart Codex now? [y/N]: ");
+  check(replacement.push("\x1b[?25h\x1b[0m") === undefined, "a control-only chunk before the echo does not repeat the prompt");
+  check(replacement.push(`y\r\n${npm} `)?.question === npm, "uninstall is refused if the replacement has not happened");
+  const completed = consoleFor();
+  completed.push(`${folderLine}${prompt} `);
+  replaced = true;
+  check(completed.push(`y\r\n${npm} `) === undefined, "decline npm uninstall after replacing the folder");
+  const launch = completed.push("n\r\nCodex CLI 0.174.0 installed successfully.\r\nStart Codex now? [y/N]: ");
   check(launch?.installed, "the completed installer stops at its optional launch offer");
-  assert.deepEqual(replies, ["y\r"]); checks++;
-  assert.deepEqual(stages, ["Replacing the older Codex installation…"]); checks++;
-  check(replacement.confirmed, "only the exact Codex replacement prompt is approved once");
-  const guarded = codexReplacementConsole(dir, () => assert.fail("unexpected confirmation"), () => {});
+  const repeated = consoleFor();
+  repeated.push(`${folderLine}${prompt} `);
+  check(repeated.push(`y\r\n${prompt} `)?.installed === false, "a repeated replacement question stops the installer");
+  assert.deepEqual(replies, ["y\r", "y\r", "n\r", "y\r"]); checks++;
+  assert.deepEqual(stages, Array(3).fill("Replacing the older Codex installation…")); checks++;
+  const guarded = codexReplacementConsole(dir, () => assert.fail("unexpected confirmation"), () => {}, () => false);
   check(guarded.push("Continue with another installation?")?.question === "Continue with another installation?", "an unexpected question stops without a yes/no hint");
   check(guarded.push("\r\n==> We found an older Codex install at C:\\Other\\Codex\\bin\r\nReplace it with the current Codex setup now? [y/N]: ")?.installed === false, "a replacement question for a different directory is refused");
+  const quiet = consoleFor();
+  check(quiet.push("Enter your choice") === undefined && quiet.quiet()?.question === "Enter your choice", "an unterminated line left waiting is refused without prompt punctuation");
+
+  const stopped = await stopCodexConsole("taskkill.exe", 123, Promise.resolve(1), () => assert.fail("confirmed stop timed out"), (file, args, options, done) => {
+    assert.equal(file, "taskkill.exe");
+    assert.deepEqual(args, ["/T", "/F", "/PID", "123"]);
+    assert.equal(options.timeout, 10_000);
+    done(null);
+  });
+  check(!stopped.stopUnconfirmed && stopped.code === 1, "taskkill includes descendants and waits for console exit");
+  const started = Date.now();
+  let closed = false;
+  const unconfirmed = await Promise.race([
+    stopCodexConsole("taskkill.exe", 123, new Promise(() => {}), () => { closed = true; }, (_file, _args, _options, done) => done(null)),
+    delay(12_000, undefined, { ref: false }),
+  ]);
+  check(unconfirmed?.stopUnconfirmed && closed && Date.now() - started >= 9_900, "a missing exit triggers the 10 second deadline and reports an unconfirmed stop");
+}
+
+async function standardCells() {
+  await codexConsoleCells();
   const approval = new URL("https://auth.openai.com/oauth/authorize");
   approval.search = new URLSearchParams({ client_id: "fixture", response_type: "code", redirect_uri: "http://localhost:1455/auth/callback", code_challenge_method: "S256", code_challenge: "a".repeat(43), state: "b".repeat(64) }).toString();
   check(approval.href.length > 200 && daemonAppApproval("codex", `Visit ${approval.href}`) === approval.href, "the full approved URL survives the service hop");

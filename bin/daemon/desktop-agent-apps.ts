@@ -357,6 +357,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
   const reason = process.platform === "win32" && ran.tail.length ? `: ${ran.tail.at(-1)}` : "";
   if (ran.code !== 0) {
     const code = canReplace && ran.tail.at(-1)?.startsWith(codexReplaceBlocked) ? "CODEX_REPLACE_REQUIRED" : "INSTALLER_FAILED";
+    if (code === "CODEX_REPLACE_REQUIRED") throw new CommandFailure("failed", "OPERATION_FAILED", "An older standalone Codex installation blocks setup.", { native: { code, detail: { folder: folder(installer.binDir) } } });
     throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code, detail: ran.tail.join("\n") } });
   }
   if (replace) {
@@ -395,7 +396,7 @@ async function finishCodexReplacement(app: Declared, dir: string, detail: string
   } catch (error) {
     throw codexReplacementFailure("Codex was replaced, but Cotal couldn’t verify that Windows can find it.", `${detail}\n${shownLine(String(error))}`);
   }
-  throw codexReplacementFailure("Codex was replaced, but Windows still finds a different copy first.", detail);
+  throw codexReplacementFailure("Codex was replaced. In Windows’ Path settings, move the other copy below the updated one or remove its folder from Path.", detail, "path");
 }
 
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. */

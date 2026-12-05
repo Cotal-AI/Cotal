@@ -62,6 +62,7 @@ export function nativeStub(scenario) {
       if (command === "desktop_presence") return { loginEnabled: true, relocationOffer: state.relocationOffer ?? false, pinOffer: state.pinOffer ?? false, pinMessage: state.pinMessage ?? "" };
       if (command === "set_update_notice") { state.trayUpdate = args.version; return null; }
       if (command === "set_connection_state") { state.nativeConnection = args; return null; }
+      if (command === "open_codex_recovery") { state.codexRecovery = args.target; return null; }
       if (command === "open_browser") {
         state.browserOpens = (state.browserOpens ?? 0) + 1;
         (state.openedUrls ??= []).push(args?.url);
@@ -103,6 +104,10 @@ export function nativeStub(scenario) {
       if (request.op === "update-settings") { state.update = { ...state.update, ...(request.auto !== undefined ? { automatic: request.auto } : {}), ...(request.notify !== undefined ? { notify: request.notify } : {}) }; return ok({ update: state.update }); }
       if (request.op === "agent-apps") {
         state.appsRequests = [...(state.appsRequests ?? []), request.refresh === true];
+        if (state.holdNextApps) {
+          state.holdNextApps = false;
+          await new Promise(resolve => { window.__finishApps = resolve; });
+        }
         if (state.appsHold) await new Promise(() => {});
         return ok({ apps: state.agentApps ?? defaultApps, management: state.appManagement ?? (state.installed ? "service" : "local"), ...(state.serviceOwner ? { serviceOwner: state.serviceOwner } : {}), ...(request.refresh && state.refreshService ? { serviceRefresh: state.refreshService } : {}) });
       }
@@ -116,7 +121,8 @@ export function nativeStub(scenario) {
           await new Promise(resolve => { window.__codexProgress = resolve; });
           send({ v: 1, event: "agent-app-progress", name: "codex", line: "Replacing the older Codex installation…" });
           await new Promise(resolve => { window.__codexFinish = resolve; });
-          if (state.codexReplace === "refused") return failure("CODEX_REPLACE_FAILED", "Check for unrelated files in the older Codex installation folder before updating it.", "Refusing to replace non-empty directory");
+          if (state.codexReplace === "refused") return failure("CODEX_REPLACE_FAILED", "Move any unrelated files out of the older Codex folder before updating it.", { recovery: "folder", output: "Refusing to replace non-empty directory" });
+          if (state.codexReplace === "path") return failure("CODEX_REPLACE_FAILED", "Codex was replaced. In Windows’ Path settings, move the other copy below the updated one or remove its folder from Path.", { recovery: "path" });
           const app = { ...state.agentApps.find(item => item.name === "codex"), state: "signed-out", version: "0.174.0" };
           state.agentApps = state.agentApps.map(item => item.name === "codex" ? app : item);
           return ok({ app });
@@ -502,7 +508,7 @@ const appOwnerRefusals = [
   ["no-user-services", "Cotal can't reach this Linux session's user services. Open Cotal from a desktop session, then choose Check again.", "Check again"],
 ];
 const appsScenarios = [
-  ...["done", "refused"].map(outcome => ({
+  ...["done", "refused", "path", "stale"].map(outcome => ({
     name: `agent-apps-codex-update-${outcome}`,
     state: { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: outcome },
     act: async page => {
@@ -514,24 +520,45 @@ const appsScenarios = [
       assert.deepEqual(await row.getByRole("button").allTextContents(), ["Update Codex"]);
       assert.match(await row.locator(".app-status").textContent(), /replace your older standalone Codex installation/);
       assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests), [{ op: "agent-app-install", name: "codex" }]);
+      if (outcome === "stale") {
+        await page.evaluate(() => { window.__renderState.holdNextApps = true; window.dispatchEvent(new Event("focus")); });
+        await page.waitForFunction(() => window.__finishApps);
+        const check = await page.evaluate(() => {
+          const button = document.querySelector("#apps-refresh");
+          const before = window.__renderState.appsRequests.length;
+          button.click();
+          return { before, disabled: button.disabled, text: button.textContent, update: document.querySelector('[data-app="codex"] button')?.textContent };
+        });
+        assert.deepEqual(check, { before: check.before, disabled: true, text: "Checking…", update: "Install" });
+        await page.evaluate(() => window.__finishApps());
+        await page.waitForFunction(n => window.__renderState.appsRequests.length > n && !document.querySelector("#apps-refresh").disabled, check.before);
+        assert.deepEqual(await page.evaluate(n => window.__renderState.appsRequests.slice(n), check.before), [true]);
+        assert.equal(await update.count(), 0);
+        return;
+      }
+      assert.equal(await row.locator(".app-line").textContent(), "C:\\Users\\Test\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin");
       await update.click();
       await row.getByText("Starting OpenAI’s installer…", { exact: true }).waitFor();
       assert.equal(await row.getByRole("button").count(), 0);
       await page.evaluate(() => window.__codexProgress());
       await row.getByText("Replacing the older Codex installation…", { exact: true }).waitFor();
       await page.evaluate(() => window.__codexFinish());
-      await row.getByText(outcome === "done" ? "Codex is installed" : "Check for unrelated files in the older Codex installation folder before updating it.", { exact: true }).waitFor();
+      await row.getByText({ done: "Codex is installed", refused: "Move any unrelated files out of the older Codex folder before updating it.", path: "Codex was replaced. In Windows’ Path settings, move the other copy below the updated one or remove its folder from Path." }[outcome], { exact: true }).waitFor();
       assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests), [{ op: "agent-app-install", name: "codex" }, { op: "agent-app-install", name: "codex", replace: true }]);
-      assert.deepEqual(await row.getByRole("button").allTextContents(), outcome === "done" ? ["Sign in"] : ["Try again"]);
+      assert.deepEqual(await row.getByRole("button").allTextContents(), [{ done: "Sign in", refused: "Open folder", path: "Open Path settings" }[outcome]]);
       assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:codex", "agent-app-install:codex"]);
-      if (outcome === "refused") {
-        await row.getByRole("button", { name: "Try again: Codex" }).click();
-        await update.waitFor();
-        assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests.at(-1)), { op: "agent-app-install", name: "codex" });
-        await page.locator("#apps-panel").getByRole("button", { name: "Check again" }).click();
-        await row.getByRole("button", { name: "Install: Codex", exact: true }).waitFor();
-        assert.equal(await update.count(), 0);
+      if (outcome !== "done") {
+        const target = outcome === "refused" ? "folder" : "path";
+        await row.getByRole("button").click();
+        await page.waitForFunction(target => window.__renderState.codexRecovery === target, target);
       }
+    },
+    expect: async page => {
+      if (outcome === "stale") return;
+      await page.locator("#apps-panel").getByRole("button", { name: "Check again" }).click();
+      const row = page.locator('[data-app="codex"]');
+      await row.getByText(outcome === "done" ? /Installed.*not signed in/ : /Not installed/).waitFor();
+      assert.equal(await row.locator('details').count(), 0);
     },
   })),
   { name: "agent-apps-before-setup", state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local" }, act: async page => {

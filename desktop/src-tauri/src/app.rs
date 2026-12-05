@@ -296,6 +296,33 @@ fn open_browser(app: AppHandle, url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_codex_recovery(_app: AppHandle, target: String) -> Result<(), String> {
+    #[cfg(windows)]
+    match target.as_str() {
+        "folder" => {
+            let folder = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or("The Codex folder could not be found.")?
+                .join(r"Programs\OpenAI\Codex\bin");
+            if !folder.is_dir() { return Err("The Codex folder could not be found.".into()); }
+            return _app.opener().open_path(folder.to_string_lossy().as_ref(), None::<&str>)
+                .map_err(|_| "The Codex folder could not be opened.".into());
+        }
+        "path" => {
+            let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or("Windows Path settings could not be found.")?.join("System32");
+            return std::process::Command::new(system.join("rundll32.exe"))
+                .arg(format!("{},EditEnvironmentVariables", system.join("sysdm.cpl").display()))
+                .spawn().map(|_| ()).map_err(|_| "Windows Path settings could not be opened.".into());
+        }
+        _ => {}
+    }
+    let _ = target;
+    Err("This Codex recovery action is unavailable.".into())
+}
+
+#[tauri::command]
 fn set_update_notice(app: AppHandle, version: Option<String>) -> Result<(), String> {
     if let Some(value) = &version { if value.len() > 64 || !value.bytes().all(|c| c.is_ascii_digit() || c == b'.') { return Err("Invalid update version.".into()); } }
     let item = &app.state::<TrayUpdate>().0;
@@ -409,6 +436,7 @@ pub fn run() {
             daemon_request,
             app_platform,
             open_browser,
+            open_codex_recovery,
             set_connection_state,
             first_paint,
             crate::native_presence::desktop_presence,
