@@ -1,0 +1,48 @@
+name: Verify Linux update limit (temporary, not for merge)
+on:
+  push:
+    branches: [verify/linux-update-limit]
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: '1'
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+        attempt: [1, 2, 3]
+        exclude:
+          - os: ubuntu-22.04
+            attempt: 2
+          - os: ubuntu-22.04
+            attempt: 3
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Record the systemd version and cgroup layout
+        run: |
+          systemctl --version | head -1
+          stat -fc %T /sys/fs/cgroup
+      - name: Prepare the disposable Linux user manager
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemctl --user show-environment > /dev/null
+          printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+      - name: Live Linux automatic-update time limit
+        timeout-minutes: 25
+        run: TMPDIR="$RUNNER_TEMP" pnpm smoke:auto-update-linux-timeout --real-systemd
