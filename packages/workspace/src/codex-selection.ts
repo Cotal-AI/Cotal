@@ -14,7 +14,9 @@ function readSelection(file: string): string | undefined {
   const pause = new Int32Array(new SharedArrayBuffer(4));
   for (;;) {
     try { return read(file); }
-    catch {
+    catch (error) {
+      const fault = (error as Error).cause ?? error;
+      if (!["EBUSY", "EPERM", "EACCES", "EAGAIN"].includes((fault as NodeJS.ErrnoException).code ?? "")) return;
       const remaining = deadline - performance.now();
       if (remaining <= 0) return;
       Atomics.wait(pause, 0, 0, Math.min(20, remaining));
@@ -28,10 +30,16 @@ export function readCodexReplacementJournal(folder: string): string | undefined 
   try {
     const text = read(replacementJournal());
     if (text === undefined) return;
-    const entry = JSON.parse(text);
+    let entry;
+    try { entry = JSON.parse(text); } catch { /* Invalid JSON is discarded below. */ }
     if (typeof entry?.folder !== "string" || typeof entry.time !== "string" || !Number.isFinite(Date.parse(entry.time))
         || typeof entry.runId !== "string" || !/^[0-9a-f-]{36}$/.test(entry.runId)
-        || typeof entry.root !== "string" || !isAbsolute(entry.root)) throw new Error("Invalid journal");
+        || typeof entry.root !== "string" || !isAbsolute(entry.root)) {
+      const lock = acquireLock(selectionLock(), { waitMs: 0 });
+      try { if (read(replacementJournal()) === text) unlinkSync(replacementJournal()); }
+      finally { lock.release(); }
+      return;
+    }
     if (entry.folder.toLowerCase() !== folder.toLowerCase()) return;
     const journaledAt = Date.parse(entry.time);
     const deadline = journaledAt + replacementWindowMs;
@@ -45,7 +53,7 @@ export function readCodexReplacementJournal(folder: string): string | undefined 
   }
 }
 
-export function writeCodexReplacementJournal(folder: string, runId: string, env: NodeJS.ProcessEnv): void {
+export function writeCodexReplacementJournal(folder: string, runId: string, env: NodeJS.ProcessEnv): string {
   const root = resolvedCodexInstallRoot(env);
   if (!root) throw new Error("The standalone Codex install root could not be resolved");
   const file = replacementJournal();
@@ -53,6 +61,7 @@ export function writeCodexReplacementJournal(folder: string, runId: string, env:
   const lock = acquireLock(selectionLock(), { label: "Codex selection", waitMs: 2000 });
   try { writeSecretFileAtomic(file, `${JSON.stringify({ folder, root, time: new Date().toISOString(), runId })}\n`); }
   finally { lock.release(); }
+  return root;
 }
 
 export function discardCodexReplacementJournal(runId: string): void {

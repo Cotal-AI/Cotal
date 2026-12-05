@@ -60,8 +60,18 @@ try {
     journalAt(created - 1_000);
     const approvedRoot = readCodexReplacementJournal(folder);
     pathEqual(approvedRoot, managedRoot, "a junction created during the consented run can resume");
-    assert.equal(codexReplacementIdentity(folder, approvedRoot!, { ...env, CODEX_HOME: terminal }, "win32")?.version, "0.174.0");
+    const codexHome = process.env.CODEX_HOME;
+    try {
+      process.env.CODEX_HOME = terminal;
+      assert.equal(codexReplacementIdentity(folder, approvedRoot!, { ...process.env, LOCALAPPDATA: root }, "win32")?.version, "0.174.0");
+    } finally {
+      if (codexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = codexHome;
+    }
     rmSync(journal);
+    writeSecretFileAtomic(journal, "invalid JSON");
+    assert.equal(readCodexReplacementJournal(folder), undefined);
+    assert.equal(existsSync(journal), false, "invalid journal is deleted");
     rmSync(folder);
     mkdirSync(folder);
     journalAt(Date.now() - 31_000);
@@ -70,7 +80,10 @@ try {
     rmdirSync(folder);
     symlinkSync(current, folder, "junction");
     const previousStat = statSync(previousExecutable, { bigint: true });
-    writeFileSync(record, JSON.stringify({ root: realpathSync.native(dirname(current)), target: realpathSync.native(previousExecutable).toLowerCase(), identity: `${previousStat.dev}:${previousStat.ino}:${previousStat.size}:${previousStat.mtimeNs}`, executable, version: "0.174.0", verifiedAt: new Date().toISOString() }), { mode: 0o600 });
+    const saved = { target: realpathSync.native(previousExecutable).toLowerCase(), identity: `${previousStat.dev}:${previousStat.ino}:${previousStat.size}:${previousStat.mtimeNs}`, executable, version: "0.174.0", verifiedAt: new Date().toISOString() };
+    writeFileSync(record, JSON.stringify(saved), { mode: 0o600 });
+    assert.equal(preferredWindowsCodex(env, "win32"), undefined, "a saved record without a managed root is ignored");
+    writeFileSync(record, JSON.stringify({ ...saved, root: managedRoot }), { mode: 0o600 });
     const open = fs.openSync;
     let attempts = 0;
     fs.openSync = (...args) => {
@@ -81,6 +94,19 @@ try {
     try {
       pathEqual(preferredWindowsCodex(env, "win32"), executable, "a transient record read error is retried");
       assert.equal(attempts, 2);
+    } finally { fs.openSync = open; syncBuiltinESMExports(); }
+    attempts = 0;
+    fs.openSync = (...args) => {
+      if (args[0] === record) {
+        attempts++;
+        throw Object.assign(new Error("fixture is a directory"), { code: "EISDIR" });
+      }
+      return open(...args);
+    };
+    syncBuiltinESMExports();
+    try {
+      assert.equal(preferredWindowsCodex(env, "win32"), undefined);
+      assert.equal(attempts, 1, "a permanent record error is not retried");
     } finally { fs.openSync = open; syncBuiltinESMExports(); }
     const validLock = acquireLock(`${record}.lock`);
     try { pathEqual(preferredWindowsCodex(env, "win32"), executable, "a valid record needs no lock"); }

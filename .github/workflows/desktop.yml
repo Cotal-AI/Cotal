@@ -62,6 +62,8 @@ on:
       - 'packages/core/src/connector-setup.ts'
       - 'packages/workspace/src/bin-path.ts'
       - 'packages/workspace/src/local-record-source.ts'
+      - 'packages/workspace/src/win32-process.ts'
+      - 'packages/smoke-kit/**'
       - 'packages/workspace/smoke/codex-selection.smoke.ts'
       - '.github/workflows/desktop.yml'
 permissions:
