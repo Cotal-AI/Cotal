@@ -42,7 +42,8 @@ async function workerLaunchReason(error: { stdout?: string; stderr?: string; cod
         return "systemd refused manual start of the worker unit (it may be requested by dependency only)";
       const unitError = /^Failed to start transient service unit: Unit [A-Za-z0-9_.@-]+\.service (already exists|not found|is masked)\.$/.exec(line);
       if (unitError) return `systemd could not start the worker: a unit ${unitError[1]}`;
-      const reason = /^(Failed to start transient service unit|Failed to connect to (?:bus|(?:the )?(?:system|user) (?:bus|manager))|Failed to find executable .+): (Access denied|Permission denied|Connection refused|No medium found|No such file or directory|Invalid argument|Cannot allocate memory|No space left on device|Operation not permitted)\.?$/.exec(line);
+      if (/^Failed to start transient service unit: (?:Invalid service type|Invalid service type: exec|Unknown service type exec)\.?$/.test(line)) return "systemd does not support the requested worker service type";
+      const reason = /^(Failed to start transient service unit|Failed to connect to (?:bus|(?:the )?(?:system|user) (?:bus|manager))|Failed to find executable .+): (Access denied|Permission denied|Connection refused|No medium found|No such file or directory|Invalid argument|Invalid environment block|Cannot allocate memory|No space left on device|Operation not permitted)\.?$/.exec(line);
       if (reason) return `${reason[1]!.startsWith("Failed to find executable ") ? "Failed to find the worker executable" : reason[1]}: ${reason[2]}`;
     }
   }
@@ -104,7 +105,9 @@ async function launchUserUnit(folder: string, unit: string, { node, args, root, 
     for (const previous of systemdEnvironmentUnits(folder)) {
       if (previous !== unit) await retireInactiveEnvironment(folder, previous).catch(() => {});
     }
-    const environment = systemdEnvironmentProperties(folder, unit, Object.fromEntries(entries));
+    let environment: string[];
+    try { environment = systemdEnvironmentProperties(folder, unit, Object.fromEntries(entries)); }
+    catch (error) { if (message === workerLaunch) throw new WorkerLaunchFailure("could not prepare the private systemd environment file"); throw error; }
     await native("systemd-run", ["--quiet", "--collect", "--service-type=exec", `--unit=${unit}`, `--working-directory=${root}`,
       ...[...properties, ...environment].map(property => `--property=${property}`),
       "--", ...[node, ...args].map(value => value.replaceAll("$", "$$$$"))], message === workerLaunch ? { ...childEnv, SYSTEMD_COLORS: "0", SYSTEMD_URLIFY: "0" } : childEnv,
