@@ -1,11 +1,12 @@
 import { once } from "node:events";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createServer } from "node:http";
 import strictAssert from "node:assert/strict";
 import { isReachable } from "@cotal-ai/core";
 import { awaitBrokerReady, countedAssert, emitSentinel, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { ConnectRefusal, identityRecord, processGroupMembers } from "@cotal-ai/workspace";
 import { readUpdateManagerContinuity, reportRunningManagers } from "../src/commands/update.js";
+import { SEED_BUILTINS } from "../src/seed/paths.js";
 
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
@@ -271,7 +272,9 @@ async function checkRenamedManagerInstall(): Promise<void> {
   for (const path of ["home", "updater", "state", "config", "runtime", "tmp", "project"]) mkdirSync(join(root, path), { mode: 0o700 });
   Object.assign(env, { HOME: join(root, "home"), COTAL_HOME: join(root, "state"), XDG_CONFIG_HOME: join(root, "config"), XDG_RUNTIME_DIR: join(root, "runtime"), TMPDIR: join(root, "tmp"), DO_NOT_TRACK: "1", COTAL_SKIP_CONNECTOR_SEED: "1" });
   const priorHome = process.env.COTAL_HOME;
+  const priorConfig = process.env.XDG_CONFIG_HOME;
   process.env.COTAL_HOME = join(root, "updater");
+  process.env.XDG_CONFIG_HOME = env.XDG_CONFIG_HOME;
   try {
     const own = stage("own"), foreign = stage("foreign"), generated = stage("bind-source/generated"), nodeOptions = stage("node-options");
     const generationId = "0123456789abcdef0123456789abcdef";
@@ -311,7 +314,10 @@ async function checkRenamedManagerInstall(): Promise<void> {
         bindAliasCount.skipped++;
         console.log(`update custody: bind alias cell skipped because rootless user and mount namespaces are unavailable (${probe.error?.message ?? (probe.stderr.trim() || probe.status)})`);
       }
+      const deletedAlias = join(root, "foreign-alias.js");
+      symlinkSync(foreign.entry, deletedAlias);
       for (const [entry, mapping, mode] of [
+        [deletedAlias, foreign.mapping, "foreign-alias"],
         [generated.entry, generatedMapping, "generation"], [aliasEntry, own.mapping, "alias"],
         [siblingEntry, own.mapping, "sibling"], [nodeOptions.entry, nodeOptions.mapping, "node-options"], [foreign.entry, foreign.mapping, "plain"],
       ] as const) {
@@ -338,7 +344,10 @@ async function checkRenamedManagerInstall(): Promise<void> {
             return stable;
           };
           assert.ok(await settled(), `real Manager mapped its own PTY dependency: ${output}`);
-          if (mode === "plain" || mode === "generation") {
+          if (mode === "foreign-alias") {
+            rmSync(deletedAlias);
+            checkUnrelatedManagerUpdate(own.entry, join(root, "isolated-update"), env, space, child.pid!);
+          } else if (mode === "plain" || mode === "generation") {
             if (mode === "generation") {
               assert.deepEqual(localUpdateManagers({ space }, own.entry), [], "a self-updated foreign Manager does not block while its launch entry resolves");
               assert.equal(supervisorMayServe(space, generated.entry), true, "the logical entry establishes custody before the move");
@@ -413,8 +422,47 @@ async function checkRenamedManagerInstall(): Promise<void> {
   } finally {
     if (priorHome === undefined) delete process.env.COTAL_HOME;
     else process.env.COTAL_HOME = priorHome;
+    if (priorConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = priorConfig;
     rmSync(root, { recursive: true, force: true });
   }
+}
+
+function checkUnrelatedManagerUpdate(entry: string, root: string, env: NodeJS.ProcessEnv, space: string, pid: number): void {
+  const version = JSON.parse(readFileSync(join(entry, "../../package.json"), "utf8")).version as string;
+  const seed = join(root, "config/cotal/seed");
+  mkdirSync(seed, { recursive: true, mode: 0o700 });
+  for (const dir of [".cotal", "state", "runtime", "tools"]) mkdirSync(join(root, dir), { mode: 0o700 });
+  // Model an install whose operator removed the built-ins. Only version discovery needs npm.
+  for (const file of ["authority.json", "authority.bak.json"])
+    writeFileSync(join(seed, file), JSON.stringify({ everSeeded: SEED_BUILTINS }), { mode: 0o600 });
+  writeFileSync(join(seed, "witness.json"), JSON.stringify({ initialized: true, firstGeneration: version }), { mode: 0o600 });
+  writeFileSync(join(seed, "stamp.json"), JSON.stringify({ generation: version }), { mode: 0o600 });
+  writeFileSync(join(root, "tools/npm"), `#!/bin/sh
+case "$1 $2" in
+  'view cotal-ai@latest') printf '"%s"\n' '${version}' ;;
+  '--version ') printf '11.0.0\n' ;;
+  *) exit 97 ;;
+esac
+`, { mode: 0o700 });
+  const pin = identityRecord(pid);
+  assert.ok("token" in pin);
+  const updater = { ...env, HOME: root, COTAL_HOME: join(root, "state"), XDG_CONFIG_HOME: join(root, "config"),
+    XDG_RUNTIME_DIR: join(root, "runtime"), PATH: `${join(root, "tools")}:${env.PATH}` };
+  const update = (extra: NodeJS.ProcessEnv = {}) => spawnSync(process.execPath, [entry, "update"], {
+    cwd: root, encoding: "utf8", timeout: 30_000, env: { ...updater, ...extra },
+  });
+  const result = update();
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+  assert.match(result.stdout, /connector integrations refreshed/);
+  const shared = update({ COTAL_HOME: env.COTAL_HOME });
+  assert.ifError(shared.error);
+  assert.equal(shared.status, 1, `${shared.stdout}${shared.stderr}`);
+  assert.ok(shared.stderr.includes(`Manager pid ${pid}`) && shared.stderr.includes(`kill -TERM ${pid}`), shared.stderr);
+  assert.ok(readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").includes(space));
+  assert.deepEqual(identityRecord(pid), pin, "the unrelated Manager keeps running");
+  console.log("update custody: unrelated Manager with a deleted launch alias stays live");
 }
 
 async function checkBindMountedManager({ source, target, env, project, space, server, prefix, manifestEntry, currentEntry, mapping }: {
