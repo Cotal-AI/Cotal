@@ -1,5 +1,16 @@
 # @cotal-ai/cli
 
+## 0.197.1
+
+### Patch Changes
+
+- 31d0d96: Linux automatic updates report a timeout after 30 minutes without interrupting the running service. The next scheduled attempt can recover once systemd confirms that the updater and its descendants have stopped.
+- Updated dependencies [31d0d96]
+  - @cotal-ai/workspace@0.197.1
+  - @cotal-ai/core@0.197.1
+  - @cotal-ai/owner-session@0.197.1
+  - @cotal-ai/seat@0.197.1
+
 ## 0.197.0
 
 ### Patch Changes

@@ -1,5 +1,11 @@
 # @cotal-ai/pi
 
+## 0.197.1
+
+### Patch Changes
+
+- 385e036: Declare Pi’s model library as an optional peer so live model choices use the library provided by the Pi installation.
+
 ## 0.197.0
 
 No changes in this release.

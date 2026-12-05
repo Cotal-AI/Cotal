@@ -1,5 +1,12 @@
 # @cotal-ai/connector-claude-code
 
+## 0.197.1
+
+### Patch Changes
+
+- 1783120: A Claude Code conversation stays reachable under any app that stops idle sessions, not only T3 Code. The plugin asked for its keep-alive hold only when Claude Code reported an `sdk-*` or `t3-code` entrypoint, so a conversation that Orca ran lost its Cotal connection about 30 minutes after its last turn and was never told when the person approved its request. The plugin now asks for the hold in every session that Claude Code's own terminal did not start: one with the Agent SDK's version in its environment, or with any entrypoint other than `cli`. It also asks while a request waits for the person's approval, and the Stop hook insists on a hold for a pending request as it does for a connection. A hold costs one short turn about every two hours while the conversation is otherwise idle; sessions in Claude Code's own editor extensions now get one too.
+- 199e75d: A structured Claude Code seat offers Rename on its own session in Sessions. The connector sends Claude Code's `rename_session` for that session id, which Claude Code refuses once the seat has moved to another session, and reports the rename applied when the session's transcript shows the new name. Sessions still lists Claude sessions without their native titles.
+
 ## 0.197.0
 
 No changes in this release.

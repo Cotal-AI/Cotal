@@ -1,5 +1,24 @@
 # cotal-ai
 
+## 0.197.1
+
+### Patch Changes
+
+- 31d0d96: Linux automatic updates report a timeout after 30 minutes without interrupting the running service. The next scheduled attempt can recover once systemd confirms that the updater and its descendants have stopped.
+- bc94a06: Linux self-updates honor explicit consent to stop hosted agents when the background service is waiting to activate. Older updaters that cannot pass consent tell you to retry with the installed CLI.
+- Updated dependencies [31d0d96]
+  - @cotal-ai/cli@0.197.1
+  - @cotal-ai/workspace@0.197.1
+  - @cotal-ai/manager@0.197.1
+  - @cotal-ai/auth@0.197.1
+  - @cotal-ai/delivery@0.197.1
+  - @cotal-ai/runtime@0.197.1
+  - @cotal-ai/connector-core@0.197.1
+  - @cotal-ai/registry@0.197.1
+  - @cotal-ai/core@0.197.1
+  - @cotal-ai/owner-session@0.197.1
+  - @cotal-ai/seat@0.197.1
+
 ## 0.197.0
 
 ### Minor Changes

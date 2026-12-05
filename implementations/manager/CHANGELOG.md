@@ -1,5 +1,14 @@
 # @cotal-ai/manager
 
+## 0.197.1
+
+### Patch Changes
+
+- Updated dependencies [31d0d96]
+  - @cotal-ai/workspace@0.197.1
+  - @cotal-ai/core@0.197.1
+  - @cotal-ai/seat@0.197.1
+
 ## 0.197.0
 
 ### Minor Changes
