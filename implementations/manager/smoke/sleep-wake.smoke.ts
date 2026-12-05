@@ -1012,10 +1012,9 @@ async function checkRefusedFreshWakeRetry(manager: Manager, peer: CotalEndpoint,
     const sessionGone = findPiSessionFile(home, sessionId) === undefined;
     check("Cell 29e: a refused fresh retry reports both failures and leaves the seat asleep",
       !reply.ok && reply.code === "OPERATION_FAILED" && reply.outcome === undefined &&
-      reply.error?.includes("fresh conversation") &&
-      reply.error.includes("startup confirmation prompt is empty after ANSI and whitespace normalization") &&
-      reply.error.includes("its process has exited") && reply.error.includes("stays asleep") &&
-      !reply.error.includes("wake did not start") && !reply.error.includes("can be woken again") &&
+      reply.error === `${name} exited on launch; its process has exited; ` +
+        "a fresh conversation was then tried and did not start: " +
+        "startup confirmation prompt is empty after ANSI and whitespace normalization; it stays asleep" &&
       firstSession === sessionId && sessionGone && retrySession !== undefined && retrySession !== sessionId &&
       attempts === 2 && children === 1 && result.state === "asleep" && recordedState === "asleep" && firstPersonaGoneAtRetry,
       { ...result, recordedState, sessionId, firstSession, retrySession, sessionGone, firstPersonaGoneAtRetry });
