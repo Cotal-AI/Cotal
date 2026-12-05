@@ -80,6 +80,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   render:
+    if: '!inputs.updater_windows_install_again'
     runs-on: ubuntu-24.04
     # The render suite takes 10 to 25 minutes on a hosted runner, depending on the runner, and grows with
     # every case. At 25 the job was cancelled with every case so far passing.
@@ -112,6 +113,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   native-build:
+    if: '!inputs.updater_windows_install_again'
     strategy:
       fail-fast: false
       matrix:
