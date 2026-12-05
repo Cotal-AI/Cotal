@@ -17,7 +17,7 @@ on:
         type: string
         default: ''
       recoverAfterSetup:
-        description: slow-sign-in only. true makes the fixture answer fast again once setup has ended and checks the Manager comes up by itself. expired makes it answer an expired credential and checks setup stops with its reason and nothing keeps retrying
+        description: slow-sign-in only. true makes the fixture answer fast again once setup has ended and checks the Manager comes up by itself. expired makes it answer an expired credential and checks setup stops with its reason and nothing keeps retrying. held keeps the provider down for 150 seconds after setup ends, checks the Manager row says so on every restart, then lets the provider answer
         type: string
         default: 'false'
       signInDelaySeconds:
