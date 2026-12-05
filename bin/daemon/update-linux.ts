@@ -145,8 +145,13 @@ function settleLinuxUpdate(): "absent" | "pending" | "settled" {
   let trustedResult = false;
   if (state) {
     try { trustedResult = matchesReceipt(r, state); }
-    catch { throw custodyFailure(r, `${stateName}; runtime properties could not be verified`, identifiesUnit(r, state)); }
-    if (!trustedResult && !stoppedChangedUnit(r, state, terminal)) throw custodyFailure(r, `${stateName}; properties differ from the receipt`, identifiesUnit(r, state));
+    catch { /* An unreadable runtime limit cannot authenticate the native outcome. */ }
+    if (!trustedResult) {
+      let stopped = false;
+      try { stopped = stoppedChangedUnit(r, state, terminal); }
+      catch { /* Missing cgroup evidence cannot prove the altered unit stopped. */ }
+      if (!stopped) throw custodyFailure(r, `${stateName}; properties differ from the receipt`, identifiesUnit(r, state));
+    }
   }
   if (!terminal && state?.get("Result") !== "timeout" && (r.deadline === undefined || Date.now() <= r.deadline)) return "pending";
   const attempt = JSON.parse(readFileSync(attemptPath(), "utf8")) as Attempt;
