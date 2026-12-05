@@ -118,6 +118,26 @@ function Wait-MainScreen($root) {
     }
     Start-Sleep -Milliseconds 250
   }
+  try {
+    $nodes = @(Get-Descendants $root | ForEach-Object {
+      @{ id = [string]$_.Current.AutomationId; name = [string]$_.Current.Name; type = [string]$_.Current.ControlType.ProgrammaticName; offscreen = [bool]$_.Current.IsOffscreen }
+    })
+    $out = Join-Path $env:RUNNER_TEMP 'win-updater-result'
+    $null = New-Item -ItemType Directory -Force -Path $out
+    $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')
+    $nodes | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $out "main-screen-timeout-$stamp.json") -Encoding UTF8
+    [Console]::Error.WriteLine("Main screen accessibility tree: " + ($nodes | ConvertTo-Json -Depth 5 -Compress))
+    Add-Type -AssemblyName System.Drawing
+    $rect = $root.Current.BoundingRectangle
+    if ($rect.Width -gt 0 -and $rect.Height -gt 0) {
+      $bitmap = New-Object Drawing.Bitmap ([int]$rect.Width), ([int]$rect.Height)
+      $graphics = [Drawing.Graphics]::FromImage($bitmap)
+      try {
+        $graphics.CopyFromScreen([int]$rect.Left, [int]$rect.Top, 0, 0, $bitmap.Size)
+        $bitmap.Save((Join-Path $out "main-screen-timeout-$stamp.png"), [Drawing.Imaging.ImageFormat]::Png)
+      } finally { $graphics.Dispose(); $bitmap.Dispose() }
+    }
+  } catch { [Console]::Error.WriteLine("Main screen diagnostic error: $_") }
   if ($loadingTitle.Count -gt 0) {
     $loadingText = Read-ElementText $loadingTitle[0]
     throw "App remained on loading screen '$loadingText' (loading-title) after ${boundMs}ms (open-settings count=$($openSettings.Count))."
