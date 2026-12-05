@@ -98,3 +98,23 @@ export async function readArtifactStoreBinding(store: SecretStore, space: string
     throw new Error(`delivery: the artifact store binding for space "${space}" is not a store name; nothing was started`);
   return raw;
 }
+
+/** The material kinds a store that takes bytes directly may read, beside `store-binding` (draft names). */
+export const DIRECT_STORE_MATERIAL_KINDS: readonly string[] = Object.freeze(["s3-config.json", "s3-credentials.json"]);
+
+/** A read-only reader of a direct store's material for one space: it reads only the kinds above, under
+ *  this space's artifacts endpoint, and never hands out the secret store itself. */
+export function directMaterialReader(store: SecretStore, space: string): (kind: string) => Promise<string | undefined> {
+  return async (kind) => {
+    if (!DIRECT_STORE_MATERIAL_KINDS.includes(kind)) throw new Error(`artifacts: "${kind}" is not a direct store's material`);
+    return store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, kind));
+  };
+}
+
+/** Write a space's direct store material: the two entries the `s3` store reads, and the binding that
+ *  selects it. The values are not checked here; the store checks them when it proves. */
+export async function writeArtifactStoreS3Material(store: SecretStore, space: string, material: { config: unknown; credentials: unknown }): Promise<void> {
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, "s3-config.json"), JSON.stringify(material.config));
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, "s3-credentials.json"), JSON.stringify(material.credentials));
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_BINDING_KIND), "s3");
+}
