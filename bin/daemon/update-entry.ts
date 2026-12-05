@@ -261,6 +261,16 @@ function hostedUpdateStatus(reply: { ok: boolean; error?: string; data?: unknown
   return reply.data as { agentCount?: number; custody?: string; version?: unknown };
 }
 
+function reportReplacementManagers(status: DaemonStatus | undefined, previous: ReadonlyMap<string, string>): void {
+  for (const manager of status?.managers ?? []) {
+    const predecessor = previous.get(manager.space);
+    if (!predecessor || manager.state !== "answering" || !manager.instanceId || predecessor === manager.instanceId) continue;
+    const agents = status?.agents?.find(row => row.space === manager.space);
+    const count = agents?.state === "read" ? agents.agents.length : "unknown";
+    console.log(`hosted Manager ${manager.space}: instance ${manager.instanceId} answered; ${count} seat(s)`);
+  }
+}
+
 async function reportWindowsIndependentHost(flags: Record<string, unknown>, spaces: readonly string[], reconcileChild: boolean, readOther: (flags: Record<string, unknown>) => Promise<"none" | "legacy">): Promise<"none" | "legacy"> {
   if (reconcileChild) { const release = claimUpdateClosureAccess(); release(); }
   else retainConnectorConfig();
@@ -427,6 +437,7 @@ const composed: Command = { ...command, async run(args) {
   const finishRollback = args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT;
   if (finishRollback) finishNativeStartupRollback();
   let hostedSpaces: string[] = [];
+  const reportedPredecessors = new Map<string, string>();
   let daemonObserved = false;
   let preparedRestart = false;
   let packageCheck: "current" | "offline" | undefined;
@@ -910,6 +921,7 @@ const composed: Command = { ...command, async run(args) {
         } });
       }
       console.log(`hosted Manager ${manager.space}: instance ${manager.instanceId} answered; ${status.agentCount ?? "unknown"} seat(s)`);
+      if (standaloneReconcile && daemon.version !== updateRuntime.version() && manager.instanceId) reportedPredecessors.set(manager.space, manager.instanceId);
     }
     // A daemon child is only one form of local custody. Read service and foreground Managers
     // from this install too, including another instance serving the same space.
@@ -1008,7 +1020,8 @@ const composed: Command = { ...command, async run(args) {
     if (!await restartHostedGeneration(paths, expectedVersion, hosted)) return;
   }
   const parentConfirmsBroker = runtime.generationWaited === true || currentParentWaits(process.env, process.ppid, readUpdateRecovery() !== undefined);
-  await waitForHostedGeneration(paths, expectedVersion, hostedSpaces, standaloneReconcile && !runtime.generationWaited, parentConfirmsBroker);
+  const settled = await waitForHostedGeneration(paths, expectedVersion, hostedSpaces, standaloneReconcile && !runtime.generationWaited, parentConfirmsBroker);
+  reportReplacementManagers(settled, reportedPredecessors);
   } finally {
     releaseCurrentReconciliation?.();
     closeWindowsGeneration();
