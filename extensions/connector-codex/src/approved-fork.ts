@@ -4,28 +4,26 @@ import { LOCAL_FORK_SNAPSHOT_MAX_BYTES as MAX_BYTES, type LaunchOpts } from "@co
 import { askAppServer } from "./app-server-once.js";
 import { findRollout } from "./agui-rollout.js";
 import { FORK_FILE_ENV, FORK_FILE_NAME, FORK_REVISION_ENV, parseForkBundle, type ForkBundle } from "./fork-bundle.js";
-import { approvedCodexSavedSession } from "./saved-sessions.js";
 
 const INVALID = "codex connector: approved fork source does not match this launch";
 /** The Manager's store name for a live seat's source, and the store a saved listing names. */
 const LIVE_STORE = /^live:[\x21-\x7e]{1,200}$/;
 const SAVED_STORE = /^[a-f0-9]{64}$/;
 
-/** A raw native ID never authorizes a fork. Only a Manager approval stages one: a live seat's, which
- *  carries the snapshot it captured, or a saved conversation's, whose snapshot is read again from
- *  the operator's Codex home at the store and revision it was listed at (saved-sessions.ts). Returns
- *  the bytes to hand the host, or nothing for a launch that forks nothing. */
+/** A raw native ID never authorizes a fork. Only a Manager approval stages one, with the snapshot it
+ *  carries: a live seat's capture, or a saved conversation's, read when its handle was redeemed
+ *  (saved-sessions.ts). Returns the bytes to hand the host, or nothing for a launch that forks
+ *  nothing. */
 export function approvedCodexForkLaunch(opts: LaunchOpts): { text: string; revision: string } | undefined {
   const source = opts.resumeSource;
   if (opts.resume === undefined && source?.snapshot === undefined) return undefined;
   if (process.platform !== "linux" || !opts.resumeFromHandle || (!opts.validateOnly && !opts.lifecycleUid) || !opts.workspaceRoot ||
     opts.continueSession !== undefined || opts.reopenSession !== undefined || !opts.resume ||
-    !opts.cwd || !isAbsolute(opts.cwd) || source?.cwd !== opts.cwd ||
-    !(source.snapshot instanceof Uint8Array ? LIVE_STORE : SAVED_STORE).test(source.store)) throw new Error(INVALID);
-  let snapshot: Uint8Array;
+    !opts.cwd || !isAbsolute(opts.cwd) || source?.cwd !== opts.cwd || !(source.snapshot instanceof Uint8Array) ||
+    !(LIVE_STORE.test(source.store) || SAVED_STORE.test(source.store))) throw new Error(INVALID);
+  const snapshot = source.snapshot;
   let bundle: ForkBundle;
   try {
-    snapshot = source.snapshot ?? approvedCodexSavedSession(opts.resume, source);
     bundle = parseForkBundle(snapshot, source.revision, opts.cwd);
   } catch {
     throw new Error(INVALID);

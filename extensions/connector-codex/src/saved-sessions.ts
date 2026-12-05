@@ -5,16 +5,16 @@
  * Codex records each conversation as a rollout under `<CODEX_HOME>/sessions/YYYY/MM/DD/`. A listed
  * row is an interactive conversation (the sources Codex's own `/resume` lists) recorded for exactly
  * the launch directory, with paginated history. Its revision is the digest of the same snapshot a
- * live fork carries (fork-bundle.ts): the rollout and every ancestor it references. The launch reads
- * that snapshot again, checks the store and revision, and forks it through the approved-fork path,
- * so the operator's own files are only read. Titles are never read: Codex derives a thread's name
+ * live fork carries (fork-bundle.ts): the rollout and every ancestor it references. When the handle
+ * is redeemed, the capture reads that snapshot again and checks the store and revision, and the launch
+ * forks it through the approved-fork path, so the operator's own files are only read. Titles are never read: Codex derives a thread's name
  * from its first prompt, which would put transcript text in the picker.
  */
 import { createHash } from "node:crypto";
 import { closeSync, constants, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { SavedSessionInfo, SavedSessionList, SavedSessionListOpts, SavedSessionSource } from "@cotal-ai/core";
+import type { SavedSessionCaptureOpts, SavedSessionInfo, SavedSessionList, SavedSessionListOpts } from "@cotal-ai/core";
 import { readForkBundle } from "./fork-bundle.js";
 
 /** How many rows one listing offers, newest first. */
@@ -111,12 +111,13 @@ export async function listCodexSavedSessions(opts: SavedSessionListOpts): Promis
   return { supported: true, store: found.store, sessions };
 }
 
-/** The approved saved conversation's snapshot, read again from the operator's Codex home and
- *  checked against the store and revision it was listed at. */
-export function approvedCodexSavedSession(threadId: string, source: SavedSessionSource): Uint8Array {
+/** A listed conversation's snapshot, read again from the operator's Codex home and checked against
+ *  the store and revision it was listed at. */
+export async function captureCodexSavedSession(opts: SavedSessionCaptureOpts): Promise<Uint8Array> {
+  if (process.platform !== "linux") throw new Error("Codex saved sessions are offered on Linux only");
   const found = store(codexSourceHome());
-  if (found.store !== source.store) throw new Error("another store");
-  const bytes = readForkBundle(found.home, threadId, source.cwd);
-  if (createHash("sha256").update(bytes).digest("hex") !== source.revision) throw new Error("changed since it was listed");
+  if (found.store !== opts.store) throw new Error("another store");
+  const bytes = readForkBundle(found.home, opts.id, opts.cwd);
+  if (createHash("sha256").update(bytes).digest("hex") !== opts.revision) throw new Error("changed since it was listed");
   return bytes;
 }
