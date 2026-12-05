@@ -82,7 +82,7 @@ export async function planCallerParentRefs(args: CallerAncestry): Promise<Servic
   // Reuse ledger reads within this plan. The pre-append check reads the selected chain afresh.
   const actors = new Map<string, ReturnType<ReadActor>>();
   const readActor: ReadActor = (owner, actor) => {
-    const key = `${owner}.${actor}`;
+    const key = JSON.stringify([owner, actor]);
     if (!actors.has(key)) actors.set(key, findActorUnified(args.ledgerDir, owner, actor));
     return actors.get(key);
   };
