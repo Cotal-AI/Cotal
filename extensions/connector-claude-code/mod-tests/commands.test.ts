@@ -36,6 +36,7 @@ interface Options {
   abort?: (turnId: string) => Stub
   messages?: SessionMessage[] | (() => SessionMessage[])
   stop?: (taskId: string) => Stub
+  node?: string
   nativeBinding?: string
   readerFails?: boolean
   drop?: string
@@ -50,7 +51,9 @@ function seat(on: On, options: Options = {}) {
   const answers = new Map<string, (frame: Frame) => void>()
   let wake = () => {}
   mock.env(on, options.env ?? { COTAL_NAME: 'seat-a' })
-  on('fs.read', () => options.nativeBinding ? { value: JSON.stringify({ argv: ['node'] }) } : { deny: 'this test has no CLI record' })
+  on('fs.read', (_, e) => e.path.endsWith('/.mcp.json')
+    ? { value: JSON.stringify({ mcpServers: { cotal: { command: options.node ?? 'node' } } }) }
+    : options.nativeBinding ? { value: JSON.stringify({ argv: [options.node ?? 'node'] }) } : { deny: 'this test has no CLI record' })
   on('session.id', () => ({ value: 'sdk-session' }))
   on('ui.log', () => ({ value: undefined }))
   on('session.start', () => ({ cwd: '/work' }))
@@ -589,13 +592,16 @@ describe('reader and helper', () => {
   for (const bound of [true, false]) {
     test(`a noninteractive native conversation ${bound ? 'serves its own prompt once' : 'refuses a foreign binding'}`, async ($, on) => {
       const clock = mock.clock(on)
-      const { record, ask } = seat(on, { env: {}, nativeBinding: bound ? 'sdk-session' : 'other-session' })
+      const node = '/bundled runtime/cotal-node'
+      const { record, ask } = seat(on, { env: {}, node, nativeBinding: bound ? 'sdk-session' : 'other-session' })
       await $.session.start({ surface: null, isInteractive: false, cwd: '/work' })
       for (let i = 0; i < 2; i++) await $.tool.call({ tool: 'mcp__cotal__cotal_connect', input: {} })
       await clock.settle()
       expect(record.reader).toHaveLength(bound ? 1 : 0)
       if (bound) {
         expect(await ask({ op: 'prompt', text: 'one native instruction' })).toEqual({ id: 'r1', op: 'prompt', outcome: 'submitted' })
+        expect(record.reader[0]?.[0]).toBe(node)
+        expect(record.helper[0]?.[0]).toBe(node)
         expect(record.prompts).toHaveLength(1)
       }
     })
