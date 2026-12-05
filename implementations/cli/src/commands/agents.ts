@@ -61,7 +61,7 @@ import { AgentManagerUnsettled, managerPin, managerRosterHint, noLiveManager } f
 import { openTransient } from "../lib/transient.js";
 import { attachSeat as attachSeatWith, detachKey, type AttachTarget, type AttachVerdict } from "@cotal-ai/workspace/attach";
 import { completingFlagValue } from "../lib/completion.js";
-import { displayCmd } from "../lib/self-exec.js";
+import { crossFolderRemedy, displayCmd } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { targetWords } from "../lib/confirmation-required.js";
 import { legacyBrokerPidfileBlock, readStackJournal, runningStackManagerPid, stackManagerAbsent, stackManagerStarting, unusableStackJournal } from "../lib/stack-journal.js";
@@ -1161,7 +1161,7 @@ export function throwScatterFailure(
       recordTelemetryError("the Manager registry read timed out");
       const retry = psRerun({ ...v, space: v.server === undefined ? target.space : v.space }, command === "slots");
       throw new CommandFailure(failure.outcome, failure.code, failure.message, {
-        target, native: failure.native, remedy: `retry ${retry} once the broker's registry responds`,
+        target, native: failure.native, remedy: `retry ${crossFolderRemedy(retry)} once the broker's registry responds`,
       });
     }
     throw failure;

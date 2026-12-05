@@ -28,7 +28,7 @@
  * Run: pnpm smoke:scatter-pinned-probe   (needs nats-server + node on PATH; boots its own JWT broker)
  */
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { exec, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { tmpdir } from "node:os";
@@ -319,19 +319,28 @@ try {
   const ps = await cli(["ps", "--space", SPACE]);
   check("ps lists the corpse as stale and names endpoint deregister from this space's own root",
     ps.status === 4 && ps.stdout.includes(`remove the record from this space's own root: \`cotal endpoint deregister manager ${IID_CORPSE} --yes\``), { status: ps.status, out: ps.stdout.slice(-700) });
+  const retryEnv = { PATH: join(dir, "no-global-cli") };
   for (const flags of [[], ["--slots"]]) {
     const trace = join(dir, flags.length ? "slots-freeze" : "ps-freeze"), bucket = recordsBucket(SPACE);
     const timeout = await cli(["ps", ...flags, "--space", SPACE, "--server", SERVERS, "--json"], {
+      ...retryEnv, NODE_OPTIONS: `--import=${fault}`,
       SMOKE_FREEZE_TRACE: trace, SMOKE_FREEZE_SUBJECT: `$JS.API.STREAM.INFO.KV_${bucket}`, SMOKE_FREEZE_FILTER: `$KV.${bucket}.svc.manager.*.spec`,
-    }, fault);
+    });
     let report: { outcome?: string; target?: { space?: string }; result?: unknown; error?: { code?: string; message?: string; remedy?: string; cause?: { code?: string } } } | undefined;
     try { report = JSON.parse(timeout.stdout); } catch { /* reported below */ }
-    check(`the second registry freeze timeout is unavailable for ${flags.length ? "slots" : "ps"}`,
+    const copy = /^retry (`+)(.+)\1 once the broker's registry responds$/.exec(report?.error?.remedy ?? "")?.[2];
+    const retry = copy && await new Promise<{ status: number | string; out: string }>(resolve => {
+      exec(copy, { cwd: rootLive, env: { ...cliEnv, ...retryEnv }, timeout: 45_000 }, (error, out) => resolve({ status: error?.code ?? 0, out }));
+    });
+    const view = retry && retry.status === 4 ? JSON.parse(retry.out) : undefined;
+    check(`the second registry freeze timeout is unavailable and its printed ${flags.length ? "slots" : "ps"} retry reads the same Manager`,
       timeout.status === 2 && existsSync(trace) && readFileSync(trace, "utf8") === "forwarded\nunanswered\n" &&
       report?.outcome === "refused" && report.target?.space === SPACE && report.result === null &&
       report.error?.code === "TARGET_UNAVAILABLE" && report.error.cause?.code === "failed-precondition" &&
       /registry.*unreadable.*timeout/.test(report.error.message ?? "") &&
-      report.error.remedy?.includes(`\`cotal ps ${flags.length ? "--slots " : ""}--json --space ${SPACE} --server ${SERVERS}\``) === true,
+      copy?.endsWith(` ps ${flags.length ? "--slots " : ""}--json --space ${SPACE} --server ${SERVERS}`) === true &&
+      view?.target?.space === SPACE && view.result?.kind === (flags.length ? "slots" : "seats") &&
+      view.result.managers.some((row: { instanceId: string; state: string }) => row.state === "answered" && row.instanceId === IID_LIVE),
       { exit: timeout.status, code: report?.error?.code, remedy: report?.error?.remedy });
   }
   const intake = await openTelemetryIntake();
