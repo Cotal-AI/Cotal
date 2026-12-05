@@ -154,7 +154,7 @@ export function renderRepair(root: HTMLElement, plan: RepairPlanView, retried = 
   root.querySelector<HTMLButtonElement>("#repair-apply")!.textContent = applyLabel(plan, retried);
 }
 
-/** The finished screen: the line in the heading's place, each row left with its one button, and Done. */
+/** The finished screen: the result, the remaining actions, and a way home. */
 export function renderRepairResult(root: HTMLElement, screen: RepairResultScreen, act: (action: RepairRowAction) => void): void {
   root.querySelector("#repair-title")!.textContent = screen.line;
   root.querySelector<HTMLOListElement>("#repair-steps")!.replaceChildren(...screen.rows.map((row, index) => {
@@ -173,7 +173,7 @@ export function renderRepairResult(root: HTMLElement, screen: RepairResultScreen
     return li;
   }));
   for (const id of ["#repair-consent", "#repair-agents", "#repair-cancel"]) root.querySelector<HTMLElement>(id)!.hidden = true;
-  root.querySelector<HTMLButtonElement>("#repair-apply")!.textContent = "Done";
+  root.querySelector<HTMLButtonElement>("#repair-apply")!.textContent = "Home";
 }
 
 export type RepairRequest = (request: Request & { digest?: string; consent?: string[] }) => Promise<Record<string, unknown>>;

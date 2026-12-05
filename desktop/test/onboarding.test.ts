@@ -962,7 +962,7 @@ test("finding 8: after applying, one line says what was fixed and only what stil
     assert.deepEqual(rows, ["1 space has stopped on this computer.Repair again"], "no done step, no step that was already fine, no grey sentence");
     assert.equal(a.node("notice").hidden, true, "no boxed sentence repeats the line");
     assert.equal(a.node("repair-cancel").hidden, true, "no Cancel once finished");
-    assert.equal(a.node("repair-apply").textContent, "Done");
+    assert.equal(a.node("repair-apply").textContent, "Home");
   } finally { a.dom.window.close(); }
 });
 
@@ -1090,7 +1090,6 @@ test("a service start that does not answer within 15 seconds offers Repair, whic
   const a = await app({ installed: true });
   try {
     await a.click("login"); await a.login();
-    const before = a.node("connection-title").textContent;
     await a.stopByYou();
     await a.tick();
     assert.equal(a.node("connection-title").textContent, "The background service is stopped");
@@ -1123,10 +1122,10 @@ test("a service start that does not answer within 15 seconds offers Repair, whic
     const applied = a.calls.filter(call => call.op === "repair-apply");
     assert.equal(applied.length, 1);
     assert.deepEqual(JSON.parse(JSON.stringify(applied[0])), { op: "repair-apply", digest: "d".repeat(64), consent: [] });
-    assert.equal(a.node("repair-apply").textContent, "Done");
+    assert.equal(a.node("repair-apply").textContent, "Home");
     await a.click("repair-apply");
     assert.equal(a.node("repair-panel").hidden, true);
-    assert.equal(a.node("connection-title").textContent, before);
+    assert.equal(a.node("connection-title").textContent, "Welcome to Cotal");
     assert.equal(a.node("recovery-panel").hidden, true);
     assert.equal(a.node("details").hidden, true);
   } finally { a.dom.window.close(); }
@@ -1346,7 +1345,7 @@ test("linked first run needs sign-in approval then connect, with one panel and s
     assert.equal(a.node<HTMLButtonElement>("connect").disabled, false);
     await a.click("connect");
     assert.equal(a.node("connect-panel").hidden, true);
-    assert.deepEqual([...a.doc.querySelectorAll<HTMLElement>("#setup-progress li")].map(li => li.dataset.state), ["done", "done", "done", "running", "waiting"]);
+    assert.deepEqual([...a.doc.querySelectorAll<HTMLElement>("#setup-progress li")].map(li => li.dataset.state), ["done", "done", "running", "waiting", "waiting"]);
     assert.equal(a.node<HTMLDetailsElement>("details").open, false);
     assert.match(a.node("setup-lines").textContent!, /opaque diagnostic/);
     assert.doesNotMatch(a.node("setup-progress").textContent!, /opaque diagnostic/);

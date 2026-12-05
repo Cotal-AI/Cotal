@@ -94,6 +94,7 @@
         <h1 id="loading-title" class="pane-title" data-testid="loading-title"><span id="loading-icon" aria-hidden="true"></span>Checking this computer…</h1>
         <h1 id="connection-title" class="pane-title" tabindex="-1">Welcome to Cotal</h1>
         <p id="connection-description" class="pane-description">Connect this computer to launch agent applications from your space's dashboard. People authorized in the space can launch them as your operating-system user, with those applications' own sign-in and file permissions.</p>
+        <p id="connection-wait-time" class="muted" hidden></p>
         <ol id="journey" aria-label="Connection steps">
           <li data-stage="welcome"><span class="step-marker">1</span><span>Welcome</span></li>
           <li data-stage="sign-in"><span class="step-marker">2</span><span>Sign in</span></li>
@@ -152,7 +153,7 @@
         </div>
         <div id="recovery-panel" data-testid="recovery-panel" class="actions" hidden><button id="recover" data-testid="recover" class="button primary" type="button">Try again</button><a id="setup-installer" class="text-button" href="https://github.com/Cotal-AI/Cotal/releases/latest" hidden>Download installer</a></div>
         <div id="service-start-result" hidden><p role="status">Cotal couldn't confirm that the background service started.</p></div>
-        <section id="repair-panel" data-testid="repair-panel" class="repair-panel" aria-labelledby="repair-title" hidden><h2 id="repair-title" tabindex="-1">Repair this computer</h2><ol id="repair-steps" data-testid="repair-steps"></ol><p id="repair-consent" class="context" hidden></p><ul id="repair-agents" data-testid="repair-agents" aria-label="Agents that stop" hidden></ul><div class="actions"><button id="repair-apply" data-testid="repair-apply" class="button primary" type="button">Repair</button><button id="repair-cancel" class="text-button" type="button">Cancel</button></div></section>
+        <section id="repair-panel" data-testid="repair-panel" class="repair-panel" aria-labelledby="repair-title" hidden><h2 id="repair-title" tabindex="-1">Repair this computer</h2><p id="repair-progress" class="waiting-line" role="status" hidden></p><ol id="repair-steps" data-testid="repair-steps"></ol><p id="repair-consent" class="context" hidden></p><ul id="repair-agents" data-testid="repair-agents" aria-label="Agents that stop" hidden></ul><div class="actions"><button id="repair-apply" data-testid="repair-apply" class="button primary" type="button">Repair</button><button id="repair-cancel" class="text-button" type="button">Cancel</button></div></section>
         <details id="details" hidden><summary>Details</summary><div class="details-content"><div><pre id="refusal-detail"></pre><ol id="setup-lines"></ol></div></div></details>
         <button id="refresh" class="text-button" type="button" hidden>Refresh status</button>
       </section>

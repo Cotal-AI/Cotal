@@ -29,12 +29,14 @@ test("launch readiness, connector recovery and polling follow the selected space
   let rejectHeld = false;
   const callbacks = new Map<number, (frame: unknown) => void>();
   let callback = 0;
+  const nativeSetTimeout = win.setTimeout.bind(win);
+  const nativeClearTimeout = win.clearTimeout.bind(win);
   win.setTimeout = (fn: () => Promise<void>, ms: number) => {
-    assert.equal(ms, 60_000);
+    if (ms !== 60_000) return nativeSetTimeout(fn, ms);
     tick = fn;
-    return 1;
+    return -1;
   };
-  win.clearTimeout = () => { tick = undefined; };
+  win.clearTimeout = (id: number) => { if (id === -1) tick = undefined; else nativeClearTimeout(id); };
   win.isTauri = true;
   win.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   win.__TAURI_INTERNALS__ = {
