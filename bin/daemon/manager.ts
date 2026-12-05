@@ -626,14 +626,14 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     reason = safeDiagnostic(reason).slice(0, 1500);
     l.startupFailure = code;
     l.deferredWindowsTarget = deferredWindowsTarget;
-    l.view = { ...l.view, state: "refused", startupPhase: undefined, connection: undefined, reason, lastRefusal: reason, next };
+    l.view = { ...l.view, state: "refused", startupPhase: undefined, startupCause: undefined, connection: undefined, reason, lastRefusal: reason, next };
     persistRefusal(l);
     notify();
     return l.view;
   };
   const status = (space: string): HostedManager => {
     const view = rawStatus(space);
-    const code = view.state === "refused" ? startupFailure(space) : undefined;
+    const code = view.state === "refused" || view.state === "restarting" ? startupFailure(space) : undefined;
     const target = code === "update-pending" ? live.get(space)?.deferredWindowsTarget : undefined;
     return { ...view, hostingIntent: existsSync(daemonManagerIntentFile(space, home)), ...(code ? { startupFailure: code } : {}), ...(target && hasDeferredWindowsManagerStart(target) ? { windowsActivationDeferred: true } : {}), ...(view.next ? { next: command(view.next) } : {}), ...(view.reason ? { reason: command(view.reason) } : {}), ...(view.lastRefusal ? { lastRefusal: command(view.lastRefusal) } : {}) };
   };
@@ -934,8 +934,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     closeProbeSession(l);
     l.exchangeFailedUntil = undefined;
     l.lastExchangeError = undefined;
-    l.view = { ...l.view, state: "starting", connection: undefined, reason: "waiting for the hosted Manager to initialize and register", next: undefined, observedAt: undefined };
-    let nativeReason: string | undefined, nativeCode: ManagerStartFailureCode | undefined;
+    l.view = { ...l.view, state: "starting", startupCause: undefined, connection: undefined, reason: "waiting for the hosted Manager to initialize and register", next: undefined, observedAt: undefined };
+    let nativeReason: string | undefined, nativeCode: ManagerStartFailureCode | undefined, nativeCause: "sign-in-unreachable" | undefined;
     let authorityTerminal = false;
     let authorityStatus: number | undefined;
     const stderr = managerStderrTail();
@@ -963,13 +963,13 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     let ready = false;
     const report = (message: unknown) => {
       if (!message || typeof message !== "object") return;
-      const frame = message as { kind?: unknown; instanceId?: unknown; reason?: unknown; terminal?: unknown; status?: unknown; code?: unknown; line?: unknown };
+      const frame = message as { kind?: unknown; instanceId?: unknown; reason?: unknown; terminal?: unknown; status?: unknown; code?: unknown; cause?: unknown; line?: unknown };
       if (frame.kind === "manager-startup-line" && typeof frame.line === "string") startupLine(frame.line);
       if ((frame.kind === "manager-refusal" || frame.kind === "manager-start-failure") && isManagerStartFailureCode(frame.code)) nativeCode = frame.code;
       if (frame.kind === "manager-refusal" && typeof frame.reason === "string") {
         nativeReason = safeDiagnostic(frame.reason).slice(0, 1500);
         authorityTerminal = frame.terminal === true;
-        authorityStatus = typeof frame.status === "number" ? frame.status : undefined;
+        authorityStatus = typeof frame.status === "number" ? frame.status : undefined; nativeCause = frame.cause === "sign-in-unreachable" ? "sign-in-unreachable" : undefined;
         return;
       }
       if (frame.kind === "manager-ready" && frame.instanceId === instanceId && instanceId !== undefined) {
@@ -1042,7 +1042,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
             writeManagerCleanup(home, { ...cleanup, phase: "hosted" });
             writeSecretFileAtomic(path, JSON.stringify({ v: 1, space }));
             rmSync(refusalFile(space), { force: true });
-            l.view = { ...l.view, state: "answering", registrationCleanup: undefined, connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
+            l.view = { ...l.view, state: "answering", registrationCleanup: undefined, startupCause: undefined, connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
             l.failures = 0; l.startupFailure = undefined; l.startup = undefined; startup.seal();
             try { l.agents = { space, observedAt: new Date().toISOString(), state: "read", agents: await readHostedAgents(child) }; } catch {}
             notify();
@@ -1083,7 +1083,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const connection = nativeCode === "space-unavailable" && !ready && child.exitCode === 1 && child.signalCode === null &&
       await brokerUnavailable(entry.server, entry.tlsRequired === true) ? await describeLoss(space) : undefined;
     if (closed || l.stopping || l.child) return l.view;
-    l.view = { ...l.view, reason, connection, next: `read \`cotal daemon status --space ${space}\`; the daemon will retry` };
+    l.view = { ...l.view, reason, connection, startupCause: nativeCause, next: `read \`cotal daemon status --space ${space}\`; the daemon will retry` };
     schedule(l);
     return { ...l.view };
   }

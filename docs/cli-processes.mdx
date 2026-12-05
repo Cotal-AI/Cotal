@@ -775,6 +775,9 @@ Each space's `manager-status` reply carries `hostingIntent`, and a refused Manag
 `connector-setup-failed` or `sign-in-required`). The spaces step reports each space's
 result; a space that stays stopped fails the step with cause `SPACE_NOT_STARTED` and what its agent
 host said.
+A Manager that is restarting also carries `startupFailure`. While the service restarts it because
+the sign-in provider did not answer, it also carries `startupCause` set to `sign-in-unreachable`.
+`startupCause` appears in the daemon's own status only. The account report never includes it.
 
 Every step that changes the service (set-up, start, restart, move, space start and old-registration
 removal) runs while Repair holds the agent-app admission lock (`agent-app.lock`), so no agent-app
@@ -1491,6 +1494,16 @@ reports what it reached and stops. A wait that runs out is `partial` (`OPERATION
 the message says so, so nothing is lost by running it again. An answer that cannot improve is a
 refusal carrying the space's own reason, such as `PERMISSION_DENIED` (`PROPOSAL_REFUSED`), and the
 connection stage is never reached. With `--no-manager`, only a connected machine exits 0.
+
+When setup hosts the Manager and the sign-in provider does not answer in time, setup does not stop
+at that check for a space this computer holds on its own. It goes on to ask the background service for
+the Manager, and the service keeps trying until the provider answers, so the Manager comes up by
+itself. Every other check answer still stops setup as before, including an expired credential. A space
+the account manages from the dashboard still ends `DEPENDENCY_UNAVAILABLE` (`UNREACHABLE`), because
+turning it on is a write to the provider that nothing retries. A daemon started by hand without an
+installed service does not keep the request across a restart.
+If the Manager is not answering when setup ends after an unreachable check, setup is `partial`
+(`OPERATION_PARTIAL`) with `UNREACHABLE` as the native code, exit 4.
 
 `--idp` is needed only when this machine is not signed in. Without it, a machine that needs a
 sign-in refuses `AUTH_REQUIRED` (`NOT_SIGNED_IN`) and names the provider's login command, before

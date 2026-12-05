@@ -207,8 +207,10 @@ export interface HostedManager {
   readonly lastExit?: string;
   readonly logError?: string;
   readonly connection?: ManagerConnection;
-  /** Why this Manager has not started, as the stable code the account report also carries. Absent while it runs. */
+  /** Why this Manager has not started, as the stable code the account report also carries. Present on a refused or restarting Manager, absent while it runs. */
   readonly startupFailure?: ManagerStartFailureCode;
+  /** Set only while the service restarts this Manager because the sign-in provider did not answer. The daemon's own status carries it; the account report never does. */
+  readonly startupCause?: "sign-in-unreachable";
   /** Local recovery guidance only, never part of the Cloud failure report. */
   readonly windowsActivationDeferred?: true;
 }
