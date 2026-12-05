@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -79,7 +79,7 @@ try {
     journalAt(Date.now() - 31_000);
     assert.equal(readCodexReplacementJournal(folder), false, "an expired journal is cleared even before a swap");
     assert.equal(existsSync(journal), false);
-    rmSync(folder);
+    rmdirSync(folder);
     symlinkSync(current, folder, "junction");
     const previousStat = statSync(previousExecutable, { bigint: true });
     writeFileSync(record, JSON.stringify({ root: realpathSync.native(dirname(current)), target: realpathSync.native(previousExecutable).toLowerCase(), identity: `${previousStat.dev}:${previousStat.ino}:${previousStat.size}:${previousStat.mtimeNs}`, executable, version: "0.174.0", verifiedAt: new Date().toISOString() }), { mode: 0o600 });
