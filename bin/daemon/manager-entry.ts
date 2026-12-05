@@ -63,7 +63,7 @@ const command: Command = {
         const rejected = error instanceof IdpSessionRejectedError;
         const code = rejected || status === 401 ? "sign-in-required" : status === 403 ? "permission-denied" :
           error instanceof IdpUnreachableError || error instanceof ManagerAuthorityTransportError ? "space-unavailable" : managerStartupCode(error);
-        control.send({ kind: "manager-refusal", reason: message, terminal: rejected || status === 400 || status === 401 || status === 403 || status === 404, status, code });
+        control.send({ kind: "manager-refusal", reason: message, terminal: rejected || status === 400 || status === 401 || status === 403 || status === 404, status, code, ...(error instanceof IdpUnreachableError ? { cause: "sign-in-unreachable" } : {}) });
         throw error;
       }
     };

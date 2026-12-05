@@ -775,6 +775,9 @@ Each space's `manager-status` reply carries `hostingIntent`, and a refused Manag
 `connector-setup-failed` or `sign-in-required`). The spaces step reports each space's
 result; a space that stays stopped fails the step with cause `SPACE_NOT_STARTED` and what its agent
 host said.
+A Manager that is restarting also carries `startupFailure`. While the service restarts it because
+the sign-in provider did not answer, it also carries `startupCause` set to `sign-in-unreachable`.
+`startupCause` appears in the daemon's own status only. The account report never includes it.
 
 Every step that changes the service (set-up, start, restart, move, space start and old-registration
 removal) runs while Repair holds the agent-app admission lock (`agent-app.lock`), so no agent-app

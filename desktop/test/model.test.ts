@@ -399,15 +399,13 @@ test("computer sign-out confirmation, signed-out account detection, and failed-d
   assert.equal(localOnlyLogoutConfirmationCopy("https://example.com/api/auth", "session"), "This disconnects your spaces on this computer and stops any agents running in them. It does not revoke your sign-in at example.com.");
 });
 
-test("only a restarting Manager with the typed space-unavailable failure and no lost connection is waiting for sign-in", () => {
+test("only the service's own sign-in-unreachable cause says a Manager is waiting for sign-in", () => {
   assert.equal(SIGN_IN_UNREACHABLE, "Can't reach the sign-in service. Cotal keeps trying by itself.");
-  assert.equal(signInUnreachable({ state: "restarting", startupFailure: "space-unavailable" }), true);
+  assert.equal(signInUnreachable({ state: "restarting", startupCause: "sign-in-unreachable" }), true);
   for (const manager of [undefined, null, {}, "restarting",
-    { state: "refused", startupFailure: "space-unavailable" },
-    { state: "starting", startupFailure: "space-unavailable" },
-    { state: "answering", startupFailure: "space-unavailable" },
-    { state: "restarting", startupFailure: "start-failed" },
-    { state: "restarting" },
+    { state: "restarting", startupFailure: "space-unavailable" },
     { state: "restarting", startupFailure: "space-unavailable", connection: { state: "unreachable", reason: "x" } },
-    { state: "restarting", reason: "idp request timed out" }]) assert.equal(signInUnreachable(manager), false, JSON.stringify(manager));
+    { state: "restarting", startupCause: "something-else" },
+    { state: "restarting", reason: "idp request timed out" },
+    { state: "restarting", reason: "the sign-in provider could not be reached" }]) assert.equal(signInUnreachable(manager), false, JSON.stringify(manager));
 });
