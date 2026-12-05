@@ -1492,6 +1492,14 @@ the message says so, so nothing is lost by running it again. An answer that cann
 refusal carrying the space's own reason, such as `PERMISSION_DENIED` (`PROPOSAL_REFUSED`), and the
 connection stage is never reached. With `--no-manager`, only a connected machine exits 0.
 
+When setup hosts the Manager and the sign-in provider does not answer in time, setup does not stop
+at that check for a space this computer holds on its own. It goes on to ask the background service for
+the Manager, and the service keeps trying until the provider answers, so the Manager comes up by
+itself. Every other check answer still stops setup as before, including an expired credential. A space
+the account manages from the dashboard still ends `DEPENDENCY_UNAVAILABLE` (`UNREACHABLE`), because
+turning it on is a write to the provider that nothing retries. A daemon started by hand without an
+installed service does not keep the request across a restart.
+
 `--idp` is needed only when this machine is not signed in. Without it, a machine that needs a
 sign-in refuses `AUTH_REQUIRED` (`NOT_SIGNED_IN`) and names the provider's login command, before
 any registration.

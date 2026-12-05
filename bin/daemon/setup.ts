@@ -23,6 +23,7 @@ import { loginBeforeInstall, loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { exchangeDesktopRequest } from "./desktop.js";
 import { reportWhileWaiting } from "./setup-wait.js";
+import { hostsWhileUnreachable } from "./setup-unreachable.js";
 import type { PeerPid, PeerUid } from "./endpoint.js";
 import type { HostedManager, LoginPrompt, LoginResult, RegisterResult, ServiceConnectionState } from "./protocol.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, planInstall, planUninstall, planInstalledPathRefresh, startInstalled, restartInstalled, unitReceiptFile } from "./install.js";
@@ -399,6 +400,11 @@ async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<R
   }
   if (check.result.outcome === "credential-expired") {
     throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", check.result.message, { native: { code: "CREDENTIAL_EXPIRED" } });
+  }
+  if (check.result.outcome === "unreachable" && !opts.noManager && hostsWhileUnreachable(findMesh(opts.space))) {
+    steps.push({ step: "sign-in", outcome: "unreachable", detail: check.result.message });
+    opts.report("sign-in: the sign-in provider cannot be reached now; the background service will keep trying", steps.at(-1));
+    return check.result;
   }
   if (check.result.outcome === "unreachable" || check.result.outcome === "refused") {
     throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", check.result.message, { native: { code: check.result.outcome.toUpperCase() } });
