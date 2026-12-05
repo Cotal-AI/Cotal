@@ -1,11 +1,11 @@
 /** The desktop shell's bounded stdio adapter. It holds no login session or broker credentials. */
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
 import { arch, homedir, platform, release, totalmem } from "node:os";
 import type { Readable, Writable } from "node:stream";
-import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMeshRegistry, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
@@ -316,7 +316,7 @@ function stripDesktopSensitiveText(text: string): string {
     .trim();
 }
 
-export function sanitizeDesktopLogoutResult(raw: unknown): Record<string, unknown> {
+export function sanitizeDesktopLogoutResult(raw: unknown, memberSpaces?: ReadonlySet<string>): Record<string, unknown> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { kind: "logout" };
   const r = raw as Record<string, unknown>;
   const disconnectedSpaces = Array.isArray(r.disconnectedSpaces)
@@ -333,7 +333,9 @@ export function sanitizeDesktopLogoutResult(raw: unknown): Record<string, unknow
       ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
     };
   }
-  const unconfirmedCount = Array.isArray(r.unconfirmedConversations) ? r.unconfirmedConversations.length : 0;
+  const unconfirmed: unknown[] = Array.isArray(r.unconfirmedConversations) ? r.unconfirmedConversations : [];
+  const allMemberSpaces = unconfirmed.length > 0 && memberSpaces
+    && unconfirmed.every(item => item && typeof item === "object" && "space" in item && typeof item.space === "string" && memberSpaces.has(item.space));
   return {
     kind: "logout",
     ...(typeof r.serverRevoked === "boolean" || r.serverRevoked === null ? { serverRevoked: r.serverRevoked } : {}),
@@ -341,8 +343,20 @@ export function sanitizeDesktopLogoutResult(raw: unknown): Record<string, unknow
     removedRegistrations: removedRegistrations ?? [],
     ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
     ...(r.conversationCheck === "unavailable" ? { conversationCheck: "unavailable" } : {}),
-    ...(unconfirmedCount > 0 ? { unconfirmedConversationCount: unconfirmedCount } : {}),
+    ...(unconfirmed.length ? { unconfirmedConversationCount: unconfirmed.length } : {}),
+    ...(allMemberSpaces ? { unconfirmedConversationsAllMemberSpaces: true } : {}),
   };
+}
+
+function logoutMemberSpaces(home: string, idp: string): ReadonlySet<string> {
+  try {
+    const normalized = normalizeIdpUrl(idp);
+    const sub = loadIdpSession(home, normalized)?.sub;
+    if (!sub) return new Set();
+    const owner = createHash("sha256").update(`${new URL(normalized).origin}\0${sub}`).digest("hex");
+    return new Set(readMeshRegistry().entries.filter(entry => entry.catalogOwner === owner && entry.catalogRole === "member"
+      && entry.userAuth && normalizeIdpUrl(entry.userAuth.idp.url) === normalized).map(entry => entry.space));
+  } catch { return new Set(); }
 }
 
 export function sanitizeDesktopLogoutError(
@@ -478,6 +492,7 @@ async function desktopLogout(
   home: string | undefined,
   version: string,
 ): Promise<unknown> {
+  const memberSpaces = home === undefined || home === homeCotalDir() ? logoutMemberSpaces(homeCotalDir(), req.idp) : undefined;
   let status: Awaited<ReturnType<typeof queryDaemon>>;
   try {
     status = await queryDaemon(client);
@@ -495,7 +510,7 @@ async function desktopLogout(
         localOnly: req.localOnly,
       });
       return outcome.ok
-        ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(outcome.result) }
+        ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(outcome.result, memberSpaces) }
         : { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(outcome.error) };
     }
     throw mapped;
@@ -510,7 +525,7 @@ async function desktopLogout(
     return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
   }
   return "result" in reply
-    ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(reply.result) }
+    ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(reply.result, memberSpaces) }
     : { ...reply, event: "result" };
 }
 

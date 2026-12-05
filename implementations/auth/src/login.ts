@@ -1057,11 +1057,14 @@ export async function revokeIdpSession(idpUrl: string, sessionToken: string): Pr
   jwtCache.delete(`${base}\0${sessionToken}`); // this process stops minting from it now, not within the hold
   const res = await idpFetch(`${base}/sign-out`, {
     method: "POST",
+    redirect: "manual",
     headers: { authorization: `Bearer ${sessionToken}`, "content-type": "application/json" },
     body: "{}",
   });
-  if (!res.ok && res.status !== 401)
+  if (!res.ok && res.status !== 401) {
+    await res.body?.cancel().catch(() => {});
     throw new Error(`idp logout: ${base}/sign-out failed (HTTP ${res.status}) - the server-side session may still be alive`);
+  }
 }
 
 // ---- the machine-local session cache ----
