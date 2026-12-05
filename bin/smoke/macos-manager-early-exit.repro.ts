@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { darwinManagerHost } from "../daemon/manager-host-darwin.js";
@@ -11,7 +11,7 @@ import { findManagerUnit } from "../daemon/manager-unit.js";
 assert.equal(process.platform, "darwin");
 assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
 await darwinManagerHost.assertAvailable();
-const home = mkdtempSync("/tmp/cotal-manager-repro.");
+const home = realpathSync(mkdtempSync("/tmp/cotal-manager-repro."));
 const paths = { dir: home, socket: join(home, "daemon.sock"), lock: join(home, "daemon.lock"), state: home };
 const space = "early-exit";
 const ticket = { v: 1 as const, nonce: randomBytes(32).toString("hex"), version: "repro" };
