@@ -1013,7 +1013,7 @@ async function checkRefusedFreshWakeRetry(manager: Manager, peer: CotalEndpoint,
     check("Cell 29e: a refused fresh retry reports both failures and leaves the seat asleep",
       !reply.ok && reply.code === "OPERATION_FAILED" && reply.outcome === undefined &&
       reply.error === `${name} exited on launch; its process has exited; ` +
-        "a fresh conversation was then tried and did not start: " +
+        "a second launch was then tried and did not start: " +
         "startup confirmation prompt is empty after ANSI and whitespace normalization; it stays asleep" &&
       firstSession === sessionId && sessionGone && retrySession !== undefined && retrySession !== sessionId &&
       attempts === 2 && children === 1 && result.state === "asleep" && recordedState === "asleep" && firstPersonaGoneAtRetry,
@@ -1662,10 +1662,14 @@ try {
       const blockedWake = await mgr.wake("sleeper-a");
       check("Addendum 1a: Wake fails closed and keeps seat asleep when non-expired keeper eviction is not verified",
         !blockedWake.ok && readSeatRecord(staticWs, staticSpace, "sleeper-a")?.state === "asleep", blockedWake);
-      check("Cell 37: a returned keeper-fence refusal reports the cause and no start",
+      const keeper = mgr["sleepComponent"].asleep.get("sleeper-a")?.keeper;
+      const roster = () => peerA!.getRoster().find((row) => row.card.name === "sleeper-a" && row.status === "asleep");
+      const after = roster()?.ts ?? 0;
+      const heartbeat = keeper !== undefined && await until(() => (roster()?.ts ?? 0) > after, 5_000);
+      check("Cell 37: a keeper-fence refusal reports no start and restores the asleep heartbeat",
         !blockedWake.ok && blockedWake.code === "DEPENDENCY_UNAVAILABLE" && blockedWake.outcome === "not-executed" &&
         blockedWake.error?.startsWith(wakeRefusalSays("sleeper-a", "could not fence the presence keeper (")) &&
-        blockedWake.error.includes("smoke: simulated eviction failure"), blockedWake);
+        blockedWake.error.includes("smoke: simulated eviction failure") && heartbeat, { blockedWake, heartbeat });
     } finally {
       allowEviction = true;
     }
@@ -1680,11 +1684,11 @@ try {
     };
     try {
       const fencedWake = await mgr.wake(fenceName).catch((error: unknown) => ({ thrown: String(error) }));
-      const cause = `could not fence the presence keeper (EISDIR: illegal operation on a directory, rename '${fencePath}.`;
+      const cause = "the presence keeper was fenced but the seat record could not be updated (EISDIR: illegal operation on a directory, rename ";
       check("Cell 29c: a seat-record write error during keeper fencing returns a proved refusal",
         !!restoreFenceRecord && "ok" in fencedWake && !fencedWake.ok && fencedWake.code === "DEPENDENCY_UNAVAILABLE" &&
         fencedWake.outcome === "not-executed" &&
-        fencedWake.error?.startsWith(wakeRefusalSays(fenceName, cause.slice(0, 300))) &&
+        fencedWake.error?.startsWith(wakeRefusalSays(fenceName, cause)) &&
         !mgr["agents"].has(fenceName), fencedWake);
     } finally {
       onEviction = undefined;

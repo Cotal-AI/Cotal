@@ -554,11 +554,14 @@ export class ManagerSleep {
     if (!preAuth.ok) return preAuth.reply;
     entry.record = preAuth.record;
 
-    try {
-      const fenced = await this.fenceEntryKeepers(entry, false);
-      if (!fenced.ok) return wakeDidNotStart(name, `could not fence the presence keeper (${fenced.error})`);
-    } catch (error) {
-      return wakeDidNotStart(name, `could not fence the presence keeper (${rejectionText(error)})`);
+    const fenced = await this.fenceEntryKeepers(entry, false)
+      .catch((error: unknown) => {
+        entry.keeper = undefined;
+        return { ok: false as const, cause: rejectionText(error) };
+      });
+    if (!fenced.ok) {
+      await this.restartKeeperAfterFailedWake(entry);
+      return wakeDidNotStart(name, "cause" in fenced ? fenced.cause : `could not fence the presence keeper (${fenced.error})`);
     }
 
     const relaunched = await relaunchSleepingSeat(
@@ -612,26 +615,25 @@ export class ManagerSleep {
   }
 
   private async fenceEntryKeepers(entry: AsleepSeatEntry, deleteKey: boolean): Promise<{ ok: true } | { ok: false; error: string }> {
-    const deps = this.keeperDeps(entry);
-    if (entry.keeper) {
-      const res = await entry.keeper.closeAndFence({ deleteKey });
-      entry.keeper = undefined;
-      if (!res.ok) {
-        entry.record = { ...entry.record, sleep: { ...entry.record.sleep, keepers: res.remaining } };
-        writeAsleepSeatRecord(this.config.workspaceRoot, entry.record);
-        return { ok: false, error: res.error };
-      }
-    } else if (entry.record.sleep.keepers?.length) {
-      const res = await fencePresenceKeepers(deps, entry.record.sleep.keepers);
-      if (!res.ok) {
-        entry.record = { ...entry.record, sleep: { ...entry.record.sleep, keepers: res.remaining } };
-        writeAsleepSeatRecord(this.config.workspaceRoot, entry.record);
-        return { ok: false, error: res.error };
-      }
+    let fenced;
+    try {
+      fenced = entry.keeper
+        ? await entry.keeper.closeAndFence({ deleteKey })
+        : await fencePresenceKeepers(this.keeperDeps(entry), entry.record.sleep.keepers ?? []);
+    } catch (error) {
+      throw new Error(`could not fence the presence keeper (${rejectionText(error)})`, { cause: error });
     }
-    entry.record = { ...entry.record, sleep: { ...entry.record.sleep, keepers: [] } };
-    writeAsleepSeatRecord(this.config.workspaceRoot, entry.record);
-    return { ok: true };
+    entry.keeper = undefined;
+    entry.record = { ...entry.record, sleep: { ...entry.record.sleep, keepers: fenced.ok ? [] : fenced.remaining } };
+    try {
+      writeAsleepSeatRecord(this.config.workspaceRoot, entry.record);
+    } catch (error) {
+      const cause = rejectionText(error);
+      throw new Error(fenced.ok
+        ? `the presence keeper was fenced but the seat record could not be updated (${cause})`
+        : `could not fence the presence keeper and could not update the seat record (fence: ${fenced.error}; record: ${cause})`, { cause: error });
+    }
+    return fenced;
   }
 
   private async restartKeeperAfterFailedWake(entry: AsleepSeatEntry): Promise<void> {
