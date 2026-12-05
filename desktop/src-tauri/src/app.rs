@@ -175,7 +175,11 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
         if replacing {
             let Some(job) = bridge_job::installer(watch_pid) else {
                 let _ = child.kill();
-                return Err("Cotal couldn’t start a Windows process group for the Codex installer.".into());
+                return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{
+                    "code":"OPERATION_FAILED",
+                    "message":"Cotal couldn’t start a Windows process group for the Codex installer.",
+                    "native":{"code":"CODEX_REPLACE_FAILED"}
+                }}));
             };
             Some(job)
         } else {

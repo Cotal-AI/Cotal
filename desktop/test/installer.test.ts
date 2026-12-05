@@ -347,6 +347,7 @@ test('the app ends its bridges with it on Windows', () => {
   const installer = app.indexOf('bridge_job::installer(watch_pid)', spawn);
   assert.ok(spawn > 0 && adopt > spawn && adopt < app.indexOf('child.write(&input)', spawn));
   assert.ok(installer > spawn && installer < app.indexOf('child.write(&input)', spawn));
+  assert.match(app.slice(installer, adopt), /child\.kill\(\)[\s\S]*return Ok\(serde_json::json!\([\s\S]*"ok":false[\s\S]*"message":"Cotal couldn’t start a Windows process group for the Codex installer\."[\s\S]*"native":\{"code":"CODEX_REPLACE_FAILED"\}/);
   const job = app.slice(app.indexOf('mod bridge_job'), app.indexOf('pub(crate) fn stop_watch'));
   assert.match(job, /LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE/);
   assert.match(job, /if allow_breakaway \{[^}]*JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK/);

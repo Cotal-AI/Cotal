@@ -122,6 +122,7 @@ export function nativeStub(scenario) {
           (state.codexRequests ??= []).push(request);
           const failure = (code, message, detail) => ({ v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message, native: { code, detail } } });
           if (request.replace !== true) return failure("CODEX_REPLACE_REQUIRED", "The Codex installer stopped with exit code 1", "Cannot replace older standalone install without confirmation: C:\\Users\\Test\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin");
+          if (state.codexReplace === "job-refused") return failure("CODEX_REPLACE_FAILED", "Cotal couldn’t start a Windows process group for the Codex installer.");
           await new Promise(resolve => { window.__codexProgress = resolve; });
           send({ v: 1, event: "agent-app-progress", name: "codex", line: "Replacing the older Codex installation…" });
           await new Promise(resolve => { window.__codexFinish = resolve; });
@@ -531,6 +532,7 @@ const appsScenarios = [
           const button = document.querySelector("#apps-refresh");
           const before = window.__renderState.appsRequests.length;
           button.click();
+          button.click();
           return { before, disabled: button.disabled, text: button.textContent, update: document.querySelector('[data-app="codex"] button')?.textContent };
         });
         assert.deepEqual(check, { before: check.before, disabled: true, text: "Checking…", update: "Install" });
@@ -542,7 +544,7 @@ const appsScenarios = [
       }
       assert.equal(await row.locator(".app-line").textContent(), "C:\\Users\\Test\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin");
       assert.equal(await row.locator(".app-bar").count(), 0);
-      await update.click();
+      await update.evaluate(button => { button.click(); button.click(); });
       await row.getByText("Starting OpenAI’s installer…", { exact: true }).waitFor();
       assert.equal(await row.locator(".app-bar").count(), 1);
       assert.equal(await row.getByRole("button").count(), 0);
@@ -567,19 +569,28 @@ const appsScenarios = [
       if (outcome === "stale") return;
       const row = page.locator('[data-app="codex"]');
       if (outcome === "refused") {
-        await row.getByRole("button", { name: "Try again: Codex" }).click();
+        await row.getByRole("button", { name: "Try again: Codex" }).evaluate(button => { button.click(); button.click(); });
         await row.getByText("Starting OpenAI’s installer…", { exact: true }).waitFor();
-        assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests.at(-1)), { op: "agent-app-install", name: "codex", replace: true });
+        assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests.slice(1)), [
+          { op: "agent-app-install", name: "codex", replace: true }, { op: "agent-app-install", name: "codex", replace: true },
+        ]);
         await page.evaluate(() => window.__codexProgress());
         await row.getByText("Replacing the older Codex installation…", { exact: true }).waitFor();
-        await page.evaluate(() => window.__codexFinish());
-        await row.getByRole("button", { name: "Open folder: Codex" }).waitFor();
+        await page.evaluate(() => { window.__renderState.codexReplace = "done"; window.__codexFinish(); });
+        await row.getByText("Codex is installed", { exact: true }).waitFor();
       }
       await page.locator("#apps-panel").getByRole("button", { name: "Check again" }).click();
-      await row.getByText(outcome === "done" ? /Installed.*not signed in/ : /Not installed/).waitFor();
+      await row.getByText(/Installed.*not signed in/).waitFor();
       assert.equal(await row.locator('details').count(), 0);
     },
   })),
+  { name: "agent-apps-codex-update-job-refused", state: { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: "job-refused" }, act: async page => {
+    await openApps(page);
+    await appButton(page, "Install: Codex").click();
+    await appButton(page, "Update Codex").click();
+    await page.locator('[data-app="codex"]').getByText("Cotal couldn’t start a Windows process group for the Codex installer.", { exact: true }).waitFor();
+    await appButton(page, "Try again: Codex").waitFor();
+  } },
   { name: "agent-apps-before-setup", state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local" }, act: async page => {
     await page.locator("#sign-in-panel:not([hidden])").waitFor();
     const title = await page.locator("#connection-title").textContent();
@@ -597,11 +608,14 @@ const appsScenarios = [
   } },
   { name: "agent-apps-sign-in-failed", state: { ...connectedApps, agentApps: [appState("codex", "signed-out")], signInFails: true }, act: async page => {
     await openApps(page);
-    await appButton(page, "Sign in: Codex").click();
+    await appButton(page, "Sign in: Codex").evaluate(button => { button.click(); button.click(); });
     await appButton(page, "Try again: Codex").waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"]);
   }, expect: async page => {
     await page.locator("#apps-refresh").click();
     await appButton(page, "Sign in: Codex").waitFor();
+    assert.equal(await appButton(page, "Try again: Codex").count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-sign-in:codex"], "Check again does not restart sign-in");
   } },
   { name: "agent-apps-during-sign-in", state: { installed: true, waiting: true, trackAppNavigation: true, agentApps: noApps, appManagement: "service" }, act: async page => {
     await page.click("#login");
