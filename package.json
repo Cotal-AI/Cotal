@@ -180,6 +180,7 @@
     "smoke:claude-refresh-readonly:live": "tsx bin/smoke/claude-refresh-readonly-live.smoke.ts",
     "smoke:codex-setup-refresh": "tsx extensions/connector-codex/smoke/setup-refresh.smoke.ts",
     "smoke:codex-plugin-list-buffer": "tsx extensions/connector-codex/smoke/plugin-list-buffer.smoke.ts",
+    "smoke:codex-saved-sessions": "tsx extensions/connector-codex/smoke/saved-sessions.smoke.ts",
     "smoke:codex-failed-turn-redrive": "tsx extensions/connector-codex/smoke/failed-turn-redrive.smoke.ts",
     "smoke:codex-skill-command:auth": "tsx extensions/connector-codex/smoke/codex-skill-command-auth.smoke.ts",
     "smoke:codex-host": "tsx extensions/connector-codex/smoke/codex-host.smoke.ts",

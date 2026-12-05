@@ -223,7 +223,8 @@ export class HarnessSessions {
     }
     if (!connector.sessions)
       return { ...modes, sessions: { supported: false, reason: `the ${agent} connector does not list saved sessions` } };
-    if (!connector.supportsResume)
+    // A connector that takes only approved sources forks a saved row through its handle alone.
+    if (!connector.supportsResume && !connector.supportsSnapshotFork)
       return { ...modes, sessions: { supported: false, reason: `${agent} seats do not fork a saved session` } };
     let envAllow: ReturnType<typeof spawnEnvAllow>;
     try { envAllow = spawnEnvAllow(loadCotalConfig(this.host.workspaceRoot(), isTrustedProject)); }

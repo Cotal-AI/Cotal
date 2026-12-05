@@ -11,7 +11,8 @@
  * the source's whole history; the source rollout is unchanged. A home that already holds the thread
  * is refused and keeps nothing new, and so is one whose sessions folder is a link. After the source
  * takes another turn, its old revision no longer captures. A fork of that fork carries both
- * rollouts and keeps all three turns.
+ * rollouts and keeps all three turns. The source conversation is also listed as a saved session of
+ * its home, and a fork from that listed row keeps its history.
  *
  * Run: COTAL_CODEX_FORK_BIN=/abs/path/to/codex tsx extensions/connector-codex/smoke/live-fork.smoke.ts
  */
@@ -29,6 +30,7 @@ import { findRollout } from "../src/agui-rollout.js";
 import { approvedCodexForkLaunch, forkApprovedCodexBundle, takeApprovedCodexFork } from "../src/approved-fork.js";
 import { FORK_FILE_ENV, FORK_FILE_NAME, FORK_REVISION_ENV, parseForkBundle, readForkBundle } from "../src/fork-bundle.js";
 import { codexForkSource } from "../src/fork-source.js";
+import { listCodexSavedSessions } from "../src/saved-sessions.js";
 import { codexConnector } from "../src/extension.js";
 
 const bin = process.env.COTAL_CODEX_FORK_BIN;
@@ -61,7 +63,7 @@ const port = (mock.address() as { port: number }).port;
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "codex-live-fork-")));
 const cwd = join(root, "workspace"), home = join(root, "home");
-const homes = { a: join(root, "a"), b: join(root, "b"), c: join(root, "c") };
+const homes = { a: join(root, "a"), b: join(root, "b"), c: join(root, "c"), d: join(root, "d") };
 for (const d of [cwd, home, ...Object.values(homes)]) mkdirSync(d, { mode: 0o700 });
 const config = `model_provider="mock"\nmodel="mock"\n[model_providers.mock]\nname="mock"\nbase_url="http://127.0.0.1:${port}/v1"\nwire_api="responses"\nenv_key="MOCK_KEY"\nsupports_websockets=false\n[analytics]\nenabled=false\n`;
 for (const h of Object.values(homes)) writeFileSync(join(h, "config.toml"), config);
@@ -168,6 +170,25 @@ try {
   let raw = "accepted";
   try { codexConnector.buildLaunch({ space: "s", name: "raw", cwd, resume: source, validateOnly: true } as LaunchOpts); } catch (e) { raw = (e as Error).message; }
   check("a raw resume id keeps its refusal", raw.includes("requires forking, which is not supported"), raw);
+
+  // The same conversation as a saved session of home A: listed, approved, forked into home D.
+  process.env.CODEX_HOME = homes.a;
+  const savedList = await listCodexSavedSessions({ cwd });
+  delete process.env.CODEX_HOME;
+  const savedRow = savedList.supported ? savedList.sessions.find((r) => r.id === source) : undefined;
+  check("the conversation is listed as a saved session at its snapshot's digest", savedRow?.revision === sha(readForkBundle(homes.a, source, cwd)), savedList);
+  process.env.CODEX_HOME = homes.a;
+  let savedStaged: ReturnType<typeof approvedCodexForkLaunch>;
+  try {
+    savedStaged = approvedCodexForkLaunch(launch({ resumeSource: { cwd, store: savedList.supported ? savedList.store : "", revision: savedRow?.revision ?? "" } }));
+  } finally { delete process.env.CODEX_HOME; }
+  const savedFork = await forkApprovedCodexBundle({ codexHome: homes.d, bundle: parseForkBundle(Buffer.from(savedStaged!.text), savedStaged!.revision, cwd), bin: bin!, cwd, configOverrides: [] });
+  const d = await open(homes.d);
+  const seenSaved = requests.length;
+  await d.call("thread/resume", { threadId: savedFork, cwd, excludeTurns: true });
+  check("a fork of the saved session completes a turn with its whole history",
+    await d.turn(savedFork, "ECHO:zeta-678") === "completed" && ["alpha-123", "beta-456", "zeta-678"].every((t) => requests.slice(seenSaved).join("\n").includes(t)));
+  await d.close();
 
   // The host's one-shot artifact.
   const stage = (mode: number, revision = String(proof.revision)) => {
