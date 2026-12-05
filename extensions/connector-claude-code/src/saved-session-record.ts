@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, type BigIntStats } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 
@@ -31,9 +31,55 @@ export interface ClaudeLocalStore {
   readonly initialized: boolean;
 }
 
-/** A picker destination may be written only inside a project directory the host user controls. */
-export function ownsClaudeProject(info: BigIntStats): boolean {
-  return info.isDirectory() && Number(info.uid) === process.getuid?.() && (info.mode & 0o022n) === 0n;
+/** The host files that say who else can be in a group. A test passes its own copies. */
+export interface ClaudeAccountFiles {
+  readonly passwd: string;
+  readonly group: string;
+  readonly nsswitch: string;
+}
+const HOST_ACCOUNT_FILES: ClaudeAccountFiles = { passwd: "/etc/passwd", group: "/etc/group", nsswitch: "/etc/nsswitch.conf" };
+/** systemd's own user database answers only for its dynamic and home-directory accounts. */
+const SYSTEMD_ID_FLOOR = 60001;
+
+const accountRows = (text: string): string[][] =>
+  text.split("\n").filter((line) => line && !line.startsWith("#")).map((line) => line.split(":"));
+
+/** Accounts and groups come only from the local files, or from systemd, whose accounts never use
+ * an id below its range. Any other source, or a compat entry, may hold members the files omit. */
+function localAccountsOnly(files: ClaudeAccountFiles, gid: number): boolean {
+  if (gid >= SYSTEMD_ID_FLOOR) return false;
+  const lines = readFileSync(files.nsswitch, "utf8").split("\n").map((line) => line.split("#")[0].trim());
+  return ["passwd", "group"].every((database) => {
+    const line = lines.find((entry) => entry.startsWith(`${database}:`));
+    const sources = line?.slice(database.length + 1).trim().split(/\s+/).filter(Boolean) ?? [];
+    return sources.length > 0 && sources.every((source) => source === "files" || source === "systemd");
+  });
+}
+
+/** A group-writable folder is the user's own when its group is the user's primary group, lists
+ * no members, and is no other account's primary group. An unreadable file proves nothing. */
+function isPrivateGroup(gid: number, files: ClaudeAccountFiles): boolean {
+  if (gid !== process.getgid?.()) return false;
+  try {
+    if (!localAccountsOnly(files, gid)) return false;
+    const passwd = accountRows(readFileSync(files.passwd, "utf8"));
+    const group = accountRows(readFileSync(files.group, "utf8"));
+    if ([...passwd, ...group].some((row) => /^[+-]/.test(row[0]))) return false;
+    const groups = group.filter((row) => row[2] === String(gid));
+    const holders = passwd.filter((row) => row[3] === String(gid));
+    return groups.length === 1 && (groups[0][3] ?? "").trim() === "" &&
+      holders.length === 1 && holders[0][2] === String(process.getuid?.());
+  } catch {
+    return false;
+  }
+}
+
+/** A picker destination may be written only inside a project directory the host user controls.
+ * Under umask 0002, as on Debian and Ubuntu, Claude Code makes that directory group-writable, which
+ * is accepted only when the group is the user's private group. Others may never write it. */
+export function ownsClaudeProject(info: BigIntStats, files: ClaudeAccountFiles = HOST_ACCOUNT_FILES): boolean {
+  if (!info.isDirectory() || Number(info.uid) !== process.getuid?.() || (info.mode & 0o002n) !== 0n) return false;
+  return (info.mode & 0o020n) === 0n || isPrivateGroup(Number(info.gid), files);
 }
 
 /** Resolve only the pinned Linux layout with a plain project key. A custom key or a truncated

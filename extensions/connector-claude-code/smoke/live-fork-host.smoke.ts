@@ -8,6 +8,7 @@
  * history. A's transcript is only appended to, and A keeps serving turns without seeing B's.
  *
  * Run: COTAL_CLAUDE_FORK_BIN=/abs/path/to/claude tsx extensions/connector-claude-code/smoke/live-fork-host.smoke.ts
+ * Add SMOKE_SEAT_UMASK=002 to run the seats as on a host where each user has a private group.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -24,6 +25,8 @@ import { claudeConnector } from "../src/extension.js";
 const bin = process.env.COTAL_CLAUDE_FORK_BIN;
 if (process.platform !== "linux") skipSuite("Claude Code live forks are offered on Linux only");
 if (!bin) skipSuite("set COTAL_CLAUDE_FORK_BIN to an installed claude executable");
+const seatUmask = process.env.SMOKE_SEAT_UMASK ?? "022";
+if (!/^0[0-7]{2}$/.test(seatUmask)) throw new Error(`SMOKE_SEAT_UMASK must be a umask such as 022, not ${seatUmask}`);
 const { check, finish } = createSuite();
 
 const provider = await startMockProvider(["mock-model"]);
@@ -82,9 +85,10 @@ function launch(opts: LaunchOpts) {
   const env: NodeJS.ProcessEnv = { ...spec.env, HOME: home, TERM: "xterm-256color", COTAL_HOME: join(dir, "mesh-home"),
     ANTHROPIC_BASE_URL: provider.url.replace(/\/v1$/, ""), ANTHROPIC_AUTH_TOKEN: "mock", DISABLE_AUTOUPDATER: "1",
     PATH: [dirname(process.execPath), dirname(bin!), process.env.PATH].join(delimiter) };
-  // A fork is placed only in a project folder no one else can write to, so Claude Code creates its
-  // folders under umask 022 here, as on a host whose shared group cannot write the user's files.
-  const command = `umask 022; stty cols 160 rows 50; exec ${[spec.command, ...spec.args].map(quote).join(" ")}`;
+  // A fork is placed only in a project folder no other account can write to, so Claude Code creates
+  // its folders under umask 022 here. SMOKE_SEAT_UMASK=002 runs it as on a host whose users each have
+  // a private group, which needs the host user to have one.
+  const command = `umask ${seatUmask}; stty cols 160 rows 50; exec ${[spec.command, ...spec.args].map(quote).join(" ")}`;
   const child = spawn("script", ["-qfec", command, "/dev/null"], { cwd: work, env, stdio: ["pipe", "pipe", "pipe"] });
   let screen = "";
   const shows = (text: string) => screen.includes(text.replace(/\s/g, ""));

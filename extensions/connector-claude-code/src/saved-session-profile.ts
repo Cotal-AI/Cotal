@@ -41,7 +41,7 @@ export async function readClaudeSavedSessionProfile(opts: SavedSessionListOpts, 
       throw error;
     });
     if (project && !ownsClaudeProject(project))
-      return { supported: false, reason: "Saved sessions require a Claude project store writable only by the host user" };
+      return { supported: false, reason: "Saved sessions require a Claude project store that only the host user, or that user's private group, can write" };
     const { stdout: version } = await exec(bin, ["--version"], {
       cwd: opts.cwd, env: { ...storeEnv, PATH: env.PATH }, timeout: READ_TIMEOUT_MS, maxBuffer: 4096, windowsHide: true,
     });

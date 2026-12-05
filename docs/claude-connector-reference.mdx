@@ -1240,7 +1240,11 @@ into the mesh. It **forks**: Claude mints a *new* session id from that transcrip
 original is untouched.
 
 The local saved-session picker on Linux with Claude Code 2.1.332 lists sessions with transcripts
-up to 4 MiB from a project store writable only by the host user. The connector checks the
+up to 4 MiB from a project store that only the host user can write. Under umask 0002, as on
+Debian and Ubuntu, Claude Code makes that store group-writable. The connector accepts it only
+when the group is the user's private group: the user's primary group, with no members listed and
+no other account using it as a primary group, and with accounts read only from the local files
+or systemd. Any other group-writable store is refused. The connector checks the
 approved directory, store and revision, then creates the
 new native fork before any model turn. If the source changed before copying, list it again.
 Manager recovery reopens that fork, including one that never took a turn. A missing or replaced

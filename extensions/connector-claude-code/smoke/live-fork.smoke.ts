@@ -6,12 +6,14 @@
  *    mod answer, a running or newly started turn, a changed session, a linked, oversized, unterminated
  *    or foreign transcript, and one that changed between its two reads;
  *  - the launch (saved-session-fork.ts) takes a live snapshot only from a live store, and refuses one
- *    whose revision, session or folder does not match.
+ *    whose revision, session or folder does not match;
+ *  - the project store check accepts a store only its user can write, or one writable by that user's
+ *    private group read from local account files, and refuses every other group or others-writable store.
  *
  * Run: tsx extensions/connector-claude-code/smoke/live-fork.smoke.ts
  */
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LOCAL_FORK_SNAPSHOT_MAX_BYTES, type LaunchOpts } from "@cotal-ai/core";
@@ -19,7 +21,7 @@ import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { claudeConnector } from "../src/extension.js";
 import { claudeForkSource, type ClaudeTurnState } from "../src/fork-source.js";
 import { captureClaudeSavedSessionFork } from "../src/saved-session-fork.js";
-import { claudeLocalStore } from "../src/saved-session-record.js";
+import { claudeLocalStore, ownsClaudeProject } from "../src/saved-session-record.js";
 
 if (process.platform !== "linux") skipSuite("Claude Code live forks are offered on Linux only");
 const { check, finish } = createSuite();
@@ -99,6 +101,33 @@ try {
   const foreign = Buffer.from(row("user", dir, session, "elsewhere"));
   check("a snapshot recorded in another folder is refused", /does not match this launch/.test(
     refusal({ ...base, resumeSource: { cwd, store: "live:rt-1", revision: sha(foreign), snapshot: foreign } })));
+
+  const uid = process.getuid!(), gid = process.getgid!();
+  const store = join(dir, "store");
+  mkdirSync(store);
+  const accounts = (passwd: string, group: string, nsswitch = "passwd: files systemd\ngroup: files systemd\n") => {
+    const at = mkdtempSync(join(dir, "accounts-"));
+    const files = { passwd: join(at, "passwd"), group: join(at, "group"), nsswitch: join(at, "nsswitch.conf") };
+    writeFileSync(files.passwd, passwd); writeFileSync(files.group, group); writeFileSync(files.nsswitch, nsswitch);
+    return files;
+  };
+  const me = `seat:x:${uid}:${gid}::/home/seat:/bin/sh\n`;
+  const own = `seat:x:${gid}:\n`;
+  const owns = (mode: number, files: ReturnType<typeof accounts>) => {
+    chmodSync(store, mode);
+    return ownsClaudeProject(statSync(store, { bigint: true }), files);
+  };
+  check("a project store only its user can write is accepted", owns(0o755, accounts("", "")));
+  check("a group-writable store in the user's private group is accepted", owns(0o775, accounts(me, own)));
+  check("a group-writable store whose group lists a member is refused", !owns(0o775, accounts(me, `seat:x:${gid}:other\n`)));
+  check("a group-writable store whose group is another account's primary group is refused",
+    !owns(0o775, accounts(`${me}other:x:${uid + 1}:${gid}::/home/other:/bin/sh\n`, own)));
+  check("a group-writable store whose group is not listed is refused", !owns(0o775, accounts(me, "")));
+  check("a group-writable store is refused when accounts also come from a network source",
+    !owns(0o775, accounts(me, own, "passwd: files ldap\ngroup: files\n")));
+  check("a group-writable store is refused when the account files carry a compat entry",
+    !owns(0o775, accounts(me, `${own}+:::\n`)));
+  check("a store others can write is refused even in the user's private group", !owns(0o777, accounts(me, own)));
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
