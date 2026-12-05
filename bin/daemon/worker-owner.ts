@@ -16,7 +16,7 @@ import { workerChannel, workerCalls } from "./worker-channel.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS, DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
 import type { DaemonStatus } from "./protocol.js";
 import type { DaemonRequestWorker, ServeOptions } from "./server.js";
-import type { ServiceConnections } from "./service.js";
+import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
 import { notifySystemd, notifySystemdStartup, workerStartupSilenceMs } from "./systemd-notify.js";
 
 type Pending = {
@@ -398,7 +398,7 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
     version: opts.version, startedAt, uptimeMs: 0, hostedHandoff: true };
   let waiting: DaemonStatus["generation"];
   const sockets = new Set<Socket>();
-  const project = (snapshot: DaemonStatus) => ownerStatus(snapshot, startedAt, waiting);
+  const project = (snapshot: DaemonStatus) => ({ ...ownerStatus(snapshot, startedAt, waiting), ...serviceReconnectStatus(services) });
   const status = () => project(published);
   const publish = (peer: Peer, snapshot: DaemonStatus) => {
     peer.snapshot = snapshot;

@@ -125,12 +125,12 @@ test("every space state the daemon can report has a decided label", () => {
   const service = members(/export type ServiceConnectionState =([^;]+);/);
   const manager = members(/export interface HostedManager \{[\s\S]*?\n  readonly state: ([^;]+);/);
   const connection = members(/export interface ManagerConnection \{[\s\S]*?\n  readonly state: ([^;]+);/);
-  assert.equal(service.length, 16);
+  assert.equal(service.length, 17);
   assert.equal(manager.length, 6);
   assert.deepEqual(connection, ["offline", "unreachable"]);
   // The daemon reports an answering Manager as connected, and a lost connection by its kind.
   const reported = [...new Set([...service, ...manager.filter(state => state !== "answering"), ...connection])];
-  assert.equal(reported.length, 22);
+  assert.equal(reported.length, 23);
   assert.deepEqual(reported.filter(state => !spaceStateKnown(state)), []);
   assert.equal(spaceStateKnown("a state added later"), false);
 });

@@ -150,6 +150,7 @@ export interface DaemonStatus {
   /** Optional for older daemon clients. Shared with desktop status readers. */
   readonly update?: DaemonUpdateStatus;
   readonly account?: AccountComputerStatus;
+  readonly reconnectNotSaved?: readonly string[];
   readonly generation?: { readonly installed: string; readonly running: string; readonly waiting: string };
   readonly managers?: readonly HostedManager[];
   readonly agents?: readonly HostedAgents[];
@@ -266,7 +267,7 @@ export type RegisterResult =
  *  and `reason` is a fixed stock code (or `unrecognized`). */
 export type ServiceConnectionState =
   | "not-requested" | "not-registered" | "not-signed-in" | "unsupported" | "approval-pending" | "refused" | "account-mismatch" | "conflict"
-  | "connecting" | "connected" | "unavailable" | "ended" | "disconnected" | "local-state-error" | "credential-not-yet-valid" | "credential-expired";
+  | "connecting" | "connected" | "reconnect-not-saved" | "unavailable" | "ended" | "disconnected" | "local-state-error" | "credential-not-yet-valid" | "credential-expired";
 export interface ServiceConnectionResult {
   readonly registrationRepairUnconfirmed?: true;
   readonly removedRecords?: readonly string[];

@@ -147,8 +147,10 @@ function readSurface(anyConnected: boolean): SurfaceState {
   if (initialized && serviceAvailability === "stopped") return surfaceState({ rows: [], anyConnected: false, service: serviceAvailability });
   const frame = serviceStatus as (SurfaceFrame & { account?: ComputerAccount & { accounts?: ComputerAccount[] } }) | undefined;
   const account = computerAccount ?? (frame?.account?.accounts ? undefined : frame?.account);
-  const rows = frame?.account?.accounts?.flatMap(computerSpaces) ?? (account ? computerSpaces(account) : []);
-  const refused = new Set(rows.filter(spaceConnectionRefused).map(row => row.space));
+  const unsaved = [...computerRows.values()].filter(row => row.observed === "reconnect-not-saved");
+  const accountRows = frame?.account?.accounts?.flatMap(computerSpaces) ?? (account ? computerSpaces(account) : []);
+  const rows = [...accountRows.filter(row => !unsaved.some(item => item.space === row.space)), ...unsaved];
+  const refused = new Set(rows.filter(row => spaceConnectionRefused(row) || row.observed === "reconnect-not-saved").map(row => row.space));
   const managers = Array.isArray(serviceStatus?.managers) ? serviceStatus.managers : [];
   const readySpaces = new Set<string>(frame?.account?.accounts
     ? managers.filter(manager => typeof manager?.space === "string" && launchReady(manager) && !refused.has(manager.space)).map(manager => manager.space)
@@ -973,7 +975,7 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
   detail.append(dot, `${status}${reason ? `: ${reason}` : ""}`);
   const restore = accountRow?.observed === "removed on this computer";
   const recovery = accountRow?.custodyRecovery;
-  const fix = failedApproval ?? (accountRow && (accountRow.lastRefusal || accountRow.removalNeedsRepair || accountRow.hostingNeedsRepair || accountRow.serviceIdentityNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined);
+  const fix = failedApproval ?? (accountRow && (accountRow.lastRefusal || accountRow.observed === "reconnect-not-saved" || accountRow.removalNeedsRepair || accountRow.hostingNeedsRepair || accountRow.serviceIdentityNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined);
   const label = fix?.label ?? (restore ? "Add" : REMOVE_SPACE_LABEL);
   const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
   button.addEventListener("click", () => {
@@ -1402,7 +1404,8 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   if (typeof status.computer === "string") renderComputerName(status.computer);
   const space = selectedSpace();
   const frameAccount = activeComputerAccount(status.account as ComputerAccount & { accounts?: ComputerAccount[] } | undefined, signedInProvider ?? providers.get(space));
-  const refusedSpaces = new Set((frameAccount ? computerSpaces(frameAccount) : []).filter(spaceConnectionRefused).map(row => row.space));
+  const reconnect = Array.isArray(status.reconnectNotSaved) ? status.reconnectNotSaved.filter((name): name is string => typeof name === "string") : [];
+  const refusedSpaces = new Set([...reconnect, ...(frameAccount ? computerSpaces(frameAccount) : []).filter(spaceConnectionRefused).map(row => row.space)]);
   const recovered = ready && !upgradeNeeded && !setupActive && !loginActive && !refusedSpaces.has(space) && applicationRefusals.has(space) ? await checkConnectorRecovery(space, current) : undefined;
   if (!current()) return;
   observedReadySpaces = Array.isArray(status.managers) ? status.managers.filter(launchReady).map(item => String(item.space)).filter(name => !applicationRefusals.has(name)) : [];
@@ -1426,7 +1429,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
       const serviceIdentityNeedsRepair = serviceIdentityRepair.get(row.space);
       return row.desired && row.observed !== "removed on this computer" && serviceIdentityNeedsRepair ? { ...row, serviceIdentityNeedsRepair } : row;
     });
-    for (const row of computerSpaces({ spaces })) {
+    for (const row of computerSpaces({ spaces }).filter(row => !reconnect.includes(row.space))) {
       computerRows.set(row.space, row);
       connections.set(row.space, !spaceConnectionRefused(row) && row.observed === "connected" && observedReadySpaces.includes(row.space) ? "launch-ready" : row.observed);
     }
@@ -1435,12 +1438,14 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
     else if (launchReady(manager) && observedReadySpaces.includes(space)) { instances.set(space, manager.instanceId); }
     else instances.delete(space);
     if (applicationRefusals.get(space) === "approval-pending" && !refusedSpaces.has(space)) connections.set(space, "approval-pending");
+    showUnsavedReconnects(reconnect);
     connection = { space, state: connections.get(space) ?? "ready" };
     if (computerAccount.mode === "account" || computerAccount.mode === "sign-in-required" || isSignedOutComputerAccount(computerAccount) || computerRows.size || listOpened) { listOpened = true; showStage("finished"); buttons(); return; }
   }
+  showUnsavedReconnects(reconnect);
   for (const name of observedReadySpaces) connections.set(name, "launch-ready");
   for (const [name, value] of connections) if (value === "launch-ready" && !observedReadySpaces.includes(name)) connections.delete(name);
-  const otherSpaces = [...accountSpaces.keys()].filter(name => name !== space && !observedReadySpaces.includes(name));
+  const otherSpaces = [...accountSpaces.keys()].filter(name => name !== space && !reconnect.includes(name) && !observedReadySpaces.includes(name));
   if (otherSpaces.length) void checkOtherSpaces(otherSpaces, current);
   if (connections.size && !editing && !linked) listOpened = true;
   if (!space && !editing && !setupActive && Array.isArray(status.managers) && status.managers.some(item => item.state === "starting")) { listOpened = true; showStage("finished"); buttons(); return; }
@@ -1451,6 +1456,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   }
   if (space && !editing && !setupActive && !choosingSpace) {
     const manager = Array.isArray(status.managers) ? status.managers.find((item) => item.space === space) : undefined;
+    if (reconnect.includes(space)) { connection = { space, state: "reconnect-not-saved" }; buttons(); return; }
     if (recovered || launchReady(manager) && !applicationRefusals.has(space)) { instances.set(space, recovered ?? manager.instanceId); state("launch-ready", space); buttons(); return; }
     instances.delete(space);
     if (manager?.connection) {
@@ -1473,6 +1479,16 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
     if (manager?.reason && !stillStarting) refusal(new DaemonRefusal("MANAGER_UNAVAILABLE", forTerminal(manager.reason) ? "The agent host for this space stopped." : `The agent host for this space stopped. The background service said: ${manager.reason}`), true);
   } else { state("ready", space); if (stage === "connect") showStage("connect"); }
   buttons();
+}
+function showUnsavedReconnects(spaces: readonly string[]): void {
+  for (const [space, row] of computerRows) if (row.observed === "reconnect-not-saved" && !spaces.includes(space)) {
+    computerRows.delete(space); connections.delete(space);
+  }
+  for (const space of spaces) showUnsavedReconnect(space);
+}
+function showUnsavedReconnect(space: string): void {
+  computerRows.set(space, { space, desired: true, observed: "reconnect-not-saved" });
+  connections.set(space, "reconnect-not-saved");
 }
 async function checkOtherSpaces(names: readonly string[], current: () => boolean): Promise<void> {
   for (const name of names) {
@@ -1877,7 +1893,9 @@ el("connect").addEventListener("click", () => void action(async () => {
     progress = progressNames.map(() => "done"); renderProgress();
     addedManager = addingSpace ? instances.get(space) : undefined;
     completedSetup = true; addingSpace = false; choosingSpace = false; listOpened = true;
-    state("launch-ready", space); notice(""); showStage("finished", true);
+    if (result.state === "reconnect-not-saved") { showUnsavedReconnect(space); connection = { space, state: "reconnect-not-saved" }; }
+    else state("launch-ready", space);
+    notice(""); showStage("finished", true);
   } catch (error) {
     if (visit !== homeVisit) { refreshAfterAction = true; return; }
     const failed = progress.indexOf("failed");

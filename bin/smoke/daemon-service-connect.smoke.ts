@@ -156,6 +156,8 @@ const retainedIncompatibleWorker = process.argv.includes("--retained-incompatibl
 const retainedInterruptedUpdate = process.argv.includes("--retained-interrupted-update");
 // AGTEC-7275 qualification: the retained-Manager slice still restarts the daemon's serving sockets.
 const retainedServiceConnection = process.argv.includes("--retained-service-connection");
+const intentSaveOnly = process.argv.includes("--intent-save-only");
+const doneWithIntentSave = Symbol("intent save fixture finished");
 const retainedWorkerDeath = process.argv.includes("--retained-worker-death");
 const retainedRenewal = process.argv.includes("--retained-service-renewal");
 const retainedRequests = process.argv.includes("--retained-service-requests");
@@ -1384,6 +1386,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       assignmentDigest = a.decided.approval?.assignment.assignmentDigest ?? "";
       approvedInstance = identityOf(ON)!.instanceId;
       check("C2 instrument: fixture operator bound and fixture owner approved through the stock host", a.bound.state === "bound" && a.decided.state === "approved", a);
+      if (intentSaveOnly) return;
       const r = await connectS(ON);
       const spaceSays = await instanceStatus(ON);
       check("C2 connected", r.ok === true && stateOf(r) === "connected", r);
@@ -1394,6 +1397,40 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
         filesUnder(daemonDir).filter((p) => p.includes("service-renewal") && p.endsWith(".json")).every((p) => (statSync(join(daemonDir, p)).mode & 0o777) === 0o600)
         && filesUnder(daemonDir).some((p) => p.includes("service-renewal")));
     });
+
+    if (intentSaveOnly) {
+      await cell("reconnect intent write refused by the filesystem", async () => {
+        await pauseFixtureConnection();
+        const intent = intentFile(ON);
+        mkdirSync(intent, { mode: 0o700 });
+        const connected = await desktop({ op: "service-connect", space: ON });
+        const current = await desktop({ op: "service-status", space: ON });
+        const broker = await instanceStatus(ON);
+        assert.equal(broker, "ready", "the real transport came up despite the write fault");
+        assert.ok(statSync(intent).isDirectory());
+        console.log(`  Reconnect write blocked by a directory at the intent path; authority=${broker}; desktop connect=${connected.result?.state}; desktop status=${current.result?.state}`);
+        await d.close();
+        d = await serveDaemon({ paths, version: fixtureVersion, peerUid, sessionDir: home });
+        const afterRestart = await desktop({ op: "service-status", space: ON });
+        console.log(`  Same daemon home after restart: desktop status=${afterRestart.result?.state}`);
+        assert.notEqual(afterRestart.result?.state, "connected", "no usable reconnect intent existed");
+        assert.notEqual(connected.result?.state, "connected", "desktop must see that reconnect intent was not saved");
+        assert.equal(current.result?.state, "reconnect-not-saved", "the next status read must preserve the failure");
+        assert.equal((await desktop({ op: "service-connect", space: ON })).result?.state, "reconnect-not-saved");
+        assert.deepEqual((await desktop({ op: "status" })).result?.reconnectNotSaved, [ON]);
+        const plan = (await desktop({ op: "repair-plan", space: ON })).result;
+        assert.deepEqual(plan?.steps.map((step: any) => [step.step, step.outcome]), [["space-reconnect", "fix"]]);
+        renameSync(intent, `${intent}.obstruction`);
+        const repaired = await desktop({ op: "repair-apply", space: ON, digest: plan.digest, consent: [] });
+        assert.equal(repaired.result?.repaired, true, JSON.stringify(repaired));
+        assert.equal(JSON.parse(readFileSync(intent, "utf8")).space, ON);
+        await d.close();
+        d = await serveDaemon({ paths, version: fixtureVersion, peerUid, sessionDir: home });
+        assert.equal(await waitState(ON, state => state === "connected"), "connected");
+        console.log("  Scoped Repair saved the intent; the next restart reconnected the space.");
+      });
+      throw doneWithIntentSave;
+    }
 
     await cell("D0 current desktop connection has no hosted launch target", async () => {
       const registered = await desktop({ op: "register", space: ON });
@@ -8063,8 +8100,10 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
     await d.close(); brokerPath.close(); for (const s of pathSockets) s.destroy();
   }
 } catch (e) {
-  fail++;
-  console.error("  ✗ smoke crashed:", e instanceof Error ? (e.stack ?? e.message) : e);
+  if (e !== doneWithIntentSave) {
+    fail++;
+    console.error("  ✗ smoke crashed:", e instanceof Error ? (e.stack ?? e.message) : e);
+  }
 } finally {
   for (const h of handles) await h.close().catch(() => {});
   for (const r of relays) r.close();

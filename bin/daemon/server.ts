@@ -196,6 +196,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       startedAt: s.startedAt,
       managers: s.managers?.map(({ observedAt: _o, startup, ...m }) => ({ ...m, startup: startup && { progress: startup.progress, lastLine: startup.lastLine } })),
       account: normAccount(s.account),
+      reconnectNotSaved: s.reconnectNotSaved,
       agents: s.agents?.map(({ observedAt: _o, ...a }) => a),
       update: s.update,
       generation: s.generation,
