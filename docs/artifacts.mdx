@@ -88,7 +88,88 @@ everything else.
 The binding names where bytes sit. It is not a grant: every read still passes the channel read
 check.
 
+## The `s3` store sends bytes straight to the bucket
+
+`@cotal-ai/artifact-store-s3` is a store for any S3-compatible service. With it, no artifact byte
+passes through the delivery daemon or the broker. The daemon still makes every decision. It checks
+the caller, the size, the channel read and the attachment, then hands the caller a short-lived link,
+and the bytes go between the caller and the bucket.
+
+- **Put.** `put-begin` returns a link for one PUT. The declared SHA-256 and length are signed into
+  it, so the store refuses any other bytes. The client sends the bytes, then calls `put-commit`.
+  Commit asks the store for its own record of the upload: its SHA-256, which must be a full-object
+  checksum, and its length. Anything else is refused by name and the upload ends. Only then does
+  the store copy the upload to its kept place, with fixed safe headers. The uploaded copy is removed
+  once its link has expired, so the link cannot be used to store it again.
+- **Fetch.** Each `fetch-chunk` returns a link for one byte range of at most 8 MiB, after the same
+  read and attachment checks as before. Revoking a reader stops the next range, not one already handed
+  out.
+- **Links.** A link works for at most 5 minutes and is good for one key or one range. It is a bearer:
+  anyone who holds it can use it until it expires. Links appear only in the endpoint's replies. They
+  are never written to a message, a history row or a log.
+- **Clients.** `putArtifact` and `fetchArtifact` in `@cotal-ai/core` handle both stores. A client from
+  before this release cannot upload to or download from an `s3` space. It gets a refusal that says so.
+
+### Setting it up
+
+Install the store and bind a space to it:
+
+```bash
+cotal ext add @cotal-ai/artifact-store-s3
+```
+
+Then write three entries beside the space's artifacts endpoint material. `writeArtifactStoreS3Material`
+in `@cotal-ai/workspace` writes all three:
+
+- `store-binding`: `s3`.
+- `s3-config.json`: `{"endpoint", "region", "bucket", "forcePathStyle", "linkTtlSeconds"}`. Leave out
+  `endpoint` for AWS. `linkTtlSeconds` defaults to 300 and may not be higher.
+- `s3-credentials.json`: one key pair per role. Each role needs only what its row lists:
+
+| Role | May | Under |
+| --- | --- | --- |
+| `uploadSigner` | `PutObject` (it only signs links) | `staging/<space>/` |
+| `downloadSigner` | `GetObject` (it only signs links) | `objects/<space>/` |
+| `verifier` | `HeadObject` with checksums, `ListBucket` | both |
+| `promoter` | `CopyObject` from `staging/` to `objects/` | both |
+| `sweeper` | `ListBucket`, `DeleteObject` | both |
+
+The roles may share one key on a mesh you run yourself, but then you give up the isolation between
+them. `<space>` is the SHA-256 of the space name. Keep the bucket private, turn on default encryption,
+and add a lifecycle rule that removes objects under `staging/` after one day.
+
+The daemon tests the bucket itself before it serves a space on it, then once a day. It checks that a
+link refuses other bytes, a missing or changed checksum, a different length, another content type,
+unsigned extra headers, a second use and another range. It also checks that the store reports a
+full-object SHA-256, that its copy keeps it with the safe headers, and that a missing object reads
+as missing. A store that fails is not used. If the daily test fails, new links are refused until it
+passes again. Some S3-compatible servers do not report a full-object checksum, and they cannot be
+used.
+
+Keys and config are read when the daemon binds `artifacts`, at start and when its credentials
+change. A new key takes effect then.
+
+### Storage generations
+
+Every key of a space sits under a storage generation that the daemon picks the first time it needs
+one. A restore brings the artifact index back empty, as with `jetstream`, so the next upload starts a
+new generation. The old generation's objects are not read, signed or swept again.
+
+Pointing a space at another bucket while it holds artifacts stops the daemon with a refusal. Put the
+old store back, or remove the space's artifact index with the mesh stopped (`cotal clean store`).
+
+Old generations are not removed automatically. `listArtifactGenerations` and
+`removeArtifactGeneration` in `@cotal-ai/artifact-store-s3` list and remove them. Removal refuses to
+touch the generation in use, and refuses when it cannot read the index to prove that. It records each
+run in `.cotal/artifact-teardown/`. It finishes only after it sees the prefixes empty twice, the
+second time after every link of that generation has expired. A request the store accepted earlier
+may still land later. Run it again if you see one.
+
 ## Limits in this release
+
+- On the `s3` store, a link already handed out keeps working until it expires, even after the reader
+  loses access. The store also sees each uploader's and reader's network address.
+- On the `s3` store, uploads are single PUTs, so the per-artifact limit stays at 256 MiB.
 
 - A reference posted on a second channel for bytes already attached on another channel, and never
   confirmed there, is not logged. Readers on that channel are refused with nothing logged.
