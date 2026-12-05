@@ -72,7 +72,6 @@ export const OFFICIAL_CLIENT_APPS: Readonly<Record<string, { readonly package: s
  *  for {@link OFFICIAL_RUNTIMES}: the command exists only once `cotal ext add` installs it. */
 export const OFFICIAL_COMMANDS: Readonly<Record<string, string>> = {
   acp: "@cotal-ai/acp",
-  "browser-use": "@cotal-ai/browser-use",
   linear: "@cotal-ai/linear",
 };
 
