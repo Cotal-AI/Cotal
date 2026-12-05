@@ -23,7 +23,8 @@ assert(!offlineOperation || mode === 'retained' && ['stop', 'remove', 'sign-out'
 const slowSignIn = mode === 'slow-sign-in';
 const signInDelaySeconds = Number(process.env.SIGN_IN_DELAY_SECONDS || 0);
 assert(Number.isInteger(signInDelaySeconds) && signInDelaySeconds >= 0 && signInDelaySeconds <= 600, 'SIGN_IN_DELAY_SECONDS must be whole seconds from 0 to 600');
-const recovering = process.env.RECOVER_AFTER_SETUP === 'true';
+const recovering = process.env.RECOVER_AFTER_SETUP === 'true' || process.env.RECOVER_AFTER_SETUP === 'held';
+const heldOutage = process.env.RECOVER_AFTER_SETUP === 'held';
 const expiring = process.env.RECOVER_AFTER_SETUP === 'expired';
 const tokenCredential = { expired: expiring, reads: 0 };
 const signInDelay = { seconds: signInDelaySeconds };
@@ -408,6 +409,7 @@ const SERVICE_LABEL = 'ai.cotal.daemon';
 const OBSERVE_AFTER_READY_MS = 45_000;
 const AFTER_SETUP_OBSERVE_MS = 240_000;
 const TERMINAL_OBSERVE_MS = 90_000;
+const HELD_OUTAGE_MS = 150_000;
 // Setup reports every 10 s while it waits. The rest is the cell's own timing: stderr arrives in chunks and a line is stamped when this process reads it.
 const LONGEST_SILENCE_MS = 12_000;
 
@@ -499,7 +501,23 @@ async function finishExpired(record, exit, setupEndedAt, space) {
   console.log('GREEN', report.verdict);
 }
 
+async function holdOutage(record, setupEndedAt, space) {
+  const held = record.heldOutage = { windowMs: HELD_OUTAGE_MS, samples: [] };
+  for (const end = Date.now() + HELD_OUTAGE_MS; Date.now() < end; await delay(10_000)) {
+    const row = await cli('daemon', 'status', '--json');
+    const manager = row.code === 0 ? JSON.parse(row.stdout).result.managers?.find(item => item.space === space) : undefined;
+    held.samples.push({ afterSetupMs: Date.now() - setupEndedAt, managerState: manager?.state ?? null, restarts: manager?.restarts ?? null, startupFailure: manager?.startupFailure ?? null, startupCause: manager?.startupCause ?? null, connection: manager?.connection ?? null, reason: manager?.reason ?? null });
+  }
+  const rows = held.samples.filter(row => row.managerState === 'restarting');
+  held.restartingSamples = rows.length;
+  held.maxRestarts = Math.max(0, ...held.samples.map(row => row.restarts ?? 0));
+  held.withCause = rows.filter(row => row.startupCause === 'sign-in-unreachable').length;
+  held.withoutCause = rows.length - held.withCause;
+  console.log('SLOW SIGN-IN HELD OUTAGE', JSON.stringify({ restartingSamples: held.restartingSamples, withCause: held.withCause, withoutCause: held.withoutCause, maxRestarts: held.maxRestarts, states: [...new Set(held.samples.map(row => row.managerState))] }));
+}
+
 async function finishRecovery(record, exit, setupEndedAt, space) {
+  if (heldOutage) await holdOutage(record, setupEndedAt, space);
   signInDelay.seconds = 0;
   record.switchedToFastAfterSetupMs = Date.now() - setupEndedAt;
   await observeAfterSetup(record, space, setupEndedAt);
@@ -510,6 +528,7 @@ async function finishRecovery(record, exit, setupEndedAt, space) {
     recovered: { pass: answered !== undefined, answeredByItselfAfterMs: answered ?? null, setupCode: exit.code },
     noRestart: { pass: keys.size === 1 && (runs === undefined || runs === 1), startCount: keys.size, launchdRuns: runs ?? 'unparsed' },
     setupPartial: { pass: exit.code === 4 && /OPERATION_PARTIAL/.test(exit.stdout), code: exit.code },
+    ...(heldOutage ? { rowShown: { pass: record.heldOutage.restartingSamples >= 3 && record.heldOutage.withCause === record.heldOutage.restartingSamples && record.heldOutage.maxRestarts >= 2, ...record.heldOutage, samples: undefined } } : {}),
   };
   console.log('SLOW SIGN-IN RECOVERY VERDICTS', JSON.stringify(record.verdicts));
   const failed = Object.entries(record.verdicts).filter(([, row]) => !row.pass).map(([name]) => name);
