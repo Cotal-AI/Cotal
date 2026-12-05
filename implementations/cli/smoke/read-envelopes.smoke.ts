@@ -187,6 +187,14 @@ for (const state of ["prepared", "offline", "signed-in"] as const) {
       mode: "open", origin: "up", ts: new Date(0).toISOString(),
     }));
     const noLauncher = { PATH: "" };
+    const manual = join(store, "meshes", "manual.json");
+    writeFileSync(manual, JSON.stringify({ space: "manual", root: project, server: `nats://127.0.0.1:${await freePort()}`, mode: "open", origin: "manual", ts: new Date(0).toISOString() }));
+    const miss = run(["ps", "--space", "manual", "--json"], noLauncher);
+    const forget = /To unregister this space, run `([^`]+ space forget manual)`$/.exec(miss.envelope?.error?.remedy ?? "")?.[1];
+    const retained = existsSync(manual);
+    const removed = forget ? run(forget, noLauncher) : undefined;
+    check("a roster miss retains a manual registration until its printed forget command is run",
+      miss.status === 2 && miss.envelope?.error?.code === "TARGET_UNAVAILABLE" && retained && removed?.status === 0 && !existsSync(manual) && existsSync(join(store, "meshes", "offline.json")), shown(miss));
     const badLabel = run(["send", "--to", "reader/role", "message", "--space", "offline", "--json"], noLauncher);
     const lookup = /`([^`]+ who --all --json --space offline)`/.exec(badLabel.envelope?.error?.remedy ?? "")?.[1];
     const roster = lookup ? run(lookup, noLauncher) : undefined;

@@ -113,9 +113,9 @@ const statusOnSelection = (text: ReturnType<typeof run>, json: ReturnType<typeof
   text.status === 0 && /^Mesh: sel07$/m.test(text.stdout) && /^Selected space  → sel07$/m.test(text.stdout) &&
     !/^This folder$/m.test(text.stdout) && json.envelope?.target?.space === "sel07" &&
     json.envelope.result?.selected?.space === "sel07" && json.envelope.result.selected.resolved === true;
-const selectedRefusal = (r: ReturnType<typeof run>) => refusedWith(r, "TARGET_UNAVAILABLE",
-  'no broker answered at nats://127.0.0.1:24712 from this machine; "sel07" is still registered here',
-  `check the address and connection to the host; start the broker there if it is stopped. To unregister this space, run \`${launcher} space forget sel07\``) && r.envelope?.target?.space === "sel07";
+const selectedRefusal = (r: ReturnType<typeof run>) => r.status === 2 && r.envelope?.target?.space === "sel07" && r.envelope.error?.code === "TARGET_UNAVAILABLE" &&
+  r.envelope.error.message === 'no broker answered at nats://127.0.0.1:24712 from this machine; "sel07" is still registered here' &&
+  /^check the address and connection to the host; start the broker there if it is stopped\. To unregister this space, run `[^`]+ space forget sel07`$/.test(r.envelope.error.remedy ?? "");
 
 const before = run(["whoami", "--json"]);
 check("control: with nothing recorded, the root names no space and borrows none", before.status === 2 && before.envelope?.error?.code === "TARGET_NOT_FOUND" && before.envelope.error.message === `no space is registered or prepared here for ${root}`, shown(before));
