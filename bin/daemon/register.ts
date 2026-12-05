@@ -209,9 +209,9 @@ async function sendRegister(space: string, home: string, signal?: AbortSignal, o
     }));
   } catch (error) {
     observe?.(error, join(daemonRegisterFile(space, home), ".."));
-    if (observe && isDiskFull(error)) return { outcome: "local-state-error", space, message: diskFullRefusal("register").message };
-    return { outcome: "local-state-error", space,
-      message: "the daemon could not read or create its local registration request; inspect register-request.json and its permissions, and restore the original record if damaged" };
+    if (isDiskFull(error)) return { outcome: "local-state-error", space, message: diskFullRefusal("register").message };
+    return { outcome: "local-state-error", space, reason: "saved-service-request",
+      message: "Cotal couldn't read this computer's earlier registration request for this space, so it can't safely make a new one." };
   }
   if (record.instanceId !== ready.instanceId || record.bodyDigest !== bodyDigest)
     return { outcome: "conflict", space, requestId: record.requestId,

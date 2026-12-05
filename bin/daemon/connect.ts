@@ -24,7 +24,7 @@ import { fetchIdpJwt, IdpRateLimitedError, IdpSessionRejectedError, IdpTokenServ
 import type { ConnectCheckResult } from "./protocol.js";
 import { daemonCommandCopy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import { diskFullRefusal } from "./disk-state.js";
-import { DAEMON_ENDPOINT, daemonIdentityFile, hasDaemonServiceRegistrationRecords, parseDaemonServiceIdentity, SERVICE_IDENTITY_KIND, type DaemonServiceIdentity } from "./service-records.js";
+import { DAEMON_ENDPOINT, daemonIdentityFile, hasDaemonServiceRegistrationRecords, parseDaemonServiceIdentity, serviceIdentityRepairState, SERVICE_IDENTITY_KIND, type DaemonServiceIdentity } from "./service-records.js";
 import type { ObserveWrite } from "./write-observation.js";
 
 /** Shared diagnosis when the live authority no longer matches the daemon's pinned account. */
@@ -120,9 +120,13 @@ export async function connectCheck(space: string, home: string = homeCotalDir(),
       message: "This computer's registration in this space was lost. Repair registers it again.",
       remedy: `Choose Repair for this space in the app, or run ${codeSpan(daemonCommandCopy("repair", home))}.` };
     observe?.(error, join(daemonIdentityFile(space, home), ".."));
-    if (observe && isDiskFull(error)) return { outcome: "local-state-error", space, message: diskFullRefusal("connect-check").message };
-    return { outcome: "local-state-error", space,
-      message: "the daemon could not read or create its local service identity; inspect service-identity.json and its permissions, and restore the original record if damaged" };
+    if (isDiskFull(error)) return { outcome: "local-state-error", space, message: diskFullRefusal("connect-check").message };
+    try {
+      if (serviceIdentityRepairState(space, home)?.kind === "damaged") return { outcome: "local-state-error", space, reason: "saved-service-identity",
+        message: "This computer's saved registration for this space can't be used. Repair registers it again." };
+    } catch { /* The daemon could not establish that the saved identity can be repaired. */ }
+    return { outcome: "local-state-error", space, reason: "saved-service-request",
+      message: "Cotal couldn't read this computer's earlier registration request for this space, so it can't safely make a new one." };
   }
   if (identity.accountPublicKey !== accountPublicKey)
     return { outcome: "account-mismatch", space, pinnedAccountPublicKey: identity.accountPublicKey, observedAccountPublicKey: accountPublicKey,

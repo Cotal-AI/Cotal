@@ -460,6 +460,8 @@ export interface RefusalView { title: string; description: string; action: "logi
 export function refusalView(code: string, applications: readonly string[] = []): RefusalView {
   const repair = (title: string, description: string): RefusalView => ({ title, description, action: "repair", label: "Repair" });
   switch (code) {
+    case "SAVED_SERVICE_IDENTITY": return repair("This computer's saved registration for this space can't be used. Repair registers it again.", "");
+    case "SAVED_SERVICE_REQUEST": return { title: "Cotal couldn't read this computer's earlier registration request for this space, so it can't safely make a new one.", description: "", action: "none", label: "" };
     case "NO_AVAILABLE_CONNECTOR": return { title: "No agent app is installed", description: `Set up ${applications.length ? new Intl.ListFormat("en", { type: "disjunction" }).format(applications) : "an agent app"}. Cotal checks again when you return.`, action: "apps", label: "Set up agent apps" };
     case "SEATS_ACTIVE": return { title: "Agent sessions are still running", description: "The connection cannot be updated while agent applications are using it. Stop those sessions, then check again.", action: "connect", label: "Check again" };
     case "DENIED": return { title: "Sign-in was declined", description: "This computer was not approved in your browser. You can try again when you are ready.", action: "login", label: "Try sign-in again" };

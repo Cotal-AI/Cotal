@@ -215,6 +215,11 @@ test("another installation's service offers Repair, and a bare conflict is not t
     label: "Repair",
   });
   assert.equal(refusalView("CONFLICT").title, "Something on this computer needs fixing", "a conflict that names no installation does not claim one");
+  assert.deepEqual(refusalView("SAVED_SERVICE_IDENTITY"), {
+    title: "This computer's saved registration for this space can't be used. Repair registers it again.",
+    description: "", action: "repair", label: "Repair",
+  });
+  assert.equal(refusalView("SAVED_SERVICE_REQUEST").action, "none");
   assert.equal(refusalView("CONFLICT").action, "repair");
   const refused = () => { requireResult({ v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: "the background service was set up by another Cotal installation", remedy: "run setup from /usr/local/lib/node_modules/cotal-ai/bin/cotal.js" } }); };
   assert.throws(refused, (error: { remedy?: string; message: string }) => error.remedy === undefined && !/\/usr\/local|`/.test(error.message));

@@ -1712,7 +1712,7 @@ el("recover").addEventListener("click", () => {
   if (!keepNotAnswering && !keepInterrupted) problem = undefined;
   notice("");
   if (recovery === "login") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
-  else if (recovery === "repair") void action(openRepair);
+  else if (recovery === "repair") void action(() => openRepair(problem === "SAVED_SERVICE_IDENTITY" ? selectedSpace() : undefined));
   else if (recovery === "installer") void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal);
   // Setup stopped partway: check for an update if none is held, then apply the verified version offered.
   else if (recovery === "reinstall") void reinstallAfterStop();
