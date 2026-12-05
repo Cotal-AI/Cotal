@@ -1,5 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { inspectInstalledUpdateRoute } from './daemon-cell-diagnostics.mjs';
@@ -76,6 +77,50 @@ export function packageVersionIn(folder) {
     const { name, version } = JSON.parse(readFileSync(join(folder, 'package.json'), 'utf8'));
     return typeof version === 'string' ? { name: typeof name === 'string' ? name : undefined, version } : 'unreadable';
   } catch { return 'unreadable'; }
+}
+
+/** The update's private copy of the identity helper lives in `<TEMP>\cotal-update-*\cotal-update-npm-*\.binding-*`.
+ *  Walk `temp` for such a folder and record, per folder, when it was first and last seen, the file name, size and
+ *  sha256 of what it holds, and its access list as `icacls` prints it. The folder is removed with the update, so
+ *  the last reading and the first missing reading are what show creation and removal. Names and hashes only. */
+export function startBindingCopyProbe(temp, { list = bindingFolders, hash = file => createHash('sha256').update(readFileSync(file)).digest('hex'), acl = aclOf } = {}) {
+  const seen = new Map();
+  let stopped = false, ticks = 0;
+  const loop = (async () => {
+    while (!stopped) {
+      const at = new Date().toISOString();
+      const now = new Set();
+      for (const folder of list(temp)) {
+        now.add(folder);
+        let row = seen.get(folder);
+        if (!row) { row = { folder: relative(temp, folder), firstSeen: at, files: [] }; seen.set(folder, row); }
+        row.lastSeen = at;
+        try {
+          row.files = readdirSync(folder).map(name => { const file = join(folder, name); return { name, size: statSync(file).size, sha256: hash(file) }; });
+          row.acl ??= acl(folder);
+        } catch (error) { row.unreadable = String(error.code ?? error.message).slice(0, 60); }
+      }
+      for (const [folder, row] of seen) if (!now.has(folder) && row.removedSeen === undefined) row.removedSeen = at;
+      ticks += 1;
+      await new Promise(done => setTimeout(done, 50));
+    }
+  })();
+  return { async stop() { stopped = true; await loop; return { ticks, folders: [...seen.values()] }; } };
+}
+
+function bindingFolders(temp) {
+  const found = [];
+  const names = dir => { try { return readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => e.name); } catch { return []; } };
+  for (const scratch of names(temp).filter(name => name.startsWith('cotal-update-')))
+    for (const cache of names(join(temp, scratch)).filter(name => name.startsWith('cotal-update-npm-')))
+      for (const binding of names(join(temp, scratch, cache)).filter(name => name.startsWith('.binding-'))) found.push(join(temp, scratch, cache, binding));
+  return found;
+}
+
+function aclOf(folder) {
+  // icacls prints the first entry on the folder's own line, so keep that line with the path replaced.
+  try { return execFileSync('icacls.exe', [folder], { encoding: 'utf8', windowsHide: true }).split(/\r?\n/).map(line => line.replace(folder, '<folder>').trim()).filter(line => line && !/^Successfully processed/i.test(line)).slice(0, 12); }
+  catch (error) { return `unreadable: ${String(error.message).slice(0, 80)}`; }
 }
 
 /** Every temporary package folder npm left in the prefix, by path below it, with the version its package

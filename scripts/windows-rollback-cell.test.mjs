@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { foreignRootApplicability, nativeFilesIn, packageVersionIn, prefixLeftovers, readMappedNatives, recoveryRecord, rollbackAssertions, skipReason, startMappingSampler, tempPackageFolders } from './windows-rollback-cell.mjs';
+import { foreignRootApplicability, nativeFilesIn, packageVersionIn, prefixLeftovers, readMappedNatives, recoveryRecord, startBindingCopyProbe, rollbackAssertions, skipReason, startMappingSampler, tempPackageFolders } from './windows-rollback-cell.mjs';
 
 const owner = { drive: 'D:\\', owner: 'S-1-5-20', applicable: true };
 const good = () => ({
@@ -141,4 +141,37 @@ test('the sampler splits what it saw into the restore window taken from the reco
     await new Promise(done => setTimeout(done, 30));
     assert.deepEqual((await quiet.stop()).restoreWindow, { from: undefined, to: undefined, mapped: [] });
   } finally { rmSync(prefix, { recursive: true, force: true }); }
+});
+
+test('the binding copy probe records when the update made its private copy, what it held and when it was gone', async () => {
+  const temp = mkdtempSync(join(tmpdir(), 'binding-probe-'));
+  try {
+    const folder = join(temp, 'cotal-update-AbCdEf', 'cotal-update-npm-GhIjKl', '.binding-MnOpQr');
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, 'creation.node'), 'native bytes');
+    const probe = startBindingCopyProbe(temp, { hash: () => 'f'.repeat(64), acl: () => ['<folder> OWNER:(OI)(CI)(F)'] });
+    await new Promise(done => setTimeout(done, 200));
+    rmSync(join(temp, 'cotal-update-AbCdEf'), { recursive: true, force: true });
+    await new Promise(done => setTimeout(done, 200));
+    const { folders, ticks } = await probe.stop();
+    assert.ok(ticks > 2);
+    assert.equal(folders.length, 1);
+    const [row] = folders;
+    assert.equal(row.folder.replaceAll('\\', '/'), 'cotal-update-AbCdEf/cotal-update-npm-GhIjKl/.binding-MnOpQr');
+    assert.deepEqual(row.files, [{ name: 'creation.node', size: 12, sha256: 'f'.repeat(64) }]);
+    assert.deepEqual(row.acl, ['<folder> OWNER:(OI)(CI)(F)']);
+    assert.ok(row.firstSeen <= row.lastSeen && row.lastSeen <= row.removedSeen, JSON.stringify(row));
+    assert.ok(!JSON.stringify(row).includes(temp), 'paths are relative to the temp folder');
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+});
+
+test('the binding copy probe records nothing when no update makes a copy, and ignores other temp folders', async () => {
+  const temp = mkdtempSync(join(tmpdir(), 'binding-probe-'));
+  try {
+    mkdirSync(join(temp, 'cotal-update-AbCdEf', 'cotal-update-npm-GhIjKl', 'cache'), { recursive: true });
+    mkdirSync(join(temp, 'unrelated', '.binding-X'), { recursive: true });
+    const probe = startBindingCopyProbe(temp, { hash: () => 'x', acl: () => [] });
+    await new Promise(done => setTimeout(done, 120));
+    assert.deepEqual((await probe.stop()).folders, []);
+  } finally { rmSync(temp, { recursive: true, force: true }); }
 });

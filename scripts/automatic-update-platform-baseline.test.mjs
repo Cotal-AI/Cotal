@@ -1039,3 +1039,13 @@ test('the sampler the driver starts for the rollback cell takes a tick against t
     assert.deepEqual(failures, []);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test('every Windows npm cell watches for the update\'s private binding copy around its update call', () => {
+  const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const start = driver.indexOf("bindingProbe = startBindingCopyProbe(");
+  const call = driver.indexOf("await cotal('upgrade under test'", start);
+  const stopped = driver.indexOf('report.windowsBindingCopy = await bindingProbe.stop()', call);
+  assert.ok(start > 0 && call > start && stopped > call, 'probe starts before the update call and stops after it');
+  assert.ok(driver.includes('await bindingProbe?.stop();'), 'an aborted cell still stops the probe');
+  assert.ok(!driver.slice(start, stopped).includes('check('), 'an observation, never an assertion');
+});

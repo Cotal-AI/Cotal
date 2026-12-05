@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -22,7 +22,7 @@ export { hostedManagerRetryAfter } from './candidate-next-evidence.mjs';
 import { matchSource16410Refusal } from './source-16410-refusal.mjs';
 import { matchKnownRefusal } from './upgrade-matrix-refusals.mjs';
 import { prepareProjectTrustMigration } from './project-trust-upgrade.mjs';
-import { foreignRootApplicability, prefixLeftovers, recoveryRecord, skipReason, startMappingSampler, windowsRollbackResult } from './windows-rollback-cell.mjs';
+import { foreignRootApplicability, prefixLeftovers, recoveryRecord, skipReason, startBindingCopyProbe, startMappingSampler, windowsRollbackResult } from './windows-rollback-cell.mjs';
 
 export function candidateNextOptions(options, disposable = hosted) {
   if (options['candidate-next'] === undefined) {
@@ -571,7 +571,7 @@ export async function matrixCell(options) {
   const [npm, npmPrefix] = npmCommand();
   let bootstrapEnvironment;
   let uncertain = false, installedService = false, stackStarted = false, plan, receipt, holderPromise, releaseHolder, overlay, restoreRegistry, launchdObserver, offInventory, killControl, finalDaemon, container, compositionCleanup, compositionCleanupReturned = false;
-  let removeClaudeFixture, rollbackSampler;
+  let removeClaudeFixture, rollbackSampler, bindingProbe;
   const transcript = [];
   async function captureServiceEvidence(stage) {
     if (!installedService) return;
@@ -1066,7 +1066,9 @@ export async function matrixCell(options) {
     else if (aged) update = await compositionCleanup.automaticUpdate();
     else if (method === 'self') {
       if (windowsRollback) rollbackSampler = startMappingSampler(prefix, undefined, () => recoveryRecord(cotalHome)?.phase);
+      if (process.platform === 'win32' && layout === 'npm') bindingProbe = startBindingCopyProbe(env.TEMP ?? env.TMP ?? tmpdir());
       update = await cotal('upgrade under test', ['update', '--self', ...(options['stop-agents'] === 'true' ? ['--stop-agents'] : [])]);
+      if (bindingProbe) { report.windowsBindingCopy = await bindingProbe.stop(); bindingProbe = undefined; }
       if (windowsRollback) report.windowsRollback.mapping = await rollbackSampler.stop();
       if (nextHopMode === 'source-0.164.10') {
         const firstCall = report.calls.findLast(row => row.label === 'upgrade under test');
@@ -1581,6 +1583,7 @@ export async function matrixCell(options) {
     report.result = 'failed'; report.refusal = error.message;
   } finally {
     await rollbackSampler?.stop();
+    await bindingProbe?.stop();
     if (installedService && !report.daemonDiagnostics?.['before-update']) {
       report.daemonDiagnostics ??= {};
       report.daemonDiagnostics['before-update'] = { state: 'not-reached', reason: 'setup failed before the update boundary', observedAt: new Date().toISOString() };
