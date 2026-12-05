@@ -189,6 +189,7 @@ export function localUpdateManagers(
   flags: { space?: unknown; server?: unknown; on?: unknown } = {},
   installedEntry: string = entryScript(),
   onSkippedLiveManager?: () => void,
+  daemonOwnsHostedManagers = false,
 ): UpdateManager[] {
   if (process.platform !== "linux") return recordedUpdateManagers(flags, installedEntry);
   const registry = readMeshRegistry();
@@ -291,6 +292,12 @@ export function localUpdateManagers(
       }
     }
     if (process.platform === "linux" && !argv.some(arg => ["supervise", "__daemon-manager", "__service-manager", "__machine-manager"].includes(arg))) continue;
+    const hostedHome = argv.includes("__machine-manager") ? option(argv, "session-directory") : undefined;
+    // The verified daemon selects its child, including while its process and registration change.
+    if (daemonOwnsHostedManagers && hostedHome && uid === process.getuid?.()) {
+      try { if (realpathSync(hostedHome) === realpathSync(homeCotalDir())) continue; }
+      catch { /* Without proof, keep checking installation and process ownership below. */ }
+    }
     let loaded = false;
     for (const arg of argv) {
       if (!isAbsolute(arg) && !cwd) continue;
@@ -310,7 +317,6 @@ export function localUpdateManagers(
       if (mapped !== "local") unprovenManagerEntry(pid, uid, pin);
     }
     const recorded = known.get(pid);
-    const hostedHome = argv.includes("__machine-manager") ? option(argv, "session-directory") : undefined;
     const hostedSpace = option(argv, "space");
     const launchedRoot = hostedHome && hostedSpace ? join(hostedHome, "daemon", spaceSegment(hostedSpace), "manager") : option(argv, "root") ?? recorded?.root ?? cwd;
     const root = launchedRoot && (isAbsolute(launchedRoot) ? launchedRoot : cwd ? resolve(cwd, launchedRoot) : undefined);

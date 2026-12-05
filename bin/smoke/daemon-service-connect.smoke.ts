@@ -495,6 +495,7 @@ let deviceFailure: "denied" | "expired" | "unreachable" | undefined;
 let deviceTokenGate: (() => Promise<void>) | undefined;
 let catalogUnavailable = false;
 let catalogAuthorityDown = false;
+let refuseReplacementManager = false;
 let standingRenewals = 0;
 let shutdownLatency = false;
 let catalogAuthorityRequests = 0;
@@ -624,6 +625,10 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
       if (res.destroyed) return;
     }
     if (req.method === "POST" && req.url.endsWith("/manager-service-authority") && JSON.parse(Buffer.concat(chunks).toString()).request?.operation === "prepare") catalogManagerStarts++;
+    if (refuseReplacementManager && req.url.endsWith("/manager-service-authority")) {
+      res.writeHead(400).end(JSON.stringify({ error: "fixture temporarily refuses Manager startup" }));
+      return;
+    }
     if (startupFailureRepro && req.url.endsWith("/manager-service-authority") && ["permission-denied", "start-failed"].includes(startupCause)) {
       res.writeHead(startupCause === "permission-denied" ? 403 : 400);
       res.end(JSON.stringify({ error: "fixture authority refusal" })); return;
@@ -2949,9 +2954,12 @@ process.stdin.once('data', () => {
       let child = await startDaemon();
       if (lostHomeNative) lostHomeNative.running(child.pid!);
       let interferenceAt: number | undefined;
+      let replaceManualManagerIdentity: (() => void) | undefined;
       const capRecord = invalidManagerRepro ? canonicalLocalProcessPath(MANAGER_SEAT_CAP_RECORD, { root: daemonManagerRoot(ON, home), space: ON }) : undefined;
       let cutListener: Promise<void> | undefined;
       const beforeReplacement = () => {
+        replaceManualManagerIdentity?.();
+        replaceManualManagerIdentity = undefined;
         if (!managerUpdateRepro) return;
         if (interferenceAt !== undefined) {
           if (capRecord) rmSync(capRecord, { force: true });
@@ -5162,6 +5170,15 @@ process.exit(result.status ?? 93);
               const daemon = resultOf(await ask(paths.socket, { op: "status" }, 25_000));
               console.log("MANUAL_ADMISSION plain retry", JSON.stringify({ ...retry, daemonVersion: daemon.version }));
               check("Plain self-update reconciles while the old daemon and raced seat stay live", retry.code === 0 && retry.text.includes("cotal-ai@0.151.3 in use and reconciled") && retry.text.includes("machine daemon activation deferred") && daemon.version === "0.151.2" && !readUpdateRecovery() && await sameRacedSeat(), retry);
+              if (process.argv.includes("--replacement-manager-identity")) replaceManualManagerIdentity = () => {
+                const state = join(daemonManagerRoot(ON, home), ".cotal");
+                const identity = readdirSync(state).find(name => /^remote-manager\..+\.json$/.test(name));
+                assert.ok(identity, "old Manager saved a remote identity");
+                // The old daemon has exited. Start the new process without its predecessor's identity.
+                rmSync(join(state, identity));
+                rmSync(managerCleanupFile(home, ON));
+                refuseReplacementManager = process.argv.includes("--manual-admission-hosting-recovery");
+              };
             }
           } finally { if (raceSeat) await stop("manual_install_race"); }
           const empty = await status();
@@ -5172,6 +5189,32 @@ process.exit(result.status ?? 93);
             const evidence = { ...activation, daemonVersion: daemon.version };
             console.log("MANUAL_ADMISSION post-seat activation", JSON.stringify(evidence));
             check("Plain update after the raced seat exits activates the reconciled daemon release", activation.code === 0 && daemon.version === "0.151.3", evidence);
+            if (refuseReplacementManager) {
+              refuseReplacementManager = false;
+              const recovery = await plainCommand("setup", "--space", ON);
+              const restored = resultOf(await ask(paths.socket, { op: "manager-status", space: ON }, 30_000));
+              check("The suggested setup restores hosting after the authority returns", activation.text.includes(`cotal daemon setup --space ${ON}`) && recovery.code === 0 && restored.state === "answering", { code: recovery.code, state: restored.state });
+            } else if (process.argv.includes("--replacement-manager-identity")) {
+              const replacement = daemon.managers?.find((row: any) => row.space === ON);
+              check("Plain update checks the answering replacement under its own instance", replacement?.state === "answering" && replacement.pid !== manager.pid && replacement.instanceId !== manager.instanceId && activation.text.includes(`instance ${replacement.instanceId} answered; 0 seat(s)`), { previous: manager.instanceId, replacement: replacement?.instanceId, state: replacement?.state, code: activation.code, output: activation.text });
+            }
+            if (!process.argv.includes("--replacement-manager-identity")) {
+              const foreign = join(root, "foreign-install");
+              mkdirSync(foreign, { mode: 0o700 });
+              writeFileSync(join(foreign, "package.json"), '{"bin":{"cotal":"./cotal.js"}}');
+              const entry = join(foreign, "cotal.js");
+              writeFileSync(entry, 'console.log("ready"); setInterval(() => {}, 1000);');
+              const peer = spawn(process.execPath, [entry, "__machine-manager", "--space", ON, "--session-directory", join(foreign, "missing-home")], { cwd: foreign, stdio: ["ignore", "pipe", "inherit"] });
+              try {
+                await new Promise<void>((ready, reject) => {
+                  peer.stdout.once("data", () => ready());
+                  peer.once("error", reject);
+                  peer.once("exit", code => reject(new Error(`foreign Manager fixture exited ${code}`)));
+                });
+                const reconciled = await runUpdate();
+                check("Plain update ignores a foreign Manager with a missing session directory", reconciled.code === 0 && !reconciled.text.includes("cannot resolve machine Manager session directory"), { code: reconciled.code });
+              } finally { await killAndAwaitExit(peer, "SIGTERM"); }
+            }
           }
           return;
         }
