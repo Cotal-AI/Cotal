@@ -24,14 +24,16 @@ const slowSignIn = mode === 'slow-sign-in';
 const signInDelaySeconds = Number(process.env.SIGN_IN_DELAY_SECONDS || 0);
 assert(Number.isInteger(signInDelaySeconds) && signInDelaySeconds >= 0 && signInDelaySeconds <= 600, 'SIGN_IN_DELAY_SECONDS must be whole seconds from 0 to 600');
 const versionUnderTest = process.env.VERSION_UNDER_TEST;
-assert(!slowSignIn || /^\d+\.\d+\.\d+$/.test(versionUnderTest ?? ''), 'slow-sign-in needs VERSION_UNDER_TEST, a published x.y.z');
+const fromTree = slowSignIn && versionUnderTest === 'tree';
+assert(!slowSignIn || fromTree || /^\d+\.\d+\.\d+$/.test(versionUnderTest ?? ''), 'slow-sign-in needs VERSION_UNDER_TEST: a published x.y.z, or tree for the checked-out build');
+const underTest = fromTree ? '0.197.2' : versionUnderTest;
 const published = /^\d/.test(mode);
 const retained = mode === 'retained' || mode === '0.195.0';
 const home = homedir();
 const cotalHome = join(home, '.cotal');
 assert(!existsSync(cotalHome), 'requires a clean disposable runner account');
-const A = slowSignIn ? versionUnderTest : published ? mode : '0.151.2';
-const B = slowSignIn ? versionUnderTest : mode === '0.195.0' ? '0.196.1' : published ? '0.193.2' : '0.151.3';
+const A = slowSignIn ? underTest : published ? mode : '0.151.2';
+const B = slowSignIn ? underTest : mode === '0.195.0' ? '0.196.1' : published ? '0.193.2' : '0.151.3';
 const root = mkdtempSync(join(realpathSync(process.env.RUNNER_TEMP), 'hosted-update-'));
 const prefix = join(root, 'prefix');
 const pkg = join(prefix, 'lib/node_modules/cotal-ai');
@@ -131,7 +133,7 @@ setInterval(()=>{},1000);`, { mode: 0o600 });
 
 async function registry() {
   const builds = new Map(), packuments = new Map();
-  for (const version of published ? [B] : [A, B]) {
+  for (const version of published || slowSignIn ? [B] : [A, B]) {
     const rootPackage = join(packages, `hoisted-fix2-${version}`);
     const scope = join(packages, `scoped-${version}`);
     const rows = [[rootPackage, `cotal-ai-${version}.tgz`],
@@ -401,6 +403,8 @@ async function rejectStalePid(space, snapshot, other) {
 const SERVICE_LABEL = 'ai.cotal.daemon';
 const OBSERVE_AFTER_READY_MS = 45_000;
 const AFTER_SETUP_OBSERVE_MS = 240_000;
+// Setup reports every 10 s while it waits. The rest is the cell's own timing: stderr arrives in chunks and a line is stamped when this process reads it.
+const LONGEST_SILENCE_MS = 12_000;
 
 function serviceKey() {
   const job = darwinLaunchdJob(SERVICE_LABEL);
@@ -463,16 +467,17 @@ function judgeSlowSignIn(record, ready, final, space) {
   record.progress = { seen: seen.length > 0, line: seen.at(-1)?.text, atMs: seen.at(-1)?.atMs, lineCount: record.lines.length };
   return {
     noRestart: { pass: keys.length === 1 && !restarted && String(final?.pid) === keys[0].split('@')[0], startCount: keys.length, launchdRuns: record.launchdRuns ?? 'unparsed', identities: keys },
-    ready: { pass: ready?.state === 'answering' && manager?.state === 'answering' && manager.instanceId === ready.instanceId && final.version === versionUnderTest && record.timeToReadyMs >= signInDelaySeconds * 1000,
+    ready: { pass: ready?.state === 'answering' && manager?.state === 'answering' && manager.instanceId === ready.instanceId && final.version === underTest && record.timeToReadyMs >= signInDelaySeconds * 1000,
       setupCode: record.setupExit.code, timeToReadyMs: record.timeToReadyMs, managerState: manager?.state, version: final?.version },
     progressLine: { pass: record.progress.seen, ...record.progress },
+    silence: { pass: record.longestSilence.silentMs <= LONGEST_SILENCE_MS, limitMs: LONGEST_SILENCE_MS, ...record.longestSilence },
   };
 }
 
 async function slowSignInCase(space) {
   writeFileSync(join(cotalHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: true }), { mode: 0o600 });
   const lines = [], identities = new Map();
-  const record = { signInDelaySeconds, version: versionUnderTest, lines, identities: [] };
+  const record = { signInDelaySeconds, version: underTest, tree: fromTree, lines, identities: [] };
   report.slowSignIn = record;
   const sample = at => {
     const key = serviceKey();
@@ -501,14 +506,14 @@ async function slowSignInCase(space) {
   console.log('GREEN', report.verdict);
 }
 
-const npm = slowSignIn ? undefined : await registry();
+const npm = slowSignIn && !fromTree ? undefined : await registry();
 const restoreRegistry = npm ? configureCandidateRegistry(home, npm.url) : () => {};
 if (npm) env.npm_config_registry = npm.url;
 let closeParticipant, reader, peer, watchLease, closeLeaseWatch, space, instance, ownsInstall;
 try {
   assert.equal(darwinLaunchdJob('ai.cotal.daemon').state, 'absent');
   await qualifyLaunchd();
-  const fromRegistry = published || slowSignIn;
+  const fromRegistry = published || slowSignIn && !fromTree;
   const source = fromRegistry ? `cotal-ai@${A}` : join(packages, `cotal-ai-${A}.tgz`);
   ok(await run('npm', ['install', '-g', '--ignore-scripts', '--no-audit', '--no-fund', source,
     ...(fromRegistry ? ['--registry=https://registry.npmjs.org/'] : [])]));
