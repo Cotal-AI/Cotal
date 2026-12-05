@@ -2,6 +2,11 @@ import { deferredUpdateActivation, recordUpdateActivation } from "@cotal-ai/work
 
 export const waitForLegacySeats = "The background service will switch to the new version after the running agents finish.";
 export const waitForHostedHandoff = "The background service will activate the installed version safely.";
+export const legacyStopConsentHint = "To switch the background service now instead of waiting for agents to finish, run `cotal update --self --stop-agents` with the installed CLI.";
+
+export function linuxUpdateStopConsent(value: unknown): boolean {
+  return process.platform === "linux" && value === true;
+}
 
 export function usesHostedGenerationWatcher(): boolean {
   return process.platform === "linux" || process.platform === "darwin";

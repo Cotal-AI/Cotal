@@ -22,7 +22,7 @@ import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.j
 import { connectorConfigDir, findMesh, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath, spaceFromSegment } from "@cotal-ai/workspace";
 import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
-import { releaseWatcherActivation, usesHostedGenerationWatcher, waitForLegacySeats } from "./update-watcher-admission.js";
+import { legacyStopConsentHint, linuxUpdateStopConsent, releaseWatcherActivation, usesHostedGenerationWatcher, waitForLegacySeats } from "./update-watcher-admission.js";
 import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLifecycle } from "./update-generation-win32.js";
 import { assertUpdateDaemon, hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { reclaimInterruptedUpdateSnapshots } from "./update-snapshot-cleanup.js";
@@ -412,6 +412,14 @@ const spawnWithWindowsDeferral: typeof updateRuntime.spawnGlobal = (...args) => 
 
 const command = registry.resolve<Command>("command", "update");
 registry.unregister("command", "update");
+
+function finishDeferredUpdate(reason: string, explicitConsent: unknown, systemdUnavailable: boolean): void {
+  if (isWorkflowUpdateWait(reason)) { console.log(reason); return; }
+  if (linuxUpdateStopConsent(explicitConsent)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", reason);
+  if (systemdUnavailable) { console.log(`machine daemon: ${reason}. Activation was not attempted.`); return; }
+  console.log(process.platform === "linux" && reason === waitForLegacySeats ? legacyStopConsentHint : `machine daemon activation deferred: ${reason}; software update finished`);
+}
+
 const composed: Command = { ...command, async run(args) {
   const finishRollback = args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT;
   if (finishRollback) finishNativeStartupRollback();
@@ -462,7 +470,7 @@ const composed: Command = { ...command, async run(args) {
   };
   const consumeAdmission = async (flags: Record<string, unknown>): Promise<boolean | string> => {
     if (admission?.disposition !== "consent-stop") return false;
-    if (usesHostedGenerationWatcher()) {
+    if (usesHostedGenerationWatcher() && !linuxUpdateStopConsent(flags["stop-agents"])) {
       const reason = waitForLegacySeats;
       deferActivation(reason, admission.occupied);
       return reason;
@@ -689,6 +697,8 @@ const composed: Command = { ...command, async run(args) {
       retainConnectorConfig();
     }
     if (admission?.disposition === "deferred" || admission?.disposition === "retain-hosted") {
+      if (!restoring && admission.disposition === "deferred" && !isWorkflowUpdateWait(admission.reason) && linuxUpdateStopConsent(args.values["stop-agents"]))
+        throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", admission.reason);
       if (process.platform === "win32" && paths && admission.disposition === "retain-hosted")
         await managerViaDaemon({ paths }, { op: "managers-prepare-restart", checkHostedHandoff: true });
       targetAdmissionChecked = true;
@@ -704,6 +714,7 @@ const composed: Command = { ...command, async run(args) {
     }
     catch (error) {
       if (restoring) throw error;
+      if (linuxUpdateStopConsent(args.values["stop-agents"])) throw error;
       if (!admission && error instanceof CommandFailure && error.native?.code === "GENERATION_PENDING") throw error;
       if (!admission) throw new Error(`daemon unavailable or refused update preparation: ${error instanceof Error ? error.message : String(error)}`);
       deferActivation(error instanceof CommandFailure && error.native?.code === "GENERATION_PENDING" && error.remedy ? error.remedy : `restart preparation was not confirmed: ${error instanceof Error ? error.message : String(error)}`);
@@ -950,12 +961,7 @@ const composed: Command = { ...command, async run(args) {
   // The daemon started this update and restarts itself once this process has exited. A restart
   // asked for from here would stop this process with the rest of the service.
   if (admission?.disposition === "deferred") {
-    if (recoveryAdmission?.phase === "restoring") return;
-    if (systemdActivationDeferred()) {
-      console.log(`machine daemon: ${admission.reason}. Activation was not attempted.`);
-      return;
-    }
-    console.log(isWorkflowUpdateWait(admission.reason) ? admission.reason : `machine daemon activation deferred: ${admission.reason}; software update finished`);
+    if (recoveryAdmission?.phase !== "restoring") finishDeferredUpdate(admission.reason, args.values["stop-agents"], systemdActivationDeferred());
     return;
   }
   if (process.env.COTAL_AUTO_UPDATE === "1") return;
