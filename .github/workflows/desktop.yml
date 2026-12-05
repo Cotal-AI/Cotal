@@ -29,8 +29,11 @@ on:
       - 'bin/cotal.ts'
       - 'bin/daemon/**'
       - 'bin/smoke/daemon-install-*.smoke.*'
+      - 'bin/smoke/daemon-desktop-codex-replace.smoke.ts'
+      - 'extensions/connector-codex/**'
       - 'packages/seat/**'
       - 'packages/workspace/native/**'
+      - 'packages/workspace/src/codex-selection.ts'
       - '.github/workflows/desktop.yml'
 permissions:
   contents: read

@@ -162,7 +162,7 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
   let lock;
   try { lock = acquireLock(selectionLock(), { waitMs: 0, onTimeout: () => contended }); }
   catch (error) {
-    if (error !== contended) throw error;
+    if (error !== contended) return;
     try {
       const current = verifyNewCodexRelease(folder, expected, saved);
       if (current && current !== "unrelated") return { executable: expected, updated: true };
@@ -188,7 +188,11 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
         process.stderr.write("Cotal dropped its Codex selection because the verified executable is missing or changed. Using Path again.\n");
       }
     }
-  } finally { lock.release(); }
+  } catch { /* Leave the selection for a later read when the state directory is writable. */ }
+  finally {
+    try { lock.release(); }
+    catch { /* Lock cleanup must not interrupt a reader. */ }
+  }
   return;
 }
 

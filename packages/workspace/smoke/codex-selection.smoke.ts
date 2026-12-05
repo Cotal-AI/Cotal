@@ -65,6 +65,15 @@ try {
     assert.equal(preferredWindowsCodex(managedEnv, "win32"), undefined, "current is briefly missing");
     assert.equal(readFileSync(record, "utf8"), before, "a transient swap does not discard the record");
     symlinkSync(next, current, "junction");
+    writeFileSync(`${record}.lock`, "interrupted lock");
+    writeFileSync(`${record}.lock.reclaim`, "interrupted reclaim");
+    try {
+      assert.equal(preferredWindowsCodex(managedEnv, "win32"), undefined, "an unreclaimable lock uses Path for this read");
+      assert.equal(readFileSync(record, "utf8"), before, "an unreclaimable lock leaves the record alone");
+    } finally {
+      rmSync(`${record}.lock`);
+      rmSync(`${record}.lock.reclaim`);
+    }
     const held = acquireLock(`${record}.lock`);
     try {
       assert.equal(preferredWindowsCodex(managedEnv, "win32"), executable, "a contended read retains the managed selection");
@@ -86,7 +95,8 @@ try {
       assert.match(log, /dropped its Codex selection.*missing or changed/);
     } finally { process.stderr.write = stderr; }
   }
-  console.log("Windows Codex selection: operator override, verified executable, and invalidation passed");
+  console.log("Windows Codex selection: operator override, verified executable, and legacy record passed");
+  if (process.platform !== "win32") console.log("Managed release: different CODEX_HOME, missing current, unreclaimable lock, contended read, and unrelated target passed");
 } finally {
   if (previous === undefined) delete process.env.COTAL_HOME;
   else process.env.COTAL_HOME = previous;
