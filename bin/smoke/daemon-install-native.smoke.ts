@@ -48,7 +48,7 @@
  */
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -991,8 +991,9 @@ try {
       check(`Node ${spelling} installs through the shipped entry`, call("install").status === 0);
       const unitPath = join(context.config, "systemd", "user", unit), receiptFile = join(home, "service-unit.json");
       const source = readFileSync(unitPath, "utf8"), receipt = readFileSync(receiptFile, "utf8");
-      const expectedNode = transient || spelling === "custom" || spelling === "different-runtime" ? node22 : stable;
-      check(`Node ${spelling} keeps only a verified invoked runtime`, source.includes(`ExecStart="${expectedNode}" `));
+      const retainedNode = join(home, "service-node", `${sha(readFileSync(node22))}-node`);
+      check(`Node ${spelling} keeps an exact private copy of the invoked runtime`, source.includes(`ExecStart="${retainedNode}" `)
+        && sha(readFileSync(retainedNode)) === sha(readFileSync(node22)) && (statSync(retainedNode).mode & 0o777) === 0o700);
       check(`Node ${spelling} positive control verifies its unchanged installation`, call("install").doc.result?.alreadyInstalled === true && call("start").status === 0);
       if (transient) {
         if (spelling === "fnm-directory") rmSync(session);
@@ -1039,7 +1040,7 @@ try {
         }
       }
       // Old releases wrote a resolved target. Keep ownership strict and offer explicit replacement.
-      const legacy = source.replace(`ExecStart="${stable}"`, `ExecStart="${node22}"`);
+      const legacy = source.replace(`ExecStart="${retainedNode}"`, `ExecStart="${node22}"`);
       writeFileSync(unitPath, legacy, { mode: 0o600 });
       writeFileSync(receiptFile, JSON.stringify({ ...JSON.parse(receipt), unitSha256: sha(legacy) }), { mode: 0o600 });
       const refusal = call("install");
@@ -1052,7 +1053,7 @@ try {
       check(`Node ${spelling} changed source refuses without native mutation`, changed.status === 2 && changed.doc.error?.code === "CONFLICT" && readFileSync(context.calls, "utf8").slice(callsBefore.length).trim().split("\n").every(line => JSON.parse(line).operation === "directory-read"), changed);
       writeFileSync(unitPath, legacy, { mode: 0o600 });
       const repaired = spawnSync("/bin/sh", ["-c", `cotal() { "${stable}" "${cli}" "$@"; }\n${repair}`], { cwd: dir, env, encoding: "utf8", timeout: 30_000 });
-      check(`Node ${spelling} copied legacy repair installs the stable runtime`, repaired.status === 0 && readFileSync(unitPath, "utf8").includes(`ExecStart="${stable}" `) && call("install").doc.result?.alreadyInstalled === true, { status: repaired.status, stdout: repaired.stdout, stderr: repaired.stderr });
+      check(`Node ${spelling} copied legacy repair installs the private runtime`, repaired.status === 0 && readFileSync(unitPath, "utf8").includes(`ExecStart="${retainedNode}" `) && call("install").doc.result?.alreadyInstalled === true, { status: repaired.status, stdout: repaired.stdout, stderr: repaired.stderr });
     }
     const quotedRoot = join(root, "quoted"); mkdirSync(quotedRoot, { mode: 0o700 });
     const quotedNative = join(quotedRoot, "native"); mkdirSync(quotedNative, { mode: 0o700 });
