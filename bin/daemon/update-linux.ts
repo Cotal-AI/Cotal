@@ -16,9 +16,11 @@ const boot = () => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(
 const native = (tool: string, args: string[], env = daemonUserServiceEnv()) => execFileSync(tool, ["--user", tool === "busctl" ? "--no-pager" : "--no-ask-password", ...args], {
   env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 8000, maxBuffer: 64 * 1024,
 }).trim();
-const runtimeMatches = (r: Receipt) => native("busctl", ["get-property", "org.freedesktop.systemd1",
-  `/org/freedesktop/systemd1/unit/${unit(r).replace(/[-.]/g, c => `_${c.charCodeAt(0).toString(16)}`)}`,
-  "org.freedesktop.systemd1.Service", "RuntimeMaxUSec"]) === `t ${r.limitMs * 1000}`;
+function hasRuntimeLimit(r: Receipt): boolean {
+  const path = `/org/freedesktop/systemd1/unit/${unit(r).replace(/[-.]/g, c => `_${c.charCodeAt(0).toString(16)}`)}`;
+  const value = /^t ([1-9]\d*)$/.exec(native("busctl", ["get-property", "org.freedesktop.systemd1", path, "org.freedesktop.systemd1.Service", "RuntimeMaxUSec"]));
+  return value !== null && BigInt(value[1]!) <= BigInt(r.limitMs) * 1000n;
+}
 
 interface Receipt { id: string; boot: string; slice: string; version: string; failures: number; limitMs: number; restoreOnly: boolean; }
 interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; linuxInterrupted?: boolean; }
@@ -60,7 +62,7 @@ export function boundedLinuxUpdater(pid = process.pid): boolean {
   const r = receipt();
   if (!r || r.id !== process.env.COTAL_UPDATE_LINUX_UNIT || r.boot !== boot() || cgroup(process.pid) !== group(r) || cgroup(pid) !== group(r)) throw new Error(linuxUpdateUnresolved);
   const fields = unitState(r);
-  if (fields.get("MainPID") !== String(pid) || fields.get("ControlGroup") !== group(r) || !runtimeMatches(r)) throw new Error(linuxUpdateUnresolved);
+  if (fields.get("MainPID") !== String(pid) || fields.get("ControlGroup") !== group(r) || !hasRuntimeLimit(r)) throw new Error(linuxUpdateUnresolved);
   return true;
 }
 
@@ -108,7 +110,7 @@ function settleLinuxUpdate(): "absent" | "pending" | "settled" {
   if (result === "timeout" || !sameBoot || result !== "success" && !attempt.deferred && attempt.next !== Number.MAX_SAFE_INTEGER) {
     const failures = Math.max(attempt.failures, (attempt.version === r.version ? r.failures : 0) + 1);
     const reason = result === "timeout" ? `${linuxUpdateTimeout}${drained ? "; updater stopped" : ""}` : "Automatic updater ended before completing";
-    writeSecretFileAtomic(attemptPath(), `${JSON.stringify({ ...attempt, failures, deferred: undefined, linuxInterrupted: true, result: reason, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
+    if (attempt.result !== reason || attempt.failures !== failures) writeSecretFileAtomic(attemptPath(), `${JSON.stringify({ ...attempt, failures, deferred: undefined, linuxInterrupted: true, result: reason, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
   }
   if (!drained) throw new Error(linuxUpdateUnresolved);
   if (result === "success" && r.restoreOnly) {

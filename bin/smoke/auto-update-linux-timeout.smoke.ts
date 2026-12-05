@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { cleanLinuxUpdate, linuxUpdateReceipt, startLinuxUpdate } from "../daemon/update-linux.js";
+import { cleanLinuxUpdate, linuxUpdateReceipt, linuxUpdateUnresolved, startLinuxUpdate } from "../daemon/update-linux.js";
 import { updateActivationBlocked } from "@cotal-ai/workspace";
 
 assert.equal(process.platform, "linux");
@@ -56,7 +56,22 @@ setInterval(() => {}, 1000);`);
   assert.notEqual(group(sentinel.pid!), updaterGroup);
   assert.equal(updateActivationBlocked(), true);
   const saved = readFileSync(journal, "utf8");
-  assert.equal(await until(() => cleanLinuxUpdate() === "settled" ? true : undefined), true);
+  // A temporary loss of the user bus cannot authorize recovery or say the updater stopped.
+  const actualRuntime = process.env.XDG_RUNTIME_DIR, actualBus = process.env.DBUS_SESSION_BUS_ADDRESS;
+  try {
+    process.env.XDG_RUNTIME_DIR = home;
+    process.env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${root("unavailable-bus")}`;
+    assert.throws(cleanLinuxUpdate);
+    assert.ok(existsSync(linuxUpdateReceipt()));
+    assert.equal(updateActivationBlocked(), true);
+    assert.equal(readFileSync(journal, "utf8"), saved);
+    assert.match(linuxUpdateUnresolved, /Run `cotal update --self`/);
+  } finally {
+    if (actualRuntime === undefined) delete process.env.XDG_RUNTIME_DIR; else process.env.XDG_RUNTIME_DIR = actualRuntime;
+    if (actualBus === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS; else process.env.DBUS_SESSION_BUS_ADDRESS = actualBus;
+  }
+  await until(() => ctl("show", "-p", "SubState", "--value", ownedUnit!) === "failed" ? true : undefined);
+  assert.equal(cleanLinuxUpdate(), "settled");
   const outcome = JSON.parse(readFileSync(attempt, "utf8"));
   assert.equal(outcome.failures, 1);
   assert.equal(outcome.result, "Automatic update timed out; updater stopped");
@@ -66,7 +81,7 @@ setInterval(() => {}, 1000);`);
   assert.equal(capture(sentinel.pid!), birth);
   assert.equal(cleanLinuxUpdate(), "absent");
   assert.equal(JSON.parse(readFileSync(attempt, "utf8")).failures, 1);
-  console.log(JSON.stringify({ outcome, pids, updaterGroup, sentinel: sentinel.pid, journalPreserved: true }));
+  console.log(JSON.stringify({ outcome, pids, updaterGroup, sentinel: sentinel.pid, journalPreserved: true, unavailableBusStayedFenced: true }));
 } finally {
   if (ownedUnit && existsSync(linuxUpdateReceipt())) {
     ctl("stop", ownedUnit);
