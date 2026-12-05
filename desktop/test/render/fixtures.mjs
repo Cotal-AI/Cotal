@@ -1691,16 +1691,17 @@ export const scenarios = [
       assert.equal(await page.locator("#connected-panel").isVisible(), true);
     },
   })),
-  ...["none", "one", "many", "unreadable", "long", "spaces"].map(mode => ({
+  ...["none", "one", "many", "unreadable", "long", "long-last", "spaces"].map(mode => ({
     name: `agents-${mode}`,
     state: { installed: true, signedIn: true, connected: true, agents: mode === "none" ? [] : mode === "unreadable" ? [{ space: "acme-team", state: "unreadable" }] :
-      ["acme-team", ...(mode === "spaces" ? ["research"] : [])].map(space => ({ space, state: "read", agents: Array.from({ length: mode === "many" ? 12 : 1 }, (_, i) => ({ name: mode === "long" ? "writer-with-a-very-long-agent-name-".repeat(3) : `writer-${i + 1}`, application: "codex", model: "gpt-model", cwd: mode === "long" ? `/projects/${"long-folder/".repeat(20)}work` : "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" })) })) },
-    expect: async page => { assert.equal(await page.locator("#running-agents").isVisible(), true); if (mode === "unreadable") assert.match(await page.locator("#agents-unavailable").textContent(), /Could not read/); else assert.equal(await page.locator(".agent-row").count(), mode === "none" ? 0 : mode === "many" ? 12 : mode === "spaces" ? 2 : 1); },
+      ["acme-team", ...(mode === "spaces" ? ["research"] : [])].map(space => ({ space, state: "read", agents: Array.from({ length: mode === "many" ? 12 : 1 }, (_, i) => ({ name: mode === "long" ? "writer-with-a-very-long-agent-name-".repeat(3) : `writer-${i + 1}`, application: "codex", model: "gpt-model", cwd: mode === "long" ? `/projects/${"long-folder/".repeat(20)}work` : mode === "long-last" ? `/projects/cotal/${"a-very-long-last-folder-name-".repeat(6)}end` : "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" })) })) },
+    expect: async page => { assert.equal(await page.locator("#running-agents").isVisible(), true); if (mode === "unreadable") assert.match(await page.locator("#agents-unavailable").textContent(), /Could not read/); else assert.equal(await page.locator(".agent-row").count(), mode === "none" ? 0 : mode === "many" ? 12 : mode === "spaces" ? 2 : 1); if (mode === "long" || mode === "long-last") { const parts = await page.evaluate(() => { const box = selector => document.querySelector(selector).getBoundingClientRect(); const space = box(".agent-space"), tail = box(".agent-path-tail"), head = box(".agent-path-head"); return { spaceShown: space.width > 0 && space.right <= innerWidth, tailWidth: tail.width, headWidth: head.width, tailTitle: document.querySelector(".agent-path-tail").title, tailCut: document.querySelector(".agent-path-tail").scrollWidth > document.querySelector(".agent-path-tail").clientWidth + 1 }; }); assert.equal(parts.spaceShown, true, "the space stays visible"); if (mode === "long") { assert.ok(parts.headWidth > 0 && !parts.tailCut, "the last folder stays whole while the head is cut"); assert.equal(parts.tailTitle, "/work"); } else assert.ok(parts.tailCut, "a last folder that alone does not fit is cut, with only the ellipsis of the head left"); } },
   })),
   ...["started", "refused"].map(outcome => ({
     name: `agent-terminal-${outcome}`,
     state: { installed: true, signedIn: true, connected: true, agents: [{ ...auditAgents[0], agents: auditAgents[0].agents.slice(0, 2).map((agent, index) => ({ ...agent, lifecycleUid: `test-${index}` })) }] },
     act: async page => {
+      await page.clock.setFixedTime(new Date('2026-12-04T16:50:34Z'));
       await page.evaluate(outcome => {
         const invoke = window.__TAURI_INTERNALS__.invoke;
         window.__TAURI_INTERNALS__.invoke = async (command, args) => {
