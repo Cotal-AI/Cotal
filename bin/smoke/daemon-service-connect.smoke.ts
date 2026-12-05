@@ -4415,6 +4415,10 @@ process.stdin.once('data', () => {
               const pluginRoot = readFileSync(join(home, "claude-generated-plugin-root"), "utf8");
               const types = join(pluginRoot, ".claude-plugin", "types");
               assert.ok(existsSync(join(types, "claude-code", "index.d.ts")));
+              // The metadata controls target the selected copy; they do not verify the copy held by the running seat.
+              const installKey = createHash("sha256").update(realpathSync(cliEntry)).digest("hex");
+              const selection = join(env.XDG_CONFIG_HOME!, "cotal", "installs", installKey, "sets", fixtureVersion, "selection.json");
+              const selectedPlugin = () => join(JSON.parse(readFileSync(selection, "utf8")).root, "extensions/node_modules/@cotal-ai/connector-claude-code");
               const sameSeat = async () => {
                 assert.deepEqual(await seat(), before);
                 const currentManager = await status();
@@ -4430,10 +4434,15 @@ process.stdin.once('data', () => {
                 await sameSeat();
                 check(`current update ${args.join(" ")} preserves the joined Claude connector seat`, true);
               };
-              for (const file of [undefined, join(types, "future-editor-metadata.json")]) {
-                if (file) writeFileSync(file, "{}\n");
-                await currentUpdate([], /connector integrations refreshed/);
+              const metadataFile = ".claude-plugin/types/future-editor-metadata.json";
+              for (const withMetadata of [false, true]) {
+                if (withMetadata) {
+                  const file = join(selectedPlugin(), metadataFile);
+                  mkdirSync(dirname(file), { recursive: true });
+                  writeFileSync(file, "{}\n");
+                }
                 await currentUpdate(["--self"], /installed package closure is current/);
+                await currentUpdate([], /connector integrations refreshed/);
                 const checked = await run("update", "--check", "--json");
                 assert.equal(checked.code, 0, checked.out + checked.err);
                 const { result } = JSON.parse(checked.out);
@@ -4444,31 +4453,35 @@ process.stdin.once('data', () => {
                 assert.equal(result.processesRestarted, false);
                 await sameSeat();
                 assert.ok(existsSync(join(types, "claude-code", "index.d.ts")));
-                if (file) assert.equal(readFileSync(file, "utf8"), "{}\n");
+                if (withMetadata) assert.equal(readFileSync(join(selectedPlugin(), metadataFile), "utf8"), "{}\n");
                 const refreshed = join(home, "claude-plugin", "cotal", ".claude-plugin");
                 assert.ok(existsSync(join(refreshed, "plugin.json")));
                 assert.ok(!existsSync(join(refreshed, "types")), "refresh does not copy Claude's generated editor metadata");
               }
-              const shipped = join(pluginRoot, "hooks", "hooks.json");
-              const original = readFileSync(shipped);
-              for (const [file, plant] of [
-                [join(types, "unexpected.js"), (file: string) => writeFileSync(file, "")],
-                [join(types, "linked.d.ts"), (file: string) => symlinkSync(shipped, file)],
-                [join(pluginRoot, "unshipped.json"), (file: string) => writeFileSync(file, "{}")],
-                [shipped, (file: string) => writeFileSync(file, `${original.toString()}\n`)],
+              const hooksFile = "hooks/hooks.json";
+              for (const [relative, plant] of [
+                [".claude-plugin/types/unexpected.js", (file: string) => writeFileSync(file, "")],
+                [".claude-plugin/types/linked.d.ts", (file: string, shipped: string) => symlinkSync(shipped, file)],
+                ["unshipped.json", (file: string) => writeFileSync(file, "{}")],
+                [hooksFile, (file: string) => writeFileSync(file, `${readFileSync(file, "utf8")}\n`)],
               ] as const) {
-                plant(file);
-                try {
-                  for (const args of [[], ["--self"]]) {
-                    const changed = await run("update", ...args);
-                    assert.equal(changed.code, 1, changed.out + changed.err);
-                    assert.match(changed.out + changed.err, /cannot preserve running agents/);
-                    await sameSeat();
-                  }
-                } finally {
-                  if (file === shipped) writeFileSync(shipped, original);
-                  else rmSync(file);
-                }
+                const selected = selectedPlugin();
+                const shipped = join(selected, hooksFile);
+                const original = readFileSync(shipped);
+                const file = join(selected, relative);
+                mkdirSync(dirname(file), { recursive: true });
+                plant(file, shipped);
+                const guarded = await run("update", "--self");
+                assert.equal(guarded.code, 1, `update --self (${relative}) exited ${guarded.code}: ${guarded.err}\n${guarded.out}`);
+                assert.match(guarded.err, /will switch to the new version after the running agents finish/);
+                assert.equal(selectedPlugin(), selected);
+                await sameSeat();
+                const repaired = await run("update");
+                assert.equal(repaired.code, 0, `update (${relative}) exited ${repaired.code}: ${repaired.err.trim().split("\n").slice(-5).join("\n")}`);
+                assert.match(repaired.out, /connectors reconciled - .*refreshed claude/);
+                assert.deepEqual(readFileSync(join(selectedPlugin(), hooksFile)), original);
+                if (relative !== hooksFile) assert.equal(existsSync(join(selectedPlugin(), relative)), false);
+                await sameSeat();
               }
               check("only Claude's unshipped generated files are ignored by update", true);
             } finally {
