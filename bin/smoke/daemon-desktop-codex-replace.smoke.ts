@@ -152,9 +152,22 @@ try {
   assert.equal(refused.error?.native?.detail?.recovery, "folder");
   assert.match(refused.error?.native?.detail?.output ?? "", /Refusing to replace non-empty directory/);
   assert.equal(readFileSync(extra, "utf8"), "keep this file");
-  assert.ok(refusalFrames.some(frame => frame.line === "Replacing the older Codex installation…"), "the installer was approved before the pre-swap refusal");
-  assert.ok(!existsSync(join(env.COTAL_HOME!, "codex-replacement.json")), "a refusal before the swap removes its journal");
+  assert.ok(!refusalFrames.some(frame => frame.line === "Replacing the older Codex installation…"), "the real installer refused before asking for approval");
+  assert.ok(!existsSync(join(env.COTAL_HOME!, "codex-replacement.json")), "an installer that never asks for approval leaves no journal");
   rmSync(extra);
+
+  const approvalJournal = join(env.COTAL_HOME!, "codex-replacement.json");
+  const failedBeforeSwap = await request(census, "approved fixture fails before swap", {
+    replace: true, fault: interruptionPreload("before-swap", "", approvalJournal),
+  });
+  assert.ok(failedBeforeSwap.some(frame => frame.line === "Replacing the older Codex installation…"));
+  const failed = failedBeforeSwap.at(-1);
+  assert.equal(failed?.error?.native?.code, "CODEX_REPLACE_FAILED");
+  const failureDetail = failed?.error?.native?.detail;
+  assert.equal(typeof failureDetail, "string");
+  assert.match(String(failureDetail), /Fixture stopped after verifying the approval journal and before swapping/);
+  assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "old Codex fixture");
+  assert.ok(!existsSync(approvalJournal), "a failure after approval and before the swap clears its journal");
 
   const npm = await seedNpmConflict();
   delete env.COTAL_HOME;
@@ -348,12 +361,12 @@ function delayedVersionPreload(): string {
   `)}`;
 }
 
-function interruptionPreload(fault: string, link: string): string {
+function interruptionPreload(fault: string, link: string, approvalJournal = journal): string {
   // Keep the bridge, prompt parser, timeout and record writer real. Control only its child processes.
   return `data:text/javascript,${encodeURIComponent(`
     import child from 'node:child_process';
     import { createRequire, syncBuiltinESMExports } from 'node:module';
-    import { existsSync, rmSync, symlinkSync } from 'node:fs';
+    import { readFileSync, rmSync, symlinkSync } from 'node:fs';
     const dir = ${JSON.stringify(bin)};
     const fault = ${JSON.stringify(fault)};
     const pty = createRequire(${JSON.stringify(cli)})('@lydell/node-pty');
@@ -364,13 +377,21 @@ function interruptionPreload(fault: string, link: string): string {
       kill() {},
       onData(callback) { data = callback; },
       onExit(callback) {
-        exit = () => callback({ exitCode: 0 });
+        exit = (exitCode = 0) => callback({ exitCode });
         setImmediate(() => data('==> We found an older Codex install at ' + dir + '\\r\\nReplace it with the current Codex setup now? [y/N]: '));
         return { dispose() {} };
       },
       write(answer) {
         if (answer !== 'y\\r') throw new Error('Unexpected console answer');
-        if (!existsSync(${JSON.stringify(journal)})) throw new Error('Approval was sent before journaling');
+        const approval = JSON.parse(readFileSync(${JSON.stringify(approvalJournal)}, 'utf8'));
+        if (approval.folder !== dir || !approval.runId) throw new Error('Approval was sent before journaling');
+        if (fault === 'before-swap') {
+          setImmediate(() => {
+            data('y\\r\\nFixture stopped after verifying the approval journal and before swapping.\\r\\n');
+            exit(1);
+          });
+          return;
+        }
         rmSync(dir, { recursive: true });
         symlinkSync(${JSON.stringify(link)}, dir, 'junction');
         setImmediate(() => {
