@@ -9118,7 +9118,8 @@ enforcement or reply can depend, apply **Writes with partial visibility** below 
 precondition comparison, refusal, retry and report. An unscoped space does not by itself prove
 full visibility. For a caller authorized to see the whole scope the procedure here is complete.
 
-**Identify the change.** Before submission the caller holds a never-reused operation ID.
+**Identify the change.** Before submission the caller holds a never-reused operation ID. The
+caller may generate it or obtain it from the authority without starting the change.
 Authenticate the initiator. Bind the ID create-only to the space, initiator, canonical request
 and supplied precondition. Do not start a second decision for that binding. Only the same
 authenticated initiator may observe it; the ID is not a bearer grant. Different input under
@@ -9136,11 +9137,15 @@ write reply refers to the requested change. Registration alone does not establis
 An identical retry observes the operation; it never submits the write again or charges it.
 Authenticate the observer in the same initiating capacity. A still-admitted initiator may observe
 its own mutation-only outcome or recorded refusal without retaining the grant to perform the
-write again. First apply the current target's absent-ID treatment where §15.18 requires it;
-never test target existence for a §15.16 unavailable-entry response. Loss of space admission
-or of the initiating lifecycle removes this observation right. In that case return `permission-denied`, `not-executed`, `operation result not available`, without
-details; `not-executed` describes the observation request, not the original write. Treat an ID
-not observable by this caller the same whether it exists or not. Otherwise project the recorded
+write again. Check observation admission before any target lookup. Loss of space admission
+or of the initiating lifecycle removes the observation right, including when the original write
+removed that admission. Return `permission-denied`, `not-executed`, `operation result not available`,
+without details. This is a refusal to serve the observation, not a fourth fresh-write refusal
+or a statement about whether the original mutation committed. Treat an ID not observable by
+this caller the same whether it exists or not. The authority still reconciles the operation;
+a lost first reply gives the removed initiator no special route back to its result.
+For an admitted observer apply the current target's absent-ID treatment where §15.18 requires it;
+never test target existence for a §15.16 unavailable-entry response. Otherwise project the recorded
 result under both its original disclosure ceiling and the caller's current visibility: mask a
 now-hidden identifier, never add one that was hidden at decision, and never remeasure a budget
 or substitute today's window. With unchanged authority the original result and window replay.
@@ -9151,8 +9156,11 @@ physical connection (§15.10), including the account, broker incarnation and con
 or equivalent authenticated coordinates. Two accepted connections may share a generation label,
 credential or principal. None of those identifies which connection made or receives a request.
 
-**Check a fresh write in this order.** Use the state at the decision. A preview uses the same
-order and projection, but does not reserve, record a decision or charge.
+**Check a fresh write in this order.** Use the state at the decision. Section 15.5 requires
+mode, support and authority to be checked before invoking its withdrawal exception; the order
+below determines the reply when more than one check could refuse. The §15.16 entry reply is
+an exception before target-specific authority, not a way to authorize a write. A preview uses
+the same order and projection, but does not reserve, record a decision or charge.
 
 1. After authentication and establishing the request form, apply §15.16's unavailable-entry
    table first. In particular, refuse a member's first hide while discovery is off as that
@@ -9172,16 +9180,16 @@ order and projection, but does not reserve, record a decision or charge.
    result. A partially sighted writer uses the comparison below instead.
 4. Check mode and write-class support (including §15.24), then classify the entire write under
    §15.5. For a supported gain or mixed write verify credential mode, full signed fit (§15.11),
-   transport (§13.9), fences and reservations at the deciding write. Keep enough reserved byte
+   transport (§13.9), fences and reservations at the deciding write, not just at enablement. Keep enough reserved byte
    share for mandatory replacement. If a visible fit check fails, tell the writer why nothing
    was stored. For an unsupported class, including unprovable required accounting coverage,
    return `failed-precondition`, `not-executed`, `write class unsupported for this caller; nothing stored`,
    without details or window end. Neither incomplete accounting nor replacement fit vetoes a
    supported proved withdrawal; record unresolved accounting and contain under §15.5 and §15.10.
-5. For a gain, prove the placement's reserved service capacity covers its replacement deadlines
-   in §15.10 dispatch order. This capacity guarantee is required when admitting the class and
-   must still cover the proposed work at commit. Without it refuse the gain as unsupported before
-   measuring the three checks. Do not reserve or demand a free slot in the *current batch* for
+5. For a gain or mixed write, prove the placement's reserved service capacity covers its
+   replacement deadlines in §15.10 dispatch order. The guarantee is required at class admission
+   and must still cover the proposed work at commit. Without it return the unsupported-class
+   code, outcome and message in step 4, with no details or window end, before the measured checks. Do not reserve or demand a free slot in the *current batch* for
    every write: a batch unit is reserved for a particular replacement before dispatch. Current
    batch occupancy and other members' spending do not refuse a write within its guarantee. A
    verified loss of capacity after commit is reported as an enforcement or deadline miss; do not
@@ -9221,8 +9229,8 @@ itself proof of who closed it. An abort may retire only its own holds after its 
 is fenced. Reopen only when no other hold or committed loss still requires closure and the
 current decision permits admission. An unaccounted hold keeps the path closed.
 
-Include winning admissions and unfinished handoffs, offline holders,
-obtainable profiles and every serving placement. A losing admission releases nothing. A live
+The authority's closing inventory includes winning admissions and unfinished handoffs, offline
+holders, obtainable profiles and every serving placement. A losing admission releases nothing. A live
 connection census alone cannot establish this inventory. Each issuer or replica starts closed
 after restart until it proves its registration and the current decision. Do not interrupt an
 unchanged binding merely to count it. Close every controllable issuer, renewal and trusted
@@ -9294,13 +9302,18 @@ including delayed operations, then reads the decision and obligations from histo
 to have rolled back. If committed, finish only that decision's outstanding work against current
 authority; never start an accepted effect again. If a refusal or abort won, observe that
 terminal record under the retry rule. A crash before a refusal was recorded cannot establish
-its reason or window. If the operation is still undecided and no old decision attempt can
-still win, record a terminal abort for this ID, for an ordinary write as for a switch (§15.16).
-If policy noncommit is proved but a refusal decision cannot yet be read or ruled out, report
-observation unavailable, not a budget result, mutation-commit uncertainty or terminal abort.
-Reconcile before issuing a terminal reply. Do not remeasure a refusal on recovery. Report that the proposed change did not commit.
-Release only its own proved unspent reservations and holds as above, and
-reopen only under the current decision; no abort undoes an independent withdrawal. If commit
+its reason or window. Do not remeasure a refusal on recovery.
+
+If policy noncommit is proved but a recorded refusal cannot yet be read or ruled out, decline
+to serve the result: `unavailable`, `not-executed`, `operation result not available`, without
+details. The observation produced no result. This reply neither aborts the operation nor
+selects a fresh-write refusal. Reconcile under the same ID before serving a terminal result.
+
+Only when no terminal decision exists and no old decision attempt can still win, record a
+terminal abort for this ID, for an ordinary write as for a switch (§15.16). Report that the
+proposed change did not commit. On that abort, release only this operation's proved unspent
+reservations and its registered path holds under **Close admission**. Reopen only under the
+current decision; no abort undoes an independent withdrawal. If commit
 cannot be determined, report commitment unknown, outcome `unknown`, with the same operation
 reference. Do not say either that nothing was stored or that enforcement of a known commit is
 pending. Reconciliation, not resubmission as a new cause, settles that uncertainty. Fence
@@ -9310,7 +9323,8 @@ affected handoffs. Withhold an unproved replacement.
 
 **Report only what the recipient may observe.** Commitment, verified withdrawal, outstanding
 handoffs and replacement acceptance are distinct facts. Record them for the enforcing
-authority. For the ordinary writer entitled to see the whole possible enforcement and collateral
+authority. Both writer and holder reports are subject to §15.18. For the ordinary writer
+entitled to see the whole possible enforcement and collateral
 scope, report the §15.5 result without a diagnostic grant: stored; enforcement confirmed or
 unconfirmed and why (for example, eviction could not be verified); and separately replacement
 pending, unavailable with reason, or accepted, with the applicable deadline. A stored receipt
@@ -9351,8 +9365,9 @@ apply the authority and projection checks without depending on the availability 
 partition. If it cannot, use the common unsupported-class refusal wherever the earlier steps
 have not already determined the public reply. Do not select support case by case by trying that
 partition. This is not an extra target lookup before the §15.16 entry refusal. At an admitted write §15.2
-still checks the actual rules. Its permitted blocking-rule reply does not turn unreadable rules
-into inputs visible to the caller. Classify a write as withdrawal-only only if no compatible
+still checks the actual rules. Neither successful enumeration nor a permitted blocking-rule
+reply makes unreadable rules visible inputs. Do not use the actual unreadable rules to classify
+a write as a gain or a pure withdrawal. Classify it as withdrawal-only only if no compatible
 case can add access. A supported withdrawal thus proved does not require the gain ledger.
 
 **Compare the visible precondition.** Bind the ID to the caller's expected version of its
