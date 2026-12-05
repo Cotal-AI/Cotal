@@ -590,9 +590,10 @@ describe('reader and helper', () => {
     expect(record.reader).toHaveLength(0)
   })
   for (const bound of [true, false]) {
-    test(`a noninteractive native conversation ${bound ? 'serves its own prompt once' : 'refuses a foreign binding'}`, async ($, on) => {
+    test(`a noninteractive native conversation ${bound ? 'serves one prompt and relays its streamed reply' : 'refuses a foreign binding'}`, async ($, on) => {
       const clock = mock.clock(on)
       const node = '/bundled runtime/cotal-node'
+      on('classic.MessageDisplay', () => ({}))
       const { record, ask } = seat(on, { env: {}, node, nativeBinding: bound ? 'sdk-session' : 'other-session' })
       await $.session.start({ surface: null, isInteractive: false, cwd: '/work' })
       for (let i = 0; i < 2; i++) await $.tool.call({ tool: 'mcp__cotal__cotal_connect', input: {} })
@@ -603,6 +604,11 @@ describe('reader and helper', () => {
         expect(record.reader[0]?.[0]).toBe(node)
         expect(record.helper[0]?.[0]).toBe(node)
         expect(record.prompts).toHaveLength(1)
+        const streamed = ask({ op: 'stream' })
+        await clock.settle()
+        await $.classic.MessageDisplay({ turn_id: 't', prompt_id: 'p', message_id: 'm', index: 0, final: true, delta: 'reply' })
+        expect(await streamed).toEqual({ id: 'r2', op: 'deltas', deltas: [{ key: 'stream:p:1', text: 'reply' }] })
+        expect(record.helper[1]).toEqual([node, record.reader[0]![1], 'answer', ROUTE])
       }
     })
   }
