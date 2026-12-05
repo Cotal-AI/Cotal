@@ -11,6 +11,7 @@ import { planRelease } from './upgrade-matrix-plan.mjs';
 import { expectedTrustRemedy } from './project-trust-upgrade.mjs';
 import { knownRefusals } from './upgrade-matrix-refusals.mjs';
 import { matchSource16410Refusal, source16410Refusals } from './source-16410-refusal.mjs';
+import { manualNpmProbeFixture } from './candidate-manual-npm-test-fixture.mjs';
 const workflow = parse(readFileSync(new URL('../.github/workflows/automatic-update-platforms.yml', import.meta.url), 'utf8'));
 const summary = workflow.jobs['release-summary'].steps.find(s => s.name === 'Verify expected coordinate census and assertion contract').run;
 const program = summary.split("<<'NODE'\n")[1].split('\nNODE')[0];
@@ -292,7 +293,8 @@ function followOnEvidence(data, directory, route = 'in-place') {
   data.report.daemonDiagnostics['between-hops'] = middle;
   const firstHopCall = data.report.calls.find(call => call.label === 'upgrade under test');
   Object.assign(firstHopCall, { argv: ['/owned/dist/cotal.js', 'update', '--self'], signal: null, timeout: false, startedAt: '2026-11-14T10:59:58.000Z', finishedAt: '2026-11-14T10:59:59.000Z' });
-  const status = { exit: 0, stdout: JSON.stringify({ result: { state: 'ready', version: b, update: { lastResult: 'updated', restartEvidence: { prepared: false } } } }) };
+  const startedAt = '2026-11-14T10:59:57.000Z';
+  const status = { exit: 0, timeout: false, signal: null, stdout: JSON.stringify({ result: { state: 'ready', version: b, pid: 1234, startedAt, update: { lastResult: 'updated', restartEvidence: { prepared: false } } } }) };
   const updateCheck = { exit: 0, timeout: false, signal: null };
   const commandBytes = JSON.stringify({ status, updateCheck });
   writeFileSync(join(directory, 'between-commands.txt'), commandBytes, { mode: 0o600 });
@@ -310,46 +312,21 @@ function followOnEvidence(data, directory, route = 'in-place') {
   if (data.cell.followOnAction === 'self') {
     data.report.calls.push({ label: 'candidate follow-on self update under test', startedAt: '2026-11-14T11:00:01.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', 'update', '--self'], ...followUpdate });
   } else if (data.cell.followOnAction === 'npm') {
-    const bareVersion = { exit: 0, signal: null, timeout: false, stdout: `cotal-ai ${c}\n  Reconciliation pending: Run \`cotal update\` to reconcile this home's extensions.\n`, stderr: '' };
-    const reconciledVersion = { exit: 0, signal: null, timeout: false, stdout: `cotal-ai ${c}\n`, stderr: '' };
-    const bareRuntimes = { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { items: [{ name: 'tmux', state: 'installed', package: '@cotal-ai/tmux', reachable: null, error: `@cotal-ai/tmux is ${b} and this cotal is ${c} - run \`cotal update --self\` to reconcile this installation` }] } }), stderr: '' };
-    const reconciledRuntimes = { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { items: [{ name: 'tmux', state: 'installed', package: '@cotal-ai/tmux', reachable: true, error: null }] } }), stderr: '' };
-    const bareDaemonStatus = { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { state: 'ready', version: c, pid: 1234 } }), stderr: '' };
+    const bareDaemonStatus = { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { state: 'ready', version: c, pid: 1234, startedAt } }), stderr: '' };
     const bareRoute = { name: 'cotal-ai', version: c, selectedCliVersion: c, packageManagerRecordVersion: c, updateRoute: 'in-place' };
-    const builtinPkgs = ['connector-claude-code', 'connector-opencode', 'connector-codex', 'connector-hermes', 'connector-jcode', 'pi', 'web'];
-    const reconciledExtensions = [{ pkg: '@cotal-ai/tmux', version: c }, ...builtinPkgs.map(name => ({ pkg: `@cotal-ai/${name}`, version: c }))];
-    const bareExtensions = reconciledExtensions.map(row => ({ ...row, version: b }));
-    const offlineExtensions = [bareExtensions[0], ...reconciledExtensions.slice(1)];
-    const offlineLaunch = { ...followUpdate, stderr: `! Could not reconcile @cotal-ai/tmux@${b} to ${c} after npm's registry attempts. Run \`cotal update\` when the registry is reachable.\n` };
-    const offlineRuntimes = { ...bareRuntimes, exit: 4 };
+    const probes = manualNpmProbeFixture({previous: b, target: c, cli: '/owned/dist/cotal.js', ready: bareDaemonStatus,
+      before: status, calls: data.report.calls, at: '2026-11-14T11:00:01.000Z', ok: followUpdate});
+    data.report.registryRequests = [probes.service.request];
+    for (const call of data.report.calls) {
+      if ((call.label.startsWith('native manual npm ') && !call.label.endsWith('before install')) || call.label.includes('scheduled reconciliation') || call.label === 'bare manual npm extension root') {
+        call.startedAt = call.finishedAt = '2026-11-14T11:00:02.000Z';
+      }
+    }
     const bareBytes = JSON.stringify({
-      version: bareVersion,
+      ...probes,
       daemonStatus: bareDaemonStatus,
-      runtimes: bareRuntimes,
       route: bareRoute,
       recovery: null,
-      extensions: bareExtensions,
-      installedExtensions: bareExtensions,
-      launchGateOffline: {
-        command: offlineLaunch, runtimes: offlineRuntimes,
-        extensions: offlineExtensions, installedExtensions: offlineExtensions,
-      },
-      launchGateReconcile: {
-        command: followUpdate,
-        version: reconciledVersion,
-        runtimes: reconciledRuntimes,
-        extensions: reconciledExtensions,
-        installedExtensions: reconciledExtensions,
-      },
-      scheduledReconcile: {
-        pendingBefore: bareVersion,
-        attempt: { version: c, failures: 0, result: `updated to ${c}`, next: Date.now() + 86400000 },
-        version: reconciledVersion,
-        runtimes: reconciledRuntimes,
-        daemonStatus: bareDaemonStatus,
-        extensions: reconciledExtensions,
-        installedExtensions: reconciledExtensions,
-      },
     });
     writeFileSync(join(directory, 'bare-manual-npm.txt'), bareBytes, { mode: 0o600 });
     data.report.nextHop.followOn.bareNpmObservation = {
@@ -358,14 +335,12 @@ function followOnEvidence(data, directory, route = 'in-place') {
     };
     data.report.calls.push(
       { label: 'manual npm install follow-on target', startedAt: '2026-11-14T11:00:01.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['install', '-g', '--prefix', '/prefix', `cotal-ai@${c}`, '--no-audit', '--no-fund'], ...followUpdate },
-      { label: 'bare manual npm CLI version observation', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', '--version'], ...bareVersion },
+      { label: 'bare manual npm CLI version observation', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', '--version'], ...probes.version },
       { label: 'bare manual npm daemon status', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', 'daemon', 'status', '--json'], ...bareDaemonStatus },
-      { label: 'bare manual npm launch gate when registry unreachable', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', 'space', 'forget', 'manual-npm-gate-offline'], ...offlineLaunch },
-      { label: 'bare manual npm runtimes while registry unreachable', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', 'runtimes', '--json'], ...offlineRuntimes },
-      { label: 'bare manual npm launch gate reconciles official extensions', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/owned/dist/cotal.js', 'space', 'forget', 'manual-npm-gate-online'], ...followUpdate },
       { label: 'reconcile manual npm follow-on target', startedAt: '2026-11-14T11:00:02.000Z', finishedAt: '2026-11-14T11:00:03.000Z', argv: ['/owned/dist/cotal.js', 'update', '--self'], ...followUpdate },
     );
     data.report.assertions.push({ name: 'bare manual npm install reaches target in-place and names any pending extension reconciliation', passed: true });
+    if (data.cell.platform === 'linux') data.report.assertions.push({ name: 'native worker reconciles online before publishing the npm generation', passed: true });
   } else {
     data.report.candidateInstaller = { source: data.cell.sourceSHA, sha256: '4'.repeat(64) };
     data.report.calls.push({ label: 'candidate follow-on source installer', startedAt: '2026-11-14T11:00:01.000Z', finishedAt: '2026-11-14T11:00:02.000Z', argv: ['/follow-on/installer.sh', '--version', c, '--no-setup', '--no-modify-path'], ...followUpdate });
@@ -388,6 +363,15 @@ test('actual summary accepts all three follow-on scenarios across phases and rou
     }
     const stagedSecondSelf = fixture((data, directory) => followOnEvidence(data, directory, 'staged'), { scenario: 'candidate-next-second-self', channel: 'npm', phase });
     assert.equal(stagedSecondSelf.exit, 0, stagedSecondSelf.stderr);
+  }
+});
+test('manual npm summary requires an executed isolated refusal and native worker observation', () => {
+  for (const label of ['isolated manual npm stale runtimes', 'native manual npm status during held tmux request']) {
+    const result = fixture((data, directory) => {
+      followOnEvidence(data, directory);
+      data.report.calls = data.report.calls.filter(call => call.label !== label);
+    }, {scenario: 'candidate-next-manual-npm', channel: 'npm'});
+    assert.notEqual(result.exit, 0, label);
   }
 });
 test('actual paired summary accepts candidate-owned B only with both receipts and independent final state', () => {
