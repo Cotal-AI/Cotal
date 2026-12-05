@@ -9118,16 +9118,40 @@ enforcement or reply can depend, apply **Writes with partial visibility** below 
 precondition comparison, refusal, retry and report. An unscoped space does not by itself prove
 full visibility. For a caller authorized to see the whole scope the procedure here is complete.
 
-**Identify the change.** Before submission the caller holds a never-reused operation ID. The
-caller may generate it or obtain it from the authority without starting the change.
-Authenticate the initiator. Bind the ID create-only to the space, initiator, canonical request
-and supplied precondition. Do not start a second decision for that binding. Only the same
-authenticated initiator may observe it; the ID is not a bearer grant. Different input under
-the same ID from that initiator is a conflict. Reject expired IDs even after retry retention ends.
+**Identify the change.** Before submission the caller holds a never-reused policy operation ID.
+The caller may generate it or obtain it from the authority without starting the change. Use a
+lowercase RFC 9562 UUIDv7. This is an application operation reference, separate from the
+§13.3 envelope `id`, which still correlates each request and reply under §13.8. Retiring a
+transport decision never permits the policy operation to execute twice.
+
+Authenticate the caller and its initiating capacity. On the policy-write interface for an
+existing space, before looking up an ID or target, require current space admission and, for an
+agent, its initiating lifecycle. Without either, return the
+observation denial below for submissions and observations alike, whether or not a record exists.
+This check is not authorization to write the target. For an admitted caller, scope the operation
+key to the space and that initiator; never search another initiator's keys. The ID is not a bearer
+grant. On first submission bind the key create-only to the canonical change and supplied
+precondition. Repeated submissions for that binding only observe it. A caller recovering an
+uncertain submission asks to **observe**, with the same operation ID, change and precondition.
+This request form never registers or starts a write, even if the original has not arrived.
+
+Publish a positive retry horizon in milliseconds for the space. Admit a well-formed ID only
+while its UUID timestamp `t` satisfies `t <= now < t + horizon`, using authority time. An
+invalid or future ID returns `bad-request`, `not-executed`, `invalid policy operation ID`;
+an expired ID returns `expired`, `not-executed`, `policy operation ID expired`. Both are
+input checks independent of record existence. Preserve a nondecreasing durable expiration
+floor across restart, restore and horizon changes; an ID below that floor receives the expired
+reply even if a later horizon is longer. If that floor or the live decision history cannot be proved, do not accept
+new submissions. Keep each binding and decision for the entire admissible interval; expiry
+of client observation never discards unresolved authority obligations. These replies carry no
+details. For a live, observable binding apply the entry and current target projection below
+before reporting a mismatch. Different input or precondition under that binding returns
+`conflict`, `not-executed`, `policy operation ID bound to different input`, without details
+and without changing the existing decision.
 
 Keep one private durable operation record, ordered with policy decisions. It distinguishes
 registration with no decision, preparation with named holds, and one terminal result: refusal,
-abort or committed mutation. Before returning a decided refusal, select it durably and exclusively
+abort, authorized no-change or committed mutation. Before returning a decided refusal, select it durably and exclusively
 against both commit and another refusal. Bind it to the checked snapshot and store the reason,
 original window if applicable, and evidence needed to project it on retry. Do not send a result
 selected only in memory. Concurrent submissions across a window boundary can select only one
@@ -9135,20 +9159,34 @@ result. A refusal stores no requested policy, mutation audit or charge; “nothi
 write reply refers to the requested change. Registration alone does not establish a refusal.
 
 An identical retry observes the operation; it never submits the write again or charges it.
-Authenticate the observer in the same initiating capacity. A still-admitted initiator may observe
-its own mutation-only outcome or recorded refusal without retaining the grant to perform the
-write again. Check observation admission before any target lookup. Loss of space admission
-or of the initiating lifecycle removes the observation right, including when the original write
-removed that admission. Return `permission-denied`, `not-executed`, `operation result not available`,
-without details. This is a refusal to serve the observation, not a fourth fresh-write refusal
-or a statement about whether the original mutation committed. Treat an ID not observable by
-this caller the same whether it exists or not. The authority still reconciles the operation;
-a lost first reply gives the removed initiator no special route back to its result.
-For an admitted observer apply the current target's absent-ID treatment where §15.18 requires it;
-never test target existence for a §15.16 unavailable-entry response. Otherwise project the recorded
-result under both its original disclosure ceiling and the caller's current visibility: mask a
-now-hidden identifier, never add one that was hidden at decision, and never remeasure a budget
-or substitute today's window. With unchanged authority the original result and window replay.
+An admitted initiator does not need the grant to perform the write again. Loss of admission,
+including a write that removes its own initiator, leaves no special route back to the result.
+For missing admission or an unobservable operation on the observation form, return
+`permission-denied`, `not-executed`, `operation result not available`, without details. Do not
+vary this reply by whether the ID exists. The authority still reconciles the operation.
+
+For an admitted observer, apply the named write's current absent-ID treatment equally to an
+undiscoverable, absent or permanently retired target before serving the recorded result. Never
+look up a target for a §15.16 unavailable-entry response. For this absent-ID response use the same code, message,
+details and `not-executed` outcome for a hidden target as for an absent one. On a refusal to
+serve observation, §13.3 `outcome` applies to the **observation**, not the original write.
+Do not report `executed` to distinguish a hidden target of a committed write. The caller must
+retain the operation reference and must not infer that a new write is safe.
+
+Observe once, without waiting for the worker. If the operation is known to be registered or
+prepared with no terminal decision yet, return `unavailable`, `not-executed`,
+`operation result not available`, without details. Do not reveal its phase. The original can
+still commit. Use the recovery rules below when the authority cannot determine whether an
+attempted commit won. For a caller with partial visibility, hidden work must not determine
+when an observation replies or when its terminal result becomes observable.
+
+Otherwise replay the immutable mutation outcome or recorded refusal under both the original
+disclosure ceiling and current visibility. Never add a previously hidden identifier or remeasure
+a budget; the original refusal window replays. Enforcement and replacement are separate, current
+facts. On a committed result include their latest proved status only if the writer could inspect
+the whole possible scope at decision and still can. Losing only the permission to write again
+does not remove that reporting right. Otherwise give only the stored receipt, regardless of
+hidden progress. A status update never changes the original mutation outcome.
 
 Bind each pending effect to its object, action, source, intended holder and lifecycle. For a
 connection-specific entitlement require the authority's acceptance record for that particular
@@ -9160,29 +9198,47 @@ credential or principal. None of those identifies which connection made or recei
 mode, support and authority to be checked before invoking its withdrawal exception; the order
 below determines the reply when more than one check could refuse. The §15.16 entry reply is
 an exception before target-specific authority, not a way to authorize a write. A preview uses
-the same order and projection, but does not reserve, record a decision or charge.
+the same order and projection, but does not reserve, record a decision or charge. Its result
+is not a promise about a later deciding snapshot.
 
-1. After authentication and establishing the request form, apply §15.16's unavailable-entry
-   table first. In particular, refuse a member's first hide while discovery is off as that
-   table specifies, before target lookup or target-specific authority checks. For other forms
-   apply §15.18's absent-ID reply before looking up or disclosing the named object's authority.
+1. Establish the request form and its caller prerequisites without looking up any target. A
+   space-owner-only switch requires the owner acting as a person; an agent tag or rule writer
+   requires its committed permanent-ID link and the applicable §15.2 `tags` or `access` grant.
+   If a caller prerequisite fails, use the ordinary lack-of-authority reply in step 2. For a
+   caller of the class named in §15.16, apply its unavailable-entry table first. In particular,
+   refuse a member's first hide while discovery is off as that table specifies, before target
+   lookup or target-specific authority checks. For other forms apply §15.18's absent-ID reply
+   before looking up or disclosing the named object's authority.
 2. Apply §15.2 authority on the actual snapshot. For ordinary proved lack of authority return
    `permission-denied`, `not-executed`, `write not authorized; nothing stored`, without details.
-   For a tag assignment check rules on their recorded side and reach, before and after the edit.
+   Check the caller's authority to act on the object even for a repeated tag add. If §15.1
+   proves the same owner's assignment and its recorded writer is still live, no assignment
+   changes: do not require authority to rewrite rules for a hypothetical edit. Still compare
+   the precondition in step 3. If it passes, select terminal success with the assignment unchanged;
+   do not advance the policy revision, audit a mutation, charge, or enqueue replacement. Replay
+   this success under the same visibility rules as the original: it confirms the requested
+   assignment, not whether hidden work exists. A retired recorded writer's replacement is an
+   actual edit and must pass §15.2. Missing writer
+   evidence cannot establish a no-op. On an actual tag edit check each rule on its recorded
+   side and reach, before and after the edit.
    A proved readable blocking rule settles the §15.2 refusal with its ID even if another partition
    is unavailable. A proved hidden blocker settles the §15.2 no-ID refusal if the authority can
    also prove there is no readable blocker. A refusal needs proof of its permitted reply; an
    approval needs complete enumeration and authority over every applicable rule. If neither
    conclusion can be proved, give the unsupported-class refusal without asserting a blocker.
 3. Compare the caller's precondition. A fully sighted writer supplies the expected policy
-   revision. On mismatch select terminal stale/noncommit for this ID; starting over requires a
-   new request and ID. Never return stale instead of the earlier entry, absent-ID or authority
+   revision. On mismatch select terminal stale/noncommit for this ID: `conflict`, `not-executed`,
+   `policy write precondition changed; nothing stored`, without details. Starting over requires
+   a new request and ID. Never return stale instead of the earlier entry, absent-ID or authority
    result. A partially sighted writer uses the comparison below instead.
 4. Check mode and write-class support (including §15.24), then classify the entire write under
    §15.5. For a supported gain or mixed write verify credential mode, full signed fit (§15.11),
    transport (§13.9), fences and reservations at the deciding write, not just at enablement. Keep enough reserved byte
-   share for mandatory replacement. If a visible fit check fails, tell the writer why nothing
-   was stored. For an unsupported class, including unprovable required accounting coverage,
+   share for mandatory replacement. A proved, disclosable fit failure returns `failed-precondition`,
+   `not-executed`, `signed credential does not fit; nothing stored` or, if signed fit passes,
+   `credential transport does not fit; nothing stored`. No window end or hidden credential
+   details are returned. This is not a measured budget failure. For an unsupported class,
+   including unprovable required accounting coverage,
    return `failed-precondition`, `not-executed`, `write class unsupported for this caller; nothing stored`,
    without details or window end. Neither incomplete accounting nor replacement fit vetoes a
    supported proved withdrawal; record unresolved accounting and contain under §15.5 and §15.10.
@@ -9200,8 +9256,11 @@ acceptance, retirement and charges through the decision. Apply the following thr
 **in this order** to that view. Skip an inapplicable check; stop on the first failure.
 
 1. **Member write budget (§15.10).** Use the member's actual balance, including carry from
-   prior windows. A spent budget may refuse a gain; an accepted charge can carry into a later
-   window. Space batch capacity paces dispatch and is not a fourth refusal ground.
+   prior windows. A spent budget refuses a newly allowing write that changes compiled access,
+   including for an obtainable profile with zero replacements due now. Zero cost is not zero
+   compiled effect. A positive remaining balance passes this check even when the full charge
+   will carry into a later window. A change with no compiled effect retains the §15.10 exception.
+   Space batch capacity paces dispatch and is not a fourth refusal ground.
 2. **Outside-reach reissue rate (§15.12).** Use the actual affected credential bindings and
    the initiating member's window, not the maximum possible hidden population.
 3. **Outside-reach byte share (§15.12).** Apply the attributed-byte test to each actual
@@ -9250,8 +9309,15 @@ inventory, record the affected scope, what is known, and an unresolved containme
 Never record an empty inventory to mean unknown. A lifecycle or serving change must name its
 own equivalent commit position; a repair refers to the committed cause. A gain or switch
 requires its placements, fences and reservations before commit. A supported withdrawal need
-not await confirmation of native eviction or replacement. Record existing reservations and
-deadlines separately from the order for dispatching unreserved work.
+not await confirmation of native eviction or replacement. For a mixed write, prove before
+commit that **every newly gained effect** can be held closed, including effects on another
+principal. Keep those holds across the single commit. Initiate native revocation at commit
+under §15.5; do not require a successful precommit eviction as proof of the new policy.
+Release no gain from that operation until all of its withdrawals are verified, including
+containment of superseded live use and readmission. If eviction cannot be confirmed after
+commit, report the stored change and unconfirmed enforcement; keep all new gains held, even
+where a particular gainer lost nothing. This does not suspend an independently sufficient,
+unchanged grant. Record existing reservations and deadlines separately from dispatch order.
 
 A loss with no writer, such as a proved lifecycle retirement or a lapse, is a fact to enforce,
 not a proposed write. Identify it by the authenticated source incarnation and position (for a
@@ -9304,18 +9370,26 @@ authority; never start an accepted effect again. If a refusal or abort won, obse
 terminal record under the retry rule. A crash before a refusal was recorded cannot establish
 its reason or window. Do not remeasure a refusal on recovery.
 
+Allocating an ID alone did not submit the change. After submission, recovery of a bound
+registration or preparation never evaluates it afresh, even if the prior authority crashed
+before its first check. Fence all prior attempts before selecting an abort. A §13.4 transport
+redelivery observes that binding; it cannot start a second policy decision.
+
 If policy noncommit is proved but a recorded refusal cannot yet be read or ruled out, decline
 to serve the result: `unavailable`, `not-executed`, `operation result not available`, without
 details. The observation produced no result. This reply neither aborts the operation nor
 selects a fresh-write refusal. Reconcile under the same ID before serving a terminal result.
 
 Only when no terminal decision exists and no old decision attempt can still win, record a
-terminal abort for this ID, for an ordinary write as for a switch (§15.16). Report that the
-proposed change did not commit. On that abort, release only this operation's proved unspent
+terminal abort for this ID, for an ordinary write as for a switch (§15.16). Report
+`failed-precondition`, `not-executed`, `policy change did not commit`, without details. On
+that abort, release only this operation's proved unspent
 reservations and its registered path holds under **Close admission**. Reopen only under the
-current decision; no abort undoes an independent withdrawal. If commit
-cannot be determined, report commitment unknown, outcome `unknown`, with the same operation
-reference. Do not say either that nothing was stored or that enforcement of a known commit is
+current decision; no abort undoes an independent withdrawal. If an attempted commit's outcome
+cannot be determined, report `unavailable`, `unknown`, `policy change outcome unknown`, with
+one detail `{ kind: "ai.cotal.access.operation", operationId }` naming the caller's original
+policy operation ID. The reply `id` still echoes this request's transport ID. Do not say
+that nothing was stored or that enforcement of a known commit is
 pending. Reconciliation, not resubmission as a new cause, settles that uncertainty. Fence
 unsafe paths while the decision or a handoff remains unknown; a timeout or socket close is not
 proof. Reopen only after fencing superseded use and readmission and settling or containing the
@@ -9372,8 +9446,10 @@ case can add access. A supported withdrawal thus proved does not require the gai
 
 **Compare the visible precondition.** Bind the ID to the caller's expected version of its
 observable write inputs, not to an opaque encoding of the global policy revision. Its value and
-validity must stay unchanged across an unrelated hidden change. At the comparison step, only a
-change to the covered visible inputs may select stale. At the authoritative decision slot bind
+validity must stay unchanged across an unrelated hidden change. Compare the projection of the
+covered inputs, including which of those inputs are visible: a covered row becoming visible
+or disappearing changes that projection. An unrelated row or a change only to hidden contents
+does not. At the comparison step, only a change to this projection may select stale. At the authoritative decision slot bind
 the actual current revision privately and apply the complete current checks, including authority,
 classification, charges and fences. A visible precondition is not authority to commit an old plan.
 The reference reserves one serialized decision slot and evaluates there once, with zero
