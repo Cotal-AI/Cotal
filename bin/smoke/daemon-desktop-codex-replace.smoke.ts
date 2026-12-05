@@ -165,7 +165,7 @@ try {
     const { codexConnector, codexSetupProvider } = await import(${JSON.stringify(connector)});
     const { resolvedWindowsCodex } = await import('@cotal-ai/workspace');
     const selected = resolvedWindowsCodex();
-    const launch = codexConnector.buildLaunch({ space: 'smoke', name: 'codex', ...selected });
+    const launch = codexConnector.buildLaunch({ space: 'smoke', name: 'codex', workspaceRoot: ${JSON.stringify(root)}, ...selected });
     codexSetupProvider.status({ version: '0.0.0', skillsRemedy: '', ...selected });
     assert.equal(launch.env.COTAL_CODEX_RESOLVED_BIN, process.env.CODEX_SMOKE_EXPECTED_EXE);
     assert.ok(calls.length > 0);
