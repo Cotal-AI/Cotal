@@ -5,6 +5,17 @@ import { system32, windowsArgument } from "./install-win32.js";
 
 const exec = promisify(execFile);
 
+/** Report the helper's actual failure rather than execFile's command-line prefix. */
+export async function runManagerTaskHelper(operation: string, run: () => Promise<{ stdout: string }>): Promise<string> {
+  try { return (await run()).stdout; }
+  catch (error) {
+    const failure = error as { code?: string | number; signal?: string; stderr?: string; killed?: boolean };
+    const status = failure.code !== undefined ? `exit ${failure.code}` : failure.signal ? `signal ${failure.signal}` : "unknown exit status";
+    const detail = failure.stderr?.trim() || (failure.killed ? "The helper did not finish." : "The helper reported no error output.");
+    throw new Error(`Windows Manager task ${operation} failed (${status}): ${detail}`);
+  }
+}
+
 export type ManagerTask = { name: string; argv: string[]; cwd: string };
 type Instance = { pid: number; invocation: string; session: number };
 
@@ -37,11 +48,11 @@ switch($env:COTAL_TASK_OP){
 }
 ConvertTo-Json -Compress -InputObject $instances
 `;
-  const { stdout } = await exec(system32("WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+  const stdout = await runManagerTaskHelper(operation, () => exec(system32("WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
     windowsHide: true, timeout: 20_000, maxBuffer: 16_384,
     env: { ...process.env, COTAL_TASK_NAME: task.name, COTAL_TASK_SID: windowsUserSid(), COTAL_TASK_NODE: task.argv[0],
       COTAL_TASK_ARGS: task.argv.slice(1).map(windowsArgument).join(" "), COTAL_TASK_CWD: task.cwd, COTAL_TASK_OP: operation },
-  });
+  }));
   const rows = JSON.parse(stdout);
   if (rows === null) return;
   if (!Array.isArray(rows) || rows.some(row => !Number.isSafeInteger(row?.pid) || !Number.isSafeInteger(row.session) || !/^[a-f0-9]{32}$/.test(row?.invocation))) throw new Error("Unreadable Manager task instances");
@@ -49,7 +60,7 @@ ConvertTo-Json -Compress -InputObject $instances
 }
 
 export async function registerManagerTask(task: ManagerTask, source: string): Promise<void> {
-  await exec(system32("schtasks.exe"), ["/Create", "/TN", task.name, "/XML", source], { windowsHide: true, timeout: 20_000 });
+  await runManagerTaskHelper("register", () => exec(system32("schtasks.exe"), ["/Create", "/TN", task.name, "/XML", source], { windowsHide: true, timeout: 20_000 }));
   if (!await managerTask(task, "start")) throw new Error("Manager task registration was not confirmed");
-  await exec(system32("schtasks.exe"), ["/Run", "/TN", task.name], { windowsHide: true, timeout: 20_000 });
+  await runManagerTaskHelper("launch", () => exec(system32("schtasks.exe"), ["/Run", "/TN", task.name], { windowsHide: true, timeout: 20_000 }));
 }
