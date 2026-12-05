@@ -141,6 +141,21 @@ function isLiveOpencodeServe(pid: number): boolean {
   );
 }
 
+function reserveForkDatabase(versionRaw: string, dbPath: string): void {
+  if (process.env[FORK_FILE_ENV] !== undefined || process.env[FORK_REVISION_ENV] !== undefined) {
+    if (!process.env[FORK_FILE_ENV] || !process.env[FORK_REVISION_ENV] || process.platform !== "linux" || !qualifiedOpenCode2Version(versionRaw))
+      throw new Error("approved OpenCode forks require a qualified OpenCode 2.x build and a local snapshot");
+    // Reserve an empty destination database under this launch's existing name lock. `wx` also
+    // refuses a symlink, hard link or previous database; stale SQLite sidecars cannot be reused.
+    try {
+      if (["-wal", "-shm", "-journal"].some(suffix => lstatSync(dbPath + suffix, { throwIfNoEntry: false }))) throw new Error();
+      closeSync(openSync(dbPath, "wx", 0o600));
+    } catch {
+      throw new Error("approved OpenCode forks require a fresh private database in the destination seat");
+    }
+  }
+}
+
 /** The foreground TUI's argv, built from the server it attaches to. Its env carries the server's
  *  basic-auth credentials, so the argv never needs the secret. */
 type TuiArgv = (server: { url: string; session: string; line: 1 | 2 }) => [command: string, ...args: string[]];
@@ -233,18 +248,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     throw new Error(`Installed binary reports "${versionRaw}" and cannot keep an idle Cotal seat loaded; use OpenCode 2.1.2 or later in the 2.x line`);
 
   mkdirSync(agentHome, { recursive: true });
-  if (process.env[FORK_FILE_ENV] !== undefined || process.env[FORK_REVISION_ENV] !== undefined) {
-    if (!process.env[FORK_FILE_ENV] || !process.env[FORK_REVISION_ENV] || process.platform !== "linux" || !qualifiedOpenCode2Version(versionRaw))
-      throw new Error("approved OpenCode forks require a qualified OpenCode 2.x build and a local snapshot");
-    // Reserve an empty destination database under this launch's existing name lock. `wx` also
-    // refuses a symlink, hard link or previous database; stale SQLite sidecars cannot be reused.
-    try {
-      if (["-wal", "-shm", "-journal"].some(suffix => lstatSync(dbPath + suffix, { throwIfNoEntry: false }))) throw new Error();
-      closeSync(openSync(dbPath, "wx", 0o600));
-    } catch {
-      throw new Error("approved OpenCode forks require a fresh private database in the destination seat");
-    }
-  }
+  reserveForkDatabase(versionRaw, dbPath);
   // A launcher killed between starting the serve and recording it would leave a serve on this DB that
   // the next launch cannot see, so the record has to exist before the serve does: the process writes
   // its own pid and only then becomes the serve, which keeps that pid. Windows has no exec, so there

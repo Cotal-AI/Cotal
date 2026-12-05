@@ -1032,6 +1032,25 @@ function isExplicitDocsHelp(registry: Registry, builtin: Command | undefined, wa
     && metadataPositionals(builtin, words).positionals[0]?.value === "docs";
 }
 
+async function refuseExtensionLoad(cmd: Command, e: unknown, rest: string[]): Promise<never> {
+  const why = displayRemedy((e as Error).message);
+  stderrLine("✗ ", why, c.red);
+  const status = await acpLoadFailure((cmd as Command & { extension?: string }).extension, e, rest, why) ?? 1;
+  // The local text can name the extension folder, so the intake gets the class and a fixed line.
+  if (status !== 0) recordTelemetryFailure("refused", "DEPENDENCY_UNAVAILABLE", "the installed extension that provides this command could not be loaded");
+  process.exit(status);
+}
+
+async function runServiceUnitEntry(registry: Registry, words: string[]): Promise<void> {
+  if (!registry.has("command", "__service-unit")) usageExit("the native unit entry is not available in this composition root");
+  const unit = registry.resolve<Command>("command", "__service-unit");
+  const parsed = parseOrExit(unit, words);
+  try { await unit.run(parsed); }
+  catch (error) {
+    failureExit(unit, isCommandFailure(error) ? error : new CommandFailure("unknown", "OPERATION_UNKNOWN", "the original unit entry did not confirm its outcome; no replacement or repair was attempted"), false, true);
+  }
+}
+
 async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptions, scope: OperationScope): Promise<void> {
   const startedAt = Date.now();
   const { leading, original, word, args } = leadingInvocation(argv);
@@ -1053,16 +1072,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
   // prevent recovery from an unrelated broken manifest. Validate before any handoff custody,
   // installation repair, package materialization or target preparation. This is one exact
   // private entry, not an exemption for arbitrary internal or extension command names.
-  if (word === "__service-unit") {
-    if (!registry.has("command", "__service-unit")) usageExit("the native unit entry is not available in this composition root");
-    const unit = registry.resolve<Command>("command", "__service-unit");
-    const parsed = parseOrExit(unit, words);
-    try { await unit.run(parsed); }
-    catch (error) {
-      failureExit(unit, isCommandFailure(error) ? error : new CommandFailure("unknown", "OPERATION_UNKNOWN", "the original unit entry did not confirm its outcome; no replacement or repair was attempted"), false, true);
-    }
-    return;
-  }
+  if (word === "__service-unit") return runServiceUnitEntry(registry, words);
   // Before any ordinary dispatch outcome can exit, a spawn takes its handoff, and no command lets a
   // child inherit the variable. The unit entry refuses such a handoff without consuming its file.
   takeManagedHandoffCustody(process.env, builtin?.name === "spawn");
@@ -1176,12 +1186,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     try {
       cmd = await materializeExtensionCommand(cmd);
     } catch (e) {
-      const why = displayRemedy((e as Error).message);
-      stderrLine("✗ ", why, c.red);
-      const status = await acpLoadFailure((cmd as Command & { extension?: string }).extension, e, rest, why) ?? 1;
-      // The local text can name the extension folder, so the intake gets the class and a fixed line.
-      if (status !== 0) recordTelemetryFailure("refused", "DEPENDENCY_UNAVAILABLE", "the installed extension that provides this command could not be loaded");
-      process.exit(status);
+      return refuseExtensionLoad(cmd, e, rest);
     }
     parsed = parseOrExit(cmd, rest);
   }

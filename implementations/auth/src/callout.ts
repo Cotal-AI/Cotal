@@ -410,12 +410,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
 
   /** Answer the signed timeout denial: at the deadline, or at once when admission sheds. */
   const refuse = (c: Callout, outcome: "timeout" | "shed", extra: string) => {
-    if (c.answered) return;
-    const task = seal(c, { error: CALLOUT_TIMEOUT_REASON })
-      .then((sealed) => { send(c, sealed, outcome, extra); })
-      .catch((e: unknown) => { log(`auth callout: failed to send the ${outcome} response to ${c.id}: ${e instanceof Error ? e.message : String(e)}`); })
-      .finally(() => { refusing.delete(task); });
-    refusing.add(task);
+    sendTimeoutDenial(c, outcome, extra, seal, send, log, refusing);
   };
 
   /** One timed step of a callout's work. Stops the work once something else answered it. */
@@ -655,12 +650,28 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
     if (workerFailed) throw workerError;
   });
 
-  return { done, async drain() {
-    // Drain only this subscription. The full connection must still be able to send replies.
-    if (!sub.drain) throw new Error("auth callout: this subscription does not support draining");
-    await sub.drain();
-    await done;
-  } };
+  return { done, drain: () => drainCalloutSubscription(sub, done) };
+}
+
+async function drainCalloutSubscription(sub: { drain?(): Promise<void> }, done: Promise<void>): Promise<void> {
+  // Drain only this subscription. The full connection must still be able to send replies.
+  if (!sub.drain) throw new Error("auth callout: this subscription does not support draining");
+  await sub.drain();
+  await done;
+}
+
+function sendTimeoutDenial(
+  c: Callout, outcome: "timeout" | "shed", extra: string,
+  seal: (c: Callout, data: { error: string }) => Promise<Uint8Array>,
+  send: (c: Callout, sealed: Uint8Array, outcome: CalloutOutcome, extra: string) => boolean,
+  log: (line: string) => void, refusing: Set<Promise<void>>,
+): void {
+  if (c.answered) return;
+  const task = seal(c, { error: CALLOUT_TIMEOUT_REASON })
+    .then((sealed) => { send(c, sealed, outcome, extra); })
+    .catch((e: unknown) => { log(`auth callout: failed to send the ${outcome} response to ${c.id}: ${e instanceof Error ? e.message : String(e)}`); })
+    .finally(() => { refusing.delete(task); });
+  refusing.add(task);
 }
 
 /** The `iat` `encodeUser` stamped into a JWT this process just signed, read from its claims: the
