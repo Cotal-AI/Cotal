@@ -65,6 +65,7 @@
  * Closed account proposal: --hosting-only --account-only --account-closed-proposal.
  * Hosted identity recovery: --hosting-only --account-only --account-hosted --manager-identity-recovery,
  * optionally with --manager-identity-repair or --manager-identity-first-crash.
+ * Service identity loss after registration: --status-only --service-identity-recovery.
  * Direct per-space withdrawal: --hosting-only --account-only --account-unsupported
  * --direct-disconnect-repro. Checks live-seat retirement and cleanup refusals cannot retain the
  * machine connection. Add --direct-disconnect-intent-repro to check failed intent removal.
@@ -343,6 +344,7 @@ async function exerciseRestoreWait(opts: {
   }
 }
 async function cell(title: string, body: () => Promise<void>): Promise<void> {
+  if (process.argv.includes("--service-identity-recovery") && !title.startsWith("C1 ")) return;
   if (process.argv.includes("--renewal-resume-only") && !/^(C1 |C2 |C15 |C6d |C14 |C8 |C11 |C10 )/.test(title)) return;
   if (process.argv.includes("--renewal-only") && !/^(C1 |C2 |C15 |C12 |C10 )/.test(title)) return;
   if (process.argv.includes("--retirement-only") && !/^(C1 |C2 |C15 |C3 |C5r |C10 )/.test(title)) return;
@@ -687,6 +689,7 @@ const idpUrl = `${idpOrigin}/api/auth`;
 
 // Count every request reaching each public face's authority route, through a counting relay.
 const hits: Array<{ space: string; method: string; path: string; operation?: string; status?: number; state?: string }> = [];
+let dropServiceCloseReply = false;
 /** C7: spaces whose authority door the relay drops, as an unreachable auth service. */
 const relayDown = new Set<string>();
 const changedAccount = new Map<string, string>();
@@ -712,7 +715,7 @@ async function relay(space: string, target: string): Promise<string> {
       if (res.destroyed) return;
     }
     const hit = { space, method: req.method ?? "", path: new URL(req.url!, "http://x").pathname,
-      operation: req.method === "POST" && req.url === "/service-endpoint-authority" ? JSON.parse(Buffer.concat(chunks).toString()).request?.operation as string | undefined : undefined,
+      operation: req.method === "POST" && (req.url === "/service-endpoint-authority" || req.url === "/service-endpoint-host") ? JSON.parse(Buffer.concat(chunks).toString()).request?.operation as string | undefined : undefined,
       status: undefined as number | undefined, state: undefined as string | undefined };
     hits.push(hit);
     let up: Response;
@@ -723,6 +726,11 @@ async function relay(space: string, target: string): Promise<string> {
     let body = Buffer.from(await up.arrayBuffer());
     hit.status = up.status;
     if (hit.operation && up.ok) hit.state = (JSON.parse(body.toString()) as { state?: string }).state;
+    if (dropServiceCloseReply && hit.path === "/service-endpoint-host" && hit.operation === "decide") {
+      dropServiceCloseReply = false;
+      req.socket.destroy();
+      return;
+    }
     if (changedAccount.has(space) && req.method === "GET" && req.url === "/service-endpoint-authority" && up.ok) {
       const info = JSON.parse(body.toString()) as Record<string, unknown>;
       info.accountPublicKey = changedAccount.get(space);
@@ -1203,7 +1211,58 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       });
     }
     await cell("C1 connect before approval is approval-pending, never connected", async () => {
-      await ask(paths.socket, { op: "register", space: ON });
+      const registration = await ask(paths.socket, { op: "register", space: ON });
+      if (process.argv.includes("--service-identity-recovery")) {
+        assert.equal(resultOf(registration).outcome, "approval-required");
+        const active = process.argv.includes("--service-identity-active");
+        if (active) {
+          await approve(host, ON, fixture.owner);
+          assert.equal(resultOf(await connectS(ON)).state, "connected");
+        }
+        const directory = join(home, "daemon", spaceSegment(ON));
+        const request = join(directory, "register-request.json");
+        const identity = join(directory, "service-identity.json");
+        const original = readFileSync(request);
+        assert.equal(JSON.parse(original.toString()).instanceId, JSON.parse(readFileSync(identity, "utf8")).instanceId);
+        renameSync(identity, `${identity}.fixture-moved`);
+        const readiness = resultOf(await ask(paths.socket, { op: "connect-check", space: ON }));
+        check("Readiness refuses identity loss while the registration request survives", readiness.outcome === "local-state-error" && !existsSync(identity), readiness);
+        const posts = hits.filter(hit => hit.space === ON && hit.method === "POST").length;
+        const retry = resultOf(await ask(paths.socket, { op: "register", space: ON }));
+        check("Registration keeps the original request and sends no new POST", retry.outcome === "local-state-error" && readFileSync(request).equals(original)
+          && hits.filter(hit => hit.space === ON && hit.method === "POST").length === posts, retry);
+        seedUnitReceipt();
+        const plan = await desktop({ op: "repair-plan", space: ON });
+        assert.equal(plan.ok, true, JSON.stringify(plan));
+        assert.deepEqual(plan.result.steps.map((step: { step: string }) => step.step), ["service-registration"]);
+        const apply = () => desktop({ op: "repair-apply", space: ON, digest: plan.result.digest, consent: ["replace-service-registration"] });
+        const lost = process.argv.includes("--service-identity-lost-reply");
+        if (lost) dropServiceCloseReply = true;
+        const first = await apply();
+        if (active || lost) {
+          check("Repair preserves the old local records without confirmation", first.result?.repaired === false && !existsSync(identity) && readFileSync(request).equals(original), first.result);
+          if (active) {
+            check("Repair does not close an active registration", first.result.steps[0]?.failed === "The old registration is still active, so nothing changed."
+              && !hits.some(hit => hit.space === ON && hit.path === "/service-endpoint-host" && hit.operation === "decide"));
+            return;
+          }
+          const blocked = resultOf(await ask(paths.socket, { op: "status" }));
+          check("Status exposes that Repair could not confirm closure", blocked.serviceIdentityRepair?.some((row: any) => row.space === ON && row.unconfirmed === true));
+          assert.equal(hits.filter(hit => hit.space === ON && hit.path === "/service-endpoint-host" && hit.operation === "decide").length, 1);
+        }
+        const applied = lost ? await apply() : first;
+        assert.equal(applied.result?.repaired, true, JSON.stringify(applied));
+        const after = JSON.parse(readFileSync(request, "utf8"));
+        const replacement = JSON.parse(readFileSync(identity, "utf8")).instanceId;
+        check("One Repair closes the old proposal and submits one replacement", after.instanceId === replacement
+          && after.instanceId !== JSON.parse(original.toString()).instanceId
+          && hits.filter(hit => hit.space === ON && hit.operation === "register").length === 2, applied.result);
+        if (lost) check("Retry reads the closed proposal without repeating the close", hits.filter(hit => hit.space === ON && hit.path === "/service-endpoint-host" && hit.operation === "decide").length === 1);
+        const prior = await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "proposal-read", granter: { kind: "owner", owner: fixture.owner },
+          input: { proposalId: resultOf(registration).proposalId } });
+        check("The real authority records the old proposal as refused", prior.operation === "proposal-read" && prior.state === "present" && prior.record.value.state === "refused", prior);
+        return;
+      }
       check("C1 registration alone retains approval-pending for offline status", stateOf(await statusS(ON)) === "approval-pending");
       const r = await connectS(ON);
       check("C1 approval-pending", r.ok === true && stateOf(r) === "approval-pending", r);

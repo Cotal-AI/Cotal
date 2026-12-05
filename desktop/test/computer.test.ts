@@ -3,6 +3,18 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, SERVICE_START, spaceStateKnown, surfaceInputs, surfaceState, type SurfaceWord, forTerminal } from "../src/model.ts";
 
+test("a lost machine registration keeps one Repair action after an unconfirmed close", () => {
+  const space = { space: "team", desired: true, observed: "not-requested" };
+  for (const [serviceIdentityNeedsRepair, sentence] of [
+    ["lost", "This computer's registration in this space was lost. Repair registers it again."],
+    ["unconfirmed", "The space couldn't confirm the old registration is closed, so nothing changed."],
+  ] as const) {
+    const row = { ...space, serviceIdentityNeedsRepair };
+    assert.equal(computerSpaceState(row), sentence);
+    assert.deepEqual(spaceRowRefusal(row), { text: sentence, action: "repair", label: "Repair" });
+  }
+});
+
 test("computer list follows desired intent while retaining connected local spaces", () => {
   const desired = { space: "mine", desired: true, observed: "starting" };
   const local = { space: "legacy", desired: false, observed: "connected" };

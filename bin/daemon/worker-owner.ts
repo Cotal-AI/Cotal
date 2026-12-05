@@ -343,8 +343,8 @@ function ownerCalls({ machineHome, services, stopAllowed, relay, writer, initial
     }
     if (peer !== writer() || token !== peer.generation.token) throw new Error("Daemon worker does not hold the current writer token");
     if (method === "replace" && typeof space === "string") return replace(peer, space);
-    if (typeof space !== "string" || (method !== "register" && method !== "connect" && method !== "disconnect")) throw new Error("Unknown daemon worker owner call");
-    const result = await withIdpSessionDir(machineHome, () => services[method](space));
+    if (typeof space !== "string" || (method !== "register" && method !== "repair-registration" && method !== "connect" && method !== "disconnect")) throw new Error("Unknown daemon worker owner call");
+    const result = await withIdpSessionDir(machineHome, () => method === "repair-registration" ? services.register(space, true) : services[method](space));
     return { result, state: services.status(space) };
   };
 }

@@ -7,6 +7,7 @@ import type { ConnectCheckResult, DaemonResponse, DaemonStatus, HostedManager, R
 import { createLoginCoordinator } from "./login.js";
 import { connectCheck } from "./connect.js";
 import type { ServiceConnections } from "./service.js";
+import { serviceIdentityRepairSpaces } from "./service-records.js";
 import { CommandFailure, isCommandFailure, isConnectRefusal, isDiskFull, isMeshRegistryError, meshesDir, oneLine, shellPath, spaceSegment } from "@cotal-ai/workspace";
 import { desktopSpaces } from "./desktop-state.js";
 import { withIdpSessionDir } from "@cotal-ai/auth";
@@ -171,7 +172,12 @@ function serviceRequests({ machineHome, services, diskFull, counters, notifyStat
       return;
     }
     if (req.op === "register") {
-      replyTask(withIdpSessionDir(machineHome, () => services.register(req.space)).catch((error: unknown): RegisterResult => {
+      const register = () => withIdpSessionDir(machineHome, () => {
+        if (req.repair && reconciler.view().some(row => row.space === req.space && (row.observed === "removed on this computer" || (!row.desired && account.status().mode === "account"))))
+          return Promise.resolve<RegisterResult>({ outcome: "refused", space: req.space, message: "This space stays disconnected from this computer." });
+        return services.register(req.space, req.repair);
+      });
+      replyTask((req.repair ? reconciler.serial(register) : register()).catch((error: unknown): RegisterResult => {
           observeRequest(error, req.space);
           return { outcome: "refused", space: req.space, message: isDiskFull(error) ? diskFullRefusal(req.op).message : "the daemon could not complete the registration request; nothing is connected" };
         })
@@ -327,7 +333,9 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     diskFull: diskFull.full(), update: opts.updateStatus, version: opts.version, startedAt, generation,
     vitals: account.vitals(), vitalsError: account.vitalsError(), computer: account.name(), computerNameWarning: account.nameWarning(),
     managers: managers.all(), account: account.status(),
-  }), ...(opts.runtimeNotice ? { runtimeNotice: opts.runtimeNotice } : opts.independentManagerUnits ? { hostedHandoff: true as const } : {}) });
+  }), serviceIdentityRepair: serviceIdentityRepairSpaces(machineHome).map(space => ({ space,
+    ...(services.status(space).registrationRepairUnconfirmed ? { unconfirmed: true as const } : {}),
+  })), ...(opts.runtimeNotice ? { runtimeNotice: opts.runtimeNotice } : opts.independentManagerUnits ? { hostedHandoff: true as const } : {}) });
   const snapshotStatus = async (cachedAgents: boolean): Promise<DaemonStatus> => {
     const [agents] = await Promise.all([managers.agents(cachedAgents), cachedAgents ? undefined : managers.refreshConnectors()]);
     const result = { ...status(), agents };

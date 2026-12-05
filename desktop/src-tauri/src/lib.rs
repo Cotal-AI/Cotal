@@ -242,8 +242,8 @@ impl DesktopRequest {
         if let Self::RepairApply { digest, consent, .. } = self {
             if digest.len() != 64
                 || !digest.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                || consent.len() > 3
-                || !consent.iter().all(|item| item == "takeover" || item == "start-stopped" || item == "remove-old-registration")
+                || consent.len() > 4
+                || !consent.iter().all(|item| matches!(item.as_str(), "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration"))
             {
                 return Err("Invalid repair approval.".into());
             }
@@ -412,7 +412,7 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","space":"team"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","space":"/foreign"}"#).unwrap().validate().is_err());
         let digest = "a".repeat(64);
-        for (consent, valid) in [(vec![], true), (vec!["takeover"], true), (vec!["takeover", "start-stopped"], true), (vec!["remove-old-registration"], true), (vec!["uninstall"], false), (vec!["takeover"; 4], false)] {
+        for (consent, valid) in [(vec![], true), (vec!["takeover"], true), (vec!["takeover", "start-stopped"], true), (vec!["remove-old-registration"], true), (vec!["replace-service-registration"], true), (vec!["uninstall"], false), (vec!["takeover"; 5], false)] {
             let request = DesktopRequest::RepairApply { digest: digest.clone(), consent: consent.iter().map(|item| item.to_string()).collect(), space: None };
             assert_eq!(request.validate().is_ok(), valid, "{consent:?}");
         }

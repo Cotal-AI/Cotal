@@ -19,11 +19,12 @@
 import { join } from "node:path";
 import { base64url, decodeJwt, decodeProtectedHeader } from "jose";
 import { assertLifecycleToken, isAccountNkey, mintLifecycleUid, resolveAuthProvider } from "@cotal-ai/core";
-import { claimIdentityRecord, codeSpan, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isDiskFull, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { claimIdentityRecord, codeSpan, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isDiskFull, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { fetchIdpJwt, IdpRateLimitedError, IdpSessionRejectedError, IdpTokenServerError, IdpUnreachableError, loadIdpSession } from "@cotal-ai/auth";
 import type { ConnectCheckResult } from "./protocol.js";
 import { daemonCommandCopy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import { diskFullRefusal } from "./disk-state.js";
+import { daemonIdentityFile, hasDaemonServiceRegistrationRecords } from "./service-records.js";
 import type { ObserveWrite } from "./write-observation.js";
 
 /** The service name the daemon proposes for itself. Single-label names are reserved for reference
@@ -38,6 +39,7 @@ export const ACCOUNT_MISMATCH_MESSAGE = "the space now answers with a different 
 const IDP_CREDENTIAL_EXPIRED_MESSAGE = "the sign-in provider returned a credential that is expired according to this machine's clock; check this machine's and the authority's clocks, then connect again; nothing is connected";
 
 const KIND = "cotal-daemon-service-identity";
+class MissingRegisteredServiceIdentity extends Error {}
 
 export interface DaemonServiceIdentity {
   readonly v: 1;
@@ -46,11 +48,6 @@ export interface DaemonServiceIdentity {
   readonly endpoint: typeof DAEMON_ENDPOINT;
   readonly instanceId: string;
   readonly accountPublicKey: string;
-}
-
-/** Where this machine's daemon keeps its identity for `space`. */
-function daemonIdentityFile(space: string, home: string = homeCotalDir()): string {
-  return join(home, "daemon", spaceSegment(space), "service-identity.json");
 }
 
 function parseIdentity(space: string) {
@@ -142,10 +139,14 @@ export async function connectCheck(space: string, home: string = homeCotalDir(),
   signal?.throwIfAborted();
   let identity: DaemonServiceIdentity;
   try {
-    identity = claimIdentityRecord(daemonIdentityFile(space, home), "daemon service identity", parseIdentity(space), () => ({
-      v: 1, kind: KIND, space, endpoint: DAEMON_ENDPOINT, instanceId: mintLifecycleUid(), accountPublicKey,
-    }));
+    identity = claimIdentityRecord(daemonIdentityFile(space, home), "daemon service identity", parseIdentity(space), () => {
+      if (hasDaemonServiceRegistrationRecords(space, home)) throw new MissingRegisteredServiceIdentity();
+      return { v: 1, kind: KIND, space, endpoint: DAEMON_ENDPOINT, instanceId: mintLifecycleUid(), accountPublicKey };
+    });
   } catch (error) {
+    if (error instanceof MissingRegisteredServiceIdentity) return { outcome: "local-state-error", space,
+      message: "This computer's registration in this space was lost. Repair registers it again.",
+      remedy: `Choose Repair for this space in the app, or run ${codeSpan(daemonCommandCopy("repair", home))}.` };
     observe?.(error, join(daemonIdentityFile(space, home), ".."));
     if (observe && isDiskFull(error)) return { outcome: "local-state-error", space, message: diskFullRefusal("connect-check").message };
     return { outcome: "local-state-error", space,

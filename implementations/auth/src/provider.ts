@@ -26,6 +26,7 @@ import { parseServiceAuthorityEnvelope, parseServiceAuthorityRequest } from "@co
 import { parseRemoteEndpointDeregisterRequest, parseRemoteEndpointDeregisterResult } from "@cotal-ai/core";
 import { CommandFailure, type ConversationAccount } from "@cotal-ai/workspace";
 import { readRemoteServiceAuthorityInfo, postRemoteServiceAuthority, serviceAuthorityUrl, withServiceAuthorityBudget, assertServiceViewFreshness } from "./service-authority-client.js";
+import { closeServiceRegistrationProposal } from "./service-registration-repair.js";
 import { parseOptionalRootExpiresAt } from "@cotal-ai/core";
 import { LOCAL_RETAINED_EXPIRY_PATH } from "./retained-manager-validation.js";
 import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
@@ -1209,6 +1210,10 @@ function serviceClientTarget(store: SecretStore, dir: string, space: string): {
   if (!idp || !info || !pidAlive(info.pid))
     throw new Error("service authority has no live local service or pinned remote registration; configure the user-auth space before setup");
   return { base: info.url, idpUrl: idp.url, readSentinel: () => store.get(authClientSentinelKey(space)) };
+}
+
+export function closeRemoteServiceRegistration(input: Parameters<typeof closeServiceRegistrationProposal>[1] & { store: SecretStore; dir: string }) {
+  return closeServiceRegistrationProposal(serviceClientTarget(input.store, input.dir, input.request.space), input);
 }
 
 /** The exchange's rate limit as a `rate-limited` credential failure, carrying its wait and bucket. */

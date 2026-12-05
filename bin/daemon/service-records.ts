@@ -1,7 +1,36 @@
 import { lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { spaceFromSegment, spaceSegment } from "@cotal-ai/workspace";
+import { homeCotalDir, spaceFromSegment, spaceSegment } from "@cotal-ai/workspace";
 import { checkDir } from "./endpoint.js";
+
+export function daemonRegisterFile(space: string, home: string = homeCotalDir()): string {
+  return join(home, "daemon", spaceSegment(space), "register-request.json");
+}
+
+export function daemonIdentityFile(space: string, home: string = homeCotalDir()): string {
+  return join(home, "daemon", spaceSegment(space), "service-identity.json");
+}
+
+export function missingRegisteredServiceIdentity(space: string, home: string): boolean {
+  return lstatSync(daemonIdentityFile(space, home), { throwIfNoEntry: false }) === undefined && hasDaemonServiceRegistrationRecords(space, home);
+}
+
+export function serviceIdentityRepairSpaces(home: string): string[] {
+  const root = join(home, "daemon");
+  if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return [];
+  return readdirSync(root, { withFileTypes: true }).flatMap(entry => {
+    const space = entry.isDirectory() ? spaceFromSegment(entry.name) : undefined;
+    if (space === undefined) return [];
+    try { return missingRegisteredServiceIdentity(space, home) ? [space] : []; }
+    catch { return []; }
+  });
+}
+
+export function hasDaemonServiceRegistrationRecords(space: string, home: string): boolean {
+  const dir = join(home, "daemon", spaceSegment(space));
+  return [daemonRegisterFile(space, home), join(dir, "service-connect.json"), join(dir, "service-store")]
+    .some(path => lstatSync(path, { throwIfNoEntry: false }) !== undefined);
+}
 
 /** Remove only a stopped machine service's private records, never its Manager or the lifetime lock.
  *  The caller must hold the space's operation queue or the daemon's lifetime exclusion. */

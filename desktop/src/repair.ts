@@ -2,7 +2,7 @@
  *  that stops agents or moves the background service, then run that plan and nothing else. */
 import { forTerminal, type Request } from "./model";
 
-export interface RepairStepView { step: string; outcome: "ok" | "fix" | "needs-you" | "cannot" | "unchecked"; found: string; change?: string; changed?: string; failed?: string; failureReason?: string; detail?: string; consent?: "takeover" | "start-stopped" | "remove-old-registration"; space?: string; spaces?: string[]; action?: "update" | "reinstall" | "move"; disconnected?: true; finishDisconnect?: true; agentsUnknown?: true; agents?: { space: string; name: string; application: string }[]; owner?: { kind: "app" | "cli" } }
+export interface RepairStepView { step: string; outcome: "ok" | "fix" | "needs-you" | "cannot" | "unchecked"; found: string; change?: string; changed?: string; failed?: string; failureReason?: string; detail?: string; consent?: "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration"; space?: string; spaces?: string[]; action?: "update" | "reinstall" | "move"; disconnected?: true; finishDisconnect?: true; agentsUnknown?: true; agents?: { space: string; name: string; application: string }[]; owner?: { kind: "app" | "cli" } }
 export interface RepairPlanView { digest: string; steps: RepairStepView[] }
 /** What applying returned: each step as applied, and what a new check finds still needs fixing. */
 export interface RepairResultView { steps: RepairStepView[]; repaired: boolean; remaining?: RepairStepView[] }
@@ -33,6 +33,8 @@ export function consentCopy(plan: RepairPlanView): string {
     const unfinished = stale.filter(step => step.finishDisconnect).map(step => step.space!);
     if (unfinished.length) parts.push(`Repair finishes disconnecting ${list(unfinished)} from this computer.`);
   }
+  if (plan.steps.some(step => step.outcome === "fix" && step.consent === "replace-service-registration"))
+    parts.push("Repair closes the old registration request and sends a new one for the space owner to approve.");
   return parts.join(" ");
 }
 

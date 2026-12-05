@@ -180,7 +180,7 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
         return ok({ idp: r.idp ?? COTAL_CLOUD_IDP, localLoginCleared: true, idpSessionRevoked: !(r as Record<string, unknown>).localOnly, disconnectedSpaces: ["team"] });
       }
       if (stopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", ...(stoppedByYou ? { detail: { installed: true, stopped: "by-you", ...(options.account?.mode !== "signed-out" ? { account: { idpUrl: String(options.account?.idpUrl ?? COTAL_CLOUD_IDP) } } : {}) } } : {}) } } satisfies Frame;
-      const statusPayload = () => ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: managerRows ?? (options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : [...managers.values()]) });
+      const statusPayload = () => ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: managerRows ?? (options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : [...managers.values()]), ...options.serviceControl?.({ op: "status" }) });
       if (r.op === "status-watch") {
         if (options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
         if (options.statusError) return { v: 1, event: "result", ok: false, error: { code: "NOT_ANSWERING", message: "The service did not answer." } };
@@ -1698,6 +1698,29 @@ test("a wanted space offers one scoped Repair for a blocked host or a refused lo
       assert.equal(a.calls.filter(call => call.op === "repair-plan").at(-1)?.space, "team");
     } finally { a.dom.window.close(); }
   }
+});
+
+test("the row can retry an unconfirmed machine registration close with the same plan", async () => {
+  const step = { step: "service-registration", outcome: "fix", consent: "replace-service-registration", space: "team", found: "The registration was lost." };
+  const sentence = "The space couldn't confirm the old registration is closed, so nothing changed.";
+  const account = { mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "not-requested" }] };
+  let applied = false;
+  const a = await app({ installed: true, account, repairPlan: { digest: DIGEST, steps: [step] }, serviceControl: request => {
+    if (request.op === "status") return { state: "ready", version: "test", account, serviceIdentityRepair: [{ space: "team", ...(applied ? { unconfirmed: true } : {}) }] };
+    if (request.op === "repair-apply") { applied = true; return { repaired: false, steps: [{ ...step, failed: sentence }], remaining: [step] }; }
+  } });
+  try {
+    const row = () => a.doc.querySelector('#connected-spaces [data-space="team"]');
+    assert.match(row()?.textContent ?? "", /registration in this space was lost/);
+    row()!.querySelector("button")!.click(); await settle();
+    await a.click("repair-apply");
+    await a.click("repair-apply");
+    assert.ok(row()?.textContent?.includes(sentence));
+    row()!.querySelector("button")!.click(); await settle();
+    assert.equal(a.node("repair-apply").textContent, "Repair");
+    await a.click("repair-apply");
+    assert.equal(a.calls.filter(request => request.op === "repair-apply").length, 2);
+  } finally { a.dom.window.close(); }
 });
 
 const runningService = { availability: "running", version: "0.192.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
