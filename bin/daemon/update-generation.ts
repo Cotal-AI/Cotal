@@ -65,7 +65,7 @@ function reportDisconnectedManagers(managers: readonly HostedManager[]): void {
   }
 }
 
-export function waitForHostedGeneration(paths: DaemonPaths, version: string, spaces: readonly string[], reportConnection: boolean, parentConfirmsBroker: boolean): Promise<void> {
+export function waitForHostedGeneration(paths: DaemonPaths, version: string, spaces: readonly string[], reportConnection: boolean, parentConfirmsBroker: boolean): Promise<DaemonStatus | undefined> {
   return observeConvergence(paths, version, { quiet: true, reportConnection, parentConfirmsBroker }, spaces);
 }
 
@@ -121,10 +121,10 @@ export async function waitForInstalledDaemonGeneration(version: string, probe: G
       return;
     }
   }
-  return observeConvergence(paths, version, probe);
+  await observeConvergence(paths, version, probe);
 }
 
-async function observeConvergence(paths: DaemonPaths, version: string, probe: GenerationWaitProbe, expectedSpaces?: readonly string[]): Promise<void> {
+async function observeConvergence(paths: DaemonPaths, version: string, probe: GenerationWaitProbe, expectedSpaces?: readonly string[]): Promise<DaemonStatus | undefined> {
   const query = probe.query ?? queryDaemon;
   const bound = probe.timeoutMs ?? 120_000;
   const seconds = Math.round(bound / 1000);
@@ -191,7 +191,10 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
         const canProbe = parentConfirmsBroker || Date.now() >= nextBrokerProbe;
         const settled = await Promise.all(hosted.map(manager => manager ? managerContinuitySettled(manager, canProbe ? Date.now() + remaining() : 0, parentConfirmsBroker) : false));
         for (const [index, space] of spaces.entries()) progress.manager(space, hosted[index], settled[index]!);
-        if (settled.every(Boolean)) { if (probe.reportConnection !== false) reportDisconnectedManagers(hosted.filter(manager => manager !== undefined)); return; }
+        if (settled.every(Boolean)) {
+          if (probe.reportConnection !== false) reportDisconnectedManagers(hosted.filter(manager => manager !== undefined));
+          return reply.result;
+        }
         if (canProbe && hosted.some((manager, index) => manager && !settled[index] && needsBrokerConfirmation(manager))) nextBrokerProbe = Date.now() + BROKER_PROBE_MS;
         waiting = spaces.flatMap((space, index) => {
           if (settled[index]) return [];
