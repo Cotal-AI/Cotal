@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { DaemonRefusal, moveFailure, refusalView } from "./model";
 
 type Presence = { loginEnabled: boolean; loginError?: string; relocationOffer: boolean; pinOffer: boolean; pinMessage: string; preferenceNotice?: string };
 let offerShown = false;
@@ -12,16 +13,39 @@ function offer(id: string, message: string, primary: string, accept: () => Promi
   if (document.getElementById(id)) return;
   const box = document.createElement("section"); box.id = id; box.setAttribute("aria-label", primary);
   const explanation = document.createElement("p"); explanation.textContent = message;
+  const heading = document.createElement("h2"); heading.hidden = true;
   const yes = document.createElement("button"); yes.type = "button"; yes.className = "button"; yes.textContent = primary;
   const no = document.createElement("button"); no.type = "button"; no.className = "text-button"; no.textContent = "Not now";
+  let acceptAction = accept;
+  const recover = (error: unknown): boolean => {
+    if (id !== "move-offer") return false;
+    const failure = moveFailure(error);
+    if (!(failure instanceof DaemonRefusal) || !["MOVE_DESTINATION_EXISTS", "MOVE_INSTALLED_MISSING", "MOVE_OPEN_FAILED"].includes(failure.code)) return false;
+    const view = refusalView(failure.code);
+    heading.textContent = view.title;
+    heading.hidden = false;
+    explanation.textContent = view.description;
+    explanation.setAttribute("role", "status");
+    box.setAttribute("aria-label", view.title);
+    if (view.action === "none") { actions.remove(); heading.tabIndex = -1; heading.focus(); return true; }
+    no.remove();
+    yes.textContent = view.label;
+    acceptAction = view.action === "open" ? () => invoke("open_installed_app") : accept;
+    yes.disabled = false;
+    yes.focus();
+    return true;
+  };
   const act = async (fn: () => Promise<void>) => {
     yes.disabled = no.disabled = true;
-    try { await fn(); box.remove(); } catch (error) { report(String(error), true); yes.disabled = no.disabled = false; }
+    try { await fn(); box.remove(); } catch (error) {
+      if (fn === acceptAction && recover(error)) return;
+      report(String(error), true); yes.disabled = no.disabled = false;
+    }
   };
-  yes.addEventListener("click", () => void act(accept)); no.addEventListener("click", () => void act(decline));
+  yes.addEventListener("click", () => void act(acceptAction)); no.addEventListener("click", () => void act(decline));
   const actions = document.createElement("div"); actions.className = "actions";
   actions.append(yes, no);
-  box.append(explanation, actions);
+  box.append(heading, explanation, actions);
   (document.getElementById(id === "move-offer" ? "connection-card" : "settings-startup") ?? document.querySelector(".connection-card") ?? document.querySelector("main")!).append(box);
 }
 
