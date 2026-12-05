@@ -5,7 +5,7 @@ import { readForkBundle } from "./fork-bundle.js";
  *  revision of the snapshot it would give; with one, it answers the bytes only when they still have
  *  that revision. It reads only while the seat's own thread is confirmed idle, before and after the
  *  read, and refuses with `{ ok: false }` and nothing else. Neither native ids nor paths are caller
- *  inputs: the directory is checked, never used to find a file. */
+ *  inputs: the directory is only checked; it does not locate a file. */
 export function codexForkSource(deps: {
   codexHome: string;
   /** The seat's working directory, as its threads record it. */
