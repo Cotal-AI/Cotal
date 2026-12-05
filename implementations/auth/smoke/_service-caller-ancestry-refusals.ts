@@ -139,7 +139,8 @@ async function revokeBeforeAppend(f: AncestryFixture) {
   try {
     const result = await f.grant(leaf, ["x"], requestId);
     f.check("revoking a named dependency after binding refuses append and leaves no leaf grant",
-      revoked && result.state === "refused" && result.reason === "revoked" && (await f.policy(leaf)) === null, result);
+      revoked && result.operation === "caller-grant" && result.state === "refused" && result.reason === "revoked"
+        && (await f.policy(leaf)) === null, result);
   } finally {
     prototype.put = put;
   }
