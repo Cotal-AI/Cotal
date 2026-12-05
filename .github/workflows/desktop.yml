@@ -30,6 +30,7 @@ on:
       - 'bin/daemon/**'
       - 'bin/smoke/daemon-install-*.smoke.*'
       - 'bin/smoke/daemon-desktop-codex-replace.smoke.ts'
+      - 'bin/smoke/daemon-desktop-agent-apps.smoke.ts'
       - 'bin/smoke/codex-windows-process-census.ts'
       - 'extensions/connector-codex/**'
       - 'implementations/manager/src/harness-resolution.ts'
@@ -51,6 +52,9 @@ on:
       - 'packages/workspace/src/execution-identity.ts'
       - 'packages/workspace/native/**'
       - 'packages/workspace/src/codex-selection.ts'
+      - 'packages/workspace/src/bin-path.ts'
+      - 'packages/workspace/src/local-record-source.ts'
+      - 'packages/workspace/smoke/codex-selection.smoke.ts'
       - '.github/workflows/desktop.yml'
 permissions:
   contents: read

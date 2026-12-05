@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { acquireLock, writeSecretFileAtomic } from "@cotal-ai/core";
 import { preferredWindowsCodex, readCodexReplacementJournal } from "../src/codex-selection.js";
 import { resolveOnPath } from "../src/bin-path.js";
 
 const root = mkdtempSync(join(tmpdir(), "codex-selection-"));
 const previous = process.env.COTAL_HOME;
+const pathEqual = (actual: string | undefined, expected: string, message?: string) => {
+  const normalize = (value: string | undefined) => process.platform === "win32" ? value?.toLowerCase() : value;
+  assert.equal(normalize(actual), normalize(expected), message);
+};
 process.env.COTAL_HOME = root;
 try {
   const parent = join(root, "Programs", "OpenAI", "Codex");
@@ -24,23 +29,23 @@ try {
   const record = join(root, "codex-selection.json");
   writeFileSync(record, `${JSON.stringify({ target: realpathSync.native(executable).toLowerCase(), identity: `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}`, executable, version: "0.174.0", verifiedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
   const env = { LOCALAPPDATA: root, PATH: terminal };
-  assert.equal(preferredWindowsCodex({ ...env, COTAL_CODEX_BIN: other }, "win32"), other);
-  assert.equal(preferredWindowsCodex(env, "win32"), executable);
+  pathEqual(preferredWindowsCodex({ ...env, COTAL_CODEX_BIN: other }, "win32"), other);
+  pathEqual(preferredWindowsCodex(env, "win32"), executable);
   assert.equal(preferredWindowsCodex({ PATH: terminal }, "win32"), undefined);
   assert.equal(preferredWindowsCodex({ ...env, LOCALAPPDATA: join(root, "another-folder") }, "win32"), undefined);
   assert.equal(existsSync(record), true);
   assert.equal(preferredWindowsCodex(env, "linux"), undefined);
   const lock = acquireLock(`${record}.lock`);
   try {
-    assert.equal(preferredWindowsCodex(env, "win32"), executable, "a valid record needs no lock");
+    pathEqual(preferredWindowsCodex(env, "win32"), executable, "a valid record needs no lock");
     writeFileSync(executable, "changed standalone executable");
-    assert.equal(preferredWindowsCodex(env, "win32") ?? resolveOnPath("codex", env), other, "an invalid record falls back even when its lock is held");
+    pathEqual(preferredWindowsCodex(env, "win32") ?? resolveOnPath("codex", env), other, "an invalid record falls back even when its lock is held");
     assert.equal(existsSync(record), true, "a contended read leaves the record alone");
   } finally { lock.release(); }
   const stderr = process.stderr.write;
   let log = "";
   process.stderr.write = (message) => { log += String(message); return true; };
-  try { assert.equal(preferredWindowsCodex(env, "win32") ?? resolveOnPath("codex", env), other); }
+  try { pathEqual(preferredWindowsCodex(env, "win32") ?? resolveOnPath("codex", env), other); }
   finally { process.stderr.write = stderr; }
   assert.equal(existsSync(record), true, "a changed legacy record is kept without inferring its root");
   assert.equal(log, "");
@@ -57,20 +62,28 @@ try {
     symlinkSync(previousRelease, current, "junction");
     symlinkSync(current, folder, "junction");
     const journal = join(root, "codex-replacement.json");
-    const created = Math.floor(statSync(folder).birthtimeMs);
+    const created = Math.floor(lstatSync(folder).birthtimeMs);
     const journalAt = (time: number) => writeSecretFileAtomic(journal, JSON.stringify({ folder, time: new Date(time).toISOString(), runId: "00000000-0000-4000-8000-000000000001" }));
-    journalAt(created + 10_000);
-    assert.equal(readCodexReplacementJournal(folder, 900_000), false, "a junction older than the journal cannot resume");
+    await delay(2_000);
+    journalAt(Date.now());
+    assert.equal(readCodexReplacementJournal(folder), false, "a junction that already existed when a journal was written cannot resume");
     assert.equal(existsSync(journal), false);
-    journalAt(created - 900_010);
-    assert.equal(readCodexReplacementJournal(folder, 900_000), false, "a junction created after the installer limit cannot resume");
+    journalAt(created - 30_010);
+    assert.equal(readCodexReplacementJournal(folder), false, "a junction created after the replacement window cannot resume");
     assert.equal(existsSync(journal), false);
     journalAt(created - 1_000);
-    assert.equal(readCodexReplacementJournal(folder, 900_000), true, "a junction created during the consented run can resume");
+    assert.equal(readCodexReplacementJournal(folder), true, "a junction created during the consented run can resume");
     rmSync(journal);
+    rmSync(folder);
+    mkdirSync(folder);
+    journalAt(Date.now() - 31_000);
+    assert.equal(readCodexReplacementJournal(folder), false, "an expired journal is cleared even before a swap");
+    assert.equal(existsSync(journal), false);
+    rmSync(folder);
+    symlinkSync(current, folder, "junction");
     const previousStat = statSync(previousExecutable, { bigint: true });
     writeFileSync(record, JSON.stringify({ root: realpathSync.native(dirname(current)), target: realpathSync.native(previousExecutable).toLowerCase(), identity: `${previousStat.dev}:${previousStat.ino}:${previousStat.size}:${previousStat.mtimeNs}`, executable, version: "0.174.0", verifiedAt: new Date().toISOString() }), { mode: 0o600 });
-    assert.equal(preferredWindowsCodex(env, "win32"), executable);
+    pathEqual(preferredWindowsCodex(env, "win32"), executable);
     rmSync(current);
     const managedEnv = { ...env, CODEX_HOME: join(root, "agent-home") };
     const before = readFileSync(record, "utf8");
@@ -80,7 +93,7 @@ try {
     writeFileSync(`${record}.lock`, "interrupted lock");
     writeFileSync(`${record}.lock.reclaim`, "interrupted reclaim");
     try {
-      assert.equal(preferredWindowsCodex(managedEnv, "win32"), executable, "an unreclaimable lock keeps the verified managed release");
+      pathEqual(preferredWindowsCodex(managedEnv, "win32"), executable, "an unreclaimable lock keeps the verified managed release");
       assert.equal(readFileSync(record, "utf8"), before, "an unreclaimable lock leaves the record alone");
     } finally {
       rmSync(`${record}.lock`);
@@ -88,16 +101,17 @@ try {
     }
     const held = acquireLock(`${record}.lock`);
     try {
-      assert.equal(preferredWindowsCodex(managedEnv, "win32"), executable, "a contended read retains the managed selection");
+      pathEqual(preferredWindowsCodex(managedEnv, "win32"), executable, "a contended read retains the managed selection");
       assert.equal(readFileSync(record, "utf8"), before, "a contended read cannot publish a new identity");
     } finally { held.release(); }
     log = "";
     process.stderr.write = (message) => { log += String(message); return true; };
     try {
-      assert.equal(preferredWindowsCodex(managedEnv, "win32"), executable, "a newer managed release is reverified instead of dropped");
+      pathEqual(preferredWindowsCodex(managedEnv, "win32"), executable, "a newer managed release is reverified instead of dropped");
       const saved = JSON.parse(readFileSync(record, "utf8"));
       assert.equal(saved.version, "0.175.0");
-      assert.equal(saved.executable, executable);
+      pathEqual(saved.executable, executable);
+      assert.equal(saved.verifiedAt, JSON.parse(before).verifiedAt);
       assert.notEqual(saved.identity, JSON.parse(before).identity);
       assert.equal(log, "");
       rmSync(current);

@@ -9,7 +9,7 @@ import { CommandFailure, discardCodexReplacementJournal, writeCodexReplacementJo
 export const codexWindowsInstaller = "https://chatgpt.com/codex/install.ps1";
 export const codexReplaceBlocked = "Cannot replace older standalone install without confirmation:";
 const replacePrompt = "Replace it with the current Codex setup now? [y/N]:";
-const npmPrompt = "Uninstall the existing npm-managed Codex now? [y/N]:";
+const removalPrompts = ["npm", "bun"].map(manager => [`Uninstall the existing ${manager}-managed Codex now? [y/N]:`, manager] as const);
 const launchPrompt = "Start Codex now? [y/N]:";
 const installedLine = /^Codex CLI \S+ installed successfully\.$/;
 const olderInstallLine = /^==> We found an older Codex install at (.+)$/;
@@ -19,26 +19,27 @@ const promptQuietMs = 750;
 
 type Emit = (line: string) => void;
 
-/** Approve one matching replacement and decline npm removal only after the new junction exists. */
+/** Approve one matching replacement and decline package removal only after the new junction exists. */
 export function codexReplacementConsole(dir: string, write: Emit, progress: Emit, replaced: () => boolean) {
   let pending = "", target: string | undefined;
   let confirmed = false;
-  let completed = false, declinedNpm = false, answered = false;
+  let completed = false, declinedRemoval = false, answered = false;
   const inspect = (line: string, complete: boolean, quiet = false) => {
     if (!line || answered) return;
     if (complete) {
       target = olderInstallLine.exec(line)?.[1] ?? target;
       completed ||= installedLine.test(line);
     }
+    const manager = removalPrompts.find(([prompt]) => prompt === line)?.[1];
     if (!confirmed && line === replacePrompt && target?.toLowerCase() === dir.toLowerCase()) {
       confirmed = answered = true;
       write("y\r");
       progress("Replacing the older Codex installation…");
-    } else if (line === npmPrompt && confirmed && !declinedNpm && replaced()) {
-      declinedNpm = answered = true;
+    } else if (manager && confirmed && !declinedRemoval && replaced()) {
+      declinedRemoval = answered = true;
       write("n\r");
-      progress("Keeping your npm-managed Codex installation…");
-    } else if (quiet || (questionLine.test(line) && (complete || ![replacePrompt, npmPrompt, launchPrompt].some(prompt => prompt !== line && prompt.startsWith(line))))) {
+      progress(`Keeping your ${manager}-managed Codex installation…`);
+    } else if (quiet || (questionLine.test(line) && (complete || ![replacePrompt, launchPrompt, ...removalPrompts.map(([prompt]) => prompt)].some(prompt => prompt !== line && prompt.startsWith(line))))) {
       return { question: line, installed: confirmed && completed && line === launchPrompt,
         differentFolder: line === replacePrompt && target !== undefined && target.toLowerCase() !== dir.toLowerCase() };
     }

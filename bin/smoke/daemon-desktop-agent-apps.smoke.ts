@@ -407,6 +407,10 @@ async function codexConsoleCells() {
   assert.deepEqual(replies, ["y\r", "y\r", "n\r", "y\r"]); checks++;
   const replacing = "Replacing the older Codex installation…";
   assert.deepEqual(stages, [replacing, replacing, "Keeping your npm-managed Codex installation…", replacing]); checks++;
+  const bun = consoleFor();
+  bun.push(`${folderLine}${prompt} `);
+  check(bun.push("y\r\nUninstall the existing bun-managed Codex now? [y/N]: ") === undefined && replies.at(-1) === "n\r"
+    && stages.at(-1) === "Keeping your bun-managed Codex installation…", "decline bun removal after replacing the folder");
   const guarded = codexReplacementConsole(dir, () => assert.fail("unexpected confirmation"), () => {}, () => false);
   check(guarded.push("Continue with another installation?")?.question === "Continue with another installation?", "an unexpected question stops without a yes/no hint");
   const otherFolder = codexReplacementConsole(dir, () => assert.fail("approved a different folder"), () => {}, () => false);

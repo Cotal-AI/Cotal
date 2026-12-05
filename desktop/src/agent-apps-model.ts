@@ -51,7 +51,7 @@ export interface RowView {
 /** What one row says and offers. Pure, so every state is tested without a window. */
 export function rowView(app: AgentApp, activity: Activity | undefined, platform: string): RowView {
   if (activity?.kind === "installing") return { tone: "busy", status: `Installing from ${app.install?.source ?? "its maker"}…`, ...(activity.line ? { line: activity.line } : {}) };
-  if (activity?.kind === "updating") return activity.line ? { tone: "busy", status: "Updating Codex…", line: activity.line } : { tone: "busy", status: "Checking Codex…" };
+  if (activity?.kind === "updating") return { tone: "busy", status: codexUpdateStatus(activity.line), ...(activity.line ? { line: activity.line } : {}) };
   if (activity?.kind === "signing-in") return { tone: "busy", status: "Finish signing in in your browser", ...(activity.line ? { line: activity.line } : {}), ...(activity.url ? { action: { kind: "open-page", label: "Open sign-in page" } } : {}) };
   if (activity?.kind === "replace-required") return { tone: "warn", status: "Update Codex lets OpenAI’s installer replace your older standalone Codex installation.", line: activity.folder, action: { kind: "update", label: "Update Codex" } };
   if (activity?.kind === "opening-recovery") return { tone: "busy", status: "Opening Windows…", line: activity.folder };
@@ -61,7 +61,7 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
     return { tone: "failed", status: activity.message, line: activity.folder, ...(action ? { action } : {}), ...(activity.detail ? { detail: activity.detail } : {}) };
   }
   const version = app.version ? ` · version ${app.version}` : "";
-  const selection = app.selectedByUpdate === true ? { line: "Cotal uses the standalone copy verified by Update Codex." } : {};
+  const selection = app.selectedByUpdate === true ? { line: "Cotal uses the standalone copy in the location chosen by Update Codex." } : {};
   if (activity?.kind === "updated") return { tone: isReady(app) ? "ready" : "warn", status: "Codex is installed", ...selection, ...(app.state === "signed-out" ? { action: { kind: "sign-in", label: "Sign in" } } : {}) };
   if (activity?.kind === "failed") return { tone: "failed", status: `${activity.action === "install" ? "Couldn’t install" : "Couldn’t sign in"}: ${activity.message}`, action: { kind: activity.action, label: "Try again" }, ...(activity.detail ? { detail: activity.detail } : {}) };
   if (app.name === "codex" && typeof app.pendingCodexUpdate === "string" && app.pendingCodexUpdate) return {
@@ -73,6 +73,11 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
   if (!app.install) return { tone: "off", status: SYSTEM_NAMES[platform] && app.maker ? `No installer for ${SYSTEM_NAMES[platform]}` : "Not installed" };
   if (app.install.needs?.length) return { tone: "off", status: `Needs ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} installed first` };
   return { tone: "missing", status: `Not installed · ${installsFrom(app)}`, action: { kind: "install", label: "Install" } };
+}
+
+export function codexUpdateStatus(line?: string): string {
+  if (!line) return "Checking Codex…";
+  return line === "Verifying the updated Codex executable…" ? "Verifying Codex…" : "Updating Codex…";
 }
 
 /** What the app says once an install finished, and again once the sign-in that follows it finished, so

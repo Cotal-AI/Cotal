@@ -185,8 +185,9 @@ function canReplaceCodex(app: Declared, installer: HarnessInstaller | undefined)
 }
 
 function pendingCodexReplacement(folder: string) {
+  if (!readCodexReplacementJournal(folder)) return;
   const identity = codexReplacementIdentity(folder);
-  if (identity && readCodexReplacementJournal(folder, installerTimeoutMs)) return { folder, identity };
+  if (identity) return { folder, identity };
 }
 
 /** Every agent application and where it stands on this account. */

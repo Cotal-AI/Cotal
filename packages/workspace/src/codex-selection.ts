@@ -14,7 +14,9 @@ function readSelection(file: string): string | undefined {
   catch { /* Leave an unreadable selection for the next check. */ }
 }
 
-export function readCodexReplacementJournal(folder: string, installerLimitMs: number): boolean {
+const replacementWindowMs = 30_000;
+
+export function readCodexReplacementJournal(folder: string): boolean {
   try {
     const text = read(replacementJournal());
     if (text === undefined) return false;
@@ -23,8 +25,10 @@ export function readCodexReplacementJournal(folder: string, installerLimitMs: nu
         || typeof entry.runId !== "string" || !/^[0-9a-f-]{36}$/.test(entry.runId)) throw new Error("Invalid journal");
     if (entry.folder.toLowerCase() !== folder.toLowerCase()) return false;
     const journaledAt = Date.parse(entry.time);
-    const swappedAt = lstatSync(folder).birthtimeMs;
-    if (swappedAt >= journaledAt && swappedAt <= journaledAt + installerLimitMs) return true;
+    const deadline = journaledAt + replacementWindowMs;
+    const visible = lstatSync(folder, { throwIfNoEntry: false });
+    if (visible?.isSymbolicLink() && visible.birthtimeMs >= journaledAt && visible.birthtimeMs <= deadline) return true;
+    if (!visible?.isSymbolicLink() && Date.now() <= deadline) return false;
     try { discardCodexReplacementJournal(entry.runId); }
     catch { /* An expired journal cannot authorize a retry even if it cannot be removed. */ }
     return false;
@@ -107,7 +111,7 @@ function verifyNewCodexRelease(folder: string, executable: string, saved: string
   if (typeof root !== "string" || !isAbsolute(root)) return;
   const next = managedCodexIdentity(folder, root);
   if (!next || next === "unrelated") return next;
-  return { ...next, executable, verifiedAt: new Date().toISOString() };
+  return { ...next, executable, verifiedAt };
 }
 
 /** Record the same executable the Windows replacement bridge just verified. */

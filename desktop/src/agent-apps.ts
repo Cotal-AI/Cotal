@@ -3,7 +3,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { DaemonRefusal, requireResult, type Frame } from "./model";
 import { icon } from "./icons";
-import { appManagementMessages, appManagementRefusals, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
+import { appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
 import claudeLogo from "../../assets/agents/claude-code.svg";
 import codexLogo from "../../assets/agents/codex.svg";
 import opencodeLogo from "../../assets/agents/opencode.svg";
@@ -200,7 +200,9 @@ export class AgentApps {
   private progress(name: string, kind: "installing" | "updating" | "signing-in"): (line: string) => void {
     return line => {
       const current = this.activity.get(name);
-      if (kind === "updating" && line === "Starting OpenAI’s installer…") this.host.announce("Updating Codex.");
+      if (kind === "updating" && codexUpdateStatus(current?.kind === "updating" ? current.line : undefined) !== codexUpdateStatus(line)) {
+        this.host.announce(codexUpdateStatus(line).replace(/…$/, "."));
+      }
       const url = kind === "signing-in" ? signInUrl(line) : undefined;
       this.activity.set(name, { kind, line, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
       this.host.changed();
@@ -302,10 +304,12 @@ export class AgentApps {
     const activity = this.activity.get(name);
     if (this.busy || this.checkingAgain || this.readOnly || activity?.kind !== "update-failed" || activity.recovery !== "folder") return;
     this.activity.set(name, { kind: "opening-recovery", folder: activity.folder });
+    this.host.announce("Opening Windows…");
     this.host.changed();
     try {
       await invoke("open_codex_recovery");
       this.activity.set(name, { ...activity, recovery: undefined });
+      this.host.announce("The Codex folder opened. Move unrelated files out, then choose Try again.");
     } catch (error) {
       const message = refusalMessage(error);
       this.activity.set(name, { ...activity, message, recovery: "check-again" });

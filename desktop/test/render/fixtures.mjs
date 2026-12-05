@@ -570,7 +570,7 @@ const appsScenarios = [
       await page.waitForFunction(() => document.querySelector("#announcer")?.textContent === "Updating Codex.");
       await page.evaluate(() => window.__codexFinish());
       await row.getByText({ done: "Codex is installed", refused: "Move any unrelated files out of the older Codex folder before updating it." }[outcome], { exact: true }).waitFor();
-      if (outcome === "done") await row.getByText("Cotal uses the standalone copy verified by Update Codex.").waitFor();
+      if (outcome === "done") await row.getByText("Cotal uses the standalone copy in the location chosen by Update Codex.").waitFor();
       assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests), [{ op: "agent-app-install", name: "codex" }, { op: "agent-app-install", name: "codex", replace: true }]);
       assert.deepEqual(await row.getByRole("button").allTextContents(), [{ done: "Sign in", refused: "Open folder" }[outcome]]);
       assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:codex", "agent-app-install:codex"]);
@@ -579,9 +579,11 @@ const appsScenarios = [
         assert.match(await row.locator(".app-line").textContent(), /OpenAI\\Codex\\bin$/);
         await row.getByRole("button").evaluate(button => { button.click(); button.click(); });
         await row.getByText("Opening Windows…", { exact: true }).waitFor();
+        await page.waitForFunction(() => document.querySelector("#announcer")?.textContent === "Opening Windows…");
         assert.equal(await page.evaluate(() => window.__renderState.codexRecovery), 1);
         await page.evaluate(() => window.__finishCodexRecovery());
         await row.getByRole("button", { name: "Try again: Codex" }).waitFor();
+        await page.waitForFunction(() => document.querySelector("#announcer")?.textContent?.startsWith("The Codex folder opened."));
       }
     },
     expect: async page => {
@@ -654,6 +656,8 @@ const appsScenarios = [
     assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests), [{ op: "agent-app-install", name: "codex", replace: true }]);
     await page.evaluate(() => window.__codexProgress());
     await row.getByText("Verifying the updated Codex executable…", { exact: true }).waitFor();
+    await row.getByText("Verifying Codex…", { exact: true }).waitFor();
+    await page.waitForFunction(() => document.querySelector("#announcer")?.textContent === "Verifying Codex.");
     await page.evaluate(() => window.__codexFinish());
     await row.getByText("Codex is installed", { exact: true }).waitFor();
   } },
