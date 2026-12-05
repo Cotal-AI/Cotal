@@ -308,7 +308,10 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
   const cases = args.includes("--service-connection-repros")
     ? [[...serviceConnectionFlags, "--retained-self-update"], [...serviceConnectionFlags, "--retained-auto-update"], [...serviceConnectionFlags, "--retained-worker-death"], [...serviceConnectionFlags, "--retained-service-renewal"]]
     : args.includes("--manual-admission-repros")
-    ? [["--update-repro", "--manual-admission-race-repro"], ["--update-repro", "--manual-admission-empty-repro"],
+    ? [["--update-repro", "--manual-admission-race-repro"],
+       ["--update-repro", "--manual-admission-race-repro", "--replacement-manager-identity"],
+       ["--update-repro", "--manual-admission-race-repro", "--replacement-manager-identity", "--manual-admission-hosting-recovery"],
+       ["--update-repro", "--manual-admission-empty-repro"],
        ["--update-repro", "--manual-admission-empty-repro", "--round-three-rollback-private"],
        ["--update-repro", "--manual-admission-empty-repro", "--round-three-rollback-private", "--rollback-wait-bound"],
        ["--update-repro", "--manual-admission-empty-repro", "--rollback-obstruction"]]
