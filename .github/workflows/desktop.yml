@@ -70,6 +70,7 @@ permissions:
   contents: read
 env:
   DO_NOT_TRACK: '1'
+  COTAL_TELEMETRY: 'off'
 concurrency:
   group: desktop-${{ github.ref }}
   cancel-in-progress: true

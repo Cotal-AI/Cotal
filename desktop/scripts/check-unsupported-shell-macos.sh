@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export DO_NOT_TRACK=1 COTAL_TELEMETRY=off
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 : "${RUNNER_TEMP:?}"
 out=$(mktemp -d "$RUNNER_TEMP/cotal-unsupported-shell.XXXXXX")
