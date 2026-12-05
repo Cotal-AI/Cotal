@@ -2,9 +2,10 @@
  * End to end on a local static-auth mesh: the real `cotal browser-use serve` registers its endpoint
  * and granted callers invoke it over the broker, against a loopback stand-in for Browser Use. Checks
  * that a key file other users can read refuses before any request, that one caller cannot use
- * another's session, that a caller without `browser-use.watch` cannot watch, that the session limit
- * refuses over the wire, that a lapsed lease stops its browser, and that SIGTERM stops every browser
- * the server opened. Each check counts the stand-in's stop calls.
+ * another's session, that a caller without `browser-use.watch` cannot watch, that a run's end stops
+ * its browser unless the run set `keepSession`, that the session limit refuses over the wire, that a
+ * lapsed lease stops its browser, and that SIGTERM stops every browser the server opened. Each check
+ * counts the stand-in's stop calls.
  *
  * Run: pnpm smoke:browser-use-mesh   (needs nats-server on PATH and `pnpm build`)
  */
@@ -93,6 +94,7 @@ async function caller(name: string, capability: string, a: SpaceAuth): Promise<S
 const call = (seat: Seat, command: string, args: Record<string, unknown> = {}): Promise<EpAttributedReply> =>
   seat.ep.invokeService(endpoint, command, args, { deadlineMs: 5000 });
 const data = (r: EpAttributedReply) => (r.reply.ok ? r.reply.data : undefined) as Record<string, unknown>;
+const browserOf = (sessionId: string) => [...fake.browsers.values()].find((b) => b.sessionId === sessionId)?.id ?? "";
 
 async function keyFileRefusedBeforeAnyRequest(): Promise<void> {
   const open = join(home, "open.key");
@@ -122,9 +124,16 @@ async function drive(alice: Seat, bob: Seat, watcher: Seat): Promise<void> {
   let status = data(await call(alice, "status", { runId: opened.runId }));
   for (let i = 0; i < 5 && status.status !== "completed"; i++) status = data(await call(alice, "status", { runId: opened.runId }));
   check("the opener polls its run to a result", status.status === "completed" && status.result === "Example Domain" && status.costUsd === "0.004", status);
-  const stops = fake.stops.length;
+  await until("the ended run's browser to stop", () => !fake.browsers.get(browserOf(opened.sessionId as string))?.active);
   const closed = data(await call(alice, "close", { sessionId: opened.sessionId }));
-  check("close stops the session's one browser", closed.stoppedBrowsers === 1 && fake.stops.length === stops + 1, closed);
+  check("the run's end stops the session's one browser with no close, so a close afterwards stops nothing", closed.stoppedBrowsers === 0, closed);
+  const kept = data(await call(alice, "run", { task: "read it, then wait for a follow-up", keepSession: true }));
+  let keptStatus = data(await call(alice, "status", { runId: kept.runId }));
+  for (let i = 0; i < 5 && keptStatus.status !== "completed"; i++) keptStatus = data(await call(alice, "status", { runId: kept.runId }));
+  await wait(300);
+  const stops = fake.stops.length;
+  const keptClose = data(await call(alice, "close", { sessionId: kept.sessionId }));
+  check("with keepSession over the mesh the browser outlives its run, and close stops it", keptStatus.status === "completed" && keptClose.stoppedBrowsers === 1 && fake.stops.length === stops + 1, keptClose);
 }
 
 async function leaseAndLimit(alice: Seat, bob: Seat, out: () => string): Promise<void> {

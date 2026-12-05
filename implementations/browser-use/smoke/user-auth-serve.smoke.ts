@@ -1,9 +1,11 @@
 /**
  * The user-auth path Cotal Cloud uses, on a real owned authority and broker, against a loopback
  * stand-in for Browser Use. The service asks the owner to approve it, serves once approved, and a
- * caller granted `browser-use.drive` runs, reads and closes its session over the wire. A drive-only
- * caller cannot watch, and another granted caller cannot use the first caller's session. Every
- * upstream effect is counted on the stand-in.
+ * caller granted `browser-use.drive` runs and reads its session over the wire, whose browser stops
+ * when the run ends. A session the host stops answers the caller that it was stopped. A drive-only
+ * caller cannot watch, and another granted caller cannot use the first caller's session. Serving
+ * installs no process signal handler and leaves the sessions to their owner. Every upstream effect
+ * is counted on the stand-in.
  *
  * Run: pnpm smoke:browser-use-hosted   (needs nats-server on PATH and `pnpm build`)
  */
@@ -27,7 +29,7 @@ import { authClientSentinelKey, ensurePinnedIdp, loadOwnerSecret, saveAuthServic
 import { mintServiceCallerPayloadObserverCreds } from "../../auth/src/service-caller-payload-bootstrap.js";
 import { serviceEndpointHostCall } from "../../auth/src/service-host-client.js";
 import { SERVICE_CALLER_PAYLOAD_FLOOR } from "../../auth/src/service-caller-payload.js";
-import { BrowserUseApi, BROWSER_USE_ORIGIN } from "../src/api.js";
+import { BrowserUseApi, BROWSER_USE_ORIGIN, type SessionId } from "../src/api.js";
 import { BROWSER_USE_COMMANDS, commandsFor, DRIVE_CAPABILITY, WATCH_CAPABILITY } from "../src/contract.js";
 import { BrowserUseSessions } from "../src/sessions.js";
 import { serveBrowserUseUserAuth } from "../src/user-auth-serve.js";
@@ -83,10 +85,12 @@ const provider: AuthProvider = { ...cotalAuthProvider,
 };
 const logs: string[] = [];
 const ctl = new AbortController();
+const sessions = new BrowserUseSessions(new BrowserUseApi(KEY), { leaseMs: 60_000, maxSessions: 2, maxRunCostUsd: 1 }, { log: (line) => { logs.push(line); } });
 const start = (onInitialized?: () => void) => serveBrowserUseUserAuth({
   endpoint, space: a.space, servers: fx.servers, tls: false, provider, store: clientStore, dir, signal: ctl.signal, onInitialized,
-  sessions: new BrowserUseSessions(new BrowserUseApi(KEY), { leaseMs: 60_000, maxSessions: 2, maxRunCostUsd: 1 }, (line) => logs.push(line)),
+  sessionsFor: () => sessions,
 });
+const signalListeners = () => process.listenerCount("SIGINT") + process.listenerCount("SIGTERM");
 let service: AuthServiceHandle | undefined;
 let running: Promise<void> | undefined;
 const endpoints: CotalEndpoint[] = [];
@@ -126,6 +130,7 @@ async function grantDrive(proposalId: string, actor: string, lifecycle: string):
 const call = (ep: CotalEndpoint, command: string, args: Record<string, unknown> = {}): Promise<EpAttributedReply> =>
   ep.invokeService(endpoint, command, args, { deadlineMs: 5000 });
 const data = (r: EpAttributedReply) => (r.reply.ok ? r.reply.data : undefined) as Record<string, unknown>;
+const activeOf = (sessionId: string) => [...fake.browsers.values()].filter((b) => b.active && b.sessionId === sessionId).length;
 
 async function drive(caller: CotalEndpoint, stranger: CotalEndpoint): Promise<CotalEndpoint> {
   const opened = data(await call(caller, "run", { task: "read the main heading of https://example.com" }));
@@ -137,8 +142,17 @@ async function drive(caller: CotalEndpoint, stranger: CotalEndpoint): Promise<Co
   let status = data(await call(caller, "status", { runId: opened.runId }));
   for (let i = 0; i < 5 && status.status !== "completed"; i++) status = data(await call(caller, "status", { runId: opened.runId }));
   check("the drive caller reads its run to a result", status.status === "completed" && status.result === "Example Domain", status);
+  for (let i = 0; i < 100 && fake.stops.length < 1; i++) await new Promise((r) => setTimeout(r, 50));
   const closed = data(await call(caller, "close", { sessionId: opened.sessionId }));
-  check("close stops the session's one browser (1 stop)", closed.stoppedBrowsers === 1 && fake.stops.length === 1, { closed, stops: fake.stops.length });
+  check("the run's end stops the session's one browser with no close (1 stop), and a close afterwards stops nothing",
+    fake.stops.length === 1 && closed.stoppedBrowsers === 0, { closed, stops: fake.stops.length });
+  const kept = data(await call(caller, "run", { task: "kept open, then stopped by a person", keepSession: true }));
+  const stopped = await sessions.stop(kept.sessionId as SessionId);
+  const after = await call(caller, "status", { runId: kept.runId });
+  const detail = after.reply.ok ? undefined : after.reply.error.details?.[0];
+  check("keepSession crosses the wire, and after the host stops that session the caller's next call says so: failed-precondition with the session-closed detail",
+    stopped.stoppedBrowsers === 1 && fake.stops.length === 2 && !after.reply.ok && after.reply.error.code === "failed-precondition"
+      && detail?.kind === "ai.cotal.browser-use.session-closed" && detail.reason === "stopped", after.reply);
   const before = fake.calls.length;
   const watched = await call(caller, "watch").then((r) => r.reply.ok ? "answered" : r.reply.error.code, (e: { code?: string }) => e.code);
   console.log(`  OBSERVED watch from a drive-only caller: ${watched}`);
@@ -158,8 +172,10 @@ try {
   const proposalId = await registerAndApprove();
   let initialized!: () => void;
   const ready = new Promise<void>((resolve) => { initialized = resolve; });
+  const listeners = signalListeners();
   running = start(initialized);
   await Promise.race([ready, running.then(() => { throw new Error("the service ended before it was ready"); })]);
+  check("serving installs no SIGINT or SIGTERM handler, so the embedder keeps its own", signalListeners() === listeners, { before: listeners, serving: signalListeners() });
   const registers = seen.filter((r) => r.operation === "register");
   check("after approval the same registration request is replayed and serving is confirmed ready (2 registers, 1 ready)",
     registers.length === 2 && contractDigest(registers[0]) === contractDigest(registers[1]) && seen.filter((r) => r.operation === "ready").length === 1, seen.map((r) => r.operation));
@@ -168,12 +184,15 @@ try {
   ctl.abort();
   await running;
   running = undefined;
-  check("stopping the service stops the session left open (1 more stop) and no browser runs", typeof left?.sessionId === "string"
-    && fake.stops.length === 2 && [...fake.browsers.values()].every((b) => !b.active) && logs.includes("shutdown closed 1 session(s) and stopped 1 browser(s)"), { stops: fake.stops.length, logs });
+  check("stopping the service leaves the open session to the pool's owner", typeof left?.sessionId === "string" && fake.stops.length === 2 && activeOf(left.sessionId as string) === 1, { stops: fake.stops.length });
+  await sessions.shutdown();
+  check("the owner's shutdown stops it (1 more stop) and no browser runs",
+    fake.stops.length === 3 && [...fake.browsers.values()].every((b) => !b.active) && logs.includes("shutdown closed 1 session(s) and stopped 1 browser(s)"), { stops: fake.stops.length, logs });
   check("every request reached the stand-in with the key, and no log line carries it", fake.badKey === 0 && !logs.some((l) => l.includes(KEY)), fake.badKey);
 } finally {
   await Promise.all(endpoints.map((ep) => ep.stop().catch(() => {})));
   ctl.abort(); await running?.catch(() => {});
+  await sessions.shutdown();
   await service?.close();
   await new Promise<void>((resolve) => idp.close(() => resolve()));
   if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome;

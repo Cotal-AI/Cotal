@@ -7,9 +7,11 @@ import {
   type ServiceAuthorityRequest,
 } from "@cotal-ai/core";
 import { CommandFailure, protectedLocalDirectory } from "@cotal-ai/workspace";
-import { DRIVE_CAPABILITY, WATCH_CAPABILITY, browserUseClusterArtifacts, browserUseCommandDefs, browserUseContractArtifactValues } from "./contract.js";
+import {
+  DRIVE_CAPABILITY, WATCH_CAPABILITY, browserUseClusterArtifacts, browserUseCommandDefs, browserUseContractArtifactValues,
+  type BrowserUseSessionsFor,
+} from "./contract.js";
 import { assertBrowserUseEndpointName } from "./serve.js";
-import type { BrowserUseSessions } from "./sessions.js";
 
 type Register = Extract<ServiceAuthorityRequest, { operation: "register" }>;
 interface RequestRecord { v: 1; request: Register; readyRequestId: string }
@@ -52,15 +54,16 @@ async function browserUseUserAuthRequest(store: SecretStore, key: string, target
   return parse(winner);
 }
 
-/** Serve through the stock remote authority and renewal owner. No signer or second refresh loop.
- *  Every browser the sessions opened is stopped before this returns. */
+/** Serve through the stock remote authority and renewal owner, each caller from its own pool. No
+ *  signer or second refresh loop. It serves until `signal` aborts or the authority ends it, installs
+ *  no process signal handler, and never stops a session: the caller owns its signals and its pools. */
 export async function serveBrowserUseUserAuth(opts: {
   endpoint: string; space: string; servers: string; tls: boolean;
-  provider: AuthProvider; store: SecretStore; dir: string; sessions: BrowserUseSessions;
+  provider: AuthProvider; store: SecretStore; dir: string; sessionsFor: BrowserUseSessionsFor;
   onInitialized?: () => void | Promise<void>;
   signal?: AbortSignal;
 }): Promise<void> {
-  const { provider, store, dir, space, sessions } = opts;
+  const { provider, store, dir, space, sessionsFor } = opts;
   const endpoint = assertBrowserUseEndpointName(opts.endpoint);
   if (!provider.serviceEndpointInfo || !provider.serviceEndpointAuthority || !provider.serviceEndpointRenewal)
     throw new CommandFailure("refused", "UNSUPPORTED", "this space's auth provider does not support registered service endpoints; no local issuer was substituted");
@@ -85,10 +88,8 @@ export async function serveBrowserUseUserAuth(opts: {
       } finally { complete(); }
     })();
   };
-  const onSignal = () => { void stop().catch(() => {}); };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
-  opts.signal?.addEventListener("abort", onSignal, { once: true });
+  const onAbort = () => { void stop().catch(() => {}); };
+  opts.signal?.addEventListener("abort", onAbort, { once: true });
   try {
     if (opts.signal?.aborted) return;
     const info = await provider.serviceEndpointInfo({ store, dir, space });
@@ -159,7 +160,7 @@ export async function serveBrowserUseUserAuth(opts: {
       onConnection(nc) {
         if (stopped) return;
         connection = nc;
-        const handle = serveEndpoint(nc, space, grant, browserUseCommandDefs(sessions), { public: true });
+        const handle = serveEndpoint(nc, space, grant, browserUseCommandDefs(sessionsFor), { public: true });
         handles.add(handle);
         void nc.closed().then(() => handle.stop()).catch(() => {}).finally(() => handles.delete(handle));
       },
@@ -189,10 +190,7 @@ export async function serveBrowserUseUserAuth(opts: {
         "the remote Browser Use service operation did not return a confirmed outcome; its original request identity is retained and no replacement was submitted");
     throw error;
   } finally {
-    process.off("SIGINT", onSignal); process.off("SIGTERM", onSignal);
-    opts.signal?.removeEventListener("abort", onSignal);
-    try { await stop(); } finally {
-      try { await sessions.shutdown(); } finally { lock.release(); }
-    }
+    opts.signal?.removeEventListener("abort", onAbort);
+    try { await stop(); } finally { lock.release(); }
   }
 }

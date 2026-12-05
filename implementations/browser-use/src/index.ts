@@ -33,10 +33,11 @@ const browserUseCommand: Command = {
 registry.register(browserUseCommand);
 
 export { BrowserUseApi, BrowserUseError, BROWSER_USE_ORIGIN, readKeyFile, type RunId, type RunSummary, type SessionId } from "./api.js";
-export { BrowserUseSessions, type Caller, type SessionLimits, type WatchedSession } from "./sessions.js";
+export { BrowserUseSessions, type Caller, type RunArgs, type SessionChange, type SessionLimits, type SessionOptions, type WatchedSession } from "./sessions.js";
+export type { CustodyEntry, CustodyStore } from "./custody.js";
 export {
   browserUseClusterArtifacts, browserUseClusterDocument, browserUseCommandDefs, browserUseContractArtifactValues, commandsFor,
-  BROWSER_USE_CLUSTER_URN, BROWSER_USE_COMMANDS, DRIVE_CAPABILITY, WATCH_CAPABILITY,
+  BROWSER_USE_CLUSTER_URN, BROWSER_USE_COMMANDS, DRIVE_CAPABILITY, WATCH_CAPABILITY, type BrowserUseSessionsFor,
 } from "./contract.js";
 export {
   assertBrowserUseEndpointName, registerBrowserUseEndpoint, renewalDelayMs, runBrowserUseEndpoint,

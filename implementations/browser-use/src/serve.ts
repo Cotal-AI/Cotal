@@ -41,8 +41,7 @@ import {
   type ServiceNameAuthority,
   type SpaceAuth,
 } from "@cotal-ai/core";
-import { browserUseClusterArtifacts, browserUseCommandDefs, browserUseContractArtifactValues } from "./contract.js";
-import type { BrowserUseSessions } from "./sessions.js";
+import { browserUseClusterArtifacts, browserUseCommandDefs, browserUseContractArtifactValues, type BrowserUseSessionsFor } from "./contract.js";
 
 /** A reverse-DNS endpoint name: at least two lowercase labels, as the operator configured it. */
 export function assertBrowserUseEndpointName(name: string): string {
@@ -66,8 +65,8 @@ export interface BrowserUseEndpointHandle {
   readonly endpoint: string;
   readonly instanceId: string;
   readonly epoch: number;
-  /** Stop serving within `graceMs`, then stop every browser the sessions opened. Resolves to that count. */
-  stop(graceMs?: number): Promise<number>;
+  /** Stop serving within `graceMs`. The sessions stay with whoever made them, who shuts them down. */
+  stop(graceMs?: number): Promise<void>;
   /** Resolves when the serve connection closes for good. */
   closed: Promise<Error | undefined>;
 }
@@ -76,8 +75,8 @@ function within<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
   return Promise.race([p, new Promise<undefined>((r) => setTimeout(() => r(undefined), ms).unref())]);
 }
 
-/** Serve the fixed Browser Use contract on an authorized bundle. */
-export async function runBrowserUseEndpoint(bundle: BrowserUseServeBundle, sessions: BrowserUseSessions): Promise<BrowserUseEndpointHandle> {
+/** Serve the fixed Browser Use contract on an authorized bundle, each caller from its own pool. */
+export async function runBrowserUseEndpoint(bundle: BrowserUseServeBundle, sessionsFor: BrowserUseSessionsFor): Promise<BrowserUseEndpointHandle> {
   const enc = new TextEncoder();
   const nc: NatsConnection = await dialerFor(bundle.servers)({
     servers: bundle.servers,
@@ -88,7 +87,7 @@ export async function runBrowserUseEndpoint(bundle: BrowserUseServeBundle, sessi
   });
   let handle: EpServeHandle;
   try {
-    handle = serveEndpoint(nc, bundle.space, bundle.grant, browserUseCommandDefs(sessions), { public: true });
+    handle = serveEndpoint(nc, bundle.space, bundle.grant, browserUseCommandDefs(sessionsFor), { public: true });
   } catch (e) {
     await drainAndClose(nc);
     throw e;
@@ -100,9 +99,7 @@ export async function runBrowserUseEndpoint(bundle: BrowserUseServeBundle, sessi
     closed: nc.closed().then((e) => e ?? undefined),
     async stop(graceMs = 10_000) {
       await within(handle.stop(), graceMs);
-      const stopped = await sessions.shutdown();
       await drainAndClose(nc, graceMs);
-      return stopped;
     },
   };
 }
