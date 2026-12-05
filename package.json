@@ -253,6 +253,8 @@
     "smoke:jcode-host": "pnpm --filter @cotal-ai/connector-core build && tsx extensions/connector-jcode/smoke/jcode-host.smoke.ts",
     "smoke:jcode-private-state": "tsx extensions/connector-jcode/smoke/private-state.smoke.ts",
     "smoke:jcode-session-resume": "tsx extensions/connector-jcode/smoke/session-resume.smoke.ts",
+    "smoke:jcode-live-fork": "tsx extensions/connector-jcode/smoke/live-fork.smoke.ts",
+    "smoke:jcode-live-fork-host": "tsx extensions/connector-jcode/smoke/live-fork-host.smoke.ts",
     "smoke:jcode-route-identity": "tsx extensions/connector-jcode/smoke/route-identity.smoke.ts",
     "smoke:jcode-retry-policy": "tsx extensions/connector-jcode/smoke/retry-policy.smoke.ts",
     "smoke:jcode-security": "tsx extensions/connector-jcode/smoke/jcode-security.smoke.ts",
