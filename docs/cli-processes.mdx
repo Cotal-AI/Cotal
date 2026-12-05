@@ -1753,25 +1753,17 @@ including closing the terminal, leaves a stale socket. On Linux, a `serve` in a 
 directory also removes the recorded stale socket if it can verify the old private path and that
 nothing listens there. A missing, inaccessible or foreign endpoint there does not block the start.
 
-That recovery rests on the lifetime lock below. Each `serve` holds a kernel lock on its lock file
-(`flock` on Linux and macOS, `LockFileEx` on Windows), which the system releases when the holder
-dies, SIGKILL included, and records the socket it
-publishes there by device and inode number. A `serve` that takes the lock therefore knows its
-predecessor is gone, and because publishing the socket needs the lock, nobody else can be putting
-one at that path while it holds it. It removes the one socket its own record names, once a connect
-to it is refused, and binds its own. A filesystem can give a new file the inode number of one it
-freed, so a socket with the recorded numbers that a process answers on belongs to someone else. A
-`serve` whose state directory is unreadable, or which finds a socket its record does not name or a
-process answers on, removes nothing and refuses `CONFLICT` (`ALREADY_RUNNING`), naming the path.
-When a process answers, the refusal says another process is listening at that path and `serve` does
-not start until it releases it, and Next names `ss -xlp` and `fuser <path>` to find that process. A
-clean shutdown or a refused socket check clears the record, so a socket at the path afterwards
-is refused the same way. Inspect the reported socket path with your operating system before changing it.
-Retrying cannot start this daemon while the unrecorded socket remains there. A start that fails before
-checking the socket, such as a runtime-directory permission refusal, preserves its predecessor's
-record while releasing the lock. Once the directory is corrected, the next start can recover the
-same dead socket. A non-socket entry there refuses `PERMISSION_DENIED` (`SOCKET_NOT_SOCKET`) and
-is left alone.
+Each `serve` holds a kernel lock on its lifetime file. The system releases it when the process
+dies, including after SIGKILL. On Linux and macOS, a separate runtime lock lets only one daemon
+home publish or recover a given socket at a time. The lifetime record still identifies the
+listener to clients by process and socket identity.
+
+At startup, `serve` reclaims a socket owned by your user if a connection is refused and the
+same socket is still at the path. This works even when the lifetime record is missing or empty.
+The daemon logs why it recovered the socket. A socket that answers, or an endpoint already held
+by another starting daemon, refuses `CONFLICT` (`ALREADY_RUNNING`) and names the path. A file
+that is not a socket, or a socket owned by another user, refuses `PERMISSION_DENIED` and stays
+in place.
 
 `--daemon-home <dir>` runs or reaches a separate daemon whose own state lives in `<dir>`: its
 sign-in session, its per-space identity, register request and service store, all at the paths

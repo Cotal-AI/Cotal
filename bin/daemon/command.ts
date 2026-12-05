@@ -877,6 +877,7 @@ async function serve(args: ParsedArgs): Promise<void> {
   } catch (e) {
     if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") {
       process.stderr.write(`daemon startup refused: ${e instanceof Error ? e.message : String(e)}\n`);
+      if (e instanceof EndpointRefusal && e.startupReason) process.stderr.write(`daemon startup refusal code: ${e.startupReason}\n`);
       // launchd would restart a refused serve every ten seconds while the holder runs. Linux and Windows are unchanged.
       if (process.platform === "darwin" && e instanceof EndpointRefusal && e.code === "LOCK_HELD") await waitForLockHolder(paths, (line) => process.stderr.write(`${line}\n`));
     }
