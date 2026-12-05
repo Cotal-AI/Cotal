@@ -15,7 +15,7 @@ import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import type { AccountScope, CloudRepair } from "./cloud-repair.js";
 
 const ACCOUNT_POLL_MS = 5_000;
-type AccountContext = { state: AccountComputerStatus; etag?: string; lastHeartbeat: number; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud };
+type AccountContext = { state: AccountComputerStatus; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud };
 
 function readSignedOutIdp(home: string): string | undefined {
   const file = join(home, "daemon", "signed-out-account.json");
@@ -84,9 +84,13 @@ async function runAccountSpaceIntent(
   if (context.state.mode === "sign-in-required") throw new Error("Sign in again before changing this computer's spaces.");
   if (context.state.hostSupport !== "supported") throw new Error("The account host is unavailable. Check your connection and try again.");
   const machineId = observedComputerId(home, account, observe);
-  await writeAccountSpaceIntent(home, account, machineId, entry.catalogId, enabled, context, abortSignal, { requireSignIn });
-  if (enabled) reconciler.localAddition(space);
-  delete context.etag;
+  const spaceId = entry.catalogId;
+  await reconciler.serial(async () => {
+    await writeAccountSpaceIntent(home, account, machineId, spaceId, enabled, context, abortSignal, { requireSignIn });
+    context.intentGeneration = (context.intentGeneration ?? 0) + 1;
+    delete context.etag;
+    if (enabled) reconciler.localAddition(space, account.ownerKey);
+  });
   await settlePoll(account.ownerKey);
   return true;
 }
@@ -245,6 +249,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     });
   }
   const settlePoll = async (owner: string) => {
+    await contexts.get(owner)?.work;
     await tick();
     await contexts.get(owner)?.work;
   };

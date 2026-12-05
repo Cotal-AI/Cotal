@@ -88,6 +88,7 @@ export function accountSignInRequired(reason?: "computer-removed"): { mode: "sig
 interface AccountPollContext {
   state: AccountComputerStatus;
   etag?: string;
+  intentGeneration?: number;
   lastHeartbeat: number;
   sentHosting?: string;
   sentAck?: string;
@@ -159,11 +160,15 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
   }
   context.abort.signal.throwIfAborted();
+  const generation = context.intentGeneration;
+  const current = () => context.intentGeneration === generation;
   const result = await call("GET");
   context.abort.signal.throwIfAborted();
+  if (!current()) return { transient: false };
   if (result.status === 304) {
     repair?.offer(repairAccount, undefined, false);
-    if (context.snapshot && context.revision !== undefined) await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, false, context.abort.signal));
+    if (context.snapshot && context.revision !== undefined) await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, false, context.abort.signal, current));
+    if (!current()) return { transient: false };
     // The host answered with the same snapshot, so this read is finished and its notice is cleared.
     hooks.finishRetry(context);
     delete state.message;
@@ -180,7 +185,8 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   state.mode = "account"; delete state.message; state.desiredRevision = Number(snapshot.revision);
   context.snapshot = snapshot as unknown as SpaceCatalogSnapshot;
   context.revision = Number(snapshot.revision);
-  await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, true, context.abort.signal));
+  await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, true, context.abort.signal, current));
+  if (!current()) return { transient: false };
   context.etag = result.etag;
   repair?.offer(repairAccount, snapshot.repair, true);
   return { transient: false };

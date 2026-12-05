@@ -216,7 +216,8 @@ function workerRequests(deps: WorkerRequestDependencies) {
       managerResult(() => req.op === "manager-start" ? reconciler.serial(() => {
         clearCompletedLocalWithdrawal(machineHome, req.space);
         return managers.start(req.space);
-      }) : req.op === "manager-repair-cleanup" ? managers.repairCleanup(req.space) : managers.refresh(req.space));
+      }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
+        : req.afterRemoval ? reconciler.settled().then(() => managers.status(req.space)) : managers.refresh(req.space));
       return;
     }
     if (req.op === "managers-stop" || req.op === "connectors-repair") {
@@ -318,7 +319,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
   };
   const login = opts.login ?? createLoginCoordinator({ sessionDir: machineHome });
   const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined, control);
-  const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull);
+  const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull, notifyStatusWatchers);
   const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
   const startedAt = new Date();
   let generation: DaemonStatus["generation"];
@@ -346,7 +347,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     resumed = attached.then(() => account.start()).then(() => reconciler.serial(async () => {
       if (isClosed()) return;
       await Promise.all([
-        (remoteWithdrawals ? managers.resume(remoteWithdrawals) : withdrawals().then(groups => managers.resume(groups)))
+        (remoteWithdrawals ? Promise.resolve(remoteWithdrawals) : withdrawals()).then(groups => managers.resume(groups, reconciler.attemptedRemoval))
           .catch(() => { log("daemon: hosted Manager records could not be resumed; inspect daemon status and the hosting records"); }),
         resumeServices(),
       ]);

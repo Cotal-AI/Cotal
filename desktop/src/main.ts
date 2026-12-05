@@ -953,11 +953,11 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
   // A lost connection's reason is plain words; a Manager refusal's reason stays off the row (rule 0).
   const reason = accountRow && (accountRow.observed === "offline" || accountRow.observed === "unreachable") ? managerReasons.get(space) : undefined;
   const status = accountRow ? computerSpaceState(accountRow, state === "launch-ready") : state === "approval-pending" ? "Waiting for owner approval" : "Connected";
-  if (state === "approval-pending") detail.dataset.testid = "approval-pending";
+  if (accountRow?.removal?.state === "running") detail.setAttribute("role", "status"); else if (state === "approval-pending") detail.dataset.testid = "approval-pending";
   detail.append(dot, `${status}${reason ? `: ${reason}` : ""}`);
   const restore = accountRow?.observed === "removed on this computer";
   const recovery = accountRow?.custodyRecovery;
-  const fix = accountRow && (accountRow.lastRefusal || accountRow.windowsActivationDeferred === true || recovery) ? spaceRowRefusal(accountRow) : undefined;
+  const fix = accountRow && (accountRow.lastRefusal || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery) ? spaceRowRefusal(accountRow) : undefined;
   const label = fix?.label ?? (restore ? "Add" : "Remove");
   const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
   button.addEventListener("click", () => {
@@ -975,7 +975,7 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
     const waiting = document.createElement("small"); waiting.setAttribute("role", "status"); waiting.textContent = `${rowOperation.label}… Waiting for the background service.`; copy.append(waiting);
   }
   row.append(copy, detail);
-  if (fix || !accountRow?.desired || !["starting", "restarting", "connecting", "not-requested", "connected"].includes(state)) row.append(button);
+  if (accountRow?.removal?.state !== "running" && (fix || !accountRow?.desired || !["starting", "restarting", "connecting", "not-requested", "connected"].includes(state))) row.append(button);
   return row;
 }
 function listedConnections(): { using: [string, string][]; removed: [string, string][] } {
