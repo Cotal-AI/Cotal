@@ -299,7 +299,7 @@ async function verifyInstallerJobCloses(census: Awaited<ReturnType<typeof watchC
       if (closed) return;
       closed = true;
       child.stdin!.end(); // The owner exits, closing the only job handle.
-    });
+    }, () => bridgePin?.exited() === true);
     assert.equal(closed, true, "OpenConsole was live before the job handle closed");
     assert.equal((await exited)[0], 0);
     assert.ok(bridgePin.exited(), "Closing the job terminated the bridge");

@@ -29,6 +29,12 @@ const identity = (entry: ProcessEntry) => `${entry.pid}:${entry.startedAt}`;
 const consoleHost = (entry: ProcessEntry) => /^(?:OpenConsole|conhost)\.exe$/i.test(entry.name);
 const bundledHost = (entry: ProcessEntry) => /[\\/]node_modules[\\/].*[\\/]conpty[\\/]OpenConsole\.exe$/i.test(entry.path ?? "");
 
+export function assertNoBridgeSurvivors(label: string, survivors: ProcessEntry[], bridgePid: number, bridgeExited: boolean): void {
+  // Windows can still list the exited process while its image path is already gone.
+  const live = survivors.filter(entry => !(bridgeExited && entry.pid === bridgePid && entry.path === null));
+  assert.deepEqual(live, [], `${label} left processes running after the bridge exited`);
+}
+
 /** Record process ancestry while the bridge is open; parent PIDs survive in Windows after exit. */
 export async function watchCodexProcesses(powershell: string) {
   const observer = spawn(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(scan, "utf16le").toString("base64")],
@@ -48,10 +54,11 @@ export async function watchCodexProcesses(powershell: string) {
   };
   try {
     const baseline = new Set((await next()).processes.map(identity));
-    const inspect = async (label: string, pid: number, startedAt: number, exited: Promise<unknown[]>, expectedHost?: "required" | "absent", onHost?: () => void) => {
+    const inspect = async (label: string, pid: number, startedAt: number, exited: Promise<unknown[]>, expectedHost?: "required" | "absent", onHost?: () => void, bridgeExited = () => true) => {
       const observed = new Map<number, ProcessEntry[]>();
       let bridgeExitedAt: number | undefined;
-      void exited.then(() => { bridgeExitedAt = Date.now(); }, () => { bridgeExitedAt = Date.now(); });
+      let exitObserved = false;
+      void exited.then(() => { exitObserved = true; bridgeExitedAt = Date.now(); }, () => { bridgeExitedAt = Date.now(); });
       for (;;) {
         const snapshot = await next();
         const fresh = snapshot.processes.filter(entry => !baseline.has(identity(entry)) && entry.startedAt >= startedAt);
@@ -81,7 +88,7 @@ export async function watchCodexProcesses(powershell: string) {
         console.log(`[Codex smoke] ${label}: console hosts observed: ${JSON.stringify(hosts)}`);
         console.log(`[Codex smoke] ${label}: live bridge descendants and console helpers: ${JSON.stringify(survivors)}`);
         console.log(`[Codex smoke] ${label}: new OpenConsole and rundll32 processes: ${JSON.stringify(helpers)}`);
-        assert.deepEqual(survivors, [], `${label} left processes running after the bridge exited`);
+        assertNoBridgeSurvivors(label, survivors, pid, exitObserved && bridgeExited());
         assert.deepEqual(helpers, [], `${label} left a new OpenConsole or rundll32 process`);
         if (expectedHost === "required") assert.ok(hosts.some(bundledHost), `${label} did not observe the bundled OpenConsole host while the installer ran`);
         if (expectedHost === "absent") assert.ok(!hosts.some(bundledHost), `${label} unexpectedly started the bundled OpenConsole host`);
