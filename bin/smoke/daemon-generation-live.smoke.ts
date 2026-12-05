@@ -306,7 +306,9 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
 } else {
   const directInstall = ["--retain-hosted-repro", "--real-manager-units"];
   const serviceConnectionFlags = ["--retain-hosted-repro", "--retained-service-connection", "--real-manager-units"];
-  const cases = args.includes("--service-connection-repros")
+  const cases = args.includes("--legacy-stop-consent-repro")
+    ? [["--update-repro", "--deferred-activation-repro", "--legacy-stop-consent-repro"]]
+    : args.includes("--service-connection-repros")
     ? [directInstall, [...serviceConnectionFlags, "--retained-self-update"], [...serviceConnectionFlags, "--retained-auto-update"], [...serviceConnectionFlags, "--retained-worker-death"], [...serviceConnectionFlags, "--retained-service-renewal"]]
     : args.includes("--manual-admission-repros")
     ? [["--update-repro", "--manual-admission-race-repro"],
@@ -318,6 +320,7 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
        ["--update-repro", "--manual-admission-empty-repro", "--rollback-obstruction"]]
     : args.includes("--deferred-activation-repros")
     ? [["--update-repro", "--deferred-activation-repro"], ["--update-repro", "--deferred-activation-repro", "--deferred-activation-empty"],
+       ["--update-repro", "--deferred-activation-repro", "--legacy-stop-consent-repro"],
        ["--update-repro", "--deferred-activation-repro", "--workflow-activation-repro"],
        ["--update-repro", "--deferred-activation-repro", "--workflow-activation-repro", "--workflow-activation-without-record"]]
     : args.includes("--manager-update-repros")

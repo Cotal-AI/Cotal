@@ -185,6 +185,7 @@ const restoreBound = process.argv.includes("--rollback-wait-bound");
 const restoreObstructed = process.argv.includes("--rollback-obstruction");
 const manualAdmissionRace = manualAdmissionEmpty || process.argv.includes("--manual-admission-race-repro");
 const deferredActivationRepro = process.argv.includes("--deferred-activation-repro");
+const legacyStopConsentRepro = process.argv.includes("--legacy-stop-consent-repro");
 const brokerUpdateRepro = process.argv.includes("--broker-update-repro");
 const invalidManagerRepro = process.argv.includes("--invalid-manager-update-repro");
 const wholeHostUpdateRepro = process.argv.includes("--whole-host-update-repro");
@@ -4731,7 +4732,7 @@ process.stdin.once('data', () => {
             assert.equal(observed.code, 0, observed.err);
             return observed.doc.result;
           };
-          const { waitForLegacySeats } = await import("../daemon/update-watcher-admission.js");
+          const { legacyStopConsentHint, waitForLegacySeats } = await import("../daemon/update-watcher-admission.js");
           const start = () => request("start", { name: seat, agent: "daemon-smoke", events: false, persona: { prompt: "Owned activation regression, no model.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
           const started = await start();
           assert.ok(started.ok, started.error);
@@ -4743,7 +4744,7 @@ process.stdin.once('data', () => {
             if (!workflowActivationRepro) {
               const initial = await installed("update", "--self");
               assert.equal(initial.code, 0, initial.text);
-              assert.ok(initial.text.includes(waitForLegacySeats), initial.text);
+              assert.ok(initial.text.includes(process.platform === "linux" ? legacyStopConsentHint : waitForLegacySeats), initial.text);
               assert.match(initial.text, /cotal-ai@0\.151\.3 in use and reconciled/);
               assert.ok(!existsSync(record), "the legacy occupancy deferral belongs to the service watcher");
               const waiting = await daemon();
@@ -4752,6 +4753,23 @@ process.stdin.once('data', () => {
               assert.equal(waiting.version, "0.151.2");
               assert.ok(occupied.ok && (occupied.data as any).stopImpact?.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid));
               check("Publication leaves the old service and the same occupied seat running", true);
+              if (legacyStopConsentRepro) {
+                const legacyRecord = JSON.stringify({ v: 1, installation: cliEntry, target: "0.151.3", reason: waitForLegacySeats });
+                writeFileSync(record, legacyRecord, { mode: 0o600 });
+                const retry = await installed("update", "--self");
+                assert.equal(retry.code, 0, retry.text);
+                assert.match(retry.text, /switch the background service now instead of waiting.*cotal update --self --stop-agents/);
+                assert.equal((await daemon()).pid, before.pid);
+                writeFileSync(record, "{", { mode: 0o600 });
+                const refused = await installed("update", "--self", "--stop-agents");
+                assert.notEqual(refused.code, 0, refused.text);
+                assert.equal((await daemon()).pid, before.pid);
+                writeFileSync(record, legacyRecord, { mode: 0o600 });
+                const activation = await installed("update", "--self", "--stop-agents");
+                const ready = await daemon();
+                check("Current self-update honors stop consent after a legacy activation deferral", activation.code === 0 && ready.version === "0.151.3" && ready.agents?.every((row: any) => row.state === "read" && row.agents.length === 0), { activation, ready });
+                return;
+              }
               if (deferredActivationEmpty) {
                 const held = await ask(paths.socket, { op: "managers-prepare-restart", holdWorkflowsOnly: true });
                 assert.equal(held.ok, true, JSON.stringify(held));
@@ -5185,7 +5203,8 @@ process.exit(result.status ?? 93);
               const retry = await runUpdate("--self");
               const daemon = resultOf(await ask(paths.socket, { op: "status" }, 25_000));
               console.log("MANUAL_ADMISSION plain retry", JSON.stringify({ ...retry, daemonVersion: daemon.version }));
-              check("Plain self-update reconciles while the old daemon and raced seat stay live", retry.code === 0 && retry.text.includes("cotal-ai@0.151.3 in use and reconciled") && retry.text.includes("machine daemon activation deferred") && daemon.version === "0.151.2" && !readUpdateRecovery() && await sameRacedSeat(), retry);
+              const { legacyStopConsentHint } = await import("../daemon/update-watcher-admission.js");
+              check("Plain self-update reconciles while the old daemon and raced seat stay live", retry.code === 0 && retry.text.includes("cotal-ai@0.151.3 in use and reconciled") && retry.text.split(/\r?\n/).includes(legacyStopConsentHint) && daemon.version === "0.151.2" && !readUpdateRecovery() && await sameRacedSeat(), retry);
               if (process.argv.includes("--replacement-manager-identity")) replaceManualManagerIdentity = () => {
                 const state = join(daemonManagerRoot(ON, home), ".cotal");
                 const identity = readdirSync(state).find(name => /^remote-manager\..+\.json$/.test(name));
@@ -6479,7 +6498,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
   }
   return write.call(this, chunk, ...rest);
 };`);
-              const updater = spawn(cliNode, [cliEntry, "update", "--self", ...(occupiedBridgeRepro ? ["--stop-agents"] : [])], { cwd: root, env: { ...env, ...(retainedInterruptedUpdate ? { NODE_OPTIONS: `--require=${preload}` } : {}), npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
+              const updater = spawn(cliNode, [cliEntry, "update", "--self", ...(occupiedBridgeRepro || process.argv.includes("--retained-stop-consent") ? ["--stop-agents"] : [])], { cwd: root, env: { ...env, ...(retainedInterruptedUpdate ? { NODE_OPTIONS: `--require=${preload}` } : {}), npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
               let output = "";
               updater.stdout.on("data", bytes => { output += String(bytes); });
               updater.stderr.on("data", bytes => { output += String(bytes); });

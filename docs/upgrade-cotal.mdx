@@ -587,6 +587,10 @@ stops only the owned service and requires the account's other application proces
 A live writer or unreadable process evidence leaves the marker unchanged. The enabled owned
 service is started again after the attempt. Close the process named by a refusal and retry.
 
+If a Linux update leaves the background service on an older version while hosted agents finish,
+run `cotal update --self --stop-agents` with the newly installed CLI to switch the service.
+The command stops hosted agents only when they cannot be kept and reports a failure if it cannot complete activation.
+
 ## Update a standalone stack
 
 For a standalone Manager started by `cotal up --detach`, an update that cannot preserve its seats
