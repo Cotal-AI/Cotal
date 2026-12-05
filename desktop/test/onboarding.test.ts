@@ -205,6 +205,7 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
           { step: "manager", outcome: "running", detail: "application check" },
         ] as const;
         metadata.forEach((progress, i) => send({ v: 1, event: "setup-progress", line: `opaque diagnostic ${i}`, progress }, i));
+        send({ v: 1, event: "setup-progress", line: "discover: still waiting for the sign-in provider (10 s)", progress: { step: "discover", outcome: "running", detail: "still waiting for the sign-in provider (10 s)" } }, metadata.length);
         await new Promise<void>(resolve => { releaseSetup = resolve; });
         if (options.setupCode) return { v: 1, event: "result", ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: `Exact setup reason: ${options.setupCode}`, native: { code: options.setupCode } } };
         assert.ok(r.space);
@@ -1348,6 +1349,7 @@ test("linked first run needs sign-in approval then connect, with one panel and s
     assert.deepEqual([...a.doc.querySelectorAll<HTMLElement>("#setup-progress li")].map(li => li.dataset.state), ["done", "done", "running", "waiting", "waiting"]);
     assert.equal(a.node<HTMLDetailsElement>("details").open, false);
     assert.match(a.node("setup-lines").textContent!, /opaque diagnostic/);
+    assert.deepEqual([...a.doc.querySelectorAll("#setup-lines li")].map(li => li.textContent).slice(-1), ["Still waiting for the sign-in provider (10 s)."]);
     assert.doesNotMatch(a.node("setup-progress").textContent!, /opaque diagnostic/);
     await a.setup();
     assert.equal(a.node("connection-title").textContent, "This computer is connected");
