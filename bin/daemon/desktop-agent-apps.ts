@@ -100,7 +100,7 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
         const line = shownLine(part);
         if (!line) continue;
         const plain = stripVTControlCharacters(part).trim();
-        blockedFolder = plain.length <= 4096 && plain.startsWith(codexReplaceBlocked) ? plain.slice(codexReplaceBlocked.length).trim() : undefined;
+        if (plain.length <= 4096 && plain.startsWith(codexReplaceBlocked)) blockedFolder = plain.slice(codexReplaceBlocked.length).trim();
         tail.push(line); if (tail.length > 40) tail.shift();
         if (opts.approval) {
           const url = opts.approval(part);
@@ -387,7 +387,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
     if (canReplace && ran.blockedFolder !== undefined) {
       const reported = ran.blockedFolder;
       if (reported.toLowerCase() !== folder(installer.binDir).toLowerCase()) {
-        throw codexReplacementFailure("OpenAI’s installer found older Codex in a different folder. Choose Check again.", ran.tail.at(-1), "check-again");
+        throw codexReplacementFailure("OpenAI’s installer found older Codex in a different folder. Choose Check again.", shownLine(`${codexReplaceBlocked} ${reported}`), "check-again");
       }
       throw new CommandFailure("failed", "OPERATION_FAILED", "An older standalone Codex installation blocks setup.", { native: { code: "CODEX_REPLACE_REQUIRED", detail: { folder: reported } } });
     }
