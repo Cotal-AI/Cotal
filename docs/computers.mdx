@@ -59,7 +59,7 @@ Open a computer in Cloud to see **Vitals**: CPU, memory, disk, and uptime when r
 On Windows, if an older standalone Codex blocks installation, choose **Update Codex** in the Codex row to let OpenAI's installer replace it.
 The row shows the folder before you choose **Update Codex** and keeps it visible if the update fails. The installer checks your current Windows Path for an npm-managed copy. If it finds one, the progress text says Cotal is keeping it. The row also says when Cotal is using the copy verified by the update, even if another copy comes first in terminals. If unrelated files block the update, choose **Open folder** to move them, then choose **Try again**. If the installer already replaced Codex, **Try again** verifies the new copy without running the installer again. Verification can take up to a minute while Windows starts the new executable. If the folder is missing, choose **Check again** to see whether Codex needs a fresh install. **Check again** clears the last install or sign-in result and reads the current status.
 
-If OpenAI switches that standalone installation to a newer release, Cotal checks the new executable before continuing to use it. If the check fails or the verified copy is removed, Cotal uses the usual Windows Path lookup.
+If OpenAI switches that standalone installation to a newer release, Cotal keeps using it while the executable stays in OpenAI’s managed installation. If it is removed or moves outside that installation, Cotal uses the usual Windows Path lookup.
 
 <ScreenshotPlaceholder title="Computer details in Cotal Cloud" description="A computer detail page with Vitals, Agent apps, and its space controls." screen="cotal.cloud/computers" />
 

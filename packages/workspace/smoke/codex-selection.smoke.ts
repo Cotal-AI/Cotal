@@ -52,7 +52,7 @@ try {
     mkdirSync(next, { recursive: true });
     const previousExecutable = join(previousRelease, "codex.exe");
     writeFileSync(previousExecutable, "#!/bin/sh\necho 'codex-cli 0.174.0'\n", { mode: 0o700 });
-    writeFileSync(join(next, "codex.exe"), "#!/bin/sh\necho 'codex-cli 0.175.0'\n", { mode: 0o700 });
+    writeFileSync(join(next, "codex.exe"), "fixture; the selection reader must not execute it");
     rmSync(folder);
     symlinkSync(previousRelease, current, "junction");
     symlinkSync(current, folder, "junction");
@@ -61,8 +61,28 @@ try {
     assert.equal(preferredWindowsCodex(env, "win32"), executable);
     rmSync(current);
     symlinkSync(next, current, "junction");
-    assert.equal(preferredWindowsCodex({ ...env, CODEX_HOME: root }, "win32"), executable, "a newer managed release is reverified instead of dropped");
-    assert.equal(JSON.parse(readFileSync(record, "utf8")).version, "0.175.0");
+    const managedEnv = { ...env, CODEX_HOME: root };
+    const before = readFileSync(record, "utf8");
+    const held = acquireLock(`${record}.lock`);
+    try {
+      assert.equal(preferredWindowsCodex(managedEnv, "win32"), executable, "a contended read retains the managed selection");
+      assert.equal(readFileSync(record, "utf8"), before, "a contended read cannot publish a new identity");
+    } finally { held.release(); }
+    log = "";
+    process.stderr.write = (message) => { log += String(message); return true; };
+    try {
+      assert.equal(preferredWindowsCodex(managedEnv, "win32"), executable, "a newer managed release is reverified instead of dropped");
+      const saved = JSON.parse(readFileSync(record, "utf8"));
+      assert.equal(saved.version, "0.175.0");
+      assert.equal(saved.executable, executable);
+      assert.notEqual(saved.identity, JSON.parse(before).identity);
+      assert.equal(log, "");
+      rmSync(current);
+      symlinkSync(release, current, "junction");
+      assert.equal(preferredWindowsCodex(managedEnv, "win32"), undefined);
+      assert.equal(existsSync(record), false);
+      assert.match(log, /dropped its Codex selection.*missing or changed/);
+    } finally { process.stderr.write = stderr; }
   }
   console.log("Windows Codex selection: operator override, verified executable, and invalidation passed");
 } finally {

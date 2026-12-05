@@ -7,9 +7,9 @@ import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
-import { checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, resolveOnPath, saveCodexSelection, windowsCodexSelection } from "@cotal-ai/workspace";
+import { checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, readCodexReplacementJournal, resolveOnPath, saveCodexSelection, windowsCodexSelection } from "@cotal-ai/workspace";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
-import { clearCodexReplacementConsent, codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, hasCodexReplacementConsent, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
+import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
 
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
 
@@ -261,6 +261,11 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
     const powershell = win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     // The desktop sidecar starts with a reduced environment; OpenAI's script checks $env:OS.
     const windowsEnv = { ...installerEnv, OS: "Windows_NT" };
+    if (installer.script === codexWindowsInstaller) {
+      const codexHome = process.env.CODEX_HOME?.trim();
+      for (const key of Object.keys(windowsEnv)) if (key.toUpperCase() === "CODEX_HOME") delete (windowsEnv as NodeJS.ProcessEnv)[key];
+      if (codexHome && win32.isAbsolute(codexHome)) Object.assign(windowsEnv, { CODEX_HOME: codexHome });
+    }
     // A script that stops by throwing leaves its own sentence as the last line, not a PowerShell error record.
     const fetch = installer.script === codexWindowsInstaller
       ? `try { $installer = irm '${installer.script}' -ErrorAction Stop } catch { throw "Could not download OpenAI’s Codex installer: $($_.Exception.Message)" }; $installer | iex`
@@ -359,7 +364,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
   if (replace) {
     const dir = folder(installer.binDir);
     const resumed = codexReplacementIdentity(dir);
-    if (resumed && hasCodexReplacementConsent(dir)) return await finishCodexReplacement(app, dir, "", download, resumed);
+    if (resumed && readCodexReplacementJournal(dir)) return await finishCodexReplacement(app, dir, "", download, resumed);
     requireOlderCodexFolder(dir);
   }
   const before = await accountPath();
@@ -405,7 +410,6 @@ async function finishCodexReplacement(app: Declared, dir: string, detail: string
     const version = await versionOf(executable, path, 60_000);
     if (version !== identity.version) throw new Error("The new Codex did not report the expected version");
     saveCodexSelection(dir, version, identity);
-    clearCodexReplacementConsent();
     return { app: await row(app, path, version) };
   } catch (error) {
     throw codexReplacementFailure("Codex was replaced, but Cotal couldn’t verify that Windows can find it.", `${detail}\n${shownLine(String(error))}`);

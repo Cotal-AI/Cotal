@@ -128,6 +128,7 @@ try {
   assert.equal(blocked.error?.native?.code, "CODEX_REPLACE_REQUIRED", JSON.stringify(blocked));
   assert.equal(blocked.error?.native?.detail?.folder, bin);
   assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "old Codex fixture");
+  assert.ok(!existsSync(journal), "a request without replacement approval never writes a journal");
 
   writeFileSync(extra, "keep this file");
   const refused = (await request(census, "2: unrelated file", { replace: true })).at(-1)!;
@@ -150,6 +151,7 @@ try {
   assert.match(done.result?.app?.version ?? "", /^\d+\.\d+\.\d+/);
   assert.ok(lstatSync(bin).isSymbolicLink(), "OpenAI's installer replaced the original folder with its junction");
   assert.ok(existsSync(record), "the desktop bridge wrote the record in the default Windows profile");
+  assert.ok(!existsSync(journal), "the verified replacement consumed the approval journal");
   npm.verify();
   console.log("[Codex smoke] 3: replacement verified");
   assert.notEqual(done.result?.app?.version, "0.173.0", "the fixture's npm and standalone versions must differ");
@@ -293,7 +295,10 @@ async function verifyInterruptedReplacements(census: Awaited<ReturnType<typeof w
     assert.match(interrupted?.error?.message ?? "", reason);
     assert.ok(lstatSync(bin).isSymbolicLink(), "the interruption happened after the swap");
     assert.ok(!existsSync(record), "a failed update did not publish the record");
-    assert.ok(existsSync(journal), "the matching approval was journaled before the swap");
+    const approval = JSON.parse(readFileSync(journal, "utf8"));
+    assert.equal(approval.folder, bin);
+    assert.ok(Number.isFinite(Date.parse(approval.time)));
+    assert.match(approval.runId, /^[0-9a-f-]{36}$/);
     const retry = await request(census, `finish without reinstalling: ${fault}`, {
       replace: true, resume: true, ...(fault === "version" ? { fault: delayedVersionPreload() } : {}),
     });
@@ -327,7 +332,7 @@ function interruptionPreload(fault: string, link: string): string {
   return `data:text/javascript,${encodeURIComponent(`
     import child from 'node:child_process';
     import { createRequire, syncBuiltinESMExports } from 'node:module';
-    import { rmSync, symlinkSync } from 'node:fs';
+    import { existsSync, rmSync, symlinkSync } from 'node:fs';
     const dir = ${JSON.stringify(bin)};
     const fault = ${JSON.stringify(fault)};
     const pty = createRequire(${JSON.stringify(cli)})('@lydell/node-pty');
@@ -344,6 +349,7 @@ function interruptionPreload(fault: string, link: string): string {
       },
       write(answer) {
         if (answer !== 'y\\r') throw new Error('Unexpected console answer');
+        if (!existsSync(${JSON.stringify(journal)})) throw new Error('Approval was sent before journaling');
         rmSync(dir, { recursive: true });
         symlinkSync(${JSON.stringify(link)}, dir, 'junction');
         setImmediate(() => {

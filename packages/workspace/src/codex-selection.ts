@@ -1,14 +1,35 @@
-import { spawnSync } from "node:child_process";
 import { lstatSync, readlinkSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { acquireLock, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
-import { comparePeerVersions } from "./import-diagnosis.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 
 const recordPath = () => join(homeCotalDir(), "codex-selection.json");
 const read = (file: string) => readLocalRecordSource(file, 8192, true)?.toString("utf8");
 const selectionLock = () => join(homeCotalDir(), "codex-selection.json.lock");
+const replacementJournal = () => join(homeCotalDir(), "codex-replacement.json");
+
+export function readCodexReplacementJournal(folder: string): boolean {
+  try {
+    const text = read(replacementJournal());
+    if (text === undefined) return false;
+    const entry = JSON.parse(text);
+    if (typeof entry?.folder !== "string" || typeof entry.time !== "string" || !Number.isFinite(Date.parse(entry.time))
+        || typeof entry.runId !== "string" || !/^[0-9a-f-]{36}$/.test(entry.runId)) throw new Error("Invalid journal");
+    return entry.folder.toLowerCase() === folder.toLowerCase();
+  } catch {
+    process.stderr.write("Cotal couldn’t read its Codex replacement journal.\n");
+    return false;
+  }
+}
+
+export function writeCodexReplacementJournal(folder: string, runId: string): void {
+  const file = replacementJournal();
+  mkSecretDir(dirname(file));
+  const lock = acquireLock(selectionLock(), { label: "Codex selection", waitMs: 2000 });
+  try { writeSecretFileAtomic(file, `${JSON.stringify({ folder, time: new Date().toISOString(), runId })}\n`); }
+  finally { lock.release(); }
+}
 
 function currentSelection(folder: string) {
   if (!lstatSync(folder).isSymbolicLink()) return;
@@ -27,7 +48,8 @@ function standaloneFolder(env: NodeJS.ProcessEnv) {
 export function codexReplacementIdentity(folder: string, env = process.env, platform = process.platform) {
   if (platform !== "win32" || standaloneFolder(env)?.toLowerCase() !== folder.toLowerCase()) return;
   const profile = env.USERPROFILE;
-  const codexHome = env.CODEX_HOME?.trim() || (profile && join(profile, ".codex"));
+  const configured = env.CODEX_HOME?.trim();
+  const codexHome = configured && isAbsolute(configured) ? configured : profile && join(profile, ".codex");
   if (!codexHome || !isAbsolute(codexHome)) return;
   try {
     const root = realpathSync.native(join(codexHome, "packages", "standalone"));
@@ -54,11 +76,7 @@ function verifyNewCodexRelease(folder: string, executable: string, saved: string
   if (typeof target !== "string" || typeof identity !== "string" || typeof version !== "string" || typeof verifiedAt !== "string" || !Number.isFinite(Date.parse(verifiedAt))
       || typeof previous !== "string" || previous.toLowerCase() !== executable.toLowerCase()) return;
   const next = codexReplacementIdentity(folder, env, platform);
-  if (!next || next.target === target || comparePeerVersions(next.version, version) !== 1) return;
-  // This resolver is also used by the Manager's bounded status check.
-  const probe = spawnSync(executable, ["--version"], { env, windowsHide: true, timeout: 1_000, killSignal: "SIGKILL", maxBuffer: 8_192, encoding: "utf8" });
-  const checked = codexReplacementIdentity(folder, env, platform);
-  if (probe.status !== 0 || probe.stdout?.trim() !== `codex-cli ${next.version}` || checked?.target !== next.target || checked.identity !== next.identity) return;
+  if (!next) return;
   return { ...next, executable, verifiedAt: new Date().toISOString() };
 }
 
@@ -71,6 +89,8 @@ export function saveCodexSelection(folder: string, version: string, verified: No
     const selection = codexReplacementIdentity(folder);
     if (selection?.target !== verified.target || selection.identity !== verified.identity) throw new Error("The standalone Codex executable changed during verification");
     writeSecretFileAtomic(file, `${JSON.stringify({ ...selection, executable: join(folder, "codex.exe"), version, verifiedAt: new Date().toISOString() })}\n`);
+    try { unlinkSync(replacementJournal()); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
   finally { lock.release(); }
 }
@@ -104,7 +124,12 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
   const contended = new Error("Codex selection is locked");
   let lock;
   try { lock = acquireLock(selectionLock(), { waitMs: 0, onTimeout: () => contended }); }
-  catch (error) { if (error === contended) return; throw error; }
+  catch (error) {
+    if (error !== contended) throw error;
+    try { if (verifyNewCodexRelease(folder, expected, saved, env, platform)) return { executable: expected, updated: true }; }
+    catch { /* An unreadable record cannot authorize a new selection. */ }
+    return;
+  }
   try {
     const latest = read(file);
     const replacement = inspect(latest);

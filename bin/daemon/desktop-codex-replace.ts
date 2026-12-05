@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
-import { lstatSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, win32 } from "node:path";
+import { win32 } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import { CommandFailure, homeCotalDir, readLocalRecordSource } from "@cotal-ai/workspace";
+import { CommandFailure, writeCodexReplacementJournal } from "@cotal-ai/workspace";
 
 export const codexWindowsInstaller = "https://chatgpt.com/codex/install.ps1";
 export const codexReplaceBlocked = "Cannot replace older standalone install without confirmation:";
@@ -18,23 +18,6 @@ const stopTimeoutMs = 10_000;
 const promptQuietMs = 750;
 
 type Emit = (line: string) => void;
-
-const consentFile = () => join(homeCotalDir(), "codex-replacement.json");
-
-export function hasCodexReplacementConsent(folder: string): boolean {
-  try { return JSON.parse(readLocalRecordSource(consentFile(), 8192, true)?.toString() ?? "null")?.folder === folder.toLowerCase(); }
-  catch { return false; }
-}
-
-export function clearCodexReplacementConsent(): void {
-  rmSync(consentFile(), { force: true });
-}
-
-function saveCodexReplacementConsent(folder: string): void {
-  const file = consentFile();
-  mkSecretDir(dirname(file));
-  writeSecretFileAtomic(file, `${JSON.stringify({ folder: folder.toLowerCase() })}\n`);
-}
 
 /** Approve one matching replacement and decline npm removal only after the new junction exists. */
 export function codexReplacementConsole(dir: string, write: Emit, progress: Emit, replaced: () => boolean) {
@@ -116,7 +99,6 @@ export function requireOlderCodexFolder(dir: string): void {
 
 export async function replaceStandaloneCodex(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string) {
   requireOlderCodexFolder(dir);
-  clearCodexReplacementConsent();
   const result = await runReplacementConsole(powershell, taskkill, command, dir, env, timeoutMs, progress, clean).catch(error => {
     if (error instanceof CommandFailure) throw error;
     throw codexReplacementFailure("Cotal couldn’t start OpenAI’s Codex installer.", clean(String(error)));
@@ -167,9 +149,11 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     }
   };
   let journalFailed = false;
+  const runId = randomUUID();
   const prompts = codexReplacementConsole(dir, input => {
+    if (journalFailed) return;
     if (input === "y\r") {
-      try { saveCodexReplacementConsent(dir); }
+      try { writeCodexReplacementJournal(dir, runId); }
       catch { journalFailed = true; return; }
     }
     proc.write(input);

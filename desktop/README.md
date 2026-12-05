@@ -70,7 +70,7 @@ Before you choose **Install**, each row says where the installer comes from, suc
 
 On Windows, if OpenAI's installer reports an older standalone Codex blocking installation, the Codex row shows its folder and offers **Update Codex**. The update leaves any npm-managed copy installed. Cotal uses the verified updated executable independently of terminal Path order. If unrelated files block the update, open the folder from the row, move the files, then choose **Try again**. If Codex was already replaced, **Try again** verifies and records the new copy without restarting the installer. The row shows verification progress while Windows starts the executable, which can take up to a minute. If the folder is missing, **Check again** shows **Install** when Codex isn't found. **Check again** clears the last install or sign-in result and reads the current status.
 
-Cotal rechecks the executable when OpenAI switches the verified standalone installation to a newer release. A failed check or missing executable returns selection to the normal Windows Path lookup.
+Cotal keeps the selection when OpenAI switches the verified standalone installation to a newer release in the same managed location. If the executable is removed or moves outside that installation, Cotal uses the normal Windows Path lookup.
 
 ## Design
 

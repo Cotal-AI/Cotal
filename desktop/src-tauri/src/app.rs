@@ -154,7 +154,9 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
                 .into(),
         );
     }
-    let env = std::env::vars().filter(|(key, _)| daemon_env_key(key));
+    let env = std::env::vars().filter(|(key, value)| {
+        daemon_env_key(key) && (!key.eq_ignore_ascii_case("CODEX_HOME") || std::path::Path::new(value.trim()).is_absolute())
+    });
     let command = app
         .shell()
         .sidecar(NODE_SIDECAR)
