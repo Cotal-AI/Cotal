@@ -215,6 +215,57 @@ try {
   assert.equal(installed(), '0.164.8');
   assert.equal(requests.filter(item => item.path === '/update.exe').length, 0, 'A visible app does not download automatically');
 
+  if (process.env.COTAL_WIN_UPDATER_PERMISSIONS === 'true') {
+    const config = process.env.XDG_CONFIG_HOME?.trim() ? join(process.env.XDG_CONFIG_HOME.trim(), 'cotal') : join(process.env.APPDATA, 'Cotal');
+    const affected = join(config, 'installs');
+    const profile = resolve(process.env.USERPROFILE);
+    assert.ok(resolve(affected).toLowerCase().startsWith(`${profile.toLowerCase()}\\`), 'Permission fixture must be inside the disposable runner profile');
+    await ui('click', 'restart-update');
+    await until('permission case update verified', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+    const previousSetup = readSetupResult();
+    mkdirSync(affected, { recursive: true });
+    // Preserve the original access rules, including existing inherited entries, on cleanup.
+    const aclFile = join(out, 'original-config-acl.txt');
+    await run('icacls', [affected, '/save', aclFile]);
+    try {
+      await run('icacls', [affected, '/grant', '*S-1-5-32-545:(DC)']);
+      const permissions = await run('icacls', [affected]);
+      record('permission case folder', { affected, permissions });
+      await ui('click', 'restart-update');
+      const setup = await until('permission case setup result', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.completedAt !== previousSetup?.completedAt);
+      await until('permission case app visible', () => ui('describe'), value => value.visible && value.pid !== firstApp.pid);
+      await ui('settings');
+      const dump = await ui('dump');
+      const visible = dump.nodes.filter(item => !item.offscreen);
+      const updateIds = ['settings-update-summary', 'settings-last-check', 'settings-message', 'settings-service-copy', 'settings-download-copy', 'applied-update', 'notice'];
+      const actionIds = ['restart-update', 'applied-update-retry', 'settings-service-fix', 'settings-download', 'move-update'];
+      const text = visible.filter(item => updateIds.includes(item.id)).map(item => item.text).join('\n');
+      const buttons = visible.filter(item => item.type === 'ControlType.Button');
+      const actions = buttons.filter(item => actionIds.includes(item.id));
+      const terminalCommand = /\bcotal\s+(?:update\s+--self|daemon\s+\w+)/i.test(visible.map(item => item.text).join('\n'));
+      const evidence = { affected, setup, installed: installed(), text, buttons, actions, terminalCommand, dump };
+      record('permission case visible window', evidence);
+      writeFileSync(join(out, 'permission-refusal-ui.json'), JSON.stringify(evidence, null, 2));
+      console.log(JSON.stringify({ ...evidence, dump: undefined }));
+      try {
+        await run(ps, ['-NoProfile', '-NonInteractive', '-Command', 'Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $bounds = [Windows.Forms.Screen]::PrimaryScreen.Bounds; $bitmap = New-Object Drawing.Bitmap($bounds.Width, $bounds.Height); $graphics = [Drawing.Graphics]::FromImage($bitmap); try { $graphics.CopyFromScreen($bounds.Location, [Drawing.Point]::Empty, $bounds.Size); $bitmap.Save($env:COTAL_PROOF_SCREENSHOT, [Drawing.Imaging.ImageFormat]::Png) } finally { $graphics.Dispose(); $bitmap.Dispose() }'], { env: { ...env, COTAL_PROOF_SCREENSHOT: join(out, 'permission-refusal.png') } });
+      } catch (error) { record('permission case screenshot unavailable', error.message); }
+      const failures = [];
+      if (evidence.installed !== '0.164.8') failures.push('The update must refuse before replacing the installed app.');
+      if (!text.includes(`Windows permissions on ${affected} let other users delete files Cotal needs to update. After those permissions are corrected, choose Try again in Settings → Updates.`)) failures.push('Settings must name the path and explain how to retry.');
+      if (actions.length !== 1 || actions[0].text !== 'Try again') failures.push('Settings must offer exactly one Try again update action.');
+      if (terminalCommand) failures.push('The window must not show a terminal command as the remedy.');
+      assert.deepEqual(failures, [], JSON.stringify({ text, actions, terminalCommand, setup }));
+    } finally {
+      await run('icacls', [config, '/restore', aclFile]);
+    }
+    const retry = (await ui('dump')).nodes.find(item => !item.offscreen && item.text === 'Try again' && item.type === 'ControlType.Button');
+    assert.ok(retry, 'Retry must remain available after permissions are corrected');
+    await ui('click', retry.id);
+    await until('permission case retry installs target', async () => installed(), version => version === '0.164.9');
+    await until('permission case retry restores service', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.state === 'ready');
+    writeFileSync(join(out, 'result.json'), JSON.stringify({ schema: 1, source: build.source, passed: true, permissionRefusal: true }, null, 2));
+  } else {
   assert.equal((await run(node, [cli, 'update', '--auto', 'off'])).includes('Automatic updates: off'), true);
   await quitApp('N app exited');
   launchApp(['--background']);
@@ -445,6 +496,7 @@ try {
       'target-service-and-manager-ready',
     ],
   }, null, 2));
+  }
 } catch (error) {
   const failure = { message: error.message, stack: error.stack, observation: error.observation, setupResult: readSetupResult() };
   try {
