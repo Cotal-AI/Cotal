@@ -48,7 +48,7 @@ test("launch readiness, connector recovery and polling follow the selected space
       if (cmd === "desktop_presence") return { loginEnabled: false, relocationOffer: false, pinOffer: false, pinMessage: "" };
       if (cmd === "set_connection_state") return;
       if (cmd === "app_update_receipt") return undefined;
-      if (cmd === "prepare_command_line") return false;
+      if (cmd === "prepare_command_line") return null;
       if (cmd === "app_update_check") return { phase: "unconfigured" };
       if (cmd === "open_browser") { browserUrls.push(args.url!); return; }
       assert.equal(cmd, "daemon_request");
@@ -272,7 +272,7 @@ test("status-watch pushes updates without polling and VERSION_MISMATCH recovers 
         if (cmd === "desktop_presence") return { loginEnabled: true, relocationOffer: false, pinOffer: false, pinMessage: "" };
         if (cmd === "set_connection_state" || cmd === "set_update_notice") return;
         if (cmd === "app_update_receipt") return undefined;
-        if (cmd === "prepare_command_line") return false;
+        if (cmd === "prepare_command_line") return null;
         if (cmd === "app_update_check" || cmd === "app_update_apply") return { phase: "unconfigured" };
         assert.equal(cmd, "daemon_request");
         const req = args.request!;
@@ -376,7 +376,7 @@ test("status-watch pushes updates without polling and VERSION_MISMATCH recovers 
         if (cmd === "desktop_presence") return { loginEnabled: true, relocationOffer: false, pinOffer: false, pinMessage: "" };
         if (cmd === "set_connection_state" || cmd === "set_update_notice") return;
         if (cmd === "app_update_receipt") return undefined;
-        if (cmd === "prepare_command_line") return false;
+        if (cmd === "prepare_command_line") return null;
         if (cmd === "app_update_check" || cmd === "app_update_apply") return { phase: "unconfigured" };
         assert.equal(cmd, "daemon_request");
         const req = args.request!;

@@ -1,22 +1,23 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export const COMMAND_LINE_UNAVAILABLE_NOTE = "Cotal couldn’t make the cotal command available in your terminal for this shell.";
+const COMMAND_LINE_UNAVAILABLE_NOTE = (shell: string) => `The cotal terminal command isn't set up for your shell (${shell}). Everything in Cotal works without it.`;
 
-let unavailable = false;
+let unavailableShell: string | null = null;
 let claim: Promise<boolean> | undefined;
 
 export async function prepareCommandLine(): Promise<void> {
-  unavailable = await invoke<boolean>("prepare_command_line").catch(error => {
+  unavailableShell = await invoke<string | null>("prepare_command_line").catch(error => {
     console.warn("Desktop command setup:", error);
-    return false;
+    return null;
   });
 }
 
 export async function renderCommandLineNote(canShow: () => boolean): Promise<void> {
   const note = document.getElementById("command-line-note")!;
-  if (!unavailable || !canShow()) { note.hidden = true; return; }
+  const shell = unavailableShell;
+  if (!shell || !canShow()) { note.hidden = true; return; }
   const first = await (claim ??= invoke<boolean>("take_command_line_note").catch(() => false));
   if (!first || !canShow()) return;
-  note.textContent = COMMAND_LINE_UNAVAILABLE_NOTE;
+  note.textContent = COMMAND_LINE_UNAVAILABLE_NOTE(shell);
   note.hidden = false;
 }

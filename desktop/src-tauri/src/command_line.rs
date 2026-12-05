@@ -137,19 +137,19 @@ pub fn set_on_user_path(present: bool) -> Result<String, String> {
 #[cfg(feature = "desktop")]
 pub(crate) mod desktop_commands {
     #[tauri::command]
-    pub async fn prepare_command_line(app: tauri::AppHandle) -> bool {
+    pub async fn prepare_command_line(app: tauri::AppHandle) -> Option<String> {
         #[cfg(target_os = "macos")]
         return tauri::async_runtime::spawn_blocking(move || {
             match super::macos::ensure_on_shell_path(&app) {
-                Ok(()) => false,
-                Err(reason) => {
+                Ok(()) => None,
+                Err((shell_name, reason)) => {
                     eprintln!("Desktop command setup: {reason}");
-                    true
+                    Some(shell_name)
                 }
             }
-        }).await.unwrap_or(false);
+        }).await.unwrap_or_default();
         #[cfg(not(target_os = "macos"))]
-        { let _ = app; false }
+        { let _ = app; None }
     }
 
     #[tauri::command]
@@ -242,6 +242,13 @@ mod tests {
         let home = Path::new("/Users/ada");
         let config = home.join("zsh config");
         assert_eq!(shell_startup_files("/bin/zsh", home, Some(&config), &|_| false).unwrap(), vec![config.join(".zshrc")]);
+    }
+
+    #[test]
+    fn the_note_uses_the_login_shell_name_without_the_path() {
+        assert_eq!(macos::shell_name("/run/current-system/sw/bin/nu"), "nu");
+        assert_eq!(macos::shell_name("/bin/tcsh"), "tcsh");
+        assert_eq!(macos::shell_name(""), "unknown");
     }
 
     #[test]

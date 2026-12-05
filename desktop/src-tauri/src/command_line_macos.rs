@@ -104,22 +104,33 @@ fn write_owned_file(file: &Path, content: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(all(target_os = "macos", feature = "desktop"))]
-pub(super) fn ensure_on_shell_path(app: &tauri::AppHandle) -> Result<(), String> {
-    use tauri::Manager;
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+pub(super) fn ensure_on_shell_path(app: &tauri::AppHandle) -> Result<(), (String, String)> {
+    let executable = std::env::current_exe().map_err(|error| ("unknown".into(), error.to_string()))?;
     let Some(bundle) = executable.ancestors().find(|p| p.extension().is_some_and(|ext| ext == "app")) else { return Ok(()) };
     if crate::presence::temporary_bundle(bundle) { return Ok(()); }
+    let shell = login_shell().map_err(|error| ("unknown".into(), error))?;
+    configure_shell_path(app, bundle, &shell).map_err(|error| (shell_name(&shell).to_owned(), error))
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "desktop")))]
+pub(super) fn shell_name(shell: &str) -> &str {
+    const UNKNOWN_SHELL_NAME: &str = "unknown";
+    Path::new(shell).file_name().and_then(|name| name.to_str()).unwrap_or(UNKNOWN_SHELL_NAME)
+}
+
+#[cfg(all(target_os = "macos", feature = "desktop"))]
+fn configure_shell_path(app: &tauri::AppHandle, bundle: &Path, shell: &str) -> Result<(), String> {
+    use tauri::Manager;
     let bin = bundle.join("Contents/Resources/bin");
     if !bin.join("cotal").is_file() { return Err("The bundled cotal command is missing".into()); }
     let dir = bin.to_str().ok_or("The bundle path is not valid Unicode")?;
     let record = app.path().app_config_dir().map_err(|error| error.to_string())?.join("command-line.json");
-    let shell = login_shell()?;
     let home = app.path().home_dir().map_err(|error| error.to_string())?;
-    let config_home = shell_config_home(&shell, &home)?;
-    install_once(&record, &shell, config_home.as_deref(), dir, || {
+    let config_home = shell_config_home(shell, &home)?;
+    install_once(&record, shell, config_home.as_deref(), dir, || {
         let xdg_data = std::env::var_os("XDG_DATA_HOME");
-        let files = path_files(&shell, &home, config_home.as_deref(), xdg_data.as_deref().map(Path::new), || probe_nushell(&shell, &home))?;
-        add_to_path(&shell, dir, files)
+        let files = path_files(shell, &home, config_home.as_deref(), xdg_data.as_deref().map(Path::new), || probe_nushell(shell, &home))?;
+        add_to_path(shell, dir, files)
     })
 }
 
