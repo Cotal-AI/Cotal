@@ -1,10 +1,10 @@
 import { resolve } from "node:path";
 import {
-  copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, principalKey, rejectionText,
+  copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, ownedLaunchArtifactDirs, principalKey, rejectionText, SpawnRefused,
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSeat } from "@cotal-ai/workspace";
-import { isCustodialRuntime, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type Runtime } from "./runtime/index.js";
+import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type Runtime } from "./runtime/index.js";
 import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
 import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
@@ -97,6 +97,25 @@ export class SeatCustody {
     }
   }
 
+  /** Clear just the reservation from a wake proved not to have started a process. */
+  async clearRefusedWakeCustody(a: { name: string; id: string; lifecycleUid: string }, reserved: RuntimeReference): Promise<void> {
+    if (!this.deps.staticAuth()) return;
+    const pin = { owner: DEV_OWNER, actor: a.id, lifecycleUid: a.lifecycleUid, alias: a.name };
+    const clear = async (t: LifecycleStateTransport) => {
+      const slot = await readStaticSlot(t, DEV_OWNER, a.name);
+      const ref = slot?.row.runtime;
+      if (!slot || slot.row.lifecycleUid !== a.lifecycleUid || ref?.kind !== reserved.kind || ref.id !== reserved.id) return;
+      if (slot.row.phase !== "active") throw new Error(`the static slot for ${a.name} is ${slot.row.phase}`);
+      await casStaticSlot(t, { ...slot.row, runtime: undefined }, slot.revision);
+    };
+    try {
+      await this.deps.withLifecycleExecutor(pin, clear);
+    } catch {
+      // Re-read with a fresh connection: the CAS could have lost its revision or committed without an acknowledgement.
+      await this.deps.withLifecycleExecutor(pin, clear);
+    }
+  }
+
   /** Mint the custody reference for a seat this manager is about to spawn, BEFORE the processes
    *  exist. Absent for a runtime with no durable custody (there is nothing a successor could reap
    *  by reference), which is the only case that still spawns unreserved. */
@@ -108,12 +127,32 @@ export class SeatCustody {
    *  own id instead would leave every durable record addressing a seat that does not exist, so the
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
   async spawnCustodied(runtime: Runtime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false): Promise<AgentHandle> {
-    const holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
-    const handle = runtime.spawn(name, spec, cwd, reserved);
-    this.deps.watchConnectorHolder(handle, holder);
-    if (reserved === undefined) return handle;
-    const got = handle.reference;
-    if (got?.kind === reserved.kind && got.id === reserved.id) return handle;
+    let holder: Awaited<ReturnType<typeof retainConnectorSeat>>;
+    try {
+      holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
+    } catch (error) {
+      removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));
+      throw new SpawnRefused(rejectionText(error));
+    }
+    let handle: AgentHandle;
+    try {
+      handle = runtime.spawn(name, spec, cwd, reserved);
+    } catch (error) {
+      if (error instanceof SpawnRefused) holder.ended();
+      throw error;
+    }
+    let got: RuntimeReference | undefined;
+    try {
+      this.deps.watchConnectorHolder(handle, holder);
+      if (reserved === undefined) return handle;
+      const reference = handle.reference;
+      got = reference === undefined ? undefined : { kind: reference.kind, id: reference.id };
+      if (got?.kind === reserved.kind && got.id === reserved.id) return handle;
+    } catch (error) {
+      // The runtime has already returned a handle; none of its hooks can prove a refusal now.
+      if (error instanceof SpawnRefused) throw new Error(rejectionText(error), { cause: error });
+      throw error;
+    }
     // A live seat now exists under a reference no durable row names, and the rollback will reap the
     // RESERVED one, which addresses nothing. `handle.stop` cannot close this: it is fire-and-forget
     // over the seat socket and swallows its own errors, so it proves nothing about the process. Reap

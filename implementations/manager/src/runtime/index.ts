@@ -1,10 +1,12 @@
 import {
   discardLaunchArtifacts,
+  ownedLaunchArtifactDirs,
   reclaimWithChild,
   registry,
   SpawnRefused,
   type AgentHandle,
   type AttachSession,
+  type LaunchSpec,
   type Runtime,
   type RuntimeKind,
   type RuntimeProvider,
@@ -205,14 +207,26 @@ function ownLaunchArtifacts(runtime: Runtime): Runtime {
   if (isCustodialRuntime(runtime)) return runtime;
   const spawn = runtime.spawn.bind(runtime);
   runtime.spawn = (name, spec, cwd, reference) => {
+    let launch: LaunchSpec;
+    try {
+      launch = reclaimWithChild(spec);
+    } catch (error) {
+      removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));
+      throw new SpawnRefused(rejectionText(error));
+    }
     let handle: AgentHandle;
     try {
-      handle = spawn(name, reclaimWithChild(spec), cwd, reference);
+      handle = spawn(name, launch, cwd, reference);
     } catch (e) {
       if (e instanceof SpawnRefused) removeOwned(name, spec.artifacts);
       throw e;
     }
-    if (spec.artifacts?.length) discardOnExit(name, handle, spec.artifacts);
+    try {
+      if (spec.artifacts?.length) discardOnExit(name, handle, spec.artifacts);
+    } catch (error) {
+      if (error instanceof SpawnRefused) throw new Error(rejectionText(error), { cause: error });
+      throw error;
+    }
     return handle;
   };
   return runtime;
@@ -224,7 +238,7 @@ const EXIT_POLL_MS = 5_000;
 
 /** Remove artifacts whose child is proved gone or never started. Ownership ends when the removal
  *  succeeds, not when it is tried: a failure keeps a timer retrying it. */
-function removeOwned(name: string, artifacts: readonly string[] | undefined): void {
+export function removeOwned(name: string, artifacts: readonly string[] | undefined): void {
   if (!artifacts?.length) return;
   let retry: ReturnType<typeof setInterval> | undefined;
   const attempt = () => {

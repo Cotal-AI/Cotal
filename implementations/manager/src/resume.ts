@@ -234,6 +234,8 @@ const seatRecordV1 = z.strictObject({
   agent,
 });
 
+export const MAX_PERSISTED_KEEPERS = 64;
+
 const keeperEntry = z.strictObject({
   credentialId: z.string().min(1).max(256),
   holderPrincipal: z.string().min(1).max(256),
@@ -248,7 +250,7 @@ const seatSleep = z.strictObject({
   wakeBy: z.number().optional(),
   keptUntil: z.number().optional(),
   reason: z.string().optional(),
-  keepers: z.array(keeperEntry).max(64).optional(),
+  keepers: z.array(keeperEntry).max(MAX_PERSISTED_KEEPERS).optional(),
 }).refine((sleep) => sleep.reopen || sleep.sessionDigest === undefined, {
   path: ["sessionDigest"], message: "requires reopen to be true",
 }).refine((sleep) => sleep.keptUntil === undefined || (sleep.wakeBy !== undefined && sleep.wakeBy <= sleep.keptUntil), {
