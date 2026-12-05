@@ -89,8 +89,8 @@ export function approvedAlready(fresh: RepairPlanView, approved: RepairPlanView)
   return changes.length > 0 && changes.every(step => given.has(approvalOf(step)));
 }
 
-export function resultScreen(result: RepairResultView): RepairResultScreen {
-  const isRelevant = (step: RepairStepView) => step.step !== "stale-registration" || step.disconnected !== true;
+export function resultScreen(result: RepairResultView, removalSpace?: string): RepairResultScreen {
+  const isRelevant = (step: RepairStepView) => step.step !== "stale-registration" || step.disconnected !== true || (removalSpace !== undefined && step.space === removalSpace);
   const steps = result.steps.filter(isRelevant);
   const failed = steps.find(step => step.failed);
   // A repaired computer was checked again and nothing was left.

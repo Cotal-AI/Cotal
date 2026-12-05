@@ -3581,6 +3581,60 @@ process.stdin.once('data', () => {
             await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A1 desired 200 connects real broker service");
             await waitAccount(s => s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "A2 account desired starts answering Manager");
           } finally { await stopStatusPoll?.(); }
+          if (process.argv.includes("--desktop-refused-removal")) {
+            const cleanupPath = managerCleanupFile(home, ON);
+            const cleanup = JSON.parse(readFileSync(cleanupPath, "utf8"));
+            assert.equal(cleanup.instanceId, (await observed()).managers.find((row: any) => row.space === ON)?.instanceId);
+            const identityDir = join(daemonManagerRoot(ON, home), ".cotal");
+            const identityName = readdirSync(identityDir).find(name => /^remote-manager\..+\.json$/.test(name));
+            assert.ok(identityName, "the Manager saved its remote identity");
+            const identityPath = join(identityDir, identityName);
+            const identity = JSON.parse(readFileSync(identityPath, "utf8"));
+            assert.equal(identity.instanceId, cleanup.instanceId);
+            writeFileSync(identityPath, JSON.stringify({ ...identity, instanceId: mintLifecycleUid() }), { mode: 0o600 });
+            const refusedRemoval = (s: Record<string, any>) => s.account?.spaces?.some((row: any) => row.space === ON && row.desired === false && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")
+              && s.managers?.some((row: any) => row.space === ON && row.state === "refused" && row.hostingIntent === false && row.lastRefusal === "Manager cleanup identity differs from its recorded instance");
+            const requested = await exchangeDesktopRequest({ paths }, { op: "space-intent", space: ON, enabled: false });
+            assert.equal(requested.ok, true, JSON.stringify(requested));
+            assert.equal(accountDesired, false);
+            await waitAccount(refusedRemoval, "Desktop removal leaves the stale cleanup refusal on the account and Manager");
+            const refusalPath = join(dirname(cleanupPath), "manager-refusal.json");
+            const first = statSync(refusalPath).mtimeMs;
+            await waitAccount(s => refusedRemoval(s) && statSync(refusalPath).mtimeMs > first, "Account reconciliation retries the same refused disconnect");
+            console.log("REFUSED_REMOVAL", JSON.stringify({ first, retry: statSync(refusalPath).mtimeMs, account: (await observed()).account?.spaces?.find((row: any) => row.space === ON) }));
+            const repair = await cli("repair");
+            assert.equal(repair.code, 0, repair.err);
+            const staleStep = (step: { step: string; space?: string }) => step.step === "stale-registration" && step.space === ON;
+            assert.ok(repair.doc.result.steps.some(staleStep), JSON.stringify(repair.doc));
+            const bridgeRequest = async (request: Record<string, unknown>) => {
+              const bridge = spawn(cliNode, [cliEntry, "daemon", "desktop"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], timeout: 90_000 });
+              let output = "", diagnostics = "";
+              bridge.stdout.on("data", bytes => { output += String(bytes); });
+              bridge.stderr.on("data", bytes => { diagnostics += String(bytes); });
+              bridge.stdin.end(JSON.stringify(request) + "\n");
+              const code = await new Promise<number | null>((resolve, reject) => { bridge.once("error", reject); bridge.once("close", resolve); });
+              assert.equal(code, 0, diagnostics + output);
+              const desktop = JSON.parse(output.trim().split("\n").at(-1)!);
+              assert.equal(desktop.ok, true, JSON.stringify(desktop));
+              return desktop.result;
+            };
+            const plan = await bridgeRequest({ op: "repair-plan" }) as import("../daemon/repair.js").RepairPlan;
+            console.log("REFUSED_REMOVAL_PLANS", JSON.stringify({ plain: repair.doc.result.steps.filter(staleStep), desktop: plan.steps.filter(staleStep) }));
+            assert.ok(plan.steps.some(staleStep), "Desktop Repair omits the stale registration for the requested removal");
+            const before = await observed();
+            const other = before.managers.filter((row: any) => row.space !== ON).map((row: any) => ({ space: row.space, state: row.state, pid: row.pid, instanceId: row.instanceId }));
+            assert.ok(other.length, "the fixture must have a different hosted space");
+            const scoped = await bridgeRequest({ op: "repair-plan", space: ON }) as import("../daemon/repair.js").RepairPlan;
+            assert.equal(scoped.steps.length, 1);
+            assert.ok(staleStep(scoped.steps[0]!) && scoped.steps[0]!.disconnected === true);
+            const applied = await bridgeRequest({ op: "repair-apply", space: ON, digest: scoped.digest, consent: ["remove-old-registration"] }) as import("../daemon/repair.js").RepairResult;
+            assert.equal(applied.repaired, true, JSON.stringify(applied));
+            assert.equal(applied.steps.length, 1);
+            await waitAccount(s => !s.account?.spaces?.some((row: any) => row.space === ON) && !existsSync(cleanupPath)
+              && other.every((prior: any) => s.managers?.some((row: any) => row.space === prior.space && row.state === prior.state && row.pid === prior.pid && row.instanceId === prior.instanceId)),
+              "Scoped desktop Repair finishes removal and leaves the other Managers unchanged");
+            return;
+          }
           if (process.argv.includes("--token-outage-repro")) {
             for (const status of [429, 503]) {
               const before = (await observed()).managers.find((row: any) => row.space === ON && row.state === "answering");

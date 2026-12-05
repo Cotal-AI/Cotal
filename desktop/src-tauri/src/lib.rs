@@ -140,9 +140,17 @@ pub enum DesktopRequest {
     #[serde(rename = "agent-app-sign-in")]
     AgentAppSignIn { name: String },
     #[serde(rename = "repair-plan")]
-    RepairPlan {},
+    RepairPlan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<String>,
+    },
     #[serde(rename = "repair-apply")]
-    RepairApply { digest: String, consent: Vec<String> },
+    RepairApply {
+        digest: String,
+        consent: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<String>,
+    },
 }
 
 // Omission means no option was sent. An explicit null is not a boolean.
@@ -187,6 +195,9 @@ impl DesktopRequest {
                     return Err("A provider URL cannot contain a query or fragment.".into());
                 }
             }
+            Self::RepairPlan { space: Some(space) } | Self::RepairApply { space: Some(space), .. } => {
+                Self::ConnectCheck { space: space.clone() }.validate()?;
+            }
             Self::SpaceIntent { space, .. }
             | Self::AgentStop { space, .. }
             | Self::AgentTerminal { space, .. }
@@ -225,7 +236,7 @@ impl DesktopRequest {
                 return Err("Invalid Codex replacement consent.".into());
             }
         }
-        if let Self::RepairApply { digest, consent } = self {
+        if let Self::RepairApply { digest, consent, .. } = self {
             if digest.len() != 64
                 || !digest.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
                 || consent.len() > 3
@@ -392,13 +403,15 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-apps"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","path":"/foreign"}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","space":"team"}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","space":"/foreign"}"#).unwrap().validate().is_err());
         let digest = "a".repeat(64);
         for (consent, valid) in [(vec![], true), (vec!["takeover"], true), (vec!["takeover", "start-stopped"], true), (vec!["remove-old-registration"], true), (vec!["uninstall"], false), (vec!["takeover"; 4], false)] {
-            let request = DesktopRequest::RepairApply { digest: digest.clone(), consent: consent.iter().map(|item| item.to_string()).collect() };
+            let request = DesktopRequest::RepairApply { digest: digest.clone(), consent: consent.iter().map(|item| item.to_string()).collect(), space: None };
             assert_eq!(request.validate().is_ok(), valid, "{consent:?}");
         }
-        assert!(DesktopRequest::RepairApply { digest: "A".repeat(64), consent: vec![] }.validate().is_err());
-        assert!(DesktopRequest::RepairApply { digest: "a".repeat(63), consent: vec![] }.validate().is_err());
+        assert!(DesktopRequest::RepairApply { digest: "A".repeat(64), consent: vec![], space: None }.validate().is_err());
+        assert!(DesktopRequest::RepairApply { digest: "a".repeat(63), consent: vec![], space: None }.validate().is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-apps","refresh":true}"#).unwrap().validate().is_ok());
         let replace = serde_json::json!({"op": "agent-app-install", "name": "codex", "replace": true});
         let request: DesktopRequest = serde_json::from_value(replace.clone()).unwrap();
