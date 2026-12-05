@@ -483,7 +483,7 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
           try { await activate(peer); }
           catch (error) { retire(peer); throw error; }
           notifySystemdStartup("Daemon worker activated; restoring machine connections");
-          await resumeServices();
+          await resumeServices((completed, total) => notifySystemdStartup(`Daemon restored ${completed} of ${total} remembered connections`));
           peer.channel.send({ kind: "service-state", version: peer.version, services: services.snapshot?.() ?? [] });
         })();
         void activateTask.catch(error => {

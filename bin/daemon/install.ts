@@ -620,7 +620,7 @@ export function prepareLinuxAccountResume(recorded: ReturnType<typeof recordedUn
 }
 
 /** Start only an enabled, same-installation POSIX unit or LaunchAgent during update, never overriding an operator disable. */
-export async function startEnabledInstalled(paths: DaemonPaths, daemonHome: string | undefined): Promise<{ started: boolean; unit: string; state: string }> {
+export async function startEnabledInstalled(paths: DaemonPaths, daemonHome: string | undefined, onStartupProgress?: () => void): Promise<{ started: boolean; unit: string; state: string }> {
   const lock = await claimSuspendableServiceRepairLock(join(paths.state, "service-repair.lock"));
   try {
   assertDesktopSetupComplete();
@@ -641,6 +641,7 @@ export async function startEnabledInstalled(paths: DaemonPaths, daemonHome: stri
   await startSystemdDaemonUnit(paths, daemonHome, plan.unit, {
     refusalStyle: "unit-control",
     suspendServiceLock: lock.suspend,
+    onStartupProgress,
   });
   return { started: true, unit: plan.unit, state: "enabled" };
   } finally { lock.release(); }

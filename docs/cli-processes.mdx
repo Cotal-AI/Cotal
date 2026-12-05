@@ -729,6 +729,8 @@ with mode 0700 and set `XDG_RUNTIME_DIR` to its path.
 Daemon installation reads its unit directory from the systemd user manager.
 During Linux daemon startup, systemd status shows the latest worker startup checkpoint. A verified
 checkpoint extends the native start timeout while the daemon waits for the worker to initialize.
+The start command also waits while the same startup invocation progresses. It reports a native
+failure immediately and names the last checkpoint when startup progress stops.
 An owned group-writable unit directory can be used when an ancestor owned by you or root denies
 search permission to group and other accounts, such as an owned `.config` directory with mode 0700.
 Shell-quoted home and config paths, including spaces, are decoded without running a shell.
