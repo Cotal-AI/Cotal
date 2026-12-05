@@ -1,5 +1,23 @@
 # @cotal-ai/auth
 
+## 0.196.0
+
+### Patch Changes
+
+- 182dd48: The daemon keeps answering status requests while a space catalog refresh waits for another process to release the catalog lock.
+- Updated dependencies [e416666]
+- Updated dependencies [2f42199]
+- Updated dependencies [d094b0c]
+- Updated dependencies [5b11c07]
+- Updated dependencies [241fb0c]
+- Updated dependencies [b93a11e]
+- Updated dependencies [025ae27]
+- Updated dependencies [16079b6]
+- Updated dependencies [b16c75e]
+  - @cotal-ai/core@0.196.0
+  - @cotal-ai/workspace@0.196.0
+  - @cotal-ai/lang@0.196.0
+
 ## 0.195.0
 
 ### Patch Changes
