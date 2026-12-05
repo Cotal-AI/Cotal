@@ -11,6 +11,8 @@ assert.equal(process.platform, "linux");
 assert.ok(process.argv.includes("--real-systemd"), "pass --real-systemd in a disposable account with a systemd user manager");
 const home = mkdtempSync(join(tmpdir(), "autoupd-linux-timeout-"));
 process.env.COTAL_HOME = home;
+process.env.COTAL_SKIP_CONNECTOR_SEED = "1";
+process.env.COTAL_NO_UPDATE_CHECK = "1";
 const journal = join(home, "update-recovery.json"), attempt = join(home, "update-attempt.json");
 const marker = join(home, "descendants.json"), fixture = join(home, "updater.cjs");
 const capture = (pid: number) => readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)!.split(" ")[19];
