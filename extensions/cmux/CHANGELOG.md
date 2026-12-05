@@ -1,5 +1,9 @@
 # @cotal-ai/cmux
 
+## 0.197.2
+
+No changes in this release.
+
 ## 0.197.1
 
 No changes in this release.

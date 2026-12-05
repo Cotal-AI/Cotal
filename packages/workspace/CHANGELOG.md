@@ -1,5 +1,14 @@
 # @cotal-ai/workspace
 
+## 0.197.2
+
+### Patch Changes
+
+- 1ec212a: Recover Linux global npm downgrades by verifying connectors for the installed release in a separate set before switching the selection. Keep the newer connector copy while its processes hold it.
+- bf7bff1: A refused and rolled-back Windows update no longer leaves a temporary package folder in the npm prefix. The update's npm worker mapped the installed `creation.node` while npm replaced the package, so Windows refused to delete npm's retired copy. The worker now maps a private copy instead, made in the update's own scratch folder after the installed file matches the build receipt beside it, and the update stops with a plain message if that check or the private folder fails. An update from an earlier release still runs its old worker for its first npm step.
+- @cotal-ai/core@0.197.2
+  - @cotal-ai/owner-session@0.197.2
+
 ## 0.197.1
 
 ### Patch Changes
