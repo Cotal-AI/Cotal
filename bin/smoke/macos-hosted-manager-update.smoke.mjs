@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -18,15 +18,20 @@ const [packages, output, mode = 'baseline', offlineOperation] = process.argv.sli
 assert(packages && output);
 assert.equal(process.platform, 'darwin');
 assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
-assert(['baseline', 'retained', '0.192.0', '0.193.1', '0.195.0'].includes(mode));
+assert(['baseline', 'retained', '0.192.0', '0.193.1', '0.195.0', 'slow-sign-in'].includes(mode));
 assert(!offlineOperation || mode === 'retained' && ['stop', 'remove', 'sign-out'].includes(offlineOperation));
+const slowSignIn = mode === 'slow-sign-in';
+const signInDelaySeconds = Number(process.env.SIGN_IN_DELAY_SECONDS || 0);
+assert(Number.isInteger(signInDelaySeconds) && signInDelaySeconds >= 0 && signInDelaySeconds <= 600, 'SIGN_IN_DELAY_SECONDS must be whole seconds from 0 to 600');
+const versionUnderTest = process.env.VERSION_UNDER_TEST;
+assert(!slowSignIn || /^\d+\.\d+\.\d+$/.test(versionUnderTest ?? ''), 'slow-sign-in needs VERSION_UNDER_TEST, a published x.y.z');
 const published = /^\d/.test(mode);
 const retained = mode === 'retained' || mode === '0.195.0';
 const home = homedir();
 const cotalHome = join(home, '.cotal');
 assert(!existsSync(cotalHome), 'requires a clean disposable runner account');
-const A = published ? mode : '0.151.2';
-const B = mode === '0.195.0' ? '0.196.1' : published ? '0.193.2' : '0.151.3';
+const A = slowSignIn ? versionUnderTest : published ? mode : '0.151.2';
+const B = slowSignIn ? versionUnderTest : mode === '0.195.0' ? '0.196.1' : published ? '0.193.2' : '0.151.3';
 const root = mkdtempSync(join(realpathSync(process.env.RUNNER_TEMP), 'hosted-update-'));
 const prefix = join(root, 'prefix');
 const pkg = join(prefix, 'lib/node_modules/cotal-ai');
@@ -393,124 +398,214 @@ async function rejectStalePid(space, snapshot, other) {
   return waitForReplacement(snapshot.service, space, snapshot.service.version);
 }
 
-const npm = await registry();
-const restoreRegistry = configureCandidateRegistry(home, npm.url);
-env.npm_config_registry = npm.url;
+const SERVICE_LABEL = 'ai.cotal.daemon';
+const OBSERVE_AFTER_READY_MS = 45_000;
+
+function serviceKey() {
+  const job = darwinLaunchdJob(SERVICE_LABEL);
+  const pid = job.state === 'loaded' ? job.job.pid : undefined;
+  const start = pid ? processStartTime(pid) : undefined;
+  return start ? `${pid}@${start}` : undefined;
+}
+
+async function launchdRuns() {
+  const printed = await exec('/bin/launchctl', ['print', `gui/${process.getuid()}/${SERVICE_LABEL}`]).then(({ stdout }) => stdout, () => '');
+  const match = /^\s*runs = (\d+)\s*$/m.exec(printed);
+  return match ? Number(match[1]) : undefined;
+}
+
+function startSetup(space, lines) {
+  const startedAt = Date.now();
+  const args = [entry, 'daemon', 'setup', '--space', space, '--json'];
+  console.log('RUN', process.execPath, JSON.stringify(args.slice(1)));
+  const child = spawn(process.execPath, args, { cwd: project, env, timeout: 420_000 });
+  let stdout = '', partial = '';
+  const keep = text => {
+    lines.push({ atMs: Date.now() - startedAt, text: redactDiagnostic(text) });
+    console.log('SETUP LINE', `+${Date.now() - startedAt}ms`, redactDiagnostic(text));
+  };
+  child.stdout.on('data', chunk => { stdout += chunk; });
+  child.stderr.on('data', chunk => {
+    const rows = (partial + chunk).split('\n');
+    partial = rows.pop();
+    rows.filter(Boolean).forEach(keep);
+  });
+  const exited = new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', code => { if (partial) keep(partial); resolve({ code, stdout }); });
+  });
+  return { startedAt, exited };
+}
+
+function judgeSlowSignIn(record, ready, final, space) {
+  const manager = final?.managers.find(row => row.space === space);
+  const keys = record.identities.map(row => row.key);
+  const restarted = record.launchdRuns !== undefined && record.launchdRuns !== 1;
+  const half = signInDelaySeconds * 500;
+  const seen = record.lines.filter(row => record.timeToReadyMs - row.atMs >= half);
+  record.progress = { seen: seen.length > 0, line: seen.at(-1)?.text, atMs: seen.at(-1)?.atMs, lineCount: record.lines.length };
+  return {
+    noRestart: { pass: keys.length === 1 && !restarted && String(final?.pid) === keys[0].split('@')[0], startCount: keys.length, launchdRuns: record.launchdRuns ?? 'unparsed', identities: keys },
+    ready: { pass: ready?.state === 'answering' && manager?.state === 'answering' && manager.instanceId === ready.instanceId && final.version === versionUnderTest && record.timeToReadyMs >= signInDelaySeconds * 1000,
+      setupCode: record.setupExit.code, timeToReadyMs: record.timeToReadyMs, managerState: manager?.state, version: final?.version },
+    progressLine: { pass: record.progress.seen, ...record.progress },
+  };
+}
+
+async function slowSignInCase(space) {
+  writeFileSync(join(cotalHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: true }), { mode: 0o600 });
+  const lines = [], identities = new Map();
+  const record = { signInDelaySeconds, version: versionUnderTest, lines, identities: [] };
+  report.slowSignIn = record;
+  const sample = at => {
+    const key = serviceKey();
+    if (key && !identities.has(key)) identities.set(key, at);
+    record.identities = [...identities].map(([key, firstSeenMs]) => ({ key, firstSeenMs }));
+  };
+  ownsInstall = true;
+  const setup = startSetup(space, lines);
+  let exit;
+  setup.exited.then(row => { exit = row; }, error => { exit = { code: String(error), stdout: '' }; });
+  while (!exit) { sample(Date.now() - setup.startedAt); await delay(500); }
+  record.timeToReadyMs = Date.now() - setup.startedAt;
+  record.setupExit = { code: exit.code, stdout: redactDiagnostic(exit.stdout) };
+  const ready = exit.code === 0 ? JSON.parse(exit.stdout).result.manager : undefined;
+  console.log('SLOW SIGN-IN SETUP ENDED', JSON.stringify({ code: exit.code, timeToReadyMs: record.timeToReadyMs, delay: signInDelaySeconds }));
+  for (const end = Date.now() + OBSERVE_AFTER_READY_MS; Date.now() < end; await delay(500)) sample(Date.now() - setup.startedAt);
+  const final = await status().catch(() => undefined);
+  record.launchdRuns = await launchdRuns();
+  record.verdicts = judgeSlowSignIn(record, ready, final, space);
+  console.log('SLOW SIGN-IN VERDICTS', JSON.stringify(record.verdicts));
+  const failed = Object.entries(record.verdicts).filter(([, row]) => !row.pass).map(([name]) => name);
+  report.verdict = failed.length ? `slow sign-in failed: ${failed.join(', ')}` : `service started once and the Manager was ready in ${record.timeToReadyMs}ms with a ${signInDelaySeconds}s slow sign-in`;
+  assert.equal(failed.length, 0, report.verdict);
+  console.log('GREEN', report.verdict);
+}
+
+const npm = slowSignIn ? undefined : await registry();
+const restoreRegistry = npm ? configureCandidateRegistry(home, npm.url) : () => {};
+if (npm) env.npm_config_registry = npm.url;
 let closeParticipant, reader, peer, watchLease, closeLeaseWatch, space, instance, ownsInstall;
 try {
   assert.equal(darwinLaunchdJob('ai.cotal.daemon').state, 'absent');
   await qualifyLaunchd();
-  const source = published ? `cotal-ai@${A}` : join(packages, `cotal-ai-${A}.tgz`);
+  const fromRegistry = published || slowSignIn;
+  const source = fromRegistry ? `cotal-ai@${A}` : join(packages, `cotal-ai-${A}.tgz`);
   ok(await run('npm', ['install', '-g', '--ignore-scripts', '--no-audit', '--no-fund', source,
-    ...(published ? ['--registry=https://registry.npmjs.org/'] : [])]));
+    ...(fromRegistry ? ['--registry=https://registry.npmjs.org/'] : [])]));
   assert.equal(result(await cli('telemetry', 'off', '--json')).source, 'file');
   ok(await cli('ext', 'seed'));
-  closeParticipant = await prepareUpdateParticipant({ env, project, cotalHome, report, observeHostedManager: (leaseReader, messagingPeer, watch) => {
-    reader = leaseReader;
-    peer = messagingPeer;
-    watchLease = watch;
-  } });
+  closeParticipant = await prepareUpdateParticipant({ env, project, cotalHome, report, signInDelaySeconds,
+    ...(slowSignIn ? {} : { observeHostedManager: (leaseReader, messagingPeer, watch) => {
+      reader = leaseReader;
+      peer = messagingPeer;
+      watchLease = watch;
+    } }) });
   space = report.participant.space;
   writeConnector();
   ok(await cli('ext', 'add', fixture));
-  writeFileSync(join(cotalHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: true }), { mode: 0o600 });
-  const plan = result(await cli('daemon', 'install', '--dry-run', '--json'));
-  assert.equal(plan.state, 'would-install');
-  assert.equal(plan.unit, 'ai.cotal.daemon');
-  ownsInstall = true;
-  const setup = result(await cli('daemon', 'setup', '--space', space, '--json'));
-  assert.equal(setup.manager.state, 'answering');
-  instance = setup.manager.instanceId;
-  ok(await cli('spawn', '--agent', 'hosted-proof', '--on', instance, '--name', 'hosted_update_worker', '--detach', '--no-events', '--space', space));
-  await until(() => existsSync(join(root, 'seat-ready.json')), Boolean);
-  report.before = await capture(space, instance, reader);
-  const leaseEvents = report.leaseEvents = [];
-  closeLeaseWatch = await watchLease(instance, row => leaseEvents.push({ ...row, observedAt: Date.now() }));
-  await until(() => leaseEvents.at(-1), row => row?.lease?.holder === report.before.lease.holder, 10_000);
-  console.log('OCCUPIED BEFORE', JSON.stringify(report.before));
+  if (slowSignIn) {
+    await slowSignInCase(space);
+  } else {
+    writeFileSync(join(cotalHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: true }), { mode: 0o600 });
+    const plan = result(await cli('daemon', 'install', '--dry-run', '--json'));
+    assert.equal(plan.state, 'would-install');
+    assert.equal(plan.unit, 'ai.cotal.daemon');
+    ownsInstall = true;
+    const setup = result(await cli('daemon', 'setup', '--space', space, '--json'));
+    assert.equal(setup.manager.state, 'answering');
+    instance = setup.manager.instanceId;
+    ok(await cli('spawn', '--agent', 'hosted-proof', '--on', instance, '--name', 'hosted_update_worker', '--detach', '--no-events', '--space', space));
+    await until(() => existsSync(join(root, 'seat-ready.json')), Boolean);
+    report.before = await capture(space, instance, reader);
+    const leaseEvents = report.leaseEvents = [];
+    closeLeaseWatch = await watchLease(instance, row => leaseEvents.push({ ...row, observedAt: Date.now() }));
+    await until(() => leaseEvents.at(-1), row => row?.lease?.holder === report.before.lease.holder, 10_000);
+    console.log('OCCUPIED BEFORE', JSON.stringify(report.before));
 
-  const attempt = join(cotalHome, 'update-attempt.json');
-  const startScheduler = async () => {
-    writeFileSync(attempt, JSON.stringify({ version: B, next: Date.now() + 3_600_000, result: 'fixture held', failures: 0 }), { mode: 0o600 });
-    writeFileSync(join(cotalHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: true, notify: true }), { mode: 0o600 });
-    await until(status, row => row.update?.automatic === true && !/verifying native service ownership/.test(row.update.lastResult));
-    const now = Date.now();
-    writeFileSync(join(cotalHome, 'update-check.json'), JSON.stringify({ v: 1, latest: B, checkedAt: now, attemptedAt: now, firstSeenAt: now - 3_601_000 }), { mode: 0o600 });
-    writeFileSync(attempt, JSON.stringify({ version: B, next: 0, result: 'fixture due', failures: 0 }), { mode: 0o600 });
-    report.scheduler = await until(() => json(attempt), row => row.result !== 'fixture due');
-    console.log('OCCUPIED SCHEDULER', JSON.stringify(report.scheduler));
-  };
-  if (retained) {
-    await observeUpdate(reader, peer, report.before, async () => {
-      await startScheduler();
-      assert.equal(report.scheduler.result, `updating to ${B}`);
-      return waitForReplacement(report.before.service, space, B);
-    });
-    report.after = await capture(space, instance, reader);
-    console.log('OCCUPIED AFTER', JSON.stringify(report.after));
-    assert.notEqual(report.after.service.start, report.before.service.start);
-    assertContinued(report.before, report.after);
-    if (mode === '0.195.0') {
-      console.log('PASS original seat kept working through update');
-      console.log('PASS automatic update replaced daemon and retained Manager and seat', JSON.stringify({ before: report.before, after: report.after }));
-      await until(() => leaseEvents.at(-1), row => row?.revision > report.before.lease.revision, 45_000);
-      assert(leaseEvents.every(row => row.operation === 'PUT' && row.lease.holder === report.before.lease.holder));
-      await closeLeaseWatch();
-      closeLeaseWatch = undefined;
-      await proveCandidateSeat(space, instance, report.before);
-      report.verdict = 'occupied automatic update preserved existing seat and new seat runs candidate';
-      console.log('GREEN', report.verdict);
-    } else {
-      await observeUpdate(reader, peer, report.after, async () => {
-        assert.equal(processStartTime(report.after.service.pid), report.after.service.start);
-        process.kill(report.after.service.pid, 'SIGKILL');
-        return waitForReplacement(report.after.service, space, B);
+    const attempt = join(cotalHome, 'update-attempt.json');
+    const startScheduler = async () => {
+      writeFileSync(attempt, JSON.stringify({ version: B, next: Date.now() + 3_600_000, result: 'fixture held', failures: 0 }), { mode: 0o600 });
+      writeFileSync(join(cotalHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: true, notify: true }), { mode: 0o600 });
+      await until(status, row => row.update?.automatic === true && !/verifying native service ownership/.test(row.update.lastResult));
+      const now = Date.now();
+      writeFileSync(join(cotalHome, 'update-check.json'), JSON.stringify({ v: 1, latest: B, checkedAt: now, attemptedAt: now, firstSeenAt: now - 3_601_000 }), { mode: 0o600 });
+      writeFileSync(attempt, JSON.stringify({ version: B, next: 0, result: 'fixture due', failures: 0 }), { mode: 0o600 });
+      report.scheduler = await until(() => json(attempt), row => row.result !== 'fixture due');
+      console.log('OCCUPIED SCHEDULER', JSON.stringify(report.scheduler));
+    };
+    if (retained) {
+      await observeUpdate(reader, peer, report.before, async () => {
+        await startScheduler();
+        assert.equal(report.scheduler.result, `updating to ${B}`);
+        return waitForReplacement(report.before.service, space, B);
       });
-      report.recovered = await capture(space, instance, reader);
-      console.log('KEEPALIVE ADOPTED', JSON.stringify(report.recovered));
-      assert.notEqual(report.recovered.service.start, report.after.service.start);
-      assertContinued(report.after, report.recovered);
-      await until(() => leaseEvents.at(-1), row => row?.revision > report.before.lease.revision, 45_000);
+      report.after = await capture(space, instance, reader);
+      console.log('OCCUPIED AFTER', JSON.stringify(report.after));
+      assert.notEqual(report.after.service.start, report.before.service.start);
+      assertContinued(report.before, report.after);
+      if (mode === '0.195.0') {
+        console.log('PASS original seat kept working through update');
+        console.log('PASS automatic update replaced daemon and retained Manager and seat', JSON.stringify({ before: report.before, after: report.after }));
+        await until(() => leaseEvents.at(-1), row => row?.revision > report.before.lease.revision, 45_000);
+        assert(leaseEvents.every(row => row.operation === 'PUT' && row.lease.holder === report.before.lease.holder));
+        await closeLeaseWatch();
+        closeLeaseWatch = undefined;
+        await proveCandidateSeat(space, instance, report.before);
+        report.verdict = 'occupied automatic update preserved existing seat and new seat runs candidate';
+        console.log('GREEN', report.verdict);
+      } else {
+        await observeUpdate(reader, peer, report.after, async () => {
+          assert.equal(processStartTime(report.after.service.pid), report.after.service.start);
+          process.kill(report.after.service.pid, 'SIGKILL');
+          return waitForReplacement(report.after.service, space, B);
+        });
+        report.recovered = await capture(space, instance, reader);
+        console.log('KEEPALIVE ADOPTED', JSON.stringify(report.recovered));
+        assert.notEqual(report.recovered.service.start, report.after.service.start);
+        assertContinued(report.after, report.recovered);
+        await until(() => leaseEvents.at(-1), row => row?.revision > report.before.lease.revision, 45_000);
+        assert(leaseEvents.every(row => row.operation === 'PUT' && row.lease.holder === report.before.lease.holder));
+        await closeLeaseWatch();
+        closeLeaseWatch = undefined;
+        if (offlineOperation) {
+          await qualifyLaunchd(async (_label, other) => {
+            await rejectStalePid(space, report.recovered, other);
+            const adopted = await capture(space, instance, reader);
+            assertContinued(report.recovered, adopted);
+            await offlineStop(offlineOperation, adopted, report.participant.idp);
+          });
+          instance = undefined;
+        }
+        report.verdict = 'occupied automatic update and KeepAlive restart preserved Manager, seat and mesh lease';
+        console.log('GREEN', report.verdict);
+      }
+    } else {
+      await observeUpdate(reader, peer, report.before, startScheduler);
+      assert.match(report.scheduler.result, /waiting for idle Managers: running agents remain/);
+      writeFileSync(join(cotalHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: true }));
+
+      report.update = await observeUpdate(reader, peer, report.before, () => cli('update', '--self'));
+      console.log('OCCUPIED MANUAL UPDATE', JSON.stringify(report.update));
+      assert.match(report.update.stdout + report.update.stderr, /activation deferred|SEATS_ACTIVE|running agents|waiting for \d+ seat/i);
+      report.after = await capture(space, instance, reader);
+      console.log('OCCUPIED AFTER', JSON.stringify(report.after));
+      assert.deepEqual(report.after.service, report.before.service);
+      assertContinued(report.before, report.after);
       assert(leaseEvents.every(row => row.operation === 'PUT' && row.lease.holder === report.before.lease.holder));
       await closeLeaseWatch();
       closeLeaseWatch = undefined;
-      if (offlineOperation) {
-        await qualifyLaunchd(async (_label, other) => {
-          await rejectStalePid(space, report.recovered, other);
-          const adopted = await capture(space, instance, reader);
-          assertContinued(report.recovered, adopted);
-          await offlineStop(offlineOperation, adopted, report.participant.idp);
-        });
+      report.verdict = 'occupied update deferred; same LaunchAgent service, Manager, seat and Manager lease holder';
+      console.log('RED', report.verdict);
+      if (published) {
+        assert.equal(ok(await cli('--version')).split(/\r?\n/, 1)[0], `cotal-ai ${B}`, 'update must publish B before work is allowed to finish');
+        writeFileSync(join(root, 'task-completed'), 'fixture task completed');
+        await until(() => processStartTime(report.before.seat.pid), value => value !== report.before.seat.start);
+        const activated = await waitForReplacement(report.before.service, space, B);
+        report.afterNaturalDrain = { ...identity(activated.pid), version: activated.version };
+        console.log('LEGACY ACTIVATED AFTER TASK COMPLETED', JSON.stringify(report.afterNaturalDrain));
         instance = undefined;
       }
-      report.verdict = 'occupied automatic update and KeepAlive restart preserved Manager, seat and mesh lease';
-      console.log('GREEN', report.verdict);
-    }
-  } else {
-    await observeUpdate(reader, peer, report.before, startScheduler);
-    assert.match(report.scheduler.result, /waiting for idle Managers: running agents remain/);
-    writeFileSync(join(cotalHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: true }));
-
-    report.update = await observeUpdate(reader, peer, report.before, () => cli('update', '--self'));
-    console.log('OCCUPIED MANUAL UPDATE', JSON.stringify(report.update));
-    assert.match(report.update.stdout + report.update.stderr, /activation deferred|SEATS_ACTIVE|running agents|waiting for \d+ seat/i);
-    report.after = await capture(space, instance, reader);
-    console.log('OCCUPIED AFTER', JSON.stringify(report.after));
-    assert.deepEqual(report.after.service, report.before.service);
-    assertContinued(report.before, report.after);
-    assert(leaseEvents.every(row => row.operation === 'PUT' && row.lease.holder === report.before.lease.holder));
-    await closeLeaseWatch();
-    closeLeaseWatch = undefined;
-    report.verdict = 'occupied update deferred; same LaunchAgent service, Manager, seat and Manager lease holder';
-    console.log('RED', report.verdict);
-    if (published) {
-      assert.equal(ok(await cli('--version')).split(/\r?\n/, 1)[0], `cotal-ai ${B}`, 'update must publish B before work is allowed to finish');
-      writeFileSync(join(root, 'task-completed'), 'fixture task completed');
-      await until(() => processStartTime(report.before.seat.pid), value => value !== report.before.seat.start);
-      const activated = await waitForReplacement(report.before.service, space, B);
-      report.afterNaturalDrain = { ...identity(activated.pid), version: activated.version };
-      console.log('LEGACY ACTIVATED AFTER TASK COMPLETED', JSON.stringify(report.afterNaturalDrain));
-      instance = undefined;
     }
   }
 } catch (error) {
@@ -536,7 +631,7 @@ try {
     try { await closeLeaseWatch?.(); }
     finally {
       try { await closeParticipant?.(); }
-      finally { restoreRegistry(); await npm.close(); }
+      finally { restoreRegistry(); await npm?.close(); }
     }
   }
 }
