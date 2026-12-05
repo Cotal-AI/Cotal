@@ -813,14 +813,18 @@ async function prepareWakeFaultSleeper(manager: Manager, peer: CotalEndpoint, wo
   return (slept.data as { sessionId: string }).sessionId;
 }
 
-async function checkWakeRelaunchFault(manager: Manager, name: string, inject: (spec: LaunchSpec) => LaunchSpec) {
+async function checkWakeRelaunchFault(
+  manager: Manager, name: string, inject: (spec: LaunchSpec) => LaunchSpec, injectRetry?: (spec: LaunchSpec) => LaunchSpec,
+) {
   const runtime = manager["runtimeFor"]("pty");
   const spawn = runtime.spawn;
   let attempts = 0;
   let children = 0;
   runtime.spawn = function (alias, spec, cwd, ref) {
-    const handle = spawn.call(this, alias, alias === name && ++attempts === 1 ? inject(spec) : spec, cwd, ref);
-    if (alias === name) children++;
+    if (alias !== name) return spawn.call(this, alias, spec, cwd, ref);
+    const launch = ++attempts === 1 ? inject(spec) : injectRetry?.(spec) ?? spec;
+    const handle = spawn.call(this, alias, launch, cwd, ref);
+    children++;
     return handle;
   };
   try {
@@ -843,6 +847,39 @@ async function checkRefusedWakeDoesNotRetry(manager: Manager, peer: CotalEndpoin
   check("Cell 29a: a proved pre-start refusal does not retry fresh when the saved session disappears",
     !result.reply.ok && result.attempts === 1 && result.children === 0 && result.state === "asleep", result);
   await manager["opStop"]({ name }, "operator", true);
+}
+
+async function checkRefusedFreshWakeRetry(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, home: string): Promise<void> {
+  const name = "wake-fresh-retry";
+  const sessionId = await prepareWakeFaultSleeper(manager, peer, workspace, name, true);
+  try {
+    const sessionFile = findPiSessionFile(home, sessionId);
+    assert.ok(sessionFile);
+    let firstSession: string | undefined;
+    let retrySession: string | undefined;
+    const result = await checkWakeRelaunchFault(manager, name, (spec) => {
+      firstSession = spec.env?.COTAL_PI_EXPECTED_SESSION;
+      return {
+        ...spec, command: process.execPath, confirm: undefined,
+        args: ["-e", "require('node:fs').unlinkSync(process.argv[1]); process.exit(17)", sessionFile],
+      };
+    }, (spec) => {
+      retrySession = spec.env?.COTAL_PI_EXPECTED_SESSION;
+      return { ...spec, confirm: " \t" };
+    });
+    const { reply, attempts, children } = result;
+    const recordedState = readSeatRecord(workspace, space, name)?.state;
+    const sessionGone = findPiSessionFile(home, sessionId) === undefined;
+    check("Cell 29e: a refused fresh retry preserves the proved-exit reply and leaves the seat asleep",
+      !reply.ok && reply.code === "OPERATION_FAILED" && reply.outcome === undefined &&
+      reply.error?.includes("it was stopped and stays asleep") && !reply.error.includes("refused wake reservation") &&
+      firstSession === sessionId && sessionGone && retrySession !== undefined && retrySession !== sessionId &&
+      attempts === 2 && children === 1 && result.state === "asleep" && recordedState === "asleep",
+      { ...result, recordedState, sessionId, firstSession, retrySession, sessionGone });
+  } finally {
+    const stopped = await manager["opStop"]({ name }, "operator", true);
+    assert.ok(stopped.ok, JSON.stringify(stopped));
+  }
 }
 
 async function checkWakeSessionScanFault(manager: Manager, home: string): Promise<void> {
@@ -1788,6 +1825,7 @@ try {
 
     // --- Cell 5 & Cell 20: Sleep, stop Manager (and expire static seat credential for expired-cred-seat), restart Manager, wake both ---
     await checkRefusedWakeDoesNotRetry(mgr, peerA, staticWs, sandboxHome);
+    await checkRefusedFreshWakeRetry(mgr, peerA, staticWs, staticSpace, sandboxHome);
     await checkWakeAsleepRecordFault(mgr, peerA, staticWs, staticSpace);
     const scanSession = await prepareWakeFaultSleeper(mgr, peerA, staticWs, "wake-session-scan", true);
     assert.ok(findPiSessionFile(sandboxHome, scanSession));
@@ -2307,9 +2345,9 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
   { shutdownsChecked, expected: EXPECTED_SHUTDOWNS, errors: shutdownErrors.map(String) });
 
 // 55 baseline + 9 refusals/ambiguity (22) + 12 launch refusals (23–26) + 7 clear-failure checks (27)
-// + 2 handle faults (28) + 4 wake faults (29) + 4 mixed artifact checks (30–31)
+// + 2 handle faults (28) + 5 wake faults (29) + 4 mixed artifact checks (30–31)
 // + 8 refusal diagnostics and preparation checks (32–37) + 1 shutdown.
-const EXPECTED_CHECKS = 102;
+const EXPECTED_CHECKS = 103;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
