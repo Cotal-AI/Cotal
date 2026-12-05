@@ -1,7 +1,8 @@
 /**
  * A loopback stand-in for the Browser Use v4 API: the calls the endpoint makes, with the state they
  * change, and a record of every request so a check can count what reached "Browser Use". A run
- * completes on its second status read. Any request without one of the expected keys is answered 401.
+ * completes on its second status read. Any request without one of the expected keys is answered 401,
+ * with the key it carried echoed in the answer's text.
  */
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -80,7 +81,7 @@ async function answer(fake: Omit<FakeBrowserUse, "local" | "close">, keys: strin
   fake.calls.push(`${req.method} ${path}`);
   const send = (status: number, body?: unknown) => { res.writeHead(status, { "content-type": "application/json" }).end(body === undefined ? undefined : JSON.stringify(body)); };
   const key = req.headers["x-browser-use-api-key"];
-  if (typeof key !== "string" || !keys.includes(key)) { fake.badKey++; return send(401, { detail: "invalid api key" }); }
+  if (typeof key !== "string" || !keys.includes(key)) { fake.badKey++; return send(401, { detail: `invalid api key ${String(key)} (request req-7f3a)` }); }
   let raw = "";
   for await (const part of req) raw += part;
   const body = raw ? JSON.parse(raw) as Record<string, unknown> : {};

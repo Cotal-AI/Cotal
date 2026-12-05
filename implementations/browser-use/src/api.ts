@@ -2,7 +2,8 @@
  * The Browser Use Cloud v4 HTTP boundary. Every response is parsed into the shapes below before the
  * session registry sees it. The project key is sent only in the `X-Browser-Use-API-Key` header to the
  * pinned origin, redirects are refused so it never follows one, and no error, log line or reply
- * carries it.
+ * carries it. Browser Use's own text in an error answer can quote the key, so it goes only to the
+ * host's log with the key replaced; the error carries the status, method and path.
  */
 import { CommandFailure, protectedCredentialReference, readLocalRecordSource } from "@cotal-ai/workspace";
 
@@ -89,19 +90,23 @@ function runSummary(body: unknown): RunSummary {
   };
 }
 
-/** The upstream's own explanation, bounded and stripped of terminal controls. */
-function detailOf(text: string): string {
+/** The upstream's own explanation for the host's log: the key replaced before it is bounded, and
+ *  stripped of terminal controls. */
+function detailOf(text: string, key: string): string {
   let detail: unknown = text;
   try { detail = (JSON.parse(text) as { detail?: unknown }).detail ?? text; } catch { /* plain-text body */ }
   const flat = typeof detail === "string" ? detail : JSON.stringify(detail);
-  return flat.replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ").slice(0, 300);
+  return flat.replaceAll(key, "<key>").replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ").slice(0, 300);
 }
 
 export class BrowserUseApi {
   readonly #key: string;
+  readonly #log: (line: string) => void;
 
-  constructor(key: string) {
+  /** `log` is the host's log; it gets Browser Use's text from each error answer, which no error carries. */
+  constructor(key: string, log: (line: string) => void = (line) => console.error(line)) {
     this.#key = key;
+    this.#log = log;
   }
 
   async #call(method: string, path: string, body?: unknown): Promise<unknown> {
@@ -116,7 +121,11 @@ export class BrowserUseApi {
       throw new BrowserUseError("network", `${method} ${path.split("?")[0]} did not get an answer from Browser Use (${(e as Error).name})`);
     }
     const text = await res.text();
-    if (!res.ok) throw new BrowserUseError(res.status, `Browser Use answered ${res.status} to ${method} ${path.split("?")[0]}: ${detailOf(text)}`);
+    if (!res.ok) {
+      const answered = `Browser Use answered ${res.status} to ${method} ${path.split("?")[0]}`;
+      this.#log(`${answered}: ${detailOf(text, this.#key)}`);
+      throw new BrowserUseError(res.status, answered);
+    }
     if (!text) return undefined;
     try { return JSON.parse(text); }
     catch { throw new BrowserUseError("malformed", `Browser Use answered ${method} ${path.split("?")[0]} with a body that is not JSON`); }

@@ -15,7 +15,9 @@ cotal browser-use serve --key-file <path> --endpoint <reverse-dns-name> [--lease
 
 `serve` reads the Browser Use API key from `--key-file`, which must be a regular file you own with no
 group or other access, such as mode 0600. The key is sent only to `https://api.browser-use.com`, and
-never goes into a reply, a log line or the mesh. `serve` checks the key with Browser Use before it
+never goes into a reply, a log line or the mesh. When Browser Use refuses a request, the caller is
+told only its status, method and path. Browser Use's own text, which can quote the key, goes only to
+the server's log with the key replaced. `serve` checks the key with Browser Use before it
 registers, so a key Browser Use refuses never becomes an endpoint. Registration follows
 `cotal linear serve`: a static-auth mesh registers with the root's own space authority, and a
 user-auth space asks the owner to approve the service. The approval names both capabilities as the
@@ -104,6 +106,9 @@ An embedder, such as a hosted control plane, serves the same contract from its o
   After a restart, build each key's pool from the entries recorded under its `keyRef`; the first
   sweep stops every browser they hold. A pool refuses a store with an entry recorded under another
   key.
+- **Upstream errors.** `new BrowserUseApi(key, log)` sends Browser Use's text from each error answer
+  to `log`, stderr by default, with the key replaced. The error a caller gets carries only the
+  status, method and path.
 - **Limits.** `maxSessions` and `maxRunCostUsd` are optional. Without `maxSessions` there is no cap.
   Without `maxRunCostUsd` no budget is sent, and Browser Use's own session budget applies.
 - **Serving.** `runBrowserUseEndpoint` and `serveBrowserUseUserAuth` take the same `sessionsFor`,

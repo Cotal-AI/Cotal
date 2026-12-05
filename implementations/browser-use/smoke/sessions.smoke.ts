@@ -3,7 +3,8 @@
  * key, no broker): ownership refusals, the session limit, lease expiry, a failed teardown retried
  * until it stops its browser, close and shutdown, the per-run cost cap and the allowed-domains
  * policy, a session closing when its run ends, one pool per key behind one set of commands, the
- * host's stop, change events and a custody store whose saves take time. Every upstream effect is
+ * host's stop, change events, a custody store whose saves take time, and an error answer quoting
+ * the key that reaches an agent as its status, method and path only. Every upstream effect is
  * counted on the stand-in.
  *
  * Run: pnpm --filter @cotal-ai/browser-use test   (needs `pnpm build` of core and workspace first)
@@ -32,7 +33,7 @@ const bob: Caller = { owner: "local", actor: "bob" };
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const limits = (over: Partial<SessionLimits> = {}): SessionLimits => ({ leaseMs: 60_000, maxSessions: 2, maxRunCostUsd: 1, model: "bu-fast", ...over });
 const log = (line: string) => { logs.push(line); };
-const registry = (over: Partial<SessionLimits> = {}, store?: CustodyStore) => new BrowserUseSessions(new BrowserUseApi(KEY), limits(over), { log, ...(store ? { store } : {}) });
+const registry = (over: Partial<SessionLimits> = {}, store?: CustodyStore) => new BrowserUseSessions(new BrowserUseApi(KEY, log), limits(over), { log, ...(store ? { store } : {}) });
 const custodyDir = () => mkdtempSync(join(home, "custody-"));
 const recorded = (dir: string) => { const c = openCustody(dir, "test.example.browser-use"); const entries = c.entries; c.release(); return entries; };
 /** A store whose process "dies" at release: later writes from that registry are lost, as after a crash. */
@@ -525,12 +526,24 @@ async function shutdown(): Promise<void> {
   check("a command after shutdown is refused", late?.code === "unavailable", late);
 }
 
+/** The stand-in's 401 echoes the key it got and adds its own text, as Browser Use's answers can. */
 async function wrongKey(): Promise<void> {
-  const before = fake.badKey;
+  const wrong = "bu_wrong_key_0123456789";
+  const before = fake.badKey, logged = logs.length;
   let error: unknown;
-  try { await new BrowserUseApi("bu_wrong_key_0123456789").activeBrowserCount(); } catch (e) { error = e; }
+  try { await new BrowserUseApi(wrong, log).activeBrowserCount(); } catch (e) { error = e; }
   check("a key Browser Use refuses is a not-executed refusal that does not echo the key",
-    error instanceof BrowserUseError && error.status === 401 && error.outcome === "not-executed" && !error.message.includes("bu_wrong_key") && fake.badKey === before + 1, String(error));
+    error instanceof BrowserUseError && error.status === 401 && error.outcome === "not-executed" && !error.message.includes(wrong), String(error));
+  const pool = new BrowserUseSessions(new BrowserUseApi(wrong, log), limits(), { log });
+  const run = browserUseCommandDefs(() => pool).find((d) => d.command === "run")!;
+  const agent = await refusal(Promise.resolve(run.handler({ subject: { caller: alice }, request: { args: { task: "refused" } } } as unknown as EpServeContext)));
+  check("an agent whose run Browser Use refuses is told the status, method and path, and neither the key nor Browser Use's own text",
+    agent?.code === "failed-precondition" && agent.outcome === "not-executed" && agent.message.includes("401") && agent.message.includes("POST /runs")
+      && !agent.message.includes(wrong) && !agent.message.includes("invalid api key") && !agent.message.includes("req-7f3a"), agent);
+  const host = logs.slice(logged).filter((l) => l.includes("req-7f3a"));
+  check("the host's log keeps Browser Use's text for both refusals, with the key replaced (2 of 2)",
+    fake.badKey === before + 2 && host.length === 2 && host.every((l) => l.includes("invalid api key <key>") && !l.includes(wrong)), host);
+  await pool.shutdown();
 }
 
 async function until(ok: () => boolean, ms = 5000): Promise<boolean> {
@@ -783,7 +796,7 @@ try {
   await wrongKey();
   const active = [...fake.browsers.values()].filter((b) => b.active).length;
   check("no browser the stand-in started is still running", active === 0, active);
-  check("every request carried the key except the one wrong-key probe", fake.badKey === 1, fake.badKey);
+  check("every request carried the key except the two wrong-key probes", fake.badKey === 2, fake.badKey);
 } finally {
   restore();
   await fake.close();

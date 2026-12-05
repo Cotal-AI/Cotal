@@ -266,7 +266,9 @@ and a user-auth space asks the owner to approve the service.
 
 `--key-file` holds the Browser Use API key. It must be a regular file you own with no group or
 other access, such as mode 0600, and `serve` refuses any other file before it sends a request. The
-key goes only to `https://api.browser-use.com`, never into a reply, a log line or the mesh. `serve`
+key goes only to `https://api.browser-use.com`, never into a reply, a log line or the mesh. When
+Browser Use refuses a request, the caller is told only its status, method and path. Browser Use's own
+text, which can quote the key, goes only to the server's log with the key replaced. `serve`
 checks the key with Browser Use before it registers, so a refused key never becomes an endpoint.
 
 `browser-use.drive` covers `run`, `status`, `stop-run` and `close`. Only the caller that opened a
