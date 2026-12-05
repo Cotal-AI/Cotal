@@ -48,7 +48,7 @@ export async function watchCodexProcesses(powershell: string) {
   };
   try {
     const baseline = new Set((await next()).processes.map(identity));
-    const inspect = async (label: string, pid: number, startedAt: number, exited: Promise<unknown[]>, expectedHost?: "required" | "absent") => {
+    const inspect = async (label: string, pid: number, startedAt: number, exited: Promise<unknown[]>, expectedHost?: "required" | "absent", onHost?: () => void) => {
       const observed = new Map<number, ProcessEntry[]>();
       let bridgeExitedAt: number | undefined;
       void exited.then(() => { bridgeExitedAt = Date.now(); }, () => { bridgeExitedAt = Date.now(); });
@@ -73,6 +73,7 @@ export async function watchCodexProcesses(powershell: string) {
           }
           return false;
         };
+        if (bridgeExitedAt === undefined && fresh.some(bundledHost)) onHost?.();
         if (bridgeExitedAt === undefined || snapshot.at < bridgeExitedAt) continue;
         const hosts = [...observed.values()].flat().filter(entry => consoleHost(entry) && belongs(entry));
         const survivors = fresh.filter(belongs);

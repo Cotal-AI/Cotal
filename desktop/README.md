@@ -72,7 +72,7 @@ On Windows, if OpenAI's installer reports an older standalone Codex blocking ins
 
 Cotal keeps the selection when OpenAI switches the verified standalone installation to a newer release in the same managed location, even when the caller uses its own `CODEX_HOME` or Cotal cannot refresh the record. If the executable is temporarily unavailable, Cotal uses Windows Path for that check and keeps the saved selection. It clears the selection if the link points outside the managed installation.
 
-After reopening Agent apps, an interrupted replacement still offers **Try again** when the new copy is ready to verify. Failed updates show available installer output under **Details**.
+If the installer asks an unexpected question, Cotal stops it and offers **Check again**. After a fresh check or reopening Agent apps, an interrupted replacement offers **Try again** when Cotal can verify the copy in the recorded installation. Failed updates show available installer output under **Details**.
 
 ## Design
 
