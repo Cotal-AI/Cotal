@@ -374,6 +374,13 @@ When the seat can read its launch-owned local transcript, Checkpoints lists the 
 turns in the current idle session. Each point refers to a saved message without showing its text or
 native ID. The view does not show file snapshots or offer restore or fork actions.
 
+The owner can rename the seat's own session from Sessions. Cotal sends Claude Code's own rename
+request for that session, and Claude Code refuses it if the seat has moved to another session. The
+rename counts as applied once the new name is in the session's transcript. A name that starts with
+`/` or contains a URL is refused, and so is the name the session already has. Sessions still lists
+every Claude session as "Claude session", so the new name shows in Claude Code's own session list,
+not in Sessions. Interactive seats do not offer Rename.
+
 
 ## Resume a session [#resume-a-session]
 
