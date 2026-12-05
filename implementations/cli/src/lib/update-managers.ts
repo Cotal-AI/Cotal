@@ -13,6 +13,7 @@ import { entryScript } from "../seed/paths.js";
 import { observeServiceProcess, serviceInstances } from "./service-instances.js";
 import { isCliEntry, supervisorInstallScope, supervisorProcessUid } from "./manager-proc.js";
 import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
+import { readSupervisorEnvironment, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
 import { serviceDefinitionStore } from "./service-definitions.js";
 
 /** Read-only update admission: skip roots that do not stat, or saved broker definitions
@@ -118,8 +119,9 @@ function managerStarted(token: string | undefined): string {
   }
 }
 
-function unprovenManagerEntry(pid: number, uid: number, pin: ProcessIdentityRecord | { pid: number }): never {
-  throw new Error(`local Manager continuity cannot be established: Manager pid ${pid}, user ${uid}, verb supervise has no proven CLI entry for this installation; started ${managerStarted("token" in pin ? pin.token : undefined)}; stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} before retrying; a missing path does not prove another installation because it may have been a symlink into this one; no Manager instance was guessed`);
+function unprovenManagerEntry(pid: number, uid: number, pin: ProcessIdentityRecord | { pid: number }, argv: string[]): never {
+  const verb = argv.find(arg => ["supervise", "__daemon-manager", "__service-manager", "__machine-manager"].includes(arg));
+  throw new Error(`local Manager continuity cannot be established: Manager pid ${pid}, user ${uid}, verb ${verb} has no proven CLI entry and may hold this installation's state; started ${managerStarted("token" in pin ? pin.token : undefined)}; confirm this is still the named process, then stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} and retry once it exits; stopping it can end its running seats; no Manager instance was guessed`);
 }
 
 /** Local records pin a Manager before an exchange, including hosts without a process-table census. */
@@ -274,12 +276,12 @@ export function localUpdateManagers(
       blocked(`cannot inspect process owner for Manager pid ${pid}, user unavailable; stop it through its original host before retrying`);
     }
     let argv = command.command.split(/\s+/), cwd: string | undefined;
-    let env: Record<string, string> = {};
+    let env: NodeJS.ProcessEnv = {};
     if (process.platform === "linux") {
       try {
         argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean);
         cwd = readlinkSync(`/proc/${pid}/cwd`);
-        env = Object.fromEntries(readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(value => value.includes("=")).map(value => { const split = value.indexOf("="); return [value.slice(0, split), value.slice(split + 1)]; }));
+        env = readSupervisorEnvironment(pid);
       } catch {
         try {
           const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -314,7 +316,8 @@ export function localUpdateManagers(
       if (other) continue;
       const mapped = process.platform === "linux" ? mappedManagerInstallScope(pin, argv, ownEntry) : "unknown";
       if (mapped === "foreign") continue;
-      if (mapped !== "local") unprovenManagerEntry(pid, uid, pin);
+      if (mapped !== "local" && !known.has(pid) && supervisorStateIsSeparate(pin, uid, argv, cwd, env, ownEntry, entries.map(entry => entry.root))) continue;
+      if (mapped !== "local") unprovenManagerEntry(pid, uid, pin, argv);
     }
     const recorded = known.get(pid);
     const hostedSpace = option(argv, "space");
