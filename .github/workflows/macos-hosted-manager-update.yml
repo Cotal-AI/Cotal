@@ -5,7 +5,7 @@ on:
       coordinate:
         description: Installed source and expected custody
         type: choice
-        options: [baseline, retained, '0.192.0', '0.193.1']
+        options: [baseline, retained, '0.192.0', '0.193.1', '0.195.0']
         default: baseline
       offline_operation:
         description: Operation to verify after a retained update and crash
@@ -55,8 +55,12 @@ jobs:
         env:
           COORDINATE: ${{ inputs.coordinate || 'retained' }}
         run: |
-          versions=0.151.2,0.151.3
-          if [[ "$COORDINATE" == 0.19* ]]; then versions=0.151.2,0.193.2; fi
+          case "$COORDINATE" in
+            baseline|retained) versions=0.151.2,0.151.3 ;;
+            0.192.0|0.193.1) versions=0.151.2,0.193.2 ;;
+            0.195.0) versions=0.151.2,0.196.1 ;;
+            *) exit 1 ;;
+          esac
           COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true COTAL_TEST_UPGRADE_FIXTURE_VERSIONS="$versions" node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/hosted-update-packages" --workspace-source
       - name: Update an occupied installed LaunchAgent
         shell: bash
