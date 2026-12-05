@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, win32 } from 'node:path';
+import { join, relative, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { inspectInstalledUpdateRoute } from './daemon-cell-diagnostics.mjs';
 
@@ -78,6 +78,14 @@ export function packageVersionIn(folder) {
   } catch { return 'unreadable'; }
 }
 
+/** Every temporary package folder npm left in the prefix, by path below it, with the version its package
+ *  declares and the native files it still holds. Recorded after an update and never graded. */
+export function prefixLeftovers(prefix) {
+  return tempPackageFolders(prefix).map(folder => ({
+    folder: relative(prefix, folder), package: packageVersionIn(folder), natives: nativeFilesIn(folder).map(file => relative(prefix, file)),
+  }));
+}
+
 function ancestry(procs, pid) {
   const byPid = new Map(procs.map(row => [row.pid, row]));
   const chain = [];
@@ -130,8 +138,7 @@ export function recoveryRecord(cotalHome) {
 
 /** Grade the rollback and record, without grading, what npm left behind and what mapped a native file. */
 export async function windowsRollbackResult({ report, update, extensionsAfter, pkg, prefix, cotalHome, id, output, cotal, check }) {
-  const leftovers = tempPackageFolders(prefix).map(folder => ({ folder, package: packageVersionIn(folder), natives: nativeFilesIn(folder) }));
-  const observations = { leftoverTempFolders: leftovers, mapping: report.windowsRollback.mapping };
+  const observations = { leftoverTempFolders: prefixLeftovers(prefix), mapping: report.windowsRollback.mapping };
   const status = await cotal('status assertion', ['status']);
   const rows = rollbackAssertions({
     update, source: report.source, owner: report.windowsRollback.owner, selected: inspectInstalledUpdateRoute(pkg).selectedCliVersion,

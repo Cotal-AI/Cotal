@@ -999,3 +999,13 @@ test('a skipped cell exits zero only with a reason, is named first in the render
   assert.equal(lines[1], 'SKIPPED win32-skipped: ' + reason);
   assert.ok(lines.some(line => line.includes('win32-skipped') && line.includes(reason)));
 });
+
+test('every Windows npm cell records the prefix leftovers after its update without grading them', () => {
+  const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const start = driver.indexOf("if (process.platform === 'win32' && layout === 'npm') {");
+  const block = driver.slice(start, driver.indexOf('report.sourceInventoryAfterAction', start));
+  assert.ok(start > driver.indexOf("await observeExtensions('extension root after update')"), 'read after the update');
+  assert.match(block, /report\.windowsPrefixLeftovers = prefixLeftovers\(prefix\)/);
+  assert.match(block, /catch \(error\) \{ report\.windowsPrefixLeftovers = \{ unreadable: error\.message \}/);
+  assert.ok(!block.includes('check('), 'an observation, never an assertion');
+});
