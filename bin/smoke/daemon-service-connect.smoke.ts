@@ -4717,6 +4717,11 @@ process.stdin.once('data', () => {
           return;
         }
         if (deferredActivationRepro) {
+          const extensionRoot = installedExtensionRoot();
+          assert.notEqual(extensionRoot, prefix, "hosted setup must select a connector set even with a current shared stamp");
+          const selection = JSON.parse(readFileSync(join(dirname(dirname(extensionRoot)), "selection.json"), "utf8"));
+          assert.equal(selection.version, "0.151.2");
+          assert.equal(selection.root, dirname(extensionRoot));
           const target = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
           const caller = { versionSkew: (text: string) => text, roster: async () => [] };
           const seat = "deferred_activation_seat";

@@ -45,17 +45,23 @@ export async function reconcileHostedConnectors(version: string): Promise<void> 
     const seed = join(connectorConfigDir(), "seed");
     const stamp = JSON.parse(readFileSync(join(seed, "stamp.json"), "utf8"));
     const skewed = loadExtensionsManifest().extensions.some((entry) => entry.pkg.startsWith("@cotal-ai/") && entry.version !== version);
-    if (stamp?.generation === version && !skewed && !existsSync(join(seed, "reconcile.cursor.json"))) return;
+    // The app checks and repairs its selection separately before the Manager launches.
+    if (stamp?.generation === version && !skewed && !existsSync(join(seed, "reconcile.cursor.json")) &&
+        (process.platform === "win32" || hostedDesktopRuntime() || hasCurrentConnectorSelection({ allowUnretained: true }))) return;
   } catch (error) {
     if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   await reconcileInstalledGeneration();
 }
 
+function hostedDesktopRuntime(): boolean {
+  const identity = executionIdentity();
+  return identity !== undefined && existsSync(join(dirname(dirname(identity.loadedEntry)), "desktop-runtime.json"));
+}
+
 /** An app's hosted Manager must use its current connector set before launch or replacement. */
 export function hostedAppConnectorMismatch(version: string): string | undefined {
-  const identity = executionIdentity();
-  if (!identity || !existsSync(join(dirname(dirname(identity.loadedEntry)), "desktop-runtime.json"))) return;
+  if (!hostedDesktopRuntime()) return;
   if (process.platform !== "win32" && !hasCurrentConnectorSelection())
     return `This Cotal app has no selected connector set for ${version}.`;
   for (const entry of loadExtensionsManifest().extensions) {

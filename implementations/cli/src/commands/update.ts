@@ -720,6 +720,8 @@ async function reconcileCurrent(
     await rt.reconcile(selfUpdate);
   } catch (e) {
     rt.err(c.red(`✗ connector and extension reconciliation: ${refusal(e)}`));
+    if (e instanceof Error && (e.cause === "unreachable" || e.cause === "timeout"))
+      rt.err("Restore npm registry access, then run `cotal update` again.");
     if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });
     else recordTelemetryFailure("failed", "OPERATION_FAILED", "could not reconcile built-in connectors and extensions");
     return finish(false);
