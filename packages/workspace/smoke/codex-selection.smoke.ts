@@ -25,6 +25,9 @@ try {
   const env = { LOCALAPPDATA: root, PATH: terminal };
   assert.equal(preferredWindowsCodex({ ...env, COTAL_CODEX_BIN: other }, "win32"), other);
   assert.equal(preferredWindowsCodex(env, "win32"), executable);
+  assert.equal(preferredWindowsCodex({ PATH: terminal }, "win32"), undefined);
+  assert.equal(preferredWindowsCodex({ ...env, LOCALAPPDATA: join(root, "another-folder") }, "win32"), undefined);
+  assert.equal(existsSync(record), true);
   assert.equal(preferredWindowsCodex(env, "linux"), undefined);
   writeFileSync(executable, "changed standalone executable");
   const stderr = process.stderr.write;

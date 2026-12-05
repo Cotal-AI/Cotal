@@ -40,12 +40,14 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
   if (override) return { executable: override };
   const file = recordPath();
   const folder = standaloneFolder(env);
-  const select = (saved: string | undefined) => {
-    if (!saved || !folder) return;
+  if (!folder) return;
+  const expected = join(folder, "codex.exe");
+  const inspect = (saved: string | undefined) => {
+    if (!saved) return;
     try {
       const { target, identity, executable, version, verifiedAt } = JSON.parse(saved);
+      if (typeof executable === "string" && executable.toLowerCase() !== expected.toLowerCase()) return "other-folder" as const;
       const current = currentSelection(folder);
-      const expected = join(folder, "codex.exe");
       if (current && current.target === target && current.identity === identity && typeof executable === "string" && executable.toLowerCase() === expected.toLowerCase()
           && typeof version === "string" && /^\d+\.\d+/.test(version) && typeof verifiedAt === "string" && Number.isFinite(Date.parse(verifiedAt))) {
         return { executable: expected, updated: true as const };
@@ -54,12 +56,14 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
   };
   const saved = read(file);
   if (saved === undefined) return;
-  const selected = select(saved);
+  const selected = inspect(saved);
+  if (selected === "other-folder") return;
   if (selected) return selected;
   const lock = acquireLock(selectionLock(), { label: "Codex selection", waitMs: 2000 });
   try {
     const latest = read(file);
-    const replacement = select(latest);
+    const replacement = inspect(latest);
+    if (replacement === "other-folder") return;
     if (replacement) return replacement;
     if (latest !== undefined) {
       unlinkSync(file);
