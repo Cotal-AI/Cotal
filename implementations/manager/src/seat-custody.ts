@@ -4,7 +4,7 @@ import {
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSeat } from "@cotal-ai/workspace";
-import { isCustodialRuntime, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type Runtime } from "./runtime/index.js";
+import { isCustodialRuntime, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
 import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
 import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
@@ -28,8 +28,8 @@ export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<Return
 export interface SeatCustodyDeps {
   staticAuth: () => boolean;
   endpoint: () => CotalEndpoint;
-  runtimeFor: (kind: string) => Runtime;
-  requiredRuntime: () => Runtime;
+  runtimeFor: (kind: string) => ExecutionRuntime;
+  requiredRuntime: () => ExecutionRuntime;
   withLifecycleExecutor: <T>(pin: { owner: string; actor: string; lifecycleUid: string; alias: string }, fn: (t: LifecycleStateTransport) => Promise<T>) => Promise<T>;
   watchConnectorHolder: typeof watchConnectorHolder;
   resumeEntryOf: (agent: ManagedAgent) => ManagerResumeAgent;
@@ -100,16 +100,16 @@ export class SeatCustody {
   /** Mint the custody reference for a seat this manager is about to spawn, BEFORE the processes
    *  exist. Absent for a runtime with no durable custody (there is nothing a successor could reap
    *  by reference), which is the only case that still spawns unreserved. */
-  reserveCustody(runtime: Runtime): RuntimeReference | undefined {
+  reserveCustody(runtime: ExecutionRuntime): RuntimeReference | Promise<RuntimeReference> | undefined {
     return isCustodialRuntime(runtime) ? runtime.reserve() : undefined;
   }
 
   /** Spawn under a reserved reference and prove the runtime honoured it. A runtime that minted its
    *  own id instead would leave every durable record addressing a seat that does not exist, so the
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
-  async spawnCustodied(runtime: Runtime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false): Promise<AgentHandle> {
+  async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false): Promise<AgentHandle> {
     const holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
-    const handle = runtime.spawn(name, spec, cwd, reserved);
+    const handle = await runtime.spawn(name, spec, cwd, reserved);
     this.deps.watchConnectorHolder(handle, holder);
     if (reserved === undefined) return handle;
     const got = handle.reference;
@@ -263,7 +263,7 @@ export class SeatCustody {
     }
     let adopted: AgentHandle;
     try {
-      adopted = runtime.adopt(row.runtime);
+      adopted = await runtime.adopt(row.runtime);
     } catch (error) {
       return `the seat ${row.runtime.kind}:${row.runtime.id} could not be adopted: ${rejectionText(error)}`;
     }

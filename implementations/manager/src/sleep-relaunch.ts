@@ -399,7 +399,7 @@ async function resolveWakeLaunchSpec(
   if (!connector.supportsSleep || !connector.supportsSessionReopen || !connector.supportsSessionContinuation) {
     return { ok: false as const, error: `${connector.name} cannot continue the sleeping conversation` };
   }
-  const unavailable = connector.launchUnavailable?.({ cwd: wakeEntry.launch.cwd });
+  const unavailable = await connector.launchUnavailable?.({ cwd: wakeEntry.launch.cwd });
   if (unavailable) return { ok: false as const, error: unavailable };
   await deps.m["loadSeatRuntime"](wakeEntry.launch.runtime);
   await deps.parts.connectorInventory.refreshConnectors(connector.name, true);
@@ -424,7 +424,7 @@ async function resolveWakeLaunchSpec(
   const runtime = deps.m["runtimeFor"](wakeEntry.launch.runtime);
   if (runtime.sleepPolicy !== "stop") return { ok: false as const, error: `runtime ${runtime.kind} does not support waking stopped seats` };
   const modeRefusal = deps.m["capabilityRefusal"](connector, { ...wakeEntry.launch, exact })
-    ?? seatModeRefusal(connector, runtime, launchOptions, harness.binaries)
+    ?? await seatModeRefusal(connector, runtime, launchOptions, harness.binaries)
     ?? deps.m["eventsRefusal"](connector, wakeEntry.launch.events);
   if (modeRefusal) return { ok: false as const, error: modeRefusal };
   const authority = await deps.m["validateRetainedAuthority"](record.agent);
@@ -460,7 +460,7 @@ async function resolveWakeLaunchSpec(
     ...launchFixedOptions(wakeEntry.launch),
     cwd: wakeEntry.launch.cwd,
   };
-  const spec = connector.buildLaunch(launchOpts);
+  const spec = await connector.buildLaunch(launchOpts);
   spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(config, launchOpts.role), COTAL_HOST: hostname() };
   return { ok: true as const, connector, runtime, launchOpts, spec, retainedSession };
 }
@@ -487,7 +487,7 @@ async function spawnWokenProcess(
   }
   const readinessTimeoutMs = connector.readinessTimeoutMs ?? deps.config.readinessTimeoutMs;
   const resumeId = seatIdOf(record);
-  const custody = isCustodialRuntime(runtime) ? runtime.reserve() : undefined;
+  const custody = isCustodialRuntime(runtime) ? await runtime.reserve() : undefined;
   if (custody) await deps.m["recordSlotCustody"]({ name: wakeEntry.name, id: resumeId, lifecycleUid: wakeEntry.identity.lifecycleUid }, custody);
   deps.recordPlacement();
   let handle;

@@ -1,7 +1,8 @@
 import { delimiter, isAbsolute } from "node:path";
 import { oneLine, registry, rejectionText } from "@cotal-ai/core";
-import type { Connector, ConnectorSetupProvider } from "@cotal-ai/core";
-import { extensionConnectors, loadExtensionsManifest, logicalExecutionEntry, materializeFromManifest, OFFICIAL_CONNECTORS } from "@cotal-ai/workspace";
+import type { Connector } from "@cotal-ai/core";
+import { extensionConnectors, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS } from "@cotal-ai/workspace";
+import { prepareExecutionConnector } from "./execution-connector.js";
 import { resolveHarness } from "./harness-resolution.js";
 import type { ManagerConnectorStatus } from "./manager-service-contract.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -103,13 +104,10 @@ export class ConnectorInventory {
   /** Install and verify the hosted Claude wake channel, or report the cause and remedy. */
   private async prepareClaudeWake(resolvedBinaries: Readonly<Record<string, string>>): Promise<string | undefined> {
     try {
-      const connector = await this.parts.harnessResolution.resolveConnector("claude");
-      if (!connector.setup) throw new Error("Claude connector has no setup provider");
-      const provider = await materializeFromManifest<ConnectorSetupProvider>(connector.setup, { expectedGeneration: this.settings.expectedConnectorGeneration });
-      if (!provider.connector) throw new Error("Claude connector has no install action");
       const cotal = bearerEntryArgv();
       cotal[cotal.length - 1] = logicalExecutionEntry() ?? cotal.at(-1)!;
-      await provider.connector.run({ cotal, machineHost: true, resolvedBinaries });
+      const connector = await this.parts.harnessResolution.resolveConnector("claude");
+      await prepareExecutionConnector(connector, this.settings.expectedConnectorGeneration, cotal, resolvedBinaries);
     } catch (error) {
       const detail = oneLine(rejectionText(error).replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 800)).replace(/[.!?]+$/, "");
       return `${CLAUDE_WAKE_FAILED} ${detail}. Correct the cause and run \`${this.settings.machineSetupCommand}\` on this computer`;
