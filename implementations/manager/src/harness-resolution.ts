@@ -1,7 +1,7 @@
 import { delimiter, resolve } from "node:path";
 import { catalogChoiceRefusal, connectorServers, readModelCatalog, registry, spawnEnvAllow } from "@cotal-ai/core";
 import type { CommandInput, Connector, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
-import { connectorInstallHint, manifestExtensionNames, materializeFromManifest, resolveOnPath } from "@cotal-ai/workspace";
+import { connectorInstallHint, manifestExtensionNames, materializeFromManifest, preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -57,6 +57,13 @@ export function resolveHarness(
   const unpinned: string[] = [];
   const moved: string[] = [];
   for (const bin of requires) {
+    const codex = name === "codex" && bin === "codex" ? preferredWindowsCodex(env) : undefined;
+    if (codex) {
+      const selected = resolveOnPath(codex, env);
+      if (selected) binaries[bin] = selected;
+      else missing.push(codex);
+      continue;
+    }
     const pinned = recorded?.[bin];
     if (pinned !== undefined) {
       if (recordedOnPath(bin, pinned, env)) {

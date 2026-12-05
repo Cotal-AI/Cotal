@@ -7,6 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkSecretDir } from "@cotal-ai/core";
+import { OFFICIAL_CONNECTORS, resolveOnPath } from "@cotal-ai/workspace";
+import { desktopAppBinary } from "../daemon/desktop-agent-apps.js";
+import { resolveHarness } from "../../implementations/manager/src/harness-resolution.js";
 import { windowsApplicationPath } from "../daemon/desktop-path.js";
 import { watchCodexProcesses } from "./codex-windows-process-census.js";
 
@@ -31,9 +34,10 @@ interface Frame {
   event: string;
   line?: string;
   ok?: boolean;
-  result?: { app?: { name: string; state: string; version?: string } };
+  result?: { app?: App; apps?: App[] };
   error?: { message?: string; native?: { code: string; detail?: { folder?: string; recovery?: string; output?: string } } };
 }
+interface App { name: string; state: string; version?: string }
 
 const bridgeDiagnostics = `data:text/javascript,${encodeURIComponent(`
   const resources = () => JSON.stringify(process.getActiveResourcesInfo());
@@ -41,7 +45,7 @@ const bridgeDiagnostics = `data:text/javascript,${encodeURIComponent(`
   setInterval(() => console.error('[Codex smoke preload] active resources', resources()), 15_000).unref();
 `)}`;
 
-async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, label: string, replace?: true): Promise<Frame[]> {
+async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, label: string, replace?: true, inventory = false): Promise<Frame[]> {
   console.log(`[Codex smoke] ${label}: starting bridge`);
   // Service planning validates process.execArgv for the scheduled task. Keep the smoke preload out of it.
   const startedAt = Date.now();
@@ -52,7 +56,7 @@ async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, 
   assert.ok(child.pid, "The Codex installer bridge did not start");
   const checked = census.inspect(label, child.pid, startedAt, exited, replace === true);
   const drained = once(child.stderr, "end");
-  child.stdin.end(JSON.stringify({ op: "agent-app-install", name: "codex", ...(replace ? { replace } : {}) }) + "\n");
+  child.stdin.end(JSON.stringify(inventory ? { op: "agent-apps" } : { op: "agent-app-install", name: "codex", ...(replace ? { replace } : {}) }) + "\n");
   child.stderr.pipe(process.stderr, { end: false });
   let output = "";
   const collect = async () => {
@@ -63,7 +67,7 @@ async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, 
   assert.equal(code, 0, `The Codex installer bridge did not exit successfully (${signal ?? code}):\n${output}`);
   const frames = output.trim().split("\n").map(line => JSON.parse(line) as Frame);
   assert.equal(frames.at(-1)?.event, "result", `The Codex installer request did not return a result within three minutes:\n${output}`);
-  assert.match(frames[0]?.line ?? "", /^Downloading the Codex installer from chatgpt\.com$/);
+  if (!inventory) assert.match(frames[0]?.line ?? "", /^Downloading the Codex installer from chatgpt\.com$/);
   const failure = frames.at(-1)?.error;
   assert.ok(!output.includes("download OpenAI’s Codex installer"), `Could not download OpenAI’s Codex installer from https://chatgpt.com/codex/install.ps1: ${failure?.message ?? ""}\n${output}`);
   return frames;
@@ -84,18 +88,20 @@ async function seedNpmConflict() {
   assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, version);
   const shim = join(prefix, "codex.cmd");
   const before = readFileSync(shim, "utf8");
-  run("$p = [Environment]::GetEnvironmentVariable('Path', 'User'); [Environment]::SetEnvironmentVariable('Path', ($env:CODEX_SMOKE_PREFIX + ';' + $p), 'User')",
+  const putFirst = () => run("$p = [Environment]::GetEnvironmentVariable('Path', 'User'); [Environment]::SetEnvironmentVariable('Path', ($env:CODEX_SMOKE_PREFIX + ';' + $p), 'User')",
     { ...env, CODEX_SMOKE_PREFIX: prefix });
+  putFirst();
   const path = await windowsApplicationPath();
   const probeEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key.toUpperCase() !== "PATH"));
   const selected = run("(Get-Command codex).Source", { ...probeEnv, PATH: `${path.replace(/;+$/, "")};${bin}` }).trim();
   assert.ok(/\\npm\\/i.test(selected) && realpathSync.native(selected).toLowerCase().startsWith(`${realpathSync.native(prefix).toLowerCase()}\\`),
     `The installer would not select the npm Codex: ${selected}`);
   console.log(`[Codex smoke] 3: installer will detect npm-managed Codex ${version} at ${selected}`);
-  return () => {
+  const verify = () => {
     assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, version);
     assert.equal(readFileSync(shim, "utf8"), before);
   };
+  return { putFirst, verify, prefix };
 }
 
 let census: Awaited<ReturnType<typeof watchCodexProcesses>> | undefined;
@@ -122,7 +128,7 @@ try {
   assert.equal(readFileSync(extra, "utf8"), "keep this file");
   rmSync(extra);
 
-  const verifyNpmCopy = await seedNpmConflict();
+  const npm = await seedNpmConflict();
   const frames = await request(census, "3: replacement", true);
   const done = frames.at(-1)!;
   assert.equal(done.ok, true, JSON.stringify(done));
@@ -132,8 +138,21 @@ try {
   assert.equal(done.result?.app?.name, "codex");
   assert.match(done.result?.app?.version ?? "", /^\d+\.\d+\.\d+/);
   assert.ok(lstatSync(bin).isSymbolicLink(), "OpenAI's installer replaced the original folder with its junction");
-  verifyNpmCopy();
+  npm.verify();
   console.log("[Codex smoke] 3: replacement verified");
+  assert.notEqual(done.result?.app?.version, "0.173.0", "the fixture's npm and standalone versions must differ");
+  npm.putFirst();
+  Object.assign(process.env, { COTAL_HOME: env.COTAL_HOME, LOCALAPPDATA: env.LOCALAPPDATA });
+  delete process.env.COTAL_CODEX_BIN;
+  const path = await windowsApplicationPath();
+  const lookup = { ...process.env, PATH: path };
+  assert.ok(resolveOnPath("codex", lookup)?.toLowerCase().startsWith(`${npm.prefix.toLowerCase()}\\`));
+  const codex = join(bin, "codex.exe");
+  assert.equal(desktopAppBinary({ name: "codex", pkg: OFFICIAL_CONNECTORS.codex }, "codex"), codex, "sign-in uses the standalone executable");
+  assert.equal(resolveHarness("codex", ["codex"], { codex: join(npm.prefix, "codex.cmd") }, lookup).binaries.codex, codex);
+  const apps = (await request(census, "4: npm first on Path, standalone selected", undefined, true)).at(-1)?.result?.apps;
+  assert.equal(apps?.find(app => app.name === "codex")?.version, done.result?.app?.version, "inventory reports the standalone Codex version");
+  console.log("[Codex smoke] 4: inventory, sign-in resolution and Manager use standalone Codex with npm first on Path");
 } finally {
   await census?.close();
   rmSync(root, { force: true, recursive: true });

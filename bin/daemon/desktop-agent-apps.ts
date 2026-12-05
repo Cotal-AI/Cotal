@@ -7,7 +7,7 @@ import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
-import { checkedHarnessInstall, cmdSpawnSpec, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, resolveOnPath } from "@cotal-ai/workspace";
+import { checkedHarnessInstall, cmdSpawnSpec, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, preferredWindowsCodex, resolveOnPath, saveCodexSelection } from "@cotal-ai/workspace";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex } from "./desktop-codex-replace.js";
 
@@ -34,6 +34,12 @@ export interface AgentApp {
 
 interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall }
 type Emit = (line: string) => void;
+
+/** Use the shared pin only for the official Codex connector's declared Codex command. */
+export function desktopAppBinary(app: Pick<Declared, "name" | "pkg">, command: string): string {
+  return app.name === "codex" && app.pkg === OFFICIAL_CONNECTORS.codex && command === "codex"
+    ? preferredWindowsCodex() ?? command : command;
+}
 
 /** The Windows system directory, from which PowerShell and taskkill run. Never a PATH lookup. */
 function systemRoot(): string | undefined {
@@ -134,14 +140,14 @@ async function signedIn(app: Declared, path: string): Promise<boolean | undefine
   const status = app.install?.signIn?.status;
   if (!status) return undefined;
   try {
-    const ran = await runFound(status[0]!, status.slice(1), path, 15_000);
+    const ran = await runFound(desktopAppBinary(app, status[0]!), status.slice(1), path, 15_000);
     return ran.timedOut ? undefined : ran.code === 0 ? true : ran.code === 1 ? false : undefined;
   } catch { return undefined; }
 }
 
 async function row(app: Declared, path: string): Promise<AgentApp> {
   const env = { ...process.env, PATH: path };
-  const missing = app.requires.filter(command => !resolveOnPath(command, env));
+  const missing = app.requires.filter(command => !resolveOnPath(desktopAppBinary(app, command), env));
   const installer = system ? app.install?.installers[system] : undefined;
   const needs = installer?.needs?.filter(command => !resolveOnPath(command, env));
   const base = {
@@ -151,7 +157,7 @@ async function row(app: Declared, path: string): Promise<AgentApp> {
     ...(Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg ? {} : { package: app.pkg }),
   };
   if (missing.length) return { ...base, state: "missing", missing };
-  const [version, signed] = await Promise.all([versionOf(app.requires[0]!, path), signedIn(app, path)]);
+  const [version, signed] = await Promise.all([versionOf(desktopAppBinary(app, app.requires[0]!), path), signedIn(app, path)]);
   return { ...base, ...(version ? { version } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : "installed" };
 }
 
@@ -383,22 +389,25 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
 
 async function finishCodexReplacement(app: Declared, dir: string, detail: string) {
   try {
-    let path = await accountPath();
     const installed = realpathSync.native(win32.join(dir, "codex.exe")).toLowerCase();
+    if (!await versionOf(win32.join(dir, "codex.exe"), await accountPath())) throw new Error("The new Codex did not report its version");
+    saveCodexSelection(dir);
+    let path = await accountPath();
     const findsUpdatedCodex = () => {
       const selected = resolveOnPath("codex", { ...process.env, PATH: path });
       return !!selected && realpathSync.native(selected).toLowerCase() === installed;
     };
     let pathAdded: string | undefined;
     if (!findsUpdatedCodex()) {
-      pathAdded = await addToAccountPath(dir, true);
-      path = await accountPath();
+      try { pathAdded = await addToAccountPath(dir, true); }
+      catch { /* Cotal can use the verified selection independently of terminal Path. */ }
+      if (pathAdded) path = await accountPath();
+      if (!findsUpdatedCodex()) pathAdded = undefined;
     }
-    if (findsUpdatedCodex()) return { app: await row(app, path), ...(pathAdded ? { pathAdded } : {}) };
+    return { app: await row(app, path), ...(pathAdded ? { pathAdded } : {}) };
   } catch (error) {
     throw codexReplacementFailure("Codex was replaced, but Cotal couldn’t verify that Windows can find it.", `${detail}\n${shownLine(String(error))}`);
   }
-  throw codexReplacementFailure("Codex was replaced. In Windows’ Path settings, move the other copy below the updated one or remove its folder from Path.", detail, "path");
 }
 
 /** Start the harness's own browser sign-in and wait for it to finish, then check it. */
@@ -407,7 +416,7 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean): Promi
   const login = app.install?.signIn?.login;
   if (!login) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no sign-in the app can start`);
   const path = await accountPath();
-  const ran = await runFound(login[0]!, login.slice(1), path, 10 * 60_000, emit,
+  const ran = await runFound(desktopAppBinary(app, login[0]!), login.slice(1), path, 10 * 60_000, emit,
     service ? line => daemonAppApproval(name, line) : undefined);
   if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `sign-in did not finish within 10 minutes and was stopped`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
   if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install!.title} sign-in stopped with exit code ${ran.code}`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });

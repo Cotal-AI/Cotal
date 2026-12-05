@@ -1,5 +1,5 @@
 import { registry, type ClientSetupProvider, type Connector, type ConnectorSetupProvider, type ConnectorStatusRow, type ExtensionRef, type SignedInSpace } from "@cotal-ai/core";
-import { assertRecordIdentity, codeSpan, extensionConnectors, installedExtensionVersion, loadExtensionsManifest, localProcessPath, OFFICIAL_CONNECTORS, oneLine, parsePid, probeLiveness, readPidfile, readWebSession, webBoundUrl, serviceWebSessionPath, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, type LocalProcessContext } from "@cotal-ai/workspace";
+import { assertRecordIdentity, codeSpan, extensionConnectors, installedExtensionVersion, loadExtensionsManifest, localProcessPath, OFFICIAL_CONNECTORS, oneLine, parsePid, probeLiveness, readPidfile, readWebSession, resolvedWindowsCodex, webBoundUrl, serviceWebSessionPath, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, type LocalProcessContext } from "@cotal-ai/workspace";
 import { extensionNames, materializeExtension } from "../ext-loader.js";
 import { findNatsServer, natsServerProblem } from "./nats-bin.js";
 import { displayCmd } from "./self-exec.js";
@@ -142,7 +142,7 @@ export async function connectorStatusRows(harnesses: readonly HarnessStatus[], s
         : harness.setup;
       if (!setup) continue;
       const provider = await materializeExtension<ConnectorSetupProvider>(setup);
-      rows.push(...(provider.status?.(input) ?? []));
+      rows.push(...(provider.status?.({ ...input, ...(provider.name === "codex" ? resolvedWindowsCodex() : {}) }) ?? []));
     } catch (e) {
       rows.push({ label: `${harness.name} setup`, state: "error", text: (e as Error).message });
     }
