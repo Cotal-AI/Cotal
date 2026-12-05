@@ -1,0 +1,1 @@
+smoke:artifacts-s3-direct
