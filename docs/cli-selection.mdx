@@ -1371,7 +1371,7 @@ A part it cannot read is named on its row and as a warning, and the run is
 `partial` with exit 4: a PID record, the folder's trust material, the delivery-aware marker, the
 connectors, the skills bundle, the web records, a persona catalog, the mesh
 registry or one of its records, the current-mesh pointer, a user-auth login, or the selected mesh's
-channels or its owned service definition/instance records. Only an absent catalog, registry or pointer reads as empty or unset; an empty pointer is
+channels or its owned service definition/instance records. If a filesystem read prevents status from identifying the folder's runtime space, it also exits 4 and leaves `folder.processes` null. Only an absent catalog, registry or pointer reads as empty or unset; an empty pointer is
 named too. A registry directory or record that cannot be read also leaves the selected mesh
 unresolved, because resolution refuses it, and the readable records are still listed. The manager
 row asks the service endpoint once: a live process that does
