@@ -714,6 +714,16 @@ If connector retention refuses because another account can delete a folder's con
 self-update reports that folder in the CLI. Cotal Desktop's Updates settings run the desktop
 installer and cannot retry the npm update.
 
+While npm replaces the installed package on Windows, the update's npm worker uses a private copy of
+the installed identity helper, `creation.node`, so no running update process holds a file in the tree
+npm is replacing. The copy is made in a new folder in the update's temporary scratch folder that only
+your account can use, after the installed file matches the build receipt beside it. The receipt shows
+the file is not corrupted. It sits in the same folder, so the trust in the installed tree is the same
+as before. If the file does not match, or the private folder cannot be made, the update stops and says
+so. It does not load the installed file instead. The update removes the copy when it finishes. A
+killed update leaves its scratch folder, as it did before. An update from a release without this
+change still maps the installed helper for its first npm run.
+
 From 0.167.1, self-update restores owner write permission on user-owned package, `dist`,
 `node_modules` and `lib` directories before checking release archives. It leaves file modes and
 other accounts' directories unchanged. If write access still fails, it names the user-owned

@@ -442,6 +442,7 @@ test('source-root refuses non-repositories and untracked product inputs', () => 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { create } from 'tar';
 import { parse as parseYaml } from 'yaml';
 
@@ -1008,4 +1009,33 @@ test('every Windows npm cell records the prefix leftovers after its update witho
   assert.match(block, /report\.windowsPrefixLeftovers = prefixLeftovers\(prefix\)/);
   assert.match(block, /catch \(error\) \{ report\.windowsPrefixLeftovers = \{ unreadable: error\.message \}/);
   assert.ok(!block.includes('check('), 'an observation, never an assertion');
+});
+
+test('the rollback cell wiring in the driver uses only names the driver declares or imports', async () => {
+  const ts = (await import('typescript')).default;
+  const files = ['automatic-update-platform-baseline.mjs', 'windows-rollback-cell.mjs'].map(name => fileURLToPath(new URL(`./${name}`, import.meta.url)));
+  const program = ts.createProgram(files, { allowJs: true, checkJs: true, noEmit: true, module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext, target: ts.ScriptTarget.ES2022, skipLibCheck: true, types: ['node'] });
+  // 2304, 2552 and 2551 are an undeclared name, which `node --check` accepts and a Windows run reports as a ReferenceError.
+  const undeclared = ts.getPreEmitDiagnostics(program).filter(d => [2304, 2551, 2552].includes(d.code) && files.includes(d.file?.fileName))
+    .map(d => `${d.file.fileName.split('/').pop()}:${d.file.getLineAndCharacterOfPosition(d.start).line + 1} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`);
+  assert.deepEqual(undeclared, []);
+});
+
+test('the sampler the driver starts for the rollback cell takes a tick against the real recovery reader', async () => {
+  const { startMappingSampler, recoveryRecord } = await import('./windows-rollback-cell.mjs');
+  const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const call = /rollbackSampler = startMappingSampler\(prefix, undefined, (\(\) => [^;]+)\);/.exec(driver);
+  assert.ok(call, 'the driver starts the sampler with a phase reader');
+  const home = mkdtempSync(join(tmpdir(), 'sampler-driver-'));
+  try {
+    writeFileSync(join(home, 'update-recovery.json'), JSON.stringify({ v: 1, phase: 'restoring' }));
+    // Evaluate the driver's own phase expression, with the names the driver has in scope at that line.
+    const phase = new Function('recoveryRecord', 'cotalHome', `return (${call[1]});`)(recoveryRecord, home);
+    assert.equal(phase(), 'restoring');
+    const sampler = startMappingSampler(home, async () => { await new Promise(done => setTimeout(done, 5)); return []; }, phase);
+    await new Promise(done => setTimeout(done, 40));
+    const { restoreWindow, failures } = await sampler.stop();
+    assert.ok(restoreWindow.from, 'the tick read the recovery record and saw the restore');
+    assert.deepEqual(failures, []);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
