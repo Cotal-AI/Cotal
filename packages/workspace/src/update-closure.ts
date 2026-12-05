@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { readFileSync, rmSync } from "node:fs";
+import { lstatSync, readFileSync, rmSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
@@ -245,7 +245,20 @@ export function liveUpdateClosureOwner(record: UpdateRecovery, lookup = processS
 /** No generation may activate before reconciliation or restoration is verified. */
 export function updateActivationBlocked(): boolean {
   const record = readUpdateRecovery();
-  return record !== undefined && record.phase !== "verified-ready";
+  return linuxUpdateActivationFenced(record) || record !== undefined && record.phase !== "verified-ready";
+}
+
+export function linuxUpdateActivationFenced(record = readUpdateRecovery()): boolean {
+  if (process.platform !== "linux") return false;
+  if (lstatSync(join(homeCotalDir(), "update-linux.json"), { throwIfNoEntry: false })) return true;
+  if (!record) return false;
+  try {
+    const attempt = JSON.parse(readFileSync(join(homeCotalDir(), "update-attempt.json"), "utf8"));
+    return attempt.linuxInterrupted === true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
 }
 
 function activationPath(installation: string): string {

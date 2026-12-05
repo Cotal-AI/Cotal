@@ -89,7 +89,9 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // run alone in a private home, passed, and were gated through `ci-suites.d` fragments.
 // 25 → 34 on 2026-12-05: nine suites that need an installed harness CLI, a uv, or a Browser Use key
 // file joined the list; the fixture arms of the same forks and saved sessions were gated instead.
-const EXPECTED_EXEMPTIONS = 34;
+// 34 → 35 on 2026-12-05: the Linux updater timeout suite starts real transient systemd user units and
+// refuses to run without --real-systemd, which no CI job passes.
+const EXPECTED_EXEMPTIONS = 35;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -128,6 +130,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:auth-oracle-order:live": standing("takes an installed npm prefix and a new evidence directory as arguments"),
   "smoke:seed-child:live": standing("takes a source pack, a target pack and a new private root as arguments"),
   "smoke:retained-reads:live": standing("takes three normal packed closures and a new private root as arguments"),
+  "smoke:auto-update-linux-timeout": standing("starts real transient systemd user units and needs --real-systemd in a disposable account with a systemd user manager"),
   "smoke:deleted-manager-entry": standing("needs an installed cotal-ai directory and an approved nats-server (COTAL_DELETED_MANAGER_INSTALL, COTAL_DELETED_MANAGER_BROKER)"),
   "smoke:backup-restore:live": { reason: "passes every assertion it reaches but ran 3600 s alone in a private home without finishing, still in a scenario that starts a mesh in open mode; the CI smoke shards already carry 42 to 44 of their 60 minutes by their recorded costs", recheckBy: "2027-01-15" },
   "smoke:backup-faults:live": { reason: "passes, in 1289 s alone in a private home; the CI smoke shards already carry 42 to 44 of their 60 minutes by their recorded costs, so it does not fit one", recheckBy: "2027-01-15" },

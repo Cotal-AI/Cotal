@@ -22,6 +22,7 @@ import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.j
 import { connectorConfigDir, findMesh, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath, spaceFromSegment } from "@cotal-ai/workspace";
 import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
+import { boundedLinuxUpdater, recheckLinuxUpdate } from "./update-linux.js";
 import { legacyStopConsentHint, linuxUpdateStopConsent, releaseWatcherActivation, usesHostedGenerationWatcher, waitForLegacySeats } from "./update-watcher-admission.js";
 import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLifecycle } from "./update-generation-win32.js";
 import { assertUpdateDaemon, hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
@@ -421,6 +422,8 @@ function finishDeferredUpdate(reason: string, explicitConsent: unknown, systemdU
 }
 
 const composed: Command = { ...command, async run(args) {
+  const bounded = boundedLinuxUpdater(process.env.COTAL_UPDATE_PARENT ? process.ppid : process.pid);
+  if (process.platform === "linux" && !bounded && args.values.check !== true && !args.values.auto && !args.values.notify) recheckLinuxUpdate();
   const finishRollback = args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT;
   if (finishRollback) finishNativeStartupRollback();
   let hostedSpaces: string[] = [];
@@ -539,7 +542,7 @@ const composed: Command = { ...command, async run(args) {
       }
     }
   }
-  const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux", spawnGlobal: spawnWithWindowsDeferral,
+  const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux" && !bounded, spawnGlobal: spawnWithWindowsDeferral,
     finishDeferredActivation(version: string) {
       const entry = logicalExecutionEntry();
       if (usesHostedGenerationWatcher() && entry) releaseWatcherActivation(entry, version);
@@ -683,7 +686,7 @@ const composed: Command = { ...command, async run(args) {
   }, async preflightReplacement() {
     if (staged && args.values.self === true || admission) return;
     await preflightUpdateReplacement();
-  }, adoptUpdateChild: adoptAutomaticUpdateChild, preparedRestart: () => preparedRestart, async prepareReplacement() {
+  }, adoptUpdateChild: bounded ? async () => false : adoptAutomaticUpdateChild, preparedRestart: () => preparedRestart, async prepareReplacement() {
     const recovery = readUpdateRecovery(), restoring = recovery?.phase === "restoring";
     if (restoring) { preparedRestart = false; if (admission?.disposition !== "deferred" && admission?.disposition !== "retain-hosted") admission = undefined; }
     if (isWaitingRestore(recovery)) daemonObserved = await observeUpdateDaemon() !== undefined;
@@ -733,6 +736,7 @@ const composed: Command = { ...command, async run(args) {
       }
     };
   }, waitForInstalledGeneration: async (version: string, verifyOnly = false) => {
+    if (bounded) return;
     // A daemon doing guarded recovery cannot exit for the restored generation until this child exits.
     if (recoveryAdmission?.phase === "restoring" && admission?.disposition === "retain-hosted" && inheritedAdmission === admission && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") return;
     if (verifyOnly) return waitForInstalledDaemonGeneration(version, { installed: () => true, quiet: true });

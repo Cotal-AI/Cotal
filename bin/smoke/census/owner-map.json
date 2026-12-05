@@ -1424,6 +1424,8 @@
   "env:COTAL_TLS": "pending:config",
   "env:COTAL_TOKEN": "current:join --token",
   "env:COTAL_TOOLS_FILE": "internal:seat session variable the launcher writes for a spawned seat",
+  "env:COTAL_UPDATE_LINUX_RESTORE_ONLY": "internal:handoff between a Cotal process and the child it starts",
+  "env:COTAL_UPDATE_LINUX_UNIT": "internal:handoff between a Cotal process and the child it starts",
   "env:COTAL_UPDATE_NPM": "internal:verified npm executable for an update child",
   "env:COTAL_UPDATE_NPM_NODE": "internal:verified npm runtime for an update child",
   "env:COTAL_UPDATE_PARENT": "internal:handoff between a Cotal process and the child it starts",
