@@ -6,20 +6,60 @@ import { promisify } from "node:util";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { assertSocketPathFits, daemonUserServiceEnv } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
+import { WorkerLaunchFailure } from "./worker-startup-report.js";
 import type { DaemonWorkerHost, ManagerHost, ManagerIdentity, ManagerLaunch } from "./manager-host.js";
 
 import { connectUnixManager, listenUnixManager, readUnixManagerRecord, reapUnixManagerSocket } from "./manager-host-unix.js";
 
 const exec = promisify(execFile);
 const unavailable = "Linux hosted Managers require systemd-run and a running systemd user manager";
+const workerLaunch = Symbol("daemon worker launch");
 
 function processGroup(pid: number): string | undefined {
   return /^0::(\/[^\r\n]*)\n?$/.exec(readFileSync(`/proc/${pid}/cgroup`, "utf8"))?.[1];
 }
 
-async function native(command: string, args: string[], env = daemonUserServiceEnv(), timeout = 8000, message = unavailable): Promise<string> {
+async function workerExitReason(unit: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  try {
+    // CollectMode can unload the failed unit before systemctl can read its exit status.
+    const { stdout } = await exec("journalctl", ["--user", "--boot", "--unit", unit, "--no-pager", "-n", "1", "-o", "json",
+      "--output-fields=EXIT_CODE,EXIT_STATUS", "MESSAGE_ID=98e322203f7a4ed290d09fe03c09fe15"], { env, timeout: 2000, maxBuffer: 4096 });
+    const exit = JSON.parse(stdout);
+    if (exit.EXIT_CODE !== "exited") return;
+    if (exit.EXIT_STATUS === "200") return "systemd could not enter the worker working directory (200/CHDIR)";
+    if (exit.EXIT_STATUS === "203") return "systemd could not execute the worker program (203/EXEC)";
+    if (typeof exit.EXIT_STATUS === "string" && /^[1-9][0-9]{0,2}$/.test(exit.EXIT_STATUS)) return `systemd reported worker exit status ${exit.EXIT_STATUS}`;
+  } catch { /* The journal may not be available to this user. */ }
+}
+
+async function workerLaunchReason(error: { stdout?: string; stderr?: string; code?: string | number; killed?: boolean }, unit: string, env: NodeJS.ProcessEnv): Promise<string> {
+  // Native replies can echo paths, environment assignments or command arguments. Only copy known diagnostics.
+  for (const output of [error.stderr, error.stdout]) {
+    for (const line of output?.split("\n") ?? []) {
+      if (/^Failed to start transient service unit: Operation refused, unit cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service may be requested by dependency only \(it is configured to refuse manual start\/stop\)\.$/.test(line))
+        return "systemd refused manual start of the worker unit (it may be requested by dependency only)";
+      const unitError = /^Failed to start transient service unit: Unit [A-Za-z0-9_.@-]+\.service (already exists|not found|is masked)\.$/.exec(line);
+      if (unitError) return `systemd could not start the worker: a unit ${unitError[1]}`;
+      const reason = /^(Failed to start transient service unit|Failed to connect to (?:bus|(?:the )?(?:system|user) (?:bus|manager))|Failed to find executable .+): (Access denied|Permission denied|Connection refused|No medium found|No such file or directory|Invalid argument|Cannot allocate memory|No space left on device|Operation not permitted)\.?$/.exec(line);
+      if (reason) return `${reason[1]!.startsWith("Failed to find executable ") ? "Failed to find the worker executable" : reason[1]}: ${reason[2]}`;
+    }
+  }
+  if (typeof error.code === "number") {
+    const workerExit = await workerExitReason(unit, env);
+    const exit = `systemd-run exited with code ${error.code}`;
+    return workerExit ? `${workerExit}; ${exit}` : `${exit} without a usable diagnostic`;
+  }
+  if (error.killed) return "systemd-run did not complete before its deadline";
+  if (error.code === "ENOENT") return "systemd-run was not found";
+  if (error.code === "EACCES") return "systemd-run could not be executed: Permission denied";
+  if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "systemd-run exceeded its diagnostic output limit";
+  return "systemd-run did not complete and supplied no usable diagnostic";
+}
+
+async function native(command: string, args: string[], env = daemonUserServiceEnv(), timeout = 8000, message: string | { workerUnit: string } = unavailable): Promise<string> {
   try { return (await exec(command, ["--user", "--no-ask-password", ...args], { env, timeout, maxBuffer: 16_384, windowsHide: true })).stdout.trim(); }
   catch (error) {
+    if (typeof message !== "string") throw new WorkerLaunchFailure(await workerLaunchReason(error as Parameters<typeof workerLaunchReason>[0], message.workerUnit, env));
     const { stdout, stderr } = error as { stdout?: string; stderr?: string };
     const text = stdout?.trim();
     if (command === "systemctl" && args[0] === "show" && text && /^LoadState=not-found$/m.test(text) && /^ActiveState=inactive$/m.test(text)) return text;
@@ -41,12 +81,13 @@ function alive(id: Pick<ManagerIdentity, "pid" | "birth">): boolean {
   throw new Error("Could not verify hosted Manager process lifetime");
 }
 
-async function launchUserUnit(unit: string, { node, args, root, env }: ManagerLaunch, properties: readonly string[] = [], message = unavailable, extraEnv: readonly string[] = []): Promise<void> {
+async function launchUserUnit(unit: string, { node, args, root, env }: ManagerLaunch, properties: readonly string[] = [], message: string | typeof workerLaunch = unavailable, extraEnv: readonly string[] = []): Promise<void> {
   const entries = Object.entries(env).filter(([key, value]) => value !== undefined && (extraEnv.includes(key) || /^(HOME|USER|LOGNAME|PATH|LANG|LC_\w+|TMPDIR|XDG_\w+|COTAL_\w+|DO_NOT_TRACK|NO_COLOR|\w*_PROXY|NODE_EXTRA_CA_CERTS)$/.test(key)));
   const childEnv = { ...daemonUserServiceEnv(), ...Object.fromEntries(entries) };
   await native("systemd-run", ["--quiet", "--collect", "--service-type=exec", `--unit=${unit}`, `--working-directory=${root}`,
     ...properties.map(property => `--property=${property}`), ...entries.map(([key]) => `--setenv=${key}`),
-    "--", ...[node, ...args].map(value => value.replaceAll("$", "$$$$"))], childEnv, 8000, message);
+    "--", ...[node, ...args].map(value => value.replaceAll("$", "$$$$"))], message === workerLaunch ? { ...childEnv, SYSTEMD_COLORS: "0", SYSTEMD_URLIFY: "0" } : childEnv,
+  8000, message === workerLaunch ? { workerUnit: unit } : message);
 }
 
 async function nativeInvocation(unit: string, id: Pick<ManagerIdentity, "pid" | "birth">, subject: string): Promise<string> {
@@ -63,7 +104,7 @@ async function nativeInvocation(unit: string, id: Pick<ManagerIdentity, "pid" | 
 export const linuxDaemonWorkerHost: DaemonWorkerHost = {
   async launch(unit, ownerUnit, launch) {
     if (!/^cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service$/.test(unit) || !/^[A-Za-z0-9_.@-]+\.service$/.test(ownerUnit)) throw new Error("Invalid daemon worker unit identity");
-    await launchUserUnit(unit, launch, [`BindsTo=${ownerUnit}`, "Restart=on-failure", "RestartSec=1s"], "Could not launch the daemon worker with the systemd user manager",
+    await launchUserUnit(unit, launch, [`BindsTo=${ownerUnit}`, "Restart=on-failure", "RestartSec=1s"], workerLaunch,
       ["DBUS_SESSION_BUS_ADDRESS", "npm_config_prefix", "npm_config_registry", "npm_config_cache", "npm_config_userconfig", "npm_config_globalconfig"]);
   },
   async verify(unit, id) {
