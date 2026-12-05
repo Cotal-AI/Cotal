@@ -1,17 +1,18 @@
 /**
- * Keeping a conversation reachable when an Agent SDK host runs it. Such a host, T3 Code among them,
- * stops an idle session's Claude Code process: T3 Code does so 30 minutes after the last turn. That
- * ends this plugin's server, the conversation's Cotal connection and its native reader, so a later
- * message wakes nothing. A host keeps a session that has a background task running, so the
- * conversation runs a silent hold (`monitor.cjs --hold <session>`) as one.
+ * Keeping a conversation reachable when an app runs Claude Code for the person. Such a host, T3 Code
+ * and Orca among them, stops an idle session's Claude Code process: both do so about 30 minutes
+ * after the last turn. That ends this plugin's server, the conversation's Cotal connection or its
+ * pending request, and its native reader, so a later message or the person's decision wakes
+ * nothing. A host keeps a session that has a background task running, so the conversation runs a
+ * silent hold (`monitor.cjs --hold <session>`) as one.
  *
  * Claude Code stops a background command at its `timeout`, 30 minutes unless the call sets a longer
  * one and 2 hours at most, and tells Claude not to restart one that had the longest. So the hold is
  * started with the longest timeout and ends by itself before it, with a line that asks Claude to
  * start the next. That is one short turn every HOLD_MS while the conversation is otherwise idle.
  *
- * Claude may still not start one. So the server marks each session it holds a connection for, the
- * hold marks itself, and the plugin's Stop hook does not let such a session end a turn without a
+ * Claude may still not start one. So the server marks each session it follows a pending request or
+ * holds a connection for, the hold marks itself, and the plugin's Stop hook does not let such a session end a turn without a
  * live hold ({@link holdAnswer}). Each mark names the pid that keeps it, so a mark whose process
  * ended counts as gone.
  */
@@ -28,10 +29,14 @@ export const HOLD_MS = 110 * 60 * 1000;
 /** A Claude Code session id as a mark's file name may carry it. */
 export const HOLD_SESSION = /^[A-Za-z0-9_-]{1,128}$/;
 
-/** Whether an Agent SDK host runs this session, from the entrypoint Claude Code exports. */
-export function sdkHosted(env: NodeJS.ProcessEnv): boolean {
+/** Whether an app runs this session, and so may stop it while it is idle. Only Claude Code's own
+ *  terminal is known to keep an idle session's process, so every other host counts, with no list of
+ *  names: a host chooses the entrypoint it reports (`sdk-ts`, `t3-code`, `orca`), and the Agent SDK
+ *  exports its version to every session it starts whichever name that is. */
+export function hosted(env: NodeJS.ProcessEnv): boolean {
+  if (env.CLAUDE_AGENT_SDK_VERSION) return true;
   const entrypoint = env.CLAUDE_CODE_ENTRYPOINT ?? "";
-  return entrypoint.startsWith("sdk-") || entrypoint === "t3-code";
+  return entrypoint !== "" && entrypoint !== "cli";
 }
 
 const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
@@ -45,12 +50,13 @@ export function holdCommand(node: string, bundlePath: string, session: string): 
 const howToRun = (command: string) =>
   `with the Bash tool, run_in_background set to true and timeout set to ${HOLD_TIMEOUT_MS}: ${command}`;
 
-/** What `cotal_connect` adds in such a session. */
+/** What `cotal_connect` adds in such a session, to a connection and to a request still pending. */
 export function holdAdvice(command: string): string {
-  return "This session runs under a host that stops an idle session (T3 Code does after 30 minutes), " +
-    `which disconnects Cotal and stops incoming messages from waking you. To stay reachable, now run this ${howToRun(command)}\n` +
+  return "This session runs under a host that may stop an idle session (T3 Code and Orca do after about 30 minutes). " +
+    "That ends its Cotal connection or pending request, so no message and no decision by the person can wake you. " +
+    `To stay reachable, now run this ${howToRun(command)}\n` +
     "It prints nothing while it runs, and ends by itself after a while with a line that asks you to run it again; do so each time. " +
-    "Stop it only after cotal_disconnect.";
+    "Stop it only after cotal_disconnect, or once a pending request is denied or expires.";
 }
 
 /** What a hold prints when it ends, which wakes the conversation to start the next one. */
@@ -94,10 +100,22 @@ function marked(session: string, kind: "need" | "hold"): boolean {
   return Number.isInteger(pid) && pid > 0 && alive(pid);
 }
 
-/** Mark `session` as one this process holds a Cotal connection for, or clear that mark. */
-export function markNeeded(session: string, needed: boolean): void {
-  if (needed) writeFileSync(markPath(session, "need"), String(process.pid), { mode: 0o600 });
-  else rmSync(markPath(session, "need"), { force: true });
+/** Why this process has a session marked: a request the person has yet to decide, a connection. */
+const needs = new Map<string, Set<"request" | "connection">>();
+
+/** Mark `session` as one this process follows a pending request or holds a Cotal connection for,
+ *  or clear that reason. The mark stays while either reason does. */
+export function markNeeded(session: string, why: "request" | "connection", needed: boolean): void {
+  const reasons = needs.get(session) ?? new Set();
+  if (needed) reasons.add(why);
+  else reasons.delete(why);
+  if (reasons.size > 0) {
+    needs.set(session, reasons);
+    writeFileSync(markPath(session, "need"), String(process.pid), { mode: 0o600 });
+  } else {
+    needs.delete(session);
+    rmSync(markPath(session, "need"), { force: true });
+  }
 }
 
 /** Mark this process as `session`'s hold until it exits. */
@@ -109,10 +127,11 @@ export function markHold(session: string): void {
   });
 }
 
-/** The Stop hook's answer in such a session: a session with a Cotal connection and no live hold
- *  does not end its turn until it starts one. A Stop that a block already continued passes. */
+/** The Stop hook's answer in such a session: a session with a Cotal connection or a pending request
+ *  and no live hold does not end its turn until it starts one. A Stop that a block already continued
+ *  passes. */
 export function holdAnswer(event: unknown, session: { managed: boolean }): Record<string, unknown> | undefined {
-  if (session.managed || !sdkHosted(process.env)) return undefined;
+  if (session.managed || !hosted(process.env)) return undefined;
   const ev = event as { hook_event_name?: unknown; stop_hook_active?: unknown; session_id?: unknown; agent_id?: unknown } | null;
   if (ev?.hook_event_name !== "Stop" || ev.stop_hook_active === true || ev.agent_id !== undefined) return undefined;
   const id = ev.session_id;
