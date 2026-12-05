@@ -37,10 +37,21 @@ To remove an older unmarked set manually, first stop all local Managers, the dae
 The original shared seed and extension folders remain for legacy processes.
 The first installed reconciliation also selects a separate prefix. A Manager started from another
 copy keeps launching with its original connector generation until it is restarted.
+On macOS and Linux, a hosted Manager running from a retained copy of the desktop app uses the
+connector set for that app installation and release. If the set is missing or lists connectors
+from another release, the background service attempts connector repair once and checks the set again.
+An answering Manager stays up during repair. If a Manager cannot start with the repaired set, the service reports the refusal and leaves it stopped.
+Choose Repair in Background service to set up the app's connectors and start the space again.
 
 ## Execution generations
 
+A bootstrap published by Cotal needs a valid selection for its retained program. If that selection is missing or invalid, startup reports the cause and how to reinstall. A fresh package manager installation can run its own program and reports when it ignores an obsolete retained selection.
+
 After bare npm replacement, read commands use the validated previous retained connector inventory until reconciliation selects the running release's own set. Version reports pending reconciliation, and stale installed runtimes keep their version-skew remedy. These reads do not copy a set, publish selection records or recover a pending promotion in the previous set. Reconciliation still creates a separate current-release copy before changing connectors.
+
+`cotal ext list` and `cotal status` label rows from a previous release or the shared legacy inventory. On macOS and Linux, commands that load retained extensions require the current connector set after normal startup reconciliation. Windows can still pin the previous set and apply its compatibility checks. If a retained copy cannot be kept for the life of the process, loading stops and reports the cause.
+
+When startup reconciliation loads an extension that also supplies the requested command, Cotal uses that command's argument definitions on the same invocation.
 
 If npm cannot fetch a newer version of an optional first-party extension, commands that do not need it can continue. The warning names the pending extension and tells you to run `cotal update` when the registry is reachable. Cotal does not load the stale extension. The next command that reconciles extensions retries without waiting for the one-minute delay used for missing packages already recorded at the current release.
 
@@ -74,7 +85,7 @@ does not start a command.
 
 On a writable POSIX npm or pnpm installation, `cotal update --self` prepares a complete target
 package and its dependencies in retained storage before changing the selected execution.
-On Linux, if the installation keeps its dependencies outside the Cotal package, the background service runs without the rolling worker, so an update restarts the service and its hosted Managers.
+On Linux, the background service can keep its rolling worker and hosted Managers across updates to a pnpm global installation. It first verifies a private copy of the dependencies from the local pnpm store. If the layout is unsupported or the copy cannot be verified, daemon status gives the reason and explains that an update restarts the service and its hosted Managers.
 When staging an update, Cotal restores owner write permission on a read-only retained-generation directory owned by the current account.
 The verified target's declared read-only admission decides Manager, discovery, auth and continuity policy.
 The installed transaction checks archive integrity, entry confinement, its install binding and the native

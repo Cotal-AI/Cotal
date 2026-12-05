@@ -38,7 +38,7 @@
  */
 import type { BrowserContractSource } from "@cotal-ai/core/browser-validators-build";
 import { MANAGER_SET_LIMITS_COMMAND } from "@cotal-ai/core";
-import { MAX_MANAGER_MAX_AGENTS } from "@cotal-ai/workspace";
+import { MAX_MANAGER_MAX_AGENTS } from "@cotal-ai/workspace/manager-seat-limit";
 import type { ManagerVitals } from "./vitals.js";
 import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
 import {

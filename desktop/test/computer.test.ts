@@ -128,7 +128,7 @@ test("one state feeds the window, the pill, the dot and the tray", () => {
   const words: SurfaceWord[] = ["Connected", "Starting", "Offline", "Can't connect", "Sign in required", "Service stopped", "Updating", "Not set up", "Disk full", "Repair needed"];
   const cases: { name: string; input: Parameters<typeof surfaceState>[0]; word: SurfaceWord; dot: "ok" | "waiting" | "problem" }[] = [
     { name: "a space answers", input: { rows: [row], anyConnected: true }, word: "Connected", dot: "ok" },
-    { name: "one refused row cannot make the computer connected", input: { rows: [row, { space: "other", desired: true, observed: "connected", lastRefusal: "The connector could not start." }], anyConnected: true }, word: "Connected", dot: "ok" },
+    { name: "a ready row cannot hide a refused space", input: { rows: [row, { space: "other", desired: true, observed: "connected", lastRefusal: "The connector could not start." }], anyConnected: true }, word: "Can't connect", dot: "problem" },
     { name: "every desired row is refused", input: { rows: [{ space: "one", desired: true, observed: "connected", lastRefusal: "Held by another sign-in." }, { space: "two", desired: true, observed: "connected", lastRefusal: "Held by another sign-in." }], anyConnected: true }, word: "Can't connect", dot: "problem" },
     { name: "a space is starting", input: { rows: [{ ...row, observed: "starting" }], anyConnected: false }, word: "Starting", dot: "waiting" },
     { name: "the network is off", input: { rows: [{ ...row, observed: "offline" }], anyConnected: false }, word: "Offline", dot: "problem" },

@@ -1,5 +1,12 @@
 # @cotal-ai/connector-codex
 
+## 0.196.0
+
+### Minor Changes
+
+- 2f5d60a: A running managed Codex agent's current conversation can now be forked into a new agent from the launch picker, on Linux and while the source is idle. The source seat answers the Manager's fork-source exchange with its rollout and every rollout it was forked from, up to 2 MiB in total. The new seat places them in its own private home, forks there and starts on the fork. A raw `resume` id is still refused. Verified on Codex 0.172.0 and 0.173.0.
+- 2f42199: Codex saved sessions. On Linux, the saved-session launch picker lists up to 16 recent interactive Codex conversations from the operator's own Codex home that were recorded for the exact launch directory. Each row is titled "Codex session" with its date. A selection forks the conversation through the same approved path as a live fork, after reading it again and checking that its store and revision are unchanged. A raw thread id is still refused. The Manager now lists saved sessions for a connector that takes only approved sources (`supportsSnapshotFork`) as well as one that sets `supportsResume`.
+
 ## 0.195.0
 
 No changes in this release.

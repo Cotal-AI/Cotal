@@ -22,7 +22,7 @@
  * and verified; it says nothing about any mesh or Cloud connection.
  */
 import { readFileSync, realpathSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { notifySystemd, notifySystemdStartup } from "./systemd-notify.js";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registry, type Command, type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
@@ -145,6 +145,9 @@ function uptimeText(seconds: number): string {
 function generationSummary(generation: NonNullable<DaemonStatus["generation"]>): string {
   return isWorkflowUpdateWait(generation.waiting) ? generation.waiting : `Installed ${generation.installed}, running ${generation.running}, ${generation.waiting}`;
 }
+function managerStartupRows(startup: NonNullable<DaemonStatus["managers"]>[number]["startup"]): [string, string][] {
+  return startup ? [["Startup elapsed", `${startup.elapsedSeconds}s`], ["Last startup line", startup.lastLine ?? "none received"]] : [];
+}
 function statusView(s: DaemonStatus): Report {
   return { sections: [{ title: "Daemon", blocks: [{ kind: "fields", rows: [["State", s.state], ["Version", s.version], ["Protocol", String(s.protocol)], ["PID", String(s.pid)], ["Started", s.startedAt], ["Uptime", `${Math.round(s.uptimeMs / 1000)}s`], ...(s.diskFull ? [["Disk", "full. Free up space on this computer. Cotal continues by itself once there is room."]] as [string, string][] : [])] }, ...(s.computerNameWarning ? [{ kind: "lines" as const, lines: [s.computerNameWarning] }] : []), ...(s.generation ? [{ kind: "lines" as const, lines: [generationSummary(s.generation)] }] : [])] },
     ...(s.runtimeNotice ? [{ title: "Service runtime", blocks: [{ kind: "lines" as const, lines: [s.runtimeNotice] }] }] : []),
@@ -156,7 +159,7 @@ function statusView(s: DaemonStatus): Report {
       ? [{ kind: "lines" as const, lines: [inventory.message] }]
       : inventory.agents.length ? inventory.agents.map(agent => ({ kind: "fields" as const, rows: [["Name", agent.name], ["Application", agent.application], ["Model", agent.model ?? "not pinned"], ["Space", inventory.space], ["Folder", agent.cwd], ["Started", agent.startedAt], ["State", agent.state]] as [string, string][] }))
         : [{ kind: "lines" as const, lines: ["No agents running. Start agents from the dashboard."] }] })),
-    ...(s.managers ?? []).map((manager) => ({ title: `Manager: ${manager.space}`, blocks: [{ kind: "fields" as const, rows: [["Last observed state", manager.state], ...(manager.connection ? [["Connection", `${manager.connection.state}: ${manager.connection.reason}`]] : []), ["Observed at", manager.observedAt ?? "not yet probed"], ["Instance", manager.instanceId ?? "not registered"], ["PID", String(manager.pid ?? "none")], ["Restarts", String(manager.restarts)], ...(manager.managerVersion ? [["Version", manager.retained ? `${manager.managerVersion} (retained)` : manager.managerVersion]] : []), ...(manager.registrationCleanup ? [["Registration cleanup", manager.registrationCleanup]] : []), ...(manager.lastStop ? [["Last stop", manager.lastStop]] : []), ...(manager.lastExit ? [["Last exit", manager.lastExit]] : []), ...(manager.logError ? [["Log error", manager.logError]] : []), ...(manager.lastRefusal || manager.reason ? [["Last refusal", manager.lastRefusal ?? manager.reason!]] : []), ...(manager.next ? [["Next", manager.next]] : [])] as [string, string][] }] })),
+    ...(s.managers ?? []).map((manager) => ({ title: `Manager: ${manager.space}`, blocks: [{ kind: "fields" as const, rows: [["Last observed state", manager.state], ...managerStartupRows(manager.startup), ...(manager.connection ? [["Connection", `${manager.connection.state}: ${manager.connection.reason}`]] : []), ["Observed at", manager.observedAt ?? "not yet probed"], ["Instance", manager.instanceId ?? "not registered"], ["PID", String(manager.pid ?? "none")], ["Restarts", String(manager.restarts)], ...(manager.managerVersion ? [["Version", manager.retained ? `${manager.managerVersion} (retained)` : manager.managerVersion]] : []), ...(manager.registrationCleanup ? [["Registration cleanup", manager.registrationCleanup]] : []), ...(manager.lastStop ? [["Last stop", manager.lastStop]] : []), ...(manager.lastExit ? [["Last exit", manager.lastExit]] : []), ...(manager.logError ? [["Log error", manager.logError]] : []), ...(manager.lastRefusal || manager.reason ? [["Last refusal", manager.lastRefusal ?? manager.reason!]] : []), ...(manager.next ? [["Next", manager.next]] : [])] as [string, string][] }] })),
   ] };
 }
 
@@ -709,12 +712,6 @@ async function prepareInstalledActivation(running: Awaited<ReturnType<typeof ser
   return false;
 }
 
-function notifySystemdReady(): boolean {
-  if (process.platform !== "linux" || process.env.COTAL_DAEMON_NATIVE_SERVICE !== "1" || !process.env.NOTIFY_SOCKET) return true;
-  const notified = spawnSync("/usr/bin/systemd-notify", ["--ready"], { timeout: 5000, stdio: "pipe" });
-  return !notified.error && notified.status === 0;
-}
-
 async function prepareDaemonStartup(args: ParsedArgs) {
   const { recoverInterruptedUpdate, updateRuntime } = await import("@cotal-ai/cli/update");
   const { recoverExecutionUpdate, executionInstallRoot } = await import("./execution-update.js");
@@ -752,11 +749,20 @@ async function prepareDaemonStartup(args: ParsedArgs) {
   return { observedLiveUpdater, recoveryRuntime, recoverInterruptedUpdate };
 }
 
-async function nativeRuntimeMode() {
+async function nativeRuntimeMode(paths: DaemonPaths, home: string | undefined) {
   const nativeLinux = process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && !!process.env.INVOCATION_ID;
-  const { linkedRuntimeNotice, usesLinkedLinuxRuntime } = await import("./runtime-layout.js");
-  const runtimeNotice = nativeLinux && usesLinkedLinuxRuntime() ? linkedRuntimeNotice : undefined;
-  const entry = nativeLinux ? logicalExecutionEntry() : undefined;
+  if (!nativeLinux) return { nativeLinux, workerEligible: false };
+  const { linkedRuntimeNotice, linkedLinuxRuntime } = await import("./runtime-layout.js");
+  const entry = logicalExecutionEntry();
+  const linked = linkedLinuxRuntime();
+  let runtimeNotice = linked ? linkedRuntimeNotice : undefined;
+  if (entry && linked !== "unsupported" && readReceipt(paths)) {
+    notifySystemdStartup("Preparing the Linux daemon owner runtime");
+    const reason = await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2), linked === "pnpm");
+    runtimeNotice = reason ? `${linkedRuntimeNotice} Private runtime copy refused: ${reason}` : undefined;
+  } else if (linked === "unsupported") {
+    runtimeNotice = `${linkedRuntimeNotice} Private runtime copy refused: unrecognized virtual store layout.`;
+  }
   return { nativeLinux, runtimeNotice, entry, workerEligible: entry !== undefined && runtimeNotice === undefined };
 }
 
@@ -769,8 +775,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     return runNativeDaemonWorker(paths, home, binVersion(), unit);
   }
   const { paths, home } = resolveTarget(args);
-  const { nativeLinux, runtimeNotice, entry, workerEligible } = await nativeRuntimeMode();
-  if (workerEligible && readReceipt(paths)) await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2));
+  const { nativeLinux, runtimeNotice, entry, workerEligible } = await nativeRuntimeMode(paths, home);
   // The app's Background service log reads a private daemon.log; set it up before anything below can fail.
   if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.platform !== "win32") await privateServiceLog(args);
   const { observedLiveUpdater, recoveryRuntime, recoverInterruptedUpdate } = await prepareDaemonStartup(args);
@@ -826,7 +831,7 @@ async function serve(args: ParsedArgs): Promise<void> {
   if (running.workerReady) {
     try { await running.workerReady; }
     catch (error) { await running.close(true); throw error; }
-    if (!notifySystemdReady()) { await running.close(true); throw new Error("could not notify systemd that the daemon owner is ready"); }
+    if (!notifySystemd("--ready", "--status=Daemon worker is ready")) { await running.close(true); throw new Error("could not notify systemd that the daemon owner is ready"); }
     process.stdout.write(`daemon ready at ${running.paths.socket}\n`);
     void observe();
     const stop = () => { provenance.abort(); void running.close(); };
@@ -841,7 +846,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     catch (error) { if (error instanceof HostedWorkflowsActive) return error.message; throw error; }
   };
   updates = automaticUpdates({ version: binVersion(), eligible: () => home === undefined && (owned || (ownershipPending ? "pending" : false)), prepare: async () => { if (running.status().hostedHandoff && !isWaitingRestore(readUpdateRecovery())) return; const seats = await running.generationSeats(); if (seats.some(row => row.seats > 0)) throw new Error("running agents remain"); }, workflowWait, abort: async () => {}, report: line => process.stderr.write(`${line}\n`) }, running.observeDiskFull);
-  if (!notifySystemdReady()) {
+  if (!notifySystemd("--ready")) {
     await updates.close();
     await running.close(true);
     throw new Error("could not notify systemd that the daemon is ready");

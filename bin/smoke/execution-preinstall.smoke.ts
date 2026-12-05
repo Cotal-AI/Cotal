@@ -72,7 +72,7 @@ syncBuiltinESMExports();\n`);
   assert.equal(decision.admission.disposition, "deferred");
   assert.equal(decision.admission.occupied, null, "unreadable custody is not zero work");
   assert.equal(decision.occupied, 0, "released updaters refuse a receipt whose occupied is not a non-negative integer");
-  assert.match(decision.admission.reason, /machine daemon custody could not be checked: .*no installed unit/);
+  assert.equal(decision.admission.reason, "machine daemon custody could not be checked: Cotal couldn't read its background service record.");
   if (missingRuntimeEnv) {
     const result = run(request, missingRuntimeEnv);
     assert.equal(result.status, 0, result.stderr);

@@ -64,6 +64,13 @@ for (const model of ["xai/grok-4.6", "openai/gpt-5.6-sol-fast", "google/gemini-2
   // A refusal that does not name the working route leaves the operator to guess it.
   check(`the ${model} refusal points at the connector that can serve it`, !!msg && /opencode/.test(msg), msg);
 }
+{
+  const launchOptions = { model: "xai/grok-4.6" };
+  const msg = refusalFor({ launchOptions });
+  check("a provider-prefixed native model is refused at launch", msg?.includes('cannot serve model "xai/grok-4.6"') === true, msg);
+  const validation = refusalFor({ model: "opus", launchOptions, validateOnly: true });
+  check("launch validation refuses a provider-prefixed native override of a valid pin", validation?.includes('cannot serve model "xai/grok-4.6"') === true, validation);
+}
 
 // ---- THE AGENT FILE, which is the route that actually bit ----------------------------------------
 // The seats in the incident carried `model:` in frontmatter, not on the spawn call. The launcher
@@ -99,6 +106,9 @@ for (const model of ["claude-opus-5-5", undefined]) {
 // exemption has to be exercised. An exemption no cell enters is an exemption nobody knows is broken.
 const arn = "arn:aws:bedrock:us-east-1:1234:inference-profile/us.anthropic.claude-opus-5";
 check(`an arn: model carrying a slash is NOT refused`, refusalFor({ model: arn }) === null);
+const nativeArn = launch({ model: "opus", launchOptions: { model: arn } });
+const nativeArnModels = nativeArn.args.flatMap((arg, i) => arg === "--model" ? [nativeArn.args[i + 1]] : []);
+check("a native Bedrock ARN is the only model argument and labels the seat", nativeArnModels.length === 1 && nativeArnModels[0] === arn && nativeArn.env?.COTAL_MODEL === arn);
 
 // ---- The environment must not disagree with reality on a refusal -------------------------------
 // `COTAL_MODEL` is what an operator greps to find out what a seat is running; it is the signal that
@@ -187,7 +197,7 @@ for (const variant of ["extreme", "minimal", "HIGH"]) {
 //
 // A count is the only thing that sees a cell that is not there. It is a real assertion and it is
 // allowed to fail on a legitimate edit: change the cases above and change this number deliberately.
-const EXPECTED = 48;
+const EXPECTED = 51;
 check(
   `every cell ran - ${EXPECTED} expected, a conditional cell that vanishes is invisible without this`,
   passed() + failed() === EXPECTED, // counted BEFORE this check lands, so it counts the cells above it

@@ -144,6 +144,10 @@ export function boundedCells(plan) {
     add(platform, "installer", "daemon-scheduler");
   }
   add("linux", "npm", "agent-stop-consent");
+  if (compareVersions(plan.targetVersion, "0.195.0") >= 0) {
+    add("linux", "npm", "aged-state", null, { sourceVersion: "0.192.0" });
+    cells.at(-1).requiredAssertions.push("aged-scheduler", "aged-history", "aged-native-service", "aged-manager-stability", "aged-connector-generation", "aged-seat");
+  }
   add("linux", "npm", "standalone-stop-consent");
   add("linux", "npm", "foreign-config-recovery");
   add("linux", "npm", "container-manager");

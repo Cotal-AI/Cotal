@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { claimUpdateClosureAccess, codeSpan, connectorConfigDir, deferredUpdateActivation, installationWriter, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, recordUpdateActivation, updateActivationBlocked } from "@cotal-ai/workspace";
+import { claimUpdateClosureAccess, codeSpan, connectorConfigDir, deferredUpdateActivation, executionIdentity, extensionProvides, hasCurrentConnectorSelection, installationWriter, installedExtensionVersion, isReleaseExtension, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, recordUpdateActivation, updateActivationBlocked } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { fileURLToPath } from "node:url";
 import { ManagerStartupError } from "./manager-start-failure.js";
@@ -50,6 +50,22 @@ export async function reconcileHostedConnectors(version: string): Promise<void> 
     if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   await reconcileInstalledGeneration();
+}
+
+/** An app's hosted Manager must use its current connector set before launch or replacement. */
+export function hostedAppConnectorMismatch(version: string): string | undefined {
+  const identity = executionIdentity();
+  if (!identity || !existsSync(join(dirname(dirname(identity.loadedEntry)), "desktop-runtime.json"))) return;
+  if (process.platform !== "win32" && !hasCurrentConnectorSelection())
+    return `This Cotal app has no selected connector set for ${version}.`;
+  for (const entry of loadExtensionsManifest().extensions) {
+    if (!isReleaseExtension(entry) || !extensionProvides(entry).some(provider => provider.kind === "connector" || provider.kind === "connector-setup")) continue;
+    const installed = entry.version === version ? installedExtensionVersion(entry.pkg) : entry.version;
+    if (installed !== version)
+      return installed
+        ? `Connector ${entry.pkg}@${installed} does not match this Cotal app's version ${version}.`
+        : `Connector ${entry.pkg} is missing from this Cotal app's ${version} connector set.`;
+  }
 }
 
 function packageFile(): string {

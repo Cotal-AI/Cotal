@@ -16,7 +16,8 @@ import { readUpdatePending } from "../lib/update-pending.js";
 import { offlineRemovalNeedsCache } from "../lib/extension-remove-cache.js";
 import { assertSeedRemovalIdle, runSeed } from "../seed/reconcile.js";
 import { assertStageVerifier, createExtensionScratch, stageExtensions } from "../lib/extension-stage.js";
-import { connectorConfigDir, copyConnectorTree, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, withConnectorWrite } from "@cotal-ai/workspace";
+import { connectorConfigDir, connectorInventoryOrigin, copyConnectorTree, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, withConnectorWrite } from "@cotal-ai/workspace";
+import { extensionInventoryNote } from "../lib/version.js";
 import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, ExtensionLoadError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
 import { displayCmd, displayRemedy, selfArgv } from "../lib/self-exec.js";
 import { spawnSync } from "node:child_process";
@@ -1059,6 +1060,7 @@ export interface ExtensionRow {
   readonly pkg: string;
   /** The manifest pin recorded at add time. */
   readonly version: string;
+  readonly note?: string;
   /** What `ext add` was given, when recorded. */
   readonly spec?: string;
   /** Whether the built-in seed installed the entry. */
@@ -1098,8 +1100,10 @@ function list(presentation: Presentation): void {
     }
     return [{ code: "DEPENDENCY_UNAVAILABLE", target: { pkg: entry.pkg }, message: `Extension ${entry.pkg} ${problem}. ${extensionReinstallAdvice(entry)}` }];
   })];
+  const origin = connectorInventoryOrigin();
+  const items = entries.map(entry => extensionRow(entry, extensionInventoryNote(origin, entry.version)));
   writeResult(presentation, {
-    command: "ext", target: null, result: { kind: "extensions", root: extensionsDir(), items: entries.map(extensionRow) },
+    command: "ext", target: null, result: { kind: "extensions", root: extensionsDir(), items },
     warnings,
     ...(missing.length ? { completeness: "partial" as const, partial: { message: "the installed extensions could not be listed", remedy: pending.kind === "unreadable" ? pending.instruction : undefined } } : warnings.length ? { completeness: "partial" as const, partial: { message: "Some recorded extension packages could not be verified." } } : {}),
   }, (result) => extensionsView(result, missing.length > 0));
@@ -1111,7 +1115,7 @@ function extensionsView(r: { readonly root: string; readonly items: readonly Ext
       { title: "Extensions", blocks: inventoryMissing ? [{ kind: "lines", lines: ["The extensions inventory is missing."] }] : r.items.length ? [{
         kind: "table",
         columns: [{ key: "pkg", label: "Package" }, { key: "version", label: "Version" }, { key: "source", label: "Source" }, { key: "provides", label: "Provides" }],
-        rows: r.items.map((row) => ({ pkg: row.pkg, version: row.version, source: row.seeded ? "included" : "added", provides: { text: row.provides.join(", "), tone: "hint" } })),
+        rows: r.items.map((row) => ({ pkg: row.pkg, version: row.note ? `${row.version} (${row.note})` : row.version, source: row.seeded ? "included" : "added", provides: { text: row.provides.join(", "), tone: "hint" } })),
       }] : [{ kind: "lines", lines: ["No extensions installed."] }] },
       { blocks: [{ kind: "lines", lines: [{ text: "Cotal manages these packages separately from npm's global installation.", tone: "hint" }] }] },
       { title: "Next", blocks: [{ kind: "commands", items: [
@@ -1123,10 +1127,11 @@ function extensionsView(r: { readonly root: string; readonly items: readonly Ext
   };
 }
 
-function extensionRow(e: InstalledExtension): ExtensionRow {
+function extensionRow(e: InstalledExtension, note?: string): ExtensionRow {
   return {
     pkg: e.pkg,
     version: e.version,
+    ...(note ? { note } : {}),
     ...(typeof e.spec === "string" ? { spec: e.spec } : {}),
     seeded: e.source === "seeded",
     provides: extensionProvides(e).map((ref) => `${ref.kind}:${ref.name}`),

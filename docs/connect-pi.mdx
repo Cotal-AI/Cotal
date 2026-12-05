@@ -126,6 +126,8 @@ cotal spawn --harness pi --resume <pi-session-id>
 ```
 
 Pi forks the source session and leaves its transcript unchanged.
+On Linux, the launch picker can also fork a running managed Pi agent's current session into a new agent while the source is idle.
+See [Delivery confirmation](pi-connector-reference.mdx#delivery-confirmation) for the versions and limits.
 Automatic crash recovery requires the runtime to prove that all prior local work has ended, including detached tools.
 The built-in PTY runtime cannot provide that proof, so a crashed Pi seat is retired without an automatic restart.
 Its tools may still be running; check their outcome before starting the work again. A deliberate stop does not restart the seat.

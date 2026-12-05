@@ -572,7 +572,7 @@ test("automatic tick retries wait ten minutes but hide, fresh check and button a
   } finally { a.dom.window.close(); }
 });
 
-test("relaunch after a refused Windows setup shows code 20 in Settings without immediately re-running apply", async () => {
+test("relaunch after a refused Windows setup names running agents without immediately re-running apply", async () => {
   const reason = "Setup code 20: 1 agent(s) are running. Stop them and choose Retry.";
   const a = await app({
     installed: true,
@@ -583,7 +583,7 @@ test("relaunch after a refused Windows setup shows code 20 in Settings without i
   });
   try {
     assert.equal(a.applyArgs.length, 0, "post-refusal relaunch must not immediately re-invoke apply on startup");
-    assert.match(a.node("applied-update").textContent!, /Setup code 20: 1 agent\(s\) are running/);
+    assert.match(a.node("applied-update").textContent!, /wasn't installed because agents are still running/);
     for (let i = 0; i < 30; i++) { a.advance(1000); await a.tick(); }
     assert.equal(a.applyArgs.length, 0, "tick cooldown holds after a refused setup relaunch");
     await a.emit("desktop-open-settings");
@@ -671,7 +671,7 @@ test("a window opened during a running setup says the update is in progress, not
   try {
     assert.equal(a.node("connection-title").textContent, "Cotal is being updated");
     assert.doesNotMatch(a.doc.body.textContent ?? "", /Setup was interrupted/);
-    assert.equal(a.node("recover").textContent, "Check again");
+    assert.equal(a.node("recovery-panel").hidden, true);
     assert.equal(a.node("machine-details").textContent, "Computer information is unavailable while setup is incomplete.");
     assert.equal(a.calls.some(call => call.op === "install" || call.op === "status"), false);
   } finally { a.dom.window.close(); }
@@ -962,7 +962,7 @@ test("finding 8: after applying, one line says what was fixed and only what stil
     assert.deepEqual(rows, ["1 space has stopped on this computer.Repair again"], "no done step, no step that was already fine, no grey sentence");
     assert.equal(a.node("notice").hidden, true, "no boxed sentence repeats the line");
     assert.equal(a.node("repair-cancel").hidden, true, "no Cancel once finished");
-    assert.equal(a.node("repair-apply").textContent, "Done");
+    assert.equal(a.node("repair-apply").textContent, "Home");
   } finally { a.dom.window.close(); }
 });
 
@@ -1090,7 +1090,6 @@ test("a service start that does not answer within 15 seconds offers Repair, whic
   const a = await app({ installed: true });
   try {
     await a.click("login"); await a.login();
-    const before = a.node("connection-title").textContent;
     await a.stopByYou();
     await a.tick();
     assert.equal(a.node("connection-title").textContent, "The background service is stopped");
@@ -1123,10 +1122,10 @@ test("a service start that does not answer within 15 seconds offers Repair, whic
     const applied = a.calls.filter(call => call.op === "repair-apply");
     assert.equal(applied.length, 1);
     assert.deepEqual(JSON.parse(JSON.stringify(applied[0])), { op: "repair-apply", digest: "d".repeat(64), consent: [] });
-    assert.equal(a.node("repair-apply").textContent, "Done");
+    assert.equal(a.node("repair-apply").textContent, "Home");
     await a.click("repair-apply");
     assert.equal(a.node("repair-panel").hidden, true);
-    assert.equal(a.node("connection-title").textContent, before);
+    assert.equal(a.node("connection-title").textContent, "Welcome to Cotal");
     assert.equal(a.node("recovery-panel").hidden, true);
     assert.equal(a.node("details").hidden, true);
   } finally { a.dom.window.close(); }
@@ -1174,7 +1173,7 @@ for (const option of ["ownProviderFailed", "oldDaemon"] as const) test(`${option
   } finally { a.dom.window.close(); }
 });
 
-test("tray Settings preserves the chooser and dashboard retains the verified target while hidden polling continues", async () => {
+test("Home closes the chooser and the tray dashboard retains the verified target while hidden polling continues", async () => {
   const a = await app({ installed: true, connected: true });
   try {
     await a.click("another-space");
@@ -1183,7 +1182,7 @@ test("tray Settings preserves the chooser and dashboard retains the verified tar
     assert.equal(a.node("settings-panel").hidden, false);
     await a.click("view-connection");
     assert.equal(a.node("connection-view").hidden, false);
-    assert.equal(a.node("space-panel").hidden, false);
+    assert.equal(a.node("space-panel").hidden, true);
     assert.equal(a.node("connected-spaces").hidden, false);
     assert.equal(a.node("connection-title").textContent, "This computer is connected");
     await a.emit("desktop-open-dashboard");
@@ -1346,7 +1345,7 @@ test("linked first run needs sign-in approval then connect, with one panel and s
     assert.equal(a.node<HTMLButtonElement>("connect").disabled, false);
     await a.click("connect");
     assert.equal(a.node("connect-panel").hidden, true);
-    assert.deepEqual([...a.doc.querySelectorAll<HTMLElement>("#setup-progress li")].map(li => li.dataset.state), ["done", "done", "done", "running", "waiting"]);
+    assert.deepEqual([...a.doc.querySelectorAll<HTMLElement>("#setup-progress li")].map(li => li.dataset.state), ["done", "done", "running", "waiting", "waiting"]);
     assert.equal(a.node<HTMLDetailsElement>("details").open, false);
     assert.match(a.node("setup-lines").textContent!, /opaque diagnostic/);
     assert.doesNotMatch(a.node("setup-progress").textContent!, /opaque diagnostic/);
@@ -1440,6 +1439,41 @@ test("personal space is selected without a chooser and still requires consent", 
     assert.equal(a.node("space-panel").hidden, true);
     assert.match(a.node("selected-space").textContent!, /your personal space, My team/);
     assert.equal(a.calls.filter(r => r.op === "setup").length, 0);
+  } finally { a.dom.window.close(); }
+});
+
+test("Add to another space refreshes the catalog before claiming all spaces are connected", async () => {
+  const options = { installed: true, connected: true, count: 1 };
+  const a = await app(options);
+  try {
+    const select = a.node<HTMLSelectElement>("space");
+    assert.equal(select.querySelector('[value="other"]'), null);
+    options.count = 2; // The account gained a space since Desktop first read it.
+    const start = a.calls.length;
+    await a.click("another-space");
+    assert.equal(a.calls.slice(start).filter(r => r.op === "spaces" && r.refresh === true).length, 1);
+    assert.equal(select.querySelector<HTMLOptionElement>('[value="other"]')?.disabled, false);
+    assert.equal(select.querySelector<HTMLOptionElement>('[value="team"]')?.disabled, true);
+    assert.equal(select.value, "");
+    assert.equal(a.node("space-panel").hidden, false);
+    assert.equal(a.node("no-other-spaces").textContent, "");
+    assert.equal(a.calls.slice(start).some(r => r.op === "setup" || r.op === "service-disconnect"), false);
+  } finally { a.dom.window.close(); }
+});
+
+test("Add to another space offers a retry instead of an all-connected verdict after refresh fails", async () => {
+  const options = { installed: true, connected: true, ownProviderFailed: true, count: 1 };
+  const a = await app(options);
+  try {
+    await a.click("another-space");
+    assert.doesNotMatch(a.node("no-other-spaces").textContent!, /Every space/);
+    assert.equal(a.node("sync").closest("[hidden]"), null);
+    assert.match(a.node("no-other-spaces").textContent!, /could not.*refresh|could not.*check/i);
+    options.ownProviderFailed = false; options.count = 2;
+    await a.click("sync");
+    assert.equal(a.node<HTMLSelectElement>("space").querySelector<HTMLOptionElement>('[value="other"]')?.disabled, false);
+    assert.equal(a.node("no-other-spaces").textContent, "");
+    assert.equal(a.calls.some(r => r.op === "setup" || r.op === "service-disconnect"), false);
   } finally { a.dom.window.close(); }
 });
 

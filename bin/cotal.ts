@@ -154,7 +154,8 @@ export function executionInventory(root: string, installedSource = false): Execu
   const check = (path: string): void => {
     if (installedSource) {
       const info = lstatSync(path);
-      if (info.uid === process.getuid?.() && (info.mode & 0o002) === 0 && process.getgroups?.().includes(info.gid)) return;
+      if (typeof process.getuid === "function" && info.uid === process.getuid() && (info.mode & 0o002) === 0 &&
+          typeof process.getgroups === "function" && process.getgroups().includes(info.gid)) return;
     }
     protectedExecutionEntry(path);
   };
@@ -234,10 +235,16 @@ export function observeExecutionVersion(root: string): string {
   return meta.version;
 }
 
-function executionProgram(root: string, verifyInventory: boolean): { root: string; entry: string; retained: boolean } {
+function executionProgram(root: string, verifyInventory: boolean, warn?: (message: string) => void): { root: string; entry: string; retained: boolean } {
   const installed = realpathSync.native(root), descriptorPath = executionDescriptorPath(installed);
   const initial = () => ({ root: installed, entry: import.meta.url.endsWith(".ts") && installed === realpathSync.native(dirname(fileURLToPath(import.meta.url)))
     ? join(installed, "cotal-program.ts") : join(installed, "dist", "cotal-program.js"), retained: false });
+  const published = () => PUBLISHED.test(readFileSync(join(installed, "dist", "cotal.js"), "utf8"));
+  const superseded = (reason: string) => {
+    if (published()) throw new Error(`cannot select the published Cotal program: ${reason}`);
+    if (warn) warn(`Ignoring the retained Cotal selection because ${reason}. Running the package manager's installed program.`);
+    return initial();
+  };
   if (existsSync(join(installed, "desktop-runtime.json"))) {
     if (existsSync(descriptorPath) || existsSync(executionStore(installed)))
       throw new Error("retained execution generations are unavailable on the desktop runtime");
@@ -248,10 +255,16 @@ function executionProgram(root: string, verifyInventory: boolean): { root: strin
   try { value = executionRecord(descriptorPath); }
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return initial();
+    if (code === "ENOENT") {
+      if (published()) throw new Error(`cannot select the published Cotal program: the selection file is missing at ${descriptorPath}`);
+      return initial();
+    }
     // Another account's store that this account cannot read. A bootstrap the package manager
     // installed carries no publication line, and no descriptor selects a generation for it.
-    if ((code === "EACCES" || code === "EPERM") && !PUBLISHED.test(readFileSync(join(installed, "dist", "cotal.js"), "utf8"))) return initial();
+    if ((code === "EACCES" || code === "EPERM") && !published()) {
+      if (warn) warn(`Cannot read the retained Cotal selection at ${descriptorPath} (${code}). Running the package manager's installed program.`);
+      return initial();
+    }
     throw error;
   }
   const descriptor = object(value), binding = object(descriptor.binding), current = executionBinding(installed);
@@ -269,22 +282,22 @@ function executionProgram(root: string, verifyInventory: boolean): { root: strin
             launch.path !== join(installed, "package.json")) {
           const route = lstatSync(launch.path as string, { bigint: true });
           if (String(route.dev) !== launch.dev || String(route.ino) !== launch.ino ||
-              String(route.birthtimeNs) !== launch.birth || String(route.ctimeNs) !== launch.ctime) return initial();
+              String(route.birthtimeNs) !== launch.birth || String(route.ctimeNs) !== launch.ctime) return superseded("its recorded launch route changed");
         }
         throw error;
       }
       if (currentLaunch.entry !== launch.entry || currentLaunch.path !== launch.path || currentLaunch.dev !== launch.dev ||
-          currentLaunch.ino !== launch.ino || currentLaunch.birth !== launch.birth) return initial();
+          currentLaunch.ino !== launch.ino || currentLaunch.birth !== launch.birth) return superseded("its recorded launch route changed");
       // ctime can change on an unchanged npm manifest. Keep it for the symlinked launch route.
-      if (currentLaunch.path !== join(installed, "package.json") && currentLaunch.ctime !== launch.ctime) return initial();
-    } catch (error) { if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code || "")) return initial(); throw error; }
+      if (currentLaunch.path !== join(installed, "package.json") && currentLaunch.ctime !== launch.ctime) return superseded("its recorded launch route changed");
+    } catch (error) { if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code || "")) return superseded("its recorded launch route is missing"); throw error; }
   }
   const matches = (candidate: Record<string, unknown>): boolean => candidate.name === current.name && candidate.version === current.version && candidate.bootstrapSha256 === current.bootstrapSha256;
   if (descriptor.bindings !== undefined && (!Array.isArray(descriptor.bindings) || descriptor.bindings.length > 4 ||
       descriptor.bindings.some(value => { const item = object(value); return item.name !== "cotal-ai" || typeof item.version !== "string" || !item.version || typeof item.bootstrapSha256 !== "string" || !HASH.test(item.bootstrapSha256); })))
     throw new Error("invalid execution transition bindings");
   const transition = descriptor.bindings as Record<string, unknown>[] | undefined;
-  if (!matches(binding) && (!transition || !transition.some(matches))) return initial();
+  if (!matches(binding) && (!transition || !transition.some(matches))) return superseded("it does not match the installed bootstrap and package manifest");
   if (descriptor.v !== 1) throw new Error(`unsupported execution descriptor version ${String(descriptor.v)}`);
   if (process.platform === "win32") throw new Error("retained execution generations are unavailable on Windows");
   const generation = object(descriptor.generation);
@@ -369,7 +382,7 @@ export function startExecutionProgram(): void {
   let selected: ReturnType<typeof selectExecutionProgram> | undefined;
   const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), import.meta.url.endsWith(".ts") ? "." : "..");
   if (startedHere() && refuseDoomedStagedCheck(realpathSync.native(packageRoot))) return;
-  try { selected = selectExecutionProgram(packageRoot); }
+  try { selected = executionProgram(packageRoot, true, message => process.stderr.write(`${message}\n`)); }
   catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}; reinstall with npm install -g cotal-ai@latest\n`);
     process.exitCode = 1;

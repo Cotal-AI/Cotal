@@ -569,7 +569,7 @@ function readExtensions(gaps: Gaps): StatusResult["extensions"] {
   }
   const { versions, unreadable, remedy } = readExtensionVersions();
   if (unreadable !== undefined) gaps.add("EXTENSIONS_UNREADABLE", `the extensions manifest could not be read: ${unreadable}${remedy ? `. ${remedy}` : ""}`);
-  return { root, items: unreadable === undefined ? versions.map((e) => ({ package: e.pkg, label: e.label, version: e.version })) : null };
+  return { root, items: unreadable === undefined ? versions.map(({ pkg, ...entry }) => ({ package: pkg, ...entry })) : null };
 }
 
 /** Read the delivery responder axis for the bare-status rows (#1576).

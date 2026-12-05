@@ -9,7 +9,6 @@ import { bindManagerCleanup } from "./manager-cleanup.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { managerStartupCode } from "./manager-start-failure.js";
 import { serveManagerUnit } from "./manager-unit.js";
-import { logManagerUnit } from "./manager-unit-log.js";
 import { matchesManagerInvocation, readManagerWithdrawal } from "./manager-withdrawal.js";
 
 // Reports are observational. Teardown still obtains authority directly after its parent leaves.
@@ -54,7 +53,6 @@ const command: Command = {
       const row = target && typeof space === "string" ? readManagerWithdrawal(home, space) : undefined;
       return !!(row?.local && !row.completed && target && matchesManagerInvocation(row, target));
     } };
-    if (unit) logManagerUnit(process.cwd());
     provider.managerServiceAuthority = async (request) => {
       bindManagerCleanup(home, request.request.space, request.request.instanceId);
       control.send({ kind: "manager-instance", instanceId: request.request.instanceId });

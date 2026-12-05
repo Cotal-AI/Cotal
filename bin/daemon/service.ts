@@ -153,7 +153,7 @@ export interface ServiceConnections {
   status(space: string): ServiceConnectionResult;
   snapshot?(): readonly ServiceConnectionResult[];
   /** Connect every space with a recorded intent. Resolves with the spaces that reached `connected`. */
-  resume(): Promise<readonly string[]>;
+  resume(progress?: (completed: number, total: number) => void): Promise<readonly string[]>;
   /** Cancel retries and close every connection, source and endpoint. Used at daemon shutdown. */
   close(): Promise<void>;
 }
@@ -474,7 +474,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     },
     status: (space) => result(space),
     snapshot: () => [...live.keys()].map(result),
-    async resume() {
+    async resume(progress) {
       let entries: string[];
       try { entries = readdirSync(join(home, "daemon")); } catch { return []; }
       const spaces: string[] = [];
@@ -482,7 +482,11 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
         const space = intentSpace(join(home, "daemon", entry, "service-connect.json"));
         if (space !== undefined) spaces.push(space);
       }
-      const settled = await Promise.all(spaces.map((space) => serial(space, () => connectRemembered(space))));
+      let completed = 0;
+      const settled = await Promise.all(spaces.map((space) => serial(space, () => connectRemembered(space)).then(result => {
+        progress?.(++completed, spaces.length);
+        return result;
+      })));
       return settled.filter((r) => r.state === "connected").map((r) => r.space);
     },
     async close() {

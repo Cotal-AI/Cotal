@@ -27,6 +27,7 @@ import {
   spaceStreamsExpected,
   shownTime,
   concreteChannelProblem,
+  namedHistoryFilter,
 } from "@cotal-ai/workspace";
 import { credentialEnded } from "../lib/connect.js";
 import { spaceChoiceRemedy } from "../lib/choose-target.js";
@@ -440,7 +441,7 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
     }
     warnings.push({ code: "CHANNELS_UNREAD", target: req.target, message: `the channel list could not be read, so its retained count is unknown: ${(e as Error).message}` });
   }
-  const channels = req.channel !== undefined ? [req.channel] : (listed ?? []).map((row) => row.channel);
+  let channels = req.channel !== undefined ? [req.channel] : (listed ?? []).map((row) => row.channel);
 
   let read: HistoryItem[] = [];
   let olderRetained: boolean | null = null;
@@ -451,7 +452,14 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
     try {
       // One extra matching post locates the boundary even when other channels interleave.
       const limit = req.since?.kind === "seq" ? Math.min(req.limit + 1, Number.MAX_SAFE_INTEGER) : req.limit;
-      rows = await ep.multiChannelHistory(channels, { limit });
+      const filter = req.channel === undefined && conn.creds && !conn.bearer ? namedHistoryFilter(conn.space, credsClaims(conn.creds)) : undefined;
+      if (filter) {
+        const named = channels.filter(filter);
+        if (channels.length && !named.length) throw new CommandFailure("refused", "PERMISSION_DENIED", "this credential has no usable named history grant for the listed channels", { target: req.target });
+        if (named.length < channels.length) warnings.push({ code: "CHANNELS_DENIED", target: req.target, message: "channel history is limited to the channels this credential's reader grants cover" });
+        channels = named;
+      }
+      rows = await ep.multiChannelHistory(channels, filter ? { limit, batch: 1 } : { limit });
     } catch (e) {
       if (denial(e)) throw new CommandFailure("refused", "PERMISSION_DENIED", `this identity may not read ${req.channel ? `#${req.channel}` : "channel history"} in ${conn.space}: ${(e as Error).message}`, { target: req.target });
       if (/wildcard|not a valid channel|channel name/i.test((e as Error).message)) throw usage((e as Error).message);

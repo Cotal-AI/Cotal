@@ -39,4 +39,5 @@ for (const { platform, arch, dir } of inputs) {
   assert.equal(sha256(readFileSync(join(dest, nativeFile(platform)))), receipts.get(`${platform}-${arch}`).sha256);
   verifyNative(platform, arch, dest, source);
 }
+execFileSync(process.execPath, [join(repo, "extensions/connector-claude-code/scripts/stage-win32-creation.mjs"), "--all"], { stdio: "inherit" });
 console.log("Native process identity: Windows and macOS, x64 and arm64, source-matched builds assembled");

@@ -341,7 +341,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
 
   let attached: Promise<void>;
   let resumed: Promise<void>;
-  function start(isClosed: () => boolean, resumeServices: () => Promise<void>): void {
+  function start(isClosed: () => boolean, resumeServices: (progress?: (completed: number, total: number) => void) => Promise<void>): void {
     attached ??= managers.attachUnits();
     resumed = attached.then(() => account.start()).then(() => reconciler.serial(async () => {
       if (isClosed()) return;

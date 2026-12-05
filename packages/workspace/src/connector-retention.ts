@@ -660,11 +660,15 @@ function snapshotConfig(path: string | undefined, previous?: string, selectedPat
   return config;
 }
 
-function updateSnapshot(id: { entry: string; version: string; path: string }): string | undefined {
+function extensionStageConfig(): boolean {
   // Extension validation temporarily selects its private stage through XDG_CONFIG_HOME.
   const parent = dirname(globalConfigDir());
-  if ((basename(parent) === "config" && basename(dirname(parent)).startsWith(".extensions.stage-")) ||
-      (process.platform === "win32" && /^\.s-[A-Za-z0-9]{6}$/.test(basename(parent)))) return;
+  return (basename(parent) === "config" && basename(dirname(parent)).startsWith(".extensions.stage-")) ||
+    (process.platform === "win32" && /^\.s-[A-Za-z0-9]{6}$/.test(basename(parent)));
+}
+
+function updateSnapshot(id: { entry: string; version: string; path: string }): string | undefined {
+  if (extensionStageConfig()) return;
   if (process.env.COTAL_UPDATE_PARENT !== String(process.ppid)) return;
   const record = readUpdateRecovery();
   if (!record || record.phase !== "replacing" || record.target !== id.version || record.owner?.pid !== process.ppid || !liveUpdateClosureOwner(record) || !record.snapshot) return;
@@ -706,6 +710,23 @@ export function connectorConfigDir(): string {
   if (pinned) return pinned.root;
   const id = identity();
   return (id && (pinnedRoot(id) ?? inheritedWrite(id))) ?? selectedConnectorConfig();
+}
+
+/** Prove that this installation selected a connector copy for the release it is running. */
+export function hasCurrentConnectorSelection(): boolean {
+  const id = identity();
+  return id !== undefined && currentConfig(id) !== undefined;
+}
+
+/** Describe a retained installation's read-only inventory when its current set is absent. */
+export function connectorInventoryOrigin(): { version?: string; target: string } | undefined {
+  if (windowsWorkingCopy() || windowsPin()) return;
+  const id = identity();
+  if (!id || extensionStageConfig() || pinnedRoot(id) || inheritedWrite(id) || currentConfig(id)) return;
+  const root = selectedConnectorConfig();
+  if (root === globalConfigDir()) return { target: id.version };
+  const previous = previousConfig(id);
+  if (previous && root === previous) return { version: basename(dirname(previous)), target: id.version };
 }
 
 /** The copy this process loaded connector code from, keyed by its set so a process that points
@@ -776,13 +797,22 @@ export function pinConnectorConfig(): string {
           });
         }
       }
-      return fallback;
+      if (process.platform !== "win32" && !extensionStageConfig() && fallback !== join(id.path, "cotal") && fallback !== updateSnapshot(id)) {
+        const origin = connectorInventoryOrigin();
+        const source = origin?.version ? `the connector set from ${origin.version}` : "the legacy shared connector inventory";
+        throw new Error(`No current connector set for ${id.version}; ${source} is available for inspection only. Run \`cotal ext seed --repair\` to reconcile this installation.`);
+      }
+      if (process.platform === "win32") return fallback;
+      if (fallback !== join(id.path, "cotal") || !existsSync(fallback)) return fallback;
     }
     return withSetPin(id, () => {
-      const root = currentConfig(id);
-      if (root === undefined) return selectedConnectorConfig();
-      if (process.platform === "win32") pinTo(id, root, true);
-      else try { pinTo(id, root, true); } catch { /* unpinned: reads follow the selection */ }
+      const current = currentConfig(id);
+      if (process.platform === "win32" && current === undefined) return selectedConnectorConfig();
+      const canonical = join(id.path, "cotal");
+      const root = current ?? (selectedConnectorConfig() === canonical && existsSync(canonical) ? selectedRoot(canonical, id.path, selectionDiffers) : undefined);
+      if (root === undefined) throw new Error(`The connector selection at ${id.path} disappeared before it could be pinned. Run \`cotal ext seed --repair\` to reconcile this installation.`);
+      try { pinTo(id, root, true); }
+      catch (error) { throw new Error(`Cannot keep the connector copy at ${root}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }); }
       pruneRetiredCopies(id);
       return root;
     });
