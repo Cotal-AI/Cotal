@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { win32 } from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import { debuglog, stripVTControlCharacters } from "node:util";
 import { CommandFailure } from "@cotal-ai/workspace";
 
 export const codexWindowsInstaller = "https://chatgpt.com/codex/install.ps1";
@@ -13,6 +13,7 @@ const installedLine = /Codex CLI \S+ installed successfully\./;
 const olderInstallLine = /^==> We found an older Codex install at (.+)$/;
 const questionLine = /\?\s*(?:\[[^\]]+\])?\s*:?$|\?[^\r\n]*:\s*$|\[(?:y(?:es)?\s*[/|]\s*n(?:o)?|n(?:o)?\s*[/|]\s*y(?:es)?)\]\s*:?$/i;
 const stopTimeoutMs = 10_000;
+const trace = debuglog("cotal-codex-console");
 
 type Emit = (line: string) => void;
 
@@ -86,6 +87,19 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
   const { spawn } = await import("@lydell/node-pty");
   const args = ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64")];
   const proc = spawn(powershell, args, { cwd: homedir(), env, cols: 512, rows: 24, useConptyDll: true });
+  // The pinned node-pty only disposes this worker on data received after kill().
+  // A PowerShell refusal can close the output pipe before kill() is called.
+  const { _agent: agent } = proc as typeof proc & {
+    _agent: { inSocket: { destroy(): void }; _conoutSocketWorker: { dispose(): void } };
+  };
+  const closeConsole = () => {
+    try { proc.kill(); }
+    finally {
+      agent.inSocket.destroy();
+      agent._conoutSocketWorker.dispose();
+      trace("closed ConPTY input and scheduled output worker disposal (pid %d)", proc.pid);
+    }
+  };
   const prompts = codexReplacementConsole(dir, input => proc.write(input), progress);
   return new Promise<{ code: number; timedOut: boolean; confirmed: boolean; installed: boolean; tail: string[]; unexpectedPrompt?: string; stopUnconfirmed: boolean }>(resolve => {
     let output = "", timedOut = false, stopping = false, installed = false;
@@ -98,6 +112,7 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
       clearTimeout(timer);
       clearTimeout(stopTimer);
       clearInterval(watch);
+      trace("console settled: exit=%d, stop unconfirmed=%s", code, stopUnconfirmed);
       resolve({ code, stopUnconfirmed, timedOut, confirmed: prompts.confirmed, installed, unexpectedPrompt, tail: output.split(/[\r\n]+/).map(clean).filter(Boolean).slice(-40) });
     };
     const stop = () => {
@@ -105,7 +120,7 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
       stopping = true;
       clearTimeout(timer);
       stopTimer = setTimeout(() => {
-        try { proc.kill(); } catch { /* The console may have already exited. */ }
+        try { closeConsole(); } catch { /* The console may have already exited. */ }
         finish(-1, true);
       }, stopTimeoutMs);
       if (!Number.isSafeInteger(proc.pid) || proc.pid <= 0) return;
@@ -131,8 +146,8 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
       if (exited) return;
       exited = true;
       exitCode = event.exitCode;
-      // The Windows PTY's exit event closes its output; dispose the input handle too.
-      try { proc.kill(); } catch { /* The native console may already be gone. */ }
+      trace("ConPTY output closed: pid=%d, exit=%d", proc.pid, exitCode);
+      try { closeConsole(); } catch { /* The native console may already be gone. */ }
       if (!stopping || treeStopped) finish(exitCode, false);
     });
   });

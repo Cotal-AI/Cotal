@@ -32,14 +32,24 @@ interface Frame {
   error?: { message?: string; native?: { code: string; detail?: string } };
 }
 
-async function request(replace?: true): Promise<Frame[]> {
-  const child = spawn(process.execPath, [cli, "daemon", "desktop", "--daemon-home", daemonHome], { env, windowsHide: true, timeout: 180_000 });
+const bridgeDiagnostics = `data:text/javascript,${encodeURIComponent(`
+  const resources = () => JSON.stringify(process.getActiveResourcesInfo());
+  process.once('beforeExit', () => console.error('[bridge] beforeExit', resources()));
+  setInterval(() => console.error('[bridge] active resources', resources()), 15_000).unref();
+`)}`;
+
+async function request(label: string, replace?: true): Promise<Frame[]> {
+  console.log(`[Codex smoke] ${label}: starting bridge`);
+  const child = spawn(process.execPath, ["--import", bridgeDiagnostics, cli, "daemon", "desktop", "--daemon-home", daemonHome], {
+    env: { ...env, NODE_DEBUG: "cotal-codex-console" }, windowsHide: true, timeout: 180_000,
+  });
   const exited = once(child, "exit");
   child.stdin.end(JSON.stringify({ op: "agent-app-install", name: "codex", ...(replace ? { replace } : {}) }) + "\n");
   child.stderr.pipe(process.stderr);
   let output = "";
   for await (const chunk of child.stdout.setEncoding("utf8")) { output += chunk; process.stdout.write(chunk); }
   const [code, signal] = await exited;
+  console.log(`[Codex smoke] ${label}: bridge exited (${signal ?? code})`);
   assert.equal(code, 0, `The Codex installer bridge did not exit successfully (${signal ?? code}):\n${output}`);
   const frames = output.trim().split("\n").map(line => JSON.parse(line) as Frame);
   assert.equal(frames.at(-1)?.event, "result", `The Codex installer request did not return a result within three minutes:\n${output}`);
@@ -56,21 +66,21 @@ try {
   // The installer identifies the older layout by its filenames; it does not run these files.
   writeFileSync(join(bin, "codex.exe"), "old Codex fixture");
   writeFileSync(join(bin, "rg.exe"), "old ripgrep fixture");
-  const blocked = (await request()).at(-1)!;
+  const blocked = (await request("1: blocked")).at(-1)!;
   assert.equal(blocked.ok, false);
   assert.equal(blocked.error?.native?.code, "CODEX_REPLACE_REQUIRED", JSON.stringify(blocked));
   assert.match(blocked.error?.native?.detail ?? "", /Cannot replace older standalone install without confirmation:/);
   assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "old Codex fixture");
 
   writeFileSync(extra, "keep this file");
-  const refused = (await request(true)).at(-1)!;
+  const refused = (await request("2: unrelated file", true)).at(-1)!;
   assert.equal(refused.ok, false);
   assert.equal(refused.error?.native?.code, "CODEX_REPLACE_FAILED", JSON.stringify(refused));
   assert.match(refused.error?.native?.detail ?? "", /Refusing to replace non-empty directory/);
   assert.equal(readFileSync(extra, "utf8"), "keep this file");
   rmSync(extra);
 
-  const frames = await request(true);
+  const frames = await request("3: replacement", true);
   const done = frames.at(-1)!;
   assert.equal(done.ok, true, JSON.stringify(done));
   assert.ok(frames.some(frame => frame.line === "Replacing the older Codex installation…"));
