@@ -14,7 +14,8 @@ export type Activity =
   | { kind: "updating"; line?: string }
   | { kind: "replace-required"; folder?: string }
   | { kind: "updated" }
-  | { kind: "update-failed"; message: string; recovery?: "folder" | "path" }
+  | { kind: "update-failed"; message: string; folder?: string; recovery?: "folder" | "path" }
+  | { kind: "opening-recovery"; folder?: string }
   | { kind: "failed"; action: "install" | "sign-in"; message: string; detail?: string };
 
 const ORDER = ["claude", "codex", "opencode", "pi", "jcode", "hermes"];
@@ -51,7 +52,8 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
   if (activity?.kind === "updating") return { tone: "busy", status: "Updating Codex…", line: activity.line ?? "Starting OpenAI’s installer…" };
   if (activity?.kind === "signing-in") return { tone: "busy", status: "Finish signing in in your browser", ...(activity.line ? { line: activity.line } : {}), ...(activity.url ? { action: { kind: "open-page", label: "Open sign-in page" } } : {}) };
   if (activity?.kind === "replace-required") return { tone: "warn", status: "Update Codex lets OpenAI’s installer replace your older standalone Codex installation.", line: activity.folder, action: { kind: "update", label: "Update Codex" } };
-  if (activity?.kind === "update-failed") return { tone: "failed", status: activity.message, action: activity.recovery === "folder"
+  if (activity?.kind === "opening-recovery") return { tone: "busy", status: "Opening Windows…", line: activity.folder };
+  if (activity?.kind === "update-failed") return { tone: "failed", status: activity.message, line: activity.folder, action: activity.recovery === "folder"
     ? { kind: "open-codex-folder", label: "Open folder" } : activity.recovery === "path"
       ? { kind: "open-path-settings", label: "Open Path settings" } : { kind: "retry-update", label: "Try again" } };
   const version = app.version ? ` · version ${app.version}` : "";

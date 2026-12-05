@@ -27,7 +27,8 @@ struct ActiveWatch(std::sync::Mutex<Option<(u32, tauri_plugin_shell::process::Co
 /// update ends it from outside (the updater exits it; setup's running-app check terminates it), so a
 /// bridge would keep running the installation's own Node and hold its files while setup replaces them.
 /// Each bridge joins one job that ends when the app's last handle to it closes, however the app ends.
-/// Silent breakaway keeps anything a bridge starts out of the job, as the service launcher's job does.
+/// General requests allow service launchers to survive. Codex replacement keeps its children in a
+/// request-owned job so they also stop if the app drops the bridge before its normal cleanup.
 #[cfg(windows)]
 mod bridge_job {
     use std::sync::OnceLock;
@@ -36,34 +37,45 @@ mod bridge_job {
     use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK};
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
-    struct Job(HANDLE);
-    // The handle is only ever passed to AssignProcessToJobObject, and it is never closed: the app
-    // holds it until the app itself ends, which is what closes the job.
+    pub(super) struct Job(HANDLE);
+    impl Drop for Job {
+        fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
+    }
     unsafe impl Send for Job {}
     unsafe impl Sync for Job {}
 
-    fn job() -> Option<&'static Job> {
-        static JOB: OnceLock<Option<Job>> = OnceLock::new();
-        JOB.get_or_init(|| unsafe {
+    fn new_job(allow_breakaway: bool) -> Option<Job> {
+        unsafe {
             let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if allow_breakaway { limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK; }
             if SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits as *const _ as *const std::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32).is_err() {
                 let _ = CloseHandle(job);
                 return None;
             }
             Some(Job(job))
-        }).as_ref()
+        }
     }
 
     /// A bridge that cannot join still answers its request. Setup then waits for it to exit before it
     /// replaces any file, so a failure here costs time, never a half-replaced installation.
     pub(super) fn adopt(pid: u32) {
-        let Some(job) = job() else { return };
+        static BRIDGE_JOB: OnceLock<Option<Job>> = OnceLock::new();
+        if let Some(job) = BRIDGE_JOB.get_or_init(|| new_job(true)) { assign(job, pid); }
+    }
+
+    pub(super) fn installer(pid: u32) -> Option<Job> {
+        let job = new_job(false)?;
+        assign(&job, pid).then_some(job)
+    }
+
+    fn assign(job: &Job, pid: u32) -> bool {
         unsafe {
-            let Ok(process) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) else { return };
-            let _ = AssignProcessToJobObject(job.0, process);
+            let Ok(process) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) else { return false };
+            let assigned = AssignProcessToJobObject(job.0, process).is_ok();
             let _ = CloseHandle(process);
+            assigned
         }
     }
 }
@@ -158,7 +170,19 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
         .map_err(|_| "The packaged daemon client could not start.")?;
     let watch_pid = child.pid();
     #[cfg(windows)]
-    bridge_job::adopt(watch_pid);
+    let _installer_job = {
+        let replacing = matches!(&request, DesktopRequest::AgentAppInstall { replace: Some(true), .. });
+        if replacing {
+            let Some(job) = bridge_job::installer(watch_pid) else {
+                let _ = child.kill();
+                return Err("Cotal couldn’t start a Windows process group for the Codex installer.".into());
+            };
+            Some(job)
+        } else {
+            bridge_job::adopt(watch_pid);
+            None
+        }
+    };
     let mut input =
         serde_json::to_vec(&request).map_err(|_| "The request could not be encoded.")?;
     input.push(b'\n');
@@ -296,8 +320,13 @@ fn open_browser(app: AppHandle, url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_codex_recovery(_app: AppHandle, target: String) -> Result<(), String> {
+fn open_codex_recovery(target: String) -> Result<(), String> {
     #[cfg(windows)]
+    {
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or("Windows recovery tools could not be found.")?;
+    let system32 = system.join("System32");
     match target.as_str() {
         "folder" => {
             let folder = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
@@ -305,18 +334,17 @@ fn open_codex_recovery(_app: AppHandle, target: String) -> Result<(), String> {
                 .ok_or("The Codex folder could not be found.")?
                 .join(r"Programs\OpenAI\Codex\bin");
             if !folder.is_dir() { return Err("The Codex folder could not be found.".into()); }
-            return _app.opener().open_path(folder.to_string_lossy().as_ref(), None::<&str>)
+            return std::process::Command::new(system.join("explorer.exe"))
+                .arg(folder).current_dir(&system32).spawn().map(|_| ())
                 .map_err(|_| "The Codex folder could not be opened.".into());
         }
         "path" => {
-            let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .ok_or("Windows Path settings could not be found.")?.join("System32");
-            return std::process::Command::new(system.join("rundll32.exe"))
-                .arg(format!("{},EditEnvironmentVariables", system.join("sysdm.cpl").display()))
+            return std::process::Command::new(system32.join("rundll32.exe"))
+                .arg(format!("{},EditEnvironmentVariables", system32.join("sysdm.cpl").display())).current_dir(&system32)
                 .spawn().map(|_| ()).map_err(|_| "Windows Path settings could not be opened.".into());
         }
         _ => {}
+    }
     }
     let _ = target;
     Err("This Codex recovery action is unavailable.".into())

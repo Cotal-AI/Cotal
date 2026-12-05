@@ -138,7 +138,7 @@ export class AgentApps {
   private servicePending = false;
   constructor(private readonly host: AgentAppsHost) {}
 
-  get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "updating" || item.kind === "signing-in"); }
+  get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "updating" || item.kind === "signing-in" || item.kind === "opening-recovery"); }
 
   observeRunningAgents(count: number | undefined, now = Date.now()): void {
     if (typeof count !== "number") return;
@@ -156,8 +156,9 @@ export class AgentApps {
     const previous = this.loading;
     if (refresh) {
       this.checkingAgain = true;
-      const codex = this.activity.get("codex");
-      if (codex?.kind === "updated" || codex?.kind === "update-failed" || codex?.kind === "replace-required") this.activity.delete("codex");
+      for (const [name, activity] of this.activity) {
+        if (activity.kind === "updated" || activity.kind === "update-failed" || activity.kind === "replace-required" || (activity.kind === "failed" && activity.action === "install")) this.activity.delete(name);
+      }
     }
     const check = (async () => {
       if (previous) await previous;
@@ -223,6 +224,8 @@ export class AgentApps {
   async install(name: string, replace?: true): Promise<void> {
     if (this.busy || this.checkingAgain || this.readOnly) return;
     if (replace && (name !== "codex" || this.activity.get(name)?.kind !== "replace-required")) return;
+    const active = this.activity.get(name);
+    const folder = active?.kind === "replace-required" ? active.folder : undefined;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
     const kind = replace ? "updating" : "installing";
     this.activity.set(name, { kind }); this.message = ""; this.host.changed();
@@ -254,7 +257,7 @@ export class AgentApps {
         const failure = error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_FAILED" ? error : undefined;
         const recovery = failure?.detail?.recovery;
         const message = failure ? refusalMessage(failure) : "Cotal couldn’t confirm whether the Codex update finished.";
-        this.activity.set(name, { kind: "update-failed", message, ...((recovery === "folder" || recovery === "path") ? { recovery } : {}) });
+        this.activity.set(name, { kind: "update-failed", message, folder, ...((recovery === "folder" || recovery === "path") ? { recovery } : {}) });
         this.host.announce(message);
       } else if (name === "codex" && this.host.platform() === "win32" && error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_REQUIRED") {
         const folder = error.detail?.folder ?? /^Cannot replace older standalone install without confirmation: ([^\r\n]+)$/m.exec(detail ?? "")?.[1];
@@ -286,13 +289,25 @@ export class AgentApps {
     } finally { this.host.changed(); }
   }
 
+  private async openRecovery(name: string, target: "folder" | "path"): Promise<void> {
+    const activity = this.activity.get(name);
+    if (this.busy || this.checkingAgain || this.readOnly || activity?.kind !== "update-failed" || activity.recovery !== target) return;
+    this.activity.set(name, { kind: "opening-recovery", folder: activity.folder });
+    this.host.changed();
+    try {
+      await invoke("open_codex_recovery", { target });
+      this.activity.set(name, target === "folder" ? { ...activity, recovery: undefined } : activity);
+    } catch {
+      this.activity.set(name, activity);
+      this.message = target === "folder" ? "The Codex folder couldn’t be opened." : "Windows Path settings couldn’t be opened.";
+      this.host.announce(this.message);
+    } finally { this.host.changed(); }
+  }
+
   private act(app: AgentApp, kind: NonNullable<RowView["action"]>["kind"]): void {
     if (kind === "open-page") { const activity = this.activity.get(app.name); if (activity && "url" in activity && activity.url) this.host.openUrl(activity.url); return; }
     if (kind === "open-codex-folder" || kind === "open-path-settings") {
-      void invoke("open_codex_recovery", { target: kind === "open-codex-folder" ? "folder" : "path" }).catch(() => {
-        this.message = kind === "open-codex-folder" ? "The Codex folder couldn’t be opened." : "Windows Path settings couldn’t be opened.";
-        this.host.announce(this.message); this.host.changed();
-      });
+      void this.openRecovery(app.name, kind === "open-codex-folder" ? "folder" : "path");
     } else if (kind === "retry-update") void this.install(app.name);
     else if (kind === "update") void this.install(app.name, true);
     else void (kind === "install" ? this.install(app.name) : this.signIn(app.name));

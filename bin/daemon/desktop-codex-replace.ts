@@ -65,8 +65,10 @@ export function codexReplacementFailure(reason: string, detail = "", recovery?: 
 }
 
 /** A stop is confirmed only when taskkill succeeds and the console exits before the deadline. */
-export function stopCodexConsole(taskkill: string, pid: number, exited: Promise<number>, close: () => void,
+export function stopCodexConsole(taskkill: string, pid: number, exited: Promise<number>, exitCode: () => number | undefined, close: () => void,
   kill: (file: string, args: string[], options: { windowsHide: true; timeout: number }, callback: (error: Error | null) => void) => void = execFile) {
+  const alreadyExited = exitCode();
+  if (alreadyExited !== undefined) return Promise.resolve<{ code: number; stopFailure?: string }>({ code: alreadyExited });
   return new Promise<{ code: number; stopFailure?: string }>(resolve => {
     const timer = setTimeout(() => {
       try { close(); } catch { /* The console may have already exited. */ }
@@ -74,7 +76,11 @@ export function stopCodexConsole(taskkill: string, pid: number, exited: Promise<
     }, stopTimeoutMs);
     if (!Number.isSafeInteger(pid) || pid <= 0) return;
     kill(taskkill, ["/T", "/F", "/PID", String(pid)], { windowsHide: true, timeout: stopTimeoutMs }, error => {
-      if (error) return;
+      if (error) {
+        const code = exitCode();
+        if (code !== undefined) { clearTimeout(timer); resolve({ code }); }
+        return;
+      }
       void exited.then(code => {
         clearTimeout(timer);
         resolve({ code });
@@ -94,6 +100,7 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
     throw codexReplacementFailure("Check that your Windows account can access the older Codex installation, then try again.");
   }
   const result = await runReplacementConsole(powershell, taskkill, command, dir, env, timeoutMs, progress, clean).catch(error => {
+    if (error instanceof CommandFailure) throw error;
     throw codexReplacementFailure("Cotal couldn’t start OpenAI’s Codex installer.", clean(String(error)));
   });
   const detail = result.tail.join("\n");
@@ -121,16 +128,24 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
   // The pinned node-pty only disposes this worker on data received after kill().
   // A PowerShell refusal can close the output pipe before kill() is called.
   const { _agent: agent } = proc as typeof proc & {
-    _agent: { inSocket: { destroy(): void }; _conoutSocketWorker: { dispose(): void } };
+    _agent?: { inSocket?: { destroy(): void }; _conoutSocketWorker?: { dispose(): void } };
   };
+  const input = agent?.inSocket;
+  const outputWorker = agent?._conoutSocketWorker;
+  if (typeof input?.destroy !== "function" || typeof outputWorker?.dispose !== "function") {
+    try { proc.kill(); } catch { /* The console can already be closing. */ }
+    if (typeof input?.destroy === "function") input.destroy();
+    if (typeof outputWorker?.dispose === "function") outputWorker.dispose();
+    throw codexReplacementFailure("This version of Cotal cannot safely control OpenAI’s installer console.");
+  }
   let closed = false;
   const closeConsole = () => {
     if (closed) return;
     closed = true;
     try { proc.kill(); }
     finally {
-      agent.inSocket.destroy();
-      agent._conoutSocketWorker.dispose();
+      input.destroy();
+      outputWorker.dispose();
     }
   };
   const prompts = codexReplacementConsole(dir, input => proc.write(input), progress, () => {
@@ -142,6 +157,7 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     let unexpectedPrompt: string | undefined;
     let promptTimer: ReturnType<typeof setTimeout> | undefined;
     let recordExit!: (code: number) => void;
+    let observedExit: number | undefined;
     const exited = new Promise<number>(resolveExit => { recordExit = resolveExit; });
     const finish = (code: number, stopFailure?: string) => {
       clearTimeout(timer);
@@ -154,7 +170,7 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
       stopping = true;
       clearTimeout(timer);
       clearTimeout(promptTimer);
-      void stopCodexConsole(taskkill, proc.pid, exited, closeConsole).then(result => finish(result.code, result.stopFailure));
+      void stopCodexConsole(taskkill, proc.pid, exited, () => observedExit, closeConsole).then(result => finish(result.code, result.stopFailure));
     };
     const handlePrompt = (prompt: ReturnType<typeof prompts.push>) => {
       if (prompt) {
@@ -176,6 +192,7 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") stop(); } }, 2_000);
     const exit = proc.onExit(({ exitCode }) => {
       exit.dispose();
+      observedExit = exitCode;
       try { closeConsole(); } catch { /* The native console may already be gone. */ }
       recordExit(exitCode);
       if (!stopping) finish(exitCode);

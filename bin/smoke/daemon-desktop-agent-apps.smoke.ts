@@ -413,17 +413,24 @@ async function codexConsoleCells() {
   const quiet = consoleFor();
   check(quiet.push("Enter your choice") === undefined && quiet.quiet()?.question === "Enter your choice", "an unterminated line left waiting is refused without prompt punctuation");
 
-  const stopped = await stopCodexConsole("taskkill.exe", 123, Promise.resolve(1), () => assert.fail("confirmed stop timed out"), (file, args, options, done) => {
+  const stopped = await stopCodexConsole("taskkill.exe", 123, Promise.resolve(1), () => undefined, () => assert.fail("confirmed stop timed out"), (file, args, options, done) => {
     assert.equal(file, "taskkill.exe");
     assert.deepEqual(args, ["/T", "/F", "/PID", "123"]);
     assert.equal(options.timeout, 10_000);
     done(null);
   });
   check(!stopped.stopFailure && stopped.code === 1, "taskkill includes descendants and waits for console exit");
+  let observedExit: number | undefined;
+  const alreadyExited = await stopCodexConsole("taskkill.exe", 123, Promise.resolve(1), () => observedExit,
+    () => assert.fail("an exited console needs no fallback"), (_file, _args, _options, done) => {
+      observedExit = 1;
+      done(new Error("process already exited"));
+    });
+  check(!alreadyExited.stopFailure && alreadyExited.code === 1, "a taskkill error does not hide an exit already observed");
   const started = Date.now();
   let closed = false;
   const unconfirmed = await Promise.race([
-    stopCodexConsole("taskkill.exe", 123, new Promise(() => {}), () => { closed = true; }, (_file, _args, _options, done) => done(null)),
+    stopCodexConsole("taskkill.exe", 123, new Promise(() => {}), () => undefined, () => { closed = true; }, (_file, _args, _options, done) => done(null)),
     delay(12_000, undefined, { ref: false }),
   ]);
   check(unconfirmed?.stopFailure?.includes("couldn’t confirm that OpenAI’s installer stopped") && closed && Date.now() - started >= 9_900, "a missing exit triggers the 10 second deadline and reports an unconfirmed stop");

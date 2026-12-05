@@ -62,7 +62,11 @@ export function nativeStub(scenario) {
       if (command === "desktop_presence") return { loginEnabled: true, relocationOffer: state.relocationOffer ?? false, pinOffer: state.pinOffer ?? false, pinMessage: state.pinMessage ?? "" };
       if (command === "set_update_notice") { state.trayUpdate = args.version; return null; }
       if (command === "set_connection_state") { state.nativeConnection = args; return null; }
-      if (command === "open_codex_recovery") { state.codexRecovery = args.target; return null; }
+      if (command === "open_codex_recovery") {
+        (state.codexRecovery ??= []).push(args.target);
+        await new Promise(resolve => { window.__finishCodexRecovery = resolve; });
+        return null;
+      }
       if (command === "open_browser") {
         state.browserOpens = (state.browserOpens ?? 0) + 1;
         (state.openedUrls ??= []).push(args?.url);
@@ -551,8 +555,12 @@ const appsScenarios = [
       assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:codex", "agent-app-install:codex"]);
       if (outcome !== "done") {
         const target = outcome === "refused" ? "folder" : "path";
-        await row.getByRole("button").click();
-        await page.waitForFunction(target => window.__renderState.codexRecovery === target, target);
+        assert.match(await row.locator(".app-line").textContent(), /OpenAI\\Codex\\bin$/);
+        await row.getByRole("button").evaluate(button => { button.click(); button.click(); });
+        await row.getByText("Opening Windows…", { exact: true }).waitFor();
+        assert.deepEqual(await page.evaluate(() => window.__renderState.codexRecovery), [target]);
+        await page.evaluate(() => window.__finishCodexRecovery());
+        await row.getByRole("button", { name: outcome === "refused" ? "Try again: Codex" : "Open Path settings: Codex" }).waitFor();
       }
     },
     expect: async page => {
@@ -733,6 +741,8 @@ const appsScenarios = [
     await page.locator('[data-app="jcode"] summary').click();
     assert.match(await page.locator('[data-app="jcode"] pre').textContent(), /Connection reset by peer/);
     assert.equal(await appButton(page, "Try again: Jcode").isEnabled(), true);
+    await page.locator("#apps-refresh").click();
+    await appButton(page, "Install: Jcode").waitFor();
   } },
   { name: "agent-apps-installed-path", state: { ...connectedApps, pathAdded: "~/.zshrc" }, act: async page => { await openApps(page); await appButton(page, "Install: OpenCode").click(); await page.locator('[data-app="opencode"][data-state="ready"]').waitFor(); }, expect: async page => {
     assert.match(await page.locator("#apps-message").textContent(), /OpenCode is installed\. Cotal added its folder to PATH in ~\/\.zshrc\./);

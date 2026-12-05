@@ -76,9 +76,12 @@ export async function watchCodexProcesses(powershell: string) {
         if (bridgeExitedAt === undefined || snapshot.at < bridgeExitedAt) continue;
         const hosts = [...observed.values()].flat().filter(entry => consoleHost(entry) && belongs(entry));
         const survivors = fresh.filter(belongs);
+        const helpers = fresh.filter(entry => /^(?:OpenConsole|rundll32)\.exe$/i.test(entry.name));
         console.log(`[Codex smoke] ${label}: console hosts observed: ${JSON.stringify(hosts)}`);
         console.log(`[Codex smoke] ${label}: live bridge descendants and console helpers: ${JSON.stringify(survivors)}`);
+        console.log(`[Codex smoke] ${label}: new OpenConsole and rundll32 processes: ${JSON.stringify(helpers)}`);
         assert.deepEqual(survivors, [], `${label} left processes running after the bridge exited`);
+        assert.deepEqual(helpers, [], `${label} left a new OpenConsole or rundll32 process`);
         if (requireHost) assert.ok(hosts.some(bundledHost), `${label} did not observe the bundled OpenConsole host while the installer ran`);
         return;
       }
