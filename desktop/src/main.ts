@@ -964,6 +964,7 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
     if (fix?.action === "recover" && recovery) { if (window.confirm(`Move ${name.textContent} to the account you're signed in with?`)) void rowAction(space, false, recovery); }
     else if (fix?.action === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
     else if (fix?.action === "apps") openApps();
+    else if (fix?.action === "repair") void action(() => openRepair(space));
     else if (fix?.action === "restart-service") { openSettings(); restartServiceFromSpace(); }
     else if (fix?.action === "check") void action(refresh);
     else if (fix?.action === "remove") { if (window.confirm(`Remove ${name.textContent} from this computer? Agents from this space stop running here.`)) void rowAction(space, false); }
@@ -1130,6 +1131,7 @@ async function request(body: Request): Promise<Record<string, unknown>> {
   return result;
 }
 let repairPlan: RepairPlanView | undefined;
+let repairSpace: string | undefined;
 let repairDone = false;
 /** The plan the person last approved, so Repair again runs at once only on exactly that approval. */
 let repairApproved: RepairPlanView | undefined;
@@ -1142,13 +1144,14 @@ let homeVisit = 0;
 let deferredStatus: Record<string, unknown> | undefined;
 let refreshAfterAction = false;
 /** Open the Repair panel with a fresh plan. Nothing changes until the person chooses its button. */
-async function openRepair(): Promise<void> {
+async function openRepair(space?: string): Promise<void> {
   const visit = homeVisit;
+  repairSpace = space;
   repairDone = false;
   repairFailureDetail = undefined;
   repairPending("Checking this computer…");
   let plan: RepairPlanView;
-  try { plan = readPlan(await request({ op: "repair-plan" })); }
+  try { plan = readPlan(await request({ op: "repair-plan", ...(space ? { space } : {}) })); }
   catch (error) { if (visit === homeVisit) closeRepair(); throw error; }
   if (visit !== homeVisit) return;
   repairPlan = plan;
@@ -1197,19 +1200,20 @@ function repairFollowUp(next: RepairRowAction | "refresh"): void {
 /** Repair again: a fresh plan runs at once only when every change in it was approved exactly as it
  *  stands (the same steps, spaces and agents). Anything new or different is shown with its approval. */
 async function repairAgain(): Promise<void> {
-  await openRepair();
+  await openRepair(repairSpace);
   const plan = repairPlan;
   if (plan && repairFailedDigest !== plan.digest && repairApproved && approvedAlready(plan, repairApproved)) await applyRepair(plan);
 }
 async function applyRepair(plan: RepairPlanView): Promise<void> {
   const visit = homeVisit;
+  const space = repairSpace;
   try {
     repairPending("Repairing this computer…");
     const consent = consents(plan);
-    const raw = await request({ op: "repair-apply", digest: plan.digest, consent });
+    const raw = await request({ op: "repair-apply", digest: plan.digest, consent, ...(space ? { space } : {}) });
     const result: RepairResultView = { steps: Array.isArray(raw.steps) ? raw.steps : [], repaired: raw.repaired === true, ...(Array.isArray(raw.remaining) ? { remaining: raw.remaining } : {}) };
     repairDone = true; repairApproved = plan;
-    const failed = result.steps.find(step => step.failed && (step.step !== "stale-registration" || step.disconnected !== true));
+    const failed = result.steps.find(step => step.failed && (space || step.step !== "stale-registration" || step.disconnected !== true));
     repairFailedDigest = failed ? plan.digest : undefined;
     problem = undefined; clearDetails();
     refreshAfterAction = true;
@@ -1219,7 +1223,7 @@ async function applyRepair(plan: RepairPlanView): Promise<void> {
     if (repairFailureDetail) showRefusalDetail(repairFailureDetail);
     // One line in the heading's place says what was fixed; no subtitle or boxed sentence repeats it.
     notice("");
-    renderRepairResult(el("repair-panel"), resultScreen(result), next => { if (busy) return; if (next === "repair") void action(repairAgain); else repairFollowUp(next); });
+    renderRepairResult(el("repair-panel"), resultScreen(result, space), next => { if (busy) return; if (next === "repair") void action(repairAgain); else repairFollowUp(next); });
     repairWaitStarted = undefined;
     renderWaitTime();
     el("repair-progress").hidden = true; el("repair-steps").hidden = false; el("repair-apply").hidden = false;
@@ -1229,7 +1233,7 @@ async function applyRepair(plan: RepairPlanView): Promise<void> {
   } catch (error) {
     // A plan that went stale is read again, so the person approves what is true now.
     if (visit !== homeVisit) return;
-    if (error instanceof DaemonRefusal && error.native === "PLAN_CHANGED") { await openRepair(); notice("This computer changed since Repair checked it. Check the list again."); return; }
+    if (error instanceof DaemonRefusal && error.native === "PLAN_CHANGED") { await openRepair(space); notice("This computer changed since Repair checked it. Check the list again."); return; }
     closeRepair(); throw error;
   }
 }
@@ -1366,7 +1370,10 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   computerAccount = frameAccount;
   if (computerAccount?.hostSupport === "supported" || isSignedOutComputerAccount(computerAccount)) {
     computerRows.clear(); connections.clear();
-    for (const row of computerSpaces(computerAccount)) {
+    const stale = new Set((Array.isArray(status.managers) ? status.managers : []).filter(manager => manager.hostingIntent === false && manager.lastRefusal === "Manager cleanup identity differs from its recorded instance").map(manager => manager.space));
+    const spaces = computerAccount.spaces.map(row => row.desired === false && row.lastRefusal === "disconnect refused; inspect daemon status before retrying" && stale.has(row.space)
+      ? { ...row, removalNeedsRepair: true as const } : row);
+    for (const row of computerSpaces({ spaces })) {
       computerRows.set(row.space, row);
       connections.set(row.space, !row.lastRefusal && row.observed === "connected" && observedReadySpaces.includes(row.space) ? "launch-ready" : row.observed);
     }

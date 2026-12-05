@@ -94,6 +94,7 @@ export interface RepairOptions {
   readonly peerPid?: PeerPid;
   readonly report?: (line: string) => void;
   readonly onlyHostedRegistrations?: boolean;
+  readonly removalSpace?: string;
 }
 
 const APPLICATIONS: Record<string, string> = { claude: "Claude Code", codex: "Codex", hermes: "Hermes", jcode: "Jcode", opencode: "OpenCode", pi: "pi" };
@@ -316,7 +317,10 @@ const staleCleanup = (manager: HostedManager): boolean => /Manager cleanup ident
 
 /** One step per space with an old registration of this computer's agent host left in it. */
 function staleCleanupSteps(status: DaemonStatus | undefined, onlyHosted: boolean): RepairStep[] {
-  return (status?.managers ?? []).filter(manager => staleCleanup(manager) && (!onlyHosted || manager.hostingIntent === true)).map(manager => ({
+  const pendingRemovals = new Set((status?.account?.spaces ?? [])
+    .filter(row => row.desired === false && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")
+    .map(row => row.space));
+  return (status?.managers ?? []).filter(manager => staleCleanup(manager) && (!onlyHosted || manager.hostingIntent === true || pendingRemovals.has(manager.space))).map(manager => ({
     step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: manager.space,
     found: `An old copy of this computer's agent host is still registered in ${manager.space}.`,
     ...(manager.hostingIntent === true
@@ -385,7 +389,14 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
 
 /** Read this computer and say what Repair would do. Changes nothing. */
 export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
-  return planFrom(await probeRepair(opts), opts.version, opts.onlyHostedRegistrations);
+  return repairPlanFor(opts, await probeRepair(opts));
+}
+
+function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
+  const plan = planFrom(probe, opts.version, opts.onlyHostedRegistrations);
+  if (opts.removalSpace === undefined) return plan;
+  const steps = plan.steps.filter(step => step.step === "stale-registration" && step.disconnected === true && step.space === opts.removalSpace);
+  return { steps, digest: digestOf(steps, opts.removalSpace) };
 }
 
 /** Why a step did not finish, in words the window can show, and what the person can do next. */
@@ -462,7 +473,7 @@ export async function startSpaces(step: RepairStep, read: () => Promise<DaemonSt
 export async function applyRepair(opts: RepairOptions & { readonly digest: string; readonly consent: readonly RepairConsent[]; readonly throwOnFailure?: boolean; readonly onFailure?: (error: unknown) => void; readonly scope?: RepairScope }): Promise<RepairResult> {
   const scoped = (plan: RepairPlan) => opts.scope ? scopePlan(plan, opts.scope) : plan;
   const probe = await probeRepair(opts);
-  const plan = scoped(planFrom(probe, opts.version, opts.onlyHostedRegistrations));
+  const plan = scoped(repairPlanFor(opts, probe));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
   if (missing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Repair needs your approval for this step; nothing was changed", { native: { code: "CONSENT_REQUIRED", detail: { step: missing.step } } });
