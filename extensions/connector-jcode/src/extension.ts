@@ -8,6 +8,7 @@ import { JCODE_READINESS_TIMEOUT_MS } from "./readiness-bound.js";
 import { discardOnceReceipt, retireOnceTree } from "./private-lifecycle.js";
 import { listJcodeModels } from "./model-catalog.js";
 import { jcodeForkRecordPath, jcodeSeatHome, ownedJcodeFork, readJcodeForkSource, readJcodeLiveSnapshot } from "./session-fork.js";
+import { captureJcodeSavedSession, listJcodeSavedSessions } from "./saved-sessions.js";
 
 /** The Manager's store name for a source read from a running seat. */
 const LIVE_STORE = /^live:[\x21-\x7e]{1,200}$/;

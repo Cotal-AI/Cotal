@@ -93,7 +93,7 @@ if (process.platform === "linux") {
   const invalid = Buffer.from([0xff, 0xfe]);
   assert.throws(() => launch({ resume: session, resumeFromHandle: true, resumeSource: { ...source, snapshot: invalid, revision: sha(invalid) } }), mismatch, "not UTF-8");
   const needs = /needs the approved local directory, store, revision and session/;
-  assert.throws(() => launch({ resume: session, resumeFromHandle: true, resumeSource: { ...source, store: "a".repeat(64) } }), needs, "a saved store");
+  assert.throws(() => launch({ resume: session, resumeFromHandle: true, resumeSource: { ...source, store: "neither-kind" } }), needs, "a store of neither kind");
   assert.throws(() => launch({ resume: session, resumeFromHandle: true, resumeSource: { cwd, store: "live:rt-1", revision } }), needs, "no export");
   assert.throws(() => launch({ resume: session, resumeSource: source }), needs, "no redeemed handle");
   assert.throws(() => launch({ resume: session, resumeFromHandle: true, resumeSource: { ...source, cwd: root } }), needs, "another launch directory");
