@@ -410,7 +410,8 @@ async function codexConsoleCells() {
   const guarded = codexReplacementConsole(dir, () => assert.fail("unexpected confirmation"), () => {}, () => false);
   check(guarded.push("Continue with another installation?")?.question === "Continue with another installation?", "an unexpected question stops without a yes/no hint");
   const otherFolder = codexReplacementConsole(dir, () => assert.fail("approved a different folder"), () => {}, () => false);
-  check(otherFolder.push(`==> We found an older Codex install at C:\\Other\\Codex\\bin\r\n${prompt} `)?.question === prompt, "a replacement question for a different directory is refused");
+  const mismatch = otherFolder.push(`==> We found an older Codex install at C:\\Other\\Codex\\bin\r\n${prompt} `);
+  check(mismatch?.question === prompt && "differentFolder" in mismatch && mismatch.differentFolder, "a replacement question for a different directory requests a fresh check");
   const quiet = consoleFor();
   check(quiet.push("Enter your choice") === undefined && quiet.quiet()?.question === "Enter your choice", "an unterminated line left waiting is refused without prompt punctuation");
 

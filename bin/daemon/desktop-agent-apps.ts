@@ -37,6 +37,7 @@ export interface AgentApp {
 
 interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall }
 type Emit = (line: string) => void;
+const installerTimeoutMs = 15 * 60_000;
 
 /** Use the shared pin only for the official Codex connector's declared Codex command. */
 export function desktopAppBinary(app: Pick<Declared, "name" | "pkg">, command: string): string {
@@ -185,7 +186,7 @@ function canReplaceCodex(app: Declared, installer: HarnessInstaller | undefined)
 
 function pendingCodexReplacement(folder: string) {
   const identity = codexReplacementIdentity(folder);
-  if (identity && readCodexReplacementJournal(folder)) return { folder, identity };
+  if (identity && readCodexReplacementJournal(folder, installerTimeoutMs)) return { folder, identity };
 }
 
 /** Every agent application and where it stands on this account. */
@@ -272,7 +273,7 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
   const env = { ...process.env, PATH: path, ...installer.env };
   const dir = folder(installer.binDir);
   const installerEnv = { ...env, PATH: process.platform === "win32" ? `${path.replace(/;+$/, "")};${dir}` : `${dir}:${path}` };
-  const timeoutMs = 15 * 60_000;
+  const timeoutMs = installerTimeoutMs;
   if (process.platform === "win32") {
     const root = systemRoot();
     if (!root) throw new CommandFailure("refused", "UNSUPPORTED", "the Windows system directory is unavailable; no installer was run");
@@ -434,9 +435,13 @@ async function finishCodexReplacement(app: Declared, dir: string, detail: string
     const path = await accountPath();
     const version = await versionOf(executable, path, 60_000);
     if (version !== identity.version) throw new Error("The new Codex did not report the expected version");
-    saveCodexSelection(dir, version, identity);
+    try { saveCodexSelection(dir, version, identity); }
+    catch (error) {
+      throw codexReplacementFailure("Codex was verified, but Cotal couldn’t save the update. Try again to finish saving it.", shownLine(String(error)));
+    }
     return { app: await row(app, path, version) };
   } catch (error) {
+    if (error instanceof CommandFailure && error.native?.code === "CODEX_REPLACE_FAILED") throw error;
     throw codexReplacementFailure("Codex was replaced, but Cotal couldn’t verify that Windows can find it.", `${detail}\n${shownLine(String(error))}`);
   }
 }

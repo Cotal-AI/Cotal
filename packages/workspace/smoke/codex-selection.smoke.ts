@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { acquireLock } from "@cotal-ai/core";
-import { preferredWindowsCodex } from "../src/codex-selection.js";
+import { acquireLock, writeSecretFileAtomic } from "@cotal-ai/core";
+import { preferredWindowsCodex, readCodexReplacementJournal } from "../src/codex-selection.js";
 import { resolveOnPath } from "../src/bin-path.js";
 
 const root = mkdtempSync(join(tmpdir(), "codex-selection-"));
@@ -18,7 +18,7 @@ try {
   symlinkSync(release, folder, "junction");
   const executable = join(folder, "codex.exe");
   writeFileSync(executable, "standalone");
-  const other = join(terminal, "codex");
+  const other = join(terminal, process.platform === "win32" ? "codex.exe" : "codex");
   writeFileSync(other, "other", { mode: 0o700 });
   const file = statSync(executable, { bigint: true });
   const record = join(root, "codex-selection.json");
@@ -44,7 +44,7 @@ try {
   finally { process.stderr.write = stderr; }
   assert.equal(existsSync(record), true, "a changed legacy record is kept without inferring its root");
   assert.equal(log, "");
-  if (process.platform !== "win32") {
+  {
     const current = join(root, "packages", "standalone", "current");
     const previousRelease = join(dirname(current), "releases", "0.174.0-x86_64-pc-windows-msvc");
     const next = join(dirname(current), "releases", "0.175.0-x86_64-pc-windows-msvc");
@@ -56,6 +56,18 @@ try {
     rmSync(folder);
     symlinkSync(previousRelease, current, "junction");
     symlinkSync(current, folder, "junction");
+    const journal = join(root, "codex-replacement.json");
+    const created = Math.floor(statSync(folder).birthtimeMs);
+    const journalAt = (time: number) => writeSecretFileAtomic(journal, JSON.stringify({ folder, time: new Date(time).toISOString(), runId: "00000000-0000-4000-8000-000000000001" }));
+    journalAt(created + 10_000);
+    assert.equal(readCodexReplacementJournal(folder, 900_000), false, "a junction older than the journal cannot resume");
+    assert.equal(existsSync(journal), false);
+    journalAt(created - 900_010);
+    assert.equal(readCodexReplacementJournal(folder, 900_000), false, "a junction created after the installer limit cannot resume");
+    assert.equal(existsSync(journal), false);
+    journalAt(created - 1_000);
+    assert.equal(readCodexReplacementJournal(folder, 900_000), true, "a junction created during the consented run can resume");
+    rmSync(journal);
     const previousStat = statSync(previousExecutable, { bigint: true });
     writeFileSync(record, JSON.stringify({ root: realpathSync.native(dirname(current)), target: realpathSync.native(previousExecutable).toLowerCase(), identity: `${previousStat.dev}:${previousStat.ino}:${previousStat.size}:${previousStat.mtimeNs}`, executable, version: "0.174.0", verifiedAt: new Date().toISOString() }), { mode: 0o600 });
     assert.equal(preferredWindowsCodex(env, "win32"), executable);
@@ -68,7 +80,7 @@ try {
     writeFileSync(`${record}.lock`, "interrupted lock");
     writeFileSync(`${record}.lock.reclaim`, "interrupted reclaim");
     try {
-      assert.equal(preferredWindowsCodex(managedEnv, "win32"), undefined, "an unreclaimable lock uses Path for this read");
+      assert.equal(preferredWindowsCodex(managedEnv, "win32"), executable, "an unreclaimable lock keeps the verified managed release");
       assert.equal(readFileSync(record, "utf8"), before, "an unreclaimable lock leaves the record alone");
     } finally {
       rmSync(`${record}.lock`);
@@ -96,7 +108,7 @@ try {
     } finally { process.stderr.write = stderr; }
   }
   console.log("Windows Codex selection: operator override, verified executable, and legacy record passed");
-  if (process.platform !== "win32") console.log("Managed release: different CODEX_HOME, missing current, unreclaimable lock, contended read, and unrelated target passed");
+  console.log("Managed release: different CODEX_HOME, missing current, unreclaimable lock, contended read, unrelated target, and journal timing passed");
 } finally {
   if (previous === undefined) delete process.env.COTAL_HOME;
   else process.env.COTAL_HOME = previous;

@@ -39,7 +39,8 @@ export function codexReplacementConsole(dir: string, write: Emit, progress: Emit
       write("n\r");
       progress("Keeping your npm-managed Codex installation…");
     } else if (quiet || (questionLine.test(line) && (complete || ![replacePrompt, npmPrompt, launchPrompt].some(prompt => prompt !== line && prompt.startsWith(line))))) {
-      return { question: line, installed: confirmed && completed && line === launchPrompt };
+      return { question: line, installed: confirmed && completed && line === launchPrompt,
+        differentFolder: line === replacePrompt && target !== undefined && target.toLowerCase() !== dir.toLowerCase() };
     }
   };
   const tail = () => stripVTControlCharacters(pending).trim();
@@ -104,6 +105,8 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
     if (error instanceof CommandFailure) throw error;
     throw codexReplacementFailure("Cotal couldn’t start OpenAI’s Codex installer.", clean(String(error)));
   });
+  const detail = result.tail.join("\n");
+  if (result.stopFailure) throw codexReplacementFailure(result.stopFailure, detail);
   if (result.confirmed) {
     let beforeSwap = false;
     try { beforeSwap = lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() !== true; }
@@ -113,8 +116,7 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
       catch { throw codexReplacementFailure("Cotal couldn’t clear the interrupted Codex update. Choose Check again.", "", "check-again"); }
     }
   }
-  const detail = result.tail.join("\n");
-  if (result.stopFailure) throw codexReplacementFailure(result.stopFailure, detail);
+  if (result.differentFolder) throw codexReplacementFailure("OpenAI’s installer found older Codex in a different folder. Choose Check again.", detail, "check-again");
   if (result.unexpectedPrompt) throw codexReplacementFailure("Cotal stopped because OpenAI’s installer asked a question it could not approve.", `${result.unexpectedPrompt}\n${detail}`);
   if (detail.includes("Could not download OpenAI’s Codex installer")) throw codexReplacementFailure("Check your internet connection because Cotal couldn’t download OpenAI’s Codex installer.", detail);
   if (result.timedOut) throw codexReplacementFailure("OpenAI’s installer took too long and was stopped.", detail);
@@ -171,9 +173,10 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     try { return lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true && lstatSync(win32.join(dir, "codex.exe"), { throwIfNoEntry: false })?.isFile() === true; }
     catch { return false; }
   });
-  return new Promise<{ code: number; timedOut: boolean; confirmed: boolean; installed: boolean; tail: string[]; unexpectedPrompt?: string; stopFailure?: string }>(resolve => {
+  return new Promise<{ code: number; timedOut: boolean; confirmed: boolean; installed: boolean; tail: string[]; unexpectedPrompt?: string; stopFailure?: string; differentFolder?: boolean }>(resolve => {
     let output = "", timedOut = false, stopping = false, installed = false;
     let unexpectedPrompt: string | undefined;
+    let differentFolder: boolean | undefined;
     let promptTimer: ReturnType<typeof setTimeout> | undefined;
     let recordExit!: (code: number) => void;
     let observedExit: number | undefined;
@@ -182,7 +185,7 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
       clearTimeout(timer);
       clearTimeout(promptTimer);
       clearInterval(watch);
-      resolve({ code, stopFailure, timedOut, confirmed: prompts.confirmed, installed, unexpectedPrompt, tail: stripVTControlCharacters(output).split(/[\r\n]+/).map(clean).filter(line => line && !/^==> (?:Current PowerShell session:|Future PowerShell windows:)/i.test(line)).slice(-40) });
+      resolve({ code, stopFailure, timedOut, confirmed: prompts.confirmed, installed, unexpectedPrompt, differentFolder, tail: stripVTControlCharacters(output).split(/[\r\n]+/).map(clean).filter(line => line && !/^==> (?:Current PowerShell session:|Future PowerShell windows:)/i.test(line)).slice(-40) });
     };
     const stop = () => {
       if (stopping) return;
@@ -195,6 +198,7 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     const handlePrompt = (prompt: ReturnType<typeof prompts.push>) => {
       if (prompt) {
         installed = prompt.installed;
+        differentFolder = "differentFolder" in prompt && prompt.differentFolder;
         if (!installed) unexpectedPrompt = clean(prompt.question);
         stop();
       }

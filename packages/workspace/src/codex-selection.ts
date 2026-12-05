@@ -14,14 +14,20 @@ function readSelection(file: string): string | undefined {
   catch { /* Leave an unreadable selection for the next check. */ }
 }
 
-export function readCodexReplacementJournal(folder: string): boolean {
+export function readCodexReplacementJournal(folder: string, installerLimitMs: number): boolean {
   try {
     const text = read(replacementJournal());
     if (text === undefined) return false;
     const entry = JSON.parse(text);
     if (typeof entry?.folder !== "string" || typeof entry.time !== "string" || !Number.isFinite(Date.parse(entry.time))
         || typeof entry.runId !== "string" || !/^[0-9a-f-]{36}$/.test(entry.runId)) throw new Error("Invalid journal");
-    return entry.folder.toLowerCase() === folder.toLowerCase();
+    if (entry.folder.toLowerCase() !== folder.toLowerCase()) return false;
+    const journaledAt = Date.parse(entry.time);
+    const swappedAt = lstatSync(folder).birthtimeMs;
+    if (swappedAt >= journaledAt && swappedAt <= journaledAt + installerLimitMs) return true;
+    try { discardCodexReplacementJournal(entry.runId); }
+    catch { /* An expired journal cannot authorize a retry even if it cannot be removed. */ }
+    return false;
   } catch {
     process.stderr.write("Cotal couldn’t read its Codex replacement journal.\n");
     return false;
@@ -114,7 +120,7 @@ export function saveCodexSelection(folder: string, version: string, verified: No
     if (!selection || selection === "unrelated" || selection.target !== verified.target || selection.identity !== verified.identity) throw new Error("The standalone Codex executable changed during verification");
     writeSecretFileAtomic(file, `${JSON.stringify({ ...selection, executable: join(folder, "codex.exe"), version, verifiedAt: new Date().toISOString() })}\n`);
     try { unlinkSync(replacementJournal()); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    catch { /* The verified record already takes precedence over the journal. */ }
   }
   finally { lock.release(); }
 }
@@ -158,11 +164,9 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
   const selected = inspect(saved);
   if (selected === "other-folder") return;
   if (selected) return selected;
-  const contended = new Error("Codex selection is locked");
   let lock;
-  try { lock = acquireLock(selectionLock(), { waitMs: 0, onTimeout: () => contended }); }
-  catch (error) {
-    if (error !== contended) return;
+  try { lock = acquireLock(selectionLock(), { waitMs: 0 }); }
+  catch {
     try {
       const current = verifyNewCodexRelease(folder, expected, saved);
       if (current && current !== "unrelated") return { executable: expected, updated: true };
@@ -180,7 +184,8 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
       try { refreshed = verifyNewCodexRelease(folder, expected, latest); }
       catch { /* An unreadable record or executable cannot authorize a new selection. */ }
       if (refreshed && refreshed !== "unrelated") {
-        writeSecretFileAtomic(file, `${JSON.stringify(refreshed)}\n`);
+        try { writeSecretFileAtomic(file, `${JSON.stringify(refreshed)}\n`); }
+        catch { /* The executable is verified even when its record cannot be refreshed. */ }
         return { executable: expected, updated: true };
       }
       if (refreshed === "unrelated") {
