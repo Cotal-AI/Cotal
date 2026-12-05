@@ -124,7 +124,12 @@ export function nativeStub(scenario) {
         }
         return ok(installing ? { app, ...(state.appService ? { serviceRefresh: state.appService } : {}), ...(state.pathAdded ? { pathAdded: state.pathAdded } : {}) } : { app });
       }
-      if (request.op === "repair-plan") { state.repairPlans = (state.repairPlans ?? 0) + 1; return ok((state.repairPlanAgain && state.repairPlans > 1 ? state.repairPlanAgain : state.repairPlan) ?? { digest: "0".repeat(64), steps: [{ step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." }] }); }
+      if (request.op === "repair-plan") {
+        state.repairPlans = (state.repairPlans ?? 0) + 1;
+        if (state.holdRepairPlan) await new Promise(resolve => { window.__finishRepairPlan = resolve; });
+        if (state.repairPlanFails) return fail("OPERATION_FAILED", "The background service couldn't be checked.");
+        return ok((state.repairPlanAgain && state.repairPlans > 1 ? state.repairPlanAgain : state.repairPlan) ?? { digest: "0".repeat(64), steps: [{ step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." }] });
+      }
       if (request.op === "repair-apply" && state.repairApply) {
         (state.repairApplies ??= []).push(request);
         const result = state.repairApply;
@@ -286,9 +291,13 @@ export function nativeStub(scenario) {
         progress("install", "ready", "service: background service answers");
         progress("sign-in", "already-signed-in", "sign-in: already signed in");
         progress("discover", "registered", "discover: space registered");
-        progress("manager", "running", "service: waiting for hosted Managers to confirm readiness and an idle restart fence");
+        progress("connect", "running", "connect: starting the agent host");
         if (state.connecting) {
-          window.__advanceSetup = () => progress("applications", "available", "connectors: available", { applications: ["Claude Code", "Codex"] });
+          window.__advanceSetup = () => {
+            progress("manager", "answering", "manager: answering");
+            progress("applications", "available", "connectors: available", { applications: ["Claude Code", "Codex"] });
+          };
+          if (state.releaseSetupFailure) { await new Promise(resolve => { window.__finishSetup = resolve; }); return fail("DEPENDENCY_UNAVAILABLE", "The agent host did not start.", "MANAGER_UNAVAILABLE"); }
           await new Promise(() => {});
         }
         if (state.otherInstallation) return fail("CONFLICT", "the background service was set up by another Cotal installation, so this one cannot refresh it", "ANOTHER_INSTALLATION");
@@ -775,7 +784,7 @@ export const scenarios = [
       await page.waitForFunction(() => (window.__renderState.repairApplies ?? []).length === 1);
       await page.waitForFunction(() => document.querySelector("#repair-title")?.textContent === "The agent app connectors were set up again. acme-team was started again.");
       assert.equal(await page.locator("#repair-steps li").count(), 0, "nothing is left, so no row is listed");
-      assert.deepEqual(await page.locator("#repair-panel button:visible").allTextContents(), ["Done"], "one Done and no Cancel once finished");
+      assert.deepEqual(await page.locator("#repair-panel button:visible").allTextContents(), ["Home"], "one Home and no Cancel once finished");
       assert.deepEqual(await page.evaluate(() => window.__renderState.repairApplies), [{ op: "repair-apply", digest: "c".repeat(64), consent: [] }], "1 apply, asking for nothing");
       await page.locator("#repair-apply").click();
       await page.waitForFunction(() => document.querySelector("#connection-title")?.textContent === "This computer is connected");
@@ -803,7 +812,7 @@ export const scenarios = [
       await page.locator("#repair-panel:not([hidden])").waitFor();
       await page.locator("#repair-apply").click();
       await page.waitForFunction(() => (window.__renderState.repairApplies ?? []).length === 1);
-      await page.waitForFunction(() => document.querySelector("#repair-apply")?.textContent === "Done");
+      await page.waitForFunction(() => document.querySelector("#repair-apply")?.textContent === "Home");
     }, expect: async page => {
       const panel = page.locator("#repair-panel");
       assert.equal(await page.locator("#repair-title").textContent(), "The background service was restarted with this version.", "one line says what was fixed");
@@ -814,7 +823,7 @@ export const scenarios = [
       assert.equal(await rows.locator("small").count(), 0, "no second grey sentence on a row");
       assert.deepEqual(await rows.first().locator("button").allTextContents(), ["Repair again"], "the row's one button");
       assert.equal(await rows.first().locator("button").evaluate(button => document.getElementById(button.getAttribute("aria-describedby") ?? "")?.textContent), "An old copy of this computer's agent host is still registered in demo.", "a screen reader hears which row the button is for");
-      assert.deepEqual(await panel.locator("button:visible").allTextContents(), ["Repair again", "Done"], "one Done and no Cancel once finished");
+      assert.deepEqual(await panel.locator("button:visible").allTextContents(), ["Repair again", "Home"], "one Home and no Cancel once finished");
       const edge = await page.locator(".connection-card").evaluate(el => el.getBoundingClientRect().right);
       for (const box of await panel.locator("li, li button, #repair-title").evaluateAll(els => els.map(el => el.getBoundingClientRect().right))) assert.ok(box <= edge + 0.5, "nothing past the card's right edge");
       await rows.first().locator("button").click();
@@ -2858,6 +2867,25 @@ export const scenarios = [
     assert.equal(await page.locator("#connect").isEnabled(), true, "known addable space must not wait for global status");
     await page.evaluate(() => { window.__renderState.holdSelectionStatus = false; window.__releaseSelectionStatus?.(); });
   } },
+  ...[true, false].map(phase => ({ name: phase ? "connector-repair-progress" : "connector-repair-old-daemon", state: {
+    installed: true, signedIn: true, connected: true,
+    managers: [{ space: "acme-team", state: "starting", hostingIntent: true, ...(phase ? { startupPhase: { kind: "connector-repair", startedAt: new Date(Date.now() - 5000).toISOString() } } : {}) }],
+  }, expect: async page => {
+    if (!phase) {
+      assert.notEqual(await page.locator("#connection-description").textContent(), "Updating agent app connectors for acme-team");
+      return;
+    }
+    assert.equal(await page.locator("#connection-description").textContent(), "Updating agent app connectors for acme-team");
+    assert.equal(await page.locator("#connection-wait-time").isVisible(), true);
+    assert.equal(await page.getByRole("button", { name: "Repair", exact: true }).count(), 0);
+    await page.evaluate(() => {
+      window.__renderState.managers = [{ space: "acme-team", state: "refused", hostingIntent: true, startupFailure: "connector-generation-mismatch" }];
+      window.__pushStatus();
+    });
+    await page.getByRole("button", { name: "Repair", exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "Repair", exact: true }).count(), 1);
+    assert.equal(await page.locator("#connection-wait-time").isVisible(), false);
+  } })),
   { name: "connecting", state: { connecting: true }, act: connect },
   { name: "other-installation", state: { otherInstallation: true }, act: connect, expect: async page => {
     assert.equal(await page.locator("#connection-title").textContent(), "Another copy of Cotal runs the background service");
@@ -2950,12 +2978,39 @@ export const scenarios = [
   } },
   { name: "progress-done", state: { connecting: true }, prepare: connect, act: async page => {
     const row = page.getByTestId("progress-3");
-    await row.locator('.progress-mark[data-icon="spinner"]').waitFor();
+    await page.getByTestId("progress-2").locator('.progress-mark[data-icon="spinner"]').waitFor();
     await page.evaluate(() => window.__advanceSetup());
     await row.locator('.progress-mark[data-icon="check"]').waitFor();
     assert.equal(await row.getAttribute("data-state"), "done");
     assert.equal(await row.locator(".icon-spinner").count(), 0);
   } },
+  ...[false, true].map(failed => ({ name: `connect-while-starting${failed ? "-failed" : ""}`, state: { connecting: true, releaseSetupFailure: failed }, prepare: connect, expect: async page => {
+    assert.match(await page.getByTestId("progress-2").innerText(), /Starting Acme team/);
+    assert.equal(await page.getByTestId("progress-4").getAttribute("data-state"), "waiting");
+    assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), []);
+    if (failed) {
+      await page.evaluate(() => window.__finishSetup());
+      await page.locator("#recover:visible").waitFor();
+      assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), ["Repair"]);
+    }
+  } })),
+  ...[false, true].map(failed => ({ name: `repair-while-checking${failed ? "-failed" : ""}`, state: { installed: true, signedIn: true, connected: true, holdRepairPlan: true, repairPlanFails: failed }, act: async page => {
+    await page.click("#view-settings");
+    const elapsed = await page.evaluate(() => {
+      const start = performance.now();
+      document.querySelector("#settings-repair").click();
+      return document.querySelector("#repair-progress").getClientRects().length ? performance.now() - start : Infinity;
+    });
+    assert.ok(elapsed < 100, `Repair feedback took ${elapsed} ms`);
+  }, expect: async page => {
+    assert.equal(await page.locator("#repair-progress").textContent(), "Checking this computer…");
+    assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), []);
+    if (failed) {
+      await page.evaluate(() => window.__finishRepairPlan());
+      await page.locator("#recover:visible").waitFor();
+      assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), ["Repair"]);
+    } else await page.getByRole("tab", { name: "Home" }).click();
+  } })),
   { name: "disconnected", state: { installed: true, signedIn: true, connected: true }, act: page => page.click("#connected-spaces button"), expect: async page => { assert.equal(await page.locator("#notice").isVisible(), false); assert.equal(await page.locator("#spaces-heading").isVisible(), false); assert.equal(await page.locator(".connected-spaces-scroll").isVisible(), false); assert.equal(await page.locator("#another-space").textContent(), "Add a space"); } },
   { name: "notice", state: { waiting: true, copyFailure: true }, prepare: page => page.click("#login"), act: page => page.click("#copy-code") },
   { name: "details-open", state: { noApp: true }, prepare: connect, act: page => page.locator("#details summary").click() },

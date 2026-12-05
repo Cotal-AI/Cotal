@@ -76,6 +76,7 @@ p { margin: 0 0 12px; }
 .button:disabled, .text-button:disabled { color: var(--dim); background: transparent; }
 .button:not(:disabled):hover { filter: brightness(.94); }
 .text-button:not(:disabled):hover { background: var(--rule); }
+[data-click-feedback], #desktop-views [data-click-feedback] { box-shadow: inset 0 0 0 2px var(--gold); }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 label { display: block; margin: 12px 0 6px; font-size: 12px; font-weight: 600; }
 input[type=url], select { width: 100%; min-width: 0; background: var(--card); border: 1px solid var(--ink); border-radius: 8px; padding: 6px 10px; min-height: 32px; }

@@ -196,6 +196,7 @@ export interface HostedManager {
   readonly pid?: number;
   readonly restarts: number;
   readonly startup?: { readonly elapsedSeconds: number; readonly progress: number; readonly lastLine?: string };
+  readonly startupPhase?: { readonly kind: "connector-repair"; readonly startedAt: string };
   readonly reason?: string;
   readonly lastRefusal?: string;
   readonly next?: string;

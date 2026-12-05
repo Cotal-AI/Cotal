@@ -605,7 +605,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     reason = safeDiagnostic(reason).slice(0, 1500);
     l.startupFailure = code;
     l.deferredWindowsTarget = deferredWindowsTarget;
-    l.view = { ...l.view, state: "refused", connection: undefined, reason, lastRefusal: reason, next };
+    l.view = { ...l.view, state: "refused", startupPhase: undefined, connection: undefined, reason, lastRefusal: reason, next };
     persistRefusal(l);
     notify();
     return l.view;
@@ -620,8 +620,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const rawStatus = (space: string): HostedManager => {
     const current = live.get(space);
     const invalid = recordError(space);
-    if (invalid) return { ...(current?.view ?? { space, restarts: 0 }), pid: current?.child?.pid, state: "refused", reason: invalid, lastRefusal: invalid, next: `run \`cotal daemon setup --space ${space}\` to repair its hosting records` };
-    if (current) return { ...current.view, pid: current.child?.pid, startup: current.view.state === "starting" ? current.startup?.status() : undefined };
+    if (invalid) return { ...(current?.view ?? { space, restarts: 0 }), pid: current?.child?.pid, state: "refused", startupPhase: undefined, reason: invalid, lastRefusal: invalid, next: `run \`cotal daemon setup --space ${space}\` to repair its hosting records` };
+    if (current) return { ...current.view, startupPhase: current.stopping || closed || generationPending || current.view.state === "refused" ? undefined : current.view.startupPhase, pid: current.child?.pid, startup: current.view.state === "starting" ? current.startup?.status() : undefined };
     const cleanup = readManagerCleanup(home, space);
     if (cleanup && cleanup.phase !== "hosted") return {
       space, restarts: 0, instanceId: cleanup.instanceId,
@@ -910,9 +910,15 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const identity = executionIdentity();
     const source = dirname(dirname(identity?.loadedEntry ?? argv.at(-1)!));
     const appRuntime = existsSync(join(source, "desktop-runtime.json"));
-    const mismatch = await repairMismatch();
+    const repair = repairMismatch();
+    if (repair) {
+      l.view = { ...l.view, state: "starting", lastRefusal: undefined, reason: undefined, next: undefined, startupPhase: { kind: "connector-repair", startedAt: new Date().toISOString() } };
+      notify();
+      const mismatch = await repair.finally(() => { l.view = { ...l.view, startupPhase: undefined }; });
+      if (!closed && !generationPending && !l.stopping && mismatch) return refuse(l, mismatch, repairConnectorGeneration, "connector-generation-mismatch");
+      notify();
+    }
     if (closed || generationPending || l.stopping) return l.view;
-    if (mismatch) return refuse(l, mismatch, repairConnectorGeneration, "connector-generation-mismatch");
     const retaining = retainedManagerRuntime(source, argv.at(-1)!, identity?.logicalEntry, !!independentUnits, appRuntime, retainAppRuntime);
     if (retaining) {
       const retained = await retaining;
@@ -1109,7 +1115,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         const repair = repairMismatch();
         if (repair) {
           const child = l.child;
-          const mismatch = await repair;
+          const phase = l.view.startupPhase ?? { kind: "connector-repair" as const, startedAt: new Date().toISOString() };
+          l.view = { ...l.view, startupPhase: phase };
+          notify();
+          const mismatch = await repair.finally(() => { l.view = { ...l.view, startupPhase: undefined }; notify(); });
           if (mismatch) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", safeDiagnostic(mismatch), repairConnectorGeneration);
           if (closed || l.stopping || l.child !== child) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "The hosted Manager changed during connector repair.", repairConnectorGeneration);
           return { ...l.view };

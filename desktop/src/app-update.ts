@@ -75,6 +75,13 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   return appliedUpdateProgress(receipt, status)?.text ?? `Updated to Cotal ${receipt.target}.`;
 }
 
+export function connectorRepairProgress(status: Record<string, unknown> | undefined): { text: string; startedAt: number } | undefined {
+  const managers = Array.isArray(status?.managers) ? status.managers : [];
+  if (managers.some(manager => manager?.state === "refused" && manager.hostingIntent !== false)) return;
+  const manager = managers.find(item => item?.hostingIntent !== false && item?.startupPhase?.kind === "connector-repair" && typeof item.space === "string" && Number.isFinite(Date.parse(item.startupPhase.startedAt)));
+  if (manager) return { text: `Updating agent app connectors for ${manager.space}`, startedAt: Date.parse(manager.startupPhase.startedAt) };
+}
+
 export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined): { text: string; failed?: true } | undefined {
   if (receipt?.phase !== "installed") return;
   const generation = status?.generation as { waiting?: string; reason?: string } | undefined;
@@ -88,7 +95,7 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
   const names = [...new Set([...rows.map(row => row.space), ...managers.filter(manager => manager.hostingIntent === true).map(manager => manager.space as string)])];
   const failed = names.find(space => {
     const manager = managers.find(item => item.space === space);
-    return manager?.state !== "starting" && manager?.state !== "restarting" && (manager?.state === "refused" || rows.some(row => row.space === space && row.observed === "refused"));
+    return manager?.state !== "starting" && manager?.state !== "restarting" && (manager?.state === "refused" || rows.some(row => row.space === space && ["refused", "unavailable", "stopped"].includes(row.observed)));
   });
   if (failed) return { text: `Couldn't start ${failed}.`, failed: true };
   const ready = (space: string) => managers.some(manager => manager.space === space && launchReady(manager));

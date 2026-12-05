@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequire } from "node:module";
 import { forTerminal } from "../src/model";
-import { appUpdateNotice, renderAppUpdate, appliedUpdateSummary, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
+import { appUpdateNotice, renderAppUpdate, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
 for (const [state, automatic, expected] of [
@@ -101,4 +101,32 @@ test("a program still running from the installation is named as the thing to clo
   assert.match(stoppedPartwayRecovery(stopped, { phase: "downloading", version: "0.164.9", downloaded: 1, total: 4 })!.description, /Downloading Cotal 0\.164\.9 \(25%\)/);
   assert.equal(stoppedPartwayRecovery(stopped, { phase: "available", version: "0.164.9" }, true)?.busy, true);
   assert.equal(stoppedPartwayRecovery(receipt, { phase: "available", version: "0.164.9" }), undefined);
+});
+
+test("connector repair progress follows the Manager's startup phase and nothing else", () => {
+  const startedAt = "2026-12-05T07:00:00.000Z";
+  const repairing = { space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "connector-repair", startedAt } };
+  assert.deepEqual(connectorRepairProgress({ managers: [repairing] }), { text: "Updating agent app connectors for acme-team", startedAt: Date.parse(startedAt) });
+  assert.equal(connectorRepairProgress({ managers: [{ space: "acme-team", state: "starting", hostingIntent: true, reason: "Updating agent app connectors" }] }), undefined);
+  assert.equal(connectorRepairProgress(undefined), undefined);
+});
+
+test("a refused hosted Manager ends connector repair progress", () => {
+  const repairing = { space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "connector-repair", startedAt: "2026-12-05T07:00:00.000Z" } };
+  const refused = { space: "research", state: "refused", hostingIntent: true, startupFailure: "connector-generation-mismatch" };
+  assert.equal(connectorRepairProgress({ managers: [repairing, refused] }), undefined);
+  assert.equal(connectorRepairProgress({ managers: [{ ...repairing, state: "refused" }] }), undefined);
+});
+
+test("connector repair progress ignores Managers the account does not host", () => {
+  const repairing = { space: "acme-team", state: "starting", startupPhase: { kind: "connector-repair", startedAt: "2026-12-05T07:00:00.000Z" } };
+  assert.equal(connectorRepairProgress({ managers: [{ ...repairing, hostingIntent: false }] }), undefined);
+  assert.equal(connectorRepairProgress({ managers: [{ ...repairing, hostingIntent: false }, { space: "other", state: "refused", hostingIntent: false }] }), undefined);
+  assert.equal(connectorRepairProgress({ managers: [{ space: "other", state: "refused", hostingIntent: false }, { ...repairing, hostingIntent: true }] })?.text, "Updating agent app connectors for acme-team");
+});
+
+test("connector repair progress ignores a phase without a readable start", () => {
+  const phase = (startedAt: unknown) => ({ managers: [{ space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "connector-repair", startedAt } }] });
+  for (const startedAt of [undefined, "", "yesterday", 1733382000000, null]) assert.equal(connectorRepairProgress(phase(startedAt)), undefined, String(startedAt));
+  assert.equal(connectorRepairProgress({ managers: [{ space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "other", startedAt: "2026-12-05T07:00:00.000Z" } }] }), undefined);
 });

@@ -58,6 +58,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --dir desktop exec playwright-core install --with-deps chromium
       - run: pnpm --dir desktop test:render
+      - run: pnpm --dir desktop test:control-feedback
+        env:
+          CASES: welcome,waiting,ready,connecting,agent-apps-before-setup,home-mixed-spaces,repair-while-checking,repair-while-checking-failed,repair-registration-used,repair-registration-unused,update-starting-spaces,update-starting-spaces-failed,update-setup-running
       - name: Verify desktop motion
         run: pnpm --dir desktop test:render
         env:
