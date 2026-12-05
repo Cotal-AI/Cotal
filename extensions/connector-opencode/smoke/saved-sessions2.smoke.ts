@@ -14,7 +14,8 @@
  *
  * Run: OPENCODE_BIN=/abs/path/to/opencode tsx extensions/connector-opencode/smoke/saved-sessions2.smoke.ts
  */
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -67,21 +68,22 @@ const config = JSON.stringify({ provider: { smoke: { npm: "@ai-sdk/openai-compat
   models: { echo: { name: "Echo", limit: { context: 16384, output: 2048 } } } } }, small_model: "smoke/echo", model: "smoke/echo" });
 for (const d of [cwd, other]) { mkdirSync(d); writeFileSync(join(d, "opencode.json"), config); }
 const base = { PATH: process.env.PATH ?? "", TMPDIR: root, DO_NOT_TRACK: "1", OPENCODE_DISABLE_MODELS_FETCH: "1" };
-const oc = (args: string[], dir: string) => execFileSync(bin, args, { cwd: dir, env: { ...base, ...operator }, encoding: "utf8", timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] });
+// Asynchronous, so the mock model in this process can answer while OpenCode runs.
+const oc = async (args: string[], dir: string) => (await promisify(execFile)(bin, args, { cwd: dir, env: { ...base, ...operator }, encoding: "utf8", timeout: 120_000 })).stdout;
 // The listing reads the operator's state the way the Manager would, from this process's environment.
 Object.assign(process.env, { HOME: operator.HOME, XDG_STATE_HOME: operator.XDG_STATE_HOME });
 const stateFile = join(operator.XDG_STATE_HOME, "opencode", "service.json");
 
 let dest: ReturnType<typeof spawn> | undefined;
 try {
-  check("the installed OpenCode is 2.4.3", /^(?:opencode\s+)?v?2\.4\.3$/i.test(oc(["--version"], cwd).trim()));
+  check("the installed OpenCode is 2.4.3", /^(?:opencode\s+)?v?2\.4\.3$/i.test((await oc(["--version"], cwd)).trim()));
   const none = await listOpenCodeSavedSessions({ cwd });
   check("with no service running the listing is unsupported and starts none",
-    !none.supported && !existsSync(stateFile) && oc(["service", "status"], cwd).trim() === "stopped", none);
+    !none.supported && !existsSync(stateFile) && (await oc(["service", "status"], cwd)).trim() === "stopped", none);
 
-  oc(["service", "start"], cwd);
-  check("a session in the project completes a turn", oc(["run", "ECHO:alpha123"], cwd).includes("alpha123"));
-  oc(["run", "ECHO:elsewhere"], other);
+  await oc(["service", "start"], cwd);
+  check("a session in the project completes a turn", (await oc(["run", "ECHO:alpha123"], cwd)).includes("alpha123"));
+  await oc(["run", "ECHO:elsewhere"], other);
   const list = await listOpenCodeSavedSessions({ cwd });
   const rows = list.supported ? list.sessions : [];
   const row = rows[0];
@@ -129,7 +131,7 @@ try {
     fork.id !== row?.id && fork.directory === cwd && history.includes("alpha123"));
   check("the source's export is unchanged", sha(await exportOf(row!.id)) === row?.revision);
 
-  oc(["run", "--session", row!.id, "ECHO:beta456"], cwd);
+  await oc(["run", "--session", row!.id, "ECHO:beta456"], cwd);
   check("after another turn, a capture at the old revision is refused", await capture() === "changed since it was listed");
   const moved = await listOpenCodeSavedSessions({ cwd });
   check("a new listing offers the new revision", moved.supported && moved.sessions[0]?.id === row?.id && moved.sessions[0]?.revision !== row?.revision);
@@ -144,7 +146,7 @@ try {
   chmodSync(stateFile, 0o600);
   check("a state file that names another address or is readable by others is refused", !remote.supported && !shared.supported, [remote, shared]);
 
-  oc(["service", "stop"], cwd);
+  await oc(["service", "stop"], cwd);
   check("after the service stops the listing is unsupported", !(await listOpenCodeSavedSessions({ cwd })).supported);
 } finally {
   try { execFileSync(bin, ["service", "stop"], { cwd, env: { ...base, ...operator }, stdio: "ignore", timeout: 20_000 }); } catch { /* already stopped */ }
