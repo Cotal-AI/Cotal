@@ -172,7 +172,7 @@ if (args.includes('stop') && args.includes(${JSON.stringify(ownedUnit)}) && !fs.
   } finally { process.env.PATH = path; }
   assert.ok(!existsSync(`/sys/fs/cgroup${mainExitGroup.slice(3)}/cgroup.events`), "main exit drains detached descendants without ExitType=cgroup");
   assert.equal(capture(sentinel.pid!), birth);
-  console.log(JSON.stringify({ outcome, interrupted, pids, updaterGroup, sentinel: sentinel.pid, journalPreserved: true, unavailableBusStayedFenced: true, mainExitDrained: true }));
+  console.log(JSON.stringify({ outcome, interrupted, pids, updaterGroup, sentinel: sentinel.pid, journalPreserved: true, unavailableBusStayedFenced: true, mainExitDrained: true, delayedStopObserved: existsSync(delayedStop) }));
 } finally {
   if (ownedUnit && existsSync(linuxUpdateReceipt())) {
     try { ctl("stop", ownedUnit); } catch (error) {
