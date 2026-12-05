@@ -224,13 +224,17 @@ export class PresenceKeeper {
     this.keepers = [...priorKeepers];
   }
 
-  /** Mint + persist the keeper credential and dial the standalone connection WITHOUT publishing `asleep` yet. */
-  async prepare(): Promise<void> {
-    if (this.closed) throw new Error("keeper is already closed");
+  private checkKeeperLimit(): void {
     const beforeMintSec = Math.floor(Date.now() / 1_000);
     if (this.keepers.filter((k) => k.exp > beforeMintSec).length >= MAX_PERSISTED_KEEPERS) {
       throw new Error(`too many unfenced presence-keeper credentials (${MAX_PERSISTED_KEEPERS})`);
     }
+  }
+
+  /** Mint + persist the keeper credential and dial the standalone connection WITHOUT publishing `asleep` yet. */
+  async prepare(): Promise<void> {
+    if (this.closed) throw new Error("keeper is already closed");
+    this.checkKeeperLimit();
     const minted = await issuePresenceKeeperCredential(this.deps, {
       owner: this.target.owner,
       actor: this.target.actor,
@@ -333,6 +337,7 @@ export class PresenceKeeper {
 
   private async renewCredential(): Promise<void> {
     if (this.closed) return;
+    this.checkKeeperLimit();
     const minted = await issuePresenceKeeperCredential(this.deps, {
       owner: this.target.owner,
       actor: this.target.actor,
@@ -511,7 +516,7 @@ export function buildKeeperAuthorityDeps(
         return out;
       }
       if (!state.auth) return principals.map(() => false);
-      return makeManagerEndpointHolderEvictor({ space: config.space, servers: config.servers ?? DEFAULT_SERVER, auth: state.auth, log: (line) => console.error(`  ${line}`) })(principals);
+      return makeManagerEndpointHolderEvictor({ space: config.space, servers: config.servers ?? DEFAULT_SERVER, auth: state.auth, log: (line) => console.error(`  ${line}`) }, "")(principals);
     },
     persistKeepers: (keepers) => {
       const cur = getRecord();

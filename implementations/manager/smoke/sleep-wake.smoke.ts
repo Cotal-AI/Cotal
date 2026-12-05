@@ -44,6 +44,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathS
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { processStatFields, processStartToken } from "@cotal-ai/seat";
 import { makeSeatRoot } from "@cotal-ai/smoke-kit";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
@@ -1168,19 +1169,9 @@ function wakeRefusalSays(name: string, cause: string) {
 
 async function checkKeeperLimit(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, refuseEviction: (refuse: boolean) => void): Promise<void> {
   const name = "wake-keeper-limit";
-  await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
-  const sleep = manager["sleepComponent"];
-  const entry = sleep.asleep.get(name);
-  assert.ok(entry?.keeper);
-  const iid = entry.record.instanceId;
-  const ledgerCount = () => manager["withEndpointServeExecutor"](async ({ authKv }) => {
-    let count = 0;
-    for await (const _key of await authKv.keys(`${epcredFamilyPrefix(MANAGER_ENDPOINT, iid)}.>`)) count++;
-    return count;
-  });
   const cause = "could not fence the presence keeper (the delivery daemon could not verify-evict the credential family " +
     "on the ctl.delivery-admin rail (the delivery daemon refused the family eviction: smoke: simulated eviction failure); " +
-    "the gate stays frozen. Start the delivery daemon (`cotal up` runs it) at this ver…";
+    "Start the delivery daemon (`cotal up` runs it) at this version and retry — evicti…";
   const expectedReply = { ok: false, code: "DEPENDENCY_UNAVAILABLE", outcome: "not-executed", error: wakeRefusalSays(name, cause) };
   const persistedKeepers = () => {
     const record = readSeatRecord(workspace, space, name);
@@ -1188,6 +1179,16 @@ async function checkKeeperLimit(manager: Manager, peer: CotalEndpoint, workspace
     return record.sleep.keepers ?? [];
   };
   try {
+    await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
+    const sleep = manager["sleepComponent"];
+    const entry = sleep.asleep.get(name);
+    assert.ok(entry?.keeper);
+    const iid = entry.record.instanceId;
+    const ledgerCount = () => manager["withEndpointServeExecutor"](async ({ authKv }) => {
+      let count = 0;
+      for await (const _key of await authKv.keys(`${epcredFamilyPrefix(MANAGER_ENDPOINT, iid)}.>`)) count++;
+      return count;
+    });
     // Stage real ledger entries without opening a connection for each one.
     await entry.keeper.closeConnection();
     entry.keeper = undefined;
@@ -1200,18 +1201,38 @@ async function checkKeeperLimit(manager: Manager, peer: CotalEndpoint, workspace
     refuseEviction(true);
 
     const beforeRestart = await ledgerCount();
-    assert.deepEqual(await manager.wake(name), expectedReply);
+    const restarted = await manager.wake(name);
     const atLimit = persistedKeepers();
     assert.equal(atLimit.length, 64);
     assert.deepEqual(atLimit.slice(0, 63), keepers);
-    assert.ok(sleep.asleep.get(name)?.keeper, "the restart at 63 should start a keeper");
+    const keeper = sleep.asleep.get(name)?.keeper;
+    assert.ok(keeper, "the restart at 63 should start a keeper");
     const before = await ledgerCount();
-    check("Cell 37b: a refused wake at 63 entries starts one new keeper", before === beforeRestart + 1, { beforeRestart, before });
+    check("Cell 37b: a refused wake at 63 entries starts one new keeper", before === beforeRestart + 1 &&
+      isDeepStrictEqual(restarted, expectedReply), { beforeRestart, before, restarted });
 
-    assert.deepEqual(await manager.wake(name), expectedReply);
-    assert.deepEqual(persistedKeepers(), atLimit);
+    assert.ok(atLimit.every((k) => k.exp > Math.floor(Date.now() / 1000)));
+    let renewalError: unknown;
+    try {
+      await keeper["renewCredential"]();
+    } catch (error) {
+      renewalError = error;
+    }
+    const afterRenewal = await ledgerCount();
+    const recordUnchanged = isDeepStrictEqual(persistedKeepers(), atLimit);
+    const memoryUnchanged = isDeepStrictEqual(keeper["keepers"], atLimit);
+    check("Cell 37c: renewal at 64 entries issues no keeper credential and preserves both lists",
+      afterRenewal === before && recordUnchanged && memoryUnchanged &&
+      renewalError instanceof Error && renewalError.message === "too many unfenced presence-keeper credentials (64)",
+      { before, after: afterRenewal, recordUnchanged, memoryUnchanged, error: String(renewalError) });
+
+    // Keep the following wake check independent of a renewal that corrupted its in-memory list.
+    if (!memoryUnchanged) keeper["keepers"].splice(0, keeper["keepers"].length, ...atLimit);
+    const refused = await manager.wake(name);
     const after = await ledgerCount();
-    check("Cell 37b: a refused wake at 64 entries issues no keeper credential", after === before, { before, after });
+    check("Cell 37b: a refused wake at 64 entries issues no keeper credential", after === afterRenewal &&
+      isDeepStrictEqual(persistedKeepers(), atLimit) && isDeepStrictEqual(refused, expectedReply),
+      { before: afterRenewal, after, refused });
   } finally {
     refuseEviction(false);
     const stopped = await manager["opStop"]({ name }, "operator", true);
@@ -1219,17 +1240,18 @@ async function checkKeeperLimit(manager: Manager, peer: CotalEndpoint, workspace
   }
 }
 
-async function checkCombinedWakeFenceFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string): Promise<void> {
+async function checkCombinedWakeFenceFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, setEvictionHook: (hook?: () => Promise<void>) => void): Promise<void> {
   const name = "wake-fence-and-record";
   await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
   const path = seatRecordPath(workspace, space, name);
-  const evict = manager["staticLifecycleEvict"];
-  const fenceCause = "smoke: keeper fence refused";
+  const fenceCause = "the delivery daemon could not verify-evict the credential family on the ctl.delivery-admin rail " +
+    "(the delivery daemon refused the family eviction: smoke: keeper fence refused); " +
+    "Start the delivery daemon (`cotal up` runs it) at this version and retry — eviction is never skipped (SPEC 13.1)";
   let restore: (() => void) | undefined;
-  manager["staticLifecycleEvict"] = async () => {
+  setEvictionHook(async () => {
     restore ??= obstructSeatRecordWrite(path);
-    throw new Error(fenceCause);
-  };
+    throw new Error("smoke: keeper fence refused");
+  });
   try {
     const reply = await manager.wake(name);
     const stop = await manager["opStop"]({ name }, "operator", true);
@@ -1239,7 +1261,7 @@ async function checkCombinedWakeFenceFault(manager: Manager, peer: CotalEndpoint
       recordRenameError(cause, path, ")", name).test(reply.error ?? "") && !manager["agents"].has(name) &&
       !stop.ok && recordRenameError(cause, path, ")").test(stop.error ?? ""), { wake: reply.error, stop: stop.error });
   } finally {
-    manager["staticLifecycleEvict"] = evict;
+    setEvictionHook();
     restore?.();
     await manager["opStop"]({ name }, "operator", true);
   }
@@ -1816,7 +1838,7 @@ try {
       const heartbeat = keeper !== undefined && await until(() => (roster()?.ts ?? 0) > after, 5_000);
       const cause = "could not fence the presence keeper (the delivery daemon could not verify-evict the credential family " +
         "on the ctl.delivery-admin rail (the delivery daemon refused the family eviction: smoke: simulated eviction failure); " +
-        "the gate stays frozen. Start the delivery daemon (`cotal up` runs it) at this ver…";
+        "Start the delivery daemon (`cotal up` runs it) at this version and retry — evicti…";
       check("Cell 37: a keeper-fence refusal reports no start and restores the asleep heartbeat",
         !blockedWake.ok && blockedWake.code === "DEPENDENCY_UNAVAILABLE" && blockedWake.outcome === "not-executed" &&
         blockedWake.error === wakeRefusalSays("sleeper-a", cause) && heartbeat, { blockedWake, heartbeat });
@@ -1850,7 +1872,7 @@ try {
       await mgr["opStop"]({ name: fenceName }, "operator", true);
     }
 
-    await checkCombinedWakeFenceFault(mgr, peerA, staticWs, staticSpace);
+    await checkCombinedWakeFenceFault(mgr, peerA, staticWs, staticSpace, (hook) => { onEviction = hook; });
 
     const turnsBeforeWake = provider.turns.length;
     const wake1 = await mgr.wake("sleeper-a");
@@ -2840,11 +2862,11 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 
 // 55 baseline + 10 refusals/ambiguity (22) + 12 launch refusals (23–26) + 8 clear-failure checks (27)
 // + 3 handle faults (28) + 8 wake faults (29) + 4 mixed artifact checks (30–31)
-// + 14 refusal diagnostics, preparation and keeper limit checks (32–37b) + 1 shutdown.
+// + 15 refusal diagnostics, preparation and keeper limit checks (32–37c) + 1 shutdown.
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 115;
+const EXPECTED_CHECKS = 116;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
