@@ -148,14 +148,21 @@ const marker = ${JSON.stringify(delayedStop)};
 const fs = require('node:fs');
 if (args.includes('stop') && args.includes(${JSON.stringify(ownedUnit)}) && !fs.existsSync(marker)) {
   fs.writeFileSync(marker, '');
-  spawn('/bin/sh', ['-c', 'sleep 1; exec "$0" "$@"', tool, ...args], {stdio:'ignore', detached:true}).unref();
+  spawn('/bin/sh', ['-c', 'sleep 4; exec "$0" "$@"', tool, ...args], {stdio:'ignore', detached:true}).unref();
+} else if (args.includes('show') && args.includes(${JSON.stringify(ownedUnit)}) && fs.existsSync(marker)) {
+  const result = spawnSync(tool, args, {encoding:'utf8'});
+  const elapsed = Date.now() - fs.statSync(marker).mtimeMs;
+  const output = elapsed < 4000 ? result.stdout.replace(/^Job=.*$/m, 'Job=1234') : result.stdout;
+  process.stdout.write(output);
+  process.stderr.write(result.stderr);
+  process.exitCode = result.status ?? 1;
 } else process.exitCode = spawnSync(tool, args, {stdio:'inherit'}).status ?? 1;
 `, { mode: 0o700 });
   try {
     process.env.PATH = `${nativeTools}:${path}`;
     const started = performance.now();
     assert.equal(cleanLinuxUpdate(), "settled");
-    if (existsSync(delayedStop)) assert.ok(performance.now() - started >= 1000, "settlement waited for the delayed stop job");
+    if (existsSync(delayedStop)) assert.ok(performance.now() - started >= 4000, "a pending stop job extends settlement beyond the quiet bound");
   }
   catch (error) {
     const state = spawnSync("systemctl", ["--user", "show", "-p", "LoadState,ActiveState,SubState,MainPID,ControlGroup,Result,Job", ownedUnit], { encoding: "utf8", timeout: 8000 });
