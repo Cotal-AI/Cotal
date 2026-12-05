@@ -89,9 +89,9 @@ function launchLinuxUpdate(r: Receipt, node: string, entry: string): void {
   const env = { ...daemonUserServiceEnv(), COTAL_AUTO_UPDATE: "1", COTAL_NO_UPDATE_CHECK: "1", COTAL_UPDATE_LINUX_UNIT: r.id, COTAL_UPDATE_LINUX_RESTORE_ONLY: r.restoreOnly ? "1" : "0", COTAL_DAEMON_NATIVE_SERVICE: "0" };
   native("systemd-run", ["--quiet", `--unit=${unit(r)}`, `--description=${description(r)}`, "--slice=app.slice", "--remain-after-exit", "--service-type=exec",
     "-p", `RuntimeMaxSec=${r.limitMs}ms`, "-p", "ExitType=cgroup", "-p", "KillMode=control-group", "-p", "KillSignal=SIGKILL",
-    "-p", `StandardOutput=append:${log}`, "-p", "StandardError=inherit", "-p", "UMask=0077",
+    "-p", `StandardOutput=append:${log.replaceAll("%", "%%")}`, "-p", "StandardError=inherit", "-p", "UMask=0077",
     ...Object.keys(env).filter(key => /^(HOME|PATH|LANG|LC_\w+|TMPDIR|XDG_\w+|DBUS_SESSION_BUS_ADDRESS|COTAL_\w+|npm_config_\w+|DO_NOT_TRACK|NO_COLOR|\w*_PROXY|NODE_EXTRA_CA_CERTS)$/.test(key)).map(key => `--setenv=${key}`),
-    "--", node.replaceAll("$", "$$$$"), entry.replaceAll("$", "$$$$"), "update", "--self"], env);
+    "--", ...[node, entry].map(value => value.replaceAll("$", "$$$$").replaceAll("%", "%%")), "update", "--self"], env);
 }
 
 /** Observe only this attempt. No PID or arbitrary unit named on disk is signalled. */
