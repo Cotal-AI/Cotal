@@ -270,6 +270,12 @@ async function disconnectAccountSpace(services: ServiceConnections, managers: Ma
 }
 
 /** Reconcile through the same checked service and Manager operations as local setup. */
+async function askForApprovalAgain(services: ServiceConnections, space: string, refusals: Map<string, string>, retryAt: Map<string, number>) {
+  const result = await services.register(space, undefined, true);
+  if (result.outcome === "approval-required" || result.outcome === "pending") { refusals.delete(space); retryAt.delete(space); }
+  return result;
+}
+
 export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers, observe?: ObserveWrite, notify = () => {}) {
   const file = join(home, "daemon", "account-spaces.json"), saved = readSavedSpaces(file);
   const persist = () => saveAccountSpaces(file, saved, observe);
@@ -365,7 +371,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   });
   const repairRemoval = (space: string, withdrawnOnly: boolean) => serial(async () => {
     const state = saved.spaces[space];
-    const withdrawn = !wanted(space) && managers.status(space).hostingIntent === false;
+    const withdrawn = (!wanted(space) || state?.removedAt !== undefined) && managers.status(space).hostingIntent === false;
     if (withdrawnOnly && !withdrawn) throw new Error("This computer is set to host the space again.");
     if (state?.removalAttempt && withdrawn && finishableRemoval(home, space, state.removalAttempt)) {
       await disconnect(space);
@@ -398,6 +404,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       ...(progress ? { removal: progress } : {}), ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
   };
   return { apply, localRemoval, localAddition, serial, repairRemoval,
+    askAgain: (space: string) => serial(() => askForApprovalAgain(services, space, refusals, retryAt)),
     attemptedRemoval: (space: string) => saved.spaces[space]?.removalAttempt !== undefined,
     accountHealth(owner: string, answering: boolean) { health.set(owner, answering ? 0 : (health.get(owner) ?? 0) + 1); },
     transfer: (space: string, account: AuthSpaceCatalogAccount, expectedHolder: string, signal: AbortSignal) => serial(async () => {
@@ -455,10 +462,10 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         // Persist custody before the first operation, so restart knows which spaces it may remove.
         saved.spaces[row.slug] = { owner: account.ownerKey, id: row.id, revision: bindingRevisions[row.id]! }; persist();
         if (managers.startupFailure(row.slug) === "connector-generation-mismatch") continue;
-        if (isManagerStatusScopeRefused(managers.status(row.slug))) continue;
         const check = await checkHostingPrerequisite(row.slug, home, observe);
         failures.delete(row.id);
         const manager = await ensureHostedManager(row.slug, managers);
+        if (isManagerStatusScopeRefused(manager)) { failures.set(row.id, "permission-denied"); retryAt.set(row.slug, Date.now() + 30_000); continue; }
         if (manager.state !== "answering") throw new Error("Manager is not answering");
         awaitingManager = false;
         if (!manager.connectors?.some(connector => connector.state === "available")) throw new Error("no available application");

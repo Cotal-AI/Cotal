@@ -40,12 +40,13 @@ import {
   type EpServeGrant, type EpServeHandle, type SecretStore, type ServiceEndpointRenewal, type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@cotal-ai/auth";
 import { codeSpan, FsSecretStore, findMesh, homeCotalDir, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
-import { closedProposalReason, DAEMON_REGISTRATION, daemonWitness, registerDaemon, storedServiceState } from "./register.js";
+import { closeLostServiceRegistration, closedProposalReason, DAEMON_REGISTRATION, daemonWitness, registerDaemon, storedServiceState } from "./register.js";
 import { ACCOUNT_MISMATCH_MESSAGE } from "./connect.js";
 import type { RegisterResult, ServiceConnectionResult, ServiceConnectionState } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
-import { removeServiceRecords } from "./service-records.js";
+import { serviceIdentityRepairState, removeServiceRecords } from "./service-records.js";
 import { observeAsyncWrite, observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 
 /** Map registration outcomes consistently for setup and service status. */
@@ -65,6 +66,7 @@ export function fromRegister(r: RegisterResult): ServiceConnectionState {
 }
 
 const SENTENCE: Record<ServiceConnectionState, string> = {
+  "reconnect-not-saved": "This space won't reconnect by itself after a restart, because Cotal couldn't save that.",
   "not-requested": "this daemon has not requested registration with this space",
   "not-registered": "this space is not registered on this machine; add it with `cotal meshes add`",
   "not-signed-in": "this machine is not signed in to the space's provider",
@@ -147,7 +149,7 @@ interface Live {
 
 export interface ServiceConnections {
   /** Register without connecting, retaining the outcome for offline status. */
-  register(space: string): Promise<RegisterResult>;
+  register(space: string, repair?: true, again?: boolean): Promise<RegisterResult>;
   connect(space: string): Promise<ServiceConnectionResult>;
   disconnect(space: string): Promise<ServiceConnectionResult>;
   status(space: string): ServiceConnectionResult;
@@ -156,6 +158,11 @@ export interface ServiceConnections {
   resume(progress?: (completed: number, total: number) => void): Promise<readonly string[]>;
   /** Cancel retries and close every connection, source and endpoint. Used at daemon shutdown. */
   close(): Promise<void>;
+}
+
+export function serviceReconnectStatus(services: ServiceConnections): { reconnectNotSaved?: string[] } {
+  const spaces = services.snapshot?.().filter(row => row.state === "reconnect-not-saved").map(row => row.space).sort();
+  return spaces?.length ? { reconnectNotSaved: spaces } : {};
 }
 
 /** Where a space's connect intent is recorded, beside its register request. */
@@ -259,18 +266,22 @@ function sourceFailed(l: Live, error?: unknown): void {
 
 export function createServiceConnections(home: string = homeCotalDir(), observe?: ObserveWrite): ServiceConnections {
   const live = new Map<string, Live>();
+  const unsavedIntent = new Set<string>();
   const queue = new Map<string, Promise<unknown>>();
   const retries = new Map<string, ReturnType<typeof setTimeout>>();
   const disconnecting = new Set<string>();
   const registering = new Map<string, AbortController>();
+  const repairUnconfirmed = new Set<string>();
   let closed = false;
 
   const result = (space: string): ServiceConnectionResult => {
     const l = live.get(space);
-    const state = l?.state ?? storedServiceState(space, home);
+    const state = unsavedIntent.has(space) && (l?.state === "connected" || l?.state === "connecting" || l?.state === "unavailable")
+      ? "reconnect-not-saved" : l?.state ?? storedServiceState(space, home);
     const remedy = state === "not-requested" ? `run ${codeSpan(daemonCommandCopy("register", home, [["--space", space]]))} first`
       : state === "not-signed-in" ? l?.remedy : undefined;
     return { space, state, message: SENTENCE[state], ...(l?.instanceId ? { instanceId: l.instanceId } : {}),
+      ...(repairUnconfirmed.has(space) ? { registrationRepairUnconfirmed: true as const } : {}),
       ...(remedy !== undefined ? { remedy } : {}),
       ...((state === "ended" || state === "refused") && l?.reason ? { reason: l.reason } : {}) };
   };
@@ -390,7 +401,6 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     return result(space);
   }
 
-  /** A failed intent write does not change the live connection's state. */
   const remember = (space: string): void => {
     const path = daemonConnectIntentFile(space, home);
     observeWrite(observe, dirname(path), () => {
@@ -421,13 +431,36 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
   }
 
   return {
-    register: (space) => serial(space, async () => {
+    register: (space, repair, again = false) => serial(space, async () => {
       if (closed || disconnecting.has(space)) return { outcome: "refused", space,
         message: "the daemon is stopping or disconnecting this space; no registration request was sent" };
       const abort = new AbortController();
       registering.set(space, abort);
       try {
-        const r = await registerDaemon(space, home, abort.signal, observe);
+        if (repair) {
+          const repairState = serviceIdentityRepairState(space, home);
+          if (!repairState)
+            return { outcome: "refused", space, message: "The registration changed while Repair was running." };
+          if (live.get(space)?.endpoint) {
+            repairUnconfirmed.add(space);
+            return { outcome: "refused", space, message: SERVICE_REGISTRATION_ACTIVE };
+          }
+          try { await closeLostServiceRegistration(space, home, abort.signal); }
+          catch (error) {
+            repairUnconfirmed.add(space);
+            return { outcome: "refused", space, message: error instanceof Error && error.message === SERVICE_REGISTRATION_ACTIVE ? SERVICE_REGISTRATION_ACTIVE : SERVICE_REGISTRATION_UNCONFIRMED };
+          }
+          abort.signal.throwIfAborted();
+          if (JSON.stringify(serviceIdentityRepairState(space, home)) !== JSON.stringify(repairState)) return { outcome: "refused", space, message: "The registration changed while Repair was running." };
+          cancelRetry(space);
+          removeServiceRecords(home, space);
+          live.delete(space);
+          repairUnconfirmed.delete(space);
+        }
+        const prior = live.get(space);
+        const fresh = again && prior?.state === "refused" && closedProposalReason(prior.reason);
+        const r = await registerDaemon(space, home, abort.signal, observe, fresh);
+        if (fresh && r.outcome !== "approval-required") return r;
         const current = live.get(space);
         // Registration alone cannot replace a live transport's state or revive ended authority.
         if (!abort.signal.aborted && !closed && !current?.endpoint && current?.state !== "ended") {
@@ -443,8 +476,13 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     connect: (space) => serial(space, async () => {
       cancelRetry(space);
       const r = hasDaemonConnectIntent(space, home) ? await connectRemembered(space) : await connectOnce(space);
-      if (r.state === "connected") { try { remember(space); } catch { /* the connection is up either way */ } }
-      return r;
+      if (live.get(space)?.state !== "connected" || disconnecting.has(space) || closed) return r;
+      if (!hasDaemonConnectIntent(space, home)) {
+        try { remember(space); }
+        catch { unsavedIntent.add(space); return result(space); }
+      }
+      unsavedIntent.delete(space);
+      return result(space);
     }),
     async disconnect(space) {
       cancelRetry(space);
@@ -458,8 +496,9 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
           cancelRetry(space);
           const l = live.get(space);
           if (l) { await teardown(l); live.delete(space); }
+          unsavedIntent.delete(space);
           let removedRecords: string[];
-          try { removedRecords = removeServiceRecords(home, space); }
+          try { removedRecords = removeServiceRecords(home, space); repairUnconfirmed.delete(space); }
           catch (error) {
             observe?.(error, writeDirectory(error, dirname(daemonConnectIntentFile(space, home))));
             live.set(space, { abort: new AbortController(), state: "local-state-error", brokerUp: false, serving: new Set() });
@@ -473,7 +512,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
       });
     },
     status: (space) => result(space),
-    snapshot: () => [...live.keys()].map(result),
+    snapshot: () => [...new Set([...live.keys(), ...repairUnconfirmed])].map(result),
     async resume(progress) {
       let entries: string[];
       try { entries = readdirSync(join(home, "daemon")); } catch { return []; }

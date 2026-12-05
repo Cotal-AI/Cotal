@@ -5,10 +5,12 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { smokeTelemetryEnv, smokeTelemetryOff } from '@cotal-ai/smoke-kit';
 
 const readText = path => readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
 
-export async function installFixtureSeat({ root, runtime, node, env, cwd, space, managerInstanceId, echo = false, seatBearerUrl }) {
+export async function installFixtureSeat({ root, runtime, node, env: callerEnv, cwd, space, managerInstanceId, echo = false, seatBearerUrl }) {
+  const env = smokeTelemetryEnv(callerEnv);
   const cli = join(runtime, 'dist', 'cotal.js');
   const connector = join(root, 'fixture-seat-connector');
   const ready = join(root, 'fixture-seat-ready.json');
@@ -26,7 +28,7 @@ export async function installFixtureSeat({ root, runtime, node, env, cwd, space,
   writeFileSync(join(connector, 'seat.mjs'), `import {CotalEndpoint,partsToText} from ${JSON.stringify(core)};import {appendFileSync,readFileSync,writeFileSync,existsSync} from 'node:fs';import {execFile} from 'node:child_process';import {setTimeout as delay} from 'node:timers/promises';
 const readText=p=>readFileSync(p,'utf8').replace(/\\r\\n/g,'\\n');
 const command=JSON.parse(process.env.COTAL_BEARER_CMD);const bearer=async()=>{
-  let token=await new Promise((resolve,reject)=>execFile(command[0],command.slice(1),{windowsHide:true},(error,out)=>error?reject(error):resolve(out.trim())));
+  let token=await new Promise((resolve,reject)=>execFile(command[0],command.slice(1),{env:{...process.env,...${JSON.stringify(smokeTelemetryOff)}},windowsHide:true},(error,out)=>error?reject(error):resolve(out.trim())));
   ${seatBearerUrl ? `const response=await fetch(${JSON.stringify(seatBearerUrl)},{method:'POST',headers:{authorization:'Bearer '+token}});if(!response.ok)throw new Error('Fixture bearer exchange: '+response.status);token=(await response.json()).token;` : ''}
   ${echo ? `const {iat,exp}=JSON.parse(Buffer.from(token.split('.')[1],'base64url'));appendFileSync(${JSON.stringify(transport)},JSON.stringify({at:Date.now(),bearerIssued:iat,bearerExpires:exp})+'\\n');` : ''}
   return token;

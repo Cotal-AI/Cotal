@@ -11,7 +11,7 @@ export class StaleManagerAuthorityRefusal extends Error {
   constructor(cause: unknown) { super("Could not verify the old registration's authority.", { cause }); }
 }
 
-export function readStaleManagerCleanup(home: string, space: string): StaleCleanup | undefined {
+export function readStaleManagerCleanup(home: string, space: string): (StaleCleanup & { current: string }) | undefined {
   const recorded = readManagerCleanup(home, space)?.instanceId;
   if (!recorded) return undefined;
   let current: string | undefined;

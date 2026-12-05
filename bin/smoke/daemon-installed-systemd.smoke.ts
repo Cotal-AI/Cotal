@@ -8,6 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { systemdUserUnitDirectory } from "../../implementations/cli/src/lib/service-systemd.js";
 import { resolveNatsServer } from "../../implementations/cli/src/lib/nats-bin.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
@@ -52,14 +53,14 @@ const scratch = realpathSync(mkdtempSync(join(tmpdir(), "fx7404-")));
 let cleanupConfirmed = true;
 const username = userInfo().username;
 const baseEnv = { ...bus, PATH: `${dirname(process.execPath)}:${process.env.PATH}`, USER: username, LOGNAME: username,
-  DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", CI: "true", TMPDIR: scratch };
+  CI: "true", TMPDIR: scratch };
 
 function cellEnvironment(home: string, bin: string, registry: string): NodeJS.ProcessEnv {
-  return { ...baseEnv, HOME: home, COTAL_HOME: join(home, ".cotal"), PATH: `${bin}:${baseEnv.PATH}`,
+  return smokeTelemetryEnv({ ...baseEnv, HOME: home, COTAL_HOME: join(home, ".cotal"), PATH: `${bin}:${baseEnv.PATH}`,
     XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), XDG_DATA_HOME: join(home, ".local/share"),
     XDG_STATE_HOME: join(home, ".local/state"), npm_config_registry: registry,
     npm_config_userconfig: join(home, "user.npmrc"), npm_config_globalconfig: join(home, "global.npmrc"),
-    npm_config_audit: "false", npm_config_fund: "false" };
+    npm_config_audit: "false", npm_config_fund: "false" });
 }
 
 const npmPackage = (prefix: string) => join(prefix, "lib", "node_modules", "cotal-ai");
@@ -81,7 +82,7 @@ async function scriptBlockedUpgrade(registry: string) {
   env.XDG_RUNTIME_DIR = join(home, "run");
   delete env.DBUS_SESSION_BUS_ADDRESS;
   mkdirSync(env.XDG_RUNTIME_DIR, { mode: 0o700 });
-  const options = { cwd: home, env, timeout: 300_000, maxBuffer: 8 * 1024 * 1024 };
+  const options = { cwd: home, env: smokeTelemetryEnv(env), timeout: 300_000, maxBuffer: 8 * 1024 * 1024 };
   await exec("npm", ["install", "--global", "--prefix", prefix, "--ignore-scripts", "--registry=https://registry.npmjs.org/", "cotal-ai@0.195.0"], options);
   assertDirectNpmEntry(prefix);
   assert.equal((await exec(cli, ["--version"], options)).stdout.split(/\r?\n/, 1)[0], "cotal-ai 0.195.0");
@@ -159,7 +160,7 @@ async function runCell(label: Cell, registry: string) {
   mkdirSync(unitDir, { recursive: true, mode: 0o700 });
   mkdirSync(override, { mode: 0o700 });
   // Scope HOME to this one unit. The user manager may also supervise unrelated services.
-  const isolated = Object.entries(env).filter(([key]) => /^(HOME|TMPDIR|XDG_(CONFIG|CACHE|DATA|STATE)_HOME|DO_NOT_TRACK|COTAL_(HOME|TELEMETRY)|npm_config_)/.test(key));
+  const isolated = Object.entries(smokeTelemetryEnv(env)).filter(([key]) => /^(HOME|TMPDIR|XDG_(CONFIG|CACHE|DATA|STATE)_HOME|DO_NOT_TRACK|COTAL_(HOME|TELEMETRY)|npm_config_)/.test(key));
   let space: string | undefined;
   cleanupConfirmed = false;
   try {

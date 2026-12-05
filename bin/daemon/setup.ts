@@ -464,6 +464,12 @@ async function requestRegistration(opts: SetupOptions, steps: SetupStep[]): Prom
 
 /** Report one registration result, including a prerequisite that prevented any request. */
 function registrationResult(opts: SetupOptions, steps: SetupStep[], r: RegisterResult): RegisterResult {
+  if (r.outcome === "local-state-error" && r.reason) {
+    const step: SetupStep = { step: "register", outcome: "failed", detail: r.message };
+    steps.push(step);
+    opts.report(`register: ${r.message}`, step);
+    throw new CommandFailure("refused", "CONFLICT", r.message, { native: { code: r.reason.toUpperCase().replaceAll("-", "_") } });
+  }
   if (!opts.noManager) {
     steps.push({ step: "register", outcome: r.outcome, detail: r.message });
     opts.report(`register: ${r.outcome}; ${r.message}`, steps.at(-1));
@@ -484,7 +490,7 @@ function registrationResult(opts: SetupOptions, steps: SetupStep[], r: RegisterR
 }
 
 /** States that will not become `connected` however long anyone waits. */
-const TERMINAL = new Set<ServiceConnectionState>(["refused", "ended", "account-mismatch", "conflict", "unsupported", "not-registered", "not-requested", "not-signed-in", "local-state-error", "credential-expired"]);
+const TERMINAL = new Set<ServiceConnectionState>(["refused", "ended", "account-mismatch", "conflict", "unsupported", "not-registered", "not-requested", "not-signed-in", "local-state-error", "reconnect-not-saved", "credential-expired"]);
 
 /**
  * Connect, retrying while the space is still waiting for its owner. Only an answer that cannot

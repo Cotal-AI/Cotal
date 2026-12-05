@@ -1,3 +1,4 @@
+import type { ComputerAccount } from "./model";
 import { updateScrollThumb } from "./scrollbars";
 
 /** Pure view model for the daemon's local, public agent observations. */
@@ -20,7 +21,9 @@ export function agentInventory(status: Record<string, unknown>): AgentInventory 
 }
 export type AgentAction = "agent-stop" | "agent-terminal";
 export function renderAgents(status: Record<string, unknown>, root: HTMLElement, controls?: { pending: ReadonlyMap<string, AgentAction>; act: (agent: LocalAgent, op: AgentAction) => void }): void {
-  const inventory = agentInventory(status);
+  const account = status.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;
+  const removing = new Set((account?.accounts ?? (account ? [account] : [])).flatMap(item => item.spaces ?? []).filter(row => row.desired === false).map(row => row.space));
+  const inventory = agentInventory({ ...status, agents: Array.isArray(status.agents) ? status.agents.filter(row => !removing.has(row?.space)) : status.agents });
   root.dataset.available = String(inventory.available);
   root.closest(".connection-card")?.classList.toggle("has-running-agents", inventory.agents.length > 0);
   const heading = root.querySelector("#agents-heading")!;

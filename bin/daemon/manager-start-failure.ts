@@ -16,6 +16,7 @@ const failures = {
   "space-unavailable": { message: "Cotal cannot use this space from this computer right now.", action: "none" },
   "permission-denied": { message: "This space has not allowed this computer to start a Manager.", action: "none" },
   "local-state-error": { message: "Cotal cannot use its saved setup for this space on this computer.", action: "none" },
+  "manager-cleanup-repair-required": { message: "This space's agent host can't start until Repair removes an old registration.", action: "repair" },
   "start-failed": { message: "Cotal could not start the Manager on this computer.", action: "repair" },
 } as const;
 

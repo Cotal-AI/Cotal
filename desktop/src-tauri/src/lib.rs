@@ -120,12 +120,16 @@ pub enum DesktopRequest {
     ConnectCheck { space: String },
     #[serde(rename = "register")]
     Register { space: String },
+    #[serde(rename = "register-again")]
+    RegisterAgain { space: String },
     #[serde(rename = "service-connect")]
     Connect { space: String },
     #[serde(rename = "service-disconnect")]
     Disconnect { space: String },
     #[serde(rename = "service-status")]
     ServiceStatus { space: String },
+    #[serde(rename = "manager-start")]
+    ManagerStart { space: String },
     #[serde(rename = "agent-apps")]
     AgentApps {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -203,9 +207,11 @@ impl DesktopRequest {
             | Self::AgentTerminal { space, .. }
             | Self::ConnectCheck { space }
             | Self::Register { space }
+            | Self::RegisterAgain { space }
             | Self::Connect { space }
             | Self::Disconnect { space }
-            | Self::ServiceStatus { space } => {
+            | Self::ServiceStatus { space }
+            | Self::ManagerStart { space } => {
                 if space.is_empty()
                     || space.len() > 64
                     || !space
@@ -239,8 +245,8 @@ impl DesktopRequest {
         if let Self::RepairApply { digest, consent, .. } = self {
             if digest.len() != 64
                 || !digest.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                || consent.len() > 3
-                || !consent.iter().all(|item| item == "takeover" || item == "start-stopped" || item == "remove-old-registration")
+                || consent.len() > 4
+                || !consent.iter().all(|item| matches!(item.as_str(), "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration"))
             {
                 return Err("Invalid repair approval.".into());
             }
@@ -254,7 +260,7 @@ impl DesktopRequest {
 
     pub fn timeout_seconds(&self) -> u64 {
         // An installer may run for 15 minutes and a browser sign-in for 10; the service stops either first.
-        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::AgentAppInstall { .. } | Self::AgentAppSignIn { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
+        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::ManagerStart { .. } | Self::AgentAppInstall { .. } | Self::AgentAppSignIn { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
             1200
         } else if matches!(self, Self::Stop { .. }) {
             300
@@ -357,6 +363,16 @@ mod tests {
         }
     }
     #[test]
+    fn register_again_accepts_only_a_space_name() {
+        let input = r#"{"op":"register-again","space":"team"}"#;
+        let request = serde_json::from_str::<DesktopRequest>(input).unwrap();
+        assert!(request.validate().is_ok());
+        assert_eq!(serde_json::to_value(request).unwrap(), serde_json::from_str::<serde_json::Value>(input).unwrap());
+        for input in [r#"{"op":"register-again","space":"../team"}"#, r#"{"op":"register-again","space":"team","requestId":"foreign"}"#] {
+            assert!(serde_json::from_str::<DesktopRequest>(input).map_or(true, |request| request.validate().is_err()));
+        }
+    }
+    #[test]
     fn only_closed_requests_are_admitted() {
         let status = serde_json::from_str::<DesktopRequest>(r#"{"op":"status"}"#).unwrap();
         assert!(!status.is_watch());
@@ -369,6 +385,9 @@ mod tests {
         let start = serde_json::from_str::<DesktopRequest>(r#"{"op":"start"}"#).unwrap();
         assert!(start.validate().is_ok());
         assert_eq!(serde_json::to_value(start).unwrap(), serde_json::json!({"op": "start"}));
+        let manager_start = serde_json::from_str::<DesktopRequest>(r#"{"op":"manager-start","space":"team"}"#).unwrap();
+        assert!(manager_start.validate().is_ok());
+        assert_eq!(serde_json::to_value(manager_start).unwrap(), serde_json::json!({"op":"manager-start","space":"team"}));
         let service = serde_json::from_str::<DesktopRequest>(r#"{"op":"service"}"#).unwrap();
         assert!(service.validate().is_ok());
         let remove = serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service"}"#).unwrap();
@@ -406,7 +425,7 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","space":"team"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","space":"/foreign"}"#).unwrap().validate().is_err());
         let digest = "a".repeat(64);
-        for (consent, valid) in [(vec![], true), (vec!["takeover"], true), (vec!["takeover", "start-stopped"], true), (vec!["remove-old-registration"], true), (vec!["uninstall"], false), (vec!["takeover"; 4], false)] {
+        for (consent, valid) in [(vec![], true), (vec!["takeover"], true), (vec!["takeover", "start-stopped"], true), (vec!["remove-old-registration"], true), (vec!["replace-service-registration"], true), (vec!["uninstall"], false), (vec!["takeover"; 5], false)] {
             let request = DesktopRequest::RepairApply { digest: digest.clone(), consent: consent.iter().map(|item| item.to_string()).collect(), space: None };
             assert_eq!(request.validate().is_ok(), valid, "{consent:?}");
         }

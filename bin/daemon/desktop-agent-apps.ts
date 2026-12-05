@@ -11,8 +11,9 @@ import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
 import { checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, readCodexReplacementJournal, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
+import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "./worker-protocol.js";
 
-export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
+export type AgentAppState = "signed-in" | "installed" | "signed-out" | "auth-unknown" | "missing";
 
 /** One application row the app shows. */
 export interface AgentApp {
@@ -37,6 +38,7 @@ export interface AgentApp {
 
 interface Declared { readonly name: string; readonly pkg: string; readonly requires: readonly string[]; readonly install?: HarnessInstall }
 type Emit = (line: string) => void;
+type ApprovalOutput = { url: (line: string) => string | undefined; local: boolean };
 const installerTimeoutMs = 15 * 60_000;
 
 /** Use the shared pin only for the official Codex connector's declared Codex command. */
@@ -87,7 +89,7 @@ interface Ran { readonly code: number | null; readonly timedOut: boolean; readon
 
 /** Run a child with no terminal and report each output line. On POSIX it leads its own session, so
  *  a script that looks for /dev/tty finds none, and the whole group ends at the time limit. */
-function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: (line: string) => string | undefined; input?: NodeJS.ReadableStream; verbatim?: boolean }): Promise<Ran> {
+function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessEnv; timeoutMs: number; emit?: Emit; approval?: ApprovalOutput; input?: NodeJS.ReadableStream; verbatim?: boolean }): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const posixGroup = process.platform !== "win32";
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
@@ -105,8 +107,9 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
         if (plain.length <= 4096 && plain.startsWith(codexReplaceBlocked)) blockedFolder = plain.slice(codexReplaceBlocked.length).trim();
         tail.push(line); if (tail.length > 40) tail.shift();
         if (opts.approval) {
-          const url = opts.approval(part);
+          const url = opts.approval.url(part);
           if (url) opts.emit?.(url);
+          else if (opts.approval.local && !/https:\/\//i.test(plain)) opts.emit?.(line);
         } else opts.emit?.(line);
       }
     };
@@ -131,7 +134,7 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
 }
 
 /** Run an executable found on `path`, through cmd.exe when Windows finds a batch shim. */
-function runFound(command: string, args: readonly string[], path: string, timeoutMs: number, emit?: Emit, approval?: (line: string) => string | undefined): Promise<Ran> {
+function runFound(command: string, args: readonly string[], path: string, timeoutMs: number, emit?: Emit, approval?: ApprovalOutput): Promise<Ran> {
   const env = { ...process.env, PATH: path };
   const spec = cmdSpawnSpec(process.platform === "win32" ? command : resolveOnPath(command, env) ?? command, args, env);
   return run(spec.file, spec.args, { env, timeoutMs, verbatim: spec.windowsVerbatimArguments, ...(emit ? { emit } : {}), ...(approval ? { approval } : {}) });
@@ -176,7 +179,7 @@ async function row(app: Declared, path: string, verifiedCodexVersion?: string): 
     selected?.updated && verifiedCodexVersion ? verifiedCodexVersion : versionOf(desktopAppBinary(app, app.requires[0]!), path),
     signedIn(app, path),
   ]);
-  return { ...base, ...(version ? { version } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : "installed" };
+  return { ...base, ...(version ? { version } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : app.install?.signIn?.status ? "auth-unknown" : "installed" };
 }
 
 function canReplaceCodex(app: Declared, installer: HarnessInstaller | undefined): installer is HarnessInstaller {
@@ -454,8 +457,8 @@ async function signInAgentApp(name: string, emit: Emit, service: boolean): Promi
   const login = app.install?.signIn?.login;
   if (!login) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no sign-in the app can start`);
   const path = await accountPath();
-  const ran = await runFound(desktopAppBinary(app, login[0]!), login.slice(1), path, 10 * 60_000, emit,
-    service ? line => daemonAppApproval(name, line) : undefined);
+  const ran = await runFound(desktopAppBinary(app, login[0]!), login.slice(1), path, AGENT_APP_SIGN_IN_TIMEOUT_MS, emit,
+    { url: line => daemonAppApproval(name, line), local: !service });
   if (ran.timedOut) throw new CommandFailure("failed", "OPERATION_FAILED", `sign-in did not finish within 10 minutes and was stopped`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
   if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install!.title} sign-in stopped with exit code ${ran.code}`, { native: { code: "SIGN_IN_FAILED", detail: ran.tail.join("\n") } });
   return await row(app, path);

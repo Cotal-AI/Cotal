@@ -39,13 +39,28 @@ Desktop bundles the Cotal CLI, Node.js, and npm. You don't need to install them 
 2. In **Add computer**, open **Choose which spaces can use it**, check the spaces for this computer, and confirm with **Use in 1 space** (the button counts how many you checked). If the dialog is closed, choose **Open dashboard** in Desktop. In **Computers**, select the computer and turn on the spaces under **Spaces**.
 3. Check **Spaces using this computer** in Desktop once the connection is up. A row says **Connected** when that space can launch agents. In a team space, the owner must approve the connection before you can launch.
 
+When you switch accounts, Cotal removes the previous account's space credentials it can verify and safely delete. Desktop tells you if it left files in place.
+
 Choose **Home** in the sidebar to return to the computer overview during sign-in, connection or
 Repair. Work already started can finish in the background. The computer overview shows when a
 space it is set up to use is still starting or can't connect.
+If a sign-in is waiting for browser approval, **Home** keeps the sign-in open. If the sign-in service doesn't answer, choose **Try again** to start a new approval request.
 During a connection attempt, Desktop shows which step is in progress. Repair shows what it's checking
 or changing while it works. While an update, connection attempt or Repair is waiting, Desktop shows
 how long it has been waiting.
 When you turn off a space for this computer in the dashboard, the background service tries to clear any old registration that blocks removal. Desktop shows the progress on that space's row. If removal still can't finish, choose **Repair** on that row.
+After Repair, Desktop shows which steps finished and which still need attention.
+If the space owner needs to allow this computer to start agents, Cotal checks again in the background. Choose **Check again** on the space's row to check now.
+
+In Settings, **Disconnect** stops the listed spaces and removes their saved renewal records from this computer.
+
+If an old agent host registration blocks startup, the background service first tries to remove it. Choose **Repair** on the space's row if that check cannot finish. The service keeps any agent host that still answers.
+If this computer lost its machine-service registration, **Repair** can close the old request and send a new one for the space owner to approve. The old registration stays in place if the space cannot confirm that it is closed.
+If the saved machine-service identity is damaged, Repair keeps it aside before requesting a replacement. Removing the space from this computer also keeps the damaged entry aside.
+If Desktop confirms sign-out but some space records still need cleanup, choose **Repair** to finish. When Repair asks you to sign in, the button opens the account provider named by the step.
+If Desktop couldn't save a space's connection for the next restart, choose **Repair** on its row to retry the save.
+To sign out, open **Settings**. If this computer holds more than one account, choose the account before selecting **Sign out**.
+If Desktop can't confirm that a saved conversation ended at sign-out, the conversation may still be able to use its space.
 
 <ScreenshotPlaceholder title="Spaces using this computer" description="Cotal Desktop showing a connected space and the Remove action beside it." screen="Cotal Desktop" />
 
@@ -91,3 +106,4 @@ For a server without Desktop, follow [Headless CLI](headless-cli.mdx).
 - **Stop background service** is different from quitting the app. It stops the service and turns off its automatic start until you start it again.
 - The folder picker browses the agent's computer, not the one with your browser open.
 - **Installed** in **Agent apps** doesn't confirm an app is signed in or has a model configured.
+- If Desktop couldn't check an app's sign-in, choose **Check again** on its row.

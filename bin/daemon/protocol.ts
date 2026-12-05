@@ -22,7 +22,7 @@ import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES } from "./endpoint.js";
 import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 
-const DAEMON_OPS = ["agent-apps", "agent-app-install", "agent-app-sign-in", "update-settings", "update-check", "name", "daemon-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "service-connect", "service-disconnect", "service-status"] as const;
+const DAEMON_OPS = ["agent-apps", "agent-app-install", "agent-app-sign-in", "update-settings", "update-check", "name", "daemon-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status"] as const;
 type DaemonOp = (typeof DAEMON_OPS)[number];
 
 /** The prefix of a hosted Manager's `reason` when its connector setup failed. Repair matches it. */
@@ -57,7 +57,8 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly"] },
   "login-cancel": { required: ["attempt"], optional: [] },
   "connect-check": { required: ["space"], optional: [] },
-  register: { required: ["space"], optional: [] },
+  register: { required: ["space"], optional: ["repair"] },
+  "register-again": { required: ["space"], optional: [] },
   "service-connect": { required: ["space"], optional: [] },
   "service-disconnect": { required: ["space"], optional: [] },
   "service-status": { required: ["space"], optional: [] },
@@ -109,7 +110,8 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "login-start"; readonly idp: string; readonly clientId?: string; readonly discoveryPins?: { url: string; issuer: string; audience: string } }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "login-cancel"; readonly attempt: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "connect-check"; readonly space: string }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "register"; readonly space: string }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "register"; readonly space: string; readonly repair?: true }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "register-again"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-connect"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-disconnect"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-status"; readonly space: string };
@@ -135,6 +137,7 @@ export interface DaemonUpdateStatus {
 }
 
 export interface DaemonStatus {
+  readonly serviceIdentityRepair?: readonly { readonly space: string; readonly damaged?: true; readonly unconfirmed?: true }[];
   readonly hostedHandoff?: true;
   readonly runtimeNotice?: string;
   readonly vitals?: import("@cotal-ai/manager").ComputerVitals;
@@ -147,6 +150,7 @@ export interface DaemonStatus {
   /** Optional for older daemon clients. Shared with desktop status readers. */
   readonly update?: DaemonUpdateStatus;
   readonly account?: AccountComputerStatus;
+  readonly reconnectNotSaved?: readonly string[];
   readonly generation?: { readonly installed: string; readonly running: string; readonly waiting: string };
   readonly managers?: readonly HostedManager[];
   readonly agents?: readonly HostedAgents[];
@@ -240,7 +244,8 @@ export type CancelResult =
  *  means registered or connected. Every `message` is a fixed sentence; `remedy` may name the
  *  registered provider and selected daemon home, never provider response text. */
 export type ConnectCheckResult =
-  | { readonly outcome: "not-registered" | "not-user-auth" | "not-signed-in" | "unsupported-by-space" | "unreachable" | "refused" | "local-state-error" | "credential-expired"; readonly space: string; readonly message: string; readonly remedy?: string }
+  | { readonly outcome: "not-registered" | "not-user-auth" | "not-signed-in" | "unsupported-by-space" | "unreachable" | "refused" | "credential-expired"; readonly space: string; readonly message: string; readonly remedy?: string }
+  | { readonly outcome: "local-state-error"; readonly space: string; readonly message: string; readonly remedy?: string; readonly reason?: "saved-service-identity" | "saved-service-request" }
   | { readonly outcome: "account-mismatch"; readonly space: string; readonly pinnedAccountPublicKey: string; readonly observedAccountPublicKey: string; readonly message: string }
   | { readonly outcome: "ready-to-register"; readonly space: string; readonly endpoint: string; readonly instanceId: string; readonly accountPublicKey: string; readonly message: string };
 
@@ -262,8 +267,9 @@ export type RegisterResult =
  *  and `reason` is a fixed stock code (or `unrecognized`). */
 export type ServiceConnectionState =
   | "not-requested" | "not-registered" | "not-signed-in" | "unsupported" | "approval-pending" | "refused" | "account-mismatch" | "conflict"
-  | "connecting" | "connected" | "unavailable" | "ended" | "disconnected" | "local-state-error" | "credential-not-yet-valid" | "credential-expired";
+  | "connecting" | "connected" | "reconnect-not-saved" | "unavailable" | "ended" | "disconnected" | "local-state-error" | "credential-not-yet-valid" | "credential-expired";
 export interface ServiceConnectionResult {
+  readonly registrationRepairUnconfirmed?: true;
   readonly removedRecords?: readonly string[];
   readonly remedy?: string;
   readonly manager?: HostedManager;
@@ -389,7 +395,7 @@ export function parseRequest(line: string): ParsedRequest {
     if (typeof obj.attempt !== "string" || !ATTEMPT_PATTERN.test(obj.attempt)) return bad(id, "attempt must be the 22-character attempt id from login-prompt");
     return { ok: true, request: { v, id, op, attempt: obj.attempt } };
   }
-  if (op === "manager-start" || op === "manager-status" || op === "manager-repair-cleanup" || op === "connect-check" || op === "register" || op === "service-connect" || op === "service-disconnect" || op === "service-status") {
+  if (op === "manager-start" || op === "manager-status" || op === "manager-repair-cleanup" || op === "connect-check" || op === "register" || op === "register-again" || op === "service-connect" || op === "service-disconnect" || op === "service-status") {
     if (!isDaemonSpaceName(obj.space)) return bad(id, "space must be 1-64 characters of [A-Za-z0-9_-]");
     if (op === "manager-status" && obj.afterRemoval !== undefined) {
       if (obj.afterRemoval !== true) return bad(id, "afterRemoval must be true when present");
@@ -398,6 +404,10 @@ export function parseRequest(line: string): ParsedRequest {
     if (op === "manager-repair-cleanup" && obj.withdrawnOnly !== undefined) {
       if (obj.withdrawnOnly !== true) return bad(id, "withdrawnOnly must be true when present");
       return { ok: true, request: { v, id, op, space: obj.space, withdrawnOnly: true } };
+    }
+    if (op === "register" && obj.repair !== undefined) {
+      if (obj.repair !== true) return bad(id, "repair must be true when present");
+      return { ok: true, request: { v, id, op, space: obj.space, repair: true } };
     }
     return { ok: true, request: { v, id, op, space: obj.space } };
   }

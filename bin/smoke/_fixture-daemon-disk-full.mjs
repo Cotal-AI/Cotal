@@ -5,6 +5,7 @@ import { connect } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { smokeTelemetryOff } from "../../packages/smoke-kit/src/telemetry-env.mjs";
 
 assert.equal(process.pid, 1, "the fixture must own its disposable PID namespace");
 const disk = process.argv[2];
@@ -12,7 +13,7 @@ const home = join(disk, "home");
 Object.assign(process.env, {
   HOME: home, COTAL_HOME: home, TMPDIR: join(disk, "tmp"),
   XDG_RUNTIME_DIR: join(disk, "run"), XDG_CONFIG_HOME: join(disk, "config"),
-  COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off",
+  COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff,
 });
 for (const key of ["TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"]) mkdirSync(process.env[key], { mode: 0o700 });
 process.chdir(home);

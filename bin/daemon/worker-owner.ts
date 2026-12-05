@@ -13,10 +13,10 @@ import { linuxDaemonWorkerHost } from "./manager-host-linux.js";
 import { safeDiagnostic } from "./manager-unit-log.js";
 import { relayManagerControl } from "./manager-unit.js";
 import { workerChannel, workerCalls } from "./worker-channel.js";
-import { DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
+import { AGENT_APP_SIGN_IN_TIMEOUT_MS, DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
 import type { DaemonStatus } from "./protocol.js";
 import type { DaemonRequestWorker, ServeOptions } from "./server.js";
-import type { ServiceConnections } from "./service.js";
+import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
 import { notifySystemd, notifySystemdStartup, workerStartupSilenceMs } from "./systemd-notify.js";
 
 type Pending = {
@@ -260,9 +260,11 @@ function routeRequests({ active, fenced, ready, retiring, services, status }: {
     let owner: string | undefined;
     if (request.op === "managers-prepare-restart" || request.op === "managers-abort-restart") { try { owner = connection.restartOwner(); } catch {} }
     const login = request.op === "login-start";
+    const timeout = login ? 20 * 60_000 : request.op === "agent-app-sign-in"
+      ? AGENT_APP_SIGN_IN_TIMEOUT_MS + DAEMON_WORKER_CALL_TIMEOUT_MS : DAEMON_WORKER_CALL_TIMEOUT_MS;
     const settled = new Promise<void>(resolve => peer.pending.set(id, { requestId: request.id, connection, resolve,
       ...(request.op === "status" ? { statusOnDisconnect: status } : {}),
-      timer: setTimeout(() => finish(peer, id, "the daemon worker did not confirm the request before its deadline"), login ? 20 * 60_000 : DAEMON_WORKER_CALL_TIMEOUT_MS) }));
+      timer: setTimeout(() => finish(peer, id, "the daemon worker did not confirm the request before its deadline"), timeout) }));
     if (!login) connection.replyTask(settled);
     if (!peer.channel.send({ kind: "request", version: peer.version, id, request, restartOwner: owner })) finish(peer, id, "the daemon worker channel closed");
   };
@@ -343,8 +345,8 @@ function ownerCalls({ machineHome, services, stopAllowed, relay, writer, initial
     }
     if (peer !== writer() || token !== peer.generation.token) throw new Error("Daemon worker does not hold the current writer token");
     if (method === "replace" && typeof space === "string") return replace(peer, space);
-    if (typeof space !== "string" || (method !== "register" && method !== "connect" && method !== "disconnect")) throw new Error("Unknown daemon worker owner call");
-    const result = await withIdpSessionDir(machineHome, () => services[method](space));
+    if (typeof space !== "string" || (method !== "register" && method !== "register-again" && method !== "repair-registration" && method !== "connect" && method !== "disconnect")) throw new Error("Unknown daemon worker owner call");
+    const result = await withIdpSessionDir(machineHome, () => method === "repair-registration" ? services.register(space, true) : method === "register-again" ? services.register(space, undefined, true) : services[method](space));
     return { result, state: services.status(space) };
   };
 }
@@ -396,7 +398,7 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
     version: opts.version, startedAt, uptimeMs: 0, hostedHandoff: true };
   let waiting: DaemonStatus["generation"];
   const sockets = new Set<Socket>();
-  const project = (snapshot: DaemonStatus) => ownerStatus(snapshot, startedAt, waiting);
+  const project = (snapshot: DaemonStatus) => ({ ...ownerStatus(snapshot, startedAt, waiting), ...serviceReconnectStatus(services) });
   const status = () => project(published);
   const publish = (peer: Peer, snapshot: DaemonStatus) => {
     peer.snapshot = snapshot;

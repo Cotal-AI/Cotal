@@ -67,7 +67,7 @@ import {
   saveServiceKeys, startAuthService, type AuthServiceHandle,
 } from "@cotal-ai/auth";
 import { recordMesh, userAuthStateDir, type MeshEntry } from "@cotal-ai/workspace";
-import { freePort, killAndAwaitExit, skipSuite, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
+import { assertSmokeTelemetryOff, freePort, killAndAwaitExit, skipSuite, smokeTelemetryOff, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { registerAnswer } from "../daemon/register.js";
@@ -76,6 +76,7 @@ if (process.platform !== "linux") skipSuite(`daemon-register smoke: Linux only; 
 const scratchParent = process.env.COTAL_DAEMON_SMOKE_TMP ?? tmpdir();
 // The CLI children get no mesh identity or connection material from whatever runs this suite.
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
+Object.assign(process.env, smokeTelemetryOff);
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = join(here, "..", "..");
@@ -247,8 +248,10 @@ try {
 
   let d = await serveDaemon({ paths, version: "0.0.0-smoke", peerUid, sessionDir: home } as Parameters<typeof serveDaemon>[0]);
   const cli = async (space: string, mode = "register", daemonHome?: string): Promise<{ status: number | null; doc: Record<string, any>; out: string; err: string }> => {
+    const env = { ...process.env, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+    assertSmokeTelemetryOff(env);
     const child = spawn(join(repo, "node_modules", ".bin", "tsx"), [join(repo, "bin", "cotal.ts"), "daemon", mode, "--space", space, "--json", ...(daemonHome === undefined ? [] : ["--daemon-home", daemonHome])], {
-      cwd: root, env: { ...process.env, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"],
+      cwd: root, env, stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "", err = "";
     child.stdout.on("data", (b) => { out += String(b); }); child.stderr.on("data", (b) => { err += String(b); });
@@ -366,8 +369,10 @@ try {
     });
 
     await cell("R10 the CLI through the composition root", async () => {
+      const env = { ...process.env, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+      assertSmokeTelemetryOff(env);
       const child = spawn(join(repo, "node_modules", ".bin", "tsx"), [join(repo, "bin", "cotal.ts"), "daemon", "register", "--space", ON, "--json"], {
-        cwd: root, env: { ...process.env, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" }, stdio: ["ignore", "pipe", "pipe"],
+        cwd: root, env, stdio: ["ignore", "pipe", "pipe"],
       });
       let out = "", err = "";
       child.stdout.on("data", (b) => { out += String(b); }); child.stderr.on("data", (b) => { err += String(b); });

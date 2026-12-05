@@ -63,6 +63,9 @@
  * Account startup intent: --hosting-only --account-only --account-restart-repro, optionally
  * --account-hosted. Uses power cuts, a held initial account reply, and offline/legacy controls.
  * Closed account proposal: --hosting-only --account-only --account-closed-proposal.
+ * Hosted identity recovery: --hosting-only --account-only --account-hosted --manager-identity-recovery,
+ * optionally with --manager-identity-repair or --manager-identity-first-crash.
+ * Service identity loss after registration: --status-only --service-identity-recovery.
  * Direct per-space withdrawal: --hosting-only --account-only --account-unsupported
  * --direct-disconnect-repro. Checks live-seat retirement and cleanup refusals cannot retain the
  * machine connection. Add --direct-disconnect-intent-repro to check failed intent removal.
@@ -123,7 +126,7 @@ import {
 import { canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, SEEDED_EXTENSIONS, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { startDeliveryService } from "@cotal-ai/delivery";
-import { freePort, killAndAwaitExit, skipSuite, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
+import { freePort, killAndAwaitExit, skipSuite, smokeTelemetryOff, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
 import { openLifecycleRegistry, readLifecycleHeadForOperation } from "../../implementations/auth/src/lifecycle-registry.js";
 import { openAuthorityClient } from "../../implementations/auth/src/authority-client.js";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
@@ -153,6 +156,8 @@ const retainedIncompatibleWorker = process.argv.includes("--retained-incompatibl
 const retainedInterruptedUpdate = process.argv.includes("--retained-interrupted-update");
 // AGTEC-7275 qualification: the retained-Manager slice still restarts the daemon's serving sockets.
 const retainedServiceConnection = process.argv.includes("--retained-service-connection");
+const intentSaveOnly = process.argv.includes("--intent-save-only");
+const doneWithIntentSave = Symbol("intent save fixture finished");
 const retainedWorkerDeath = process.argv.includes("--retained-worker-death");
 const retainedRenewal = process.argv.includes("--retained-service-renewal");
 const retainedRequests = process.argv.includes("--retained-service-requests");
@@ -209,7 +214,7 @@ const claudeWakeLateRepro = process.argv.includes("--claude-wake-late-repro");
 const claudeCurrentUpdate = process.argv.includes("--claude-current-update");
 const claudeWakeOnly = claudeWakeLateRepro || process.argv.includes("--claude-wake-only") || claudeCurrentUpdate;
 // The CLI children get no mesh identity or connection material from whatever runs this suite.
-for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_TELEMETRY") delete process.env[key];
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = join(here, "..", "..");
@@ -341,6 +346,7 @@ async function exerciseRestoreWait(opts: {
   }
 }
 async function cell(title: string, body: () => Promise<void>): Promise<void> {
+  if (process.argv.includes("--service-identity-recovery") && !title.startsWith("C1 ")) return;
   if (process.argv.includes("--renewal-resume-only") && !/^(C1 |C2 |C15 |C6d |C14 |C8 |C11 |C10 )/.test(title)) return;
   if (process.argv.includes("--renewal-only") && !/^(C1 |C2 |C15 |C12 |C10 )/.test(title)) return;
   if (process.argv.includes("--retirement-only") && !/^(C1 |C2 |C15 |C3 |C5r |C10 )/.test(title)) return;
@@ -433,7 +439,7 @@ chmodSync(root, 0o700);
 const home = join(root, claudeCurrentUpdate ? "home with spaces" : "home"), participant = join(root, "participant"), rtDir = join(root, "rt"), jsDir = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}a2b2-js-`));
 for (const d of [home, participant, rtDir]) mkdirSync(d, { mode: 0o700 });
 process.env.COTAL_HOME = home;
-process.env.DO_NOT_TRACK = "1";
+Object.assign(process.env, smokeTelemetryOff);
 {
   process.env.HOME = home;
   process.env.XDG_CONFIG_HOME = join(root, "config");
@@ -474,11 +480,13 @@ let accountHangs = 0;
 let accountGetGate: (() => Promise<void>) | undefined;
 let catalog: unknown;
 const accountTargets = new Map<string, string>();
-const closedProposal = process.argv.includes("--account-closed-proposal");
+const declinedProposal = process.argv.includes("--account-declined-proposal");
+const closedProposal = declinedProposal || process.argv.includes("--account-closed-proposal");
 const accountRegisters: { requestId: string; status: number; proposalId?: string; reason?: string }[] = [];
 let catalogSpace: string | undefined;
 let catalogTarget: string | undefined;
 let deregisterMode: "unsupported" | "unknown" | undefined;
+let refuseDeregisterAt: number | undefined;
 let deregisterRequests = 0;
 let holdRemoval: Promise<void> | undefined;
 let retainedDesiredSpace: string | undefined;
@@ -609,7 +617,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (req.url.endsWith("/endpoint-deregister")) {
       deregisterRequests++;
       await holdRemoval;
-      if (deregisterMode === "unsupported") { res.writeHead(404); res.end("{}"); return; }
+      if (deregisterMode === "unsupported" || deregisterRequests === refuseDeregisterAt) { res.writeHead(404); res.end("{}"); return; }
       if (deregisterMode === "unknown") { req.socket.destroy(); return; }
     }
     if (req.url.endsWith("/service-endpoint-authority")) {
@@ -683,6 +691,7 @@ const idpUrl = `${idpOrigin}/api/auth`;
 
 // Count every request reaching each public face's authority route, through a counting relay.
 const hits: Array<{ space: string; method: string; path: string; operation?: string; status?: number; state?: string }> = [];
+let dropServiceCloseReply = false;
 /** C7: spaces whose authority door the relay drops, as an unreachable auth service. */
 const relayDown = new Set<string>();
 const changedAccount = new Map<string, string>();
@@ -708,7 +717,7 @@ async function relay(space: string, target: string): Promise<string> {
       if (res.destroyed) return;
     }
     const hit = { space, method: req.method ?? "", path: new URL(req.url!, "http://x").pathname,
-      operation: req.method === "POST" && req.url === "/service-endpoint-authority" ? JSON.parse(Buffer.concat(chunks).toString()).request?.operation as string | undefined : undefined,
+      operation: req.method === "POST" && (req.url === "/service-endpoint-authority" || req.url === "/service-endpoint-host") ? JSON.parse(Buffer.concat(chunks).toString()).request?.operation as string | undefined : undefined,
       status: undefined as number | undefined, state: undefined as string | undefined };
     hits.push(hit);
     let up: Response;
@@ -719,6 +728,11 @@ async function relay(space: string, target: string): Promise<string> {
     let body = Buffer.from(await up.arrayBuffer());
     hit.status = up.status;
     if (hit.operation && up.ok) hit.state = (JSON.parse(body.toString()) as { state?: string }).state;
+    if (dropServiceCloseReply && hit.path === "/service-endpoint-host" && hit.operation === "decide") {
+      dropServiceCloseReply = false;
+      req.socket.destroy();
+      return;
+    }
     if (changedAccount.has(space) && req.method === "GET" && req.url === "/service-endpoint-authority" && up.ok) {
       const info = JSON.parse(body.toString()) as Record<string, unknown>;
       info.accountPublicKey = changedAccount.get(space);
@@ -936,7 +950,7 @@ if (!match || !work || sep < 0 || !args.includes('--user')) process.exit(89);
 const fs = require('node:fs');
 const envFile = args.find(arg => arg.startsWith('--property=EnvironmentFile='));
 if (!envFile) process.exit(89);
-const env = Object.fromEntries([...fs.readFileSync(envFile.slice('--property=EnvironmentFile='.length), 'utf8').matchAll(/^([A-Za-z_][A-Za-z0-9_]*)="((?:\\\\[\\s\\S]|[^"\\\\])*)"$/gm)].map(row => [row[1], row[2].replace(/\\\\(["\\\\])/g, '$1')]));
+const env = { ...Object.fromEntries([...fs.readFileSync(envFile.slice('--property=EnvironmentFile='.length), 'utf8').matchAll(/^([A-Za-z_][A-Za-z0-9_]*)="((?:\\\\[\\s\\S]|[^"\\\\])*)"$/gm)].map(row => [row[1], row[2].replace(/\\\\(["\\\\])/g, '$1')])), ...${JSON.stringify(smokeTelemetryOff)} };
 if (${realManagerUnits}) {
   const cleanEnv = { ...process.env };
   for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
@@ -1199,7 +1213,115 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       });
     }
     await cell("C1 connect before approval is approval-pending, never connected", async () => {
-      await ask(paths.socket, { op: "register", space: ON });
+      const registration = await ask(paths.socket, { op: "register", space: ON });
+      if (process.argv.includes("--service-identity-recovery")) {
+        assert.equal(resultOf(registration).outcome, "approval-required");
+        if (process.argv.includes("--service-registration-progress")) {
+          seedUnitReceipt();
+          const dir = join(home, "daemon", spaceSegment(ON));
+          const identity = join(dir, "service-identity.json"), request = join(dir, "register-request.json");
+          const oldId = JSON.parse(readFileSync(identity, "utf8")).instanceId;
+          for (const name of ["service-identity.json", "register-request.json"]) {
+            const file = join(dir, name), original = readFileSync(file);
+            writeFileSync(file, "{damaged");
+            try {
+              const progress: unknown[] = [];
+              let failure: unknown;
+              try {
+                await runSetup({ paths, daemonHome: undefined, noManager: true, space: ON, idp: idpUrl, peerUid, peerPid, waitSeconds: 0,
+                  report: (line, event) => progress.push({ line, event }), onPrompt: () => { throw new Error("unexpected sign-in"); } });
+              } catch (error) { failure = error; }
+              const refusal = failure as { message?: string; native?: { code?: string }; detail?: { native?: { code?: string } } } | undefined;
+              check("Setup distinguishes saved registration failures without exposing a filename", !!refusal
+                && (refusal.native?.code ?? refusal.detail?.native?.code) === (name === "service-identity.json" ? "SAVED_SERVICE_IDENTITY" : "SAVED_SERVICE_REQUEST")
+                && !JSON.stringify([refusal.message, progress]).includes(name)
+                && progress.length > 0, { refusal, progress });
+            } finally { writeFileSync(file, original); }
+          }
+          writeFileSync(identity, "{damaged");
+          const plan = await desktop({ op: "repair-plan", space: ON });
+          assert.equal(plan.result?.steps[0]?.step, "service-registration");
+          const repaired = await desktop({ op: "repair-apply", space: ON, digest: plan.result.digest, consent: ["replace-service-registration"] });
+          check("One scoped Repair replaces the damaged identity after closing its request", repaired.result?.repaired === true
+            && JSON.parse(readFileSync(identity, "utf8")).instanceId !== oldId, repaired.result);
+          const requests = hits.filter(hit => hit.space === ON && hit.operation === "register").length;
+          writeFileSync(request, "{damaged");
+          const blocked = await desktop({ op: "repair-plan", space: ON });
+          check("An unidentifiable request is kept without sending a replacement", blocked.result?.steps.length === 0
+            && readFileSync(request, "utf8") === "{damaged" && hits.filter(hit => hit.space === ON && hit.operation === "register").length === requests, blocked.result);
+          return;
+        }
+        const active = process.argv.includes("--service-identity-active");
+        if (active) {
+          await approve(host, ON, fixture.owner);
+          assert.equal(resultOf(await connectS(ON)).state, "connected");
+        }
+        const directory = join(home, "daemon", spaceSegment(ON));
+        const request = join(directory, "register-request.json");
+        const identity = join(directory, "service-identity.json");
+        const original = readFileSync(request);
+        assert.equal(JSON.parse(original.toString()).instanceId, JSON.parse(readFileSync(identity, "utf8")).instanceId);
+        const damage = process.argv.includes("--service-identity-directory");
+        renameSync(identity, `${identity}.fixture-moved`);
+        if (damage) {
+          mkdirSync(identity, { mode: 0o700 });
+          writeFileSync(join(identity, "marker"), "preserve-me", { mode: 0o600 });
+          assert.equal(resultOf(await ask(paths.socket, { op: "register", space: DENY })).outcome, "approval-required");
+        }
+        const readiness = resultOf(await ask(paths.socket, { op: "connect-check", space: ON }));
+        check("Readiness does not replace an unusable identity while the request survives", readiness.outcome === "local-state-error" && (damage ? statSync(identity).isDirectory() : !existsSync(identity)), readiness);
+        const posts = hits.filter(hit => hit.space === ON && hit.method === "POST").length;
+        const retry = resultOf(await ask(paths.socket, { op: "register", space: ON }));
+        check("Registration keeps the original request and sends no new POST", retry.outcome === "local-state-error" && readFileSync(request).equals(original)
+          && hits.filter(hit => hit.space === ON && hit.method === "POST").length === posts, retry);
+        seedUnitReceipt();
+        const plan = await desktop({ op: "repair-plan", space: ON });
+        assert.equal(plan.ok, true, JSON.stringify(plan));
+        assert.deepEqual(plan.result.steps.map((step: { step: string }) => step.step), ["service-registration"]);
+        const apply = () => desktop({ op: "repair-apply", space: ON, digest: plan.result.digest, consent: ["replace-service-registration"] });
+        const lost = process.argv.includes("--service-identity-lost-reply");
+        if (lost) dropServiceCloseReply = true;
+        const first = await apply();
+        if (active || lost) {
+          check("Repair preserves the old local records without confirmation", first.result?.repaired === false && !existsSync(identity) && readFileSync(request).equals(original), first.result);
+          if (active) {
+            check("Repair does not close an active registration", first.result.steps[0]?.failed === "The old registration is still active, so nothing changed. Try again in a moment."
+              && !hits.some(hit => hit.space === ON && hit.path === "/service-endpoint-host" && hit.operation === "decide"));
+            return;
+          }
+          const blocked = resultOf(await ask(paths.socket, { op: "status" }));
+          check("Status exposes that Repair could not confirm closure", blocked.serviceIdentityRepair?.some((row: any) => row.space === ON && row.unconfirmed === true));
+          assert.equal(hits.filter(hit => hit.space === ON && hit.path === "/service-endpoint-host" && hit.operation === "decide").length, 1);
+        }
+        const applied = lost ? await apply() : first;
+        assert.equal(applied.result?.repaired, true, JSON.stringify(applied));
+        if (damage) {
+          assert.equal(resultOf(await ask(paths.socket, { op: "service-status", space: ON })).state, "approval-pending");
+          const archives = () => readdirSync(directory).filter(name => name.startsWith(".damaged-service-identity-"));
+          assert.equal(archives().length, 1);
+          assert.equal(readFileSync(join(directory, archives()[0]!, "service-identity.json", "marker"), "utf8"), "preserve-me");
+          check("One Repair preserves the damaged entry and replaces the closed request", applied.result.steps[0]?.changed === "Repair set the damaged registration aside and asked the space owner to approve this computer again."
+            && JSON.parse(readFileSync(request, "utf8")).instanceId !== JSON.parse(original.toString()).instanceId);
+          const good = readFileSync(identity);
+          renameSync(identity, `${identity}.healthy`);
+          writeFileSync(identity, "{damaged", { mode: 0o600 });
+          const removed = resultOf(await ask(paths.socket, { op: "service-disconnect", space: ON }));
+          check("Disconnect preserves the damaged bytes and withdraws only this space", removed.state === "disconnected" && !existsSync(identity)
+            && archives().some(name => { const path = join(directory, name, "service-identity.json"); return statSync(path).isFile() && readFileSync(path, "utf8") === "{damaged"; })
+            && readFileSync(`${identity}.healthy`).equals(good));
+          return;
+        }
+        const after = JSON.parse(readFileSync(request, "utf8"));
+        const replacement = JSON.parse(readFileSync(identity, "utf8")).instanceId;
+        check("One Repair closes the old proposal and submits one replacement", after.instanceId === replacement
+          && after.instanceId !== JSON.parse(original.toString()).instanceId
+          && hits.filter(hit => hit.space === ON && hit.operation === "register").length === 2, applied.result);
+        if (lost) check("Retry reads the closed proposal without repeating the close", hits.filter(hit => hit.space === ON && hit.path === "/service-endpoint-host" && hit.operation === "decide").length === 1);
+        const prior = await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "proposal-read", granter: { kind: "owner", owner: fixture.owner },
+          input: { proposalId: resultOf(registration).proposalId } });
+        check("The real authority records the old proposal as refused", prior.operation === "proposal-read" && prior.state === "present" && prior.record.value.state === "refused", prior);
+        return;
+      }
       check("C1 registration alone retains approval-pending for offline status", stateOf(await statusS(ON)) === "approval-pending");
       const r = await connectS(ON);
       check("C1 approval-pending", r.ok === true && stateOf(r) === "approval-pending", r);
@@ -1264,6 +1386,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       assignmentDigest = a.decided.approval?.assignment.assignmentDigest ?? "";
       approvedInstance = identityOf(ON)!.instanceId;
       check("C2 instrument: fixture operator bound and fixture owner approved through the stock host", a.bound.state === "bound" && a.decided.state === "approved", a);
+      if (intentSaveOnly) return;
       const r = await connectS(ON);
       const spaceSays = await instanceStatus(ON);
       check("C2 connected", r.ok === true && stateOf(r) === "connected", r);
@@ -1274,6 +1397,40 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
         filesUnder(daemonDir).filter((p) => p.includes("service-renewal") && p.endsWith(".json")).every((p) => (statSync(join(daemonDir, p)).mode & 0o777) === 0o600)
         && filesUnder(daemonDir).some((p) => p.includes("service-renewal")));
     });
+
+    if (intentSaveOnly) {
+      await cell("reconnect intent write refused by the filesystem", async () => {
+        await pauseFixtureConnection();
+        const intent = intentFile(ON);
+        mkdirSync(intent, { mode: 0o700 });
+        const connected = await desktop({ op: "service-connect", space: ON });
+        const current = await desktop({ op: "service-status", space: ON });
+        const broker = await instanceStatus(ON);
+        assert.equal(broker, "ready", "the real transport came up despite the write fault");
+        assert.ok(statSync(intent).isDirectory());
+        console.log(`  Reconnect write blocked by a directory at the intent path; authority=${broker}; desktop connect=${connected.result?.state}; desktop status=${current.result?.state}`);
+        await d.close();
+        d = await serveDaemon({ paths, version: fixtureVersion, peerUid, sessionDir: home });
+        const afterRestart = await desktop({ op: "service-status", space: ON });
+        console.log(`  Same daemon home after restart: desktop status=${afterRestart.result?.state}`);
+        assert.notEqual(afterRestart.result?.state, "connected", "no usable reconnect intent existed");
+        assert.notEqual(connected.result?.state, "connected", "desktop must see that reconnect intent was not saved");
+        assert.equal(current.result?.state, "reconnect-not-saved", "the next status read must preserve the failure");
+        assert.equal((await desktop({ op: "service-connect", space: ON })).result?.state, "reconnect-not-saved");
+        assert.deepEqual((await desktop({ op: "status" })).result?.reconnectNotSaved, [ON]);
+        const plan = (await desktop({ op: "repair-plan", space: ON })).result;
+        assert.deepEqual(plan?.steps.map((step: any) => [step.step, step.outcome]), [["space-reconnect", "fix"]]);
+        renameSync(intent, `${intent}.obstruction`);
+        const repaired = await desktop({ op: "repair-apply", space: ON, digest: plan.digest, consent: [] });
+        assert.equal(repaired.result?.repaired, true, JSON.stringify(repaired));
+        assert.equal(JSON.parse(readFileSync(intent, "utf8")).space, ON);
+        await d.close();
+        d = await serveDaemon({ paths, version: fixtureVersion, peerUid, sessionDir: home });
+        assert.equal(await waitState(ON, state => state === "connected"), "connected");
+        console.log("  Scoped Repair saved the intent; the next restart reconnected the space.");
+      });
+      throw doneWithIntentSave;
+    }
 
     await cell("D0 current desktop connection has no hosted launch target", async () => {
       const registered = await desktop({ op: "register", space: ON });
@@ -1501,7 +1658,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       };
       const start = async () => {
         foreground = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), "daemon", "serve"], {
-          cwd: root, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" }, stdio: "ignore",
+          cwd: root, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" }, stdio: "ignore",
         });
         for (let i = 0; i < 100; i++) {
           try { await ask(paths.socket, { op: "status" }, 1000); return; } catch { await sleep(100); }
@@ -1565,7 +1722,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       const original = findMesh(ON)!;
       const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"),
         XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home,
-        COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+        COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const entry = join(repo, "bin/dist/cotal.js");
       let child: ChildProcess | undefined;
       const stop = async (signal: NodeJS.Signals) => {
@@ -1715,7 +1872,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       await d.close();
       const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"),
         XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home,
-        COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
+        COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const entry = join(repo, "bin/dist/cotal.js");
       let child: ChildProcess | undefined;
       const stop = async () => { if (child) await killAndAwaitExit(child, "SIGTERM"); child = undefined; };
@@ -1988,7 +2145,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       for (const command of ["systemctl", "loginctl", "launchctl", "schtasks"])
         writeFileSync(join(native, command), "#!/bin/sh\nexit 89\n", { mode: 0o700 });
       const env = { PATH: `${native}:${originalPath ?? ""}`, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_RUNTIME_DIR: rtDir,
-        COTAL_HOME: home, TMPDIR: scratchParent, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+        COTAL_HOME: home, TMPDIR: scratchParent, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const startSkewed = () => spawn(process.execPath, ["--import", pathToFileURL(skew).href, join(repo, "bin/dist/cotal.js"), "daemon", "serve"], {
         cwd: root, env, stdio: ["ignore", "pipe", "pipe"],
       });
@@ -2099,7 +2256,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       check("C17 the connection it made is recorded for resume", existsSync(intentFile(ON)));
       check("C17 the space reads this instance ready", stateOf(await statusS(ON)) === "connected");
       check("C17 nothing secret reached its progress lines", !lines.some((l) => [SESSION, ...jwtsIssued].some((t) => l.includes(t))) && !lines.some((l) => /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./.test(l)));
-      const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
+      const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const followupCli = async (args: string[]) => {
         const child = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let out = "", err = "";
@@ -2124,7 +2281,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
     await cell("BASELINE shipped setup connects but provides no Manager to call", async () => {
       const child = spawn(process.execPath, [join(repo, "bin", "dist", "cotal.js"), "daemon", "setup", "--no-manager", "--space", ON, "--wait", "0", "--json"], {
         cwd: root,
-        env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" },
+        env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" },
         stdio: ["ignore", "pipe", "pipe"],
       });
       let out = "", err = "";
@@ -2201,7 +2358,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
 
     await cell("C14 the shipped daemon diagnoses damaged ready and renewal records", async () => {
       await d.close();
-      const env = { PATH: process.env.PATH ?? "", HOME: home, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+      const env = { PATH: process.env.PATH ?? "", HOME: home, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const cli = async (mode: string) => {
         const child = spawn(process.execPath, [join(repo, "bin", "dist", "cotal.js"), "daemon", mode, "--space", ON, "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let out = "", err = "";
@@ -2272,7 +2429,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       const sessionHost = svc[4]!.serviceEndpointHost!;
       const sessionOwner = deriveOwnerForIdpSubject((await loadOwnerSecret(ctx[4]!.store, sessionSpace))!, idpOrigin, "machine-owner");
       const cliEntry = join(repo, "bin/dist/cotal.js");
-       const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
+       const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const cli = async (...args: string[]) => {
         const child = spawn(process.execPath, [cliEntry, "daemon", ...args, "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let out = "", err = "";
@@ -2483,7 +2640,7 @@ await ep.start();`);
         writeFileSync(join(seed, "witness.json"), JSON.stringify({ initialized: true, firstGeneration: fixtureVersion }));
         writeFileSync(join(seed, "stamp.json"), JSON.stringify({ generation: fixtureVersion }));
       }
-      const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
+      const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       env.PATH = env.PATH!.split(":").filter(entry => entry.startsWith("/")).join(":");
       if (privateTls) env.NODE_EXTRA_CA_CERTS = privateTls.certFile;
       if (serviceDnsUpdateRepro) env.NODE_OPTIONS = "--dns-result-order=ipv4first";
@@ -2882,12 +3039,12 @@ process.stdin.once('data', () => {
         // so an application installed into a directory only the terminal has stays unseen until setup refreshes it.
         const servicePath = process.argv.includes("--setup-path-repro") || process.argv.includes("--account-setup-journey") || process.argv.includes("--setup-no-connectors-repro") ? JSON.parse(/^Environment=PATH=(.+)$/m.exec(readFileSync(join(root, "config/systemd/user/cotal-daemon.service"), "utf8"))![1]!) as string : env.PATH;
         let recoveryRestarts = 0;
-        const launch = () => spawn(cliNode, [cliEntry, "daemon", "serve", ...(managedHome ? ["--daemon-home", managedHome] : [])], { cwd: root, env: { ...env, ...(serviceDnsCut ? { NODE_OPTIONS: "--dns-result-order=ipv6first --no-network-family-autoselection" } : {}), ...(serviceProxy ? { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://127.0.0.1:1" } : {}), PATH: servicePath, COTAL_SKIP_CONNECTOR_SEED: "1", ...(!startupFailureRepro && (!upgrading || !process.argv.includes("--generation-process-skew-repro") || process.argv.includes("--generation-marked-repro")) ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}) }, stdio: ["ignore", "pipe", "pipe"] as const });
+        const launch = () => spawn(cliNode, [cliEntry, "daemon", "serve", ...(managedHome ? ["--daemon-home", managedHome] : [])], { cwd: root, env: { ...env, ...(serviceDnsCut ? { NODE_OPTIONS: "--dns-result-order=ipv6first --no-network-family-autoselection" } : {}), ...(serviceProxy ? { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://127.0.0.1:1" } : {}), PATH: servicePath, COTAL_SKIP_CONNECTOR_SEED: "1", ...(!startupFailureRepro && (!upgrading || !process.argv.includes("--generation-process-skew-repro") || process.argv.includes("--generation-marked-repro")) ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}), ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"] as const });
          const launchReal = () => spawn("/usr/bin/systemd-run", ["--user", "--no-ask-password", "--quiet", "--wait", "--collect",
            "--service-type=exec", `--unit=${fixtureDaemonUnit}`, "--property=Restart=always", "--property=RestartSec=1s", "--property=KillMode=mixed", "--property=TimeoutStopSec=90s",
-           `--working-directory=${root}`, ...Object.keys(env).filter(key => key !== "INVOCATION_ID").map(key => `--setenv=${key}`),
+           `--working-directory=${root}`, ...Object.keys({ ...env, ...smokeTelemetryOff }).filter(key => key !== "INVOCATION_ID").map(key => `--setenv=${key}`),
             "--setenv=COTAL_DAEMON_NATIVE_SERVICE=1", `--setenv=COTAL_DAEMON_OWNER_UNIT=${fixtureDaemonUnit}`, "--", cliNode, cliEntry, "daemon", "serve"],
-         { cwd: root, env: { ...realNativeEnv, ...env, DBUS_SESSION_BUS_ADDRESS: realUserBus }, stdio: ["ignore", "pipe", "pipe"] });
+         { cwd: root, env: { ...realNativeEnv, ...env, DBUS_SESSION_BUS_ADDRESS: realUserBus, ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"] });
          let child = realManagerUnits ? launchReal() : launch();
         let errors = "";
         const attach = () => {
@@ -2963,6 +3120,25 @@ process.stdin.once('data', () => {
         Object.assign(env, lostHomeNative.env);
         const installed = await cli("install");
         assert.equal(installed.code, 0, JSON.stringify(installed));
+      }
+      const crashMarker = join(root, "identity-published-before-crash");
+      if (process.argv.includes("--manager-identity-first-crash")) {
+        const hook = join(root, "crash-after-identity.mjs");
+        writeFileSync(hook, `
+          import fs from 'node:fs';
+          import { syncBuiltinESMExports } from 'node:module';
+          const link = fs.linkSync;
+          fs.linkSync = (src, dest) => {
+            link(src, dest);
+            if (!process.argv.includes('__machine-manager') || !String(dest).startsWith(${JSON.stringify(join(daemonManagerRoot(ON, home), ".cotal", "remote-manager."))})) return;
+            const identity = JSON.parse(fs.readFileSync(dest)).instanceId;
+            const cleanup = JSON.parse(fs.readFileSync(${JSON.stringify(managerCleanupFile(home, ON))})).instanceId ?? null;
+            fs.writeFileSync(${JSON.stringify(crashMarker)}, JSON.stringify({ identity, cleanup }));
+            process.kill(process.pid, 'SIGKILL');
+          };
+          syncBuiltinESMExports();
+        `, { mode: 0o600 });
+        env.NODE_OPTIONS = `--import=${hook}`;
       }
       let child = await startDaemon();
       if (lostHomeNative) lostHomeNative.running(child.pid!);
@@ -3385,6 +3561,31 @@ process.stdin.once('data', () => {
               assert.equal(connected.code, 0, JSON.stringify(connected));
               assert.equal(connected.doc.result?.state, "connected");
               assert.ok(existsSync(intentFile(ON)), "positive control: accepted service records its connection intent");
+              if (process.env.PARTIAL_REMOVAL_FIXTURE) {
+                const store = join(home, "daemon", spaceSegment(ON), "service-store");
+                const held = `${store}.held`;
+                renameSync(store, held);
+                writeFileSync(store, "invalid store", { mode: 0o600 });
+                let disconnected;
+                try {
+                  const reply = await exchangeDesktopRequest({ paths }, { op: "service-disconnect", space: ON });
+                  assert.ok(reply.ok);
+                  assert.equal(resultOf(reply).state, "local-state-error");
+                  assert.equal(existsSync(intentFile(ON)), false);
+                  assert.ok(existsSync(store));
+                  disconnected = resultOf(reply);
+                } finally { rmSync(store); renameSync(held, store); }
+                const retried = await exchangeDesktopRequest({ paths }, { op: "service-disconnect", space: ON });
+                assert.ok(retried.ok);
+                assert.equal(resultOf(retried).state, "disconnected");
+                assert.equal(existsSync(store), false);
+                writeFileSync(process.env.PARTIAL_REMOVAL_FIXTURE, JSON.stringify({ space: ON, disconnected, repaired: resultOf(retried) }), { mode: 0o600 });
+                return;
+              }
+              if (process.env.SETTINGS_DISCONNECT_FIXTURE) {
+                const store = join(home, "daemon", spaceSegment(ON), "service-store");
+                assert.ok(readdirSync(store, { recursive: true }).some(name => String(name).includes("service-renewal")), "the connected service has saved renewal records");
+              }
               const instanceId = connected.doc.result.manager.instanceId as string;
               const seatName = `direct_withdrawal_${mode ?? "supported"}`;
               const seat = spawn(process.execPath, [cliEntry, "spawn", "--on", instanceId, "--space", ON, "--harness", "daemon-smoke", "--name", seatName, "--no-events", "--detach", "--json"], { cwd: participant, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -3393,6 +3594,23 @@ process.stdin.once('data', () => {
               seat.stderr.on("data", chunk => { seatError += String(chunk); });
               const seatCode = await new Promise<number | null>(resolve => seat.once("exit", resolve));
               assert.ok(seatCode === 0 && JSON.parse(seatOutput).result?.readiness === "joined", JSON.stringify({ seatCode, seatOutput, seatError }));
+              if (process.env.SETTINGS_DISCONNECT_FIXTURE) {
+                const request = (op: "service-disconnect" | "service-status" | "service-connect" | "register") => exchangeDesktopRequest({ paths }, { op, space: ON });
+                const disconnected = await request("service-disconnect"), status = await request("service-status");
+                assert.ok(disconnected.ok && status.ok);
+                assert.equal(resultOf(disconnected).state, "disconnected");
+                assert.equal(resultOf(status).state, "not-requested");
+                assert.equal(existsSync(join(home, "daemon", spaceSegment(ON), "service-store")), false);
+                const observer = await connectNats({ servers, ...standaloneConnectOpts({ creds: await mintCreds(ctx[0]!.auth, newIdentity(), "provisioner"), tls: false }) });
+                try { assert.equal((await readLifecycleHeadForOperation(await openLifecycleRegistry(observer, ON), fixture.owner, seatName))?.mapping.state, "retired"); }
+                finally { await observer.close(); }
+                const registered = await request("register"), reconnect = await request("service-connect");
+                console.log("SETTINGS_RECONNECT", JSON.stringify({ registered: resultOf(registered), reconnect: resultOf(reconnect) }));
+                assert.equal(resultOf(reconnect).state, "approval-pending");
+                writeFileSync(process.env.SETTINGS_DISCONNECT_FIXTURE, JSON.stringify({ space: ON, disconnected: resultOf(disconnected), status: resultOf(status) }), { mode: 0o600 });
+                check("Settings disconnect retires the running agent and reconnect needs approval", true);
+                return;
+              }
               if (process.argv.includes("--direct-disconnect-intent-repro")) {
                 const intent = intentFile(ON), saved = `${intent}.before-removal-error`;
                 renameSync(intent, saved);
@@ -3548,6 +3766,16 @@ process.stdin.once('data', () => {
             check(label, predicate(value), detail(value)); return value;
           };
           const hostedShape = process.argv.includes("--account-hosted");
+          if (process.argv.includes("--account-spawn-grant")) {
+            const grant = (scope: string[]) => grantActor(ctx[0]!.stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: cliLifecycle, scope, allowSubscribe: [], allowPublish: [] });
+            grant(["supervise"]);
+            accountDesired = true;
+            const before = await waitAccount(s => s.managers?.some((row: any) => row.space === ON && row.state === "refused" && /space owner must grant.*spawn scope/.test(row.lastRefusal ?? "")), "The account's Manager is refused without spawn permission");
+            assert.ok(before.managers?.some((row: any) => row.space === ON && row.state === "refused"));
+            grant(["supervise", "spawn"]);
+            await waitAccount(s => s.managers?.some((row: any) => row.space === ON && row.state === "answering"), "Account polling starts the Manager after the grant without a Desktop request");
+            return;
+          }
           const stopStatusPoll = retiredAppRuntime ? pollStartupStatus(paths.socket) : undefined;
           try {
             accountDesired = true;
@@ -3555,6 +3783,13 @@ process.stdin.once('data', () => {
             if (closedProposal) {
               const { requestId, proposalId } = accountRegisters.at(-1)!;
               assert.ok(proposalId);
+              const closedReason = declinedProposal ? "proposal-refused" : "proposal-expired";
+              if (declinedProposal) {
+                const proposal = await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "proposal-read", input: { proposalId }, granter: operator } as never) as { record?: { revision: number } };
+                const decision = await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "decide", granter: { kind: "owner", owner: fixture.owner },
+                  input: { proposalId, expectedProposalRevision: proposal.record?.revision ?? 0, expectedNameRevision: 0, decision: "refuse", callerCeiling: [] } } as never);
+                assert.match(JSON.stringify(decision), /refused/);
+              } else {
               const bucket = epAuthBucket(ON), proposalKey = `svcprop.${proposalId}`;
               const writer = await openAuthorityClient({ server: servers, space: ON, dataAccount: { pub: ctx[0]!.auth.account.pub, signingSeed: ctx[0]!.auth.account.signingSeed! },
                 label: "daemon smoke proposal expiry", grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.KV_${bucket}`, `$JS.API.STREAM.MSG.GET.KV_${bucket}`, `$KV.${bucket}.${proposalKey}`, `$KV.${bucket}.svccap.space`], subscribe: [`_INBOX_${id}.>`] }), log: () => {} });
@@ -3566,9 +3801,10 @@ process.stdin.once('data', () => {
                 await kv.update(proposalKey, JSON.stringify({ ...JSON.parse(proposal.string()), expiresAtMs }), proposal.revision);
                 await kv.update("svccap.space", JSON.stringify({ ...cap, pending: cap.pending.map(row => row.proposalId === proposalId ? { ...row, expiresAtMs } : row) }), capacity.revision);
               } finally { await writer.close(); }
+              }
               await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "refused"), "closed proposal becomes refused");
               const firstDenial = accountRegisters.length, poll = accountPolls, started = Date.now();
-              assert.deepEqual(accountRegisters.at(-1), { requestId, status: 409, proposalId: undefined, reason: "proposal-expired" });
+              assert.deepEqual(accountRegisters.at(-1), { requestId, status: 409, proposalId: undefined, reason: closedReason });
               while (Date.now() - started < 50_000 && (Date.now() - started < 35_000 || accountPolls < poll + 7)) await sleep(250);
               assert.ok(accountPolls >= poll + 7, "account polls continued past the registration backoff");
               const json = await cli("status");
@@ -3576,14 +3812,93 @@ process.stdin.once('data', () => {
               const row = json.doc.result?.account?.spaces?.find((r: any) => r.space === ON);
               console.log("  closed proposal observation", JSON.stringify({ firstDenial, accountPolls: accountPolls - poll, registers: accountRegisters, row, service: { state: service.doc.result?.state, reason: service.doc.result?.reason } }));
               assert.equal(accountRegisters.length, firstDenial, "later account polls must not replay the closed proposal");
-              check("account row preserves the authority reason without losing launch readiness", json.code === 0 && row?.observed === "connected" && row.machineService === "refused" && row.lastRefusal === "proposal-expired", row);
-              check("service status preserves the authority reason and keeps the same answering Manager", service.code === 0 && service.doc.result?.state === "refused" && service.doc.result.reason === "proposal-expired" && service.doc.result.manager?.state === "answering" && service.doc.result.manager.pid === pending.managers?.find((r: any) => r.space === ON)?.pid, service);
+              check("account row preserves the authority reason without losing launch readiness", json.code === 0 && row?.observed === "connected" && row.machineService === "refused" && row.lastRefusal === closedReason, row);
+              check("service status preserves the authority reason and keeps the same answering Manager", service.code === 0 && service.doc.result?.state === "refused" && service.doc.result.reason === closedReason && service.doc.result.manager?.state === "answering" && service.doc.result.manager.pid === pending.managers?.find((r: any) => r.space === ON)?.pid, service);
+              const reread = await observed();
+              assert.equal(reread.account?.spaces?.find((r: any) => r.space === ON)?.lastRefusal, closedReason);
+              assert.equal(accountRegisters.length, firstDenial, "Check again sends no fresh request");
+              const replay = await ask(paths.socket, { op: "register", space: ON });
+              assert.equal(resultOf(replay).reason, closedReason);
+              assert.equal(accountRegisters.at(-1)?.requestId, requestId);
+              console.log("  explicit register still replays the closed proposal", closedReason, requestId);
+              const asked = resultOf(await ask(paths.socket, { op: "register-again", space: ON }));
+              assert.equal(asked.outcome, "approval-required");
+              assert.notEqual(asked.requestId, requestId);
+              assert.notEqual(asked.proposalId, proposalId);
+              const repeated = resultOf(await ask(paths.socket, { op: "register-again", space: ON }));
+              assert.equal(repeated.requestId, asked.requestId);
+              assert.equal(repeated.proposalId, asked.proposalId);
+              const approved = await approve(host, ON, fixture.owner);
+              assert.equal(approved.pid, asked.proposalId);
+              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined && !r.lastRefusal), "fresh approval connects without stopping the agent host");
+              assert.equal((await observed()).managers?.find((r: any) => r.space === ON)?.pid, pending.managers?.find((r: any) => r.space === ON)?.pid);
+              const removed = await ask(paths.socket, { op: "service-disconnect", space: ON }, 100_000);
+              assert.equal(removed.ok, true);
+              await waitAccount(s => !s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected"), "Remove disconnects the space");
+
               return;
             }
             if (!hostedShape) await approve(host, ON, fixture.owner);
             await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A1 desired 200 connects real broker service");
             await waitAccount(s => s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "A2 account desired starts answering Manager");
           } finally { await stopStatusPoll?.(); }
+          if (process.argv.includes("--manager-identity-recovery")) {
+            const cleanupPath = managerCleanupFile(home, ON);
+            const cleanupBytes = readFileSync(cleanupPath);
+            const old = JSON.parse(cleanupBytes.toString()).instanceId;
+            const managerRow = (s: Record<string, any>) => s.managers?.find((row: any) => row.space === ON);
+            assert.equal(managerRow(await observed()).instanceId, old);
+            if (process.argv.includes("--manager-identity-first-crash")) {
+              check("First-mint crash reuses the published identity on retry", readFileSync(crashMarker, "utf8") === JSON.stringify({ identity: old, cleanup: null }));
+              return;
+            }
+            const identityDir = join(daemonManagerRoot(ON, home), ".cotal");
+            const name = readdirSync(identityDir).find(file => /^remote-manager\..+\.json$/.test(file));
+            assert.ok(name);
+            const identityPath = join(identityDir, name);
+            await killAndAwaitExit(child, "SIGTERM");
+            renameSync(identityPath, `${identityPath}.fixture-moved`);
+            const manual = process.argv.includes("--manager-identity-repair");
+            if (manual) deregisterMode = "unsupported";
+            const calls = deregisterRequests;
+            child = await startDaemon();
+            if (manual) {
+              await waitAccount(s => managerRow(s)?.startupFailure === "manager-cleanup-repair-required", "Wanted space offers Repair after the guarded attempt refuses");
+              check("The failed guarded attempt keeps the old cleanup and creates no identity", deregisterRequests === calls + 1 && !existsSync(identityPath) && readFileSync(cleanupPath).equals(cleanupBytes));
+              const bridge = async (request: object) => {
+                const proc = spawn(cliNode, [cliEntry, "daemon", "desktop"], { cwd: root, env: { ...env, ...smokeTelemetryOff }, stdio: ["pipe", "pipe", "pipe"], timeout: 55_000 });
+                let stdout = "";
+                proc.stdout.on("data", bytes => { stdout += String(bytes); });
+                proc.stderr.resume();
+                proc.stdin.end(JSON.stringify(request) + "\n");
+                await new Promise(resolve => proc.once("close", resolve));
+                const frame = JSON.parse(stdout.trim().split("\n").at(-1)!);
+                assert.equal(frame.ok, true, stdout);
+                return frame.result;
+              };
+              if (process.argv.includes("--manager-identity-remove")) {
+                const removal = await bridge({ op: "service-disconnect", space: ON });
+                assert.equal(removal.state, "unavailable");
+                assert.equal((await observed()).account.spaces.find((row: any) => row.space === ON).desired, true);
+              }
+              const plan = await bridge({ op: "repair-plan", space: ON });
+              assert.equal(plan.steps.length, 1);
+              assert.equal(plan.steps[0].step, "stale-registration");
+              deregisterMode = undefined;
+              const applied = await bridge({ op: "repair-apply", space: ON, digest: plan.digest, consent: ["remove-old-registration"] });
+              assert.equal(applied.repaired, true, JSON.stringify(applied));
+              if (process.argv.includes("--manager-identity-remove")) {
+                const after = await observed();
+                check("One Repair finishes local removal without reminting or starting", managerRow(after)?.hostingIntent !== true && !existsSync(identityPath) && !existsSync(cleanupPath));
+                return;
+              }
+            }
+            const repaired = await waitAccount(s => managerRow(s)?.state === "answering", "Wanted space answers after guarded identity recovery");
+            const replacement = JSON.parse(readFileSync(identityPath, "utf8")).instanceId;
+            check("The replacement matches cleanup after guarded removal", replacement !== old && managerRow(repaired).instanceId === replacement
+              && JSON.parse(readFileSync(cleanupPath, "utf8")).instanceId === replacement && deregisterRequests === calls + (manual ? 2 : 1));
+            return;
+          }
           if (process.argv.includes("--desktop-refused-removal") || process.argv.includes("--desktop-auto-removal")) {
             const autoRemoval = process.argv.includes("--desktop-auto-removal");
             const uncertain = process.argv.includes("--uncertain-removal-authority");
@@ -3676,6 +3991,31 @@ process.stdin.once('data', () => {
             const plan = await bridgeRequest({ op: "repair-plan" }) as import("../daemon/repair.js").RepairPlan;
             console.log("REFUSED_REMOVAL_PLANS", JSON.stringify({ plain: repair.doc.result.steps.filter(staleStep), desktop: plan.steps.filter(staleStep) }));
             assert.ok(plan.steps.some(staleStep), "Desktop Repair omits the stale registration for the requested removal");
+            if (process.env.UNFINISHED_REPAIR_FIXTURE) {
+              refuseDeregisterAt = deregisterRequests + 2;
+              const applied = await bridgeRequest({ op: "repair-apply", digest: plan.digest, consent: ["remove-old-registration"] }) as import("../daemon/repair.js").RepairResult;
+              assert.ok(applied.steps.some(step => staleStep(step) && step.failureReason === "unfinished"), JSON.stringify(applied));
+              const followUp = await bridgeRequest({ op: "repair-plan", space: ON }) as import("../daemon/repair.js").RepairPlan;
+              assert.equal(followUp.steps.length, 1);
+              assert.ok(staleStep(followUp.steps[0]!) && followUp.steps[0]!.finishDisconnect);
+              const completed = await bridgeRequest({ op: "repair-apply", space: ON, digest: followUp.digest, consent: ["remove-old-registration"] });
+              assert.equal(completed.repaired, true, JSON.stringify(completed));
+              assert.equal(completed.steps[0]?.changed, `${ON} is removed from this computer.`);
+              assert.equal(existsSync(cleanupPath), false);
+              writeFileSync(process.env.UNFINISHED_REPAIR_FIXTURE, JSON.stringify({ plan, applied, followUp, completed, space: ON }), { mode: 0o600 });
+              check("Scoped Repair finishes the disconnect after the old registration was removed", true);
+              return;
+            }
+            if (process.env.GLOBAL_REPAIR_FIXTURE) {
+              writeFileSync(cleanupPath, JSON.stringify({ ...cleanup, storeIdentity: { ...cleanup.storeIdentity, id: "00000000-0000-4000-8000-000000000000" } }), { mode: 0o600 });
+              const applied = await bridgeRequest({ op: "repair-apply", digest: plan.digest, consent: ["remove-old-registration"] }) as import("../daemon/repair.js").RepairResult;
+              assert.equal(applied.repaired, false);
+              assert.ok(applied.steps.some(step => staleStep(step) && step.failed === "Repair could not remove the old registration." && step.failureReason === "authority"), JSON.stringify(applied));
+              assert.ok(applied.remaining?.some(staleStep), JSON.stringify(applied));
+              writeFileSync(process.env.GLOBAL_REPAIR_FIXTURE, JSON.stringify({ plan, applied, space: ON }), { mode: 0o600 });
+              check("Global Desktop Repair returns the failed removal and the remaining step", true);
+              return;
+            }
             const scoped = await bridgeRequest({ op: "repair-plan", space: ON }) as import("../daemon/repair.js").RepairPlan;
             assert.equal(scoped.steps.length, 1);
             assert.ok(staleStep(scoped.steps[0]!) && scoped.steps[0]!.disconnected === true);
@@ -5058,8 +5398,8 @@ process.stdin.once('data', () => {
               const args = [cliEntry, "update", ...(mode === "self" ? ["--self"] : [])];
               const command = [process.execPath, ...args].map(value => `'${value.replaceAll("'", "'\\''")}'`).join(" ");
               const updating = nonterminal
-                ? spawn(process.execPath, args, { cwd: root, env: updateEnv, stdio: ["ignore", "pipe", "pipe"], timeout: 75_000 })
-                : spawn("script", ["-q", "-e", "-c", command, "/dev/null"], { cwd: root, env: updateEnv, stdio: ["pipe", "pipe", "pipe"], timeout: 75_000 });
+                ? spawn(process.execPath, args, { cwd: root, env: { ...updateEnv, ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"], timeout: 75_000 })
+                : spawn("script", ["-q", "-e", "-c", command, "/dev/null"], { cwd: root, env: { ...updateEnv, ...smokeTelemetryOff }, stdio: ["pipe", "pipe", "pipe"], timeout: 75_000 });
               let text = "", declined = false;
               updating.stdout.on("data", chunk => { text += String(chunk); if (!declined && text.includes("[y/N]")) { declined = true; updating.stdin?.write("N\n"); } });
               updating.stderr.on("data", chunk => { text += String(chunk); });
@@ -6655,7 +6995,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
   }
   return write.call(this, chunk, ...rest);
 };`);
-              const updater = spawn(cliNode, [cliEntry, "update", "--self", ...(occupiedBridgeRepro || process.argv.includes("--retained-stop-consent") ? ["--stop-agents"] : [])], { cwd: root, env: { ...env, ...(retainedInterruptedUpdate ? { NODE_OPTIONS: `--require=${preload}` } : {}), npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
+              const updater = spawn(cliNode, [cliEntry, "update", "--self", ...(occupiedBridgeRepro || process.argv.includes("--retained-stop-consent") ? ["--stop-agents"] : [])], { cwd: root, env: { ...env, ...(retainedInterruptedUpdate ? { NODE_OPTIONS: `--require=${preload}` } : {}), npm_config_prefix: globalPrefix, ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
               let output = "";
               updater.stdout.on("data", bytes => { output += String(bytes); });
               updater.stderr.on("data", bytes => { output += String(bytes); });
@@ -7535,7 +7875,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
       for (const name of ["systemctl", "loginctl", "launchctl", "schtasks"])
         writeFileSync(join(native, name), "#!/bin/sh\nexit 89\n", { mode: 0o700 });
       const env = { PATH: `${native}:${originalPath ?? ""}`, HOME: home, XDG_CONFIG_HOME: config,
-        XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+        XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const renewalFile = filesUnder(daemonDir).find((p) => p.includes(Buffer.from(ON).toString("hex")) && p.includes("service-renewal") && p.endsWith(".json"));
       if (!renewalFile) throw new Error("C18 needs the renewal record from C2");
       const requestIds = () => {
@@ -7760,8 +8100,10 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
     await d.close(); brokerPath.close(); for (const s of pathSockets) s.destroy();
   }
 } catch (e) {
-  fail++;
-  console.error("  ✗ smoke crashed:", e instanceof Error ? (e.stack ?? e.message) : e);
+  if (e !== doneWithIntentSave) {
+    fail++;
+    console.error("  ✗ smoke crashed:", e instanceof Error ? (e.stack ?? e.message) : e);
+  }
 } finally {
   for (const h of handles) await h.close().catch(() => {});
   for (const r of relays) r.close();
