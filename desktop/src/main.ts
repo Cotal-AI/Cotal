@@ -1215,7 +1215,7 @@ async function applyRepair(plan: RepairPlanView): Promise<void> {
     const raw = await request({ op: "repair-apply", digest: plan.digest, consent, ...(space ? { space } : {}) });
     const result: RepairResultView = { steps: Array.isArray(raw.steps) ? raw.steps : [], repaired: raw.repaired === true, ...(Array.isArray(raw.remaining) ? { remaining: raw.remaining } : {}) };
     repairDone = true; repairApproved = plan;
-    const failed = result.steps.find(step => step.failed && (space || step.step !== "stale-registration" || step.disconnected !== true));
+    const failed = result.steps.find(step => step.failed);
     repairFailedDigest = failed ? plan.digest : undefined;
     problem = undefined; clearDetails();
     refreshAfterAction = true;
@@ -1225,7 +1225,7 @@ async function applyRepair(plan: RepairPlanView): Promise<void> {
     if (repairFailureDetail) showRefusalDetail(repairFailureDetail);
     // One line in the heading's place says what was fixed; no subtitle or boxed sentence repeats it.
     notice("");
-    renderRepairResult(el("repair-panel"), resultScreen(result, space), next => { if (busy) return; if (next === "repair") void action(repairAgain); else repairFollowUp(next); });
+    renderRepairResult(el("repair-panel"), resultScreen(result), next => { if (busy) return; if (next === "finish-removal") void action(() => openRepair(failed?.space)); else if (next === "repair") void action(repairAgain); else repairFollowUp(next); });
     repairWaitStarted = undefined;
     renderWaitTime();
     el("repair-progress").hidden = true; el("repair-steps").hidden = false; el("repair-apply").hidden = false;
