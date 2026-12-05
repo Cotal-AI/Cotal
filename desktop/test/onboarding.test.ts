@@ -1524,6 +1524,40 @@ test("Add to another space offers a retry instead of an all-connected verdict af
   } finally { a.dom.window.close(); }
 });
 
+test("an incomplete live space removal keeps its row", async () => {
+  const { disconnected, repaired } = process.env.PARTIAL_REMOVAL_FIXTURE ? JSON.parse(readFileSync(process.env.PARTIAL_REMOVAL_FIXTURE, "utf8")) : {
+    disconnected: { state: "local-state-error" }, repaired: { state: "disconnected" },
+  };
+  let attempts = 0;
+  const a = await app({ installed: true, connected: true,
+    serviceControl: request => request.op === "service-disconnect" ? (++attempts === 1 ? disconnected : repaired) : undefined });
+  const row = () => a.doc.querySelector('#connected-spaces [data-space="team"]');
+  try {
+    row()?.querySelector("button")?.click(); await settle();
+    assert.ok(a.calls.some(request => request.op === "service-disconnect"));
+    assert.equal(row()?.querySelector("button")?.textContent, "Repair");
+    row()?.querySelector("button")?.click(); await settle();
+    assert.equal(attempts, 2);
+    assert.equal(row(), null);
+  } finally { a.dom.window.close(); }
+});
+
+test("a live spawn-scope refusal says which permission is missing", async () => {
+  const { refused, started } = process.env.SPAWN_GRANT_FIXTURE ? JSON.parse(readFileSync(process.env.SPAWN_GRANT_FIXTURE, "utf8")) : {
+    refused: { state: "refused", lastRefusal: "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status." },
+    started: { state: "answering" },
+  };
+  const a = await app({ installed: true, serviceControl: request => request.op === "manager-start" ? started : undefined, account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "refused", lastRefusal: refused.lastRefusal },
+  ] } }, [{ ...refused, space: "team" }]);
+  try {
+    assert.match(a.node("connected-spaces").textContent ?? "", /space owner needs to allow this computer to start agents in this space/i);
+    const row = a.doc.querySelector('#connected-spaces [data-space="team"]');
+    row?.querySelector("button")?.click(); await settle();
+    assert.ok(a.calls.some(request => request.space === "team" && request.op === "manager-start"));
+  } finally { a.dom.window.close(); }
+});
+
 test("Ready removes a space and adds another only after confirmation", async () => {
   const a = await app({ installed: true, connected: true, count: 2 });
   try {

@@ -700,7 +700,7 @@ const providers = new Map<string, string>();
 const catalogIds = new Map<string, string>();
 const instances = new Map<string, string>();
 // After a connector refusal, a Manager alone cannot confirm the machine connection.
-const applicationRefusals = new Map<string, "missing" | "ready" | "approval-pending">();
+const applicationRefusals = new Map<string, "missing" | "ready" | "approval-pending">(), incompleteRemovalRows = new Set<string>();
 let applications: readonly string[] = [];
 const selectedSpace = () => el<HTMLSelectElement>("space").value;
 const connected = () => !upgradeNeeded && connection?.space === selectedSpace() && connection?.state === "launch-ready";
@@ -948,7 +948,7 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
   const name = document.createElement("strong"); name.textContent = shownSpaceLabel(accountSpaces.get(space)?.label, space);
   const kind = document.createElement("span"); kind.className = "space-kind"; kind.textContent = shownSpaceKind(accountSpaces.get(space)?.kind);
   copy.append(name, kind);
-  const accountRow = computerRows.get(space);
+  const accountRow: ComputerSpace | undefined = incompleteRemovalRows.has(space) ? { space, desired: false, observed: "local-state-error" } : computerRows.get(space);
   const detail = document.createElement("small"); detail.className = "space-state";
   const dot = document.createElement("span"); dot.setAttribute("aria-hidden", "true");
   dot.className = `dot ${accountRow?.lastRefusal ? "error" : state === "launch-ready" ? "connected" : ""}`;
@@ -959,7 +959,7 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
   detail.append(dot, `${status}${reason ? `: ${reason}` : ""}`);
   const restore = accountRow?.observed === "removed on this computer";
   const recovery = accountRow?.custodyRecovery;
-  const fix = accountRow && (accountRow.lastRefusal || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery) ? spaceRowRefusal(accountRow) : undefined;
+  const fix = accountRow && (accountRow.lastRefusal || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined;
   const label = fix?.label ?? (restore ? "Add" : "Remove");
   const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
   button.addEventListener("click", () => {
@@ -967,6 +967,8 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
     else if (fix?.action === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
     else if (fix?.action === "apps") openApps();
     else if (fix?.action === "repair") void action(() => openRepair(space));
+    else if (fix?.action === "repair-removal") void rowAction(space, false);
+    else if (fix?.action === "retry-manager") void action(async () => { await request({ op: "manager-start", space }); await refresh(); });
     else if (fix?.action === "restart-service") { openSettings(); restartServiceFromSpace(); }
     else if (fix?.action === "check") void action(refresh);
     else if (fix?.action === "remove") { if (window.confirm(`Remove ${name.textContent} from this computer? Agents from this space stop running here.`)) void rowAction(space, false); }
@@ -983,7 +985,8 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
 function listedConnections(): { using: [string, string][]; removed: [string, string][] } {
   const using: [string, string][] = [];
   const removed: [string, string][] = [];
-  for (const [space, state] of connections) {
+  for (const space of new Set([...connections.keys(), ...incompleteRemovalRows])) {
+    const state = incompleteRemovalRows.has(space) ? "local-state-error" : connections.get(space)!;
     const row = computerRows.get(space);
     // A failed removal still has its fix, so it stays in the main list until that is gone.
     const quietRemoval = row?.observed === "removed on this computer" && !row.lastRefusal && !row.custodyRecovery;
@@ -996,7 +999,7 @@ function renderConnections(): void {
   const list = el("connected-spaces");
   text("spaces-heading", `Spaces using this computer (${using.length})`);
   text("other-spaces-summary", `Other spaces in your account (${removed.length})`);
-  const signature = JSON.stringify([...connections].map(([space, state]) => [space, state, accountSpaces.get(space), computerRows.get(space), managerReasons.get(space), busy, rowOperation]));
+  const signature = JSON.stringify([...using, ...removed].map(([space, state]) => [space, state, incompleteRemovalRows.has(space), accountSpaces.get(space), computerRows.get(space), managerReasons.get(space), busy, rowOperation]));
   if (list.dataset.rows === signature) return;
   list.dataset.rows = signature;
   list.replaceChildren(...using.map(([space, state]) => spaceRow(space, state, "connected-space-row")));
@@ -1027,7 +1030,13 @@ async function rowAction(space: string, restore: boolean, recovery?: { candidate
 async function removeSpace(space: string, current: () => boolean = () => true): Promise<void> {
   const result = await request({ op: "service-disconnect", space });
   if (!current()) return;
+  if (result.state === "local-state-error") {
+    incompleteRemovalRows.add(space);
+    connections.delete(space); observedReadySpaces = observedReadySpaces.filter(name => name !== space); instances.delete(space);
+    showStage("finished"); return;
+  }
   if (result.state === "unavailable" || result.state === "refused") throw new Error(String(result.message ?? "The space could not be removed. Try again."));
+  incompleteRemovalRows.delete(space);
   if (computerAccount?.hostSupport === "supported") { await refresh(); return; }
   connections.delete(space); instances.delete(space); applicationRefusals.delete(space);
   if (space === selectedSpace()) connection = { space, state: "disconnected" };
@@ -1367,6 +1376,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   observedReadySpaces = Array.isArray(status.managers) ? status.managers.filter(launchReady).map(item => String(item.space)).filter(name => !applicationRefusals.has(name)) : [];
   if (recovered && !observedReadySpaces.includes(space)) observedReadySpaces.push(space);
   observedReadySpaces = observedReadySpaces.filter(name => !refusedSpaces.has(name));
+  for (const name of observedReadySpaces) incompleteRemovalRows.delete(name);
   managerReasons.clear();
   if (Array.isArray(status.managers)) for (const item of status.managers) if (typeof item.connection?.reason === "string") managerReasons.set(String(item.space), item.connection.reason);
   computerAccount = frameAccount;
