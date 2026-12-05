@@ -831,6 +831,26 @@ export const scenarios = [
       assert.deepEqual(await page.evaluate(() => window.__renderState.repairApplies[1]), { op: "repair-apply", digest: "e".repeat(64), consent: ["remove-old-registration"] }, "Repair again runs the same approved change again");
     } };
   })(),
+  ...[false, true].map(hosted => {
+    const fix = { step: "service-running", outcome: "fix", found: "The background service needs to restart.", change: "Restart the background service." };
+    const stale = {
+      step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: hosted ? "cotal_cloud" : "demo",
+      ...(hosted ? {} : { disconnected: true }), found: `An old registration is still in ${hosted ? "cotal_cloud" : "demo"}.`,
+    };
+    return { name: `repair-registration-${hosted ? "used" : "unused"}`, state: {
+      installed: true, connected: true, repairPlan: { digest: "e".repeat(64), steps: [fix] },
+      repairApply: { repaired: false, steps: [{ ...fix, changed: "The background service was restarted." }], remaining: [stale] },
+    }, act: async page => {
+      await page.evaluate(() => window.__emitTauri("desktop-open-repair", null));
+      await page.locator("#repair-apply:visible").click();
+      await page.waitForFunction(() => document.querySelector("#repair-apply").textContent === "Home");
+    }, expect: async page => {
+      assert.doesNotMatch(await page.locator("#repair-panel").innerText(), /demo/);
+      assert.deepEqual(await page.locator("#repair-steps button").allTextContents(), hosted ? ["Repair again"] : []);
+      await page.getByRole("tab", { name: "Home" }).click();
+      assert.equal(await page.locator("#repair-panel").isVisible(), false);
+    } };
+  }),
   (() => {
     // Repair again after the computer changed: the fresh plan removes a registration in a space the
     // person never saw. The same kind of change was approved, but not this one, so it is shown first.
