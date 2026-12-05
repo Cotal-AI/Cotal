@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes, createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { EpCapability, ServicePrincipal } from "@cotal-ai/core";
+import { contractDigest, type EpCapability, type ServicePrincipal } from "@cotal-ai/core";
 import type { KV } from "@nats-io/kv";
 import { grantActor, grantManagedActor, revokeActor, revokeManagedActor } from "../src/ledger.js";
 import { parseNativeServiceCallerPolicy, servicePolicyKey } from "../src/service-caller-policy.js";
@@ -41,6 +41,11 @@ function ancestryFixture(f: RefusalFixture) {
     return { owner, actor, lifecycleUid };
   };
   const policy = (p: ServicePrincipal) => authKv.get(servicePolicyKey(p.lifecycleUid));
+  const editPolicy = async (p: ServicePrincipal, edit: (grants: ServiceCallerGrant[]) => void) => {
+    const entry = (await policy(p))!, row = parseNativeServiceCallerPolicy(JSON.parse(dec.decode(entry.value)));
+    edit(row.grants);
+    await authKv.update(servicePolicyKey(p.lifecycleUid), enc.encode(JSON.stringify(row)), entry.revision);
+  };
   const grant = async (grantee: ServicePrincipal, commands: string[] = ["x"], requestId = rid()) => host({
     ...request, operation: "caller-grant", requestId, input: { grantee, service: f.selector,
       capabilities: commands.map(f.capabilityFor), expectedPolicyRevision: (await policy(grantee))?.revision ?? 0 },
@@ -66,7 +71,7 @@ function ancestryFixture(f: RefusalFixture) {
     const rootGrant = await allow(cli), parentGrant = await allow(parent);
     return { cli, parent, leaf, rootGrant, parentGrant };
   };
-  return { ...f, root, managed, policy, grant, allow, deny, revoke, chain };
+  return { ...f, root, managed, policy, editPolicy, grant, allow, deny, revoke, chain };
 }
 
 type AncestryFixture = ReturnType<typeof ancestryFixture>;
@@ -83,11 +88,11 @@ async function inactiveParents(f: AncestryFixture) {
     }
     await f.deny(stale ? "revoking parent row with stale and healthy parallel rows stays denied" : "revoking parent grant cannot cover a leaf", leaf);
     // This host stops at deny-new. Fixture the terminal row shape without claiming a live cutoff proof.
-    const entry = (await f.policy(parent))!, row = parseNativeServiceCallerPolicy(JSON.parse(dec.decode(entry.value)));
-    const inactive = row.grants.find(g => g.grantId === parentGrant.grantId)!;
-    assert.equal(inactive.status.state, "revoking");
-    inactive.status = { state: "revoked", operationId, verifiedAt: Math.floor(Date.now() / 1000) };
-    await f.authKv.update(servicePolicyKey(parent.lifecycleUid), enc.encode(JSON.stringify(row)), entry.revision);
+    await f.editPolicy(parent, grants => {
+      const inactive = grants.find(g => g.grantId === parentGrant.grantId)!;
+      assert.equal(inactive.status.state, "revoking");
+      inactive.status = { state: "revoked", operationId, verifiedAt: Math.floor(Date.now() / 1000) };
+    });
     await f.deny(stale ? "revoked parent row with stale and healthy parallel rows stays denied" : "revoked parent grant cannot cover a leaf", leaf);
   }
 }
@@ -104,12 +109,15 @@ async function lifecycleRestarts(f: AncestryFixture) {
   f.check("old managed ancestry cannot invoke through a fresh connection", !(await f.reaches(managed.leaf, "x")));
 
   const interactive = await f.chain("root_restart");
+  await f.allow(interactive.leaf);
+  assert(await f.reaches(interactive.leaf, "x"));
   assert.equal(revokeActor(f.stateDir, f.owner, interactive.cli.actor), true);
   const newRoot = f.root(interactive.cli.actor);
   await f.allow(newRoot);
   await f.allow(interactive.parent);
   await f.deny("old interactive lifecycle cannot be granted after same-alias restart", interactive.cli, undefined, "not-found");
   await f.deny("parent grant naming the old interactive lifecycle still blocks planning", interactive.leaf);
+  f.check("already-granted leaf cannot invoke after root restart", !(await f.reaches(interactive.leaf, "x")));
 }
 
 async function missingDependency(f: AncestryFixture) {
@@ -121,8 +129,8 @@ async function missingDependency(f: AncestryFixture) {
   }
 }
 
-async function revokeBeforeAppend(f: AncestryFixture) {
-  const { cli, leaf, rootGrant } = await f.chain("append_race");
+async function revokeBeforeAppend(f: AncestryFixture, level: "root" | "parent") {
+  const { cli, parent, leaf, rootGrant, parentGrant } = await f.chain(`append_race_${level}`);
   const requestId = rid(), operationId = serviceHostOperationId(f.space, requestId), key = opKey(operationId);
   const prototype = Object.getPrototypeOf(f.authKv) as KV;
   const put = prototype.put;
@@ -132,18 +140,74 @@ async function revokeBeforeAppend(f: AncestryFixture) {
     if (args[0] !== key) return put.apply(this, args);
     prototype.put = put;
     const revision = await put.apply(this, args);
-    await f.revoke(cli, rootGrant);
+    if (level === "root") await f.revoke(cli, rootGrant);
+    else await f.revoke(parent, parentGrant);
     revoked = true;
     return revision;
   };
   try {
     const result = await f.grant(leaf, ["x"], requestId);
-    f.check("revoking a named dependency after binding refuses append and leaves no leaf grant",
+    f.check(`revoking the named ${level} grant after binding refuses append and leaves no leaf grant`,
       revoked && result.operation === "caller-grant" && result.state === "refused" && result.reason === "revoked"
         && (await f.policy(leaf)) === null, result);
   } finally {
     prototype.put = put;
   }
+}
+
+async function middleAncestor(f: AncestryFixture) {
+  const { cli, parent: middle, leaf: parent } = await f.chain("middle");
+  const leaf = f.managed("middle_deep_leaf", parent);
+  await f.allow(parent);
+  const siblingRootGrant = await f.allow(cli, ["y"]);
+  await f.allow(middle, ["y"]);
+  await f.revoke(cli, siblingRootGrant);
+  await f.deny("stale active middle grant blocks a healthy immediate parent's coverage", leaf);
+}
+
+async function namedRevocations(f: AncestryFixture) {
+  for (const level of ["root", "parent"] as const) {
+    const { cli, parent, leaf, rootGrant, parentGrant } = await f.chain(`named_${level}`);
+    await f.allow(leaf);
+    const siblingRoot = await f.allow(cli, ["y"]);
+    const siblingParent = await f.allow(parent, ["y"]);
+    assert(await f.reaches(leaf, "x"));
+    if (level === "root") await f.revoke(cli, siblingRoot);
+    else await f.revoke(parent, siblingParent);
+    f.check(`revoking an unnamed ${level} sibling grant leaves a fresh invocation working`, await f.reaches(leaf, "x"));
+    if (level === "root") await f.revoke(cli, rootGrant);
+    else await f.revoke(parent, parentGrant);
+    f.check(`revoking the named ${level} grant cuts an existing sibling leaf on a fresh connection`, !(await f.reaches(leaf, "x")));
+  }
+}
+
+async function competingWitnesses(f: AncestryFixture) {
+  const { cli, parent, leaf, parentGrant } = await f.chain("competing");
+  await f.allow(cli);
+  const other = await f.allow(parent);
+  const result = await f.grant(leaf);
+  const selected = result.state === "granted" ? result.grant.parentRefs.find(ref => ref.principal.lifecycleUid === parent.lifecycleUid)?.grants : undefined;
+  await f.revoke(parent, other);
+  f.check("of two covering groups, the earlier is selected and revoking the other leaves a fresh invocation working",
+    selected?.length === 1 && selected[0]?.grantId === parentGrant.grantId && await f.reaches(leaf, "x"), result);
+}
+
+async function unrelatedGrants(f: AncestryFixture) {
+  const { parent, leaf, parentGrant } = await f.chain("unrelated");
+  // Fixture active policy for other selectors with invalid ancestor refs and the requested command.
+  const approvalDigest = contractDigest({ fixture: "other-approval" }), instanceId = rid();
+  const { source } = parentGrant;
+  assert(source.kind === "service-owner");
+  await f.editPolicy(parent, grants => {
+    grants.push({ ...parentGrant, grantId: rid(), parentRefs: [], serviceApprovalDigest: approvalDigest,
+      source: { ...source, approvalDigest } });
+    grants.push({ ...parentGrant, grantId: rid(), parentRefs: [], instanceId,
+      capabilities: parentGrant.capabilities.map(capability => ({ ...capability, instanceId })) });
+  });
+  await f.allow(leaf);
+  f.check("stale parent grants for another approval or instance do not block fresh invocation", await f.reaches(leaf, "x"));
+  await f.revoke(parent, parentGrant);
+  await f.deny("parent grants for another approval or instance do not cover the requested service", leaf);
 }
 
 async function invalidLinks(f: AncestryFixture) {
@@ -199,7 +263,12 @@ export async function checkCallerAncestryRefusals(fixture: RefusalFixture): Prom
   await inactiveParents(f);
   await lifecycleRestarts(f);
   await missingDependency(f);
-  await revokeBeforeAppend(f);
+  await revokeBeforeAppend(f, "root");
+  await revokeBeforeAppend(f, "parent");
+  await middleAncestor(f);
+  await namedRevocations(f);
+  await competingWitnesses(f);
+  await unrelatedGrants(f);
   await invalidLinks(f);
   await matchingWitnesses(f);
   await depthBound(f);

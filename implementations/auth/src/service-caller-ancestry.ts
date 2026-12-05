@@ -14,10 +14,12 @@ interface CallerAncestry {
 const fail = (): never => { throw new EpEnvelopeError("permission-denied", "endpoint caller ancestry has no current exact-lifecycle covering grants"); };
 const caller = (p: ServicePrincipal) => ({ owner: p.owner, actor: p.actor, uid: p.lifecycleUid });
 
-function currentParent(ledgerDir: string, principal: ServicePrincipal, seen: Set<string>): ServicePrincipal | undefined {
+type ReadActor = (owner: string, actor: string) => ReturnType<typeof findActorUnified>;
+
+function currentParent(readActor: ReadActor, principal: ServicePrincipal, seen: Set<string>): ServicePrincipal | undefined {
   if (seen.size >= 32 || seen.has(principal.lifecycleUid)) return fail();
   seen.add(principal.lifecycleUid);
-  const row = findActorUnified(ledgerDir, principal.owner, principal.actor);
+  const row = readActor(principal.owner, principal.actor);
   if (!row || row.lifecycleUid !== principal.lifecycleUid) return fail();
   if (!row.parent) {
     if (row.kind !== "interactive") return fail();
@@ -26,7 +28,7 @@ function currentParent(ledgerDir: string, principal: ServicePrincipal, seen: Set
   if (row.kind !== "managed-agent") return fail();
   const parent = parsePrincipalKey(row.parent);
   if (!parent || parent.owner !== principal.owner) return fail();
-  const parentRow = findActorUnified(ledgerDir, parent.owner, parent.actor);
+  const parentRow = readActor(parent.owner, parent.actor);
   if (!parentRow?.lifecycleUid) return fail();
   return { owner: parent.owner, actor: parent.actor, lifecycleUid: parentRow.lifecycleUid };
 }
@@ -51,10 +53,16 @@ function withParent(ancestors: ServiceParentRef[], p: ServicePrincipal, grants: 
     .sort((a, b) => a.principal.lifecycleUid < b.principal.lifecycleUid ? -1 : 1);
 }
 
-export async function callerParentRefs(args: CallerAncestry & { expectedRefs: ServiceParentRef[] }): Promise<ServiceParentRef[]> {
+type ExactAncestry = CallerAncestry & { expectedRefs: ServiceParentRef[] };
+
+export function callerParentRefs(args: ExactAncestry): Promise<ServiceParentRef[]> {
+  return exactRefs(args, (owner, actor) => findActorUnified(args.ledgerDir, owner, actor));
+}
+
+async function exactRefs(args: ExactAncestry, readActor: ReadActor): Promise<ServiceParentRef[]> {
   const seen = new Set<string>();
   const walk = async (principal: ServicePrincipal): Promise<ServiceParentRef[]> => {
-    const p = currentParent(args.ledgerDir, principal, seen);
+    const p = currentParent(readActor, principal, seen);
     if (!p) return [];
     const covering = await activeGrants(args, p);
     const expected = args.expectedRefs.find(ref => ref.principal.lifecycleUid === p.lifecycleUid);
@@ -71,8 +79,15 @@ export async function callerParentRefs(args: CallerAncestry & { expectedRefs: Se
 }
 
 export async function planCallerParentRefs(args: CallerAncestry): Promise<ServiceParentRef[]> {
+  // Reuse ledger reads within this plan. The pre-append check reads the selected chain afresh.
+  const actors = new Map<string, ReturnType<ReadActor>>();
+  const readActor: ReadActor = (owner, actor) => {
+    const key = `${owner}.${actor}`;
+    if (!actors.has(key)) actors.set(key, findActorUnified(args.ledgerDir, owner, actor));
+    return actors.get(key);
+  };
   const seen = new Set<string>();
-  const parent = currentParent(args.ledgerDir, args.grantee, seen);
+  const parent = currentParent(readActor, args.grantee, seen);
   if (!parent) return [];
   const policies = new Map<string, NativeServiceCallerPolicy | undefined>();
   const readPolicy = async (p: ServicePrincipal) => {
@@ -82,10 +97,10 @@ export async function planCallerParentRefs(args: CallerAncestry): Promise<Servic
   };
   const planning = { ...args, readPolicy };
   const parentGrants = await activeGrants(planning, parent);
-  for (let principal: ServicePrincipal | undefined = parent; principal; principal = currentParent(args.ledgerDir, principal, seen)) {
+  for (let principal: ServicePrincipal | undefined = parent; principal; principal = currentParent(readActor, principal, seen)) {
     const grants = await activeGrants(planning, principal);
     for (const grant of grants) {
-      const refs = await callerParentRefs({ ...planning, grantee: principal, capabilities: grant.capabilities, expectedRefs: grant.parentRefs });
+      const refs = await exactRefs({ ...planning, grantee: principal, capabilities: grant.capabilities, expectedRefs: grant.parentRefs }, readActor);
       if (canonicalJson(refs) !== canonicalJson(grant.parentRefs)) return fail();
     }
   }
