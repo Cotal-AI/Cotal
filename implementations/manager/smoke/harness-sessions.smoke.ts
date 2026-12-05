@@ -127,7 +127,14 @@ const probe: import("@cotal-ai/core").Connector = {
 // A connector without saved sessions or a seat-mode selector, whose launch records a plain resume.
 const plain: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-plain", requires: ["node"], supportsResume: true,
   buildLaunch: (o) => { launches.push({ resume: o.resume, resumeFromHandle: o.resumeFromHandle, resumeSource: o.resumeSource, launchOptions: o.launchOptions }); return childLaunch(o); } };
-registry.register(probe); registry.register(plain);
+// Saved sessions behind a connector that refuses raw ids: one that takes approved sources, and one
+// that takes none.
+const savedListing = (dir: string) => ({ supported: true as const, store: storeId, sessions: saved.filter((s) => s.cwd === dir).map(({ id, title, updatedAt, revision }) => ({ id, title, updatedAt, revision, state: "saved" as const })) });
+const approvedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-approved", requires: ["node"], supportsSnapshotFork: true,
+  sessions: { list: async ({ cwd: dir }) => savedListing(dir) }, buildLaunch: (o) => childLaunch(o) };
+const closedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-closed", requires: ["node"],
+  sessions: { list: async ({ cwd: dir }) => savedListing(dir) }, buildLaunch: (o) => childLaunch(o) };
+registry.register(probe); registry.register(plain); registry.register(approvedOnly); registry.register(closedOnly);
 // A runtime that runs seats on this host but not as the pty runtime's local child.
 let paneSpawns = 0;
 registry.register({ kind: "runtime", name: "pane-sim", available: () => true,
@@ -265,6 +272,13 @@ try {
   const unsupported = await call(launcher, "harness-sessions", { agent: "sessions-plain", cwd: project });
   cell("owner read: a connector without saved sessions answers supported: false and no modes",
     unsupported.kind === "answered" && unsupported.data.sessions.supported === false && unsupported.data.modes === undefined, unsupported);
+  const approvedRead = await call(launcher, "harness-sessions", { agent: "sessions-approved", cwd: project });
+  cell("owner read: a connector that takes only approved sources lists its saved sessions under handles",
+    approvedRead.kind === "answered" && approvedRead.data.sessions.supported === true && approvedRead.data.sessions.items.length > 0 &&
+    approvedRead.data.sessions.items.every((i: any) => /^ncs1_/.test(i.handle)), approvedRead);
+  const closedRead = await call(launcher, "harness-sessions", { agent: "sessions-closed", cwd: project });
+  cell("owner read: a connector that forks from neither a raw id nor an approved source lists no saved sessions",
+    closedRead.kind === "answered" && closedRead.data.sessions.supported === false, closedRead);
 
   const wrongCwd = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: join(fx.dir, "no-such-dir") });
   cell("wrong cwd: a directory that does not resolve on this host is refused", wrongCwd.kind === "manager-refused" && wrongCwd.code === "failed-precondition", wrongCwd);

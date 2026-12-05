@@ -594,10 +594,14 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   thread, but the host keeps driving its original thread. Cotal tool calls from the other thread
   fail with an explanation naming the managed thread. Return to that thread in Codex, or spawn
   a separate Cotal seat for another conversation. There is no thread migration or hook recovery.
-- **Forks start from a running seat.** `cotal spawn --resume <id>` with a raw id is refused, and
-  Codex lists no closed conversations in the saved-session launch picker. On Linux, the picker
-  can fork a running managed Codex agent's current conversation into a new agent while the
-  source is idle. Codex records a fork as a reference into its parent's rollout, so the snapshot
+- **Forks start from the picker.** `cotal spawn --resume <id>` with a raw id is refused. On
+  Linux, the saved-session launch picker lists up to 16 recent interactive conversations from
+  your own Codex home (`CODEX_HOME`, or `~/.codex`) recorded for the exact launch directory, the
+  ones Codex's own `/resume` lists. Each row is titled "Codex session" with its date, because
+  Codex names a conversation after its first prompt. The picker can also fork a running managed
+  Codex agent's current conversation into a new agent while the source is idle. Either way, a
+  conversation that changed since it was listed is refused. Codex records a fork as a reference
+  into its parent's rollout, so the snapshot
   carries the source's rollout and every rollout it was forked from, 2 MiB at most in total. The
   new agent places them in its own private home and forks there, so that home also lists the
   source conversation. Verified on Codex 0.172.0 and 0.173.0. Resuming a managed seat's own

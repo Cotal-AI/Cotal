@@ -516,11 +516,12 @@ export interface Connector extends Extension {
    *  does not run the seat as a local child. `buildLaunch` must refuse a value this does not list. */
   seatModes?(opts?: SeatModeOpts): readonly SeatModeInfo[];
   /** The saved sessions a launch on this connector may fork from. Absent: the manager answers
-   *  `supported: false` before launch. Only a connector that also sets {@link supportsResume} offers
-   *  them. */
+   *  `supported: false` before launch. Only a connector that also sets {@link supportsResume} or
+   *  {@link supportsSnapshotFork} offers them; one that sets only the second forks a listed row
+   *  through its handle and still refuses a raw id. */
   readonly sessions?: ConnectorSessions;
   /** Can capture a process-pinned local fork source and accept its approved snapshot at launch.
-   * Does not enable raw-ID resume or listing a closed store. */
+   * Does not enable raw-ID resume. A closed store is listed only through {@link sessions}. */
   readonly supportsSnapshotFork?: true;
   /** The channel this connector publishes an agent's AG-UI event plane to (see
    *  {@link LaunchOpts.events}). OPTIONAL: only connectors that actually emit implement it, and
