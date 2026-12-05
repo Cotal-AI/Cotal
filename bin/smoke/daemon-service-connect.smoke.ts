@@ -2738,7 +2738,15 @@ process.stdin.once('data', () => {
         }
         seedUnitReceipt(cliEntry, true);
       }
-      const connectorUpgrade = process.argv.includes("--upgrade-connectors-repro");
+       const connectorUpgrade = process.argv.includes("--upgrade-connectors-repro");
+       const installedExtensionRoot = () => {
+         const result = spawnSync(cliNode, [cliEntry, "ext", "root"], { cwd: root, env, encoding: "utf8" });
+         assert.ifError(result.error);
+         assert.equal(result.status, 0, result.stderr);
+         const directory = result.stdout.trim();
+         assert.ok(directory.startsWith(`${root}/`), result.stdout);
+         return directory;
+       };
       let repairedAppSelection: string | undefined;
       let originalAppSet: string | undefined;
       const hostedRepairRefusal = process.argv.includes("--hosted-repair-refusal");
@@ -2791,7 +2799,7 @@ process.stdin.once('data', () => {
         const seedChild = spawn(process.execPath, [cliEntry, "ext", "seed"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let output = ""; seedChild.stdout.on("data", (b) => { output += String(b); }); seedChild.stderr.on("data", (b) => { output += String(b); });
         const code = await new Promise<number | null>((resolve) => seedChild.once("exit", resolve));
-        const installed = JSON.parse(readFileSync(join(prefix, "extensions.json"), "utf8")).extensions;
+         const installed = JSON.parse(readFileSync(join(installedExtensionRoot(), "extensions.json"), "utf8")).extensions;
         check("U0 actual seed installs one current-generation stock connector", code === 0 && installed.some((entry: { pkg: string; source?: string; version: string }) => entry.pkg === "@cotal-ai/connector-claude-code" && entry.source === "seeded" && entry.version === "0.151.2"), { code, output });
         }
       }
@@ -7166,9 +7174,10 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
           console.log("  UPGRADE MANAGER", JSON.stringify(reply));
           check("U1 npm upgrade restores answering Manager at installed generation", reply.ok && (reply.data as { version?: string })?.version === "0.151.3");
           if (connectorUpgrade) {
-            const installed = JSON.parse(readFileSync(join(prefix, "extensions.json"), "utf8")).extensions;
+            const installedPrefix = installedExtensionRoot();
+            const installed = JSON.parse(readFileSync(join(installedPrefix, "extensions.json"), "utf8")).extensions;
             check("U0 replacement activation installs core-matched seeded connector", installed.some((entry: { pkg: string; source?: string; version: string }) => entry.pkg === "@cotal-ai/connector-claude-code" && entry.source === "seeded" && entry.version === "0.151.3"));
-            const meta = JSON.parse(readFileSync(join(prefix, "node_modules/@cotal-ai/connector-claude-code/package.json"), "utf8"));
+            const meta = JSON.parse(readFileSync(join(installedPrefix, "node_modules/@cotal-ai/connector-claude-code/package.json"), "utf8"));
             check("U0 installed connector bytes identify replacement generation", meta.version === "0.151.3");
           }
           return;
