@@ -64,7 +64,7 @@ export function wakeDidNotStart(name: string, cause: unknown): WakeRelaunchFailu
     ok: false,
     code: "DEPENDENCY_UNAVAILABLE",
     outcome: "not-executed",
-    error: `${name}'s wake did not start; ${name} is still asleep and can be woken again: ${wakeFailureCause(cause)}`,
+    error: `${name}'s wake did not start; ${name} is still asleep: ${wakeFailureCause(cause)}`,
   };
 }
 
@@ -403,6 +403,8 @@ export async function relaunchSleepingSeat(
           return reply;
         }
         if (disappeared) {
+          removeWakePersona(name, tempDir);
+          tempDir = undefined;
           const retried = await relaunchSleepingSeat(deps, record, sessionFile, wokeAt);
           // The first launch ran, even if a fresh launch could not be attempted.
           if (!retried.ok && retried.outcome === "not-executed") return reply;

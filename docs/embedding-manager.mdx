@@ -75,7 +75,7 @@ lifecycle registry. On restart, the Manager restores sleeping seats without laun
 wake returns a seat to sleep when the Manager proves no process started or proves that the
 process it started has exited. For a proved refusal before start, the reply is `DEPENDENCY_UNAVAILABLE`
 with outcome `not-executed`: “`<name>`'s wake did not start;
-`<name>` is still asleep and can be woken again: `<cause>`”. If a custody reservation cannot be cleared,
+`<name>` is still asleep: `<cause>`”. If a custody reservation cannot be cleared,
 the reply says so. When the broker refuses the clear, an unused reservation can stay on the seat's
 slot until the next wake replaces it; no shipped runtime reserves custody on a wake. If the start
 may have happened and the Manager has no process identity, wake and stop refuse with `OPERATION_UNKNOWN`

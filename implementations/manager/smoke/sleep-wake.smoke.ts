@@ -472,7 +472,7 @@ async function checkFailedCustodyClear(manager: Manager, peer: CotalEndpoint, wo
     assert.ok(unused, "the fixture did not reserve custody for wake");
     check(`Cell 27(i) (${action}): failed clear reports a proved refusal and restores the ordinary sleeper`,
       !result.reply.ok && result.reply.code === "DEPENDENCY_UNAVAILABLE" && result.reply.outcome === "not-executed" &&
-      error.startsWith(`${name}'s wake did not start; ${name} is still asleep and can be woken again: ${cause}`) &&
+      error.startsWith(`${name}'s wake did not start; ${name} is still asleep: ${cause}`) &&
       error.includes(`; could not clear ${name}'s refused wake reservation (`) && !/[\r\n]/.test(error) &&
       result.clearAttempts === 2 && result.placement === (action === "before-placement" ? "asleep" : "waking") &&
       result.reachedSource && !result.launched && starts() === 1 && !existsSync(join(root, unused.id)) &&
@@ -778,7 +778,7 @@ async function checkWakeRefusal(manager: Manager, peer: CotalEndpoint, workspace
   const noProcess = handle.status() === "exited" && !manager["agents"].has(name) &&
     record?.version === "cotal-seat-record/v2" && record.wakeProcess === undefined && !first.launched;
   const exactReply = !first.reply.ok && first.reply.code === "DEPENDENCY_UNAVAILABLE" &&
-    first.reply.outcome === "not-executed" && first.reply.error === `${name}'s wake did not start; ${name} is still asleep and can be woken again: ${cause}`;
+    first.reply.outcome === "not-executed" && first.reply.error === `${name}'s wake did not start; ${name} is still asleep: ${cause}`;
   check(`Cell ${cell}a: ${name} replies with a proved refusal, restores asleep presence and gives back the launch reservation`,
     exactReply && record?.state === "asleep" && peerAsleep && released && noProcess && first.reachedSource && first.artifactsClean,
     { ...first, state: record?.state, renewedPeerAsleep: Boolean(peerAsleep), holdersAfter, reservedLaunches, slotPhase: slot?.phase, slotRuntime: slot?.runtime, reservedCustody, noProcess });
@@ -977,9 +977,24 @@ async function checkRefusedWakeDoesNotRetry(manager: Manager, peer: CotalEndpoin
 async function checkRefusedFreshWakeRetry(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, home: string): Promise<void> {
   const name = "wake-fresh-retry";
   const sessionId = await prepareWakeFaultSleeper(manager, peer, workspace, name, true);
+  const connector = registry.resolve<Connector>("connector", "pi");
+  const buildLaunch = connector.buildLaunch;
+  let firstPersonaDir: string | undefined;
+  let firstPersonaGoneAtRetry = false;
   try {
     const sessionFile = findPiSessionFile(home, sessionId);
     assert.ok(sessionFile);
+    connector.buildLaunch = function (opts) {
+      if (opts.name === name && !opts.validateOnly) {
+        if (firstPersonaDir === undefined) {
+          assert.ok(opts.configPath && existsSync(opts.configPath));
+          firstPersonaDir = dirname(opts.configPath);
+        } else {
+          firstPersonaGoneAtRetry = !existsSync(firstPersonaDir);
+        }
+      }
+      return buildLaunch.call(this, opts);
+    };
     let firstSession: string | undefined;
     let retrySession: string | undefined;
     const result = await checkWakeRelaunchFault(manager, name, (spec) => {
@@ -999,9 +1014,10 @@ async function checkRefusedFreshWakeRetry(manager: Manager, peer: CotalEndpoint,
       !reply.ok && reply.code === "OPERATION_FAILED" && reply.outcome === undefined &&
       reply.error?.includes("it was stopped and stays asleep") && !reply.error.includes("refused wake reservation") &&
       firstSession === sessionId && sessionGone && retrySession !== undefined && retrySession !== sessionId &&
-      attempts === 2 && children === 1 && result.state === "asleep" && recordedState === "asleep",
-      { ...result, recordedState, sessionId, firstSession, retrySession, sessionGone });
+      attempts === 2 && children === 1 && result.state === "asleep" && recordedState === "asleep" && firstPersonaGoneAtRetry,
+      { ...result, recordedState, sessionId, firstSession, retrySession, sessionGone, firstPersonaGoneAtRetry });
   } finally {
+    connector.buildLaunch = buildLaunch;
     const stopped = await manager["opStop"]({ name }, "operator", true);
     assert.ok(stopped.ok, JSON.stringify(stopped));
   }
@@ -1117,7 +1133,7 @@ async function checkWakeAsleepRecordFault(manager: Manager, peer: CotalEndpoint,
 }
 
 function wakeRefusalSays(name: string, cause: string) {
-  return `${name}'s wake did not start; ${name} is still asleep and can be woken again: ${cause}`;
+  return `${name}'s wake did not start; ${name} is still asleep: ${cause}`;
 }
 
 async function checkWakeRefusalDiagnostics(manager: Manager, workspace: string, space: string, setEvictionHook: SetEvictionHook): Promise<void> {
@@ -1662,10 +1678,11 @@ try {
     };
     try {
       const fencedWake = await mgr.wake(fenceName).catch((error: unknown) => ({ thrown: String(error) }));
+      const cause = `could not fence the presence keeper (EISDIR: illegal operation on a directory, rename '${fencePath}.`;
       check("Cell 29c: a seat-record write error during keeper fencing returns a proved refusal",
         !!restoreFenceRecord && "ok" in fencedWake && !fencedWake.ok && fencedWake.code === "DEPENDENCY_UNAVAILABLE" &&
         fencedWake.outcome === "not-executed" &&
-        fencedWake.error?.startsWith(wakeRefusalSays(fenceName, `could not fence the presence keeper (EISDIR: illegal operation on a directory, rename '${fencePath}.`)) &&
+        fencedWake.error?.startsWith(wakeRefusalSays(fenceName, cause.slice(0, 300))) &&
         !mgr["agents"].has(fenceName), fencedWake);
     } finally {
       onEviction = undefined;
@@ -2036,7 +2053,7 @@ try {
         const afterRecord = readSeatRecord(staticWs, staticSpace, "fail-start-seat");
         const peerAsleep = await until(() => previousPresence && peerA!.getRoster().find((p) =>
           p.card.name === "fail-start-seat" && p.status === "asleep" && p.ts > previousPresence.ts), 10_000);
-        const expected = "fail-start-seat's wake did not start; fail-start-seat is still asleep and can be woken again: smoke: runtime could not be loaded for this wake";
+        const expected = "fail-start-seat's wake did not start; fail-start-seat is still asleep: smoke: runtime could not be loaded for this wake";
         check("Cell 22c: a wake that fails before the spawn is invoked says so in one line, leaves the seat asleep, and starts no process",
           failedWake?.ok === false &&
           failedWake.code === "DEPENDENCY_UNAVAILABLE" &&
@@ -2661,8 +2678,9 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // 55 baseline + 10 refusals/ambiguity (22) + 12 launch refusals (23–26) + 7 clear-failure checks (27)
 // + 3 handle faults (28) + 7 wake faults (29) + 4 mixed artifact checks (30–31)
 // + 11 refusal diagnostics and preparation checks (32–37) + 1 shutdown.
-// No shipped runtime reserves wake custody, so reserve failures and the clear guards are omitted.
-// Replies do not expose rewrapped cause objects or the first persona folder's lifetime during a retry.
+// The Manager selects no runtime that reserves custody on a wake; the custodial runtime, which does,
+// is built only for adopting and reaping legacy custody and for these fixtures.
+// Reserve failures, clear guards and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
 const EXPECTED_CHECKS = 110;
 if (passed + failed !== EXPECTED_CHECKS) {
