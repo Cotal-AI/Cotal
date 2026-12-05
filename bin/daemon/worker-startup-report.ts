@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { rmSync } from "node:fs";
 import { writeSecretFileAtomic } from "@cotal-ai/core/secret-fs";
 import { readLocalRecordSource } from "@cotal-ai/workspace/local-observation";
 import type { DaemonPaths } from "./endpoint.js";
@@ -29,6 +30,10 @@ export function recordWorkerStartup(paths: DaemonPaths, failure?: WorkerLaunchFa
     const receipt = readReceipt(paths);
     if (!receipt || (receipt.mechanism ?? "systemd-user") !== "systemd-user") return;
     const previous = readWorkerStartup(paths, receipt);
+    if (!failure && previous?.state === "recovered") {
+      rmSync(reportFile(paths), { force: true });
+      return;
+    }
     const report: Report | undefined = failure ? { state: "failed", reason: failure.reason }
       : previous?.state === "failed" ? { state: "recovered", reason: previous.reason } : undefined;
     if (!report) return;

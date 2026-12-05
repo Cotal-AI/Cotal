@@ -337,10 +337,10 @@ async function status(args: ParsedArgs): Promise<void> {
   const receipt = process.platform === "linux" && result.hostedHandoff ? readReceipt(paths) : undefined;
   const recovery = receipt && readWorkerStartup(paths, receipt);
   const recovered = recovery?.state === "recovered" ? `The background service started its worker after an earlier launch failure: ${recovery.reason}.` : undefined;
-  writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result, warnings: [
-    ...(warning ? [{ code: "TARGET_UNAVAILABLE" as const, target: null, message: warning }] : []),
-    ...(recovered ? [{ code: "TARGET_UNAVAILABLE" as const, target: null, message: recovered }] : []),
-  ] }, statusView);
+  writeResult(presentation, { command: "daemon status", target: space ? { space } : null, result, ...(warning ? { warnings: [{ code: "TARGET_UNAVAILABLE", target: null, message: warning }] } : {}) }, s => {
+    const view = statusView(s);
+    return recovered ? { ...view, sections: [...view.sections, { title: "Service recovery", blocks: [{ kind: "lines", lines: [recovered] }] }] } : view;
+  });
 }
 
 /** Select the provider before approval or native setup effects. */

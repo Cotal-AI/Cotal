@@ -94,10 +94,17 @@ try {
   assert.equal(recovered.status, 0);
   const doc = JSON.parse(recovered.stdout);
   assert.equal(doc.result.state, "ready");
-  assert.ok(doc.warnings.some((warning: { message: string }) => /started its worker after an earlier launch failure.*code 42/.test(warning.message)));
+  assert.ok(!recovered.stdout.includes("earlier launch failure"));
+  assert.ok(!doc.warnings.some((warning: { code: string }) => warning.code === "TARGET_UNAVAILABLE"));
   const plain = cotal("status", "--plain");
   assert.match(plain.stdout + plain.stderr, /started its worker after an earlier launch failure/);
   console.log("PASS scheduled restart recovers and status reports it");
+  systemctl("restart", unit);
+  const clean = cotal("status", "--plain");
+  assert.equal(clean.status, 0);
+  assert.ok(!(clean.stdout + clean.stderr).includes("earlier launch failure"));
+  assert.ok(!existsSync(join(home, "worker-startup.json")));
+  console.log("PASS clean restart clears the earlier recovery report");
 } finally {
   if (existsSync(source)) systemctl("disable", "--now", unit);
   systemctl("stop", `cotal-daemon-worker-${tag}-*.service`);
