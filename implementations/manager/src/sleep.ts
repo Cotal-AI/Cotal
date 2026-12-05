@@ -615,14 +615,9 @@ export class ManagerSleep {
   }
 
   private async fenceEntryKeepers(entry: AsleepSeatEntry, deleteKey: boolean): Promise<{ ok: true } | { ok: false; error: string }> {
-    let fenced;
-    try {
-      fenced = entry.keeper
-        ? await entry.keeper.closeAndFence({ deleteKey })
-        : await fencePresenceKeepers(this.keeperDeps(entry), entry.record.sleep.keepers ?? []);
-    } catch (error) {
-      throw new Error(`could not fence the presence keeper (${rejectionText(error)})`, { cause: error });
-    }
+    const fenced = entry.keeper
+      ? await entry.keeper.closeAndFence({ deleteKey })
+      : await fencePresenceKeepers(this.keeperDeps(entry), entry.record.sleep.keepers ?? []);
     entry.keeper = undefined;
     entry.record = { ...entry.record, sleep: { ...entry.record.sleep, keepers: fenced.ok ? [] : fenced.remaining } };
     try {
