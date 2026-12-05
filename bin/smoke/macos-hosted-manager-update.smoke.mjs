@@ -453,7 +453,7 @@ async function observeAfterSetup(record, space, setupEndedAt, windowMs = AFTER_S
     const row = await cli('daemon', 'status', '--json');
     const service = row.code === 0 ? JSON.parse(row.stdout).result : undefined;
     const manager = service?.managers?.find(item => item.space === space);
-    const sample = { afterSetupMs: Date.now() - setupEndedAt, statusCode: row.code, service: serviceKey() ?? null, managerState: manager?.state ?? null, reason: manager?.reason ?? null, next: manager?.next ?? null, restarts: manager?.restarts ?? null };
+    const sample = { afterSetupMs: Date.now() - setupEndedAt, statusCode: row.code, service: serviceKey() ?? null, managerState: manager?.state ?? null, reason: manager?.reason ?? null, next: manager?.next ?? null, restarts: manager?.restarts ?? null, startupFailure: manager?.startupFailure ?? null, startupCause: manager?.startupCause ?? null, connection: manager?.connection ?? null };
     timeline.samples.push(sample);
     if (sample.managerState === 'answering') { timeline.answeredByItselfAfterMs = sample.afterSetupMs; break; }
   }
