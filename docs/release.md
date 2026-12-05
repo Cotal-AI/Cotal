@@ -44,7 +44,11 @@ pnpm release:cut <main-sha>
 ```
 
 The command refuses a commit that is not on `main`, and a commit that carries no changeset. It
-then waits until the version PR carries the commit, sits on the head of `main`, and has its pack.
+then reads npm's record for every package in the Changesets `fixed` group, and refuses if one has
+none. The publish job uses trusted publishing, which cannot create a package, so a new package
+would fail the publish after the earlier waves were already on `latest`. A package owner publishes
+its first version by hand and adds the trusted publisher (repository `Cotal-AI/Cotal`, workflow
+`changesets.yml`, environment `npm-publish`) before the release. The command then waits until the version PR carries the commit, sits on the head of `main`, and has its pack.
 Then it merges the version PR by its head commit.
 
 That merge publishes the release. The workflow run for the merge finds the run for the merge's
@@ -58,7 +62,7 @@ the new pack's upload id, name and unexpired state. It tries up to 30 times, two
 within a two-minute step limit. An API failure or a pack that stays absent fails the job before
 the publish action runs.
 
-The command prints one UTC line for each step: `command`, `ready`, `merged`, `run`, `published`,
+The command prints one UTC line for each step: `command`, `npm records`, `ready`, `merged`, `run`, `published`,
 `visible`, and `run rc`. The budget is ten minutes from `command` to `visible`. `visible` is the
 moment that `npm view cotal-ai@<version> version` answers. The upload ends about two minutes after
 the merge, and npm has then taken four to seven minutes to serve the new `cotal-ai` version. A

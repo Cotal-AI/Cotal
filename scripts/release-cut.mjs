@@ -4,7 +4,8 @@
  *
  * Usage: pnpm release:cut <main-sha>
  *
- * Refuses a commit that is not main's head or carries no changeset. Waits for a packed version PR
+ * Refuses a commit that is not main's head or carries no changeset, and a release with a package npm
+ * has no record for (trusted publishing cannot create one). Waits for a packed version PR
  * based on that commit, refusing source drift instead of selecting a newer release. Merges the
  * version PR by its head commit; the merge's push run publishes that pack. Then follows the run and
  * polls npm for the new `cotal-ai` version until it answers.
@@ -12,7 +13,7 @@
  * The final main check and GitHub merge are separate operations, not an atomic base assertion.
  * The merged-tree check below still guards the packed source after the merge.
  *
- * Each line is one point on the release timeline, in UTC: command, ready, merged, run, published,
+ * Each line is one point on the release timeline, in UTC: command, npm records, ready, merged, run, published,
  * rerun (after a failed publish job), visible, run rc. The ten-minute budget runs from `command` to
  * `visible`. A command given before `ready` also waits for the preparation that the merge of the fix
  * started.
@@ -20,6 +21,8 @@
 import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { missingRecordsRefusal, npmRecordCensus } from "./npm-package-records.mjs";
+import { closureFromConfig } from "./verify-publish-closure.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const RELEASE_BRANCH = "changeset-release/main";
@@ -85,6 +88,18 @@ const sha = attempt("git", ["rev-parse", "--verify", `${want}^{commit}`]);
 if (!sha) fail(`refused: ${want} is not a known commit`);
 requireRequestedMain(sha);
 if (changesets(sha).length === 0) fail(`refused: ${short(sha)} carries no changeset, so there is nothing to release`);
+
+// Trusted publishing cannot create a package, so a package npm has never seen fails the publish after
+// earlier waves are already on `latest`. Read every record before anything is merged.
+const releasePackages = closureFromConfig(run("git", ["show", `${sha}:.changeset/config.json`]));
+let census;
+try {
+  census = await npmRecordCensus(releasePackages);
+} catch (err) {
+  fail(`refused: ${err.message}; nothing was merged`);
+}
+console.log(`npm records ${census.present.length}/${releasePackages.length} ${time()}`);
+if (census.missing.length > 0) fail(missingRecordsRefusal(census.missing));
 
 let rel;
 let base;

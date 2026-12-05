@@ -1358,7 +1358,7 @@
     "smoke:pr-head-auth": "node scripts/pr-head-auth.smoke.mjs",
     "smoke:verify-publish-closure": "tsx bin/smoke/verify-publish-closure.smoke.ts",
     "smoke:post-publish-install-probe": "tsx bin/smoke/post-publish-install-probe.smoke.ts",
-    "smoke:staged-release": "node --test scripts/stage-release-plan.test.mjs scripts/changesets-staged-contract.test.mjs",
+    "smoke:staged-release": "node --test scripts/stage-release-plan.test.mjs scripts/changesets-staged-contract.test.mjs scripts/npm-package-records.test.mjs",
     "smoke:install-probe-ci": "tsx bin/smoke/install-probe-ci.smoke.ts",
     "smoke:mutation-fixtures": "tsx bin/smoke/mutation-fixtures.smoke.ts",
     "smoke:mutation-reproof": "tsx bin/smoke/mutation-reproof.smoke.ts",
