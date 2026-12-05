@@ -12,17 +12,21 @@ import { captureJcodeSavedSession, listJcodeSavedSessions } from "./saved-sessio
 
 /** The Manager's store name for a source read from a running seat. */
 const LIVE_STORE = /^live:[\x21-\x7e]{1,200}$/;
+/** The store a saved listing names (saved-sessions.ts). */
+const SAVED_STORE = /^[a-f0-9]{64}$/;
 /** The opaque reference a live fork's seat records instead of the source session's id. */
 const FORK_REF = /^jfr1_[A-Za-z0-9_-]{24}$/;
 
-/** A live fork's approved export, checked before any launch work against the approved revision and
- *  the launch's session and directory. Jcode lists no saved sessions, so every handle is a live one. */
+/** An approved export, checked before any launch work against the approved revision and the launch's
+ *  session and directory: a live seat's capture, or a saved session's, read when its handle was
+ *  redeemed (saved-sessions.ts). */
 function approvedLiveSnapshot(opts: LaunchOpts): Buffer | undefined {
   const source = opts.resumeSource;
   if (source === undefined && opts.resumeFromHandle !== true) return undefined;
   if (process.platform !== "linux" || !source?.snapshot || opts.resumeFromHandle !== true || !opts.resume || !opts.cwd ||
-      source.cwd !== opts.cwd || !isAbsolute(source.cwd) || !LIVE_STORE.test(source.store) || !/^[a-f0-9]{64}$/.test(source.revision))
-    throw new Error("jcode connector: a live fork needs the approved local directory, store, revision and session");
+      source.cwd !== opts.cwd || !isAbsolute(source.cwd) || !(LIVE_STORE.test(source.store) || SAVED_STORE.test(source.store)) ||
+      !/^[a-f0-9]{64}$/.test(source.revision))
+    throw new Error("jcode connector: a fork from a handle needs the approved local directory, store, revision and session");
   const bytes = Buffer.from(source.snapshot);
   if (createHash("sha256").update(bytes).digest("hex") !== source.revision)
     throw new Error("jcode connector: the approved live session does not match this launch: its digest differs");
@@ -73,6 +77,9 @@ export const jcodeConnector: Connector = {
   supportsResume: true,
   // A running seat exports its session to the Manager's live fork (src/fork-source.ts).
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
+  // The operator's saved sessions, which a launch forks through the same approved path as a live
+  // source (saved-sessions.ts).
+  sessions: { list: listJcodeSavedSessions, capture: captureJcodeSavedSession },
   // The host wakes the session for a run turn and hands a once task over at most once. A once
   // seat's Jcode server outlives its host when the host dies without teardown, so its exit is not
   // the end of the task until retireAfterExit proves that tree gone.
