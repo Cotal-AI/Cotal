@@ -267,6 +267,8 @@ async function accountCleanupCell() {
   const { writeManagerCleanup, managerCleanupFile } = await import("../dist/daemon/manager-cleanup.js");
   const { workspaceSecretStore } = await import("@cotal-ai/workspace");
   const space = "disk-full-cleanup", ownerKey = "private-fixture-owner";
+  const issuer = "https://idp.example.invalid";
+  const identity = { idpUrl: `${issuer}/api/auth`, issuer, sub: "disk-full-owner" };
   const saved = join(records, "account-spaces.json");
   writeFileSync(saved, JSON.stringify({ v: 1, spaces: { [space]: { owner: ownerKey, id: "fixture-binding", revision: 1 } } }), { mode: 0o600, flag: "wx" });
   writeManagerCleanup(home, { version: 1, space, provider: "fixture", root: home, storeIdentity: workspaceSecretStore(home).identity, instanceId: "cotalfixtureinstance00000000", phase: "hosted" });
@@ -278,7 +280,7 @@ async function accountCleanupCell() {
   const account = createAccountReconciler(home, services, managers, state.observe);
   const inodes = exhaustInodes();
   try {
-    await account.apply({ ownerKey }, { spaces: [] }, 2, {});
+    await account.apply({ ...identity, ownerKey }, { v: 1, account: identity, spaces: [] }, 2, {});
     assert.match(account.view().find(row => row.space === space).lastRefusal, /disconnect refused/);
     assert.ok(observed.some(({ error, folder }) => error.code === "ENOSPC" && folder === dirname(cleanup)), "Manager cleanup observes the actual refused write before account code catches it");
     assert.equal(state.full(), true);
