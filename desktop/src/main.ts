@@ -7,7 +7,7 @@ import { updateNotice, updatePolicy, updateSummary, releaseUpdateRow, newerVersi
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
-import { forTerminal, setupDetailLine, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, localOnlyLogoutNotice, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, spaceConnectionRefused, closedApproval, approvalFailure, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
+import { forTerminal, setupDetailLine, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, localOnlyLogoutNotice, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, spaceConnectionRefused, closedApproval, approvalFailure, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, accountPickerLabels, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
@@ -467,8 +467,10 @@ function renderSettings(): void {
   text("settings-download-copy", !available ? "" : linuxFormatUnknown() ? `${UNKNOWN_INSTALL}, so the release page lists every download.` : `Version ${offered}. Installer availability is checked when opened.`);
   // Only a reason the person needs is shown beside the button; the version is already in the row above.
   el("settings-download-copy").toggleAttribute("data-reason", Boolean(available) && linuxFormatUnknown());
-  text("settings-account", [accountHost(accountProvider()), shownAccountLabel(computerAccount?.label, computerAccount?.sub)].filter(Boolean).join(" · "));
   renderAccountActions();
+  const provider = accountProvider();
+  const account = settingsAccount(provider);
+  text("settings-account", [accountHost(provider), shownAccountLabel(account?.label, undefined)].filter(Boolean).join(" · "));
   el("settings-panel").classList.toggle("confirming-account", !!pendingAccountAction);
   el("settings-panel").classList.toggle("account-outcome-view", accountOutcomeOpen);
   const hasOutcomeAction = accountOutcomeOpen && !!accountOutcomeRetryProvider && accountOutcomeAction.kind !== "none";
@@ -494,7 +496,12 @@ let accountOutcomeAction: LogoutRecoveryAction = { kind: "retry", label: "Try ag
 let accountOutcomeDoneLabel = false;
 const signedOutProviders = new Set<string>();
 let signedInProviders: string[] = [], signedInProvidersKnown = false;
-function accountProvider(): string | undefined { return signedInProvider ?? providers.get(selectedSpace()) ?? computerAccount?.idpUrl ?? (signedInProviders.length === 1 ? signedInProviders[0] : undefined); }
+let settingsProvider: string | undefined;
+function accountProvider(): string | undefined { return settingsProvider ?? signedInProvider ?? providers.get(selectedSpace()) ?? computerAccount?.idpUrl ?? (signedInProviders.length === 1 ? signedInProviders[0] : undefined); }
+function settingsAccount(provider: string | undefined): ComputerAccount | undefined {
+  return (serviceStatus?.account as { accounts?: ComputerAccount[] } | undefined)?.accounts?.find(item => sameProvider(item.idpUrl, provider))
+    ?? (sameProvider(computerAccount?.idpUrl, provider) ? computerAccount : undefined);
+}
 function disconnectSpaces(provider: string | undefined): string[] { return disconnectSpacesForProvider(provider, computerAccount, connections, providers); }
 function signedInAccountProvider(): string | undefined {
   const provider = accountProvider();
@@ -504,6 +511,19 @@ function signedInAccountProvider(): string | undefined {
 }
 function renderAccountActions(): void {
   const blocked = busy || loginActive || !!pendingAccountAction;
+  const candidates = signedInProviders.filter(provider => ![...signedOutProviders].some(item => sameProvider(item, provider)));
+  const select = el<HTMLSelectElement>("settings-account-picker");
+  const selected = accountProvider();
+  select.parentElement!.hidden = candidates.length < 2;
+  el("settings-account").hidden = candidates.length > 1;
+  select.disabled = blocked;
+  if (candidates.length > 1) {
+    settingsProvider = candidates.find(provider => sameProvider(provider, selected)) ?? candidates[0];
+    const labels = accountPickerLabels(candidates.map(provider => ({ provider, host: accountHost(provider), label: settingsAccount(provider)?.label })));
+    const options = candidates.map((provider, index) => new Option(labels[index], provider));
+    if (JSON.stringify(options.map(option => [option.value, option.text])) !== JSON.stringify([...select.options].map(option => [option.value, option.text]))) select.replaceChildren(...options);
+    select.value = settingsProvider!;
+  } else if (settingsProvider && !candidates.some(provider => sameProvider(provider, settingsProvider))) settingsProvider = candidates[0];
   const signedIn = !!signedInAccountProvider();
   const spaceCount = disconnectSpaces(accountProvider()).length;
   text("settings-spaces", signedIn ? (spaceCount ? `Signed in · ${spaceCount} ${spaceCount === 1 ? "space" : "spaces"}` : "Signed in") : "");
@@ -2243,6 +2263,7 @@ el("account-outcome-retry").addEventListener("click", () => {
   };
   void runAccountAction();
 });
+el("settings-account-picker").addEventListener("change", () => { settingsProvider = el<HTMLSelectElement>("settings-account-picker").value; renderSettings(); });
 el("settings-signout").addEventListener("click", () => confirmAccountAction("logout"));
 el("settings-disconnect").addEventListener("click", () => confirmAccountAction("disconnect"));
 el("settings-repair").addEventListener("click", () => { if (!busy) { selectView("view-connection"); void action(openRepair); } });

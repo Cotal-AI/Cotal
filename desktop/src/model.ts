@@ -238,6 +238,12 @@ export function shownAccountLabel(label: string | undefined, sub: string | undef
   if (sub && sub.trim()) return sub;
   return undefined;
 }
+
+export function accountPickerLabels(accounts: readonly { provider: string; host: string; label?: string }[]): string[] {
+  const labels = accounts.map(({ host, label }) => [host, label?.trim()].filter(Boolean).join(" · "));
+  return accounts.map(({ provider }, index) => labels.indexOf(labels[index]!) === labels.lastIndexOf(labels[index]!)
+    ? labels[index]! : canonicalProvider(provider));
+}
 export function activeComputerAccount(account: ComputerAccount & { accounts?: ComputerAccount[] } | undefined, provider?: string): ComputerAccount | undefined {
   if (!account?.accounts) return account;
   if (provider) return account.accounts.find(item => item.idpUrl !== undefined && canonicalProvider(item.idpUrl) === canonicalProvider(provider))

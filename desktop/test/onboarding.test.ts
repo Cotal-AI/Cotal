@@ -1464,11 +1464,11 @@ test("a blank space label shows the space id", async () => {
   } finally { named.dom.window.close(); }
 });
 
-test("a blank account label shows the subject", async () => {
+test("a blank account label shows only the provider", async () => {
   const a = await app({ installed: true, connected: true, account: { label: " ", sub: "user-1" } });
   try {
     await a.click("view-settings");
-    assert.equal(a.node("settings-account").textContent, "Cotal Cloud, cotal.cloud · user-1");
+    assert.equal(a.node("settings-account").textContent, "Cotal Cloud, cotal.cloud");
   } finally { a.dom.window.close(); }
   const kept = await app({ installed: true, connected: true, account: { label: " ada", sub: "user-1" } });
   try {
