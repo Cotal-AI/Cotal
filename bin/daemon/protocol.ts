@@ -130,6 +130,8 @@ export interface DaemonUpdateStatus {
   readonly automatic: boolean;
   readonly notify?: boolean;
   readonly failures: number;
+  /** The newest release did not start on this machine, and the installation went back to `to`. */
+  readonly fallback?: { readonly version: string; readonly to?: string; readonly reason: string; readonly at: string };
 }
 
 export interface DaemonStatus {
