@@ -252,7 +252,9 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
       : `irm '${installer.script}' | iex`;
     const command = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { ${fetch} } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
     if (replacement) {
-      const replaceEnv = { ...windowsEnv, CODEX_NON_INTERACTIVE: "0", CODEX_INSTALL_DIR: dir, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" };
+      // ConPTY builds its environment block from these entries verbatim, including differently cased Path keys.
+      const replaceEnv = Object.fromEntries(Object.entries(windowsEnv).filter(([key]) => key === "PATH" || key.toUpperCase() !== "PATH"));
+      Object.assign(replaceEnv, { CODEX_NON_INTERACTIVE: "0", CODEX_INSTALL_DIR: dir, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" });
       return await replaceStandaloneCodex(powershell, win32.join(root, "System32", "taskkill.exe"), command, dir, replaceEnv, timeoutMs, replacement, shownLine);
     }
     return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: windowsEnv, timeoutMs, ...(emit ? { emit } : {}) });
