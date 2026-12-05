@@ -378,7 +378,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 53
+      max-parallel: 54
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -480,7 +480,7 @@ jobs:
           printf '%s  %s\n' 87921721f6dcdf01a454a8d62f8d15f12dee8fd2934a470f435e034f60ca5e9d "$package" | sha256sum -c -
           dpkg-deb -x "$package" "$RUNNER_TEMP/released-desktop"
       - name: Prepare disposable Linux user manager
-        if: matrix.platform == 'linux' && (matrix.scenario == 'daemon-scheduler' || matrix.scenario == 'daemon-self' || matrix.scenario == 'candidate-next-two-homes' || matrix.scenario == 'candidate-next-daemon-self' || matrix.scenario == 'candidate-next-stopped-daemon-self' || matrix.scenario == 'candidate-next-disabled-daemon-self' || matrix.scenario == 'candidate-next-stopped-desktop-self' || matrix.followOnAction != null || matrix.scenario == 'source-0.164.10-daemon-self-chain' || matrix.scenario == 'agent-stop-consent' || matrix.deadUpdater == true || matrix.otherHomeAuth == true)
+        if: matrix.platform == 'linux' && (matrix.scenario == 'aged-state' || matrix.scenario == 'daemon-scheduler' || matrix.scenario == 'daemon-self' || matrix.scenario == 'candidate-next-two-homes' || matrix.scenario == 'candidate-next-daemon-self' || matrix.scenario == 'candidate-next-stopped-daemon-self' || matrix.scenario == 'candidate-next-disabled-daemon-self' || matrix.scenario == 'candidate-next-stopped-desktop-self' || matrix.followOnAction != null || matrix.scenario == 'source-0.164.10-daemon-self-chain' || matrix.scenario == 'agent-stop-consent' || matrix.deadUpdater == true || matrix.otherHomeAuth == true)
         shell: bash
         run: |
           set -euo pipefail
@@ -489,8 +489,12 @@ jobs:
           sudo loginctl enable-linger "$USER"
           sudo systemctl start "user@$(id -u).service"
           printf 'XDG_RUNTIME_DIR=/run/user/%s\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%s/bus\n' "$(id -u)" "$(id -u)" >> "$GITHUB_ENV"
+          if [[ '${{ matrix.scenario }}' == 'aged-state' ]]; then
+            mkdir -m 700 "$RUNNER_TEMP/aged-tmp"
+            echo "TMPDIR=$RUNNER_TEMP/aged-tmp" >> "$GITHUB_ENV"
+          fi
       - name: Prepare owned broker fixture dependencies
-        if: matrix.deadUpdater == true || matrix.otherHomeAuth == true || (matrix.platform == 'linux' && (matrix.scenario == 'container-manager' || matrix.scenario == 'agent-stop-consent' || matrix.scenario == 'standalone-stop-consent'))
+        if: matrix.deadUpdater == true || matrix.otherHomeAuth == true || (matrix.platform == 'linux' && (matrix.scenario == 'aged-state' || matrix.scenario == 'container-manager' || matrix.scenario == 'agent-stop-consent' || matrix.scenario == 'standalone-stop-consent'))
         shell: bash
         run: |
           set -euo pipefail
@@ -509,7 +513,7 @@ jobs:
           tar -xzf "$work/nats-server.tar.gz" -C "$work"
           echo "$work/$archive" >> "$GITHUB_PATH"
       - name: Build only the signed-in participant fixture dependencies
-        if: matrix.scenario == 'container-manager' || matrix.scenario == 'agent-stop-consent' || matrix.deadUpdater == true
+        if: matrix.scenario == 'aged-state' || matrix.scenario == 'container-manager' || matrix.scenario == 'agent-stop-consent' || matrix.deadUpdater == true
         shell: bash
         run: |
           node --input-type=module -e "import {statfsSync} from 'node:fs'; const d=statfsSync('.'); if(d.bavail*d.bsize<20*1024**3) throw Error('Less than 20 GiB before fixture build');"
@@ -549,7 +553,8 @@ jobs:
             verifyTwoHomeUpgrade(result, { platform: cell.platform, hosted: true });
           } else {
           const states = { fresh: 'fresh', configured: 'configured', 'stale-self': 'stale-extensions', 'configured-rerun': 'configured', 'daemon-scheduler': 'daemon', 'daemon-self': 'daemon', 'candidate-next-daemon-self': 'daemon', 'candidate-next-stopped-daemon-self': 'daemon', 'candidate-next-disabled-daemon-self': 'daemon', 'candidate-next-stopped-desktop-self': 'daemon', 'candidate-next-second-self': 'daemon', 'candidate-next-manual-npm': 'daemon', 'candidate-next-installer-rerun': 'daemon', 'source-0.164.10-daemon-self-chain': 'daemon', 'agent-stop-consent': 'agent', 'standalone-stop-consent': 'agent', 'foreign-config-recovery': 'recovery', 'candidate-next-foreign-config-recovery': 'recovery', 'container-manager': 'configured' };
-          const method = cell.scenario === 'configured-rerun' ? 'installer' : cell.scenario === 'daemon-scheduler' ? 'scheduler' : 'self';
+          const method = cell.scenario === 'configured-rerun' ? 'installer' : ['daemon-scheduler', 'aged-state'].includes(cell.scenario) ? 'scheduler' : 'self';
+          if (cell.scenario === 'aged-state') states[cell.scenario] = 'aged-state';
           if (['interrupted-snapshot-copy', 'project-trust-migration', 'project-trust-migration-0.182.1'].includes(cell.scenario)) states[cell.scenario] = 'configured';
           const args = ['scripts/automatic-update-platform-baseline.mjs', '--source', cell.sourceVersion, '--layout', cell.channel, '--state', (cell.deadUpdater || cell.otherHomeAuth ? 'daemon' : states[cell.scenario]), '--method', method, '--expected-target', cell.targetVersion, '--output', directory];
           const paired = cell.scenario === 'candidate-next-daemon-self' || cell.scenario === 'candidate-next-stopped-daemon-self' || cell.scenario === 'candidate-next-disabled-daemon-self' || cell.scenario === 'candidate-next-stopped-desktop-self' || cell.scenario === 'candidate-next-foreign-config-recovery' || Boolean(cell.followOnAction) || cell.chain === true || cell.deadUpdater === true || cell.otherHomeAuth === true;
@@ -782,7 +787,8 @@ jobs:
               const nativeHarness = report.platform === 'win32' ? Buffer.from(harness.toString().replaceAll('\r\n', '\n').replaceAll('\n', '\r\n')) : harness;
               assert.equal(report.harnessSha256, digest(nativeHarness), 'raw harness source hash mismatch');
               const states = { fresh: 'fresh', configured: 'configured', 'stale-self': 'stale-extensions', 'configured-rerun': 'configured', 'daemon-scheduler': 'daemon', 'daemon-self': 'daemon', 'candidate-next-daemon-self': 'daemon', 'candidate-next-stopped-daemon-self': 'daemon', 'candidate-next-disabled-daemon-self': 'daemon', 'candidate-next-stopped-desktop-self': 'daemon', 'candidate-next-second-self': 'daemon', 'candidate-next-manual-npm': 'daemon', 'candidate-next-installer-rerun': 'daemon', 'source-0.164.10-daemon-self-chain': 'daemon', 'agent-stop-consent': 'agent', 'standalone-stop-consent': 'agent', 'foreign-config-recovery': 'recovery', 'candidate-next-foreign-config-recovery': 'recovery', 'container-manager': 'configured' };
-              const method = cell.scenario === 'configured-rerun' ? 'installer' : cell.scenario === 'daemon-scheduler' ? 'scheduler' : 'self';
+              const method = cell.scenario === 'configured-rerun' ? 'installer' : ['daemon-scheduler', 'aged-state'].includes(cell.scenario) ? 'scheduler' : 'self';
+              if (cell.scenario === 'aged-state') states[cell.scenario] = 'aged-state';
               assert.equal(report.layout, cell.channel);
               if (['interrupted-snapshot-copy', 'project-trust-migration', 'project-trust-migration-0.182.1'].includes(cell.scenario)) states[cell.scenario] = 'configured';
               assert.equal(report.state, (cell.deadUpdater || cell.otherHomeAuth ? 'daemon' : states[cell.scenario]));
@@ -800,7 +806,7 @@ jobs:
               assert.equal(report.source, cell.sourceVersion);
               assert.equal(report.target, cell.finalTargetVersion ?? cell.targetVersion);
               if (!paired && !cell.pinnedTrustSource) {
-                assert.equal(cell.sourceVersion, plan.sourceVersion);
+                assert.equal(cell.sourceVersion, cell.scenario === 'aged-state' ? '0.192.0' : plan.sourceVersion);
                 assert.equal(cell.targetVersion, plan.targetVersion);
               }
               if (paired) {
@@ -916,6 +922,22 @@ jobs:
                   ? pairedEvidence?.firstRefusal === true && pairedEvidence?.hostedManagerRestored === true && ok('daemon-hosted consent ends owned seat')
                   : report.calls.some(call => Array.isArray(call.argv) && call.argv.includes('--stop-agents') && call.exit === 0),
                 'owned-stack-cleanup': (cell.scenario === 'agent-stop-consent' ? ok('owned daemon-hosted Manager stop succeeds') && report.cleanup === 'receipt-guarded native removal confirmed' : ok('owned local stack cleanup succeeds')) && (cell.scenario !== 'container-manager' || ok('foreign container cleanup succeeds')),
+                'aged-scheduler': ok('native scheduler performed the aged update') && report.agedState?.automaticUpdate?.attempt?.version === finalTarget
+                  && ['updated to ', 'repaired and updated to '].some(prefix => report.agedState.automaticUpdate.attempt.result === prefix + finalTarget),
+                'aged-history': ok('aged state has retained records and registered peers') && report.agedState?.history?.sequence >= 524000
+                  && report.agedState.history.messages >= 523900 && report.agedState.history.runs === 240 && report.agedState.history.running === 8
+                  && report.agedState.history.credentialRows === 480 && report.agedState.history.predecessorGoals === 55
+                  && report.agedState.parameters.runOperatorLifetimeSeconds === 60
+                  && report.agedState.history.hostedRegistration?.instance === report.agedState.before?.[0]?.instanceId
+                  && report.agedState.history.peerRegistrations?.length === 5 && report.agedState.measuredRttMs >= 215,
+                'aged-native-service': ok('aged CLI and desktop use verified systemd services')
+                  && [report.agedState.nativeBefore?.[0], report.agedState.desktopNative].every(row => row?.state === 'active' && row.pid > 0),
+                'aged-manager-stability': ok('aged hosted Managers answer continuously without a restart')
+                  && Number.isFinite(report.agedState?.stableSinceMs) && report.agedState.samples.at(-1)?.elapsedMs - report.agedState.stableSinceMs >= 180000,
+                'aged-connector-generation': ok('aged hosted Managers use their own connector generation')
+                  && report.agedState.desktopTarget?.version === finalTarget
+                  && (plan.phase === 'candidate' ? report.agedState.desktopTarget.source === plan.sourceSHA : /^[a-f0-9]{64}$/.test(report.agedState.desktopTarget.sha256)),
+                'aged-seat': ok('aged hosted Manager starts a seat'),
               };
               if (['agent-stop-consent', 'standalone-stop-consent', 'container-manager'].includes(cell.scenario)) assert(assertions['owned-stack-cleanup'], 'owned cleanup must succeed before grading');
               const refusal = cell.chain ? undefined : matchKnownRefusal(cell, report);

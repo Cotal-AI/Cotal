@@ -110,6 +110,23 @@ const requiredIDs = [
   "linux-npm-daemon-self", "darwin-npm-daemon-self", "win32-npm-daemon-self",
   "linux-installer-daemon-self", "darwin-installer-daemon-self",
 ];
+test("the aged Linux cell uses a pinned published source for either target phase", () => {
+  for (const phase of ["published", "candidate"]) {
+    const plan = dispatch({ phase, targetVersion: "0.195.0" });
+    const cells = boundedCells(plan);
+    const [aged] = cells.filter(cell => cell.scenario === "aged-state");
+    assert.equal(aged.id, "linux-npm-aged-state");
+    assert.equal(aged.sourceVersion, "0.192.0");
+    assert.equal(aged.targetVersion, "0.195.0");
+    assert.equal(aged.required, true);
+    for (const name of ["aged-scheduler", "aged-history", "aged-native-service", "aged-manager-stability", "aged-connector-generation", "aged-seat"]) {
+      assert(aged.requiredAssertions.includes(name));
+      const results = goodResults(cells);
+      delete results.find(cell => cell.id === aged.id).assertions[name];
+      assert.equal(verifyResults(cells, results).acceptance, false);
+    }
+  }
+});
 test("bounded enumeration is deterministic: 29 ordinary + 2 two-home + 3 fresh next + 3 stopped-daemon next + 2 disabled-daemon next + 1 stopped-desktop next + 6 follow-on + 3 pinned chains + 2 killed-updater recovery cells + 1 other-home auth cell + 1 candidate-source recovery cell", () => {
   const plan = dispatch();
   const cells = boundedCells(plan);

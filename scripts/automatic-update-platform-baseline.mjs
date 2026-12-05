@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createServer } from 'node:http';
@@ -408,8 +408,25 @@ function safeRoot(output) {
   return realpathSync(mkdtempSync(join(parent, 'cell-')));
 }
 
+function agedRoot(options) {
+  assert(hosted || options.output, 'local aged-state runs must name their evidence directory');
+  assert(process.env.TMPDIR, 'aged-state requires a private TMPDIR');
+  const tmp = realpathSync(process.env.TMPDIR);
+  const stat = lstatSync(tmp);
+  assert(stat.isDirectory() && stat.uid === process.getuid() && (stat.mode & 0o077) === 0, 'aged-state TMPDIR must be private and owned by the test user');
+  return realpathSync(mkdtempSync(join(tmp, 'aged-')));
+}
+
 export async function matrixCell(options) {
-  const { source = 'latest', state = 'fresh', method = 'self', layout = 'npm' } = options;
+  const { source = 'latest', state = 'fresh', method = state === 'aged-state' ? 'scheduler' : 'self', layout = 'npm' } = options;
+  const aged = state === 'aged-state';
+  if (aged) {
+    assert(process.platform === 'linux' && process.arch === 'x64' && layout === 'npm' && method === 'scheduler'
+      && (hosted || options['real-systemd'] === 'true') && process.getuid() > 0, 'aged-state needs a disposable Linux x64 systemd user account');
+    assert(/^\d+\.\d+\.\d+$/.test(options['expected-target'] ?? '') && compareVersions(options['expected-target'], '0.195.0') >= 0
+      && compareVersions(options['expected-target'], source) > 0, 'aged-state needs a released source and a newer explicit target at or after 0.195.0');
+    assert(!options.candidate || (options.direction ?? 'B') === 'B', 'aged-state starts from a released package');
+  }
   const nextHopMode = candidateNextOptions(options);
   const daemonHostedManager = daemonHostedManagerOptions(options);
   if (options['other-home-auth'] !== undefined) {
@@ -420,7 +437,7 @@ export async function matrixCell(options) {
   }
   const policy = options['expect-policy-refusal'];
   if (policy) assert(policyCoordinate(policy, { source, state, method, layout, platform: process.platform, candidate: options.candidate, stopAgents: options['stop-agents'] === 'true' }), 'policy expectation requires a reproduced published coordinate');
-  assert((sources.includes(source) || /^\d+\.\d+\.\d+$/.test(source)) && states.includes(state) && methods.includes(method) && ['npm', 'installer'].includes(layout), 'unknown matrix coordinate');
+  assert((sources.includes(source) || /^\d+\.\d+\.\d+$/.test(source)) && (aged || states.includes(state)) && methods.includes(method) && ['npm', 'installer'].includes(layout), 'unknown matrix coordinate');
   const publishedInstaller = options['published-installer'] ? verifyPublishedInstaller({ ...options, layout, method }) : undefined;
   if (options['expect-recovery-refusal'] === 'true') assert(publishedInstaller && state === 'recovery', 'expected refusal requires a published installer override and recovery state');
   if (options['first-install'] === 'true') assert(publishedInstaller && options['installer-setup'] === 'true' && state === 'fresh' && source === 'latest', 'first install requires latest fresh fixed-script setup');
@@ -446,7 +463,7 @@ export async function matrixCell(options) {
   const id = `${nextHopMode ? 'candidate-next-' : options.candidate ? `candidate-${options.direction ?? 'B'}-` : 'published-'}${process.platform}-${source}-${layout}-${state}-${method}${variant ? `-${variant}` : ''}${interruptedSnapshot ? '-interrupted-snapshot-copy' : ''}${projectTrustMigration ? '-project-trust-migration' : ''}`;
   const report = { tier: nextHopMode ? 'candidate-next (synthetic registry, real native processes)' : options.candidate ? `candidate-${options.direction ?? 'B'} (synthetic registry, real native processes)` : 'published', id, sourceRequested: source, platform: process.platform, layout, state, method, calls: [], assertions: [], startedAt: new Date().toISOString(), harnessSource: process.env.GITHUB_SHA ?? execFileSync('git', ['rev-parse', 'HEAD'], { cwd: resolve(import.meta.dirname, '..'), encoding: 'utf8' }).trim(), harnessSha256: digest(readFileSync(import.meta.filename)) };
   report.agentHost = state === 'agent' ? daemonHostedManager ? 'daemon' : 'standalone' : undefined;
-  const omit = exclusion({ layout, method, state });
+  const omit = aged ? undefined : exclusion({ layout, method, state });
   if (omit) {
     mkdirSync(output, { recursive: true, mode: 0o700 });
     Object.assign(report, { result: 'excluded', reason: omit });
@@ -455,7 +472,11 @@ export async function matrixCell(options) {
     return report;
   }
   assert(hosted || !['daemon', 'agent'].includes(state), 'REFUSED: native services and agent stacks require a disposable hosted runner');
-  const root = safeRoot(output);
+  const root = aged ? agedRoot(options) : safeRoot(output);
+  if (aged) {
+    assert(output !== root && !output.startsWith(`${root}/`), 'aged-state evidence must be outside the disposable installation');
+    mkdirSync(output, { recursive: true, mode: 0o700 });
+  }
   const home = hosted && (state === 'daemon' || daemonHostedManager) ? homedir() : join(root, 'home');
   const prefix = layout === 'installer' ? (launchdProof ? join(root, 'installer') : join(home, '.local/share/cotal')) : join(root, 'prefix');
   const project = join(root, 'project');
@@ -471,7 +492,13 @@ export async function matrixCell(options) {
   }
   if (daemonHostedManager || options['dead-updater'] === 'true' || options['other-home-auth'] === 'true') Object.assign(env, { COTAL_HOME: join(home, '.cotal'), XDG_CONFIG_HOME: join(home, '.config') });
   if (!hosted) env.COTAL_SKIP_CONNECTOR_SEED = '1';
-  report.environment = { hostedDisposable: hosted, privateHome: home.startsWith(root), seedSkipped: env.COTAL_SKIP_CONNECTOR_SEED === '1', registryOverridden: Boolean(options.candidate), nativeServiceRequested: state === 'daemon' || daemonHostedManager, managerHostMode: daemonHostedManager ? 'daemon-hosted' : state === 'agent' ? 'standalone' : 'none' };
+  if (aged) {
+    delete env.COTAL_SKIP_CONNECTOR_SEED;
+    env.XDG_RUNTIME_DIR = `/run/user/${process.getuid()}`;
+    env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${env.XDG_RUNTIME_DIR}/bus`;
+    env.XDG_CONFIG_HOME = join(home, '.config');
+  }
+  report.environment = { hostedDisposable: hosted, privateHome: home.startsWith(root), seedSkipped: env.COTAL_SKIP_CONNECTOR_SEED === '1', registryOverridden: Boolean(options.candidate), nativeServiceRequested: state === 'daemon' || daemonHostedManager || aged, managerHostMode: daemonHostedManager || aged ? 'daemon-hosted' : state === 'agent' ? 'standalone' : 'none' };
   for (const key of ['XDG_RUNTIME_DIR', 'XDG_CACHE_HOME', 'XDG_STATE_HOME']) if (env[key] && env[key].startsWith(root)) mkdirSync(env[key], { recursive: true, mode: 0o700 });
   const cotalHome = env.COTAL_HOME ?? (process.platform === 'win32' ? join(env.LOCALAPPDATA, 'Cotal') : join(home, '.cotal'));
   const config = env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, 'cotal') : process.platform === 'win32' ? join(env.APPDATA, 'Cotal') : join(home, '.config/cotal');
@@ -661,7 +688,7 @@ export async function matrixCell(options) {
       report.refusal = "Published 0.155.0 has no automatic-update settings (--auto is unknown), so this state cannot be constructed through its CLI.";
       return report;
     }
-    if (['configured', 'daemon', 'agent', 'concurrent', 'stale-extensions'].includes(state)) {
+    if (['configured', 'daemon', 'agent', 'concurrent', 'stale-extensions', 'aged-state'].includes(state)) {
       ok(await cotal('seed published connectors', ['ext', 'seed']), 'connector setup');
       ok(await cotal('install published runtime', ['ext', 'add', `@cotal-ai/tmux@${report.source}`]), 'runtime setup');
     }
@@ -674,7 +701,10 @@ export async function matrixCell(options) {
       report.staleVersion = old;
     }
     bootstrapEnvironment = undefined;
-    if (options.prepare !== undefined) {
+    if (aged) {
+      const { prepareAgedUpgrade } = await import('./aged-upgrade-fixture.mjs');
+      compositionCleanup = await prepareAgedUpgrade({ env, project, pkg, root, config, cotalHome, cli, call, cotal, check, report, output, options, adoptCleanup: cleanup => { compositionCleanup = cleanup; } });
+    } else if (options.prepare !== undefined) {
       assert.equal(typeof options.prepare, 'function', 'composition prepare must be an in-process callback, never a CLI string');
       compositionCleanup = await options.prepare({ env, project, pkg, root, config, cotalHome, prefix, call, cotal, daemon, check, report, output, cli, options });
       assert(compositionCleanup === undefined || typeof compositionCleanup === 'function', 'composition prepare returns an optional owned cleanup callback');
@@ -973,6 +1003,7 @@ export async function matrixCell(options) {
     if (compositionCleanup?.beforeUpdate) await compositionCleanup.beforeUpdate();
     let update;
     if (options['first-install'] === 'true') update = sourceInstall;
+    else if (aged) update = await compositionCleanup.automaticUpdate();
     else if (method === 'self') {
       update = await cotal('upgrade under test', ['update', '--self', ...(options['stop-agents'] === 'true' ? ['--stop-agents'] : [])]);
       if (nextHopMode === 'source-0.164.10') {
@@ -1237,6 +1268,11 @@ export async function matrixCell(options) {
       check('daemon scheduler performed a replacement or reported up to date', report.source === report.target || update.stdout.length > 0, update.stdout);
       }
     }
+    if (aged) {
+      report.update = update;
+      check('native scheduler performed the aged update', update.exit === 0, report.agedState.automaticUpdate);
+      await compositionCleanup.afterUpdate(update);
+    }
     const extensionsAfter = await observeExtensions('extension root after update');
     report.sourceInventoryAfterAction = sourceInventory(extensionsAfter.root);
     if (process.platform !== 'win32' && layout !== 'checkout') {
@@ -1291,7 +1327,7 @@ export async function matrixCell(options) {
       report.refusal = report.assertions.filter(row => !row.passed).map(row => row.name).join('\n') || report.targetUpgradeAcceptance;
       return report;
     }
-    if (compositionCleanup?.afterUpdate) await compositionCleanup.afterUpdate(update);
+    if (!aged && compositionCleanup?.afterUpdate) await compositionCleanup.afterUpdate(update);
     const expectedVersion = launchdProof === 'off-before-tick' ? report.source : report.target;
     report.expectedVersion = expectedVersion;
     report.update = update;
@@ -1344,7 +1380,7 @@ export async function matrixCell(options) {
     const version = await cotal('selected CLI version assertion', ['--version']);
     check('selected CLI reports target', version.exit === 0 && cliReportsVersion(version.stdout, expectedVersion), version);
     check('recorded extension package versions match target', versions.installed, installedExtensions);
-    const status = await cotal('status assertion', ['status']);
+    const status = await cotal('status assertion', aged ? ['daemon', 'status', '--json'] : ['status']);
     check('cotal status exits zero', status.exit === 0, status);
     const recovery = existsSync(join(cotalHome, 'update-recovery.json')) ? json(join(cotalHome, 'update-recovery.json')) : null;
     check('no paused recovery record', recovery === null, recovery);
@@ -1606,6 +1642,7 @@ export async function matrixCell(options) {
     writeFileSync(join(output, `${id}.sha256`), `${digest(readFileSync(join(output, `${id}.json`)))}  ${id}.json\n${digest(readFileSync(join(output, `${id}.log`)))}  ${id}.log\n`);
     console.log(JSON.stringify({ tier: report.tier, cell: id, target: report.target, result: report.result, expectedRefusal: report.expectedRefusal, refusal: report.refusal, managerHostMode: report.environment.managerHostMode, cleanupSafety: report.cleanupSafety, evidence: join(output, `${id}.json`) }));
     if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, `| Cell | Target | Result | Exact refusal |\n|---|---|---|---|\n| ${id} | ${report.target ?? 'unresolved'} | ${report.result} | ${(report.refusal ?? '').replaceAll('|', '\\|').replaceAll('\n', '<br>')} |\n`, { flag: 'a' });
+    if (aged && report.cleanupSafety.passed) rmSync(root, { recursive: true });
   }
   return report;
 }
