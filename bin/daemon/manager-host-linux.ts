@@ -38,7 +38,7 @@ async function workerLaunchReason(error: { stdout?: string; stderr?: string; cod
   // Native replies can echo paths, environment assignments or command arguments. Only copy known diagnostics.
   for (const output of [error.stderr, error.stdout]) {
     for (const line of output?.split("\n") ?? []) {
-      if (/^Failed to start transient service unit: Operation refused, unit cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service may be requested by dependency only \(it is configured to refuse manual start\/stop\)\.$/.test(line))
+      if (/^Failed to start transient service unit: Operation refused, unit cotal-(?:daemon-worker|manager)-[a-f0-9-]+\.service may be requested by dependency only \(it is configured to refuse manual start\/stop\)\.$/.test(line))
         return "systemd refused manual start of the worker unit (it may be requested by dependency only)";
       const unitError = /^Failed to start transient service unit: Unit [A-Za-z0-9_.@-]+\.service (already exists|not found|is masked)\.$/.exec(line);
       if (unitError) return `systemd could not start the worker: a unit ${unitError[1]}`;
@@ -59,10 +59,15 @@ async function workerLaunchReason(error: { stdout?: string; stderr?: string; cod
   return "systemd-run did not complete and supplied no usable diagnostic";
 }
 
-async function native(command: string, args: string[], env = daemonUserServiceEnv(), timeout = 8000, message: string | { workerUnit: string } = unavailable): Promise<string> {
+async function native(command: string, args: string[], env = daemonUserServiceEnv(), timeout = 8000, message: string | { unit: string; worker: boolean } = unavailable): Promise<string> {
   try { return (await exec(command, ["--user", "--no-ask-password", ...args], { env, timeout, maxBuffer: 16_384, windowsHide: true })).stdout.trim(); }
   catch (error) {
-    if (typeof message !== "string") throw new WorkerLaunchFailure(await workerLaunchReason(error as Parameters<typeof workerLaunchReason>[0], message.workerUnit, env));
+    if (typeof message !== "string") {
+      const reason = await workerLaunchReason(error as Parameters<typeof workerLaunchReason>[0], message.unit, env);
+      if (message.worker) throw new WorkerLaunchFailure(reason);
+      if (reason === "systemd-run was not found" || /^Failed to connect to /.test(reason)) throw new Error(unavailable);
+      throw new Error(`Could not launch the hosted Manager with the systemd user manager: ${reason.replaceAll("worker", "Manager")}`);
+    }
     const { stdout, stderr } = error as { stdout?: string; stderr?: string };
     const text = stdout?.trim();
     if (command === "systemctl" && args[0] === "show" && text && /^LoadState=not-found$/m.test(text) && /^ActiveState=inactive$/m.test(text)) return text;
@@ -121,7 +126,7 @@ async function launchUserUnit(folder: string, unit: string, { node, args, root, 
     try { await native("systemd-run", ["--quiet", "--collect", "--service-type=exec", `--unit=${unit}`, `--working-directory=${root}`,
       ...[...properties, ...environment].map(property => `--property=${property}`),
       "--", ...[node, ...args].map(value => value.replaceAll("$", "$$$$"))], message === workerLaunch ? { ...childEnv, SYSTEMD_COLORS: "0", SYSTEMD_URLIFY: "0" } : childEnv,
-    8000, message === workerLaunch ? { workerUnit: unit } : message); }
+    8000, { unit, worker: message === workerLaunch }); }
     catch (error) { await retireInactiveEnvironment(folder, unit).catch(() => {}); throw error; }
   } finally { lock.release(); }
 }

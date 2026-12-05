@@ -73,9 +73,10 @@ try {
   const where = { unit: managerUnit, file: join(root, "manager-unit.json"), identity: join(root, "manager.pid"), socket: join(root, "manager.sock") };
   const ticket = { v: 1 as const, nonce: randomBytes(32).toString("hex"), version: "test" };
   const id = { pid: 1, birth: "unused", launch: "unused" };
+  const managerLaunch = { node: process.execPath, args: [child], root, env: { ...process.env, ...variables } };
   try {
     rmSync(seenFile);
-    await linuxManagerHost.launch(where, { node: process.execPath, args: [child], root, env: { ...process.env, ...variables } }, ticket);
+    await linuxManagerHost.launch(where, managerLaunch, ticket);
     assert.deepEqual(await readChild(), variables);
     assertPrivateLaunch(managerUnit, managerFolder);
     await linuxManagerHost.stop(where, id, "unused", ticket);
@@ -84,6 +85,20 @@ try {
     await linuxManagerHost.reap(where, ticket);
     assert.ok(!existsSync(join(managerFolder, `${managerUnit}.env`)));
     console.log("PASS Manager environment, private argv, stop and reap cleanup");
+    for (const [diagnostic, expected] of [
+      ["Failed to start transient service unit: Invalid environment block", /Invalid environment block/],
+      ["Failed to connect to bus: No medium found", /Linux hosted Managers require systemd-run and a running systemd user manager/],
+    ] as const) {
+      writeFileSync(join(tools, "systemd-run"), `#!/bin/sh\nprintf '%s\\n' '${diagnostic}' >&2\nexit 1\n`, { mode: 0o700 });
+      await assert.rejects(linuxManagerHost.launch(where, managerLaunch, ticket), expected);
+      assert.ok(!existsSync(join(managerFolder, `${managerUnit}.env`)));
+    }
+    symlinkSync("/usr/bin/systemctl", join(tools, "systemctl"));
+    process.env.PATH = tools;
+    rmSync(join(tools, "systemd-run"));
+    await assert.rejects(linuxManagerHost.launch(where, { ...managerLaunch, env: { ...managerLaunch.env, PATH: tools } }, ticket), /Linux hosted Managers require systemd-run and a running systemd user manager/);
+    process.env.PATH = `${tools}:${originalPath}`;
+    console.log("PASS Manager native refusal, unavailable manager and missing runner diagnostics");
   } finally { try { systemctl("stop", managerUnit); } catch {} }
 } finally {
   process.env.PATH = originalPath;
