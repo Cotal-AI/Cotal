@@ -779,7 +779,7 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
     space: inputs.space,
     project: inputs.project,
     spaceState,
-    harness: { name: candidate.value, missing: candidate.missing, unavailable: candidate.unavailable && (candidate.connector.requires ?? []).every((bin) => !!resolveOnPath(bin)), failed },
+    harness: { name: candidate.value, missing: candidate.missing, unavailable: candidate.unavailable && (candidate.connector.requires ?? []).every(setupHarnessFound), failed },
     actions: actions.ran,
     runtimes: runtimes.rows,
     written,
@@ -1146,11 +1146,13 @@ export interface SetupConnectorCandidate {
   launchRestriction?: string;
 }
 
+const setupHarnessFound = (bin: string): boolean => !!resolveOnPath(bin === "codex" ? preferredWindowsCodex() ?? bin : bin);
+
 /** Every connector becomes a choice. Its provider owns setup readiness; the connector's launch
  * requirements apply when no provider overrides them. Names never gate membership. */
 export async function setupConnectorCandidates(
   connectors: readonly Connector[],
-  pathProbe: (bin: string) => boolean = (bin) => !!resolveOnPath(bin === "codex" ? preferredWindowsCodex() ?? bin : bin),
+  pathProbe: (bin: string) => boolean = setupHarnessFound,
   providerFor: (connector: Connector) => Promise<ConnectorSetupProvider | null> = connectorSetupProvider,
 ): Promise<SetupConnectorCandidate[]> {
   return Promise.all([...connectors]
