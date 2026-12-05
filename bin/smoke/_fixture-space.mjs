@@ -10,7 +10,7 @@ import { CotalEndpoint, composeSpaceAuth, createBrokerAuth, createSpaceAccountAu
 import { deriveOwnerForIdpSubject, ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, grantActor, loadOwnerSecret, saveIdpSession, saveServiceKeys, startAuthService } from '@cotal-ai/auth';
 import { homeCotalDir, recordMesh, userAuthStateDir, deliveryCredsKey, membershipRwCredsKey, membershipObserverCredsKey, connectionEvictorCredsKey } from '@cotal-ai/workspace';
 import { startDeliveryService } from '@cotal-ai/delivery';
-import { freePort, killAndAwaitExit, teardownOnSignal, SMOKE_BROKER_TOKEN } from '@cotal-ai/smoke-kit';
+import { freePort, killAndAwaitExit, smokeTelemetryEnv, teardownOnSignal, SMOKE_BROKER_TOKEN } from '@cotal-ai/smoke-kit';
 
 const readText = path => readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
 
@@ -23,7 +23,8 @@ class MemoryStore {
   async delete(key) { this.values.delete(key); }
 }
 /** The caller selects the machine home before entering; this helper never redirects its registry. */
-export async function createFixtureSpace({ root, machineHome, runtime, node, env, seatBearerSeconds }) {
+export async function createFixtureSpace({ root, machineHome, runtime, node, env: callerEnv, seatBearerSeconds }) {
+  const env = smokeTelemetryEnv(callerEnv);
   assert.equal(homeCotalDir(), machineHome, 'fixture registry must use the caller-selected machine home');
   const space = 'desktop-upgrade-fixture';
   const participant = join(root, 'participant');
