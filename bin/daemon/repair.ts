@@ -327,7 +327,7 @@ const staleCleanup = (manager: HostedManager): boolean => manager.startupFailure
 /** One step per space with an old registration of this computer's agent host left in it. */
 function staleCleanupSteps(status: DaemonStatus | undefined, onlyHosted: boolean): RepairStep[] {
   const pendingRemovals = new Set((status?.account?.spaces ?? [])
-    .filter(row => row.desired === false && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")
+    .filter(row => row.observed === "removed on this computer" || (row.desired === false && row.lastRefusal === "disconnect refused; inspect daemon status before retrying"))
     .map(row => row.space));
   const automatic = new Map((status?.account?.spaces ?? []).filter(row => !row.desired).map(row => [row.space, row.removal?.state]));
   const eligible = (manager: HostedManager) => {

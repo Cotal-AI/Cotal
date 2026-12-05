@@ -959,7 +959,7 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
   detail.append(dot, `${status}${reason ? `: ${reason}` : ""}`);
   const restore = accountRow?.observed === "removed on this computer";
   const recovery = accountRow?.custodyRecovery;
-  const fix = accountRow && (accountRow.lastRefusal || accountRow.hostingNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined;
+  const fix = accountRow && (accountRow.lastRefusal || accountRow.removalNeedsRepair || accountRow.hostingNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined;
   const label = fix?.label ?? (restore ? "Add" : "Remove");
   const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
   button.addEventListener("click", () => {
@@ -989,7 +989,7 @@ function listedConnections(): { using: [string, string][]; removed: [string, str
     const state = incompleteRemovalRows.has(space) ? "local-state-error" : connections.get(space)!;
     const row = computerRows.get(space);
     // A failed removal still has its fix, so it stays in the main list until that is gone.
-    const quietRemoval = row?.observed === "removed on this computer" && !row.lastRefusal && !row.custodyRecovery;
+    const quietRemoval = row?.observed === "removed on this computer" && !row.lastRefusal && !row.removalNeedsRepair && !row.custodyRecovery;
     (quietRemoval ? removed : using).push([space, state]);
   }
   return { using, removed };
@@ -1382,10 +1382,15 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   computerAccount = frameAccount;
   if (computerAccount?.hostSupport === "supported" || isSignedOutComputerAccount(computerAccount)) {
     computerRows.clear(); connections.clear();
-    const stale = new Set((Array.isArray(status.managers) ? status.managers : []).filter(manager => manager.hostingIntent === false && manager.lastRefusal === "Manager cleanup identity differs from its recorded instance").map(manager => manager.space));
-    const spaces = computerAccount.spaces.map(row => row.desired === false && row.lastRefusal === "disconnect refused; inspect daemon status before retrying" && stale.has(row.space)
-      ? { ...row, removalNeedsRepair: true as const } : row.desired && Array.isArray(status.managers) && status.managers.some(manager => manager.space === row.space && manager.startupFailure === "manager-cleanup-repair-required")
-        ? { ...row, hostingNeedsRepair: true as const } : row);
+    const managers = Array.isArray(status.managers) ? status.managers : [];
+    const stale = new Map(managers.filter(manager => manager.startupFailure === "manager-cleanup-repair-required" || manager.lastRefusal === "Manager cleanup identity differs from its recorded instance").map(manager => [manager.space, manager]));
+    const spaces = computerAccount.spaces.map(row => {
+      const manager = stale.get(row.space);
+      if (manager?.hostingIntent === false && (row.observed === "removed on this computer" || (!row.desired && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")))
+        return { ...row, removalNeedsRepair: true as const };
+      if (row.desired && manager?.startupFailure === "manager-cleanup-repair-required") return { ...row, hostingNeedsRepair: true as const };
+      return row;
+    });
     for (const row of computerSpaces({ spaces })) {
       computerRows.set(row.space, row);
       connections.set(row.space, !row.lastRefusal && row.observed === "connected" && observedReadySpaces.includes(row.space) ? "launch-ready" : row.observed);

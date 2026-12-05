@@ -3693,12 +3693,22 @@ process.stdin.once('data', () => {
                 assert.equal(frame.ok, true, stdout);
                 return frame.result;
               };
+              if (process.argv.includes("--manager-identity-remove")) {
+                const removal = await bridge({ op: "service-disconnect", space: ON });
+                assert.equal(removal.state, "unavailable");
+                assert.equal((await observed()).account.spaces.find((row: any) => row.space === ON).desired, true);
+              }
               const plan = await bridge({ op: "repair-plan", space: ON });
               assert.equal(plan.steps.length, 1);
               assert.equal(plan.steps[0].step, "stale-registration");
               deregisterMode = undefined;
               const applied = await bridge({ op: "repair-apply", space: ON, digest: plan.digest, consent: ["remove-old-registration"] });
               assert.equal(applied.repaired, true, JSON.stringify(applied));
+              if (process.argv.includes("--manager-identity-remove")) {
+                const after = await observed();
+                check("One Repair finishes local removal without reminting or starting", managerRow(after)?.hostingIntent !== true && !existsSync(identityPath) && !existsSync(cleanupPath));
+                return;
+              }
             }
             const repaired = await waitAccount(s => managerRow(s)?.state === "answering", "Wanted space answers after guarded identity recovery");
             const replacement = JSON.parse(readFileSync(identityPath, "utf8")).instanceId;

@@ -1680,6 +1680,26 @@ test("automatic removal shows progress and offers Repair only after failure", as
   } finally { a.dom.window.close(); }
 });
 
+test("a wanted space offers one scoped Repair for a blocked host or a refused local removal", async () => {
+  for (const removed of [false, true]) {
+    const account = { mode: "account", hostSupport: "supported", spaces: [
+      { space: "team", desired: true, observed: removed ? "removed on this computer" : "not-requested", lastRefusal: "Manager is not answering" },
+    ] };
+    const a = await app({ installed: true, account, repairPlan: { digest: DIGEST, steps: [] } }, [
+      { space: "team", state: "refused", hostingIntent: !removed, startupFailure: "manager-cleanup-repair-required" },
+    ]);
+    try {
+      const row = a.doc.querySelector('#connected-spaces [data-space="team"]');
+      assert.ok(row);
+      assert.match(row.textContent ?? "", removed ? /Removing this space from this computer didn't finish/ : /This space's agent host can't start until Repair removes an old registration\./);
+      const buttons = row.querySelectorAll("button");
+      assert.deepEqual([...buttons].map(button => button.textContent), ["Repair"]);
+      buttons[0]!.click(); await settle();
+      assert.equal(a.calls.filter(call => call.op === "repair-plan").at(-1)?.space, "team");
+    } finally { a.dom.window.close(); }
+  }
+});
+
 const runningService = { availability: "running", version: "0.192.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
 const reviewer = { id: "agent:team:reviewer-1", label: "reviewer in My team", kind: "agent" };
 
