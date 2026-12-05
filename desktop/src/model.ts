@@ -8,10 +8,10 @@ export function isCotalCloudIdp(provider: string | undefined): boolean {
   return provider === COTAL_CLOUD_IDP || provider === "https://cloud.cotal.ai/api/auth";
 }
 export interface SetupProgress { step: "install" | "sign-in" | "discover" | "manager" | "applications" | "register" | "connect"; outcome: string; detail: string; applications?: readonly string[] }
-export interface Frame { v: 1; event: "result" | "login-prompt" | "setup-progress" | "repair-progress" | "status"; watchMode?: string; progress?: SetupProgress; line?: string; ok?: boolean; result?: Record<string, unknown>; prompt?: Record<string, unknown>; error?: { code: string; message?: string; remedy?: string; agents?: readonly { space: string; name: string; application: string }[]; native?: { code: string; detail?: Record<string, unknown> }; detail?: Record<string, unknown> }; code?: string; message?: string }
+export interface Frame { v: 1; event: "result" | "login-prompt" | "setup-progress" | "repair-progress" | "status"; watchMode?: string; progress?: SetupProgress; line?: string; ok?: boolean; result?: Record<string, unknown>; prompt?: Record<string, unknown>; error?: { code: string; message?: string; remedy?: string; changed?: readonly { kind: string; idp: string; cleared?: boolean; revoked?: boolean }[]; agents?: readonly { space: string; name: string; application: string }[]; native?: { code: string; detail?: Record<string, unknown> }; detail?: Record<string, unknown> }; code?: string; message?: string }
 
 export class DaemonRefusal extends Error {
-  constructor(readonly code: string, message: string, readonly native?: string, readonly remedy?: string, readonly detail?: Record<string, unknown>, readonly result?: Record<string, unknown>, readonly agents?: readonly { space: string; name: string; application: string }[]) { super(message); }
+  constructor(readonly code: string, message: string, readonly native?: string, readonly remedy?: string, readonly detail?: Record<string, unknown>, readonly result?: Record<string, unknown>, readonly agents?: readonly { space: string; name: string; application: string }[], readonly changed?: NonNullable<Frame["error"]>["changed"]) { super(message); }
 }
 
 export function launchReady(manager: unknown): boolean {
@@ -261,6 +261,7 @@ export function logoutConfirmationCopy(agents: readonly string[]): string {
 export type LogoutRecoveryAction =
   | { readonly kind: "retry"; readonly label: "Try again" }
   | { readonly kind: "sign-out"; readonly label: "Sign out" }
+  | { readonly kind: "repair"; readonly label: "Repair" }
   | { readonly kind: "fix-permissions"; readonly label: "Fix and sign out" }
   | { readonly kind: "local-only"; readonly label: "Sign out on this computer only"; readonly file: "account-spaces" | "meshes" | "daemon" | "session" }
   | { readonly kind: "none" };
@@ -572,7 +573,7 @@ export function requireResult(frame: Frame, power = false): Record<string, unkno
     const native = frame.error?.native;
     const socketInUse = native?.code === "SOCKET_IN_USE" || native?.code === "NOT_ANSWERING" && native.detail?.startupReason === "SOCKET_IN_USE";
     const shown = socketInUse ? SERVICE_START_SOCKET_IN_USE : forTerminal(message) ? power ? "" : "The background service refused this request. Repair shows what it found." : message;
-    throw new DaemonRefusal(frame.error?.code ?? "OPERATION_FAILED", [shown, remedy ? `Next: ${remedy}` : ""].filter(Boolean).join("\n"), frame.error?.native?.code, remedy, frame.error?.native?.detail ?? frame.error?.detail, frame.result, frame.error?.agents);
+    throw new DaemonRefusal(frame.error?.code ?? "OPERATION_FAILED", [shown, remedy ? `Next: ${remedy}` : ""].filter(Boolean).join("\n"), frame.error?.native?.code, remedy, frame.error?.native?.detail ?? frame.error?.detail, frame.result, frame.error?.agents, frame.error?.changed);
   }
   if (!frame.result || typeof frame.result !== "object" || Array.isArray(frame.result)) throw new Error("The daemon returned an unsupported result.");
   return frame.result;

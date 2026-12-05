@@ -33,6 +33,7 @@ import {
   type MeshEntry,
 } from "@cotal-ai/workspace";
 import { saveSignedOutIdp, type createAccountComputer } from "./account.js";
+import { recordLogoutCleanup } from "./logout-cleanup.js";
 import { createAccountReconciler, DamagedAccountSpaceState, holdOfflineAccountWithdrawal, readSavedSpaces } from "./account-reconcile.js";
 import { openVerified } from "./client.js";
 import { EndpointRefusal, ensureStateDir, type DaemonPaths } from "./endpoint.js";
@@ -1082,6 +1083,7 @@ async function finalizeDaemonIdpSignOut(opts: {
   normalized: string;
   local: boolean;
   owner: string | undefined;
+  sub?: string;
   disconnectedSpaces: readonly string[];
   stoppedAgents: readonly LogoutRunningAgent[];
   skippedManagerServices: readonly string[];
@@ -1126,6 +1128,10 @@ async function finalizeDaemonIdpSignOut(opts: {
         else if (change.kind === "idp-session" && "revoked" in change && change.revoked === true) changed.push({ kind: "idp-session", idp: normalized, revoked: true });
       }
       if (changed.some(change => change.kind === "local-login")) {
+        if (opts.sub) {
+          try { recordLogoutCleanup(home, { idp: normalized, sub: opts.sub }); }
+          catch { /* The sign-in is already cleared even if the repair record cannot be written. */ }
+        }
         if (owner) reconciler.logoutOwner(owner);
         account.signedIn(normalized);
       }
@@ -1223,7 +1229,7 @@ export async function runDaemonLogout(opts: {
       if (disconnectError) return { ok: false, error: disconnectError };
     }
     const owner = session?.sub ? ownerKeyFor(normalized, session.sub) : undefined;
-    return await finalizeDaemonIdpSignOut({ home, normalized, local, owner, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers });
+    return await finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers });
   } finally {
     releaseAccountLogout();
   }

@@ -9,7 +9,7 @@ import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
 import { forTerminal, setupDetailLine, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, localOnlyLogoutNotice, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, spaceConnectionRefused, closedApproval, approvalFailure, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
-import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
+import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
 import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
 import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, restartServiceFromSpace, servicePowerShown, type ServiceLine } from "./service-manage";
@@ -557,6 +557,13 @@ function confirmLocalOnlyLogout(provider: string, file: "account-spaces" | "mesh
   text("account-confirm", "Sign out on this computer only");
   renderSettings(); el("account-cancel").focus();
 }
+function recordSignedOut(target: AccountAction, spaces: readonly unknown[]): void {
+  signedOutProviders.add(canonicalProvider(target.provider));
+  if (sameProvider(signedInProvider, target.provider)) signedInProvider = undefined;
+  for (const space of spaces) if (typeof space === "string") {
+    connections.delete(space); instances.delete(space); applicationRefusals.delete(space);
+  }
+}
 async function runAccountAction(): Promise<void> {
   const target = pendingAccountAction;
   if (!target || busy || loginActive) return;
@@ -581,14 +588,17 @@ async function runAccountAction(): Promise<void> {
         else {
           if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new Error("Sign-out was not confirmed. Refresh and check before retrying.");
           if (target.localOnly) notice(localOnlyLogoutNotice(result));
-          signedOutProviders.add(canonicalProvider(target.provider));
-          if (sameProvider(signedInProvider, target.provider)) signedInProvider = undefined;
           const signedOutSpaces = target.localOnly && Array.isArray(result.disconnectedSpaces) ? result.disconnectedSpaces : target.spaces;
-          for (const space of signedOutSpaces) { if (typeof space === "string") { connections.delete(space); instances.delete(space); applicationRefusals.delete(space); } }
+          recordSignedOut(target, signedOutSpaces);
           signedOutSuccess = true;
         }
       } catch (error) {
-        const out = logoutFailureOutcome(error, s => shownSpaceLabel(accountSpaces.get(s)?.label, s), a => `${shownAgentName(a.name)} (${applicationName(a.application)})`, appPlatform);
+        const partial = error instanceof DaemonRefusal && error.code === "OPERATION_PARTIAL" && Array.isArray(error.changed)
+          && error.changed.some(change => change?.kind === "local-login" && change.cleared === true && sameProvider(change.idp, target.provider));
+        if (partial) recordSignedOut(target, target.spaces);
+        const out = partial
+          ? { summary: "You're signed out on this computer. Repair finishes cleaning up after your spaces.", detail: "", action: { kind: "repair", label: "Repair" } as const }
+          : logoutFailureOutcome(error, s => shownSpaceLabel(accountSpaces.get(s)?.label, s), a => `${shownAgentName(a.name)} (${applicationName(a.application)})`, appPlatform);
         outcomes.push(out.summary);
         logoutDetail = out.detail;
         if ((target.fixPermissions && out.action.kind === "fix-permissions") || (target.localOnly && out.action.kind === "local-only")) {
@@ -1217,9 +1227,9 @@ function closeRepair(): void {
 }
 /** A button that sends the person where only they can act: sign in, update, the installer, a move to
  *  Applications, or a fresh status read. */
-function repairFollowUp(next: RepairRowAction | "refresh"): void {
+function repairFollowUp(next: RepairRowAction | "refresh", provider?: string): void {
   closeRepair();
-  if (next === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
+  if (next === "sign-in") { beginSignIn(undefined, provider); el<HTMLFormElement>("login-form").requestSubmit(); }
   else if (next === "update") { openSettings(); void manualUpdateCheck(); }
   else if (next === "reinstall") void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal);
   else if (next === "move") void invoke("move_to_applications").then(() => { lastMoveFailure = undefined; }, error => setupMoveFailed(error));
@@ -1255,7 +1265,7 @@ async function applyRepair(plan: RepairPlanView): Promise<void> {
     if (repairFailureDetail) showRefusalDetail(repairFailureDetail);
     // One line in the heading's place says what was fixed; no subtitle or boxed sentence repeats it.
     notice("");
-    renderRepairResult(el("repair-panel"), resultScreen(result), next => { if (busy) return; if (next === "finish-removal") void action(() => openRepair(failed?.space)); else if (next === "repair") void action(repairAgain); else repairFollowUp(next); });
+    renderRepairResult(el("repair-panel"), resultScreen(result), (next, provider) => { if (busy) return; if (next === "finish-removal") void action(() => openRepair(failed?.space)); else if (next === "repair") void action(repairAgain); else repairFollowUp(next, provider); });
     repairWaitStarted = undefined;
     renderWaitTime();
     el("repair-progress").hidden = true; el("repair-steps").hidden = false; el("repair-apply").hidden = false;
@@ -1275,7 +1285,8 @@ el("repair-apply").addEventListener("click", () => {
   if (!plan || busy) return;
   if (repairDone) { goHome(); return; }
   if (repairFailedDigest === plan.digest || !plan.steps.some(step => step.outcome === "fix")) {
-    repairFollowUp(signInNeeded(plan) ? "sign-in" : updateNeeded(plan) ? "update" : reinstallNeeded(plan) ? "reinstall" : moveNeeded(plan) ? "move" : "refresh");
+    const signIn = signInStep(plan);
+    repairFollowUp(signIn ? "sign-in" : updateNeeded(plan) ? "update" : reinstallNeeded(plan) ? "reinstall" : moveNeeded(plan) ? "move" : "refresh", signIn?.space);
     return;
   }
   void action(() => applyRepair(plan));
@@ -1805,10 +1816,10 @@ async function startService(): Promise<void> {
   finally { progress = progressNames.map(() => "waiting"); renderProgress(); }
 }
 el("open-approval").addEventListener("click", () => void openApprovalPage(true));
-function beginSignIn(space = selectedSpace()): void {
+function beginSignIn(space = selectedSpace(), targetProvider?: string): void {
   if (busy) return;
   editing = true;
-  const provider = providers.get(space) ?? (!customHost && !linked ? computerAccount?.idpUrl ?? COTAL_CLOUD_IDP : undefined);
+  const provider = targetProvider ?? providers.get(space) ?? (!customHost && !linked ? computerAccount?.idpUrl ?? COTAL_CLOUD_IDP : undefined);
   if (provider) el<HTMLInputElement>("provider").value = provider;
   customHost = !isCotalCloudIdp(el<HTMLInputElement>("provider").value);
   notice(""); clearDetails(); progress = progressNames.map(() => "waiting"); showStage("sign-in", true);
@@ -2195,6 +2206,7 @@ el("account-outcome-retry").addEventListener("click", () => {
   const provider = accountOutcomeRetryProvider;
   const act = accountOutcomeAction;
   if (!provider || act.kind === "none" || busy || loginActive) return;
+  if (act.kind === "repair") { el("settings-repair").click(); return; }
   if (act.kind === "local-only") {
     confirmLocalOnlyLogout(provider, act.file);
     return;
