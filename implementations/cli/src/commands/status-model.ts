@@ -116,7 +116,7 @@ export interface StatusResult {
     skills: { state: "current" | "not-installed" | "behind" | "unreadable"; total: number; behind: number; retired: number; error: string | null };
     web: { installed: boolean | null; installedError: string | null; url: string | null; urlError: string | null };
   };
-  extensions: { root: string; items: { package: string; label: string; version: string }[] | null };
+  extensions: { root: string; items: { package: string; label: string; version: string; note?: string }[] | null };
   folder: {
     root: string;
     auth: { state: "space" | "spaces" | "none" | "unreadable"; spaces: string[]; userAuth: boolean; error: string | null };
