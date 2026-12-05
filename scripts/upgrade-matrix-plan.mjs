@@ -170,6 +170,10 @@ export function boundedCells(plan) {
   add("win32", "npm", "windows-rollback-0.182.1", null, {
     sourceVersion: "0.182.1", sourceKind: "npm-exact-source", windowsRollback: true, mayReportSkip: true, requiredAssertions: ["windows-rollback"],
   });
+  // The same rollback with a refusal the cell makes itself, so it does not depend on the runner image's drive root.
+  add("win32", "npm", "windows-rollback-acl-0.182.1", null, {
+    sourceVersion: "0.182.1", sourceKind: "npm-exact-source", windowsRollback: true, windowsRollbackAcl: true, requiredAssertions: ["windows-rollback"],
+  });
   for (const platform of platforms) add(platform, "npm", "daemon-self");
   for (const platform of ["linux", "darwin"]) add(platform, "installer", "daemon-self");
   {

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { foreignRootApplicability, nativeFilesIn, packageVersionIn, prefixLeftovers, readMappedNatives, recoveryRecord, rollbackAssertions, skipReason, startMappingSampler, tempPackageFolders } from './windows-rollback-cell.mjs';
+import { forceUnsafeRetentionFolder, foreignRootApplicability, nativeFilesIn, packageVersionIn, prefixLeftovers, readMappedNatives, recoveryRecord, rollbackAssertions, skipReason, startMappingSampler, tempPackageFolders } from './windows-rollback-cell.mjs';
 
 const owner = { drive: 'D:\\', owner: 'S-1-5-20', applicable: true };
 const good = () => ({
@@ -141,4 +141,40 @@ test('the sampler splits what it saw into the restore window taken from the reco
     await new Promise(done => setTimeout(done, 30));
     assert.deepEqual((await quiet.stop()).restoreWindow, { from: undefined, to: undefined, mapped: [] });
   } finally { rmSync(prefix, { recursive: true, force: true }); }
+});
+
+const forced = { folder: 'installs', acl: ['<folder> BUILTIN\\Users:(DC)', 'NT AUTHORITY\\SYSTEM:(OI)(CI)(F)'] };
+const aclRun = () => ({ ...good(), owner: undefined, forced,
+  update: { exit: 1, stdout: '\u2717 cotal-ai@0.197.2 installed globally, but its reconcile failed: process exited 1', stderr: '\u2717 connector retention path is not private: C:\\cfg\\Cotal\\installs lets another account delete its contents\nUpdate failed; cotal-ai@0.182.1 was restored and reconciled.' } });
+
+test('the ACL mode grades the folder it made, the product refusal on it, and that the package was replaced before it', () => {
+  assert.deepEqual(failed(rollbackAssertions(aclRun())), []);
+  const names = rollbackAssertions(aclRun()).map(row => row.name);
+  assert.ok(names.includes('unsafe retention folder made') && names.includes('update refused for the unsafe retention folder') && names.includes('refusal came after the package was replaced'));
+  assert.ok(!names.includes('drive root owned by another account'), 'no drive-root row in ACL mode');
+});
+
+test('the ACL mode fails with the reason when the folder was not made, nothing refused, or the update stopped before the switch', () => {
+  assert.ok(failed(rollbackAssertions({ ...aclRun(), forced: { folder: 'installs', acl: ['<folder> NT AUTHORITY\\SYSTEM:(OI)(CI)(F)'] } })).includes('unsafe retention folder made'));
+  const okay = { exit: 1, stdout: '', stderr: 'cotal-ai@0.182.1 was restored and reconciled' };
+  assert.ok(failed(rollbackAssertions({ ...aclRun(), update: { ...okay, exit: 0 } })).includes('update refused for the unsafe retention folder'));
+  const early = { exit: 1, stdout: '', stderr: '\u2717 connector retention path is not private: C:\\cfg\\Cotal\\installs lets another account delete its contents\nThis installation cannot update itself from this account; no changes were made' };
+  const rows = rollbackAssertions({ ...aclRun(), update: early });
+  assert.ok(failed(rows).includes('refusal came after the package was replaced'));
+  assert.equal(rows.find(row => row.name === 'refusal came after the package was replaced').observed.beforeSwitch, true, 'the row says the refusal came before the switch');
+  const driveSentence = { exit: 1, stdout: '', stderr: '\u2717 connector retention path is not private: D:\\ is owned by another account\ncotal-ai@0.182.1 was restored and reconciled' };
+  assert.ok(failed(rollbackAssertions({ ...aclRun(), update: driveSentence })).includes('update refused for the unsafe retention folder'), 'the drive-root sentence does not satisfy the ACL cell');
+});
+
+test('the unsafe folder is made inside the config and its access list is read back with the path hidden', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rollback-acl-'));
+  try {
+    const calls = [];
+    const icacls = args => { calls.push(args); return args.length === 1 ? `${args[0]} BUILTIN\\Users:(DC)\n  NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\n\nSuccessfully processed 1 files; Failed processing 0 files\n` : ''; };
+    const made = forceUnsafeRetentionFolder(dir, { icacls });
+    assert.deepEqual(calls[0].slice(1), ['/grant', '*S-1-5-32-545:(DC)']);
+    assert.equal(calls[0][0], join(dir, 'installs'));
+    assert.deepEqual(made, { folder: 'installs', acl: ['<folder> BUILTIN\\Users:(DC)', 'NT AUTHORITY\\SYSTEM:(OI)(CI)(F)'] });
+    assert.ok(!JSON.stringify(made).includes(dir), 'no runner path in the record');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
