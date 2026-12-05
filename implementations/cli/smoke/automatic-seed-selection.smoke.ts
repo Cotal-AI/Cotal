@@ -19,7 +19,8 @@ writeFileSync(join(entry, "../..", "package.json"), JSON.stringify({ name: "cota
 const guard = pathToFileURL(join(import.meta.dirname, "../src/seed/manager-guard.ts")).href;
 let passed = 0;
 const isolated = process.argv.includes("--isolated-retention");
-for (const scenario of isolated ? [] : ["selected", "canonical", "invalid", "downgrade"] as const) {
+const commandOnly = process.argv.includes("--reconciled-command");
+for (const scenario of isolated || commandOnly ? [] : ["selected", "canonical", "invalid", "downgrade"] as const) {
   const home = join(root, scenario);
   mkdirSync(join(home, "config/cotal/seed"), { recursive: true, mode: 0o700 });
   const script = `
@@ -143,7 +144,7 @@ function checkCensusDeadline(entry: string, sandbox: string, env: NodeJS.Process
   assert.match(result.stderr, /Connector set 0\.0\.10 kept .* the process check reached its time limit\. Run `(?:pnpm )?cotal ext seed` again/);
 }
 
-async function checkInstalledSeedCollection(): Promise<void> {
+async function checkInstalledSeedCollection(commandOnly = false): Promise<void> {
   const repo = join(import.meta.dirname, "../../..");
   const sandbox = realpathSync.native(mkdtempSync(join(tmpdir(), "seed-collection-")));
   const home = join(sandbox, "home"), config = join(home, "config"), run = join(home, "run");
@@ -179,6 +180,24 @@ async function checkInstalledSeedCollection(): Promise<void> {
   }
   const invoke = (args: string[], automatic = false) => spawnSync(process.execPath, [cli, ...args], { cwd: sandbox,
     env: { ...env, COTAL_SKIP_CONNECTOR_SEED: automatic ? undefined : "1" }, encoding: "utf8", timeout: 45_000 });
+  function checkReconciledCommand(): void {
+    const name = "reconciled-command-probe";
+    const prior = join(retained(cli, oldest, true), "cotal");
+    json(join(prior, "seed", "authority.bak.json"), { everSeeded: Object.keys(SEEDED_EXTENSIONS) });
+    const pkg = join(prior, "extensions", "node_modules", name);
+    mkdirSync(pkg, { recursive: true, mode: 0o700 });
+    json(join(pkg, "package.json"), { name, version: "1.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": "*" } });
+    writeFileSync(join(pkg, "index.js"), `import { registry } from '@cotal-ai/core';
+      registry.register({ kind: 'connector', name: '${name}', requires: [], buildLaunch: () => ({ command: 'true', args: [] }) },
+        { kind: 'command', name: '${name}', summary: 'fixture', flags: [{ name: 'value', type: 'string' }], run(args) { console.log('provider ran: ' + args.values.value); } });`);
+    json(join(prior, "extensions", "extensions.json"), { extensions: [{ pkg: name, version: "1.0.0", spec: name, commands: [{ name, summary: "fixture" }], provides: [{ kind: "connector", name }, { kind: "command", name }] }] });
+    const first = invoke([name, "--value", "first-invocation"], true);
+    assert.equal(first.status, 0, first.stdout + first.stderr);
+    assert.equal(first.stdout.trim(), "provider ran: first-invocation");
+    assert.doesNotMatch(first.stderr, /the built-in wins/);
+    assert.ok(existsSync(join(dirname(dirname(prior)), version, "selection.json")));
+    passed++;
+  }
   async function checkIsolatedCollection(): Promise<void> {
     const otherUidSet = retained(cli, "0.0.10");
     await checkOtherUid(env, () => {
@@ -218,6 +237,7 @@ async function checkInstalledSeedCollection(): Promise<void> {
   }
   try {
     install(cli, version);
+    if (commandOnly) { checkReconciledCommand(); return; }
     install(foreign, other);
     const idleSet = retained(cli, oldest), heldSet = retained(cli, held), unreadableSet = retained(cli, unreadable);
     const own = retained(cli, version, true), separate = retained(foreign, other, true);
@@ -312,12 +332,15 @@ async function checkInstalledSeedCollection(): Promise<void> {
   }
 }
 
-if (process.platform === "linux") {
+if (process.platform === "linux" && commandOnly) {
+  await checkInstalledSeedCollection(true);
+} else if (process.platform === "linux") {
   const cells = isolated ? 0 : isolatedCollection();
   if (cells) passed += cells;
   else {
     await checkInstalledSeedCollection();
     passed++;
   }
+  if (!isolated) await checkInstalledSeedCollection(true);
 }
 emitSentinel({ passed, failed: 0 });

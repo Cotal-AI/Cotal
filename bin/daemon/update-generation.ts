@@ -1,5 +1,6 @@
 /** A replacement updater observes activation. The daemon remains the sole automatic restart owner. */
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
+import { join } from "node:path";
 import { CommandFailure, findMesh, homeCotalDir } from "@cotal-ai/workspace";
 import { BROKER_PROBE_MS, brokerUnavailable } from "./broker-reachability.js";
 import { openVerified, queryDaemon } from "./client.js";
@@ -8,6 +9,12 @@ import { installedDaemonIdentity, linuxMissingProgram, reconcileMissingShellRunt
 import { daemonManagerIntentFile } from "./manager.js";
 import { foreignDaemonUpdateReport } from "./guidance.js";
 import type { HostedManager } from "./protocol.js";
+
+export const legacyMachineConnectionNotice = "machine daemon: registration was kept; connections were re-established once";
+
+export function legacyMachineConnectionVersion(version: string): boolean {
+  return process.platform === "linux" && (version === "0.192.0" || version === "0.193.1");
+}
 
 /** Test hooks: the installed-service check, the daemon query and the wait bound. */
 interface GenerationWaitProbe {
@@ -67,6 +74,10 @@ export async function hostedContinuitySettled(managers: readonly HostedManager[]
 }
 
 export async function waitForInstalledDaemonGeneration(version: string, probe: GenerationWaitProbe = {}): Promise<void> {
+  // Resolving the Windows daemon pipe loads a native DLL. With no service receipt, there
+  // is nothing to wait for, and the updater may still need to replace that DLL on rollback.
+  if (process.platform === "win32" && !probe.installed &&
+      !lstatSync(unitReceiptFile({ state: join(homeCotalDir(), "daemon") }), { throwIfNoEntry: false })) return;
   let paths;
   try { paths = daemonPaths(); }
   catch (error) {
@@ -109,6 +120,10 @@ export async function waitForInstalledDaemonGeneration(version: string, probe: G
       // restarting. Its reason is kept for the deadline, and the wait goes on.
       if (!reply.ok) waiting = `the daemon could not answer status: ${reply.error.code} ${reply.error.message}`;
       else if (reply.result.version !== version) {
+        const generation = reply.result.generation;
+        if (generation?.installed === version && generation.waiting.startsWith("activation failed: ")) {
+          throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `daemon worker ${version} ${generation.waiting}; Cotal ${reply.result.version} is still serving`);
+        }
         waiting = `daemon PID ${reply.result.pid} still runs Cotal ${reply.result.version}${reply.result.generation ? ` (${reply.result.generation.waiting})` : ""}`;
         const evidence = reply.result.update?.restartEvidence;
         if (probe.restartPrepared && !restartRequested && evidence?.prepared && evidence.managers.every(row => row.fenced && row.seats === 0)) {

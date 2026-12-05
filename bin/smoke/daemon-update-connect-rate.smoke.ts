@@ -18,10 +18,11 @@ import { dirname, join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { connect } from "@nats-io/transport-node";
 import {
-  SERVICE_AUTHORITY_MAX_BYTES, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth,
+  SERVICE_AUTHORITY_MAX_BYTES, actionContext, bindGoal, composeSpaceAuth, createBrokerAuth, createGoal, createSpaceAccountAuth, digestIdToken,
   isReachable, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, serverConfig,
-  setupSpaceStreams, writeSecretFileAtomic, mintMembershipObserverCreds, mintConnectionEvictorCreds,
+  readGoalStatus, recordGoalIndex, setupSpaceStreams, standaloneConnectOpts, writeSecretFileAtomic, mintMembershipObserverCreds, mintConnectionEvictorCreds,
   type SecretStore,
 } from "@cotal-ai/core";
 import {
@@ -38,6 +39,7 @@ import { freePort, killAndAwaitExit, skipSuite, teardownOnSignal, SMOKE_BROKER_T
 import { daemonPaths } from "../daemon/endpoint.js";
 import { unitReceiptFile } from "../daemon/install.js";
 import { managerViaDaemon, queryDaemon } from "../daemon/client.js";
+import { daemonManagerRoot } from "../daemon/manager-root.js";
 import type { HostedManager } from "../daemon/protocol.js";
 
 if (process.platform !== "linux") skipSuite(`daemon-update-connect-rate smoke: Linux only; skipped on ${process.platform}`);
@@ -139,6 +141,7 @@ const exchangeEvents: ExchangeEvent[] = [];
 let slowRestoreSpace: string | null = null;
 let slowRestoreMs = 0;
 let slowRestoreTriggered = false;
+let onSlowRestore: (() => void) | undefined;
 const forceRateLimitSpaces = new Set<string>();
 const forceUnavailableSpaces = new Set<string>();
 const shortTtlSpaces = new Set<string>();
@@ -155,6 +158,7 @@ async function createRelay(space: string, targetUrl: string): Promise<string> {
       const parsed = JSON.parse(rawBody.toString("utf8")) as { request?: { kind?: string } };
       if (parsed.request?.kind === "manager-goal-index-scan") {
         slowRestoreTriggered = true;
+        onSlowRestore?.();
         await sleep(slowRestoreMs);
       }
     }
@@ -466,6 +470,47 @@ try {
     assert.equal(code, 0, `setup for ${space} failed (${code}): ${err || out}`);
   }
 
+  if (process.argv.includes("--goal-progress")) {
+    const c = ctx[0]!;
+    const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(c.store, c.space))!, idpOrigin, "machine-owner");
+    const writer = await connect({ servers, ...standaloneConnectOpts({
+      creds: await mintCreds(c.auth, newIdentity(), "goal-writer", { principal: { owner, actor: "fixture" }, goalWriter: { endpoint: "manager" } }), tls: false,
+    }) });
+    try {
+      const current = await managerViaDaemon({ paths }, { op: "manager-status", space: ON }) as HostedManager;
+      assert.equal(current.state, "answering");
+      assert.ok(current.instanceId);
+      const action = await actionContext(writer, ON);
+      const caller = { owner, actor: "cli", uid: mintLifecycleUid() };
+      const sibling = mintLifecycleUid();
+      const refs = await Promise.all([current.instanceId, sibling].map(async (iid, index) => {
+        const goalId = digestIdToken(`boot-goal-progress-${index}`);
+        const ref = { endpoint: "manager", caller, goalId };
+        await recordGoalIndex(action, ref, iid, undefined, index ? JSON.stringify({ payload: "fixture", holdEpoch: 0 }) : undefined);
+        await bindGoal(action, ref, goalId);
+        await createGoal(action, ref, { fingerprint: goalId, command: index ? "turn" : "spawn", caller: { id: `${owner}.cli`, lifecycleUid: caller.uid },
+          acceptedEpoch: 0, requestId: goalId, sourceSeq: 0, acceptedAt: Date.now() - 10_000, readinessDeadlineMs: 1_000 });
+        return ref;
+      }));
+      await killAndAwaitExit(daemonChild, "SIGTERM");
+      daemonChild = await startDaemonProcess();
+      const until = Date.now() + 45_000;
+      while ((await readGoalStatus(action, refs[0]!))?.value.state !== "uncertain" && Date.now() < until) await sleep(100);
+      assert.equal((await readGoalStatus(action, refs[0]!))?.value.state, "uncertain");
+      assert.equal((await readGoalStatus(action, refs[1]!))?.value.state, "accepted");
+      let restored: HostedManager | undefined;
+      do {
+        const status = await queryDaemon({ paths });
+        restored = status.ok ? status.result.managers?.find(row => row.space === ON) : undefined;
+        if (restored?.state === "answering") break;
+        await sleep(100);
+      } while (Date.now() < until);
+      assert.equal(restored?.state, "answering");
+      const log = readFileSync(join(daemonManagerRoot(ON, home), "manager.log"), "utf8");
+      check("goal sweep reports completed examination after processing its own goal and a sibling turn", log.includes("manager startup: examined 2 of 2 predecessor goals"));
+    } finally { await writer.close(); }
+  } else {
+
   writeFileSync(beforeRestartMarker, "1");
   writeFileSync(join(seedDir, "stamp.json"), JSON.stringify({ generation: sourceVersion }));
 
@@ -478,6 +523,10 @@ try {
     cwd: participant,
     env: childEnv,
     stdio: ["ignore", "pipe", "pipe"],
+  });
+  let updateOutput = "";
+  for (const stream of [updater.stdout, updater.stderr]) stream.on("data", chunk => {
+    updateOutput = (updateOutput + String(chunk)).slice(-8192);
   });
 
   // Observe status during the closing wait to verify ON never drops from `answering` once restored.
@@ -504,15 +553,23 @@ try {
     }
   })();
 
-  const killTimer = setTimeout(() => updater.kill("SIGTERM"), 45_000);
-  const updateExit = await new Promise<number | null>((r) => updater.once("exit", r));
+  let timeoutStage: string | undefined;
+  const stopUpdater = (stage: string) => { timeoutStage = stage; updater.kill("SIGTERM"); };
+  let killTimer = setTimeout(() => stopUpdater("the held goal scan never started"), 90_000);
+  onSlowRestore = () => {
+    clearTimeout(killTimer);
+    killTimer = setTimeout(() => stopUpdater("the updater did not finish after the held goal scan started"), slowRestoreMs + 30_000);
+  };
+  const updateExit = await new Promise<number | null>((r) => updater.once("close", r));
   clearTimeout(killTimer);
+  onSlowRestore = undefined;
   sampling = false;
   await sampler;
 
   const totalExchanges = exchangeEvents.length;
   const rateLimited = exchangeEvents.filter((e) => e.status === 429 && e.code === "RATE_LIMITED");
-  check("C1 manual update with a 25s slow hosted Manager restore exits 0", updateExit === 0, { updateExit });
+  check("C1 manual update with a 25s slow hosted Manager restore exits 0", slowRestoreTriggered && updateExit === 0, { updateExit, slowRestoreTriggered, timeoutStage });
+  if (updateExit !== 0 || !slowRestoreTriggered) console.log(updateOutput);
   check("C2 closing wait reuses the retained Manager control session (<= 16 exchanges across 25s wait)", totalExchanges <= 16, { totalExchanges });
   check("C3 closing wait triggers zero 429 RATE_LIMITED refusals", rateLimited.length === 0, { rateLimitedCount: rateLimited.length, first: rateLimited[0] });
   check("C4 already-answering hosted Manager is never rewritten to starting during the wait", onReachedAnswering && !onDroppedFromAnswering, { onReachedAnswering, onDroppedFromAnswering, onDropSample });
@@ -590,6 +647,7 @@ try {
       && offAfterRateLimit.reason === undefined,
     { before: offRecovered, after: offAfterRateLimit },
   );
+  }
 } finally {
   if (daemonChild) await killAndAwaitExit(daemonChild, "SIGTERM").catch(() => {});
   for (const d of deliveries) await d.close().catch(() => {});

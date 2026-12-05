@@ -877,13 +877,40 @@ export const scenarios = [
   } },
   { name: 'mac-apply-busy-reason', state: { installed: true, signedIn: true, connected: true, update, appUpdate: { phase: 'available', version: '0.161.0', reason: 'An app operation is still running. Finish it, then choose Restart to update.' } },
     act: page => page.click('#view-settings'), expect: async page => { assert.match(await page.locator('#settings-update-summary').textContent(), /An app operation is still running/); } },
+  { name: "desktop-download-interrupted", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, arch: "arm64", update,
+      appUpdate: { phase: "preparing", version: "0.161.0" } },
+    expect: async page => {
+      await page.click("#view-settings");
+      await page.getByRole("button", { name: "Download update" }).click();
+      await page.waitForFunction(() => window.__renderState.browserOpens === 1);
+      await page.evaluate(() => window.__emitTauri("desktop-update", { phase: "download-failed", version: "0.161.0", reason: "The download was interrupted.", downloaded: 62914560, total: 68475598 }));
+      const settings = page.locator("#settings-panel");
+      assert.equal(await page.locator("#settings-update-summary").textContent(), "The download was interrupted.");
+      assert.equal(await settings.getByRole("button", { name: "Restart to update" }).count(), 0);
+      assert.equal(await settings.getByRole("button", { name: "Check now" }).count(), 0);
+      assert.equal(await settings.getByRole("button", { name: "Retry download" }).count(), 1);
+      assert.equal(await settings.getByText(/Install the downloaded version/).count(), 0);
+      assert.equal(await page.locator("#settings-download-row").isVisible(), false);
+      await page.click("#view-connection");
+      const banner = page.locator("#update-banner");
+      assert.equal(await page.locator("#update-banner-copy").textContent(), "The download was interrupted.");
+      assert.deepEqual(await banner.locator("button:visible").allTextContents(), ["Retry download", "Later"]);
+      await banner.getByRole("button", { name: "Retry download" }).click();
+      await banner.getByRole("button", { name: "Restart to update" }).waitFor();
+      assert.equal(await page.evaluate(() => window.__renderState.appDownloads), 1);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
+      await page.click("#view-settings");
+      assert.match(await page.locator("#settings-update-summary").textContent(), /downloaded and verified/);
+      assert.equal(await settings.getByRole("button", { name: "Restart to update" }).isVisible(), true);
+      assert.equal(await settings.getByRole("button", { name: "Retry download" }).count(), 0);
+    } },
   { name: 'mac-apply-visible', state: { installed: true, signedIn: true, connected: true, update, appUpdate: { phase: 'available', version: '0.161.0' } },
     act: page => page.click('#view-settings'), expect: async page => {
       assert.equal(await page.locator('#restart-update').isVisible(), true);
-      assert.match(await page.locator('#settings-update-summary').textContent(), /Restart to update/);
+      assert.match(await page.locator('#settings-update-summary').textContent(), /Download update/);
       assert.equal(await page.evaluate(() => window.__renderState.appDownloads ?? 0), 0);
       await page.click('#restart-update');
-      assert.equal(await page.evaluate(() => window.__renderState.appApplies.at(-1).explicit), true);
+      assert.equal(await page.evaluate(() => window.__renderState.appDownloads), 1);
     } },
   { name: "mac-update-disk-image", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, appUpdate: { phase: "available", version: "0.161.0", moveRequired: true } },
     act: async page => { await page.click("#view-settings"); await page.click("#check-updates"); }, expect: async page => {
@@ -895,9 +922,7 @@ export const scenarios = [
       assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
     } },
 
-  // The main-screen banner offers the same action as Settings. Where the app updates itself (macOS and
-  // Windows with the built-in updater) that is Restart to update, never a download, and the release
-  // assets are not even read. A temporary Mac copy is offered Move to Applications.
+  // The banner offers the same in-app action as Settings, without checking browser installer assets.
   ...[["darwin", "available"], ["darwin", "ready"], ["darwin", "failed"], ["win32", "available"], ["win32", "ready"]].map(([platform, phase]) => ({
     name: `banner-restart-${platform}-${phase}`,
     state: { installed: true, signedIn: true, connected: true, platform, arch: platform === "win32" ? "x64" : "arm64", autoUpdates: false, update,
@@ -906,15 +931,16 @@ export const scenarios = [
     expect: async page => {
       await page.locator("#update-banner:visible").waitFor();
       assert.equal(await page.locator("#update-banner-copy").textContent(), "Cotal 0.161.0 is available.");
-      const restart = page.locator("#update-banner").getByRole("button", { name: "Restart to update" });
-      assert.equal(await restart.isVisible(), true, "the banner offers Restart to update");
+      const action = page.locator("#update-banner").getByRole("button", { name: phase === "ready" ? "Restart to update" : phase === "failed" ? "Try again" : "Download update" });
+      assert.equal(await action.isVisible(), true);
       assert.equal(await page.locator("#update-download").isVisible(), false, "no download where the app updates itself");
       assert.equal(await page.locator("#update-move").isVisible(), false);
       assert.equal(await page.locator("#update-later").isVisible(), true);
-      await restart.click();
-      await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1);
+      await action.click();
+      await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length === 1 || window.__renderState.appDownloads === 1);
       const state = await page.evaluate(() => window.__renderState);
-      assert.deepEqual(state.appApplies, [{ explicit: true }], "the same operation as the Settings button");
+      if (phase === "available") assert.equal(state.appDownloads, 1);
+      else assert.deepEqual(state.appApplies, [{ explicit: true }], "the same operation as the Settings button");
       assert.equal(state.browserOpens ?? 0, 0, "nothing opens in the browser");
       assert.equal(state.releaseReads ?? 0, 0, "the installer list is not read for a button that is not shown");
     },
@@ -1026,7 +1052,7 @@ export const scenarios = [
     act: async page => { await page.locator("#update-banner").getByRole("button", { name: "Restart to update" }).click(); },
     expect: async page => {
       await page.locator("#notice:visible").waitFor();
-      assert.equal(await page.locator("#notice").textContent(), "Desktop update failed: The update file could not be verified. Choose Restart to update to try again.");
+      assert.equal(await page.locator("#notice").textContent(), "Desktop update failed: The update file could not be verified. Choose Try again.");
       await page.waitForFunction(() => !document.querySelector("#update-restart").disabled);
       assert.equal(await page.locator("#update-restart").isVisible(), true, "the step the sentence names is there");
     } },
@@ -1161,7 +1187,7 @@ export const scenarios = [
       assert.doesNotMatch(await page.locator("#settings-panel").innerText(), /daemon/i);
       await page.click("#settings-download");
       await page.waitForFunction(() => window.__renderState.browserOpens === 1);
-      assert.equal(await read("#settings-last-check"), "Install the downloaded version, then reopen Cotal.");
+      assert.equal(await read("#settings-last-check"), "Opening the installer download in your browser.");
       assert.equal(await page.evaluate(() => window.__renderState.openedUrls?.at(-1)), `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${file}`);
       await page.click("#settings-service-fix");
       await page.waitForFunction(() => window.__renderState.powerRequests?.some(body => body.op === "start"));
@@ -1219,7 +1245,7 @@ export const scenarios = [
       assert.equal(await page.evaluate(() => window.__renderState.openedUrls.at(-1)), `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${file}`);
       await page.click("#view-settings");
       assert.equal(await read("#settings-update-summary"), "Version 0.161.0 is available.");
-      assert.equal(await read("#settings-last-check"), "Install the downloaded version, then reopen Cotal.");
+      assert.equal(await read("#settings-last-check"), "Opening the installer download in your browser.");
       assert.equal(await page.evaluate(() => window.__renderState.releaseChecks ?? 0), 0, "nothing is read until Check now");
     },
   })),
@@ -1319,8 +1345,8 @@ export const scenarios = [
       assert.doesNotMatch(await summary.textContent(), /Automatic updates are off/);
       assert.equal(await page.locator("#update-preference-switch").isVisible(), false);
       assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
-      await page.getByRole("button", { name: "Restart to update" }).click();
-      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true }]);
+      await page.getByRole("button", { name: "Download update" }).click();
+      assert.equal(await page.evaluate(() => window.__renderState.appDownloads), 1);
       await page.evaluate(() => { window.__renderState.policyError = false; });
       await retry.click();
       await page.getByRole("button", { name: "Check now", exact: true }).waitFor();
@@ -1509,8 +1535,8 @@ export const scenarios = [
         assert.match(await page.locator("#settings-update-summary").textContent(), /Automatic updates are off/);
         assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
         assert.equal(await page.locator("#settings-download-row").isVisible(), false);
-        await page.getByRole("button", { name: "Restart to update" }).click();
-        assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true }]);
+        await page.getByRole("button", { name: "Download update" }).click();
+        assert.equal(await page.evaluate(() => window.__renderState.appDownloads), 1);
       }
       if (phase === "preparing") {
         assert.equal(await page.locator("#settings-update-summary").textContent(), "The newest release is still being prepared.");
@@ -1572,7 +1598,7 @@ export const scenarios = [
     name: `audit-settings-installer-outcome-${missingAsset ? "missing" : "available"}`, state: { installed: true, signedIn: true, connected: true, missingAsset, update },
     act: async page => { await page.click("#view-settings"); await page.click("#settings-download"); },
     expect: async page => {
-      assert.equal(await page.locator("#settings-last-check").textContent(), missingAsset ? "No installer for this platform is on this release. Opening its release page." : "Install the downloaded version, then reopen Cotal.");
+      assert.equal(await page.locator("#settings-last-check").textContent(), missingAsset ? "No installer for this platform is on this release. Opening its release page." : "Opening the installer download in your browser.");
       assert.equal(await page.locator("#settings-last-check").isVisible(), true);
       assert.equal(await page.locator("#announcer").textContent(), await page.locator("#settings-last-check").textContent());
     },
@@ -2897,8 +2923,10 @@ export const scenarios = [
   { name: "audit-default-refusal", state: { installed: true, offline: true, offlineCode: "OPERATION_FAILED" }, expect: async page => { assert.equal(await page.locator("#connection-title").textContent(), "Something on this computer needs fixing"); assert.equal(await page.locator("#recover").textContent(), "Repair"); } },
   { name: "audit-close-explained", state: { installed: true, signedIn: true, connected: true }, act: page => page.evaluate(() => window.__emitTauri("desktop-close-explained", "Cotal stays in your system tray. Open it from the tray or menu bar. Quit app leaves the background service running.")), expect: async page => { assert.match(await page.locator("#notice").textContent(), /Cotal stays in your system tray/); } },
   { name: "audit-settings-npm-linux", state: { installed: true, signedIn: true, connected: true, platform: "linux", update: { ...update, channel: "npm", latest: "0.156.0", lastResult: "up to date" } }, act: page => page.click("#view-settings"), expect: async page => { assert.equal(await page.locator("#update-preference-label").textContent(), "Install updates automatically"); } },
-  { name: "audit-settings-unchecked", state: { installed: true, signedIn: true, connected: true, update: { ...update, latest: undefined, lastCheck: undefined, lastResult: "none" } }, act: page => page.click("#view-settings"), expect: async page => { assert.equal(await page.locator("#settings-last-check").textContent(), "Not checked yet"); } },
-  { name: "audit-settings-unavailable", state: { installed: true, signedIn: true, connected: true }, act: page => page.click("#view-settings"), expect: async page => {
+  // Linux reads the release feed only on Check now. A macOS or Windows build without an updater key
+  // reads it on its own background check, so it never stays unchecked: the installer-only cases cover that.
+  { name: "audit-settings-unchecked", state: { installed: true, signedIn: true, connected: true, platform: "linux", update: { ...update, latest: undefined, lastCheck: undefined, lastResult: "none" } }, act: page => page.click("#view-settings"), expect: async page => { assert.equal(await page.locator("#settings-last-check").textContent(), "Not checked yet"); } },
+  { name: "audit-settings-unavailable", state: { installed: true, signedIn: true, connected: true, platform: "linux" }, act: page => page.click("#view-settings"), expect: async page => {
     assert.equal(await page.locator("#settings-update-summary").textContent(), "Version 0.156.0");
     for (const id of ["settings-name", "check-updates", "settings-signout", "release-notes"]) {
       const outline = await page.locator(`#${id}`).evaluate(el => {

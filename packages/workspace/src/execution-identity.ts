@@ -1,23 +1,38 @@
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { win32ProcessBinding } from "./win32-process.js";
 
 export interface ExecutionIdentity {
   readonly logicalEntry: string;
   readonly loadedEntry: string;
   readonly launchEntry?: string;
   readonly hostedManagerHome?: string;
+  readonly daemonRuntimeHome?: string;
+  readonly daemonRuntimeNode?: string;
 }
 
-function privateHostedRuntime(home: string, loaded: string): boolean {
-  if ((process.platform !== "linux" && process.platform !== "darwin") || !isAbsolute(home) || realpathSync.native(home) !== home) return false;
-  const store = join(home, "daemon", "app-manager-runtimes");
+function privateWindowsHostedDirectories(dirs: readonly string[]): boolean {
+  const native = win32ProcessBinding();
+  const trusted = new Set([native.userSid(), "S-1-5-18", "S-1-5-32-544"]);
+  return dirs.every(dir => {
+    const { directory, reparse, owner, dacl } = native.securityInfo(dir);
+    return directory && !reparse && trusted.has(owner) && dacl !== null &&
+      dacl.every(ace => ace.type === 1 || ace.type === 0 && (ace.mask === 0 || trusted.has(ace.sid)));
+  });
+}
+
+function privateRuntime(home: string, loaded: string, storeName: string): boolean {
+  const windows = process.platform === "win32" && storeName === "app-manager-runtimes";
+  if ((!windows && process.platform !== "linux" && !(process.platform === "darwin" && storeName === "app-manager-runtimes")) || !isAbsolute(home) || realpathSync.native(home) !== home) return false;
+  const store = join(home, "daemon", windows ? "mr" : storeName);
   const [hash, name, extra] = relative(store, loaded).split(sep);
-  if (!hash || !/^[a-f0-9]{64}$/.test(hash) || name !== "runtime" || extra !== undefined) return false;
-  for (const dir of [home, join(home, "daemon"), store, join(store, hash)]) {
+  if (!hash || !(windows ? /^[a-f0-9]{24}$/ : /^[a-f0-9]{64}$/).test(hash) || name !== "runtime" || extra !== undefined) return false;
+  const directories = [home, join(home, "daemon"), store, join(store, hash)];
+  if (windows) return privateWindowsHostedDirectories([...directories, loaded]);
+  return directories.every(dir => {
     const info = lstatSync(dir);
-    if (!info.isDirectory() || info.uid !== process.geteuid!() || (info.mode & 0o777) !== 0o700) return false;
-  }
-  return true;
+    return info.isDirectory() && info.uid === process.geteuid!() && (info.mode & 0o777) === 0o700;
+  });
 }
 
 /** Process-local identity supplied by the built-ins bootstrap, never inherited from the environment. */
@@ -30,7 +45,8 @@ export function executionIdentity(): ExecutionIdentity | undefined {
     if (typeof entry !== "string" || !isAbsolute(entry) || resolve(entry) !== entry || entry !== join(dirname(dirname(entry)), "dist", "cotal.js")) throw new Error("invalid execution entry identity");
   }
   const logical = dirname(dirname(record.logicalEntry)), loaded = dirname(dirname(record.loadedEntry));
-  const hosted = typeof record.hostedManagerHome === "string" && privateHostedRuntime(record.hostedManagerHome, loaded);
+  const hosted = (typeof record.hostedManagerHome === "string" && privateRuntime(record.hostedManagerHome, loaded, "app-manager-runtimes"))
+    || (typeof record.daemonRuntimeHome === "string" && privateRuntime(record.daemonRuntimeHome, loaded, "daemon-runtimes"));
   for (const entry of [record.logicalEntry, record.loadedEntry]) {
     if (hosted && entry === record.logicalEntry && entry !== record.loadedEntry) continue;
     if (realpathSync.native(entry) !== entry) throw new Error("invalid execution entry identity");

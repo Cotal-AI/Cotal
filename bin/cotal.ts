@@ -154,7 +154,8 @@ export function executionInventory(root: string, installedSource = false): Execu
   const check = (path: string): void => {
     if (installedSource) {
       const info = lstatSync(path);
-      if (info.uid === process.getuid?.() && (info.mode & 0o002) === 0 && process.getgroups?.().includes(info.gid)) return;
+      if (typeof process.getuid === "function" && info.uid === process.getuid() && (info.mode & 0o002) === 0 &&
+          typeof process.getgroups === "function" && process.getgroups().includes(info.gid)) return;
     }
     protectedExecutionEntry(path);
   };

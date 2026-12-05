@@ -14,7 +14,7 @@ import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } 
 import { managerViaDaemon, pendingHostedWorkflow, queryDaemon } from "./client.js";
 import { installedDaemonIdentity, linuxMissingProgram, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
-import { hostedContinuitySettled, isDaemonStatusInterrupted, waitForInstalledDaemonGeneration } from "./update-generation.js";
+import { hostedContinuitySettled, isDaemonStatusInterrupted, legacyMachineConnectionNotice, legacyMachineConnectionVersion, waitForInstalledDaemonGeneration } from "./update-generation.js";
 import { cleanupExecutionStore } from "../execution-store.js";
 import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
@@ -211,6 +211,17 @@ function hostedUpdateStatus(reply: { ok: boolean; error?: string; data?: unknown
   return reply.data as { agentCount?: number; custody?: string; version?: unknown };
 }
 
+async function reportWindowsIndependentHost(flags: Record<string, unknown>, spaces: readonly string[], reconcileChild: boolean, readOther: (flags: Record<string, unknown>) => Promise<"none" | "legacy">): Promise<"none" | "legacy"> {
+  if (reconcileChild) { const release = claimUpdateClosureAccess(); release(); }
+  else retainConnectorConfig();
+  if (typeof flags.creds === "string" || typeof flags.space === "string" && !spaces.includes(flags.space)) return readOther(flags);
+  const { readMeshRegistry } = await import("@cotal-ai/workspace");
+  for (const entry of readMeshRegistry().entries) {
+    if (!spaces.includes(entry.space) && await updateRuntime.reportRunningManager({ ...flags, space: entry.space }) === "legacy") return "legacy";
+  }
+  return "none";
+}
+
 function olderHostedManagerSharesPrefix(manager: { instanceId?: string; space: string }, running: unknown, current: string): boolean {
   if (connectorConfigDir() !== globalConfigDir() || running === current) return false;
   const version = typeof running === "string" ? running : "at an unidentified version";
@@ -380,6 +391,7 @@ const composed: Command = { ...command, async run(args) {
   const consentToStop = updateStopConsent();
   let targetReceipt: ExecutionPreinstallReceipt | undefined;
   let replacementVersion: string | undefined;
+  let legacyOwner: number | undefined;
   let targetAdmissionChecked = false;
   let reconcileDaemonObserved = false;
   let recoveryFence = false;
@@ -395,6 +407,8 @@ const composed: Command = { ...command, async run(args) {
     const release = claimUpdateClosureAccess(); release();
     admission = inheritedAdmission;
   }
+  const windowsReconcileChild = process.platform === "win32" && process.env.COTAL_UPDATE_PARENT === String(process.ppid) &&
+    process.env.COTAL_UPDATE_TARGET_VERSION === updateRuntime.version() && recoveryAdmission?.owner?.pid === process.ppid;
   const systemdActivationDeferred = () => process.platform === "linux" && admission?.disposition === "deferred" &&
     admission.reason.startsWith("the systemd user manager did not answer `systemctl --user show-environment`");
   const deferActivation = (reason: string, occupied: number | null = null) => {
@@ -441,6 +455,7 @@ const composed: Command = { ...command, async run(args) {
       if (targetReceipt?.daemon) {
         const daemon = await queryDaemon({ paths: daemonPaths() });
         if (!daemon.ok) throw new Error(`machine daemon custody is unreadable: ${daemon.error.message}`);
+        if (legacyMachineConnectionVersion(daemon.result.version)) legacyOwner = daemon.result.pid;
         for (const manager of daemon.result.managers ?? []) hosted.add(manager.instanceId);
       }
       for (const manager of localUpdateManagers(flags, logicalExecutionEntry())) {
@@ -633,7 +648,12 @@ const composed: Command = { ...command, async run(args) {
         throw new Error("machine daemon lifetime changed after target pre-install checks; retry the update");
       retainConnectorConfig();
     }
-    if (admission?.disposition === "deferred" || admission?.disposition === "retain-hosted") { targetAdmissionChecked = true; return async () => {}; }
+    if (admission?.disposition === "deferred" || admission?.disposition === "retain-hosted") {
+      if (process.platform === "win32" && paths && admission.disposition === "retain-hosted")
+        await managerViaDaemon({ paths }, { op: "managers-prepare-restart", checkHostedHandoff: true });
+      targetAdmissionChecked = true;
+      return async () => {};
+    }
     if (!daemonObserved || !paths) {
       targetAdmissionChecked = true;
       return async () => {};
@@ -751,6 +771,12 @@ const composed: Command = { ...command, async run(args) {
     const daemon = await readHostedUpdateStatus(standaloneReconcile, reconcileDaemonObserved);
     if (!daemon) return reportsRetainedExecution() ? retainedReport(flags) : updateRuntime.reportRunningManager(flags);
     daemonObserved = true;
+    if (process.platform === "win32" && daemon.hostedHandoff === true && !standaloneReconcile) {
+      const spaces = (daemon.managers ?? []).filter(manager => manager.pid !== undefined).map(manager => manager.space);
+      hostedSpaces = spaces;
+      admission = { disposition: "retain-hosted", occupied: null, hostedSpaces: spaces };
+      return reportWindowsIndependentHost(flags, spaces, windowsReconcileChild, retainedReport);
+    }
     // Restarting this installation affects hosted Managers even outside the selected space.
     const managers = daemon.managers ?? [];
     for (const manager of managers) {
@@ -848,6 +874,10 @@ const composed: Command = { ...command, async run(args) {
   }
   if (!(staged && args.values.self === true) && logicalExecutionEntry() && !updateRuntime.checkout() && args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT) cleanupExecutionStore(executionInstallRoot());
   await update(args, runtime);
+  if (!process.exitCode && legacyOwner !== undefined) {
+    const active = await queryDaemon({ paths: daemonPaths() }).catch(() => undefined);
+    if (active?.ok && active.result.pid !== legacyOwner && active.result.version === replacementVersion) console.log(legacyMachineConnectionNotice);
+  }
   if (finishRollback && finishNativeStartupRollback()) return;
   if (args.values.check === true || args.values.auto || args.values.notify || process.exitCode || packageCheck === "offline") return;
   reconcileInstalledLinuxPolicy();

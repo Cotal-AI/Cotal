@@ -3,11 +3,12 @@ import { spawn } from 'node:child_process';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, lstatSync, readdirSync, readlinkSync, realpathSync } from 'node:fs';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer } from 'node:net';
 import { isMainEntry } from './main-entry.mjs';
 import { candidateRegistry } from './automatic-update-platform-baseline.mjs';
+import { isInstalledSelectionRoot, oldConnectorGraphUnchanged } from './automatic-update-two-homes-evidence.mjs';
 
 /** Two homes share one installed CLI, but each must reconcile its own built-ins before launch. */
 export async function twoHomeUpgrade({ oldDirectory, targetDirectory, root, routes = ['up', 'launch', 'old-manager'] }) {
@@ -141,8 +142,11 @@ export async function twoHomeUpgrade({ oldDirectory, targetDirectory, root, rout
         check(`${route} ordinary command reconciles B completely`, inventory(b.stdout, target.identity.version) && !b.stdout.includes('Reconciliation pending'));
         const selectedRoot = selectedConnectorRoot(canonical, logicalEntry, target.identity.version, true);
         check(`${route} target selected root is isolated`, selectedRoot !== canonical && selectedRoot !== oldRoot);
-        report.graphs[route] = { canonical, oldRoot, logicalEntry, version: target.identity.version, selectionPath: selectedPath, selection: JSON.parse(readFileSync(selectedPath, 'utf8')), selectedRoot, selected: connectorGraph(selectedRoot), old: oldGraphs.map(row => ({ ...row, after: connectorGraph(row.path) })) };
-        check(`${route} old graphs byte and link unchanged`, report.graphs[route].old.every(row => JSON.stringify(row.before) === JSON.stringify(row.after)));
+        // An unused version can be collected as a whole, including its selection record.
+        const oldSetRemoved = oldRoot !== canonical && !lstatSync(dirname(oldRoot), { throwIfNoEntry: false });
+        const oldRows = oldGraphs.map(row => ({ ...row, after: connectorGraph(row.path), setRemoved: row.path === oldRoot && oldSetRemoved }));
+        const graph = report.graphs[route] = { canonical, oldRoot, logicalEntry, version: target.identity.version, selectionPath: selectedPath, selection: JSON.parse(readFileSync(selectedPath, 'utf8')), selectedRoot, selected: connectorGraph(selectedRoot), old: oldRows };
+        check(`${route} retained old graphs byte and link unchanged`, graph.old.every(row => oldConnectorGraphUnchanged(row, graph, route, process.platform, old.identity.version)));
         const status = await ok('B', 'home status after command', ['status', '--json']);
         if (route === 'old-manager') {
           const local = JSON.parse(status.stdout).result.stackManager;
@@ -174,8 +178,8 @@ export function selectedConnectorRoot(canonical, entry, version, required = fals
   const file = lstatSync(path);
   assert(file.isFile() && !file.isSymbolicLink() && file.uid === process.getuid() && (file.mode & 0o077) === 0 && file.size <= 8192, 'selection record is not private');
   const record = JSON.parse(readFileSync(path, 'utf8'));
-  const root = join(path, '..', 'cotal');
-  assert(record.v === 1 && record.entry === entry && record.version === version && record.root === root, 'invalid installed selection');
+  const root = record?.root;
+  assert(record?.v === 1 && record.entry === entry && record.version === version && isInstalledSelectionRoot(path, root), 'invalid installed selection');
   for (let current = root; current !== canonical; current = resolve(current, '..')) {
     assert(current !== resolve(current, '..'), 'selection escaped config');
     const stat = lstatSync(current);

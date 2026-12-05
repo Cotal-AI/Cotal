@@ -273,7 +273,7 @@ function appsStep(status: DaemonStatus | undefined): RepairStep {
  *  service classifies it (`connector-setup-failed`, the code the account report carries too). The
  *  wording is never read: a replaced installation is `update-pending`, which the service-running step owns. */
 export const connectorSetupFailed = (manager: HostedManager): boolean =>
-  manager.state === "refused" && manager.startupFailure === "connector-setup-failed";
+  manager.state === "refused" && (manager.startupFailure === "connector-setup-failed" || manager.startupFailure === "connector-generation-mismatch");
 
 /** The connectors step: set up the agent app connectors again when a space this computer still hosts
  *  stopped on them. The spaces step after it starts those spaces again. It stops nothing, so it asks nothing.
@@ -299,7 +299,7 @@ function recordConnectorFailures(plan: RepairPlan, status: DaemonStatus | undefi
 function restartable(manager: HostedManager, account: DaemonStatus["account"]): boolean {
   if (manager.state !== "refused" || manager.registrationCleanup !== undefined || staleCleanup(manager)) return false;
   if (manager.hostingIntent === true) return true;
-  if (manager.startupFailure !== "connector-setup-failed" && manager.startupFailure !== "start-failed") return false;
+  if (!connectorSetupFailed(manager) && manager.startupFailure !== "start-failed") return false;
   return account?.spaces.some(row => row.space === manager.space && row.desired && row.observed !== "removed on this computer") === true;
 }
 

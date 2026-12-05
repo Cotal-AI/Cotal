@@ -141,7 +141,7 @@ function wireItem(agent: MeshAgent, i: InboxItem): Record<string, unknown> {
 }
 
 /** A request the adapter answers. */
-export type BridgeRequest = "interrupt" | "usage" | "commands" | "model" | "model_choices" | "native" | "native_act";
+export type BridgeRequest = "interrupt" | "usage" | "commands" | "model" | "model_choices" | "native" | "native_act" | "fork_source";
 
 /** The refusal codes an adapter answer may carry. */
 const REFUSALS = new Set(["bad-request", "not-found", "failed-precondition"]);

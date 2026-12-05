@@ -1,7 +1,8 @@
 /** A real hosted child that dies before readiness reports its exit in plain words and retains its final diagnostic. */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import dns from "node:dns";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -10,6 +11,7 @@ import { globalConfigDir } from "@cotal-ai/core";
 import { recordMesh } from "@cotal-ai/workspace";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { createHostedManagers } from "../daemon/manager.js";
+import { daemonManagerIntentFile } from "../daemon/manager-withdrawal.js";
 
 const home = realpathSync(mkdtempSync(join(tmpdir(), "manager-startup-")));
 const oldConfig = process.env.XDG_CONFIG_HOME;
@@ -75,6 +77,81 @@ try {
   assert.match(crashed.lastExit ?? "", /^Manager exited \(code 3\)/);
   assert.equal(crashed.connection, undefined, "a non-network crash does not restore the previous outage");
   console.log("PASS hosted outage is cleared on relaunch and a later crash cannot restore it");
+
+  if (process.platform === "linux" || process.platform === "darwin") {
+    process.execArgv.splice(0, process.execArgv.length, ...oldExec);
+    const { createHostedManagers: createInstalledManagers } = await import(new URL("../dist/daemon/manager.js", import.meta.url).href) as typeof import("../daemon/manager.js");
+    const app = join(home, "app");
+    const entry = join(app, "dist", "cotal.js");
+    const version = JSON.parse(readFileSync(stamp, "utf8")).generation as string;
+    mkdirSync(join(app, "dist"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(app, "desktop-runtime.json"), "{}");
+    writeFileSync(join(app, "package.json"), JSON.stringify({ name: "cotal-ai", type: "module", version, bin: { cotal: "./dist/cotal.js" } }));
+    const repairAttempts = join(home, "app-repair-attempts");
+    const repairPlan = join(home, "app-repair-plan");
+    // At the installed CLI subprocess boundary, record the repair argv and control its result.
+    writeFileSync(entry, `import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+      if (process.argv.slice(2).join(" ") !== "ext seed --repair") process.exit(61);
+      appendFileSync(${JSON.stringify(repairAttempts)}, "repair\\n");
+      const target = readFileSync(${JSON.stringify(repairPlan)}, "utf8");
+      if (!target) { console.error("fixture repair could not replace the connector"); process.exit(1); }
+      writeFileSync(target, JSON.stringify({ version: ${JSON.stringify(version)} }));`);
+    writeFileSync(repairPlan, "");
+    writeFileSync(repairAttempts, "");
+    const launched = join(home, "app-launched");
+    writeFileSync(join(app, "dist", "cotal-program.js"), `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(launched)}, "started");`);
+    const key = Symbol.for("cotal.execution.identity");
+    Reflect.set(globalThis, key, Object.freeze({ logicalEntry: entry, loadedEntry: entry }));
+    const durableIntent = daemonManagerIntentFile("startup-proof", home);
+    mkdirSync(join(durableIntent, ".."), { recursive: true, mode: 0o700 });
+    writeFileSync(durableIntent, JSON.stringify({ v: 1, space: "startup-proof" }), { mode: 0o600 });
+    const appManagers = createInstalledManagers(home, version);
+    try {
+      const refusal = await appManagers.start("startup-proof");
+      assert.equal(refusal.state, "refused");
+      assert.equal(refusal.startupFailure, "connector-generation-mismatch");
+      assert.match(refusal.reason ?? "", /no selected connector set/);
+      assert.equal(refusal.next, "Choose Repair in Background service in the app.");
+      assert.equal(refusal.restarts, 0);
+      assert.equal(refusal.pid, undefined);
+      assert.equal(readFileSync(repairAttempts, "utf8"), "repair\n");
+      assert.match(refusal.reason ?? "", /fixture repair could not replace the connector/);
+      assert.equal(existsSync(launched), false);
+      assert.equal(existsSync(join(home, "daemon", "app-manager-runtimes")), false);
+    } finally { await appManagers.close(); }
+    const restored = createInstalledManagers(home, version);
+    try {
+      const refusal = join(durableIntent, "..", "manager-refusal.json");
+      const before = readFileSync(refusal, "utf8");
+      await restored.resume();
+      assert.equal(readFileSync(refusal, "utf8"), before);
+      assert.equal(restored.status("startup-proof").startupFailure, "connector-generation-mismatch");
+      assert.equal(readFileSync(repairAttempts, "utf8"), "repair\n", "automatic resume does not repeat the refused repair");
+      const set = join(globalConfigDir(), "installs", createHash("sha256").update(entry).digest("hex"), "sets", version);
+      const selection = join(set, "cotal");
+      mkdirSync(join(selection, "extensions"), { recursive: true, mode: 0o700 });
+      mkdirSync(join(selection, "seed"), { mode: 0o700 });
+      writeFileSync(join(set, "selection.json"), JSON.stringify({ v: 1, entry, version, root: selection }), { mode: 0o600 });
+      writeFileSync(join(selection, "seed", "stamp.json"), JSON.stringify({ generation: version }));
+      const pkg = "@cotal-ai/connector-claude-code";
+      writeFileSync(join(selection, "extensions", "extensions.json"), JSON.stringify({ extensions: [{
+        pkg, version, source: "seeded", commands: [], provides: [{ kind: "connector", name: "claude" }],
+      }] }));
+      const installed = join(selection, "extensions", "node_modules", pkg);
+      mkdirSync(installed, { recursive: true, mode: 0o700 });
+      const installedManifest = join(installed, "package.json");
+      writeFileSync(installedManifest, JSON.stringify({ name: pkg, version: "0.0.0" }));
+      writeFileSync(repairPlan, installedManifest);
+      const skew = await restored.start("startup-proof");
+      assert.notEqual(skew.startupFailure, "connector-generation-mismatch");
+      assert.equal(readFileSync(repairAttempts, "utf8"), "repair\nrepair\n");
+      assert.equal(JSON.parse(readFileSync(installedManifest, "utf8")).version, version);
+      assert.ok(existsSync(launched), skew.lastExit ?? skew.reason ?? "the Manager child did not start");
+      assert.equal(readFileSync(launched, "utf8"), "started");
+    } finally { await restored.close(); Reflect.deleteProperty(globalThis, key); }
+    console.log("PASS failed connector repair persists a refusal without launching or retrying");
+    console.log("PASS successful connector repair permits the Manager launch");
+  }
 } finally {
   await managers.close();
   dns.lookup = lookup;

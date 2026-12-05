@@ -211,7 +211,7 @@ try {
   assert.equal(initialUi.nodes.some(item => item.id === 'settings-update-summary' && (item.text ?? item.name ?? '').includes('still being prepared')), true, 'settings-update-summary must appear in app-ui.json with its text');
   mode = 'valid';
   await ui('click', 'check-updates');
-  await until('visible candidate remains uninstalled', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Restart to update'));
+  await until('visible candidate remains uninstalled', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
   assert.equal(installed(), '0.164.8');
   assert.equal(requests.filter(item => item.path === '/update.exe').length, 0, 'A visible app does not download automatically');
 
@@ -232,7 +232,7 @@ try {
   await ui('settings');
   mode = 'slow';
   await ui('click', 'check-updates');
-  await until('slow candidate', () => ui('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('slow candidate', () => ui('text', 'settings-update-summary'), text => text.includes('Download update'));
   let count = requests.filter(item => item.path === '/update.exe').length;
   await ui('close');
   await until('hidden slow download started', async () => requests.filter(item => item.path === '/update.exe').length, value => value > count);
@@ -251,7 +251,7 @@ try {
   await ui('settings');
   mode = 'slow';
   await ui('click', 'check-updates');
-  await until('second slow candidate', () => ui('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('second slow candidate', () => ui('text', 'settings-update-summary'), text => text.includes('Download update'));
   count = requests.filter(item => item.path === '/update.exe').length;
   await ui('close');
   await until('second hidden slow download started', async () => requests.filter(item => item.path === '/update.exe').length, value => value > count);
@@ -269,22 +269,36 @@ try {
     await until(`${control} manifest requested`, async () => requests.filter(item => item.path === '/latest.json').length, value => value > priorRequests);
     if (control !== 'missing-signature') {
       await ui('settings');
-      await until(`${control} candidate`, () => ui('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+      await until(`${control} candidate`, () => ui('text', 'settings-update-summary'), text => text.includes('Download update'));
       const priorDownloads = requests.filter(item => item.path === '/update.exe').length;
       await ui('click', 'restart-update');
       await until(`${control} native download requested`, async () => requests.filter(item => item.path === '/update.exe').length, value => value > priorDownloads);
     }
-    await until(`${control} native refusal`, () => ui('text', 'settings-update-summary'), text => text.includes('failed:'));
+    if (control === 'install-error') {
+      await until('signed invalid installer is ready', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+      await ui('click', 'restart-update');
+    }
+    const refusal = control === 'interrupted' ? 'The download was interrupted.' : control === 'bad-signature' ? 'The downloaded update could not be verified.' : 'failed:';
+    await until(`${control} native refusal`, () => ui('text', 'settings-update-summary'), text => text.includes(refusal));
     assert.equal(installed(), '0.164.8');
     const healthy = await call('daemon', 'status');
     assert.equal(healthy.ok, true);
     assert.equal(healthy.result.version, '0.164.8');
     record(`${control} preserves running N`, { version: installed(), daemon: healthy.result.pid });
+    if (control === 'bad-signature' || control === 'interrupted') {
+      // The failed download offers Retry download. Restart the test app to check a different manifest.
+      await quitApp(`N exited after ${control}`);
+      mode = 'publication';
+      launchApp();
+      await until(`N visible after ${control}`, () => ui('describe'), value => value.visible);
+      await ui('settings');
+      await until(`manifest reset after ${control}`, () => ui('text', 'settings-update-summary'), text => text.includes('still being prepared'));
+    }
   }
 
   mode = 'valid';
   await ui('click', 'check-updates');
-  await until('valid N1 manifest after controls', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Restart to update'));
+  await until('valid N1 manifest after controls', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
   const started = await seat.spawn(manager.instanceId);
   seatStarted = true;
   const seatBirth = await processBirth(started.pid);
@@ -293,7 +307,7 @@ try {
   const occupiedDaemon = (await call('daemon', 'status')).result;
   const preOccupiedApp = await ui('describe');
   await ui('settings');
-  await until('Restart action before occupied seat test', () => ui('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('Download action before occupied seat test', () => ui('text', 'settings-update-summary'), text => text.includes('Download update'));
 
   // Automatic apply while an agent is running must leave the app running, launch no installer, and show the waiting reason in Settings.
   await ui('close');
@@ -307,10 +321,12 @@ try {
   launchApp();
   await until('N app reopened after occupied automatic wait', () => ui('describe'), value => value.pid === preOccupiedApp.pid && value.visible === true);
   await ui('settings');
-  await until('Settings shows automatic waiting reason for occupied seat', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('1 agent(s) are running (upgrade_fixture). Automatic update will wait until they finish, or choose Restart to update.'));
+  await until('Settings shows automatic waiting reason for occupied seat', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('1 agent(s) are running (upgrade_fixture). Automatic update will wait until they finish. You can also update from Settings.'));
   record('occupied seat automatic apply waits without installer handoff', { app: stillRunningApp, daemonPid: occupiedDaemon.pid, seatPid: started.pid });
 
   // Explicit Restart to update still hands off to NSIS and surfaces the code-20 reason in Settings.
+  await ui('click', 'restart-update');
+  await until('verified update before occupied setup', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
   await ui('click', 'restart-update');
 
   const occupiedSetup = await until('NSIS setup refuses occupied seat with code 20', async () => readSetupResult(), value => value && value.toVersion === '0.164.9' && value.outcome === 'refused' && value.code === 20);
@@ -370,7 +386,9 @@ try {
   assert.ok((await run(node, [cli, 'update', '--auto', 'off'])).includes('Automatic updates: off'));
   await ui('settings');
   await ui('click', 'check-updates');
-  await until('Hop 2 N2 candidate with automatic updates off', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.10') && text.includes('Automatic updates are off. Choose Restart to update.'));
+  await until('Hop 2 N2 candidate with automatic updates off', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.10') && text.includes('Automatic updates are off. Choose Download update.'));
+  await ui('click', 'restart-update');
+  await until('verified N2 before restart', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
   await ui('click', 'restart-update');
   await until('Hop 2 N2 installed on disk', async () => installed(), version => version === '0.164.10');
   const hop2Setup = await until('Hop 2 setup result updated to 0.164.10', async () => readSetupResult(), value => value && value.toVersion === '0.164.10' && value.outcome === 'updated' && value.code === 0);

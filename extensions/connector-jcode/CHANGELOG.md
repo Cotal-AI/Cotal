@@ -1,5 +1,19 @@
 # @cotal-ai/connector-jcode
 
+## 0.196.0
+
+### Minor Changes
+
+- 553423c: On Linux, a running managed Jcode seat can be forked into a new agent through the Manager's live fork source. The seat exports its current session from its own home with its journal applied, 2 MiB at most, and refuses while it runs a turn or while an operator TUI is attached. The new agent checks the export against the approved revision, session and folder, writes its fork the same way as an explicit resume, and records an opaque reference instead of the source session id.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+No changes in this release.
+
 ## 0.193.1
 
 No changes in this release.

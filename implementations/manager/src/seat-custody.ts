@@ -16,7 +16,7 @@ import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
 /** Keep launch provenance independent of status and runtime wire contracts. */
-export function watchConnectorHolder(handle: AgentHandle, holder: ReturnType<typeof retainConnectorSeat>): void {
+export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<ReturnType<typeof retainConnectorSeat>>): void {
   if (!holder.active) return;
   holder.launched(handle.pid);
   // A released handle may outlive its Manager. Only an authoritative exit removes
@@ -31,7 +31,7 @@ export interface SeatCustodyDeps {
   runtimeFor: (kind: string) => Runtime;
   requiredRuntime: () => Runtime;
   withLifecycleExecutor: <T>(pin: { owner: string; actor: string; lifecycleUid: string; alias: string }, fn: (t: LifecycleStateTransport) => Promise<T>) => Promise<T>;
-  watchConnectorHolder: (handle: AgentHandle, holder: ReturnType<typeof retainConnectorSeat>) => void;
+  watchConnectorHolder: typeof watchConnectorHolder;
   resumeEntryOf: (agent: ManagedAgent) => ManagerResumeAgent;
   inventoryReferenceError: (entry: ManagerResumeAgent) => string | undefined;
   registerAgent: (name: string, agent: ManagedAgent) => void;
@@ -108,7 +108,7 @@ export class SeatCustody {
    *  own id instead would leave every durable record addressing a seat that does not exist, so the
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
   async spawnCustodied(runtime: Runtime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false): Promise<AgentHandle> {
-    const holder = retainConnectorSeat(this.managerInstanceId, name, localLaunch);
+    const holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
     const handle = runtime.spawn(name, spec, cwd, reserved);
     this.deps.watchConnectorHolder(handle, holder);
     if (reserved === undefined) return handle;

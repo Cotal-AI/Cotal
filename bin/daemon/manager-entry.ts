@@ -9,7 +9,6 @@ import { bindManagerCleanup } from "./manager-cleanup.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { managerStartupCode } from "./manager-start-failure.js";
 import { serveManagerUnit } from "./manager-unit.js";
-import { logManagerUnit } from "./manager-unit-log.js";
 import { matchesManagerInvocation, readManagerWithdrawal } from "./manager-withdrawal.js";
 
 // Reports are observational. Teardown still obtains authority directly after its parent leaves.
@@ -32,11 +31,11 @@ const command: Command = {
   // The daemon supplies a registered, pinned space. Start against its own authority so a catalog
   // outage does not prevent the child from reporting the cause through its parent channel.
   prepareMeshTarget: false,
-  flags: [...stock.flags ?? [], { name: "session-directory", type: "string", description: "the owning machine daemon's private sign-in directory" }, { name: "expected-connector-generation", type: "string", description: "the generation captured by the owning daemon" }, { name: "supervised-linux-manager", type: "string", description: "run under the named independent Linux Manager unit" }, { name: "supervised-launchd-manager", type: "string", description: "run under the named independent Manager LaunchAgent" }, { name: "explicit-daemon-home", type: "boolean", description: "use the explicit daemon home endpoint" }],
+  flags: [...stock.flags ?? [], { name: "session-directory", type: "string", description: "the owning machine daemon's private sign-in directory" }, { name: "expected-connector-generation", type: "string", description: "the generation captured by the owning daemon" }, { name: "supervised-linux-manager", type: "string", description: "run under the named independent Linux Manager unit" }, { name: "supervised-launchd-manager", type: "string", description: "run under the named independent Manager LaunchAgent" }, { name: "supervised-windows-manager", type: "string", description: "run under the named independent Windows Manager task" }, { name: "explicit-daemon-home", type: "boolean", description: "use the explicit daemon home endpoint" }],
   async run(args) {
     const home = args.values["session-directory"];
     const supervised = process.platform === "linux" ? args.values["supervised-linux-manager"]
-      : process.platform === "darwin" ? args.values["supervised-launchd-manager"] : undefined;
+      : process.platform === "darwin" ? args.values["supervised-launchd-manager"] : process.platform === "win32" ? args.values["supervised-windows-manager"] : undefined;
     if (typeof home !== "string" || (!supervised && (!process.connected || parentGone))) throw new CommandFailure("refused", "USAGE_INVALID", "the machine Manager requires its daemon's session directory and control channel");
     try { checkDir(home); }
     catch (error) { report({ kind: "manager-start-failure", code: managerStartupCode(error) }); throw error; }
@@ -54,7 +53,6 @@ const command: Command = {
       const row = target && typeof space === "string" ? readManagerWithdrawal(home, space) : undefined;
       return !!(row?.local && !row.completed && target && matchesManagerInvocation(row, target));
     } };
-    if (unit) logManagerUnit(process.cwd());
     provider.managerServiceAuthority = async (request) => {
       bindManagerCleanup(home, request.request.space, request.request.instanceId);
       control.send({ kind: "manager-instance", instanceId: request.request.instanceId });

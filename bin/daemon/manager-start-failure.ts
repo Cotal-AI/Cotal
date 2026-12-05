@@ -2,6 +2,7 @@ import { EndpointRefusal } from "./endpoint.js";
 
 const failures = {
   "connector-setup-failed": { message: "Cotal could not set up the connections to your agent apps on this computer.", action: "repair" },
+  "connector-generation-mismatch": { message: "The agent app connectors do not match this Cotal installation.", action: "repair" },
   "sign-in-required": { message: "Cotal needs a fresh sign-in for this space on this computer.", action: "sign-in" },
   "folder-protection": { message: "Cotal cannot access a folder it needs on this computer.", action: "none" },
   "update-pending": { message: "Cotal must finish updating on this computer before it can start the Manager.", action: "none" },
@@ -12,6 +13,8 @@ const failures = {
 } as const;
 
 export type ManagerStartFailureCode = keyof typeof failures;
+
+export const repairConnectorGeneration = "Choose Repair in Background service in the app.";
 
 export function isManagerStartFailureCode(code: unknown): code is ManagerStartFailureCode {
   return typeof code === "string" && Object.hasOwn(failures, code);

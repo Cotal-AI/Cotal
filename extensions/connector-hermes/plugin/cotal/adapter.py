@@ -95,6 +95,9 @@ class CotalAdapter(BasePlatformAdapter):
         # its processing completes, so the id is not reused. The sidecar starts the owner's next
         # turn only while this is empty (``busy``).
         self._busy: dict[int, tuple[Any, Optional[str]]] = {}
+        # How many operator turns the gateway has started, so a live fork read can tell that none
+        # started and finished while it read.
+        self._operator_turns = 0
         self._listing_models = False
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
@@ -260,6 +263,7 @@ class CotalAdapter(BasePlatformAdapter):
     async def on_processing_start(self, event: MessageEvent) -> None:
         """The gateway began processing a message: a turn starts (journal.py)."""
         if getattr(event.source, "chat_id", None) == OPERATOR_CHAT:
+            self._operator_turns += 1
             journal.operator_turn_started()
         key = uuid.uuid4().hex
         logged = journal.processing_started(key)
@@ -379,6 +383,8 @@ class CotalAdapter(BasePlatformAdapter):
             work = self._model_choices
         elif frame.get("t") in ("native", "native_act"):
             work = lambda: self._native(frame)  # noqa: E731
+        elif frame.get("t") == "fork_source":
+            work = lambda: self._fork_source(frame)  # noqa: E731
         loop = self._loop
         if work is None or loop is None:
             self._client.answer(request_id, error="the gateway is not running" if work else f"unknown request {frame.get('t')!r}")
@@ -460,6 +466,24 @@ class CotalAdapter(BasePlatformAdapter):
             raise RuntimeError("the gateway gave the cotal adapter no runner, so its native controls cannot be read")
         call = native.act if frame.get("t") == "native_act" else native.read
         return await asyncio.to_thread(call, runner, self._operator_source(), frame)
+
+    async def _fork_source(self, frame: dict) -> dict:
+        """The operator session's export for a live fork (native.fork_source), refused while an
+        operator message is in progress or when an operator turn started during the read."""
+        runner = self.gateway_runner
+        if runner is None:
+            raise RuntimeError("the gateway gave the cotal adapter no runner, so its session cannot be read")
+        source = self._operator_source()
+        turns = self._operator_turns
+        if self._operator_busy():
+            raise native.NativeRefused("failed-precondition", "wait for the Hermes turn to finish")
+        export = await asyncio.to_thread(native.fork_source, runner, source, frame.get("directory"))
+        if self._operator_turns != turns or self._operator_busy():
+            raise native.NativeRefused("failed-precondition", "the Hermes session changed during the fork read")
+        return export
+
+    def _operator_busy(self) -> bool:
+        return any(getattr(source, "chat_id", None) == OPERATOR_CHAT for source, _ in self._busy.values())
 
     def _maybe_ack(self, msg: dict, fut: Any) -> None:
         """Ack a message on the mesh stream once it has been surfaced into a turn.

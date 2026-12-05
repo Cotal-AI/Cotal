@@ -67,7 +67,7 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
       if (cmd === "app_update_apply") { applyArgs.push({ explicit: args.explicit }); return options.appUpdate ?? { phase: "unconfigured" }; }
       if (cmd === "move_to_applications") { moveArgs.push(args as Record<string, unknown>); if (options.moveFails) throw options.moveFails; return; }
       if (cmd === "open_installed_app") { if (options.openFails) throw options.openFails; return; }
-      if (cmd === "app_update_download") return { phase: "ready", version: options.appUpdate?.version };
+      if (cmd === "app_update_download") return options.appUpdate = { phase: "ready", version: options.appUpdate?.version };
       if (cmd === "open_browser") {
         urls.push(args.url!);
         if (urls.length === options.browserFailureAt) throw "The browser could not be opened.";
@@ -351,10 +351,13 @@ test("manual updater offers one explicit install even when automatic updates are
     a.options.appUpdate = { phase: "available", version: "0.165.0" };
     await a.click("check-updates");
     assert.match(a.node("settings-update-summary").textContent!, /0\.165\.0/);
-    assert.equal(a.node("restart-update").hidden, false, "the found update has a manual install button");
+    assert.equal(a.node("restart-update").textContent, "Download update");
     assert.equal(a.node("settings-download-row").hidden, true, "there is no competing installer button");
     await a.emit("desktop-hidden");
     assert.deepEqual(a.applyArgs, [], "the off setting still blocks automatic installation");
+    await a.click("restart-update");
+    assert.deepEqual(a.applyArgs, [], "downloading does not install");
+    assert.equal(a.node("restart-update").textContent, "Restart to update");
     await a.click("restart-update");
     assert.deepEqual(a.applyArgs, [{ explicit: true }]);
     assert.equal(a.node<HTMLInputElement>("update-preference").checked, false);
@@ -374,6 +377,8 @@ test("an unreadable automatic update preference is not off and does not block ex
     assert.equal(a.node("restart-update").hidden, false);
     await a.emit("desktop-hidden");
     assert.deepEqual(a.applyArgs, [], "unknown never grants unattended consent");
+    await a.click("restart-update");
+    assert.equal(a.node("restart-update").textContent, "Restart to update");
     await a.click("restart-update");
     assert.deepEqual(a.applyArgs, [{ explicit: true }]);
 
@@ -536,7 +541,7 @@ test("desktop updates wait while visible and use the manifest answer", async () 
 
 test("Mac and Windows restart are explicit native admission requests and hidden notification is automatic", async () => {
   for (const platform of ["darwin", "win32"] as const) {
-    const a = await app({ installed: true, connected: true, platform, appUpdate: { phase: "available", version: "0.165.0" } });
+    const a = await app({ installed: true, connected: true, platform, appUpdate: { phase: "ready", version: "0.165.0" } });
     try {
       await a.emit("desktop-open-settings");
       assert.equal(a.node("restart-update").hidden, false);
@@ -561,9 +566,9 @@ test("automatic tick retries wait ten minutes but hide, fresh check and button a
     await a.click("check-updates");
     assert.equal(a.applyArgs.length, initial + 2, "fresh check bypasses tick cooldown");
     await a.click("restart-update");
-    assert.equal(a.applyArgs.length, initial + 3, "explicit button bypasses tick cooldown");
+    assert.equal(a.applyArgs.length, initial + 2, "manual download does not invoke apply");
     a.advance(600_001); await a.tick();
-    assert.equal(a.applyArgs.length, initial + 4, "tick retries after ten minutes");
+    assert.equal(a.applyArgs.length, initial + 3, "tick retries after ten minutes");
   } finally { a.dom.window.close(); }
 });
 
@@ -584,6 +589,8 @@ test("relaunch after a refused Windows setup shows code 20 in Settings without i
     await a.emit("desktop-open-settings");
     assert.match(a.node("settings-update-summary").textContent!, /Version 0\.165\.0 is available\. Setup code 20: 1 agent\(s\) are running/);
     assert.equal(a.node("restart-update").hidden, false);
+    await a.click("restart-update");
+    assert.equal(a.node("restart-update").textContent, "Restart to update");
     await a.click("restart-update");
     assert.equal(a.applyArgs.length, 1);
     assert.equal(a.applyArgs[0]!.explicit, true);
@@ -1433,6 +1440,41 @@ test("personal space is selected without a chooser and still requires consent", 
     assert.equal(a.node("space-panel").hidden, true);
     assert.match(a.node("selected-space").textContent!, /your personal space, My team/);
     assert.equal(a.calls.filter(r => r.op === "setup").length, 0);
+  } finally { a.dom.window.close(); }
+});
+
+test("Add to another space refreshes the catalog before claiming all spaces are connected", async () => {
+  const options = { installed: true, connected: true, count: 1 };
+  const a = await app(options);
+  try {
+    const select = a.node<HTMLSelectElement>("space");
+    assert.equal(select.querySelector('[value="other"]'), null);
+    options.count = 2; // The account gained a space since Desktop first read it.
+    const start = a.calls.length;
+    await a.click("another-space");
+    assert.equal(a.calls.slice(start).filter(r => r.op === "spaces" && r.refresh === true).length, 1);
+    assert.equal(select.querySelector<HTMLOptionElement>('[value="other"]')?.disabled, false);
+    assert.equal(select.querySelector<HTMLOptionElement>('[value="team"]')?.disabled, true);
+    assert.equal(select.value, "");
+    assert.equal(a.node("space-panel").hidden, false);
+    assert.equal(a.node("no-other-spaces").textContent, "");
+    assert.equal(a.calls.slice(start).some(r => r.op === "setup" || r.op === "service-disconnect"), false);
+  } finally { a.dom.window.close(); }
+});
+
+test("Add to another space offers a retry instead of an all-connected verdict after refresh fails", async () => {
+  const options = { installed: true, connected: true, ownProviderFailed: true, count: 1 };
+  const a = await app(options);
+  try {
+    await a.click("another-space");
+    assert.doesNotMatch(a.node("no-other-spaces").textContent!, /Every space/);
+    assert.equal(a.node("sync").closest("[hidden]"), null);
+    assert.match(a.node("no-other-spaces").textContent!, /could not.*refresh|could not.*check/i);
+    options.ownProviderFailed = false; options.count = 2;
+    await a.click("sync");
+    assert.equal(a.node<HTMLSelectElement>("space").querySelector<HTMLOptionElement>('[value="other"]')?.disabled, false);
+    assert.equal(a.node("no-other-spaces").textContent, "");
+    assert.equal(a.calls.some(r => r.op === "setup" || r.op === "service-disconnect"), false);
   } finally { a.dom.window.close(); }
 });
 

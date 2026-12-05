@@ -1,5 +1,26 @@
 # @cotal-ai/connector-claude-code
 
+## 0.196.0
+
+### Minor Changes
+
+- f734c8d: Claude Code live forks. On Linux, a running managed Claude Code seat can be forked into a new agent through the Manager's live fork source. The seat's command mod now reports whether a main turn is running, how many have started and the session id. The seat reads its transcript, 2 MiB at most, only between two such answers that agree it is idle, and reads it twice. The new agent checks the snapshot against the approved revision, session and folder, and forks it the same way as a saved session. The source session is left unchanged and keeps running.
+
+### Patch Changes
+
+- 3bd49c4: Claude Code launches reject unsupported provider-prefixed model IDs supplied through `--opt model=`. Bedrock inference-profile ARNs remain valid.
+- a30041c: Claude Code on Windows now shows a restart reminder when a Cotal update leaves the current conversation running an older plugin. The hook uses the process creation time to distinguish reused process IDs.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+### Patch Changes
+
+- 8eb4613: Claude Code can receive a once task on a main-agent tool call when the turn starts without a prompt hook. The task is still confirmed only when its hook handoff is acknowledged.
+
 ## 0.193.1
 
 ### Patch Changes

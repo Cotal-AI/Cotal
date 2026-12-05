@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateNotice, appliedUpdateSummary, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
+import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -165,6 +165,7 @@ function renderConnectionTitle(title: string, surface: SurfaceState): void {
 async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   if (tick && Date.now() < nextAppApplyTick) return;
   if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || (!explicit && autoUpdates !== true) || !appUpdate?.version || appUpdate.moveRequired) return;
+  if (!explicit && !["available", "ready"].includes(appUpdate.phase)) return;
   appApplyRunning = true;
   if (explicit) { appliedUpdate = undefined; text("settings-message", ""); }
   renderSettings();
@@ -172,11 +173,26 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   const fromBanner = explicit && !settingsOpen;
   try {
     appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit });
-    // A failed update keeps Restart to update in the banner, so its reason ends with that step.
-    if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `Desktop update failed: ${appUpdate.reason}. Choose Restart to update to try again.` : appUpdate.reason, true);
+    if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `Desktop update failed: ${appUpdate.reason}. Choose Try again.` : appUpdate.reason, true);
   }
   catch (error) { const message = error instanceof Error ? error.message : String(error); text("settings-message", message); if (fromBanner) notice(message, true); }
   finally { if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; renderSettings(); }
+}
+async function chooseAppUpdate(): Promise<void> {
+  if (appUpdate?.phase !== "download-failed" && (appUpdate?.phase !== "available" || updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate))) {
+    await applyAppUpdate(true);
+    return;
+  }
+  if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !appUpdate.version || appUpdate.moveRequired) return;
+  appApplyRunning = true;
+  installerMessage = undefined;
+  text("settings-message", "");
+  renderSettings();
+  try { appUpdate = await invoke<AppUpdate>("app_update_download"); }
+  catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (settingsOpen) text("settings-message", message); else notice(message, true);
+  } finally { appApplyRunning = false; renderSettings(); }
 }
 /** Install again after setup stopped partway. Checks for an update when the updater holds none (right
  *  after launch, or before the first check), then applies whatever verified version it offers: the
@@ -293,7 +309,7 @@ async function openInstaller(): Promise<void> {
       releaseVersion = version;
     }
     const link = installerLink(version, appPlatform, appArch, releaseVersion === version ? releaseAssets : [], linuxPackage);
-    installerMessage = link.available ? "Install the downloaded version, then reopen Cotal." : linuxFormatUnknown() ? `${UNKNOWN_INSTALL}, so it opened the release page. Choose the .deb or .rpm there.` : releaseFailed === version ? "Cotal couldn't confirm the installer. Opening the release page." : "No installer for this platform is on this release. Opening its release page.";
+    installerMessage = link.available ? "Opening the installer download in your browser." : linuxFormatUnknown() ? `${UNKNOWN_INSTALL}, so it opened the release page. Choose the .deb or .rpm there.` : releaseFailed === version ? "Cotal couldn't confirm the installer. Opening the release page." : "No installer for this platform is on this release. Opening its release page.";
     text("settings-last-check", installerMessage); announce(installerMessage);
     await invoke("open_browser", { url: link.url });
   } catch (error) { installerMessage = error instanceof Error ? error.message : String(error); text("settings-last-check", installerMessage); announce(installerMessage); notice("The release could not be checked. Try again.", true); }
@@ -358,10 +374,14 @@ function renderSettings(): void {
   el("applied-update-retry").hidden = !applied || onCard || !updateStillClosing(appliedUpdate) || !(appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase));
   const checking = manualCheckRunning || (appCheckRunning && acknowledgedCheck);
   const moveRequired = appPlatform === "darwin" && appUpdaterConfigured() && appUpdate?.moveRequired === true;
-  const canRestart = !moveRequired && ["darwin", "win32"].includes(appPlatform) && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
-  el("restart-update").hidden = !canRestart;
+  const selfUpdating = appUpdaterConfigured() && ["darwin", "win32"].includes(appPlatform);
+  const phase = appUpdate?.phase;
+  const downloadFailure = appUpdate?.phase === "download-failed" ? appUpdateSummary(appUpdate, autoUpdates) : undefined;
+  const downloadFailed = downloadFailure !== undefined;
+  const canUpdate = !moveRequired && selfUpdating && appUpdate?.version && ["available", "ready", "failed", "download-failed"].includes(appUpdate.phase);
+  el("restart-update").hidden = !canUpdate;
   // After setup found Cotal still closing, or stopped partway, running the same update again is the one fix (rule 0).
-  const restartLabel = updateStillClosing(appliedUpdate) ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : "Restart to update";
+  const restartLabel = downloadFailed ? "Retry download" : updateStillClosing(appliedUpdate) || phase === "failed" ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : phase === "ready" ? "Restart to update" : "Download update";
   text("restart-update", restartLabel);
   text("update-restart", restartLabel);
   // Settings and the banner offer the same move step: Move to Applications, then Open Cotal from Applications once
@@ -371,16 +391,11 @@ function renderSettings(): void {
   const moveLabel = MOVE_LABELS[moveNext];
   el("move-update").hidden = !moveShown;
   text("move-update", moveLabel);
-  // The banner offers the same action as Settings. Where the built-in updater runs (macOS and Windows) the
-  // installer is offered only while the newest release is still being prepared: otherwise it is Restart to
-  // update, Move to Applications for a temporary copy, or no action while the verified download is still
-  // arriving. A build that cannot update itself always downloads.
-  const selfUpdating = appUpdaterConfigured() && ["darwin", "win32"].includes(appPlatform);
   // While the newest release is still being prepared the updater has nothing to install yet, so the banner
   // says what Settings says and offers the installer Settings offers.
   const preparing = selfUpdating && appUpdate?.phase === "preparing";
-  const bannerAction = moveRequired ? moveShown ? "move" : undefined : canRestart ? "restart" : selfUpdating && !preparing ? undefined : "download";
-  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : selfUpdating && appUpdate?.phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired && moveReason ? `Cotal ${latest} is available. ${moveReason}` : moveShown ? `Cotal ${latest} is available. ${moveNext === "open" ? "Open Cotal from Applications" : "Move Cotal to Applications"} to update it.` : `Cotal ${latest} is available.`);
+  const bannerAction = moveRequired ? moveShown ? "move" : undefined : canUpdate ? "restart" : selfUpdating && !preparing ? undefined : "download";
+  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : downloadFailure ?? (selfUpdating && phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired && moveReason ? `Cotal ${latest} is available. ${moveReason}` : moveShown ? `Cotal ${latest} is available. ${moveNext === "open" ? "Open Cotal from Applications" : "Move Cotal to Applications"} to update it.` : `Cotal ${latest} is available.`));
   el("update-restart").hidden = bannerAction !== "restart";
   el("update-move").hidden = bannerAction !== "move";
   text("update-move", moveLabel);
@@ -396,7 +411,7 @@ function renderSettings(): void {
     delete el("settings-update-summary").dataset.updateState;
   }
   const checkedAt = appUpdaterConfigured() ? appUpdate?.checkedAt === undefined ? undefined : new Date(appUpdate.checkedAt).toISOString() : updateStatus?.lastCheck;
-  text("settings-last-check", installerMessage ?? releaseRow?.lastCheck ?? lastChecked(checkedAt));
+  text("settings-last-check", (downloadFailed ? undefined : installerMessage) ?? releaseRow?.lastCheck ?? lastChecked(checkedAt));
   const settingsMessage = el("settings-message").textContent;
   if ((!busy && !loginActive && !setupActive && settingsMessage === busyCheckMessage) ||
       (!appApplyRunning && !appMoveRunning && settingsMessage === updatingCheckMessage)) text("settings-message", "");
@@ -410,12 +425,14 @@ function renderSettings(): void {
   preference.disabled = busy || unknownPreference || (installerOnly() && appCheckRunning);
   el("update-preference-switch").hidden = unknownPreference;
   text("check-updates", appUpdaterConfigured() && autoUpdates === "unreadable" ? "Check again" : "Check now");
+  el("check-updates").hidden = downloadFailed && Boolean(canUpdate);
   const available = appVersion && newerVersion(offered, appVersion);
   // The installer list is read only where a download button can be shown.
-  if (available && offered && !moveRequired && !canRestart && releaseVersion !== offered && !releaseLoading && releaseFailed !== offered) void loadRelease(offered);
+  const showInstaller = !moveRequired && (!selfUpdating || preparing) && Boolean(available);
+  if (showInstaller && offered && releaseVersion !== offered && !releaseLoading && releaseFailed !== offered) void loadRelease(offered);
   const download = offered && (releaseVersion === offered || releaseFailed === offered) ? installerLink(offered, appPlatform, appArch, releaseVersion === offered ? releaseAssets : [], linuxPackage) : undefined;
   for (const id of ["update-download", "settings-download"]) { text(id, download?.label ?? "Checking release…"); el<HTMLButtonElement>(id).disabled = !download; }
-  el("settings-download-row").hidden = moveRequired || !!canRestart || !available;
+  el("settings-download-row").hidden = !showInstaller;
   text("settings-download-copy", !available ? "" : linuxFormatUnknown() ? `${UNKNOWN_INSTALL}, so the release page lists every download.` : `Version ${offered}. Installer availability is checked when opened.`);
   // Only a reason the person needs is shown beside the button; the version is already in the row above.
   el("settings-download-copy").toggleAttribute("data-reason", Boolean(available) && linuxFormatUnknown());
@@ -839,7 +856,7 @@ function showStage(next: Stage, focus = false): void {
   el("connected-spaces").hidden = signInCard;
   el("retry-login").hidden = addingSpace;
   el("choose-space").hidden = true;
-  el("sync").hidden = addingSpace;
+  el("sync").hidden = false;
   if (signInCard) {
     for (const id of ["retry-login", "sync", "another-space", "dashboard"]) el(id).hidden = true;
   }
@@ -1627,15 +1644,29 @@ el("choose-space").addEventListener("click", () => {
   if (!busy && selectedSpace()) { choosingSpace = false; notice(""); connection = undefined; showStage(addingSpace ? "finished" : "connect", true); void refresh(); }
 });
 el("change-space").addEventListener("click", () => { if (!busy) { addingSpace = false; choosingSpace = false; editing = false; showStage("finished", true); } });
-el("another-space").addEventListener("click", () => {
-  if (busy) return;
-  editing = true; addingSpace = true; choosingSpace = true;
+async function refreshAddSpacePicker(): Promise<void> {
   const select = el<HTMLSelectElement>("space");
-  for (const option of select.options) { option.hidden = false; option.disabled = connections.has(option.value); }
-  select.value = ""; connection = undefined;
-  text("no-other-spaces", [...select.options].some(option => option.value && !option.disabled) ? "" : "Every space in this account is already connected.");
-  notice(""); clearDetails(); progress = progressNames.map(() => "waiting"); showStage("finished", true); select.focus();
-});
+  notice(""); clearDetails(); select.value = ""; connection = undefined;
+  text("no-other-spaces", "Checking for spaces…");
+  showStage("finished");
+  try {
+    await spaces(true);
+    for (const option of select.options) option.disabled = connections.has(option.value);
+    text("no-other-spaces", [...select.options].some(option => option.value && !option.disabled) ? "" : "Every space in this account is already connected.");
+  } catch (error) {
+    select.replaceChildren(new Option("Choose a space", ""));
+    text("no-other-spaces", "Could not refresh the space list. Select Refresh spaces to try again.");
+    showRefusalDetail(error);
+  } finally {
+    // Discovery may pick a default during sign-in. Adding another space always needs a choice.
+    select.value = ""; choosingSpace = true;
+  }
+}
+el("another-space").addEventListener("click", () => void action(async () => {
+  editing = true; addingSpace = true; choosingSpace = true;
+  progress = progressNames.map(() => "waiting");
+  await refreshAddSpacePicker();
+}));
 el("retry-login").addEventListener("click", beginSignIn);
 el("sign-in-again").addEventListener("click", () => {
   if (busy) return;
@@ -1685,7 +1716,10 @@ el("disconnect").addEventListener("click", () => void action(async () => {
   applicationRefusals.delete(space); progress = progressNames.map(() => "waiting"); clearDetails();
   state(String(result.state), space); notice("");
 }));
-el("sync").addEventListener("click", () => void action(async () => { notice(""); await spaces(true); }));
+el("sync").addEventListener("click", () => void action(async () => {
+  if (addingSpace) return refreshAddSpacePicker();
+  notice(""); await spaces(true);
+}));
 el("refresh").addEventListener("click", () => void action(refresh));
 el("space").addEventListener("change", () => {
   signedInProvider = undefined; connection = undefined; selectionPending = true;
@@ -1917,8 +1951,8 @@ async function moveForUpdate(button: string): Promise<void> {
   }
   finally { appMoveRunning = false; bannerMoving = false; renderSettings(); }
 }
-el("restart-update").addEventListener("click", () => void applyAppUpdate(true));
-el("update-restart").addEventListener("click", () => { if (!el<HTMLButtonElement>("update-restart").disabled) void applyAppUpdate(true); });
+el("restart-update").addEventListener("click", () => void chooseAppUpdate());
+el("update-restart").addEventListener("click", () => void chooseAppUpdate());
 el("applied-update-retry").addEventListener("click", () => { if (!el<HTMLButtonElement>("applied-update-retry").disabled) void applyAppUpdate(true); });
 el("move-update").addEventListener("click", () => void moveForUpdate("move-update"));
 el("update-move").addEventListener("click", () => void moveForUpdate("update-move"));

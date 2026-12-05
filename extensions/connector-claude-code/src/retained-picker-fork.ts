@@ -91,7 +91,8 @@ export function retainClaudePickerFork(opts: LaunchOpts, env: NodeJS.ProcessEnv,
     const seat = seatPin(opts);
     const { id, bytes } = materializeInIsolation(reader, opts.cwd, opts.resume, snapshot);
     return withProject(opts, env, (project, pinned, store, assertCurrent) => {
-      if (store !== opts.resumeSource?.store) throw new Error("source store changed");
+      // A live seat's snapshot came from that seat; a saved session must still be in the store it was listed from.
+      if (opts.resumeSource?.snapshot === undefined && store !== opts.resumeSource?.store) throw new Error("source store changed");
       const ref = `cfr1_${randomBytes(18).toString("base64url")}`;
       const name = `${id}.jsonl`, destination = join(pinned, name), record = join(pinned, markerName(ref));
       writeSecretFileCreateOnly(destination, bytes);

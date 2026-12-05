@@ -33,9 +33,11 @@ const bundledNode = windows ? join(app, "node.exe") : join(app, "Contents", "Mac
 const appCommand = join(resources, "bin", windows ? "cotal.cmd" : "cotal");
 const prefix = windows ? join(work, "npm") : join(home, ".local", "share", "cotal");
 const cliEntry = windows ? join(prefix, "node_modules", "cotal-ai", "dist", "cotal.js") : join(prefix, "lib", "node_modules", "cotal-ai", "dist", "cotal.js");
-const launcher = windows ? join(prefix, "cotal.ps1") : join(home, ".local", "bin", "cotal");
+const launcher = windows ? join(prefix, "cotal.ps1") : order === "app-first" ? join(work, "installer bin", "cotal") : join(home, ".local", "bin", "cotal");
 const shell = userInfo().shell ?? "/bin/zsh";
-const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, SHELL: shell, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1" };
+const cleanEnv = { ...process.env };
+for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
+const env: NodeJS.ProcessEnv = { ...cleanEnv, HOME: home, SHELL: shell, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1" };
 const cwd = work;
 const run = (file: string, args: string[], input?: string) => execFileSync(file, args, { env, cwd, input, timeout: 180_000, encoding: "utf8" }).trim();
 const ps = (script: string) => run(join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), [
@@ -43,6 +45,8 @@ const ps = (script: string) => run(join(process.env.SystemRoot!, "System32", "Wi
 ]);
 const psQuote = (value: string) => `'${value.replaceAll("'", "''")}'`;
 const freshPath = "$env:Path = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User')) | Where-Object { $_ }) -join ';'";
+const minimalPath = "/usr/bin:/bin:/usr/sbin:/sbin";
+let appVersion: string;
 
 if (windows) {
   // npm expects its prefix to be on PATH before a global install; put it there in both orders.
@@ -70,8 +74,8 @@ async function installApp(): Promise<void> {
     } finally { desktop.kill(); } // Only the app process launched above; no service is installed.
   }
   assert.ok(existsSync(join(runtime, "desktop-runtime.json")), "installed app runtime marker");
-  const version = run(bundledNode, [entry, "--version"]);
-  assert.match(version, /^cotal-ai \d+\./);
+  appVersion = run(bundledNode, [entry, "--version"]).split(/\r?\n/, 1)[0]!;
+  assert.match(appVersion, /^cotal-ai \d+\./);
   // Replay the same stdin request as the app's sidecar bridge, with the current user PATH on Windows.
   const updatedPath = windows ? ps(`${freshPath}; [Console]::Write($env:Path)`) : undefined;
   const reply = execFileSync(bundledNode, [entry, "daemon", "desktop"], {
@@ -117,7 +121,7 @@ function terminalCommand(): string {
     } else {
       // Start without the driver's PATH: the app and shell installer must supply theirs on login.
       const result = spawnSync(shell, ["-lic", "command -v cotal && cotal --version"], {
-        cwd, env: { ...env, PATH: "/usr/bin:/bin:/usr/sbin:/sbin" }, encoding: "utf8", timeout: 120_000,
+        cwd, env: { ...env, PATH: minimalPath }, encoding: "utf8", timeout: 120_000,
       });
       assert.equal(result.status, 0, `fresh shell: ${result.stdout}\n${result.stderr}\n${result.error ?? ""}`);
       output = result.stdout.trim();
@@ -130,12 +134,68 @@ function terminalCommand(): string {
   return realpathSync(launched);
 }
 
+function assertAppLauncher(): void {
+  writeFileSync(trace, "");
+  const result = spawnSync(launcher, ["--version"], {
+    cwd, env: { ...env, PATH: minimalPath, NODE_OPTIONS: `--require "${preload}"` }, encoding: "utf8", timeout: 120_000,
+  });
+  assert.equal(result.status, 0, `${launcher}: ${result.stdout}\n${result.stderr}\n${result.error ?? ""}`);
+  assert.equal(result.stdout.split(/\r?\n/, 1)[0], appVersion);
+  const launched = readFileSync(trace, "utf8").split(/\r?\n/)[0];
+  assert.ok(launched, `recorded the entry executed by ${launcher}`);
+  assert.equal(realpathSync(launched), realpathSync(entry));
+}
+
 const editedLine = windows ? "\r\n# local edit\r\n" : "\n# local edit\n";
+
+function checkAppFirstInstaller(): void {
+  const version = appVersion.replace(/^cotal-ai /, "");
+  const install = (selected: string, ...args: string[]) => spawnSync("/bin/sh", [join(repo, "install.sh"),
+    "--yes", "--no-setup", "--no-modify-path", "--version", selected, ...args], {
+    cwd, env: { ...env, COTAL_BIN_DIR: dirname(launcher) }, encoding: "utf8", timeout: 180_000,
+  });
+  const output = (result: ReturnType<typeof install>) => `${result.stdout}\n${result.stderr}\n${result.error ?? ""}`;
+  const dryRun = install(version, "--dry-run");
+  assert.equal(dryRun.status, 0, output(dryRun));
+  assert.match(output(dryRun), /Would write a launcher/);
+  assert.ok(!existsSync(dirname(launcher)) && !existsSync(prefix));
+  console.log("app-first: dry run reports the launcher and writes neither launcher directory nor runtime");
+
+  const other = version === "0.0.1" ? "0.0.2" : "0.0.1";
+  const mismatch = install(other);
+  assert.equal(mismatch.status, 1, output(mismatch));
+  assert.ok(output(mismatch).includes(`provides Cotal ${version}, so this installer will not add Cotal ${other} beside it.`));
+  assert.ok(!existsSync(dirname(launcher)) && !existsSync(prefix));
+  console.log("app-first: a mismatched version is refused before writing the launcher or runtime");
+
+  const first = install(version);
+  assert.equal(first.status, 0, output(first));
+  assertAppLauncher();
+  console.log("app-first: the explicit launcher runs the app runtime at the requested version");
+  const original = readFileSync(launcher);
+  const again = install(version);
+  assert.equal(again.status, 0, output(again));
+  assert.deepEqual(readFileSync(launcher), original);
+  console.log("app-first: the second install exits 0 and preserves the launcher bytes");
+
+  for (const [label, bytes] of [["foreign file", Buffer.from("#!/bin/sh\nexit 42\n")],
+    ["hand-edited forwarder", Buffer.concat([original, Buffer.from(editedLine)])]] as const) {
+    writeFileSync(launcher, bytes);
+    const refused = install(version);
+    assert.equal(refused.status, 1, output(refused));
+    assert.match(output(refused), /This computer has two Cotal installations/);
+    assert.deepEqual(readFileSync(launcher), bytes);
+    console.log(`app-first: ${label} is refused and preserved byte for byte`);
+  }
+  writeFileSync(launcher, original);
+}
+
 let edited: Buffer | undefined;
 if (order === "app-first") {
   await installApp();
   assert.equal(terminalCommand(), realpathSync(entry), `app alone runs ${appCommand}`);
-  installTerminal();
+  if (windows) installTerminal();
+  else checkAppFirstInstaller();
 } else {
   installTerminal();
   assert.equal(terminalCommand(), realpathSync(cliEntry), "terminal-only install is runnable");
@@ -155,4 +215,5 @@ if (edited) {
   if (!preserved) failures.push(`edited launcher was lost: ${relative(home, launcher)}`);
 }
 assert.deepEqual(failures, [], `${process.platform} ${order}: ${failures.join("; ")}`);
+if (!windows) assertAppLauncher();
 console.log(`${process.platform} ${order}: terminal and app use the bundled runtime`);

@@ -240,10 +240,11 @@ A macOS or Windows build without an updater key checks GitHub Releases at launch
 runs, even when the background service is stopped. **Download update** opens the installer for this
 computer. Settings keeps **Notify me about updates** and **Check now**. Configured macOS and Windows builds
 request the manifest again on **Check now** rather than using the automatic daily cache.
-They download and replace the installation only before a window appears, with all windows hidden,
-or after **Restart to update**. Sign-in, setup and connection operations hold that work back.
-Turning off **Install updates automatically** does not remove **Restart to update**. If you
-opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
+Choose **Download update** to download while the window is open. If the connection drops
+or stops sending data for 30 seconds, choose **Retry download**. Once Cotal verifies the download,
+choose **Restart to update**. These buttons also work with **Install updates automatically** off.
+Automatic updates still run with all windows hidden. Sign-in, setup and connection operations hold
+that work back. If you opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
 The app relaunches after replacement, then waits for the target background service and ready
 inventories before reporting success. Linux deb/rpm builds still use the [package installer](computers.mdx).
 There is no automatic rollback.
@@ -256,6 +257,8 @@ The check runs in the background. The entry screen and help requests neither che
 JSON, plain, CI and redirected output receive no notice.
 Version output reports the cached update state without waiting for the registry. If the recorded
 updater is still running, version output says to wait rather than asking you to restore the update.
+When a running Manager receives a spawn during an installation change, it waits before launching
+the seat and keeps answering other requests. If the lock wait expires, retry once the update finishes.
 
 Before replacing the global package, the updater verifies both the target and previous release
 archives and fetches the installed first-party extensions with their dependency closures in a
@@ -488,7 +491,7 @@ Managers answering. It does not ask to stop those agents or restart the daemon i
 When the update may change the package closure or restart the global installation, it checks all
 active hosted Managers before reconciliation, even with `--space`.
 It pins each status request for a Manager that cannot be retained to its instance and refuses
-unreadable custody or a non-answering Manager. On Linux and macOS, an installed service that supports
+unreadable custody or a non-answering Manager. On Linux, macOS and Windows, an installed service that supports
 retention can update with running agents, including through `cotal update --self` and automatic
 updates. An older hosted Manager with running agents blocks a restart because restarting it would
 end them. The refusal names agents from the Manager's status and gives `cotal stop <name>` and
@@ -507,16 +510,26 @@ preservation guard before restarting the recorded native service. A refused prep
 the occupied Managers running.
 
 A direct installed `npm i -g cotal-ai@<version>` replacement is detected by the running daemon.
-It verifies the replacement entry's reported version and its recorded native service.
-Managers launched in separate systemd user services or macOS LaunchAgents keep their agents and mesh connections when
-the background service updates or recovers from a crash. Status marks these Managers as retained
+It verifies the replacement entry's reported version and its recorded native service. Hosted Managers
+run in separate systemd user services on Linux, LaunchAgents on macOS, and per-user scheduled
+tasks on Windows. They keep their agents and mesh connections when the background service updates
+or recovers from a crash. Status marks these Managers as retained
 and reports the version they started with. Managers launched after activation use the new version.
+On Linux, Cotal copies the running Node executable into private storage when it retains the
+background service or a hosted Manager. Setup from an installed CLI works when another account
+owns its Node executable or when the executable is writable by other users. Installations with
+dependencies outside the CLI package start hosted Managers from the installed CLI.
 For a first upgrade from Linux Cotal 0.192.0, the installed service switches automatically after
 its agents finish. The updated app can use the controls the running service supports during that
 time. Updates initiated by older releases have not been qualified for this behavior.
 On macOS, a first upgrade from 0.192.0 or 0.193.1 also waits for its agents to finish. A Manager
 started by one of those releases cannot survive its service restarting. Later upgrades can activate
 while Managers started in separate LaunchAgents are still hosting agents.
+On Windows, a first update from 0.192 or 0.193 waits while an older service still hosts live agents.
+After their work finishes and the new service starts, subsequent updates can retain its Managers.
+Stopping or removing the Windows background service still stops its hosted Managers and agents,
+including when the service process is already down. Signing out stops the independent Managers
+hosted for that sign-in.
 
 For Managers outside machine-daemon hosting, `update` reads the selected running manager before
 disk reconciliation. A machine with no recorded
@@ -685,6 +698,18 @@ without the installer's external launcher. The vendored Node runtime's own npm p
 used. A missing or redirected global bin link, a conflicting `npm_config_prefix`, or an npm
 root that disagrees with that prefix refuses before installation. Local/npx copies and source
 checkouts still install a separate global copy; Windows keeps npm's configured global root.
+
+On Windows, your account must own the connector retention directory. Other ordinary accounts
+must be unable to write it, delete its contents, or replace its parent directories. The path
+check refuses a drive root owned by Network Service. If connector reconciliation refuses, the
+npm updater attempts to restore the previous version.
+The CLI checks Windows extension staging and rollback scratch paths under the global config
+folder with the same drive-root ownership and access rules. The separate `COTAL_HOME` write
+check applies POSIX permissions only.
+
+If connector retention refuses because another account can delete a folder's contents, the npm
+self-update reports that folder in the CLI. Cotal Desktop's Updates settings run the desktop
+installer and cannot retry the npm update.
 
 From 0.167.1, self-update restores owner write permission on user-owned package, `dist`,
 `node_modules` and `lib` directories before checking release archives. It leaves file modes and

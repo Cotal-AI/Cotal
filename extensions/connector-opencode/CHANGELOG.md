@@ -1,5 +1,24 @@
 # @cotal-ai/connector-opencode
 
+## 0.196.0
+
+No changes in this release.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+### Minor Changes
+
+- 75b1b54: Managed OpenCode 2 seats stay reachable on the mesh while idle. They require OpenCode 2.1.2 or later in the 2.x line and exit if OpenCode unloads the Cotal plugin without reloading it.
+
+### Patch Changes
+
+- 9942d78: OpenCode 2.4.3 is the qualified build for managed native controls, Compact, model choices, and saved-session forks. The connector no longer lists OpenCode 2.0.20 for these features because managed seats already refuse that build.
+- d10dc26: Managed OpenCode 2.4.3 seats load an edited Cotal plugin and return to their original session. The replacement reuses the seat's launch settings without restoring its launch file.
+
 ## 0.193.1
 
 No changes in this release.

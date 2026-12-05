@@ -7,7 +7,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { EpEnvelopeError, loadCotalConfig, ProjectConfigTrustError, rejectionText, SEAT_MODE_OPTION, spawnEnvAllow, type Connector, type ControlEndpoint, type EpCaller, type SavedSessionInfo, type SavedSessionSource, type SeatModeInfo } from "@cotal-ai/core";
+import { EpEnvelopeError, LOCAL_FORK_SNAPSHOT_MAX_BYTES, loadCotalConfig, ProjectConfigTrustError, rejectionText, SEAT_MODE_OPTION, spawnEnvAllow, type Connector, type ControlEndpoint, type EpCaller, type SavedSessionInfo, type SavedSessionSource, type SeatModeInfo } from "@cotal-ai/core";
 import { isCommandFailure, isTrustedProject } from "@cotal-ai/workspace";
 import type { ManagerParts } from "./manager-parts.js";
 import type { Runtime } from "./runtime/index.js";
@@ -223,7 +223,8 @@ export class HarnessSessions {
     }
     if (!connector.sessions)
       return { ...modes, sessions: { supported: false, reason: `the ${agent} connector does not list saved sessions` } };
-    if (!connector.supportsResume)
+    // A connector that takes only approved sources forks a saved row through its handle alone.
+    if (!connector.supportsResume && !connector.supportsSnapshotFork)
       return { ...modes, sessions: { supported: false, reason: `${agent} seats do not fork a saved session` } };
     let envAllow: ReturnType<typeof spawnEnvAllow>;
     try { envAllow = spawnEnvAllow(loadCotalConfig(this.host.workspaceRoot(), isTrustedProject)); }
@@ -387,6 +388,26 @@ export class HarnessSessions {
         ? "resume: the saved session changed or is gone since it was listed; list the saved sessions again (harness-sessions)"
         : "resume: the saved session can no longer be read from the store it was listed from; list the saved sessions again (harness-sessions)" };
     }
-    return { sessionId: bound.sessionId, source: Object.freeze({ cwd: bound.cwd, store: bound.store, revision: bound.revision }) };
+    const capture = opts.connector.sessions.capture;
+    if (!capture) return { sessionId: bound.sessionId, source: Object.freeze({ cwd: bound.cwd, store: bound.store, revision: bound.revision }) };
+    // A launch that cannot read its store itself gets the listed row's exact bytes, read now, so the
+    // seat forks the conversation as it was listed and the record keeps no source id.
+    let snapshot: unknown;
+    try {
+      snapshot = await capture({ cwd: opts.cwd, id: bound.sessionId, store: bound.store, revision: bound.revision,
+        ...(opts.resolvedBinaries ? { resolvedBinaries: opts.resolvedBinaries } : {}), ...(opts.envAllow ? { envAllow: opts.envAllow } : {}) });
+    } catch (e) {
+      logLocal(opts.connector.name, "capture to redeem a handle failed", e);
+    }
+    if (this.handles.get(handle) !== bound || bound.expiresAt <= this.now()) {
+      this.handles.delete(handle);
+      return { refusal: stale };
+    }
+    if (bound.boundTo !== requestId) return { refusal: taken };
+    if (!(snapshot instanceof Uint8Array) || snapshot.byteLength < 1 || snapshot.byteLength > LOCAL_FORK_SNAPSHOT_MAX_BYTES) {
+      this.handles.delete(handle);
+      return { refusal: "resume: the saved session changed or is gone since it was listed; list the saved sessions again (harness-sessions)" };
+    }
+    return { sessionId: bound.sessionId, source: Object.freeze({ cwd: bound.cwd, store: bound.store, revision: bound.revision, snapshot }) };
   }
 }

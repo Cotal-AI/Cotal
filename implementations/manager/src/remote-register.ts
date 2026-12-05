@@ -77,6 +77,8 @@ export async function registerRemoteManagerAuthority(args: {
   const identity = credsClaims(prepareCreds).sub;
   const account = accountFromCreds(prepareCreds);
   let contentionDeadline: number | undefined;
+  let verifiedArtifacts = 0;
+  const verifiedHolders = new Set<string>();
   let lastProgressAt = 0;
   const onRevocationProgress: NonNullable<EpIssuanceBarrier["onRevocationProgress"]> = ({ revoked, total }) => {
     const now = Date.now();
@@ -134,6 +136,11 @@ export async function registerRemoteManagerAuthority(args: {
             await publishContractArtifact(store, bytes);
         }));
         for (const result of results) if (result.status === "rejected") throw result.reason;
+        const done = offset + results.length;
+        if (done > verifiedArtifacts) {
+          verifiedArtifacts = done;
+          console.error(`manager registration: verified ${done} of ${all.length} contract artifacts`);
+        }
       }
       console.error("manager registration: contract artifacts verified; acquiring the serving registration");
       const readClusterArtifact = async (digest: string): Promise<unknown> => {
@@ -154,6 +161,11 @@ export async function registerRemoteManagerAuthority(args: {
             const gone = await args.evict(holders);
             if (gone.length !== holders.length || holders.some((_, i) => gone[i] !== true))
               maintenanceFailure = { error: new Error("host eviction did not verify every requested holder") };
+            if (gone.length === holders.length) {
+              const before = verifiedHolders.size;
+              for (const [index, holder] of holders.entries()) if (gone[index] === true) verifiedHolders.add(holder);
+              if (verifiedHolders.size > before) console.error(`manager registration: verified eviction for ${verifiedHolders.size} superseded holders`);
+            }
             // Core still records successful verdicts before reporting any unverified holders.
             return gone;
           } catch (error) {

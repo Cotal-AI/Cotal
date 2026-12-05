@@ -1220,10 +1220,12 @@ file’s directory or correct its path, then retry the preview.
 On Linux, if the daemon home is lost while the service is still running, install can restore the service record and ask the verified daemon to restore its lifetime lock. The running service and its agents stay up. The app's Repair offers the same recovery when it can identify the installation. If it cannot verify the running service, Repair leaves it and its agents running.
 
 `spaces` lists the registry through the daemon; `--refresh` uses the daemon-held sign-in to refresh
-its catalogs. Catalog rows in the `spaces` reply include optional `kind` and `role` fields from the saved catalog entry. Local entries omit these fields. With no cached sign-in, a refresh reports `not-signed-in`; the CLI refuses with
-`AUTH_REQUIRED` (exit 2) and directs you to `cotal daemon login --idp <url>`. Saved spaces remain
-listed, and listing without `--refresh` still works. Name collisions and unreadable registrations
-are reported rather than replaced.
+its catalogs. If another process holds the catalog lock, the refresh waits while the daemon can
+still answer status requests. Catalog rows in the `spaces` reply include optional `kind` and `role`
+fields from the saved catalog entry. Local entries omit these fields. With no cached sign-in, a
+refresh reports `not-signed-in`; the CLI refuses with `AUTH_REQUIRED` (exit 2) and directs you to
+`cotal daemon login --idp <url>`. Saved spaces remain listed, and listing without `--refresh` still
+works. Name collisions and unreadable registrations are reported rather than replaced.
 Names outside the daemon's 1-64 letters, digits, underscores or hyphens count as unreadable
 registrations and are not offered in its CLI list or the desktop space selector. Their records
 remain unchanged. Listing them reports a partial outcome (exit 4).
@@ -1349,10 +1351,17 @@ spaces still answer status. Run `cotal daemon setup --space <space>` to repair t
 successful Manager readiness probe.
 Manager state stays under the daemon's own per-space directory. Its `manager.log` captures stdout
 and stderr with mode `0600`, rotates at 1 MiB, and retains one previous file as `manager.log.1`.
-Status includes `lastExit` after a crash and `lastStop` for graceful, terminated or killed shutdowns.
+Status includes `lastExit` for exits outside a requested clean shutdown and `lastStop` for graceful,
+terminated or killed shutdowns.
 A successful pinned Manager status probe clears a superseded `lastRefusal` from current status.
-A Manager that exits before readiness reports its exit code or signal as its `reason`, and
-`lastExit` adds its last stderr line. A Manager's `reason` never holds a command or a web address:
+`lastExit` distinguishes a stop by the background service at the startup deadline, a clean exit,
+a failure with an observed code or signal and recent stderr, and disappearance without an exit status.
+During startup, status includes elapsed seconds and the last startup line. The background service
+waits while startup work progresses. After 90 seconds without progress it stops the Manager and
+records the reason and last evidence in status and `manager.log`.
+During registration and goal recovery, startup lines report completed artifact checks, credential
+revocation and verified eviction, and predecessor goals examined.
+A Manager's `reason` never holds a command or a web address:
 the step to take is in `next`, which the app does not show.
 A stopped row keeps its instance and last observation, clears the PID, and names setup as its next
 step. Status emits a PID only for a retained child, never from a saved refusal record.

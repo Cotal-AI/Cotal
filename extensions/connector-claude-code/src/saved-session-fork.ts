@@ -1,7 +1,21 @@
+import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
-import type { LaunchOpts } from "@cotal-ai/core";
+import { LOCAL_FORK_SNAPSHOT_MAX_BYTES, type LaunchOpts } from "@cotal-ai/core";
 import { isClaudePickerForkRef } from "./retained-picker-fork.js";
-import { claudeLocalStore, isClaudeSessionId, readClaudeForkSnapshot } from "./saved-session-record.js";
+import { claudeLocalStore, exactClaudeTranscript, isClaudeSessionId, readClaudeForkSnapshot } from "./saved-session-record.js";
+
+/** A live seat's store, as the Manager names it for a fork of that seat. */
+const LIVE_STORE = /^live:[\x21-\x7e]{1,200}$/;
+
+/** A live seat's transcript, as the Manager captured it from that seat at the approved revision. */
+function approvedLiveSnapshot(snapshot: Uint8Array, revision: string, cwd: string, sessionId: string): string | undefined {
+  const bytes = Buffer.from(snapshot);
+  if (!bytes.length || bytes.length > LOCAL_FORK_SNAPSHOT_MAX_BYTES || bytes[bytes.length - 1] !== 10 ||
+    createHash("sha256").update(bytes).digest("hex") !== revision) return undefined;
+  let text: string;
+  try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { return undefined; }
+  return exactClaudeTranscript(text, cwd, sessionId) ? text : undefined;
+}
 
 /** Saved-session handles locate a particular record in the interactive launch store. A native flag
  * can change the record, cwd, persistence or seat mode. Handle launches use the normal typed
@@ -23,9 +37,14 @@ export function assertClaudeSavedSessionFork(opts: LaunchOpts): void {
 export function captureClaudeSavedSessionFork(opts: LaunchOpts, env: NodeJS.ProcessEnv): string | undefined {
   if (opts.resumeFromHandle !== true) return undefined;
   const { cwd, resume, resumeSource } = opts;
-  if (!cwd || !isClaudeSessionId(resume) || !resumeSource || resumeSource.cwd !== cwd)
+  if (!cwd || !isClaudeSessionId(resume) || !resumeSource || resumeSource.cwd !== cwd || (resumeSource.snapshot !== undefined && !LIVE_STORE.test(resumeSource.store)))
     throw new Error("A Claude saved-session handle has no approved local source; list the saved sessions again.");
   if (opts.validateOnly) return undefined;
+  if (resumeSource.snapshot !== undefined) {
+    const text = realpathSync(cwd) === cwd ? approvedLiveSnapshot(resumeSource.snapshot, resumeSource.revision, cwd, resume) : undefined;
+    if (text === undefined) throw new Error("The approved live Claude session does not match this launch; open the source session again.");
+    return text;
+  }
   try {
     const store = claudeLocalStore(cwd, env);
     if (store?.identity === resumeSource.store && realpathSync(cwd) === cwd) {

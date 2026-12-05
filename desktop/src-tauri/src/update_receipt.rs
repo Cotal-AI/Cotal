@@ -115,7 +115,7 @@ pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>,
     let mut all_running = true;
     for row in rows {
         if row["state"].as_str() != Some("read") {
-            return Ok(Some("Automatic update is waiting because running agents could not be verified. Use Restart to update or stop running agents.".into()));
+            return Ok(Some("Automatic update is waiting because running agents could not be verified. Update from Settings or stop running agents.".into()));
         }
         let agents = row["agents"].as_array().ok_or("The background service agent list is invalid.")?;
         for agent in agents {
@@ -128,7 +128,7 @@ pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>,
         Ok(None)
     } else {
         let state = if all_running { "running" } else { "held" };
-        Ok(Some(format!("{} agent(s) are {state} ({}). Automatic update will wait until they finish, or choose Restart to update.", names.len(), names.join(", "))))
+        Ok(Some(format!("{} agent(s) are {state} ({}). Automatic update will wait until they finish. You can also update from Settings.", names.len(), names.join(", "))))
     }
 }
 pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
@@ -221,10 +221,10 @@ mod tests {
         let idle = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[]}]}});
         assert_eq!(active_agents_reason(&idle).unwrap(), None);
         let exited_still_held = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[{"name":"held_seat","state":"exited"}]}]}});
-        assert_eq!(active_agents_reason(&exited_still_held).unwrap().as_deref(), Some("1 agent(s) are held (held_seat). Automatic update will wait until they finish, or choose Restart to update."));
+        assert_eq!(active_agents_reason(&exited_still_held).unwrap().as_deref(), Some("1 agent(s) are held (held_seat). Automatic update will wait until they finish. You can also update from Settings."));
         let busy = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[{"name":"upgrade_fixture","state":"running"}]}]}});
-        assert_eq!(active_agents_reason(&busy).unwrap().as_deref(), Some("1 agent(s) are running (upgrade_fixture). Automatic update will wait until they finish, or choose Restart to update."));
+        assert_eq!(active_agents_reason(&busy).unwrap().as_deref(), Some("1 agent(s) are running (upgrade_fixture). Automatic update will wait until they finish. You can also update from Settings."));
         let unreadable = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"unreadable"}]}});
-        assert_eq!(active_agents_reason(&unreadable).unwrap().as_deref(), Some("Automatic update is waiting because running agents could not be verified. Use Restart to update or stop running agents."));
+        assert_eq!(active_agents_reason(&unreadable).unwrap().as_deref(), Some("Automatic update is waiting because running agents could not be verified. Update from Settings or stop running agents."));
     }
 }

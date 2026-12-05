@@ -1292,6 +1292,23 @@ desktop_command() {
   return 1
 }
 
+desktop_launcher_text() {
+  # Match the forwarder written by the app's command-line request.
+  printf '#!/bin/sh\n# Cotal app command\nexec %s "$@"\n' "$(shquote "$1")"
+}
+
+write_desktop_launcher() (
+  mkdir -p "$BIN_DIR" || exit 1
+  if [ "$OS" = linux ]; then
+    ln -s "$1" "$BIN_DIR/"
+    exit $?
+  fi
+  _stage=$(mktemp -d "$BIN_DIR/.cotal-app.XXXXXX") || exit 1
+  trap 'rm -f "$_stage/cotal"; rmdir "$_stage"' EXIT
+  # Publish a complete executable and leave any concurrently created launcher alone.
+  desktop_launcher_text "$1" >"$_stage/cotal" && chmod 755 "$_stage/cotal" && ln "$_stage/cotal" "$BIN_DIR/"
+)
+
 use_desktop_command() {
   _app=$1
   [ -f "${_app%/bin/cotal}/runtime/desktop-runtime.json" ] && [ -f "$_app" ] && [ -x "$_app" ] ||
@@ -1305,30 +1322,39 @@ use_desktop_command() {
       "Cotal updates with the app. Use the app's update to change versions."
   fi
   _app_entry=$(resolved_target "$_app") || _app_entry=""
+  _write_app_launcher=0
   # The app already moved this launcher onto its own command: that is the app's cotal, not a second one.
   if [ -L "$BIN_DIR/cotal" ] && _own=$(resolved_target "$BIN_DIR/cotal") && [ -n "$_app_entry" ] && [ "$_own" = "$_app_entry" ]; then
     :
-  elif [ "$OS" = darwin ] && [ -f "$BIN_DIR/cotal" ] && [ ! -L "$BIN_DIR/cotal" ] &&
-    printf '#!/bin/sh\n# Cotal app command\nexec %s "$@"\n' "$(shquote "$_app")" | cmp -s - "$BIN_DIR/cotal"; then
+  elif [ "$OS" = darwin ] && [ -f "$BIN_DIR/cotal" ] && [ ! -L "$BIN_DIR/cotal" ] && [ -x "$BIN_DIR/cotal" ] &&
+    desktop_launcher_text "$_app" | cmp -s - "$BIN_DIR/cotal"; then
     :
   elif [ -e "$BIN_DIR/cotal" ] || [ -L "$BIN_DIR/cotal" ]; then
     die "This computer has two Cotal installations: the Cotal app and $(tildify "$BIN_DIR/cotal")." \
       "Open the Cotal app; it moves the terminal command onto its own installation."
+  else
+    _write_app_launcher=1
   fi
-  if [ "$OS" = darwin ]; then
-    ok_line "$PLATFORM_LABEL"
-    ok_line "Cotal $_app_version $S_SEP installed with the Cotal app"
-    dim_line "The cotal command is $(tildify "$_app") and updates with the app. Nothing else was installed."
-    return 0
+  if [ "$OS" = linux ]; then
+    _linked=$(resolved_target /usr/bin/cotal) || _linked=""
+    if [ -z "$_linked" ] || [ "$_linked" != "$_app_entry" ]; then
+      die "The Cotal app is installed, but /usr/bin/cotal does not run it." \
+        "Reinstall the Cotal app package so it links /usr/bin/cotal, then run this installer again."
+    fi
   fi
-  _linked=$(resolved_target /usr/bin/cotal) || _linked=""
-  if [ -z "$_linked" ] || [ "$_linked" != "$_app_entry" ]; then
-    die "The Cotal app is installed, but /usr/bin/cotal does not run it." \
-      "Reinstall the Cotal app package so it links /usr/bin/cotal, then run this installer again."
+  if [ "$_write_app_launcher" = 1 ]; then
+    if [ "$OPT_DRY_RUN" = 1 ]; then
+      dim_line "Would write a launcher at $(tildify "$BIN_DIR/cotal") for the Cotal app's command."
+      return 0
+    fi
+    if ! write_desktop_launcher "$_app"; then
+      die "Could not write the Cotal launcher at $(tildify "$BIN_DIR/cotal")." \
+        "Move any file at that path aside or set COTAL_BIN_DIR to a different launcher directory."
+    fi
   fi
   ok_line "$PLATFORM_LABEL"
   ok_line "Cotal $_app_version $S_SEP installed with the Cotal app"
-  dim_line "The cotal command is /usr/bin/cotal and updates with the app. Nothing else was installed."
+  dim_line "The launcher at $(tildify "$BIN_DIR/cotal") runs the Cotal app's command. Cotal updates with the app."
 }
 
 report_path_selection() {

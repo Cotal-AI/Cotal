@@ -29,6 +29,10 @@ test('graph evidence requires selected-root and every old byte/link receipt', ()
   const rows = [['extensions/extensions.json', 'file', 'a'.repeat(64)], ['extensions/node_modules/core', 'link', '/old/core']];
   const graph = { canonical, oldRoot: canonical, logicalEntry, version, selectionPath: path, selectedRoot, selection: { v: 1, entry: logicalEntry, version, root: selectedRoot }, selected: structuredClone(rows), old: [{ path: canonical, before: structuredClone(rows), after: structuredClone(rows) }] };
   verifySelectedGraphs(graph, version);
+  const copy = join(dirname(path), 'cotal-fedcba9876543210');
+  verifySelectedGraphs({ ...graph, selectedRoot: copy, selection: { ...graph.selection, root: copy } }, version);
+  const escaped = join(dirname(dirname(path)), 'cotal-fedcba9876543210');
+  assert.throws(() => verifySelectedGraphs({ ...graph, selectedRoot: escaped, selection: { ...graph.selection, root: escaped } }, version), /record differs/);
   for (const key of ['selectedRoot', 'selection', 'selected', 'old', 'oldRoot', 'canonical', 'logicalEntry']) {
     const missing = structuredClone(graph); delete missing[key];
     assert.throws(() => verifySelectedGraphs(missing, version), key);
@@ -53,7 +57,11 @@ test('installed selector requires exact entry/version, private real directories 
     const save = value => writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
     save(record);
     assert.equal(selectedConnectorRoot(canonical, entry, version, true), root);
-    for (const bad of [{ ...record, entry: '/wrong' }, { ...record, version: '0.166.0' }, { ...record, root: canonical }]) {
+    const copy = join(dirname(path), 'cotal-0123456789abcdef');
+    for (const name of ['seed', 'extensions']) mkdirSync(join(copy, name), { recursive: true, mode: 0o700 });
+    save({ ...record, root: copy });
+    assert.equal(selectedConnectorRoot(canonical, entry, version, true), copy);
+    for (const bad of [{ ...record, entry: '/wrong' }, { ...record, version: '0.166.0' }, { ...record, root: canonical }, { ...record, root: `${root}-short` }]) {
       save(bad); assert.throws(() => selectedConnectorRoot(canonical, entry, version, true), /invalid installed selection/);
     }
     save(record); chmodSync(path, 0o644);
@@ -120,7 +128,7 @@ function fullTwoHomeReport() {
     call('B', 'home version after ordinary command', ['--version'], inventory(target));
     call('B', 'home status after command', ['status', '--json'], JSON.stringify({ outcome: 'ok', completeness: 'complete' }));
     call('B', 'final owned stack down', ['down', '--yes']);
-    for (const name of ['home has no recovery obligation', 'target selected root is isolated', 'old graphs byte and link unchanged', 'owned stack cleanup confirmed']) check(`${route} ${name}`);
+    for (const name of ['home has no recovery obligation', 'target selected root is isolated', 'retained old graphs byte and link unchanged', 'owned stack cleanup confirmed']) check(`${route} ${name}`);
     if (route === 'old-manager') {
       const identity = { version: old, instanceId: 'old-manager-instance', pid: 4100, birth: '847213', native: { pid: 4100, token: '847213' } };
       report.managers[route] = { before: structuredClone(identity), after: structuredClone(identity) };
@@ -135,6 +143,30 @@ function fullTwoHomeReport() {
 test('full modern selected-root evidence accepts all three routes with read-only CLI-only output', () => {
   const report = fullTwoHomeReport();
   assert.deepEqual(verifyTwoHomeUpgrade(report, { platform: 'linux', hosted: true }), { acceptance: true, routes: 3, checks: report.checks.length });
+});
+
+test('only Linux routes without an old Manager may lose the whole old version set', () => {
+  for (const route of ['up', 'launch', 'old-manager']) {
+    const report = fullTwoHomeReport();
+    const [canonical, selected] = report.graphs[route].old;
+    selected.after = [];
+    assert.throws(() => verifyTwoHomeUpgrade(report), /bytes or links changed/);
+    selected.setRemoved = true;
+    if (route === 'old-manager') {
+      assert.throws(() => verifyTwoHomeUpgrade(report), /bytes or links changed/);
+      continue;
+    }
+    assert(verifyTwoHomeUpgrade(report).acceptance);
+    report.platform = 'darwin';
+    assert.throws(() => verifyTwoHomeUpgrade(report), /bytes or links changed/);
+    report.platform = 'linux';
+    selected.after = selected.before.slice(1);
+    assert.throws(() => verifyTwoHomeUpgrade(report), /bytes or links changed/);
+    selected.after = [];
+    canonical.after = [];
+    canonical.setRemoved = true;
+    assert.throws(() => verifyTwoHomeUpgrade(report), /bytes or links changed/);
+  }
 });
 
 test('full report rejects missing or forged read-only inventory and changed old graph links on every route', () => {

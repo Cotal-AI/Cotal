@@ -40,6 +40,13 @@ FORK_REF = re.compile(r"hfr1_[A-Za-z0-9_-]{24}\Z")
 SOURCE_SESSIONS_MAX = 16
 SOURCE_ROWS_MAX = 1024
 SOURCE_BYTES_MAX = 4 * 1024 * 1024
+# A live seat's export: the format plugin/cotal/native.py writes, the Manager's store name for a live
+# source, and the Manager's largest fork snapshot.
+LIVE_FORMAT = "cotal-hermes-live-session/1"
+LIVE_STORE = re.compile(r"live:[\x21-\x7e]{1,200}\Z")
+LIVE_BYTES_MAX = 2 * 1024 * 1024
+# The approval as the launcher writes it: the export JSON-escaped, at most six characters a byte.
+LIVE_STDIN_MAX = 6 * LIVE_BYTES_MAX + 65536
 
 
 def _new_session_id() -> str:
@@ -124,14 +131,18 @@ def _revision(src: Any, source_id: str, row: dict) -> str:
     return revision.hexdigest()
 
 
-@contextmanager
-def _bound_database(source_home: str, cwd: str):
+def _require_qualified() -> None:
     try:
         qualified = sys.platform == "linux" and version("hermes-agent") == "0.19.0"
     except PackageNotFoundError:
         qualified = False
     if not qualified:
         raise LookupError("this Hermes build does not support a bound saved-session fork")
+
+
+@contextmanager
+def _bound_database(source_home: str, cwd: str):
+    _require_qualified()
     from hermes_state import SessionDB
 
     if not Path(cwd).is_absolute() or not Path(source_home).is_absolute():
@@ -194,6 +205,30 @@ def read_bound_source(source_home: str, source_id: str, cwd: str, approved: dict
         return binding, row, history
 
 
+def read_live_snapshot(source_id: str, approved: dict) -> tuple[dict, list]:
+    """The live seat's export (``native.fork_source``) the Manager approved, checked against the
+    approval: its digest, directory and session. Returns the source row's fields a fork carries and
+    the transcript."""
+    text = approved.get("snapshot")
+    if not isinstance(text, str) or not LIVE_STORE.fullmatch(str(approved.get("store"))):
+        raise LookupError(SOURCE_CHANGED)
+    data = text.encode("utf-8")
+    if not data or len(data) > LIVE_BYTES_MAX or hashlib.sha256(data).hexdigest() != approved.get("revision"):
+        raise LookupError(SOURCE_CHANGED)
+    try:
+        export = json.loads(text)
+    except ValueError:
+        raise LookupError(SOURCE_CHANGED) from None
+    if not isinstance(export, dict) or set(export) != {"format", "cwd", "session", "title", "model", "messages"}:
+        raise LookupError(SOURCE_CHANGED)
+    history = export["messages"]
+    if (export["format"] != LIVE_FORMAT or export["cwd"] != approved.get("cwd") or export["session"] != source_id
+            or not isinstance(history, list) or not history or not all(isinstance(m, dict) for m in history)
+            or not all(export[key] is None or isinstance(export[key], str) for key in ("title", "model"))):
+        raise LookupError(SOURCE_CHANGED)
+    return {"title": export["title"], "model": export["model"]}, history
+
+
 def reopen_fork(seat_home: str, reference: str, cwd: str) -> dict:
     """Recover only the local copy. No source path or native source ID is accepted here."""
     try:
@@ -248,7 +283,12 @@ def fork(source_home: str, source_id: str, seat_home: str, approved: dict | None
             db.close()
         return {**marker, "created": False}
 
-    if approved is not None:
+    live = approved is not None and "snapshot" in approved
+    if live:
+        _require_qualified()
+        row, history = read_live_snapshot(source_id, approved)
+        title = row["title"]
+    elif approved is not None:
         _, row, history = read_bound_source(source_home, source_id, approved["cwd"], approved)
         title = row.get("title")
     else:
@@ -280,8 +320,9 @@ def fork(source_home: str, source_id: str, seat_home: str, approved: dict | None
             source="cotal",
             model=row.get("model"),
             # The parent lives in another profile's database, so it cannot be parent_session_id
-            # (a foreign key into this one). The provenance rides model_config, as /branch does.
-            model_config={"_branched_from": source_id, "_cotal_source_home": str(source_home)},
+            # (a foreign key into this one). The provenance rides model_config, as /branch does. A
+            # live source names no profile: it was read from the running seat.
+            model_config={"_branched_from": source_id, **({} if live else {"_cotal_source_home": str(source_home)})},
             **({"cwd": approved["cwd"]} if approved is not None else {}),
         )
         _copy_messages(db, fork_id, history)
@@ -353,6 +394,19 @@ def seed_chat(store: Any, source: Any, fork_id: str) -> bool:
 def _launch_request(args: list[str]) -> dict:
     if len(args) == 3 and args[0] == "list-bound":
         return list_bound_sources(args[1], args[2])
+    if len(args) == 3 and args[0] == "fork-snapshot":
+        _, source, target = args
+        raw = sys.stdin.read(LIVE_STDIN_MAX + 1)
+        try:
+            approved = json.loads(raw) if len(raw) <= LIVE_STDIN_MAX else None
+        except ValueError:
+            approved = None
+        if (FORK_REF.fullmatch(source) or not isinstance(approved, dict)
+                or set(approved) != {"cwd", "store", "revision", "reference", "snapshot"}
+                or not all(isinstance(v, str) for v in approved.values())):
+            raise LookupError(SOURCE_CHANGED)
+        reference = approved.pop("reference")
+        return fork("", source, target, approved, reference)
     if len(args) != 4:
         raise LookupError("invalid Hermes fork request")
     mode, home, source, target = args

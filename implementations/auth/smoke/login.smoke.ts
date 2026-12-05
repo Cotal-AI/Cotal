@@ -19,7 +19,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { performance } from "node:perf_hooks";
-import { AGENT_LIFECYCLE_HELD, mintLifecycleUid } from "@cotal-ai/core";
+import { acquireLock, AGENT_LIFECYCLE_HELD, mintLifecycleUid } from "@cotal-ai/core";
 import { exportJWK, generateKeyPair, jwtVerify } from "jose";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
@@ -544,12 +544,21 @@ console.log("C2) advertised space catalog cache");
   check("a stale snapshot makes one conditional request and accepts 304 only with prior bytes",
     refresh[0]?.state === "not-modified" && tokenRequests === staleTokenBase && catalogRequests === staleCatalogBase + 1 && conditional >= 1, refresh);
   makeStale();
+  const holder = acquireLock(join(catalogDir, "space-catalogs.lock"));
+  // The holder can release only if the waiting preparation lets the event loop run.
+  const released = new Promise<void>((resolve) => setImmediate(() => {
+    holder.release();
+    resolve();
+  }));
   const beforeConcurrent = catalogRequests;
-  await Promise.all([
+  const [firstWaiting, secondWaiting] = await Promise.all([
     prepareIdpSpaceCatalogs({ dir: catalogDir, idpUrl: catalogIdp, validate, apply }),
     prepareIdpSpaceCatalogs({ dir: catalogDir, idpUrl: catalogIdp, validate, apply }),
+    released,
   ]);
-  check("two concurrent preparations coalesce behind the account lock", catalogRequests === beforeConcurrent + 1, catalogRequests);
+  check("two preparations wait without blocking the lock holder and make one catalog request",
+    firstWaiting[0]?.state === "not-modified" && secondWaiting[0]?.state === "not-modified" && catalogRequests === beforeConcurrent + 1,
+    catalogRequests);
   // An application that never finished. The provider commits a fetched candidate as `applied: false`
   // before the consumer's first registry write and marks it applied after the last, so a process
   // that dies or is paused mid-way leaves exactly this cache. The next preparation must apply that

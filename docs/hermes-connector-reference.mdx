@@ -451,6 +451,13 @@ directory. It shows titles and dates without transcript previews. It does not st
 install Hermes. Adopted profiles, delegated runtimes and other versions do not offer the picker.
 A selection starts a new fork. If the record or store changed, list it again before launching.
 
+On Linux, the picker can also fork a running managed Hermes 0.19.0 seat's operator session into a
+new agent. The plugin exports the session's transcript, 2 MiB at most, only while no operator turn
+runs, and refuses the export when a turn started during the read. The seat reads it twice and
+compares. The new agent copies that export into its own profile before its first turn, the same way
+as a saved session, and keeps it for a relaunch under the same name. The source session is not
+changed and keeps running.
+
 ## Launch contract
 
 - **Windows**: run a foreground seat with a disposable managed profile. The gateway and its children
