@@ -52,6 +52,9 @@ type WakeRelaunchFailure = { ok: false; error: string } & (
   | { code: "OPERATION_FAILED" | "OPERATION_UNKNOWN"; outcome?: never }
 );
 
+// Keep the underlying failure detail off the wire, including when a fresh retry is refused.
+const wakeFailureDetails = new WeakMap<WakeRelaunchFailure, string>();
+
 function wakeFailureCause(cause: unknown): string {
   const text = stripVTControlCharacters(rejectionText(cause))
     .replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim();
@@ -60,12 +63,15 @@ function wakeFailureCause(cause: unknown): string {
 
 /** Use only where the launch has not reached spawn or the runtime has refused before handoff. */
 export function wakeDidNotStart(name: string, cause: unknown): WakeRelaunchFailure & { outcome: "not-executed" } {
-  return {
+  const detail = wakeFailureCause(cause);
+  const reply = {
     ok: false,
     code: "DEPENDENCY_UNAVAILABLE",
     outcome: "not-executed",
-    error: `${name}'s wake did not start; ${name} is still asleep: ${wakeFailureCause(cause)}`,
-  };
+    error: `${name}'s wake did not start; ${name} is still asleep: ${detail}`,
+  } as const;
+  wakeFailureDetails.set(reply, detail);
+  return reply;
 }
 
 /** Build the system-prompt notice injected into a woken conversation (`sleep-and-wake.md` §Wake notice). */
@@ -407,7 +413,12 @@ export async function relaunchSleepingSeat(
           tempDir = undefined;
           const retried = await relaunchSleepingSeat(deps, record, sessionFile, wokeAt);
           // The first launch ran, even if a fresh launch could not be attempted.
-          if (!retried.ok && retried.outcome === "not-executed") return reply;
+          if (!retried.ok && retried.outcome === "not-executed") {
+            return {
+              ok: false, code: "OPERATION_FAILED",
+              error: `${wakeFailureDetails.get(reply)!}; its process has exited; a fresh conversation was then tried and did not start: ${wakeFailureDetails.get(retried)!}; it stays asleep`,
+            };
+          }
           return retried;
         }
       }
@@ -561,10 +572,12 @@ async function refuseWakeWithCustody(
     try {
       await manager["seatCustody"].clearRefusedWakeCustody(seat, reserved);
     } catch (error) {
-      return {
+      const refused = {
         ...reply,
         error: `${reply.error}; could not clear ${seat.name}'s refused wake reservation (${wakeFailureCause(error)})`,
       };
+      wakeFailureDetails.set(refused, wakeFailureDetails.get(reply)!);
+      return refused;
     }
   }
   return reply;
@@ -673,7 +686,9 @@ async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, deta
     managed.handle.stop({ graceful: false });
     await deps.m["awaitHandleExit"](managed.handle);
     deps.m["agents"].delete(managed.name);
-    return { ok: false, code: "OPERATION_FAILED", error: `${detail}; it was stopped and stays asleep` };
+    const reply = { ok: false, code: "OPERATION_FAILED", error: `${detail}; its process has exited and it stays asleep` } as const;
+    wakeFailureDetails.set(reply, detail);
+    return reply;
   } catch (error) {
     return { ok: false, code: "OPERATION_UNKNOWN", error: `${detail}; custody was kept because exit was not confirmed (${rejectionText(error)})` };
   }

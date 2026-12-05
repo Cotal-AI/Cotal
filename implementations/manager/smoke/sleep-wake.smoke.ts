@@ -1010,9 +1010,12 @@ async function checkRefusedFreshWakeRetry(manager: Manager, peer: CotalEndpoint,
     const { reply, attempts, children } = result;
     const recordedState = readSeatRecord(workspace, space, name)?.state;
     const sessionGone = findPiSessionFile(home, sessionId) === undefined;
-    check("Cell 29e: a refused fresh retry preserves the proved-exit reply and leaves the seat asleep",
+    check("Cell 29e: a refused fresh retry reports both failures and leaves the seat asleep",
       !reply.ok && reply.code === "OPERATION_FAILED" && reply.outcome === undefined &&
-      reply.error?.includes("it was stopped and stays asleep") && !reply.error.includes("refused wake reservation") &&
+      reply.error?.includes("fresh conversation") &&
+      reply.error.includes("startup confirmation prompt is empty after ANSI and whitespace normalization") &&
+      reply.error.includes("its process has exited") && reply.error.includes("stays asleep") &&
+      !reply.error.includes("wake did not start") && !reply.error.includes("can be woken again") &&
       firstSession === sessionId && sessionGone && retrySession !== undefined && retrySession !== sessionId &&
       attempts === 2 && children === 1 && result.state === "asleep" && recordedState === "asleep" && firstPersonaGoneAtRetry,
       { ...result, recordedState, sessionId, firstSession, retrySession, sessionGone, firstPersonaGoneAtRetry });
@@ -1036,7 +1039,7 @@ async function checkWakeSessionScanFault(manager: Manager, home: string): Promis
       return { ...spec, command: process.execPath, args: ["-e", "process.exit(17)"], confirm: undefined };
     });
     check("Cell 29b: a failed session scan preserves the proved-exit reply",
-      !result.reply.ok && result.reply.code === "OPERATION_FAILED" && result.reply.error?.includes("it was stopped and stays asleep") &&
+      !result.reply.ok && result.reply.code === "OPERATION_FAILED" && result.reply.error?.includes("its process has exited and it stays asleep") &&
       result.attempts === 1 && result.children === 1 && result.state === "asleep", result);
   } finally {
     if (obstructed) {
@@ -2678,8 +2681,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // 55 baseline + 10 refusals/ambiguity (22) + 12 launch refusals (23–26) + 7 clear-failure checks (27)
 // + 3 handle faults (28) + 7 wake faults (29) + 4 mixed artifact checks (30–31)
 // + 11 refusal diagnostics and preparation checks (32–37) + 1 shutdown.
-// The Manager selects no runtime that reserves custody on a wake; the custodial runtime, which does,
-// is built only for adopting and reaping legacy custody and for these fixtures.
+// The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures, clear guards and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
 const EXPECTED_CHECKS = 110;

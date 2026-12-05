@@ -73,7 +73,9 @@ sleep before touching the process if it cannot establish the expiry or there are
 minutes available. On a local user-auth mesh, the auth service reads the expiry from its existing
 lifecycle registry. On restart, the Manager restores sleeping seats without launching them. A failed
 wake returns a seat to sleep when the Manager proves no process started or proves that the
-process it started has exited. For a proved refusal before start, the reply is `DEPENDENCY_UNAVAILABLE`
+process it started has exited. When a fresh conversation retry does not start after the first process
+has exited, the reply reports both failures and the agent stays asleep. For a proved refusal before
+start, the reply is `DEPENDENCY_UNAVAILABLE`
 with outcome `not-executed`: “`<name>`'s wake did not start;
 `<name>` is still asleep: `<cause>`”. If a custody reservation cannot be cleared,
 the reply says so. When the broker refuses the clear, an unused reservation can stay on the seat's
