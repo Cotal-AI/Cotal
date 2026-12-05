@@ -414,7 +414,7 @@ try {
   captureFailure = true;
   const launchesBeforeFailure = approvedLaunches.length;
   await refusedSpawn("capture: a capture the connector refuses refuses the launch before provisioning", launcher,
-    { name: "capturer", resume: (await capturedRows())[0]?.handle ?? missing }, /changed or is gone since it was listed/);
+    { name: "capturer", identity: "capturer_two", resume: (await capturedRows())[0]?.handle ?? missing }, /changed or is gone since it was listed/);
   captureFailure = false;
   cell("capture: no child was built for the refused capture", approvedLaunches.length === launchesBeforeFailure);
 
