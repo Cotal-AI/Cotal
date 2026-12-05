@@ -32,8 +32,9 @@ import { CONNECTOR_SETUP_REFUSAL, type HostedManager, type HostedAgents, type Ma
 import { readHostedAgents, readServeBound } from "./agents.js";
 import { lostConnection } from "./lost-connection.js";
 import { brokerUnavailable } from "./broker-reachability.js";
-import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthority, managerCleanupFile, rebindRemovedManagerCleanup, readStaleManagerCleanup, STALE_MANAGER_CLEANUP, StaleManagerAuthorityRefusal } from "./manager-cleanup.js";
-import { repairStaleCleanup, staleCleanupFailure, StaleCleanupRefusal, type StaleCleanup, type StaleCleanupDeps, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
+import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthority, managerCleanupFile, STALE_MANAGER_CLEANUP, StaleManagerAuthorityRefusal } from "./manager-cleanup.js";
+import { CLEANUP_REPAIR, readStaleManagerCleanup, staleCleanupDeps } from "./manager-cleanup-recovery.js";
+import { removeStaleManagerRegistration, repairStaleCleanup, staleCleanupFailure, StaleCleanupRefusal, type StaleCleanup, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { plainManagerReason } from "./manager-reason.js";
 import { hostedManagerChildren, HostedWorkflowsActive } from "./manager-children.js";
@@ -401,38 +402,6 @@ async function deregisterHostedManagerInstance(input: {
   held.view = { ...held.view, registrationCleanup: undefined };
 }
 
-/** The stale-cleanup steps that read records and ask the space, for `repairStaleCleanup`. The
- *  caller supplies the steps that change the live Manager table. */
-function staleCleanupDeps(home: string, space: string, live: {
-  readonly rebind: (cleanup: NonNullable<ReturnType<typeof readManagerCleanup>>, current: string) => void;
-  readonly start: () => Promise<void>;
-  readonly finishDisconnect: () => Promise<void>;
-}): StaleCleanupDeps {
-  const cleanup = readManagerCleanup(home, space);
-  return {
-    intended: () => existsSync(daemonManagerIntentFile(space, home)),
-    read: () => readStaleManagerCleanup(home, space),
-    verifyAuthority: () => {
-      if (!cleanup) throw new Error("the Manager cleanup record is gone; nothing was changed");
-      try { validateManagerCleanupAuthority(cleanup); } catch (error) { throw new StaleManagerAuthorityRefusal(error); }
-      const entry = findMesh(space);
-      if (!entry || entry.mode !== "user" || !entry.userAuth || entry.root !== cleanup.root || entry.userAuth.provider !== cleanup.provider)
-        throw new StaleManagerAuthorityRefusal(new Error("the Manager cleanup authority no longer matches this space; nothing was changed"));
-    },
-    deregister: async (request) => {
-      const provider = registry.has("auth-provider", cleanup!.provider) ? registry.resolve<AuthProvider>("auth-provider", cleanup!.provider) : undefined;
-      if (!provider?.deregisterEndpoint) throw new StaleCleanupRefusal("unsupported", "guarded removal is unsupported for this space's provider; nothing was changed");
-      const deregister = provider.deregisterEndpoint.bind(provider);
-      return parseRemoteEndpointDeregisterResult(await withIdpSessionDir(home, () => deregister({
-        store: workspaceSecretStore(cleanup!.root), dir: userAuthStateDir(cleanup!.root, space, { readOnly: true }), request,
-      })), request);
-    },
-    rebind: (current) => live.rebind(cleanup!, current),
-    start: live.start,
-    finishDisconnect: live.finishDisconnect,
-  };
-}
-
 /** Why `space` cannot be reached. The loss itself is the Manager's own grade; the mesh record only
  *  tells no internet from a space that is not answering, so a record that cannot be read still
  *  leaves the loss to report, with the reason it could not be told apart. */
@@ -547,7 +516,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const notify = () => { try { onChange?.(); } catch {} };
   const { generationCall, isRateLimited, closeProbeSession, stopChild, spaces } = hostedManagerChildren({ home, notify });
   const homeArg = daemonHome === undefined ? undefined : /^[A-Za-z0-9_./-]+$/.test(daemonHome) ? daemonHome : JSON.stringify(daemonHome);
-  const command = (text: string) => homeArg === undefined ? text : text.replace(/cotal daemon (setup|status|login|serve|service-disconnect)\b(?! --daemon-home)/g, (match) => `${match} --daemon-home ${homeArg}`);
+  const command = (text: string) => homeArg === undefined ? text : text.replace(/cotal daemon (setup|status|login|serve|service-disconnect|repair)\b(?! --daemon-home)/g, (match) => `${match} --daemon-home ${homeArg}`);
   // One connector writer at a time: a repair waits for a running reconcile, and a start waits for the repair.
   // An account's repair holds back only its own spaces' starts (`connector-writer.ts`).
   const writer = connectorWriter({ reconcile: () => reconcileHostedConnectors(version), repair: () => repairInstalledConnectors(version) });
@@ -644,14 +613,16 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (invalid) return { ...(current?.view ?? { space, restarts: 0 }), pid: current?.child?.pid, state: "refused", startupPhase: undefined, reason: invalid, lastRefusal: invalid, next: `run \`cotal daemon setup --space ${space}\` to repair its hosting records` };
     if (current) return { ...current.view, startupPhase: current.stopping || closed || generationPending || current.view.state === "refused" ? undefined : current.view.startupPhase, pid: current.child?.pid, startup: current.view.state === "starting" ? current.startup?.status() : undefined };
     const cleanup = readManagerCleanup(home, space);
+    const savedRefusal = existsSync(refusalFile(space)) ? readRefusal(space) : undefined;
+    if (savedRefusal?.startupFailure === "manager-cleanup-repair-required") return { ...savedRefusal, startupFailure: undefined, pid: undefined };
     if (cleanup && cleanup.phase !== "hosted") return {
       space, restarts: 0, instanceId: cleanup.instanceId,
       state: cleanup.phase === "unknown" ? "refused" : "stopped", registrationCleanup: cleanup.phase,
       reason: cleanup.phase === "unknown" ? "Manager registration removal is unconfirmed; no automatic request will be repeated" : "Manager stopped here; registration cleanup pending",
       next: cleanupRemedy(space, cleanup.instanceId),
     };
-    if (existsSync(refusalFile(space))) {
-      const { startupFailure: _, ...saved } = readRefusal(space);
+    if (savedRefusal) {
+      const { startupFailure: _, ...saved } = savedRefusal;
       if (saved.space === space && saved.state === "refused") return { ...saved, pid: undefined };
       throw new Error("invalid hosted Manager refusal record");
     }
@@ -661,6 +632,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const startupFailure = (space: string): ManagerStartFailureCode | undefined => {
     if (recordError(space)) return "local-state-error";
     const current = live.get(space);
+    if (current?.startupFailure === "manager-cleanup-repair-required") return current.startupFailure;
     if (current) return current.view.state === "answering" || current.stopping ? undefined : current.startupFailure;
     if (existsSync(refusalFile(space))) {
       const { startupFailure } = readRefusal(space);
@@ -895,6 +867,20 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       return { ...l.view };
     }
     if (closed || generationPending || l.stopping) return l.view;
+    const stale = readStaleManagerCleanup(home, space);
+    if (stale) {
+      try {
+        const saved = readManagerCleanup(home, space);
+        if (saved?.phase === "unknown" || l.startupFailure === "manager-cleanup-repair-required")
+          return refuse(l, STALE_MANAGER_CLEANUP, CLEANUP_REPAIR, "manager-cleanup-repair-required");
+        const recovered = await removeStaleManagerRegistration(stale, staleCleanupDeps(home, space));
+        if (recovered.state !== "removed") return refuse(l, recovered.message, CLEANUP_REPAIR, "manager-cleanup-repair-required");
+      } catch (error) {
+        if (isDiskFull(error)) throw error;
+        return refuse(l, error instanceof Error ? error.message : STALE_MANAGER_CLEANUP, CLEANUP_REPAIR, "manager-cleanup-repair-required");
+      }
+    }
+    if (closed || generationPending || l.stopping) return l.view;
     const savedCleanup = readManagerCleanup(home, space);
     const storeIdentity = workspaceSecretStore(entry.root).identity;
     if (storeIdentity.kind !== "fs") throw new ManagerStartupError("local-state-error", "hosted Manager cleanup requires the original filesystem store identity");
@@ -1077,6 +1063,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     }
     const reason = plainManagerReason(safeDiagnostic(nativeReason ?? (last instanceof Error ? last.message : typeof last === "string" ? last : "the Manager exited before answering status")), "the Manager exited before answering status").slice(0, 1500);
     l.startupFailure = nativeCode ?? managerStartupCode(last);
+    if (nativeCode === "manager-cleanup-repair-required") return refuse(l, reason, CLEANUP_REPAIR, nativeCode);
     if (authorityTerminal) return refuse(l, reason, authorityStatus === 403
       ? `ask the space owner to grant your cli actor the supervise scope, then run \`cotal daemon setup --space ${space}\``
       : `run \`cotal daemon login --idp ${entry.userAuth.idp.url}\`, correct the reported cause, then run \`cotal daemon setup --space ${space}\``, l.startupFailure);
@@ -1280,28 +1267,31 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     async repairCleanup(space: string, options?: { withdrawnOnly?: boolean; expected?: StaleCleanup }): Promise<HostedManager & { readonly repair: StaleCleanupOutcome }> {
       await attachingUnits;
       if (options?.withdrawnOnly && existsSync(daemonManagerIntentFile(space, home))) throw new Error("This computer is set to host the space again.");
-      const child = live.get(space)?.child;
-      if (blockedUnits.has(space) || child instanceof ManagerUnit || (options?.withdrawnOnly && child && child.exitCode === null && child.signalCode === null)) return { ...status(space), repair: { state: "kept", reason: "liveness-uncertain", message: "The hosted Manager's unit must be verified dead before repairing its registration" } };
       if (options?.expected && readManagerCleanup(home, space)?.phase === "unknown") throw new Error("Previous cleanup was not confirmed.");
+      const current = live.get(space);
+      if (current?.starting) await current.starting;
+      if (blockedUnits.has(space) || live.get(space)?.child) return { ...status(space), repair: { state: "kept", reason: "liveness-uncertain", message: "The hosted Manager must be verified dead before repairing its registration" } };
       if (!options?.expected && status(space).registrationCleanup === "pending" && !status(space).hostingIntent) {
         try { await this.disconnect(space); }
         catch (error) { return { ...status(space), repair: { state: "removed-unfinished", message: "Repair could not finish this step.", detail: safeDiagnostic(String(error)) } }; }
         return { ...status(space), repair: { state: "removed", message: `The old registration in ${space} was removed and the space stays disconnected from this computer.` } };
       }
-      const deps = staleCleanupDeps(home, space, {
-        rebind: (cleanup, current) => {
-          rebindRemovedManagerCleanup(home, cleanup, current);
+      const deps = staleCleanupDeps(home, space);
+      if (deps.read() && current?.timer) { clearTimeout(current.timer); current.timer = undefined; }
+      const expected = options?.expected;
+      const outcome = await repairStaleCleanup({ ...deps,
+        read: () => {
+          const pair = deps.read();
+          return !expected || (pair?.recorded === expected.recorded && pair.current === expected.current) ? pair : undefined;
+        },
+        rebind: (instance) => {
+          deps.rebind(instance);
           rmSync(refusalFile(space), { force: true });
           live.delete(space);
         },
-        start: async () => { await start(space); },
+        start: async () => { if ((await start(space)).state !== "answering") throw new Error("The agent host did not start answering."); },
         finishDisconnect: async () => { await this.disconnect(space); },
-      });
-      const expected = options?.expected;
-      const outcome = await repairStaleCleanup(expected ? { ...deps, read: () => {
-        const pair = deps.read();
-        return pair?.recorded === expected.recorded && pair.current === expected.current ? pair : undefined;
-      } } : deps).catch(error => {
+      }).catch(error => {
         if (error instanceof StaleManagerAuthorityRefusal) {
           if (expected) throw error;
           return staleCleanupFailure(new StaleCleanupRefusal("authority", error.message));
@@ -1309,6 +1299,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         return staleCleanupFailure(error);
       });
       notify();
+      if (current && live.get(space) === current && current.view.state === "restarting" && !current.timer) schedule(current);
       return { ...status(space), repair: outcome };
     },
     async disconnect(space: string, options?: { account?: boolean; local?: boolean }): Promise<{ skippedRemoteInstanceId?: string } | undefined> {
@@ -1338,20 +1329,22 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       }
       let knownIdpUrl: string | undefined;
       let authMissing = false;
+      let stale = false;
       const remedy = () => authMissing && knownIdpUrl
         ? `run \`${loginRecoveryCommand(knownIdpUrl)}\`, then retry \`cotal daemon service-disconnect --space ${space}\``
         : cleanupRemedy(space, instanceId, knownIdpUrl);
       const incomplete = (reason: string): never => {
         live.set(space, held);
-        refuse(held, reason, remedy());
-        if (held.view.registrationCleanup === "pending") {
+        refuse(held, reason, stale ? CLEANUP_REPAIR : remedy(), stale ? "manager-cleanup-repair-required" : undefined);
+        if (held.view.registrationCleanup === "pending" && !stale) {
           held.view = { ...held.view, state: "stopped", pid: undefined };
           remove(refusalFile(space));
         }
-        throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", reason, command(remedy()));
+        throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", reason, command(stale ? CLEANUP_REPAIR : remedy()));
       };
       if (!options?.local && held.view.registrationCleanup === "unknown") incomplete("Manager registration removal is unconfirmed; no automatic request was repeated");
       try {
+        stale = !options?.local && readStaleManagerCleanup(home, space) !== undefined;
         instanceId = remoteManagerClient.loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space) ?? instanceId;
       }
       catch { incomplete("the recorded Manager identity could not be read; its registration may be left behind"); }

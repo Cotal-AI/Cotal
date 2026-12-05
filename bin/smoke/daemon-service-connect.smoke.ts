@@ -63,6 +63,8 @@
  * Account startup intent: --hosting-only --account-only --account-restart-repro, optionally
  * --account-hosted. Uses power cuts, a held initial account reply, and offline/legacy controls.
  * Closed account proposal: --hosting-only --account-only --account-closed-proposal.
+ * Hosted identity recovery: --hosting-only --account-only --account-hosted --manager-identity-recovery,
+ * optionally with --manager-identity-repair or --manager-identity-first-crash.
  * Direct per-space withdrawal: --hosting-only --account-only --account-unsupported
  * --direct-disconnect-repro. Checks live-seat retirement and cleanup refusals cannot retain the
  * machine connection. Add --direct-disconnect-intent-repro to check failed intent removal.
@@ -209,7 +211,7 @@ const claudeWakeLateRepro = process.argv.includes("--claude-wake-late-repro");
 const claudeCurrentUpdate = process.argv.includes("--claude-current-update");
 const claudeWakeOnly = claudeWakeLateRepro || process.argv.includes("--claude-wake-only") || claudeCurrentUpdate;
 // The CLI children get no mesh identity or connection material from whatever runs this suite.
-for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && key !== "COTAL_TELEMETRY") delete process.env[key];
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = join(here, "..", "..");
@@ -434,6 +436,7 @@ const home = join(root, claudeCurrentUpdate ? "home with spaces" : "home"), part
 for (const d of [home, participant, rtDir]) mkdirSync(d, { mode: 0o700 });
 process.env.COTAL_HOME = home;
 process.env.DO_NOT_TRACK = "1";
+process.env.COTAL_TELEMETRY = "off";
 {
   process.env.HOME = home;
   process.env.XDG_CONFIG_HOME = join(root, "config");
@@ -2965,6 +2968,25 @@ process.stdin.once('data', () => {
         const installed = await cli("install");
         assert.equal(installed.code, 0, JSON.stringify(installed));
       }
+      const crashMarker = join(root, "identity-published-before-crash");
+      if (process.argv.includes("--manager-identity-first-crash")) {
+        const hook = join(root, "crash-after-identity.mjs");
+        writeFileSync(hook, `
+          import fs from 'node:fs';
+          import { syncBuiltinESMExports } from 'node:module';
+          const link = fs.linkSync;
+          fs.linkSync = (src, dest) => {
+            link(src, dest);
+            if (!process.argv.includes('__machine-manager') || !String(dest).startsWith(${JSON.stringify(join(daemonManagerRoot(ON, home), ".cotal", "remote-manager."))})) return;
+            const identity = JSON.parse(fs.readFileSync(dest)).instanceId;
+            const cleanup = JSON.parse(fs.readFileSync(${JSON.stringify(managerCleanupFile(home, ON))})).instanceId ?? null;
+            fs.writeFileSync(${JSON.stringify(crashMarker)}, JSON.stringify({ identity, cleanup }));
+            process.kill(process.pid, 'SIGKILL');
+          };
+          syncBuiltinESMExports();
+        `, { mode: 0o600 });
+        env.NODE_OPTIONS = `--import=${hook}`;
+      }
       let child = await startDaemon();
       if (lostHomeNative) lostHomeNative.running(child.pid!);
       let interferenceAt: number | undefined;
@@ -3637,6 +3659,53 @@ process.stdin.once('data', () => {
             await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A1 desired 200 connects real broker service");
             await waitAccount(s => s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "A2 account desired starts answering Manager");
           } finally { await stopStatusPoll?.(); }
+          if (process.argv.includes("--manager-identity-recovery")) {
+            const cleanupPath = managerCleanupFile(home, ON);
+            const cleanupBytes = readFileSync(cleanupPath);
+            const old = JSON.parse(cleanupBytes.toString()).instanceId;
+            const managerRow = (s: Record<string, any>) => s.managers?.find((row: any) => row.space === ON);
+            assert.equal(managerRow(await observed()).instanceId, old);
+            if (process.argv.includes("--manager-identity-first-crash")) {
+              check("First-mint crash reuses the published identity on retry", readFileSync(crashMarker, "utf8") === JSON.stringify({ identity: old, cleanup: null }));
+              return;
+            }
+            const identityDir = join(daemonManagerRoot(ON, home), ".cotal");
+            const name = readdirSync(identityDir).find(file => /^remote-manager\..+\.json$/.test(file));
+            assert.ok(name);
+            const identityPath = join(identityDir, name);
+            await killAndAwaitExit(child, "SIGTERM");
+            renameSync(identityPath, `${identityPath}.fixture-moved`);
+            const manual = process.argv.includes("--manager-identity-repair");
+            if (manual) deregisterMode = "unsupported";
+            const calls = deregisterRequests;
+            child = await startDaemon();
+            if (manual) {
+              await waitAccount(s => managerRow(s)?.startupFailure === "manager-cleanup-repair-required", "Wanted space offers Repair after the guarded attempt refuses");
+              check("The failed guarded attempt keeps the old cleanup and creates no identity", deregisterRequests === calls + 1 && !existsSync(identityPath) && readFileSync(cleanupPath).equals(cleanupBytes));
+              const bridge = async (request: object) => {
+                const proc = spawn(cliNode, [cliEntry, "daemon", "desktop"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], timeout: 55_000 });
+                let stdout = "";
+                proc.stdout.on("data", bytes => { stdout += String(bytes); });
+                proc.stderr.resume();
+                proc.stdin.end(JSON.stringify(request) + "\n");
+                await new Promise(resolve => proc.once("close", resolve));
+                const frame = JSON.parse(stdout.trim().split("\n").at(-1)!);
+                assert.equal(frame.ok, true, stdout);
+                return frame.result;
+              };
+              const plan = await bridge({ op: "repair-plan", space: ON });
+              assert.equal(plan.steps.length, 1);
+              assert.equal(plan.steps[0].step, "stale-registration");
+              deregisterMode = undefined;
+              const applied = await bridge({ op: "repair-apply", space: ON, digest: plan.digest, consent: ["remove-old-registration"] });
+              assert.equal(applied.repaired, true, JSON.stringify(applied));
+            }
+            const repaired = await waitAccount(s => managerRow(s)?.state === "answering", "Wanted space answers after guarded identity recovery");
+            const replacement = JSON.parse(readFileSync(identityPath, "utf8")).instanceId;
+            check("The replacement matches cleanup after guarded removal", replacement !== old && managerRow(repaired).instanceId === replacement
+              && JSON.parse(readFileSync(cleanupPath, "utf8")).instanceId === replacement && deregisterRequests === calls + (manual ? 2 : 1));
+            return;
+          }
           if (process.argv.includes("--desktop-refused-removal") || process.argv.includes("--desktop-auto-removal")) {
             const autoRemoval = process.argv.includes("--desktop-auto-removal");
             const uncertain = process.argv.includes("--uncertain-removal-authority");

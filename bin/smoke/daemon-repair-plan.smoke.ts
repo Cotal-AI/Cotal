@@ -155,7 +155,7 @@ await cell("desktop Repair offers guarded cleanup for a requested removal and le
       read: () => ({ space: space!, recorded: "older", current: "current" }),
       verifyAuthority: () => { trace.push("authority"); },
       deregister: async row => { trace.push(`${row.space}:${row.instanceId}`); return { ...row, state: "removed", removedSpecRevision: 4, removedStatusRevision: null }; },
-      rebind: instance => { trace.push(instance); },
+      rebind: instance => { assert.ok(instance); trace.push(instance); },
       start: async () => { assert.fail("a removed space must not start"); },
       finishDisconnect: async () => { trace.push("disconnect"); },
     });
