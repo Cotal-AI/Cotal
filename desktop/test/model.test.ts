@@ -225,13 +225,13 @@ test("another installation's service offers Repair, and a bare conflict is not t
   assert.throws(refused, (error: { remedy?: string; message: string }) => error.remedy === undefined && !/\/usr\/local|`/.test(error.message));
 });
 
-test("kept credential notice names each well-formed file and is empty otherwise", () => {
+test("kept credential notice omits file details and is empty without a well-formed entry", () => {
   assert.equal(keptCredentialsNotice({ outcome: "signed-in" }), "");
   assert.equal(keptCredentialsNotice({ outcome: "signed-in", credentialsKept: [] }), "");
   assert.equal(keptCredentialsNotice({ outcome: "signed-in", credentialsKept: [null, { space: "a" }, "x"] }), "");
   const two = keptCredentialsNotice({ credentialsKept: [{ space: "a", path: "/p/a", reason: "EACCES" }, { space: "b", path: "/p/b", reason: "it is a symbolic link" }, { path: 1 }] });
-  assert.match(two, /^Signed in, but 2 credential files of the previous account's spaces could not be deleted: \/p\/a \(a: EACCES\), \/p\/b \(b: it is a symbolic link\)\. Delete each file named\./);
-  assert.match(keptCredentialsNotice({ credentialsKept: [{ space: "a", path: "/p/a", reason: "EACCES" }] }), /^Signed in, but a credential file /);
+  assert.equal(two, "Cotal left a few files from your previous account in place, because it couldn't confirm they were its own.");
+  assert.equal(keptCredentialsNotice({ credentialsKept: [{ space: "a", path: "/p/a", reason: "EACCES" }] }), two);
 });
 
 test("Stop again is only for a stop that was not sent, a service that could not be checked, or a held lock", () => {
