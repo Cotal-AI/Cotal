@@ -17,6 +17,7 @@ import { DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, negotiateDaemonW
 import type { DaemonStatus } from "./protocol.js";
 import type { DaemonRequestWorker, ServeOptions } from "./server.js";
 import type { ServiceConnections } from "./service.js";
+import { notifySystemd, notifySystemdStartup, workerStartupSilenceMs } from "./systemd-notify.js";
 
 type Pending = {
   requestId: string;
@@ -34,6 +35,7 @@ type Generation = {
   current?: Peer;
   ready?: (peer: Peer) => void;
   failed?: (error: Error) => void;
+  authenticated?: () => void;
 };
 
 type Peer = {
@@ -91,12 +93,14 @@ export async function pinDaemonOwner(paths: DaemonPaths, home: string, args: str
   execCurrentProcess([node, ...process.execArgv, entry, ...args]);
 }
 
-async function retainedWorkerLaunch(options: Options, generation: Generation): Promise<void> {
+async function retainedWorkerLaunch(options: Options, generation: Generation, retained: () => void): Promise<void> {
   const { machineHome: home, ownerUnit, logicalEntry, opts } = options;
   const existing = executionIdentity();
   const selected = selectExecutionProgram(dirname(dirname(logicalEntry)));
   const sourceEntry = generation.ticket.version === opts.version && existing ? existing.loadedEntry : join(selected.root, "dist", "cotal.js");
   const entry = await retainDaemonRuntime(home, logicalEntry, sourceEntry);
+  retained();
+  if (!generation.failed) return;
   await linuxDaemonWorkerHost.launch(generation.ticket.unit, ownerUnit, {
     node: `${dirname(entry)}/cotal-node`, root: dirname(entry),
     args: [entry, "daemon", "serve", ...(opts.sessionDir ? ["--daemon-home", opts.sessionDir] : [])],
@@ -104,22 +108,39 @@ async function retainedWorkerLaunch(options: Options, generation: Generation): P
   });
 }
 
-function stageGeneration(options: Options, generations: Map<string, Generation>, version: string): Promise<Peer> {
+function stageGeneration(options: Options, generations: Map<string, Generation>, version: string, report: (evidence: string, failed?: boolean) => void): Promise<Peer> {
   const tag = createHash("sha256").update(options.opts.paths.lock).digest("hex").slice(0, 12);
   const unit = `cotal-daemon-worker-${tag}-${randomBytes(8).toString("hex")}.service`;
   const generation: Generation = { ticket: { unit, version, nonce: randomBytes(32).toString("hex") }, token: randomBytes(32).toString("hex") };
   generations.set(unit, generation);
   return new Promise<Peer>((resolve, reject) => {
-    const timer = setTimeout(() => generation.failed!(new Error(`Daemon worker ${version} did not become ready`)), DAEMON_WORKER_CALL_TIMEOUT_MS);
-    const clear = () => { clearTimeout(timer); generation.ready = generation.failed = undefined; };
-    generation.ready = peer => { clear(); resolve(peer); };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let evidence = "preparing the worker runtime";
+    let stage = 0;
+    const advance = (next: number, detail: string) => {
+      if (!generation.failed || next <= stage) return;
+      stage = next;
+      evidence = detail;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const reason = `Daemon worker ${version} made no startup progress for ${workerStartupSilenceMs / 1000} seconds while waiting for initialization. Last evidence: ${evidence}`;
+        report(reason, true);
+        generation.failed?.(new Error(reason));
+      }, workerStartupSilenceMs);
+      report(`Daemon worker ${version}: ${evidence}`);
+    };
+    const clear = () => { clearTimeout(timer); generation.ready = generation.failed = generation.authenticated = undefined; };
+    generation.ready = peer => { advance(5, "worker initialized"); clear(); resolve(peer); };
     generation.failed = error => {
       clear(); generations.delete(unit); generation.current?.channel.close();
       void linuxDaemonWorkerHost.stop(unit).catch(() => {});
       reject(error);
     };
-    void retainedWorkerLaunch(options, generation).then(() => {
+    generation.authenticated = () => advance(4, "worker authenticated");
+    advance(1, evidence);
+    void retainedWorkerLaunch(options, generation, () => advance(2, "worker runtime retained")).then(() => {
       if (!generations.has(unit)) return linuxDaemonWorkerHost.stop(unit).catch(() => {});
+      advance(3, "systemd started the worker process");
     }, error => generation.failed?.(error));
   });
 }
@@ -150,6 +171,7 @@ function acceptWorker(socket: Socket, readPeer: () => { pid: number } | undefine
     peer = { calls, channel, version, generation, pending: new Map() };
     generation.current = peer;
     clearTimeout(timer);
+    generation.authenticated?.();
     send({ kind: "welcome", version, services: options.services.snapshot?.() ?? [] });
   }
   const channel = workerChannel(socket, raw => {
@@ -347,6 +369,13 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
     notify();
   };
   const state = (version: string, reason: string) => { waiting = { installed: version, running: published.version, waiting: reason }; notify(); };
+  const activationProgress = (version: string, evidence: string, failed = false) => {
+    state(version, evidence);
+    if (!authoritative) {
+      if (failed) notifySystemd(`--status=${evidence}`);
+      else notifySystemdStartup(evidence);
+    }
+  };
   const retire = (peer: Peer) => {
     generations.delete(peer.generation.ticket.unit);
     retiring.add(peer);
@@ -364,6 +393,7 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
   };
   const activate = async (peer: Peer) => {
     peer.snapshot = await peer.calls.call("preflight", []) as DaemonStatus;
+    activationProgress(peer.generation.ticket.version, "Daemon worker verified retained Managers");
     writer = peer;
     try { await peer.calls.call("activate", [peer.generation.token]); }
     catch (error) { writer = undefined; throw error; }
@@ -378,7 +408,7 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
     let paused = false;
     state(version, "preparing activation");
     try {
-      next = await stageGeneration(options, generations, version);
+      next = await stageGeneration(options, generations, version, (evidence, failed) => activationProgress(version, evidence, failed));
       next.snapshot = await next.calls.call("preflight", []) as DaemonStatus;
       if (closed || active !== from) throw new Error("The serving daemon worker changed during activation");
       paused = true;
@@ -440,13 +470,18 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
     retiring, services, status, project, state, admissions, lifecycle: {
       start(_isClosed, resumeServices) {
         activateTask = (async () => {
-          const peer = await stageGeneration(options, generations, opts.version);
+          const peer = await stageGeneration(options, generations, opts.version, (evidence, failed) => activationProgress(opts.version, evidence, failed));
           try { await activate(peer); }
           catch (error) { retire(peer); throw error; }
+          notifySystemdStartup("Daemon worker activated; restoring machine connections");
           await resumeServices();
           peer.channel.send({ kind: "service-state", version: peer.version, services: services.snapshot?.() ?? [] });
         })();
-        void activateTask.catch(error => { state(opts.version, `activation failed: ${error.message}`); log(`daemon: ${error.message}`); });
+        void activateTask.catch(error => {
+          const reason = error instanceof Error ? error.message : String(error);
+          state(opts.version, `activation failed: ${reason}`);
+          log(`daemon: ${reason}`);
+        });
       },
       settled: () => activateTask,
       async close(retain) {

@@ -22,7 +22,7 @@
  * and verified; it says nothing about any mesh or Cloud connection.
  */
 import { readFileSync, realpathSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { notifySystemd, notifySystemdStartup } from "./systemd-notify.js";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registry, type Command, type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
@@ -712,12 +712,6 @@ async function prepareInstalledActivation(running: Awaited<ReturnType<typeof ser
   return false;
 }
 
-function notifySystemdReady(): boolean {
-  if (process.platform !== "linux" || process.env.COTAL_DAEMON_NATIVE_SERVICE !== "1" || !process.env.NOTIFY_SOCKET) return true;
-  const notified = spawnSync("/usr/bin/systemd-notify", ["--ready"], { timeout: 5000, stdio: "pipe" });
-  return !notified.error && notified.status === 0;
-}
-
 async function prepareDaemonStartup(args: ParsedArgs) {
   const { recoverInterruptedUpdate, updateRuntime } = await import("@cotal-ai/cli/update");
   const { recoverExecutionUpdate, executionInstallRoot } = await import("./execution-update.js");
@@ -773,7 +767,10 @@ async function serve(args: ParsedArgs): Promise<void> {
   }
   const { paths, home } = resolveTarget(args);
   const { nativeLinux, runtimeNotice, entry, workerEligible } = await nativeRuntimeMode();
-  if (workerEligible && readReceipt(paths)) await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2));
+  if (workerEligible && readReceipt(paths)) {
+    notifySystemdStartup("Preparing the Linux daemon owner runtime");
+    await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2));
+  }
   // The app's Background service log reads a private daemon.log; set it up before anything below can fail.
   if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.platform !== "win32") await privateServiceLog(args);
   const { observedLiveUpdater, recoveryRuntime, recoverInterruptedUpdate } = await prepareDaemonStartup(args);
@@ -829,7 +826,7 @@ async function serve(args: ParsedArgs): Promise<void> {
   if (running.workerReady) {
     try { await running.workerReady; }
     catch (error) { await running.close(true); throw error; }
-    if (!notifySystemdReady()) { await running.close(true); throw new Error("could not notify systemd that the daemon owner is ready"); }
+    if (!notifySystemd("--ready", "--status=Daemon worker is ready")) { await running.close(true); throw new Error("could not notify systemd that the daemon owner is ready"); }
     process.stdout.write(`daemon ready at ${running.paths.socket}\n`);
     void observe();
     const stop = () => { provenance.abort(); void running.close(); };
@@ -844,7 +841,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     catch (error) { if (error instanceof HostedWorkflowsActive) return error.message; throw error; }
   };
   updates = automaticUpdates({ version: binVersion(), eligible: () => home === undefined && (owned || (ownershipPending ? "pending" : false)), prepare: async () => { if (running.status().hostedHandoff && !isWaitingRestore(readUpdateRecovery())) return; const seats = await running.generationSeats(); if (seats.some(row => row.seats > 0)) throw new Error("running agents remain"); }, workflowWait, abort: async () => {}, report: line => process.stderr.write(`${line}\n`) }, running.observeDiskFull);
-  if (!notifySystemdReady()) {
+  if (!notifySystemd("--ready")) {
     await updates.close();
     await running.close(true);
     throw new Error("could not notify systemd that the daemon is ready");
