@@ -17,6 +17,10 @@ on:
         description: 'Run debug Mac and Windows app updates with real native services and an occupied fixture PTY'
         type: boolean
         default: false
+      updater_windows_install_again:
+        description: 'Interrupt Windows updater copy and verify Install again recovers the installation and service'
+        type: boolean
+        default: false
       updater_fixture_head:
         description: 'Immutable reviewed source head containing the shared real-seat fixture'
         type: string
@@ -666,7 +670,7 @@ jobs:
       mode: ${{ matrix.mode }}
       fixture_head: ${{ inputs.updater_fixture_head }}
   updater-windows:
-    if: inputs.updater_apply
+    if: inputs.updater_apply || inputs.updater_windows_install_again
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -707,6 +711,8 @@ jobs:
           (Join-Path $env:RUNNER_TEMP "nats/nats-server-v$version-windows-amd64") >> $env:GITHUB_PATH
       - name: Exercise 2-hop native Windows app update, Scheduled Task service and real occupied PTY
         run: pnpm exec tsx desktop/test/win-updater-proof.mjs
+        env:
+          WIN_UPDATER_INSTALL_AGAIN: ${{ inputs.updater_windows_install_again && '1' || '0' }}
       - name: Upload Windows native updater acceptance evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
