@@ -83,7 +83,7 @@ export function shownLine(raw: string): string {
   return line.length > 200 ? `${line.slice(0, 199)}…` : line;
 }
 
-interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string }
+interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string; readonly codexRoot?: string }
 
 /** Run a child with no terminal and report each output line. On POSIX it leads its own session, so
  *  a script that looks for /dev/tty finds none, and the whole group ends at the time limit. */
@@ -185,8 +185,9 @@ function canReplaceCodex(app: Declared, installer: HarnessInstaller | undefined)
 }
 
 function pendingCodexReplacement(folder: string) {
-  if (!readCodexReplacementJournal(folder)) return;
-  const identity = codexReplacementIdentity(folder);
+  const root = readCodexReplacementJournal(folder);
+  if (!root) return;
+  const identity = codexReplacementIdentity(folder, root);
   if (identity) return { folder, identity };
 }
 
@@ -411,7 +412,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
   }
   if (replace) {
     const dir = folder(installer.binDir);
-    return await finishCodexReplacement(app, dir, ran.tail.join("\n"), download, codexReplacementIdentity(dir));
+    return await finishCodexReplacement(app, dir, ran.tail.join("\n"), download, ran.codexRoot ? codexReplacementIdentity(dir, ran.codexRoot) : undefined);
   }
   let path = await accountPath();
   let pathAdded: string | undefined;

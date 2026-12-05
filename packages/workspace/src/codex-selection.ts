@@ -10,40 +10,58 @@ const selectionLock = () => join(homeCotalDir(), "codex-selection.json.lock");
 const replacementJournal = () => join(homeCotalDir(), "codex-replacement.json");
 
 function readSelection(file: string): string | undefined {
-  try { return read(file); }
-  catch { /* Leave an unreadable selection for the next check. */ }
+  const deadline = performance.now() + 100;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try { return read(file); }
+    catch (error) {
+      const fault = (error as Error).cause ?? error;
+      if (!["EBUSY", "EPERM", "EACCES", "EAGAIN"].includes((fault as NodeJS.ErrnoException).code ?? "")) return;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return;
+      Atomics.wait(pause, 0, 0, Math.min(20, remaining));
+    }
+  }
 }
 
 const replacementWindowMs = 30_000;
 
-export function readCodexReplacementJournal(folder: string): boolean {
+export function readCodexReplacementJournal(folder: string): string | undefined {
   try {
     const text = read(replacementJournal());
-    if (text === undefined) return false;
-    const entry = JSON.parse(text);
+    if (text === undefined) return;
+    let entry;
+    try { entry = JSON.parse(text); } catch { /* Invalid JSON is discarded below. */ }
     if (typeof entry?.folder !== "string" || typeof entry.time !== "string" || !Number.isFinite(Date.parse(entry.time))
-        || typeof entry.runId !== "string" || !/^[0-9a-f-]{36}$/.test(entry.runId)) throw new Error("Invalid journal");
-    if (entry.folder.toLowerCase() !== folder.toLowerCase()) return false;
+        || typeof entry.runId !== "string" || !/^[0-9a-f-]{36}$/.test(entry.runId)
+        || typeof entry.root !== "string" || !isAbsolute(entry.root)) {
+      const lock = acquireLock(selectionLock(), { waitMs: 0 });
+      try { if (read(replacementJournal()) === text) unlinkSync(replacementJournal()); }
+      finally { lock.release(); }
+      return;
+    }
+    if (entry.folder.toLowerCase() !== folder.toLowerCase()) return;
     const journaledAt = Date.parse(entry.time);
     const deadline = journaledAt + replacementWindowMs;
     const visible = lstatSync(folder, { throwIfNoEntry: false });
-    if (visible?.isSymbolicLink() && visible.birthtimeMs >= journaledAt && visible.birthtimeMs <= deadline) return true;
-    if (!visible?.isSymbolicLink() && Date.now() <= deadline) return false;
+    if (visible?.isSymbolicLink() && visible.birthtimeMs >= journaledAt && visible.birthtimeMs <= deadline) return entry.root;
+    if (!visible?.isSymbolicLink() && Date.now() <= deadline) return;
     try { discardCodexReplacementJournal(entry.runId); }
     catch { /* An expired journal cannot authorize a retry even if it cannot be removed. */ }
-    return false;
   } catch {
     process.stderr.write("Cotal couldn’t read its Codex replacement journal.\n");
-    return false;
   }
 }
 
-export function writeCodexReplacementJournal(folder: string, runId: string): void {
+export function writeCodexReplacementJournal(folder: string, runId: string, env: NodeJS.ProcessEnv): string {
+  const root = resolvedCodexInstallRoot(env);
+  if (!root) throw new Error("The standalone Codex install root could not be resolved");
   const file = replacementJournal();
   mkSecretDir(dirname(file));
   const lock = acquireLock(selectionLock(), { label: "Codex selection", waitMs: 2000 });
-  try { writeSecretFileAtomic(file, `${JSON.stringify({ folder, time: new Date().toISOString(), runId })}\n`); }
+  try { writeSecretFileAtomic(file, `${JSON.stringify({ folder, root, time: new Date().toISOString(), runId })}\n`); }
   finally { lock.release(); }
+  return root;
 }
 
 export function discardCodexReplacementJournal(runId: string): void {
@@ -68,15 +86,18 @@ function standaloneFolder(env: NodeJS.ProcessEnv) {
   return base && isAbsolute(base) ? join(base, "Programs", "OpenAI", "Codex", "bin") : undefined;
 }
 
-/** Identify OpenAI's current standalone release through the installer-owned visible link. */
-export function codexReplacementIdentity(folder: string, env = process.env, platform = process.platform) {
-  if (platform !== "win32" || standaloneFolder(env)?.toLowerCase() !== folder.toLowerCase()) return;
+function resolvedCodexInstallRoot(env: NodeJS.ProcessEnv) {
   const profile = env.USERPROFILE;
   const configured = env.CODEX_HOME?.trim();
   const codexHome = configured && isAbsolute(configured) ? configured : profile && join(profile, ".codex");
-  if (!codexHome || !isAbsolute(codexHome)) return;
+  if (codexHome && isAbsolute(codexHome)) return realpathSync.native(join(codexHome, "packages", "standalone"));
+}
+
+/** Identify OpenAI's current standalone release through the installer-owned visible link. */
+export function codexReplacementIdentity(folder: string, root: string, env = process.env, platform = process.platform) {
+  if (platform !== "win32" || standaloneFolder(env)?.toLowerCase() !== folder.toLowerCase()) return;
   try {
-    const identity = managedCodexIdentity(folder, realpathSync.native(join(codexHome, "packages", "standalone")));
+    const identity = managedCodexIdentity(folder, root);
     return identity === "unrelated" ? undefined : identity;
   } catch { /* Missing or unreadable installer links cannot be resumed. */ }
 }
@@ -155,8 +176,8 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
     try {
       const { root, target, identity, executable, version, verifiedAt } = JSON.parse(saved);
       if (typeof executable === "string" && executable.toLowerCase() !== expected.toLowerCase()) return "other-folder" as const;
-      const managed = typeof root === "string" && isAbsolute(root);
-      const current = managed ? managedCodexIdentity(folder, root) : currentSelection(folder);
+      if (typeof root !== "string" || !isAbsolute(root)) return;
+      const current = managedCodexIdentity(folder, root);
       if (current && current !== "unrelated" && current.target === target && current.identity === identity && typeof executable === "string" && executable.toLowerCase() === expected.toLowerCase()
           && typeof version === "string" && /^\d+\.\d+/.test(version) && typeof verifiedAt === "string" && Number.isFinite(Date.parse(verifiedAt))) {
         return { executable: expected, updated: true as const };
