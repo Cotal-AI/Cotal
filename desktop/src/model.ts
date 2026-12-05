@@ -510,6 +510,15 @@ export function approvalUrl(value: unknown): string {
   return url.href;
 }
 
+const WAITING_LINE = /^(?:discover: asking the sign-in provider for your spaces|(?:discover|sign-in): still waiting for the sign-in provider \(\d+ s\)|connect: still starting the agent host \(\d+ s\))$/;
+
+/** A setup report line as the details list shows it. Only the lines setup prints while it waits lose their "step: " label and gain a capital and a full stop; every other line is shown as the daemon wrote it. */
+export function setupDetailLine(line: string): string {
+  if (!WAITING_LINE.test(line)) return line;
+  const text = line.slice(line.indexOf(": ") + 2);
+  return `${text[0]!.toUpperCase()}${text.slice(1)}.`;
+}
+
 /** A daemon message or remedy that names a command, a path, a file or a web address is for a terminal, not a window. */
 export function forTerminal(text: string): boolean {
   return /`|\bcotal\s|systemctl|loginctl|launchctl|schtasks|https?:\/\/|(?:^|[\s(])(?:\/|~\/|[A-Za-z]:\\)\S/.test(text);
