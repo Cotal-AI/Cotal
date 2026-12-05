@@ -275,7 +275,7 @@ pub fn browser_url(value: &str) -> Result<Url, String> {
 
 /// The stock daemon receives OS integration variables, never a terminal's agent/provider secrets.
 pub fn daemon_env_key(key: &str) -> bool {
-    if cfg!(windows) && key.eq_ignore_ascii_case("COTAL_CODEX_BIN") { return true; }
+    if cfg!(windows) && (key.eq_ignore_ascii_case("COTAL_CODEX_BIN") || key.eq_ignore_ascii_case("CODEX_HOME")) { return true; }
     matches!(
         key.to_ascii_uppercase().as_str(),
         "PATH"
@@ -536,5 +536,7 @@ mod tests {
         ] {
             assert!(daemon_env_key(key));
         }
+        assert_eq!(daemon_env_key("CODEX_HOME"), cfg!(windows));
+        assert_eq!(daemon_env_key("Codex_Home"), cfg!(windows));
     }
 }
