@@ -40,9 +40,9 @@ import { spawn as spawnProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, watch, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { processStatFields, processStartToken } from "@cotal-ai/seat";
 import { makeSeatRoot } from "@cotal-ai/smoke-kit";
@@ -82,6 +82,7 @@ import "../../../extensions/pi/dist/index.js";
 import "../../../extensions/connector-claude-code/dist/index.js";
 import {
   SEAT_CAP_UNLIMITED,
+  agentSecretKeyForFile,
   authDir,
   clearUpdateRecovery,
   readUpdateRecovery,
@@ -351,6 +352,7 @@ async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspac
     await checkCustodialWakeRefusal(manager, peer, workspace, space, holders);
     await checkCustodialHandleFault(manager, peer, workspace, space, holders);
     await checkArtifactWatcherHandleFault(manager, peer, workspace, space, holders);
+    await checkHolderWatcherFault(manager, peer, workspace, space, holders);
     for (const action of ["wake", "stop", "before-placement"] as const) {
       await checkFailedCustodyClear(manager, peer, workspace, space, holders, action);
     }
@@ -659,6 +661,71 @@ async function checkArtifactWatcherHandleFault(manager: Manager, peer: CotalEndp
   }
 }
 
+async function checkHolderWatcherFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string): Promise<void> {
+  const name = "wake-holder-watcher";
+  const cause = "smoke: returned terminal handle failed holder exit subscription";
+  await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
+  assert.ok(await until(() => seatHolders(holders, name) === 0));
+  const runtime = manager["runtimeFor"]("pty");
+  const spawn = runtime.spawn;
+  const children: AgentHandle[] = [];
+  let artifacts: readonly string[] | undefined;
+  let faulted = 0;
+  let reserved = false;
+  runtime.spawn = function (alias, spec, cwd, ref) {
+    const handle = spawn.call(this, alias, spec, cwd, ref);
+    if (alias !== name) return handle;
+    children.push(handle);
+    artifacts = spec.artifacts;
+    reserved = ref !== undefined;
+    // The runtime has already registered artifact cleanup. Fault the next exit
+    // subscription, retaining the real subscription so the holder clears on exit.
+    const attach: AgentHandle["attach"] = () => {
+      const session = handle.attach();
+      return {
+        ...session,
+        onExit: (onExit) => {
+          session.onExit(onExit);
+          faulted++;
+          throw new SpawnRefused(cause);
+        },
+      };
+    };
+    return Object.assign(Object.create(handle), { attach });
+  };
+  try {
+    const reply = await manager.wake(name);
+    const state = readSeatRecord(workspace, space, name)?.state;
+    const child = children[0];
+    const pid = child?.pid;
+    const childStart = pid === undefined ? undefined : processStartToken(pid);
+    const holderCount = seatHolders(holders, name);
+    const artifactsHeld = Boolean(artifacts?.length && artifacts.every(existsSync));
+    check("Cell 28c: a typed fault in the terminal holder watcher keeps the running child",
+      !reply.ok && reply.code === "OPERATION_UNKNOWN" && reply.outcome === undefined &&
+      reply.error === `could not confirm ${name}'s wake process did not start; custody was kept (${cause})` &&
+      state === "waking" && faulted === 1 && !reserved && children.length === 1 &&
+      child?.status() === "running" && childStart !== undefined && holderCount === 1 && artifactsHeld && !manager["agents"].has(name),
+      { reply, state, faulted, reserved, children: children.length, pid, childStart, holderCount, artifactsHeld });
+  } finally {
+    runtime.spawn = spawn;
+    await retireWakeFaultSeat(manager, name, children);
+    assert.ok(await until(() => seatHolders(holders, name) === 0));
+    assert.ok(!artifacts?.some(existsSync));
+  }
+}
+
+async function retireWakeFaultSeat(manager: Manager, name: string, children: AgentHandle[]): Promise<void> {
+  for (const handle of children) {
+    handle.stop({ graceful: false });
+    await manager["awaitHandleExit"](handle);
+  }
+  const entry = manager["sleepComponent"].asleep.get(name);
+  if (entry?.record.state === "waking" && children.length > 0) manager["sleepComponent"]["markAsleep"](entry);
+  const retired = await manager["opStop"]({ name }, "operator", true);
+  assert.ok(retired.ok, JSON.stringify(retired));
+}
+
 type WakeRefusalCase = {
   cell: string; name: string; cause: string; confirm?: string; invalidArtifact?: string;
   interruptUpdate?: boolean; refusePlacement?: boolean;
@@ -813,6 +880,64 @@ async function prepareWakeFaultSleeper(manager: Manager, peer: CotalEndpoint, wo
   return (slept.data as { sessionId: string }).sessionId;
 }
 
+async function checkPostStartWakeFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string): Promise<void> {
+  const name = "wake-managed-entry";
+  const cause = "smoke: returned launch spec cannot report its control";
+  await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
+  const connector = registry.resolve<Connector>("connector", "pi");
+  const buildLaunch = connector.buildLaunch;
+  const runtime = manager["runtimeFor"]("pty");
+  const spawn = runtime.spawn;
+  const children: AgentHandle[] = [];
+  let personaDir: string | undefined;
+  let faulted = 0;
+  connector.buildLaunch = function (opts) {
+    const spec = buildLaunch.call(this, opts);
+    if (opts.name !== name || opts.validateOnly) return spec;
+    assert.ok(opts.configPath);
+    personaDir = dirname(opts.configPath);
+    const control = spec.control;
+    return Object.defineProperty(spec, "control", {
+      get() {
+        // The runtime spreads the spec before starting the process.
+        if (children.length === 0) return control;
+        faulted++;
+        throw new Error(cause);
+      },
+    });
+  };
+  runtime.spawn = function (alias, spec, cwd, ref) {
+    const handle = spawn.call(this, alias, spec, cwd, ref);
+    if (alias === name) children.push(handle);
+    return handle;
+  };
+  try {
+    const reply = await manager.wake(name);
+    const state = readSeatRecord(workspace, space, name)?.state;
+    const keeper = manager["sleepComponent"].asleep.get(name)?.keeper;
+    const childStatus = children[0]?.status();
+    const pid = children[0]?.pid;
+    const childStart = pid === undefined ? undefined : processStartToken(pid);
+    const personaGone = personaDir !== undefined && !existsSync(personaDir);
+    // On the base, the first reply wrongly frees the seat for another launch.
+    const second = reply.code === "OPERATION_UNKNOWN" ? await manager.wake(name) : undefined;
+    const stop = reply.code === "OPERATION_UNKNOWN" ? await manager["opStop"]({ name }, "operator", true) : undefined;
+    const held = `${name}'s wake process has not confirmed exit; custody was kept`;
+    check("Cell 22j: a post-start managed-entry fault keeps custody and blocks wake and stop",
+      !reply.ok && reply.code === "OPERATION_UNKNOWN" && reply.outcome === undefined &&
+      reply.error === `could not confirm ${name}'s wake; custody was kept (${cause})` &&
+      state === "waking" && keeper === undefined && personaGone && childStatus === "running" && childStart !== undefined &&
+      second?.ok === false && second.code === "OPERATION_UNKNOWN" && second.outcome === undefined && second.error === held &&
+      stop?.ok === false && stop.code === "OPERATION_UNKNOWN" && stop.outcome === undefined && stop.error === held &&
+      faulted === 1 && children.length === 1 && readSeatRecord(workspace, space, name)?.state === "waking",
+      { reply, state, keeper: Boolean(keeper), personaGone, childStatus, pid, childStart, second, stop, faulted, children: children.length });
+  } finally {
+    runtime.spawn = spawn;
+    connector.buildLaunch = buildLaunch;
+    await retireWakeFaultSeat(manager, name, children);
+  }
+}
+
 async function checkWakeRelaunchFault(
   manager: Manager, name: string, inject: (spec: LaunchSpec) => LaunchSpec, injectRetry?: (spec: LaunchSpec) => LaunchSpec,
 ) {
@@ -935,6 +1060,39 @@ async function checkInitialWakeSessionScanFault(manager: Manager, workspace: str
   await manager["opStop"]({ name }, "operator", true);
 }
 
+async function checkRefusedWakeSkipsSessionScan(manager: Manager, workspace: string, space: string, home: string, name: string, sessionId: string): Promise<void> {
+  const path = join(home, ".pi", "agent", "sessions");
+  const saved = `${path}.smoke-saved`;
+  const entry = manager["sleepComponent"].asleep.get(name);
+  const sessionFile = findPiSessionFile(home, sessionId);
+  assert.ok(entry?.record.sleep.sessionDigest && entry.sessionFile === undefined && sessionFile);
+  let obstructed = false;
+  try {
+    const result = await checkWakeRelaunchFault(manager, name, (spec) => {
+      // The initial scan has succeeded. A scan after the refusal would now throw ENOTDIR.
+      renameSync(path, saved);
+      obstructed = true;
+      writeFileSync(path, "not a directory");
+      return { ...spec, confirm: " \t" };
+    });
+    const { reply, attempts, children } = result;
+    const state = readSeatRecord(workspace, space, name)?.state;
+    const cause = "startup confirmation prompt is empty after ANSI and whitespace normalization";
+    const savedSession = obstructed && existsSync(join(saved, relative(path, sessionFile)));
+    check("Cell 29g: a refusal after restart skips the obstructed session scan",
+      !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
+      reply.error === wakeRefusalSays(name, cause) && state === "asleep" && result.state === "asleep" &&
+      savedSession && attempts === 1 && children === 0 && !manager["agents"].has(name),
+      { ...result, recordedState: state, obstructed, savedSession });
+  } finally {
+    if (obstructed) {
+      rmSync(path, { force: true });
+      renameSync(saved, path);
+    }
+    await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
 async function checkWakeAsleepRecordFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string): Promise<void> {
   const name = "wake-record-asleep";
   await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
@@ -962,7 +1120,7 @@ function wakeRefusalSays(name: string, cause: string) {
   return `${name}'s wake did not start; ${name} is still asleep and can be woken again: ${cause}`;
 }
 
-async function checkWakeRefusalDiagnostics(manager: Manager, workspace: string, space: string): Promise<void> {
+async function checkWakeRefusalDiagnostics(manager: Manager, workspace: string, space: string, setEvictionHook: SetEvictionHook): Promise<void> {
   const name = "wake-diagnostic";
   writePersona(workspace, name);
   const spawned = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
@@ -973,19 +1131,23 @@ async function checkWakeRefusalDiagnostics(manager: Manager, workspace: string, 
     await checkWakeCause(manager, name);
     await checkWakeAuthorityUnavailable(manager, name);
     await checkWakePersonaPreparation(manager, workspace, space, name);
+    await checkWakePersonaReadFault(manager, workspace, space, name, setEvictionHook);
     await checkWakePersonaRemoval(manager, name);
+    await checkWakeAdoptedSeedFault(manager, workspace, space, name);
+    await checkReturnedWakeRefusal(manager, workspace, space, name);
   } finally {
-    await manager["opStop"]({ name }, "operator", true);
+    const retired = await manager["opStop"]({ name }, "operator", true);
+    assert.ok(retired.ok, JSON.stringify(retired));
   }
 }
 
 async function checkWakeCause(manager: Manager, name: string): Promise<void> {
   const connector = registry.resolve<Connector>("connector", "pi");
   const buildLaunch = connector.buildLaunch;
-  const prefix = "first second third ";
+  const prefix = "first second third fourth ";
   try {
     for (const [label, cause, expected] of [
-      ["32a", `first\r\nsecond\x07third\u2028${"x".repeat(350)}`, `${prefix}${"x".repeat(300 - prefix.length)}…`],
+      ["32a", `\x1b[31mfirst\x1b[0m\r\nsecond\x07third\u200bfourth\u2028${"x".repeat(350)}`, `${prefix}${"x".repeat(300 - prefix.length)}…`],
       ["32b", "\t\n\x07", "no cause was reported"],
     ]) {
       connector.buildLaunch = function (opts) {
@@ -1038,6 +1200,119 @@ async function checkWakePersonaPreparation(manager: Manager, workspace: string, 
     rmSync(path, { force: true });
     if (existed) renameSync(saved, path);
   }
+}
+
+type SetEvictionHook = (hook: (() => Promise<void>) | undefined) => void;
+
+async function checkWakePersonaReadFault(manager: Manager, workspace: string, space: string, name: string, setEvictionHook: SetEvictionHook): Promise<void> {
+  const record = manager["sleepComponent"].asleep.get(name)!.record;
+  const source = record.agent.launch.source.configPath;
+  const saved = `${source}.smoke-saved`;
+  const root = join(workspace, ".cotal", "run", "sleep-wake", space);
+  const prefix = `${record.agent.identity.lifecycleUid}-`;
+  const dirs = new Set<string>();
+  mkdirSync(root, { recursive: true });
+  const watcher = watch(root, (event, file) => {
+    if (event === "rename" && file?.startsWith(prefix)) dirs.add(join(root, file));
+  });
+  let moved = false;
+  try {
+    setEvictionHook(async () => {
+      setEvictionHook(undefined);
+      // The retained persona has already passed the authority preflight.
+      renameSync(source, saved);
+      moved = true;
+    });
+    const { reply, attempts } = await checkWakeRelaunchFault(manager, name, (spec) => spec);
+    const state = readSeatRecord(workspace, space, name)?.state;
+    // The wake creates and removes the folder within one synchronous block; watch its parent.
+    const sawDir = await until(() => dirs.size > 0, 5_000);
+    const personaGone = dirs.size === 1 && ![...dirs].some(existsSync);
+    check("Cell 34b: a persona read failure removes the temporary wake folder",
+      !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
+      reply.error === wakeRefusalSays(name, `ENOENT: no such file or directory, open '${source}'`) &&
+      moved && sawDir && personaGone && state === "asleep" && attempts === 0 && !manager["agents"].has(name),
+      { reply, state, moved, dirs: [...dirs], personaGone, attempts });
+  } finally {
+    setEvictionHook(undefined);
+    watcher.close();
+    if (moved) renameSync(saved, source);
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function checkWakeAdoptedSeedFault(manager: Manager, workspace: string, space: string, name: string): Promise<void> {
+  const identity = manager["sleepComponent"].asleep.get(name)!.record.agent.identity;
+  assert.equal(identity.mode, "static");
+  const key = agentSecretKeyForFile(resolve(identity.credential.path), space);
+  const secrets = manager["config"].secrets;
+  const get = secrets.get;
+  const connector = registry.resolve<Connector>("connector", "pi");
+  const buildLaunch = connector.buildLaunch;
+  const artifacts: string[] = [];
+  const cause = "smoke: could not read the adopted seed";
+  let failedReads = 0;
+  let artifactsAtRead = false;
+  secrets.get = async function (requested) {
+    if (requested === key && artifacts.length > 0 && failedReads === 0) {
+      artifactsAtRead = artifacts.every(existsSync);
+      failedReads++;
+      throw new Error(cause);
+    }
+    return get.call(this, requested);
+  };
+  connector.buildLaunch = function (opts) {
+    const spec = buildLaunch.call(this, opts);
+    if (opts.name === name && !opts.validateOnly) artifacts.push(...(spec.artifacts ?? []));
+    return spec;
+  };
+  try {
+    const { reply, attempts } = await checkWakeRelaunchFault(manager, name, (spec) => spec);
+    const state = readSeatRecord(workspace, space, name)?.state;
+    const artifactsRemoved = artifacts.length > 0 && !artifacts.some(existsSync);
+    check("Cell 33c: a failed adopted-seed read removes built launch artifacts and keeps the seat asleep",
+      !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
+      reply.error === wakeRefusalSays(name, cause) && state === "asleep" &&
+      failedReads === 1 && artifactsAtRead && artifactsRemoved && attempts === 0 && !manager["agents"].has(name),
+      { reply, state, failedReads, artifactsAtRead, artifactsRemoved, attempts });
+  } finally {
+    connector.buildLaunch = buildLaunch;
+    secrets.get = get;
+    discardLaunchArtifacts(artifacts);
+  }
+}
+
+async function checkReturnedWakeRefusal(manager: Manager, workspace: string, space: string, name: string): Promise<void> {
+  const connector = registry.resolve<Connector>("connector", "pi");
+  const launchUnavailable = connector.launchUnavailable;
+  const root = join(workspace, ".cotal", "run", "sleep-wake", space);
+  const before = readdirSync(root).sort();
+  const cause = "smoke: Pi is unavailable for this wake";
+  const runtime = manager["runtimeFor"]("pty");
+  const spawn = runtime.spawn;
+  let starts = 0;
+  runtime.spawn = function (alias, spec, cwd, ref) {
+    if (alias === name) starts++;
+    return spawn.call(this, alias, spec, cwd, ref);
+  };
+  connector.launchUnavailable = () => cause;
+  let first;
+  try {
+    first = await manager.wake(name);
+  } finally {
+    if (launchUnavailable === undefined) delete connector.launchUnavailable;
+    else connector.launchUnavailable = launchUnavailable;
+    runtime.spawn = spawn;
+  }
+  const state = readSeatRecord(workspace, space, name)?.state;
+  const noAgent = !manager["agents"].has(name);
+  const personaClean = JSON.stringify(readdirSync(root).sort()) === JSON.stringify(before);
+  const retry = await manager.wake(name);
+  check("Cell 32c: a returned Pi planning refusal starts nothing and permits a later wake",
+    !first.ok && first.code === "DEPENDENCY_UNAVAILABLE" && first.outcome === "not-executed" &&
+    first.error === wakeRefusalSays(name, cause) && state === "asleep" && noAgent && personaClean && starts === 0 &&
+    retry.ok && manager["agents"].get(name)?.handle.status() === "running",
+    { first, state, noAgent, personaClean, starts, retry });
 }
 
 async function checkWakePersonaRemoval(manager: Manager, name: string): Promise<void> {
@@ -1378,17 +1653,19 @@ try {
     }
 
     const fenceName = "wake-fence-record";
+    const fencePath = seatRecordPath(staticWs, staticSpace, fenceName);
     await prepareWakeFaultSleeper(mgr, peerA, staticWs, fenceName, false);
     let restoreFenceRecord: (() => void) | undefined;
     onEviction = async () => {
       onEviction = undefined;
-      restoreFenceRecord = obstructSeatRecordWrite(seatRecordPath(staticWs, staticSpace, fenceName));
+      restoreFenceRecord = obstructSeatRecordWrite(fencePath);
     };
     try {
       const fencedWake = await mgr.wake(fenceName).catch((error: unknown) => ({ thrown: String(error) }));
       check("Cell 29c: a seat-record write error during keeper fencing returns a proved refusal",
         !!restoreFenceRecord && "ok" in fencedWake && !fencedWake.ok && fencedWake.code === "DEPENDENCY_UNAVAILABLE" &&
-        fencedWake.outcome === "not-executed" && fencedWake.error?.includes("could not fence the presence keeper") &&
+        fencedWake.outcome === "not-executed" &&
+        fencedWake.error?.startsWith(wakeRefusalSays(fenceName, `could not fence the presence keeper (EISDIR: illegal operation on a directory, rename '${fencePath}.`)) &&
         !mgr["agents"].has(fenceName), fencedWake);
     } finally {
       onEviction = undefined;
@@ -1803,12 +2080,14 @@ try {
       const realSpawn = mgr["spawnCustodied"];
       let wakeStarts = 0;
       const hidden: AgentHandle[] = [];
+      const causePrefix = "smoke: the start call lost the handle ";
+      const boundedCause = `${causePrefix}${"x".repeat(300 - causePrefix.length)}…`;
       try {
         mgr["spawnCustodied"] = async function (runtime, name, spec, cwd, custody) {
           if (name === "ambiguous-seat") {
             // Lose the first handle from the Manager's perspective; keep it only for cleanup.
             if (++wakeStarts === 1) hidden.push(await realSpawn.call(this, runtime, name, spec, cwd, custody));
-            throw new Error("smoke: the start call lost the handle");
+            throw new Error(`smoke: the start call\nlost the handle ${"x".repeat(350)}`);
           }
           return realSpawn.call(this, runtime, name, spec, cwd, custody);
         };
@@ -1817,7 +2096,7 @@ try {
         check("Cell 22h: an ordinary error from the start call stays OPERATION_UNKNOWN and does not move the seat to asleep",
           ambiguous?.ok === false &&
           ambiguous.code === "OPERATION_UNKNOWN" &&
-          ambiguous.error === "could not confirm ambiguous-seat's wake process did not start; custody was kept (smoke: the start call lost the handle)" &&
+          ambiguous.error === `could not confirm ambiguous-seat's wake process did not start; custody was kept (${boundedCause})` &&
           wakeStarts === 1 &&
           hidden[0]?.status() === "running" &&
           held?.state === "waking" &&
@@ -1847,9 +2126,10 @@ try {
       }
     }
 
+    await checkPostStartWakeFault(mgr, peerA, staticWs, staticSpace);
     const clearFaultBoot = await checkWakeRefusals(mgr, peerA, staticWs, staticSpace);
 
-    await checkWakeRefusalDiagnostics(mgr, staticWs, staticSpace);
+    await checkWakeRefusalDiagnostics(mgr, staticWs, staticSpace, (hook) => { onEviction = hook; });
     checkWindowsPtyPreparation();
 
     // --- Cell 5 & Cell 20: Sleep, stop Manager (and expire static seat credential for expired-cred-seat), restart Manager, wake both ---
@@ -1859,6 +2139,8 @@ try {
     const scanSession = await prepareWakeFaultSleeper(mgr, peerA, staticWs, "wake-session-scan", true);
     assert.ok(findPiSessionFile(sandboxHome, scanSession));
     const initialScanSession = await prepareWakeFaultSleeper(mgr, peerA, staticWs, "wake-initial-session-scan", true);
+    const refusedScanName = "wake-refusal-session-scan";
+    const refusedScanSession = await prepareWakeFaultSleeper(mgr, peerA, staticWs, refusedScanName, true);
     const expSpawn = await mgr.startAgent({ name: "expired-cred-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
     check("Cell 20a: expired-cred-seat spawns on static mesh", expSpawn.ok, expSpawn);
     await until(() => peerA!.getRoster().find((p) => p.card.name === "expired-cred-seat" && p.status === "idle"), 20_000);
@@ -1874,7 +2156,7 @@ try {
     if (expRecord?.agent.identity.mode === "static") {
       const credPath = expRecord.agent.identity.credential.path;
       const secrets = workspaceSecretStore(staticWs);
-      const { agentSecretKeyForFile, materializeSecretToFile } = await import("@cotal-ai/workspace");
+      const { materializeSecretToFile } = await import("@cotal-ai/workspace");
       const { identityFromCreds } = await import("@cotal-ai/core");
       const currentCreds = readFileSync(credPath, "utf8");
       const seatIdentity = identityFromCreds(currentCreds);
@@ -1901,6 +2183,7 @@ try {
     await checkFailedCustodyClearAfterBoot(mgr, staticWs, staticSpace, clearFaultBoot);
     await checkWakeSessionScanFault(mgr, sandboxHome);
     await checkInitialWakeSessionScanFault(mgr, staticWs, staticSpace, sandboxHome, initialScanSession);
+    await checkRefusedWakeSkipsSessionScan(mgr, staticWs, staticSpace, sandboxHome, refusedScanName, refusedScanSession);
 
     check("Cell 5b: Restarted Manager neither adopts into live agents nor retires sleeping seats at boot",
       !(mgr as unknown as { agents: Map<string, unknown> }).agents.has("sleeper-a") &&
@@ -2375,10 +2658,13 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
   shutdownsChecked === EXPECTED_SHUTDOWNS && shutdownErrors.length === 0,
   { shutdownsChecked, expected: EXPECTED_SHUTDOWNS, errors: shutdownErrors.map(String) });
 
-// 55 baseline + 9 refusals/ambiguity (22) + 12 launch refusals (23–26) + 7 clear-failure checks (27)
-// + 2 handle faults (28) + 6 wake faults (29) + 4 mixed artifact checks (30–31)
-// + 8 refusal diagnostics and preparation checks (32–37) + 1 shutdown.
-const EXPECTED_CHECKS = 104;
+// 55 baseline + 10 refusals/ambiguity (22) + 12 launch refusals (23–26) + 7 clear-failure checks (27)
+// + 3 handle faults (28) + 7 wake faults (29) + 4 mixed artifact checks (30–31)
+// + 11 refusal diagnostics and preparation checks (32–37) + 1 shutdown.
+// No shipped runtime reserves wake custody, so reserve failures and the clear guards are omitted.
+// Replies do not expose rewrapped cause objects or the first persona folder's lifetime during a retry.
+// Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
+const EXPECTED_CHECKS = 110;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
