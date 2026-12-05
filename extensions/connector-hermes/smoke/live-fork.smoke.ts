@@ -3,12 +3,16 @@
  * plugin export, and the launch of an approved export. The plugin and resume.py halves run against
  * installed Hermes in live-fork.probe.py, and two real gateways in live-fork-host.smoke.ts.
  */
-import assert from "node:assert/strict";
+import nodeAssert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { discardLaunchArtifacts, LOCAL_FORK_SNAPSHOT_MAX_BYTES, type LaunchOpts } from "@cotal-ai/core";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { hermesConnector } from "../src/extension.js";
 import { hermesForkSource } from "../src/fork-source.js";
+
+const counted = countedAssert(nodeAssert);
+const assert: typeof nodeAssert = counted.assert;
 
 const sha = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 const directory = "/srv/smoke-root";
@@ -96,3 +100,4 @@ if (process.platform === "linux") {
   assert.throws(() => launch({ resumeSource: source }), needs, "a snapshot needs a redeemed handle");
 }
 console.log("hermes live fork: fork-source exchange and approved export launch passed");
+emitSentinel({ passed: counted.cells(), failed: 0 });

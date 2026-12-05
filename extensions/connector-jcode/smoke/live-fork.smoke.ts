@@ -3,16 +3,19 @@
  * its journal folded in, the fork-source exchange over host state, the launch of an approved export,
  * and the fork the host writes from it. Two real Jcode seats run it in live-fork-host.smoke.ts.
  */
-import assert from "node:assert/strict";
+import nodeAssert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, type LaunchOpts } from "@cotal-ai/core";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { jcodeConnector } from "../src/extension.js";
 import { jcodeForkSource, type JcodeForkState } from "../src/fork-source.js";
 import { forkJcodeSession, jcodeForkRecordPath, jcodeLiveSnapshot, jcodeSeatHome } from "../src/session-fork.js";
 
+const counted = countedAssert(nodeAssert);
+const assert: typeof nodeAssert = counted.assert;
 const sha = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 const root = realpathSync(mkdtempSync(join(tmpdir(), "jcode-live-fork-")));
 const owned: string[] = [];
@@ -118,3 +121,4 @@ if (process.platform === "linux") {
   assert.equal(relaunch.env!.COTAL_JCODE_RESUME_SNAPSHOT, undefined);
 }
 console.log("jcode live fork: folded export, fork-source exchange, approved export launch and retained fork passed");
+emitSentinel({ passed: counted.cells(), failed: 0 });
