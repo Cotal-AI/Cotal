@@ -1275,6 +1275,7 @@ desktop_command() {
     return $?
   fi
   [ "$OS" = darwin ] || return 1
+  _mounts=$(/sbin/mount) || return 1
   _record="$HOME/Library/Application Support/ai.cotal.desktop/command-line.json"
   _record_bin=$(/usr/bin/plutil -extract bin raw -o - -- "$_record" 2>/dev/null) || _record_bin=""
   for _candidate in "$_record_bin" "$HOME/Applications/Cotal.app/Contents/Resources/bin" /Applications/Cotal.app/Contents/Resources/bin; do
@@ -1282,10 +1283,19 @@ desktop_command() {
     _resources=$(cd -P "$_candidate/.." 2>/dev/null && pwd -P) || continue
     case "$_resources/" in */AppTranslocation/*) continue ;; esac
     [ -e "$_resources/runtime/desktop-runtime.json" ] || continue
-    _mount=$(/usr/bin/stat -f %m "$_resources" 2>/dev/null) || continue
-    if [ "$_mount" != / ] && /sbin/mount | awk -v where="$_mount" '
-      { start = index($0, " on " where " ("); if (start && substr($0, start) ~ /[, (]read-only[,)]/) found = 1 }
-      END { exit !found }'; then continue; fi
+    # Match the deepest enclosing mount, including names with spaces. On macOS,
+    # the sealed root is read-only even when Applications reaches writable Data.
+    if ! printf '%s\n' "$_mounts" | COTAL_APP_RESOURCES="$_resources" awk '
+      BEGIN { path = ENVIRON["COTAL_APP_RESOURCES"] }
+      / on \// && / \([^()]*\)$/ {
+        at = substr($0, index($0, " on /") + 4); sub(/ \([^()]*\)$/, "", at)
+        if (at != "/" && path != at && index(path, at "/") != 1) next
+        if (length(at) <= deepest) next
+        deepest = length(at)
+        flags = $0; sub(/^.* \(/, "", flags); sub(/\)$/, "", flags)
+        read_only = at != "/" && flags ~ /(^|, *)read-only(,|$)/ && flags !~ /(^|, *)sealed(,|$)/
+      }
+      END { exit (!deepest || read_only) }'; then continue; fi
     printf '%s\n' "$_resources/bin/cotal"
     return 0
   done
