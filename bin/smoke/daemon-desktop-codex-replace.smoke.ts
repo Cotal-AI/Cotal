@@ -150,6 +150,32 @@ try {
   const codex = join(bin, "codex.exe");
   assert.equal(desktopAppBinary({ name: "codex", pkg: OFFICIAL_CONNECTORS.codex }, "codex"), codex, "sign-in uses the standalone executable");
   assert.equal(resolveHarness("codex", ["codex"], { codex: join(npm.prefix, "codex.cmd") }, lookup).binaries.codex, codex);
+  const connector = new URL("../../extensions/connector-codex/dist/index.js", import.meta.url).href;
+  const statusAndLaunch = `
+    import assert from 'node:assert/strict';
+    import childProcess from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    const calls = [];
+    const spawnSync = childProcess.spawnSync;
+    childProcess.spawnSync = (file, args, options) => {
+      if (args?.[0] === 'plugin') calls.push(file);
+      return spawnSync(file, args, options);
+    };
+    syncBuiltinESMExports();
+    const { codexConnector, codexSetupProvider } = await import(${JSON.stringify(connector)});
+    const { resolvedWindowsCodex } = await import('@cotal-ai/workspace');
+    const selected = resolvedWindowsCodex();
+    const launch = codexConnector.buildLaunch({ space: 'smoke', name: 'codex', ...selected });
+    codexSetupProvider.status({ version: '0.0.0', skillsRemedy: '', ...selected });
+    assert.equal(launch.env.COTAL_CODEX_RESOLVED_BIN, process.env.CODEX_SMOKE_EXPECTED_EXE);
+    assert.ok(calls.length > 0);
+    assert.ok(calls.every(file => file === launch.env.COTAL_CODEX_RESOLVED_BIN));
+    console.log('[Codex smoke] 4: CLI plugin status and connector launch both use ' + launch.env.COTAL_CODEX_RESOLVED_BIN);
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "--eval", statusAndLaunch], {
+    cwd: fileURLToPath(new URL("../", import.meta.url)), env: { ...env, PATH: path, CODEX_SMOKE_EXPECTED_EXE: codex },
+    stdio: "inherit", timeout: 60_000, windowsHide: true,
+  });
   const apps = (await request(census, "4: npm first on Path, standalone selected", undefined, true)).at(-1)?.result?.apps;
   assert.equal(apps?.find(app => app.name === "codex")?.version, done.result?.app?.version, "inventory reports the standalone Codex version");
   console.log("[Codex smoke] 4: inventory, sign-in resolution and Manager use standalone Codex with npm first on Path");
