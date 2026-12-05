@@ -84,34 +84,45 @@ function alive(id: Pick<ManagerIdentity, "pid" | "birth">): boolean {
   throw new Error("Could not verify hosted Manager process lifetime");
 }
 
-async function retireInactiveEnvironment(folder: string, unit: string): Promise<void> {
+async function unitAbsent(unit: string): Promise<boolean> {
   const state = await native("systemctl", ["show", "--property=LoadState,ActiveState,Job", unit]);
-  if (/^LoadState=not-found$/m.test(state) && /^ActiveState=inactive$/m.test(state) && /^Job=(?:0|)$/m.test(state)) retireSystemdEnvironment(folder, unit);
+  return /^LoadState=not-found$/m.test(state) && /^ActiveState=inactive$/m.test(state) && /^Job=(?:0|)$/m.test(state);
+}
+
+async function retireInactiveEnvironment(folder: string, unit: string): Promise<void> {
+  if (await unitAbsent(unit)) retireSystemdEnvironment(folder, unit);
 }
 
 async function retireStoppedEnvironment(folder: string, unit: string): Promise<void> {
   if (!systemdEnvironmentUnits(folder).includes(unit)) return;
-  const lock = await acquireLockAsync(join(folder, "launch.lock"));
+  const lock = await acquireLockAsync(join(folder, "launch.lock"), { waitMs: 5000 });
   try { await retireInactiveEnvironment(folder, unit); } finally { lock.release(); }
 }
 
 async function launchUserUnit(folder: string, unit: string, { node, args, root, env }: ManagerLaunch, properties: readonly string[] = [], message: string | typeof workerLaunch = unavailable, extraEnv: readonly string[] = []): Promise<void> {
   const entries = Object.entries(env).filter(([key, value]) => value !== undefined && (extraEnv.includes(key) || /^(HOME|USER|LOGNAME|PATH|LANG|LC_\w+|TMPDIR|XDG_\w+|COTAL_\w+|DO_NOT_TRACK|NO_COLOR|\w*_PROXY|NODE_EXTRA_CA_CERTS)$/.test(key)));
   const childEnv = { ...daemonUserServiceEnv(), ...Object.fromEntries(entries) };
-  mkdirSync(folder, { recursive: true, mode: 0o700 });
-  checkDir(folder);
-  const lock = await acquireLockAsync(join(folder, "launch.lock"));
+  const refuse = (reason: string) => message === workerLaunch ? new WorkerLaunchFailure(reason) : new Error(reason);
+  try { mkdirSync(folder, { recursive: true, mode: 0o700 }); checkDir(folder); }
+  catch { throw refuse(`private systemd environment folder ${folder.replace(/[^\x20-\x7e]/g, "?").slice(0, 100)} must be owned by this user with mode 0700; restore its ownership and permissions`); }
+  const lock = await acquireLockAsync(join(folder, "launch.lock"), { waitMs: 5000 }).catch(() => { throw refuse("could not acquire the private systemd environment launch lock within five seconds"); });
   try {
-    for (const previous of systemdEnvironmentUnits(folder)) {
+    const previousUnits = systemdEnvironmentUnits(folder);
+    if (previousUnits.includes(unit)) {
+      if (!await unitAbsent(unit)) throw refuse("systemd still has the requested unit loaded or a start job pending");
+      retireSystemdEnvironment(folder, unit);
+    }
+    for (const previous of previousUnits) {
       if (previous !== unit) await retireInactiveEnvironment(folder, previous).catch(() => {});
     }
     let environment: string[];
     try { environment = systemdEnvironmentProperties(folder, unit, Object.fromEntries(entries)); }
     catch (error) { if (message === workerLaunch) throw new WorkerLaunchFailure("could not prepare the private systemd environment file"); throw error; }
-    await native("systemd-run", ["--quiet", "--collect", "--service-type=exec", `--unit=${unit}`, `--working-directory=${root}`,
+    try { await native("systemd-run", ["--quiet", "--collect", "--service-type=exec", `--unit=${unit}`, `--working-directory=${root}`,
       ...[...properties, ...environment].map(property => `--property=${property}`),
       "--", ...[node, ...args].map(value => value.replaceAll("$", "$$$$"))], message === workerLaunch ? { ...childEnv, SYSTEMD_COLORS: "0", SYSTEMD_URLIFY: "0" } : childEnv,
-    8000, message === workerLaunch ? { workerUnit: unit } : message);
+    8000, message === workerLaunch ? { workerUnit: unit } : message); }
+    catch (error) { await retireInactiveEnvironment(folder, unit).catch(() => {}); throw error; }
   } finally { lock.release(); }
 }
 

@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { writeSecretFileCreateOnly } from "@cotal-ai/core/secret-fs";
 import { checkDir } from "./endpoint.js";
@@ -29,6 +29,9 @@ export function systemdEnvironmentProperties(folder: string, unit: string, varia
 export function retireSystemdEnvironment(folder: string, unit: string): void {
   const file = environmentFile(folder, unit);
   try { checkDir(folder); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+  const info = lstatSync(file, { throwIfNoEntry: false });
+  if (!info) return;
+  if (!info.isFile() || info.uid !== process.getuid!() || (info.mode & 0o777) !== 0o600) throw new Error("Systemd environment file is not an owned private regular file");
   rmSync(file, { force: true });
 }
 
