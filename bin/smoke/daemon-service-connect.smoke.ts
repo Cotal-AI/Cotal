@@ -126,7 +126,7 @@ import {
 import { canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, SEEDED_EXTENSIONS, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { startDeliveryService } from "@cotal-ai/delivery";
-import { freePort, killAndAwaitExit, skipSuite, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
+import { freePort, killAndAwaitExit, skipSuite, smokeTelemetryOff, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
 import { openLifecycleRegistry, readLifecycleHeadForOperation } from "../../implementations/auth/src/lifecycle-registry.js";
 import { openAuthorityClient } from "../../implementations/auth/src/authority-client.js";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
@@ -437,8 +437,7 @@ chmodSync(root, 0o700);
 const home = join(root, claudeCurrentUpdate ? "home with spaces" : "home"), participant = join(root, "participant"), rtDir = join(root, "rt"), jsDir = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}a2b2-js-`));
 for (const d of [home, participant, rtDir]) mkdirSync(d, { mode: 0o700 });
 process.env.COTAL_HOME = home;
-process.env.DO_NOT_TRACK = "1";
-process.env.COTAL_TELEMETRY = "off";
+Object.assign(process.env, smokeTelemetryOff);
 {
   process.env.HOME = home;
   process.env.XDG_CONFIG_HOME = join(root, "config");
@@ -949,7 +948,7 @@ if (!match || !work || sep < 0 || !args.includes('--user')) process.exit(89);
 const fs = require('node:fs');
 const envFile = args.find(arg => arg.startsWith('--property=EnvironmentFile='));
 if (!envFile) process.exit(89);
-const env = Object.fromEntries([...fs.readFileSync(envFile.slice('--property=EnvironmentFile='.length), 'utf8').matchAll(/^([A-Za-z_][A-Za-z0-9_]*)="((?:\\\\[\\s\\S]|[^"\\\\])*)"$/gm)].map(row => [row[1], row[2].replace(/\\\\(["\\\\])/g, '$1')]));
+const env = { ...Object.fromEntries([...fs.readFileSync(envFile.slice('--property=EnvironmentFile='.length), 'utf8').matchAll(/^([A-Za-z_][A-Za-z0-9_]*)="((?:\\\\[\\s\\S]|[^"\\\\])*)"$/gm)].map(row => [row[1], row[2].replace(/\\\\(["\\\\])/g, '$1')])), ...${JSON.stringify(smokeTelemetryOff)} };
 if (${realManagerUnits}) {
   const cleanEnv = { ...process.env };
   for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
@@ -1622,7 +1621,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       };
       const start = async () => {
         foreground = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), "daemon", "serve"], {
-          cwd: root, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" }, stdio: "ignore",
+          cwd: root, env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" }, stdio: "ignore",
         });
         for (let i = 0; i < 100; i++) {
           try { await ask(paths.socket, { op: "status" }, 1000); return; } catch { await sleep(100); }
@@ -1686,7 +1685,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       const original = findMesh(ON)!;
       const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"),
         XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home,
-        COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+        COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const entry = join(repo, "bin/dist/cotal.js");
       let child: ChildProcess | undefined;
       const stop = async (signal: NodeJS.Signals) => {
@@ -1836,7 +1835,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       await d.close();
       const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"),
         XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home,
-        COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
+        COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const entry = join(repo, "bin/dist/cotal.js");
       let child: ChildProcess | undefined;
       const stop = async () => { if (child) await killAndAwaitExit(child, "SIGTERM"); child = undefined; };
@@ -2109,7 +2108,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       for (const command of ["systemctl", "loginctl", "launchctl", "schtasks"])
         writeFileSync(join(native, command), "#!/bin/sh\nexit 89\n", { mode: 0o700 });
       const env = { PATH: `${native}:${originalPath ?? ""}`, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_RUNTIME_DIR: rtDir,
-        COTAL_HOME: home, TMPDIR: scratchParent, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+        COTAL_HOME: home, TMPDIR: scratchParent, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const startSkewed = () => spawn(process.execPath, ["--import", pathToFileURL(skew).href, join(repo, "bin/dist/cotal.js"), "daemon", "serve"], {
         cwd: root, env, stdio: ["ignore", "pipe", "pipe"],
       });
@@ -2220,7 +2219,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       check("C17 the connection it made is recorded for resume", existsSync(intentFile(ON)));
       check("C17 the space reads this instance ready", stateOf(await statusS(ON)) === "connected");
       check("C17 nothing secret reached its progress lines", !lines.some((l) => [SESSION, ...jwtsIssued].some((t) => l.includes(t))) && !lines.some((l) => /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./.test(l)));
-      const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
+      const env = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_STATE_HOME: join(root, "state"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const followupCli = async (args: string[]) => {
         const child = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let out = "", err = "";
@@ -2245,7 +2244,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
     await cell("BASELINE shipped setup connects but provides no Manager to call", async () => {
       const child = spawn(process.execPath, [join(repo, "bin", "dist", "cotal.js"), "daemon", "setup", "--no-manager", "--space", ON, "--wait", "0", "--json"], {
         cwd: root,
-        env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" },
+        env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" },
         stdio: ["ignore", "pipe", "pipe"],
       });
       let out = "", err = "";
@@ -2322,7 +2321,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
 
     await cell("C14 the shipped daemon diagnoses damaged ready and renewal records", async () => {
       await d.close();
-      const env = { PATH: process.env.PATH ?? "", HOME: home, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+      const env = { PATH: process.env.PATH ?? "", HOME: home, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const cli = async (mode: string) => {
         const child = spawn(process.execPath, [join(repo, "bin", "dist", "cotal.js"), "daemon", mode, "--space", ON, "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let out = "", err = "";
@@ -2393,7 +2392,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       const sessionHost = svc[4]!.serviceEndpointHost!;
       const sessionOwner = deriveOwnerForIdpSubject((await loadOwnerSecret(ctx[4]!.store, sessionSpace))!, idpOrigin, "machine-owner");
       const cliEntry = join(repo, "bin/dist/cotal.js");
-       const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
+       const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const cli = async (...args: string[]) => {
         const child = spawn(process.execPath, [cliEntry, "daemon", ...args, "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
         let out = "", err = "";
@@ -2604,7 +2603,7 @@ await ep.start();`);
         writeFileSync(join(seed, "witness.json"), JSON.stringify({ initialized: true, firstGeneration: fixtureVersion }));
         writeFileSync(join(seed, "stamp.json"), JSON.stringify({ generation: fixtureVersion }));
       }
-      const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
+      const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       env.PATH = env.PATH!.split(":").filter(entry => entry.startsWith("/")).join(":");
       if (privateTls) env.NODE_EXTRA_CA_CERTS = privateTls.certFile;
       if (serviceDnsUpdateRepro) env.NODE_OPTIONS = "--dns-result-order=ipv4first";
@@ -3003,12 +3002,12 @@ process.stdin.once('data', () => {
         // so an application installed into a directory only the terminal has stays unseen until setup refreshes it.
         const servicePath = process.argv.includes("--setup-path-repro") || process.argv.includes("--account-setup-journey") || process.argv.includes("--setup-no-connectors-repro") ? JSON.parse(/^Environment=PATH=(.+)$/m.exec(readFileSync(join(root, "config/systemd/user/cotal-daemon.service"), "utf8"))![1]!) as string : env.PATH;
         let recoveryRestarts = 0;
-        const launch = () => spawn(cliNode, [cliEntry, "daemon", "serve", ...(managedHome ? ["--daemon-home", managedHome] : [])], { cwd: root, env: { ...env, ...(serviceDnsCut ? { NODE_OPTIONS: "--dns-result-order=ipv6first --no-network-family-autoselection" } : {}), ...(serviceProxy ? { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://127.0.0.1:1" } : {}), PATH: servicePath, COTAL_SKIP_CONNECTOR_SEED: "1", ...(!startupFailureRepro && (!upgrading || !process.argv.includes("--generation-process-skew-repro") || process.argv.includes("--generation-marked-repro")) ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}) }, stdio: ["ignore", "pipe", "pipe"] as const });
+        const launch = () => spawn(cliNode, [cliEntry, "daemon", "serve", ...(managedHome ? ["--daemon-home", managedHome] : [])], { cwd: root, env: { ...env, ...(serviceDnsCut ? { NODE_OPTIONS: "--dns-result-order=ipv6first --no-network-family-autoselection" } : {}), ...(serviceProxy ? { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://127.0.0.1:1" } : {}), PATH: servicePath, COTAL_SKIP_CONNECTOR_SEED: "1", ...(!startupFailureRepro && (!upgrading || !process.argv.includes("--generation-process-skew-repro") || process.argv.includes("--generation-marked-repro")) ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}), ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"] as const });
          const launchReal = () => spawn("/usr/bin/systemd-run", ["--user", "--no-ask-password", "--quiet", "--wait", "--collect",
            "--service-type=exec", `--unit=${fixtureDaemonUnit}`, "--property=Restart=always", "--property=RestartSec=1s", "--property=KillMode=mixed", "--property=TimeoutStopSec=90s",
-           `--working-directory=${root}`, ...Object.keys(env).filter(key => key !== "INVOCATION_ID").map(key => `--setenv=${key}`),
+           `--working-directory=${root}`, ...Object.keys({ ...env, ...smokeTelemetryOff }).filter(key => key !== "INVOCATION_ID").map(key => `--setenv=${key}`),
             "--setenv=COTAL_DAEMON_NATIVE_SERVICE=1", `--setenv=COTAL_DAEMON_OWNER_UNIT=${fixtureDaemonUnit}`, "--", cliNode, cliEntry, "daemon", "serve"],
-         { cwd: root, env: { ...realNativeEnv, ...env, DBUS_SESSION_BUS_ADDRESS: realUserBus }, stdio: ["ignore", "pipe", "pipe"] });
+         { cwd: root, env: { ...realNativeEnv, ...env, DBUS_SESSION_BUS_ADDRESS: realUserBus, ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"] });
          let child = realManagerUnits ? launchReal() : launch();
         let errors = "";
         const attach = () => {
@@ -3830,7 +3829,7 @@ process.stdin.once('data', () => {
               await waitAccount(s => managerRow(s)?.startupFailure === "manager-cleanup-repair-required", "Wanted space offers Repair after the guarded attempt refuses");
               check("The failed guarded attempt keeps the old cleanup and creates no identity", deregisterRequests === calls + 1 && !existsSync(identityPath) && readFileSync(cleanupPath).equals(cleanupBytes));
               const bridge = async (request: object) => {
-                const proc = spawn(cliNode, [cliEntry, "daemon", "desktop"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], timeout: 55_000 });
+                const proc = spawn(cliNode, [cliEntry, "daemon", "desktop"], { cwd: root, env: { ...env, ...smokeTelemetryOff }, stdio: ["pipe", "pipe", "pipe"], timeout: 55_000 });
                 let stdout = "";
                 proc.stdout.on("data", bytes => { stdout += String(bytes); });
                 proc.stderr.resume();
@@ -5362,8 +5361,8 @@ process.stdin.once('data', () => {
               const args = [cliEntry, "update", ...(mode === "self" ? ["--self"] : [])];
               const command = [process.execPath, ...args].map(value => `'${value.replaceAll("'", "'\\''")}'`).join(" ");
               const updating = nonterminal
-                ? spawn(process.execPath, args, { cwd: root, env: updateEnv, stdio: ["ignore", "pipe", "pipe"], timeout: 75_000 })
-                : spawn("script", ["-q", "-e", "-c", command, "/dev/null"], { cwd: root, env: updateEnv, stdio: ["pipe", "pipe", "pipe"], timeout: 75_000 });
+                ? spawn(process.execPath, args, { cwd: root, env: { ...updateEnv, ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"], timeout: 75_000 })
+                : spawn("script", ["-q", "-e", "-c", command, "/dev/null"], { cwd: root, env: { ...updateEnv, ...smokeTelemetryOff }, stdio: ["pipe", "pipe", "pipe"], timeout: 75_000 });
               let text = "", declined = false;
               updating.stdout.on("data", chunk => { text += String(chunk); if (!declined && text.includes("[y/N]")) { declined = true; updating.stdin?.write("N\n"); } });
               updating.stderr.on("data", chunk => { text += String(chunk); });
@@ -6959,7 +6958,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
   }
   return write.call(this, chunk, ...rest);
 };`);
-              const updater = spawn(cliNode, [cliEntry, "update", "--self", ...(occupiedBridgeRepro || process.argv.includes("--retained-stop-consent") ? ["--stop-agents"] : [])], { cwd: root, env: { ...env, ...(retainedInterruptedUpdate ? { NODE_OPTIONS: `--require=${preload}` } : {}), npm_config_prefix: globalPrefix }, stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
+              const updater = spawn(cliNode, [cliEntry, "update", "--self", ...(occupiedBridgeRepro || process.argv.includes("--retained-stop-consent") ? ["--stop-agents"] : [])], { cwd: root, env: { ...env, ...(retainedInterruptedUpdate ? { NODE_OPTIONS: `--require=${preload}` } : {}), npm_config_prefix: globalPrefix, ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"], timeout: 240_000 });
               let output = "";
               updater.stdout.on("data", bytes => { output += String(bytes); });
               updater.stderr.on("data", bytes => { output += String(bytes); });
@@ -7839,7 +7838,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
       for (const name of ["systemctl", "loginctl", "launchctl", "schtasks"])
         writeFileSync(join(native, name), "#!/bin/sh\nexit 89\n", { mode: 0o700 });
       const env = { PATH: `${native}:${originalPath ?? ""}`, HOME: home, XDG_CONFIG_HOME: config,
-        XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+        XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const renewalFile = filesUnder(daemonDir).find((p) => p.includes(Buffer.from(ON).toString("hex")) && p.includes("service-renewal") && p.endsWith(".json"));
       if (!renewalFile) throw new Error("C18 needs the renewal record from C2");
       const requestIds = () => {

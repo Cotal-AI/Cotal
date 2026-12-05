@@ -42,6 +42,7 @@
     "check:comment-history": "node scripts/check-comment-history.mjs && node scripts/check-comment-history.smoke.mjs",
     "check:comment-history:update": "node scripts/check-comment-history.mjs --update-allowlist",
     "check:windows-child-process": "node scripts/check-windows-child-process.mjs",
+    "check:daemon-smoke-telemetry": "node scripts/check-smoke-telemetry.mjs",
     "check:channel-subjects": "node scripts/check-channel-subjects.mjs",
     "check:file-size": "pnpm smoke:file-size",
     "check:file-size:update": "node scripts/check-file-size.mjs --update-allowlist",
