@@ -563,7 +563,7 @@ test('workflow bounds diagnostics and cancels only the replaced head of a pull r
     if (done.has(name)) return;
     const job = workflow.jobs[name];
     assert(job, `unknown dependency ${name}`);
-    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 54 : 6), `${name} exceeds its matrix bound`);
+    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 55 : 6), `${name} exceeds its matrix bound`);
     if (!['priority', 'scheduler-proof', 'installer-proof', 'transition-native', 'mac-controls-proof', 'windows-baseline', 'next-release-macos', 'windows-job-facts', 'select'].includes(name)) assert(job.needs, `${name} bypasses priority ordering`);
     visiting.add(name);
     for (const dependency of [job.needs ?? []].flat()) visit(dependency);
@@ -980,4 +980,22 @@ test('composition cleanup is the callback returning, not the sentence a cell rep
   }
   assert.equal(baseline.compositionCleanupConfirmed({ compositionCleanup: undefined, returned: false }), true);
   assert.equal(baseline.compositionCleanupConfirmed({ compositionCleanup: true, returned: false, sentence: outcomes[0] }), false);
+});
+
+test('a skipped cell exits zero only with a reason, is named first in the rendered summary, and is not an unexpected failure', async () => {
+  const { summarize, cellExitCode } = await import('./automatic-update-platform-baseline.mjs');
+  const reason = 'drive root D:\\ owned by S-1-5-32-544; refusal case not applicable';
+  assert.equal(cellExitCode({ result: 'skipped', skipReason: reason, cleanupSafety: { passed: true } }), 0);
+  for (const skipReason of [undefined, '', '  ']) assert.equal(cellExitCode({ result: 'skipped', skipReason, cleanupSafety: { passed: true } }), 1);
+  assert.equal(cellExitCode({ result: 'skipped', skipReason: reason, cleanupSafety: { passed: false } }), 1);
+  const root = mkdtempSync(join(tmpdir(), 'skip-summary-'));
+  writeFileSync(join(root, 'ran.json'), JSON.stringify({ id: 'ran', tier: 'published', result: 'passed', target: '0.197.0' }));
+  writeFileSync(join(root, 'skipped.json'), JSON.stringify({ id: 'win32-skipped', tier: 'published', result: 'skipped', skipReason: reason, target: '0.197.0', cleanupSafety: { passed: true } }));
+  const summary = summarize(root);
+  assert.deepEqual(summary.counts, { passed: 1, skipped: 1 });
+  assert.equal(summary.unexpectedFailures, 0);
+  const lines = readFileSync(join(root, 'summary.md'), 'utf8').split('\n');
+  assert.equal(lines[0], '1 of 2 cells skipped:');
+  assert.equal(lines[1], 'SKIPPED win32-skipped: ' + reason);
+  assert.ok(lines.some(line => line.includes('win32-skipped') && line.includes(reason)));
 });

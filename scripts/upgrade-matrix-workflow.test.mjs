@@ -18,7 +18,7 @@ const program = summary.split("<<'NODE'\n")[1].split('\nNODE')[0];
 test('all required release coordinates fit in the concurrency budget without waiting for macOS', () => {
   const plan = planRelease({ inputs: { phase: 'candidate', source_sha: 'a'.repeat(40), target_version: '0.195.1', profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion: '0.195.0' });
   const cells = workflow.jobs['release-cells'];
-  assert.equal(plan.matrix.include.length, 54);
+  assert.equal(plan.matrix.include.length, 55);
   assert.equal(cells.strategy['max-parallel'], plan.matrix.include.length);
   assert.deepEqual(cells.needs, ['select', 'release-pack', 'release-next']);
   assert.equal(cells.strategy['fail-fast'], false);
@@ -42,7 +42,7 @@ test('paired next-hop builders are explicit in both phases and stamp B and C bef
   assert(!next.steps.some(step => step.run?.includes('pnpm --workspace-concurrency 3 build')));
   assert(next.steps.some(step => step.run?.includes('node scripts/pack-candidate-next.mjs --source-root')));
   assert(next.steps.some(step => step.run?.includes('--offset 2000')));
-  assert.equal(workflow.jobs['release-cells'].strategy['max-parallel'], 54);
+  assert.equal(workflow.jobs['release-cells'].strategy['max-parallel'], 55);
   for (const job of ['release-native', 'release-pack', 'release-next']) assert(workflow.jobs[job]);
 });
 test('Corepack Node fallback runs on the frozen source independently of the upgrade coordinates', () => {
@@ -113,12 +113,13 @@ test('durable events run without privileged PR execution, and only a replaced pu
   assert(workflow.jobs['release-summary'].if.includes('always()'));
   assert.equal(workflow.jobs['release-cells'].strategy['fail-fast'], false);
 });
-function fixture(change = () => {}, { scenario = 'configured', channel = 'npm', sourceVersion = '0.164.6', targetVersion = '0.164.7', phase = 'candidate', corrupt = false } = {}) {
+function fixture(change = () => {}, { scenario = 'configured', channel = 'npm', sourceVersion = '0.164.6', targetVersion = '0.164.7', phase = 'candidate', corrupt = false, mayReportSkip = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'census-guard-'));
   const base = planRelease({ inputs: { phase: 'candidate', source_sha: 'a'.repeat(40), target_version: targetVersion, profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion });
   base.phase = phase;
   for (const cell of base.cells) cell.phase = phase;
   const cell = base.cells.find(c => c.id === `linux-${channel}-${scenario}`);
+  if (mayReportSkip) cell.mayReportSkip = true;
   const plan = { ...base, cells: [cell] };
   const directory = join(root, 'upgrade-results', `upgrade-cell-${cell.id}`);
   mkdirSync(directory, { recursive: true, mode: 0o700 }); mkdirSync(join(root, 'upgrade-plan'), { mode: 0o700 });
@@ -905,4 +906,24 @@ test('publication receipt is isolated from the strict publisher and all downstre
   }
   assert.equal(publisher.jobs['verify-install'].needs, 'publish');
   assert.equal(publisher.jobs['verify-install'].if, "needs.publish.outputs.published == 'true'");
+});
+
+test('actual census counts a skipped cell by name and reason, and only a cell allowed to skip, with a reason', () => {
+  const reason = 'drive root D:\\ owned by S-1-5-32-544; refusal case not applicable';
+  const skipped = (report, withReason = reason) => { report.result = 'skipped'; if (withReason !== null) report.skipReason = withReason; report.assertions = []; };
+  const allowed = fixture(({ report }) => skipped(report), { mayReportSkip: true });
+  assert.equal(allowed.exit, 0, allowed.stderr);
+  const census = JSON.parse(readFileSync(join(allowed.root, 'upgrade-results/census.json')));
+  assert.deepEqual(census.skipped.map(row => row.reason), [reason]);
+  assert.equal(census.passed.length, 0);
+  assert.equal(census.upgradeAcceptance, false);
+  const text = readFileSync(join(allowed.root, 'summary.md'), 'utf8');
+  assert.ok(text.includes('1 cells: 0 ran, 1 skipped.'), text);
+  assert.ok(text.indexOf('SKIPPED linux-npm-configured: ' + reason) < text.indexOf('genuine upgrade passes'), text);
+  const noReason = fixture(({ report }) => skipped(report, null), { mayReportSkip: true });
+  assert.equal(noReason.exit, 1);
+  assert.match(readFileSync(join(noReason.root, 'summary.md'), 'utf8'), /linux-npm-configured: skipped without a reason/);
+  const notAllowed = fixture(({ report }) => skipped(report));
+  assert.equal(notAllowed.exit, 1);
+  assert.match(readFileSync(join(notAllowed.root, 'summary.md'), 'utf8'), /linux-npm-configured: this cell cannot be skipped/);
 });
