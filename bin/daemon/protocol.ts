@@ -57,7 +57,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly"] },
   "login-cancel": { required: ["attempt"], optional: [] },
   "connect-check": { required: ["space"], optional: [] },
-  register: { required: ["space"], optional: [] },
+  register: { required: ["space"], optional: ["repair"] },
   "service-connect": { required: ["space"], optional: [] },
   "service-disconnect": { required: ["space"], optional: [] },
   "service-status": { required: ["space"], optional: [] },
@@ -109,7 +109,7 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "login-start"; readonly idp: string; readonly clientId?: string; readonly discoveryPins?: { url: string; issuer: string; audience: string } }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "login-cancel"; readonly attempt: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "connect-check"; readonly space: string }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "register"; readonly space: string }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "register"; readonly space: string; readonly repair?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-connect"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-disconnect"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "service-status"; readonly space: string };
@@ -135,6 +135,7 @@ export interface DaemonUpdateStatus {
 }
 
 export interface DaemonStatus {
+  readonly serviceIdentityRepair?: readonly { readonly space: string; readonly unconfirmed?: true }[];
   readonly hostedHandoff?: true;
   readonly runtimeNotice?: string;
   readonly vitals?: import("@cotal-ai/manager").ComputerVitals;
@@ -264,6 +265,7 @@ export type ServiceConnectionState =
   | "not-requested" | "not-registered" | "not-signed-in" | "unsupported" | "approval-pending" | "refused" | "account-mismatch" | "conflict"
   | "connecting" | "connected" | "unavailable" | "ended" | "disconnected" | "local-state-error" | "credential-not-yet-valid" | "credential-expired";
 export interface ServiceConnectionResult {
+  readonly registrationRepairUnconfirmed?: true;
   readonly removedRecords?: readonly string[];
   readonly remedy?: string;
   readonly manager?: HostedManager;
@@ -398,6 +400,10 @@ export function parseRequest(line: string): ParsedRequest {
     if (op === "manager-repair-cleanup" && obj.withdrawnOnly !== undefined) {
       if (obj.withdrawnOnly !== true) return bad(id, "withdrawnOnly must be true when present");
       return { ok: true, request: { v, id, op, space: obj.space, withdrawnOnly: true } };
+    }
+    if (op === "register" && obj.repair !== undefined) {
+      if (obj.repair !== true) return bad(id, "repair must be true when present");
+      return { ok: true, request: { v, id, op, space: obj.space, repair: true } };
     }
     return { ok: true, request: { v, id, op, space: obj.space } };
   }

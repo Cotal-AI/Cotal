@@ -28,6 +28,8 @@ import type { RegisterResult } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { diskFullRefusal } from "./disk-state.js";
 import type { ObserveWrite } from "./write-observation.js";
+import { daemonRegisterFile } from "./service-records.js";
+import { closeRemoteServiceRegistration } from "@cotal-ai/auth";
 
 /** The daemon's existing void liveness contract. It reports no machine metadata or vitals.
  *  It is ephemeral, untargeted and ungoverned, the shape the service door admits. */
@@ -38,10 +40,6 @@ export const DAEMON_REGISTRATION = { clusterDigests: [closure.closureDigest], co
 
 const KIND = "cotal-daemon-register-request";
 interface RegisterRecord { v: 1; kind: typeof KIND; space: string; instanceId: string; requestId: string; bodyDigest: string }
-
-export function daemonRegisterFile(space: string, home: string = homeCotalDir()): string {
-  return join(home, "daemon", spaceSegment(space), "register-request.json");
-}
 
 const parseRecord = (space: string) => (raw: unknown): RegisterRecord | undefined => {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
@@ -103,6 +101,24 @@ const registerBody = (space: string, identity: { accountPublicKey: string; endpo
   accountPublicKey: identity.accountPublicKey, endpoint: identity.endpoint, instanceId: identity.instanceId,
   registration: DAEMON_REGISTRATION, expected: { state: "unregistered" as const },
 });
+
+export async function closeLostServiceRegistration(space: string, home: string, signal: AbortSignal): Promise<void> {
+  const file = daemonRegisterFile(space, home);
+  const saved = readLocalRecordSource(file, 4096, true);
+  const record = saved && parseRecord(space)(JSON.parse(saved.toString()));
+  if (!record) throw new Error("The space could not identify the old registration, so nothing changed.");
+  const entry = findMesh(space);
+  const provider = resolveAuthProvider();
+  if (!entry || entry.mode !== "user" || entry.userAuth?.provider !== "cotal" || provider.name !== "cotal" || !provider.serviceEndpointInfo)
+    throw new Error("The original authority could not be verified, so nothing changed.");
+  const store = workspaceSecretStore(entry.root), dir = userAuthStateDir(entry.root, space, { readOnly: true });
+  const { accountPublicKey } = await provider.serviceEndpointInfo({ store, dir, space, signal });
+  const body = registerBody(space, { accountPublicKey, endpoint: DAEMON_ENDPOINT, instanceId: record.instanceId });
+  if (contractDigest(body) !== record.bodyDigest) throw new Error("The original registration does not match the space, so nothing changed.");
+  await closeRemoteServiceRegistration({ store, dir, home, signal, request: { ...body, requestId: record.requestId } });
+  signal.throwIfAborted();
+  if (!readLocalRecordSource(file, 4096, true)?.equals(saved)) throw new Error("The saved registration changed while Repair was running.");
+}
 
 export async function registerDaemon(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observe?: ObserveWrite): Promise<RegisterResult> {
   const sent = await sendRegister(space, home, signal, observe);

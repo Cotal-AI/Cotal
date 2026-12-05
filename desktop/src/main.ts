@@ -959,14 +959,14 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
   detail.append(dot, `${status}${reason ? `: ${reason}` : ""}`);
   const restore = accountRow?.observed === "removed on this computer";
   const recovery = accountRow?.custodyRecovery;
-  const fix = accountRow && (accountRow.lastRefusal || accountRow.removalNeedsRepair || accountRow.hostingNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined;
+  const fix = accountRow && (accountRow.lastRefusal || accountRow.removalNeedsRepair || accountRow.hostingNeedsRepair || accountRow.serviceIdentityNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined;
   const label = fix?.label ?? (restore ? "Add" : "Remove");
   const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
   button.addEventListener("click", () => {
     if (fix?.action === "recover" && recovery) { if (window.confirm(`Move ${name.textContent} to the account you're signed in with?`)) void rowAction(space, false, recovery); }
     else if (fix?.action === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
     else if (fix?.action === "apps") openApps();
-    else if (fix?.action === "repair") void action(() => openRepair(space));
+    else if (fix?.action === "repair") void action(() => openRepair(space, accountRow?.serviceIdentityNeedsRepair === "unconfirmed"));
     else if (fix?.action === "repair-removal") void rowAction(space, false);
     else if (fix?.action === "retry-manager") void action(async () => { await request({ op: "manager-start", space }); await refresh(); });
     else if (fix?.action === "restart-service") { openSettings(); restartServiceFromSpace(); }
@@ -1155,7 +1155,7 @@ let homeVisit = 0;
 let deferredStatus: Record<string, unknown> | undefined;
 let refreshAfterAction = false;
 /** Open the Repair panel with a fresh plan. Nothing changes until the person chooses its button. */
-async function openRepair(space?: string): Promise<void> {
+async function openRepair(space?: string, retryRegistration = false): Promise<void> {
   const visit = homeVisit;
   repairSpace = space;
   repairDone = false;
@@ -1165,6 +1165,7 @@ async function openRepair(space?: string): Promise<void> {
   try { plan = readPlan(await request({ op: "repair-plan", ...(space ? { space } : {}) })); }
   catch (error) { if (visit === homeVisit) closeRepair(); throw error; }
   if (visit !== homeVisit) return;
+  if (retryRegistration && plan.steps.some(step => step.step === "service-registration" && step.space === space)) repairFailedDigest = undefined;
   repairPlan = plan;
   repairWaitStarted = undefined;
   renderWaitTime();
@@ -1383,13 +1384,15 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   if (computerAccount?.hostSupport === "supported" || isSignedOutComputerAccount(computerAccount)) {
     computerRows.clear(); connections.clear();
     const managers = Array.isArray(status.managers) ? status.managers : [];
+    const serviceIdentityRepair = new Map((Array.isArray(status.serviceIdentityRepair) ? status.serviceIdentityRepair : []).map(row => [row.space, row.unconfirmed ? "unconfirmed" as const : "lost" as const]));
     const stale = new Map(managers.filter(manager => manager.startupFailure === "manager-cleanup-repair-required" || manager.lastRefusal === "Manager cleanup identity differs from its recorded instance").map(manager => [manager.space, manager]));
     const spaces = computerAccount.spaces.map(row => {
       const manager = stale.get(row.space);
       if (manager?.hostingIntent === false && (row.observed === "removed on this computer" || (!row.desired && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")))
         return { ...row, removalNeedsRepair: true as const };
       if (row.desired && manager?.startupFailure === "manager-cleanup-repair-required") return { ...row, hostingNeedsRepair: true as const };
-      return row;
+      const serviceIdentityNeedsRepair = serviceIdentityRepair.get(row.space);
+      return row.desired && row.observed !== "removed on this computer" && serviceIdentityNeedsRepair ? { ...row, serviceIdentityNeedsRepair } : row;
     });
     for (const row of computerSpaces({ spaces })) {
       computerRows.set(row.space, row);
