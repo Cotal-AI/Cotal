@@ -86,7 +86,10 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
   const selected = inspect(saved);
   if (selected === "other-folder") return;
   if (selected) return selected;
-  const lock = acquireLock(selectionLock(), { label: "Codex selection", waitMs: 2000 });
+  const contended = new Error("Codex selection is locked");
+  let lock;
+  try { lock = acquireLock(selectionLock(), { waitMs: 0, onTimeout: () => contended }); }
+  catch (error) { if (error === contended) return; throw error; }
   try {
     const latest = read(file);
     const replacement = inspect(latest);

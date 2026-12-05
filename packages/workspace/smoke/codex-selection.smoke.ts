@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { acquireLock } from "@cotal-ai/core";
 import { preferredWindowsCodex } from "../src/codex-selection.js";
 import { resolveOnPath } from "../src/bin-path.js";
 
@@ -29,7 +30,13 @@ try {
   assert.equal(preferredWindowsCodex({ ...env, LOCALAPPDATA: join(root, "another-folder") }, "win32"), undefined);
   assert.equal(existsSync(record), true);
   assert.equal(preferredWindowsCodex(env, "linux"), undefined);
-  writeFileSync(executable, "changed standalone executable");
+  const lock = acquireLock(`${record}.lock`);
+  try {
+    assert.equal(preferredWindowsCodex(env, "win32"), executable, "a valid record needs no lock");
+    writeFileSync(executable, "changed standalone executable");
+    assert.equal(preferredWindowsCodex(env, "win32") ?? resolveOnPath("codex", env), other, "an invalid record falls back even when its lock is held");
+    assert.equal(existsSync(record), true, "a contended read leaves the record alone");
+  } finally { lock.release(); }
   const stderr = process.stderr.write;
   let log = "";
   process.stderr.write = (message) => { log += String(message); return true; };
