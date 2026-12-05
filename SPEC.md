@@ -234,6 +234,7 @@ The **sender** of every delivery is a principal (§2), carried as **two adjacent
 | Purpose | Subject | Sender tokens | Delivery |
 | --- | --- | --- | --- |
 | Multicast | `cotal.<space>.chat.<owner>.<actor>.<channel...>` | 3–4 | §4 multicast |
+| Event payload | `cotal.<space>.evp.<owner>.<actor>` | 3–4 | §13.19 payload, not a multicast post |
 | Unicast | `cotal.<space>.inst.<recipOwner>.<recipActor>.<sndOwner>.<sndActor>` | 5–6 | §4 unicast |
 | Anycast | `cotal.<space>.svc.<role>.<owner>.<actor>` | 4–5 | §4 anycast |
 | Anycast take | `cotal.<space>.take.<role>.<owner>.<actor>` | 4-5 | §8.1 request/reply |
@@ -249,6 +250,7 @@ Token indexing is zero-based on `subject.split(".")`: `cotal` = 0, `<space>` = 1
 
 - `chat`: sender owner at token 3, actor at token 4; the channel is everything after, tokens 5+,
   so it may be hierarchical (`team.backend`).
+- `evp`: publisher owner and actor at tokens 3 and 4, with no trailing token. The channel name for policy is `events.<owner>.<actor>`.
 - `svc`: route target at token 3; sender owner at token 4, actor at token 5. The `take` rail
   (§8.1) has the same layout, with the role at token 3.
 - `ep`: per-mode arities with the caller as the trailing identity tokens; §13.2 defines them.
@@ -263,6 +265,12 @@ validate that `<owner>` is a well-formed owner token; trust comes from the broke
 grant, and a reader that surfaces content additionally rejects a non-principal owner token at the
 surfacing boundary (§9). Reference implementation: `parseSubject` in
 `packages/core/src/subjects.ts`.
+
+The stock space authority supports plugin channels only on CHAT. A channel named
+`ext.<plugin>.<resource...>` is an ordinary channel in that mode. The proposed isolated kind
+`cotal.<space>.ext.<owner>.<actor>.<plugin>.<resource...>` is **not an active stock delivery
+kind**. Its reserved form has one literal plugin token and one or more resource segments.
+Parsing that form or finding its backing stream is not authorization to use it (§8, §15.23).
 
 **Channel tokens.** A channel is dotted; each segment is sanitized. The literal wildcards
 `*` and `>` are preserved only as whole segments for subscription and allow-list patterns;
@@ -310,9 +318,10 @@ per-message metadata (`MessageMeta` need not carry it); it MUST NOT assume one c
   only the instances subscribed to the channel at publish time. An instance that is disconnected,
   busy, or not yet joined does not receive that message live and has no claim to the live copy
   later. There is no per-subscriber redelivery of the live copy.
-- **`durable`** is `live` plus a per-subscriber durable backstop and is **at-least-once for
-  current members within retention**: the message is also retained for each member and delivered on
-  that member's next connection or turn, remaining pending until acked. A crash or `ack_wait` expiry
+- **`durable`** is `live` plus an **at-least-once backstop within retention** for each member
+  whose §7 interval covers the original post. A retained in-interval post remains pending until
+  acknowledged and is delivered on the member's next connection or turn, including after an
+  ordinary leave, if the member is still authorized to read it. A crash or `ack_wait` expiry
   redelivers the durable copy. At-least-once is bounded by the space's chat history limit (§8): a
   message the chat stream removes before its durable copy is taken may be lost, and the guarantee is
   not unbounded. A durable copy already taken is not removed by that limit; the backstop's own limit
@@ -341,7 +350,9 @@ from its own principal that names those targets. The message has a text part and
 `id`, which is also its JetStream message id, is `mention.<seq>.<id>` for the post's CHAT stream
 sequence and `id`, so a fan-out redelivered after a crash sends a duplicate the DM stream drops. A
 receiver MUST treat it as a notice only under the delivery lease check an anycast notice uses
-(§8.1). A notice is not a question and needs no answer.
+(§8.1). Where §15.13 governs directed mentions, apply its original and lifecycle checks,
+name projection and checked sender-notice path instead of sending the stock DM. A notice is
+not a question and needs no answer.
 
 A message delivered both live and durable is **one logical delivery**: receivers MUST deduplicate
 by `id` across classes (§8); the durable copy owns ack/commit; and a previously seen `id` MUST NOT
@@ -369,14 +380,14 @@ Delivery messages are UTF-8 JSON objects with this shape (`CotalMessage`):
 
 | Field | Type | Req | Notes |
 | --- | --- | --- | --- |
-| `id` | string | MUST | unique message id; NATS binding also uses it as `Nats-Msg-Id` |
+| `id` | string | MUST | unique message id; the NATS binding uses it as `Nats-Msg-Id` on the original publish (§8). Mediated DM copies preserve `id` but use §15.14 for transport deduplication |
 | `ts` | number | MUST | epoch ms |
 | `space` | string | MUST | space name |
 | `from` | `EndpointRef` | MUST | `{ id, name, role? }` |
 | `channel` | string | one-of | multicast target |
 | `to` | string | one-of | unicast target instance id |
 | `toService` | string | one-of | anycast target role |
-| `mentions` | string[] | MAY | lowercased peer names; wakes the mentioned peer. On a `live` channel it also routes a durable copy to each mentioned target authorized to read that channel (§4); it never delivers content outside the target's read ACL and is not a routing substitute for `channel`/`to` |
+| `mentions` | string[] | MAY | lowercased peer names; requests a wake. Where §15.13 governs directed mentions, only the checked notice wakes the peer. On a `live` channel it also routes a durable copy to each mentioned target authorized to read that channel (§4); it never delivers content outside the target's read ACL and is not a routing substitute for `channel`/`to` |
 | `parts` | `Part[]` | MUST | content |
 | `replyTo` | string | MAY | id of the message replied to |
 | `contextId` | string | MAY | thread/conversation correlation id |
@@ -699,7 +710,9 @@ hazard and its last-channel-leave refusal were artifacts of the multi-filter dur
 apply). On a `durable` channel, join additionally establishes durable membership, a separate
 **privileged** step: the instance requests durable membership from the server-side delivery daemon (a
 durable-join command on the `delivery` endpoint, §13, carrying the channel and its captured join
-cursor) and the daemon writes the membership record. This is decoupled from the live subscribe, so a self-serve live join never depends
+cursor) and the daemon writes the membership record. With scoped discovery on, the daemon binds
+the join to its own private membership frontier (§15.23); the caller's visible backfill cursor
+cannot establish or replace that frontier. This is decoupled from the live subscribe, so a self-serve live join never depends
 on it: a `durable` channel still delivers live with no privileged writer present, and only its
 durable backstop requires one. A locally created subscription that the
 broker later refuses (the permission violation is asynchronous in the NATS binding) is NOT a
@@ -709,8 +722,9 @@ membership (see membership below).
 
 Replay / catch-up on join:
 
-1. Record the channel join watermark (the CHAT frontier) before the subscription is active, so
-   live tail and backfill do not double-deliver.
+1. Record the channel join watermark before the subscription is active, so live tail and backfill
+   do not double-deliver. Without scoped discovery this is the CHAT frontier. With scoped discovery
+   the reader supplies §15.23's visible backfill positions for that cut.
 2. Subscribe to the channel subject (`sub.allow`-bounded; §8). The live copy now flows.
 3. If effective replay is on, read retained messages for that channel up to the watermark,
    through a single-channel history read bounded by the current read ACL (`allowSubscribe`, §8),
@@ -741,24 +755,32 @@ derived from consumer topology, and an agent MUST NOT self-assert its own member
 the server-side delivery daemon in response to a durable-join command on the `delivery` endpoint
 (§8, §13, Appendix B), distinct from and not required by the self-serve live subscribe. The implementation MUST re-authorize every
 **durable-backstop** read of `(instance, channel, message)` against the instance's current read ACL
-and membership before surfacing content, so a channel dropped from the ACL or **left** is no longer
-surfaced from the backstop: **leave is a hard read boundary for the durable backstop** (it does not
-revoke the ACL: an instance may still re-subscribe live, or read ACL-bounded history, within
-`allowSubscribe`). Membership remains observability data for liveness/roster purposes and MUST NOT be
+and, for durable fan-out, the original post's membership interval before surfacing content.
+Removing read access bars even an already queued copy. An ordinary leave closes the interval
+at its source frontier; otherwise authorized posts inside that interval remain deliverable
+within retention. Leave does not revoke the ACL for live subscription or history. Membership remains observability data for liveness/roster purposes and MUST NOT be
 used as a send authorization gate.
 
-On a `durable` channel, membership carries the member's **join cursor** (the CHAT frontier captured
-at join, the same watermark used to deconflict the live tail and the backfill) and, on leave, a
-**leave cursor/tombstone**. An explicit channel leave MUST retire all open memberships for that
+On a `durable` channel, membership carries the member's **join cursor** (the CHAT frontier at
+join) and, on leave, a **leave cursor/tombstone**. Without scoped discovery the join frontier
+also serves as the backfill watermark. With scoped discovery these membership frontiers stay
+private to the delivery authority, including on list and leave replies. Keep one position per
+source of durable posts at each transition (§15.23); the caller uses its separate visible cursor
+for backfill. An explicit channel leave MUST retire all open memberships for that
 channel owned by the authenticated principal, including earlier lifecycle rows, before closing the
 live subscription. The delivery service's `listMemberships` request MAY include a concrete channel
 or channel family in `channel` to discover those rows with their `lifecycleUid` and `generation`.
 Without `channel`, discovery remains lifecycle-exact. Each tombstone retains its generation guard.
-The durable backstop is at-least-once (within retention)
-for messages whose stream sequence is **> the member's join cursor and ≤ its leave cursor**, where each
-cursor is the CHAT frontier (the last sequence) captured at that transition; messages published before a
-join or after a leave are not redelivered as durable and are reachable only via an ACL-bounded history
-read (within `allowSubscribe`). A rejoin takes a new join cursor, so messages published during the gap are not durably
+For a post originally stored in source stream incarnation `S`, let `s` be the stream-wide
+sequence that `S` assigned to that original. The durable backstop is at-least-once within
+retention when `join[S] < s` and, if the interval is closed, `s ≤ leave[S]`. Both frontiers are
+last assigned stream-wide sequences of the same `S`: CHAT for CHAT posts, the scoped event-post
+source for its posts (§15.23). Neither a per-subject count, a consumer sequence nor a later
+copy's sequence participates in this comparison.
+A missing or unverified frontier cannot be substituted from another source or incarnation.
+When scoped, a replacement source preserves open memberships only through the fenced cut in §15.23. Posts
+outside the interval are not redelivered as durable and are reachable only via an ACL-bounded
+history read (within `allowSubscribe`). A rejoin takes a new join cursor, so messages published during the gap are not durably
 redelivered. A `durable` join is atomic across its two effects: the instance is durable-joined only
 once BOTH the broker-confirmed live subscribe AND the membership write have succeeded, and on a late
 subscribe refusal the membership record MUST be removed. If the live subscribe succeeds but durable
@@ -791,6 +813,24 @@ mode.
 | `CHAT_<space>` | `cotal.<space>.chat.>` | Limits | file storage, `max_age` and `max_msgs_per_subject` from the chat history limit below, `discard=Old`, `allow_msg_ttl=false`, `allow_direct=true` |
 | `DM_<space>` | `cotal.<space>.inst.>` | Limits | file storage, `max_age` and `max_msgs_per_subject` from the DM history limit below, no Direct Get |
 | `TASK_<space>` | `cotal.<space>.svc.>` | WorkQueue | file storage, no Direct Get |
+| `EVP_<space>` | `cotal.<space>.evp.>` | Limits | file storage, no age limit and 1,000 per subject at creation, `discard=Old`, `allow_msg_ttl=false`, `allow_direct=true` |
+
+Ordinary space setup creates EVP, independently of whether a member may publish or read it.
+`allow_direct` is a stream setting, not a viewer grant. Stock setup does not enable isolated
+plugin channels. Its authority reads `plugin-channel-space` from the leader of the §13.7
+records bucket. Only a leader-confirmed unwritten key means off at epoch zero. A stored value
+must be a JSON object with exactly three fields: `version` equal to 1, `epoch` a nonnegative
+safe integer, and `enabled` a boolean. Its store revision must be a positive safe integer. The
+initializer conditionally creates only `{version:1, epoch:0, enabled:false}` and does not overwrite.
+A valid `enabled:false` selects CHAT. A failed leader read, deletion marker, invalid record or
+`enabled:true` refuses the operation that needs the state. In the ordinary auth callout this is
+a signed connect denial, not an off-state default or an issued user credential.
+
+The optional authenticated storage builder for `EXT_<space>` captures
+`cotal.<space>.ext.*.*.*.>` using file-backed Limits retention, discard old, no Direct Get
+and no per-message TTL. Its creation defaults are 30 days and 1,000 per subject. Neither
+creating that store nor calling a low-level grant builder changes the authority record. This
+revision defines no transition to isolated delivery and no governed reader or writer on EXT.
 
 **History limits.** A space has one history limit for `CHAT_<space>` and one for `DM_<space>`. Each
 keeps an entry until the limit's count (`max_msgs_per_subject`) of newer entries share its subject,
@@ -863,14 +903,17 @@ activation frontier (which is ≥ the predecessor's retirement cutoff), the cuto
 predecessor's interval, they are never the successor's start.
 
 **Durable backstop (§4).** The per-subscriber durable copy is a delivery contract, not a pinned
-layout: each member has a private durable store, written on publish for a `durable` channel's current
-members and, for an `@mention` on a `live` channel, for each mentioned target authorized to read that
+layout: for `durable` fan-out, write to the private store of each member whose §7 interval
+covers the original post. For an `@mention` on a `live` channel, write for each mentioned target authorized to read that
 channel (its `allowSubscribe` covers it), so an authorized but offline target still receives it. The
 agent holds **no content-bearing read** on this mixed store. A **trusted reader** (the server-side
 delivery daemon) pulls each pending entry, re-authorizes `(instance, channel, message)` against the
 member's **current read ACL** and, for `durable`-channel fan-out entries, its **membership interval**
-(the message's CHAT sequence is `> joinCursor` and `≤ leaveCursor`; §7), not a current-member boolean,
-so a pre-leave entry stays deliverable and a post-`leaveCursor` one does not,
+(§7). Verify the original post's source incarnation and its stream-wide sequence, and use only
+that incarnation's join and leave frontiers. CHAT supplies this sequence for an original CHAT
+post; it supplies neither position for a scoped event-post original. An unverified origin
+cannot release a copy. The interval preserves an eligible pre-leave post and excludes a
+post after leave. The reader completes this check before handoff
 and delivers each authorized copy to the member over an **at-least-once** handoff (its own
 `dlv_<owner>-<actor>-<uid>` DELIVER consumer when that lifecycle's `allowSubscribe` is nonempty,
 carrying the same ack semantics, not a fire-and-forget publish). A lifecycle with an empty
@@ -883,10 +926,10 @@ delete the backstop entry until the member has confirmed the copy was surfaced o
 been transferred to an equivalent per-member at-least-once mechanism with the same ack semantics); on a
 downstream nak, timeout, or crash before that confirmation, the entry remains pending and redelivers, so
 a crash between the `dlv` handoff and the member surfacing the message cannot lose it, and `durable`
-stays at-least-once end-to-end, not maybe-once. Content
-for a channel dropped from the ACL, or (for a durable channel) left, is never surfaced (at-least-once for
-the member within retention; **leave is a hard read boundary for the backstop**); a `live`-channel
-`@mention` copy is delivered and `id`-deduped the same way. The read MUST run in this trusted component
+stays at-least-once end-to-end, not maybe-once. For example, with a single membership interval
+`(40, 42]`, queued originals 41 and 42 remain deliverable after leave if still readable.
+Original 43 is outside that interval. Losing read access also withholds 41 and 42. A
+`live`-channel `@mention` copy uses the same handoff and `id` deduplication. The read MUST run in this trusted component
 the agent cannot bypass, because a self-bound consumer has no server-side per-message ACL/membership
 filter. The store's stream/subject layout, the fan-out writer, the trusted reader, and the membership
 registry are reference-implementation, not normative; a conformant deployment MAY realize the backstop
@@ -916,7 +959,8 @@ independently. The reference fan-out and transfer publishes carry no `Nats-Msg-I
 `id: ""` message, so id-less messages are not publish-deduplicated on the durable plane.
 
 Publishers MUST publish channel, unicast, and anycast delivery messages through JetStream and set
-the JetStream message id to `CotalMessage.id` (`Nats-Msg-Id` on the wire). A JetStream publish is
+the JetStream message id to `CotalMessage.id` (`Nats-Msg-Id` on the wire) on the original publish.
+Do not reuse this transport key for the daemon's mediated DM repost (§15.14). A JetStream publish is
 an ordinary subject publish that the stream also captures, so the same message reaches core
 subscribers live (§4 `live`) and is retained for history and the durable backstop in one publish;
 the publish path is unchanged from v0.2; only the live *read* moves to a core subscription.
@@ -1042,7 +1086,8 @@ against the row:
 The daemon removes a row a day after it first finds the request off the queue, and never while the
 request is queued. It checks every row when it starts and every ten minutes after.
 
-**Restore.** A backup does not hold `cotal_anycast_<space>`: it is control state and comes back
+**Restore.** The following reset is for the stock shared queue only; mediated requests retain
+their original identity and decision history under §15.15. A stock backup does not hold `cotal_anycast_<space>`: it is control state and comes back
 empty. A restore recreates `TASK_<space>` with a new creation time, so no row written before it
 could match a restored request. The restore brings back the requests the queue held when the backup
 was made and recreates its consumers from checkpoints, so their delivery counts start over. A
@@ -1056,7 +1101,9 @@ records change only what the sender reads.
 and `anycastCancel` ops of the `delivery` control service. The arguments are `{ seq, id? }`: `seq`
 is the stream sequence the send's publish ack returned, and `id`, when given, limits the answer to
 that request. The caller is the authenticated subject sender, and a request whose stored or
-recorded sender is another principal reads `unknown`. The reply `data` is one of:
+recorded sender is another principal reads `unknown`. For scoped or mediated requests also
+require proof of the original sender lifecycle and apply §15.15. Without that match return the
+same `unknown` as for another sender, with no change to the request. The stock reply `data` is one of:
 
 - `{ state: "waiting", seq, role }`: the request is on the queue and has no row. No holder that
   follows this subsection has shown it, though it may sit unshown in a holder's buffer.
@@ -1077,8 +1124,10 @@ finishes a removal the first attempt left pending. A third op, `anycastTakes`, a
 `{ takes: true }`. A holder whose take finds no responder calls it to tell an older daemon, which
 answers the op as not supported, from a daemon that is not running.
 
-**Notice.** When a take wins with no row, and when a take moves to a different holder, the daemon
-sends the request's sender a DM from its own principal. The message has a text part and a data part
+**Notice.** In the stock profile, when a take wins with no row, and when a take moves to a
+different holder, the daemon sends the request's sender a DM from its own principal. Under
+mediation or scoped discovery, §15.15 governs the recipient, visible fields and control path.
+The stock message has a text part and a data part
 `{ "cotalAnycastNotice": { seq, role, event, taker, previous? } }`, where `event` is `taken` or
 `redelivered`. Its `id`, which is also its JetStream message id, is `anycast.<epoch>.<seq>.<rev>`
 for the row's transition counter `<rev>`, so a resend after a crash is dropped as a duplicate. The
@@ -1168,11 +1217,21 @@ inbox, which is keyed on the **connection** `<connId>`: the connection nkey (sta
 client-chosen connection name (user mode, §10). This is the one place the wire identity and the connection
 credential diverge (§2): the principal keys subjects/durables/presence; the connId keys the inbox.
 
+These are the stock profiles. A stock wildcard is not an exception to the governed
+withdrawal-capacity check (§15.11). When policy writes are enabled, a second independent
+profile on the same lifecycle, including `dm-reader`, needs a separate recorded session
+authorization (§15.10). It cannot consume the enrollment's first start again.
+DM mediation replaces raw DM reads (§15.14). Independently, role
+mediation replaces raw role reads (§15.15). Each restriction applies across all affected profiles,
+including `agent`, `admin` and `dm-reader`, whether or not the other switch is on. With
+scoped discovery on, §15.17 replaces raw presence, registry and membership reads and withdraws
+viewer `STREAM.INFO` on CHAT, EVP, DM and TASK, even when the profile combines several grants. Refuse issuance if the profile cannot be confined.
+
 | Profile | Application publish | Read surface | Notes |
 | --- | --- | --- | --- |
-| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>`; endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT` and the world-readable KVs, plus `TASK` when the credential carries a `role`; presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates, one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | read bounded by `allowSubscribe`; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized (current ACL + membership + lifecycle) by the trusted reader before the `dlv` handoff; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. A view minted from an interactive ledger row carries `inspect` and `ps` on that instance whatever its scope, and owner-mode `despawn`, `attach`, `input` and `interrupt`, the target owner pinned to the caller's own (§13.21). |
-| `observer` | none | chat, CHAT history, presence, channel registry | DMs invisible |
-| `admin` | none | whole space live tap plus DM history | plaintext god-view, opt-in |
+| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), own `evp.<owner>.<actor>` unless payload publication is withheld, `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>` (stock; restrict queue entry under §15.15 even without mediation); endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT`, `EVP` and the world-readable KVs, plus `TASK` only for a role holder using a shared queue with scoped discovery off; never mint TASK `STREAM.INFO` for a scoped holder, who gets only the confined bind time under §15.15; own-owner and concrete event-payload live and history reads (Appendix B); presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates, one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | ordinary channel reads bounded by `allowSubscribe`; EVP has the separate Appendix B limits; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized for the lifecycle and current read ACL before the `dlv` handoff, with a covering original-post interval for durable fan-out; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. An interactive ledger row grants `inspect` and `ps` on that instance whatever its scope. Its stock `despawn`, `attach`, `input` and `interrupt` rows use owner mode with the caller's own owner as target (§13.21). When §15.13 applies, mint `attach`, `input` or `interrupt` only for paths verified to enforce that section; withhold other covering rows and fence any already issued. |
+| `observer` | none | chat, CHAT history, presence, channel registry and own-owner EVP live and history reads | DMs invisible |
+| `admin` | none | stock messaging taps including `evp.>`, CHAT, DM and EVP history | opt-in; scoped restrictions in Appendix B |
 | `transfer-writer` | one carried transcript's chunk and meta subjects in one manager instance's transfer bucket (§8) | a last-message Direct Get on those two subjects | one-shot per CLI call, minted after the transcript is hashed; no consumer and no other object |
 | `dm-reader` | `CONSUMER.INFO` and `CONSUMER.MSG.NEXT` on its own lifecycle-scoped `dm_…`, and its `$JS.ACK` subtree | own `_INBOX_<connId>.>` | no message publish, presence, channel, CHAT, `dlv_`, `$JS.API.INFO` or stream INFO row; bound to the bearer's expiry |
 | `agent-caller` | the principal-route `owner` row for each command the `agent` cluster admits with `owner`, over the agents under its own owner (§13.21) | own `_INBOX_<connId>.>` and its own principal-route reply read | static mint only, with a lifecycle UID; no presence, channel, delivery or serve row |
@@ -1295,12 +1354,11 @@ DM and TASK confidentiality, and the CHAT read boundary, close the leak paths:
 5. **The durable backstop is read by a trusted reader, not the agent.** The agent holds no
    content-bearing read on the mixed pre-auth fan-out store; a trusted reader (the server-side delivery
    daemon) MUST re-authorize `(instance, channel, message)` against the member's current read ACL and,
-   for `durable`-channel fan-out entries, its current membership, before handing the authorized
-   copy off to the member's own lifecycle-scoped `dlv_<owner>-<actor>-<uid>` DELIVER consumer:
-   broker ownership of an inbox ("this is agent A's") is not authorization, since the store can hold
-   messages for channels A has since dropped from its ACL or left, and a self-bound consumer cannot
-   filter per-message on membership. Fan-out-on-write is routing, not an authorization check; for a
-   durable channel a `leave` is a hard read boundary on the backstop. History/backfill reads are instead
+   for `durable`-channel fan-out entries, a covering membership interval for the original post
+   (§7), before handoff to the member's lifecycle-scoped `dlv_<owner>-<actor>-<uid>` DELIVER
+   consumer. An inbox can hold copies the member can no longer read; fan-out alone does not
+   authorize release. An ordinary leave sets the interval's upper bound. It does not discard
+   authorized in-interval backlog. History/backfill reads are instead
    self-served and bounded by the current read ACL (the pinned single-filter create above), subject
    to the trusted history path in §15 when a pinned filter cannot enforce the policy. An `@mention`
    durable copy is written only to a target authorized to read the
@@ -1314,13 +1372,16 @@ DM and TASK confidentiality, and the CHAT read boundary, close the leak paths:
 
 This binding provides containment and authenticity under a single trusted broker: an agent
 can emit only as itself and only to its declared `allowPublish` channels, and read only its own
-DMs and chat *content* within `allowSubscribe` (and, for `durable` content, its current
-membership), enforced by the server. It does not provide
+DMs and chat *content* within `allowSubscribe`. For durable fan-out the server also verifies
+that a membership interval covers the original post (§7), whether or not the member is still
+joined at handoff. This interval check does not apply to ordinary history or live mentions. It does not provide
 non-repudiation, does not survive an untrusted relay, and DMs are plaintext to the broker and
 to `admin`. The read bound is on **content**, not metadata: agents hold `STREAM.INFO` on CHAT
 (for the join watermark, the recall drop-marker, and channel-list counts), so a `subjects_filter`
 query leaks chat subject *metadata* (channel names, sender ids, and per-subject counts) for
-channels outside `allowSubscribe` (channel names are already public via the registry). A
+channels outside `allowSubscribe` (channel names are already public via the registry). Stock
+agent EVP `STREAM.INFO` likewise exposes publisher subject names and per-subject counts, not
+payload bodies. §15.17 removes those raw CHAT and EVP reads in scoped discovery. A
 credential minted with a `role` also holds it on TASK, under the same gate as that role's
 `svc_<role>` bind grants, so a `subjects_filter` there leaks anycast subject metadata
 (`svc.<role>.<owner>.<actor>`, who anycast which role) to an operator-chosen role profile. DM,
@@ -1345,9 +1406,11 @@ applies here: **no untrusted agent holds a raw consumer `CREATE`/`MSG.NEXT` or `
 reader/mediator (§8) onto the agent's own confined rail. Which of these read paths require
 mediation and which are provably safe depends on whether a redelivered message retains its
 original captured subject and how the receiver's subject-derived kind check (§12) then
-classifies it; the reference implementation determines this by test and pins the exact grants.
+classifies it. Tests must exercise that distinction; retaining a grant in a §15 deployment also
+requires the structural destination and record checks in §15.10.
 On the v0.3 rails without this mediation, read containment holds only against a *conforming*
-client; the broker does not enforce it.
+client; the broker does not enforce it. For a space enabling §15, apply the mixed-mode read
+table in §15.10. A stock bind or public KV value is not proof of destination confinement.
 See [docs/security.mdx](docs/security.mdx).
 
 ---
@@ -1479,8 +1542,11 @@ On a public exchange face, `channel-writer`, `channel-purger`, `manager-caller`,
 managed-agent secret exchange MUST refuse every view other than `manager-caller`.
 The service-only `service-endpoint` view (§13.1) is not selectable on either ordinary exchange
 face. Its dedicated authority path checks native service custody rather than an enrolled actor row.
-The `dm-reader` view needs no ledger scope and MUST remain loopback-only. It rides only a
-purpose-bound IdP proof. The proof carries the bridge's dedicated `dmReaderAudience`, which is
+The stock `dm-reader` view MUST NOT be issued once DM mediation is on. A replacement reader must
+satisfy §15.14; a loopback connection does not authorize a raw fetch. When issued, the stock
+`dm-reader` view needs no ledger scope and MUST remain loopback-only. It rides only a
+purpose-bound IdP proof. When policy writes are enabled, a second independent lineage on the
+same lifecycle also requires a separate recorded session authorization (§15.10). The proof carries the bridge's dedicated `dmReaderAudience`, which is
 explicit configuration and MUST differ from the ordinary audience. It also carries
 `purpose: "dm-reader"` and the `actor`, `lifecycle` and `space` claims. The exchange MUST refuse
 unless the request names `view: "dm-reader"`, `actor` equals the requested actor, `lifecycle`
@@ -1500,7 +1566,9 @@ MUST answer 429 with the body `{code: "RATE_LIMITED", retryAfterSeconds, limit, 
 `retryAfterSeconds` is a positive integer and `limit` is `"actor"` or `"owner"` for the bucket that
 ran out, and a `Retry-After` header carrying the same number. It MUST NOT count that answer against
 a refused-exchange budget. A client that receives it SHOULD NOT exchange or connect as that actor
-again until those seconds have passed.
+again until those seconds have passed. In a space accepting §15 writes, only the authenticated
+one-use replacement designated after verified withdrawal under §15.10 has the exception. This
+includes a holder interrupted by collateral isolation. A claimed name or ordinary retry has none.
 
 **User-mode chat sessions.** The auth service is a minting authority for chat sessions only
 (§13.1). A signed-in human opens one with a fresh IdP proof and the SHA-256 of a holder secret the
@@ -1650,8 +1718,9 @@ A conformant authenticated NATS client MUST:
     durable membership via the privileged provisioner; if it cannot be established, report `joined live`
     with the durable backstop unestablished, never `joined durable` (§7, §9).
 14. Bound history/backfill reads by the current read ACL, and re-authorize every durable-backstop read
-    against the current read ACL (and, for `durable`-channel entries, membership) before surfacing
-    content, treating a leave as a hard read boundary on the backstop (§7, §9).
+    against the current read ACL before surfacing content. For durable fan-out, also check whether
+    the original falls within a covering membership interval, including a closed interval with
+    an inclusive leave frontier (§7, §9).
 
 Test vectors use these sample principals (`<owner>.<actor>`); `<ownerA>` = `u_aaaaaaaaaaaaaaaaaaaaaaaaaa`,
 `<ownerB>` = `u_bbbbbbbbbbbbbbbbbbbbbbbbbb` (owner tokens are `u_` + 26 base32-lower, §2):
@@ -1850,7 +1919,8 @@ sufficient *authority* identity on this surface. Two further identity components
   both non-`active` states**: target resolution, the process-epoch reads gating
   record/status writes, admission/start, and supervision derive current authority only
   from `state: "active"`; `retiring` and `retired` alike yield no current mapping and no
-  current epoch. Activation is the head CAS (create-only for a virgin alias;
+  current epoch. Reading a non-active head to reconcile that UID's own terminal retirement
+  (§13.2) is not a currency read and does not restore either value. Activation is the head CAS (create-only for a virgin alias;
   revision-pinned from a `retired` predecessor), so two concurrent mints for one alias
   serialize there and exactly one activates; the loser terminalizes its own orphan gate
   and burns its reserved UID, never deleting either (`currentCredentialId` is a public key
@@ -3027,14 +3097,13 @@ owner's. The standard `ep` grammar is unchanged: the bearer reaches only that ex
 instance, while the manager's own agent-control requests use the existing owner and same-owner
 descendant checks. No endpoint name, target form, or wildcard is added for this view.
 
-The target's **lifecycle UID is body-carried, not a subject token** (`target.lifecycleUid`,
-§13.3): a grant could only ever wildcard it (targets are dynamic; the UID is unknowable at
-mint time), so a token there would add zero broker enforcement while costing every targeted
-grant row a token, the trusted validator, not the broker, compares the expected UID against
-the current mapping (§13.1). The one exception is `handle` mode: at handle redemption the
-target's UID IS known and current, so the redemption-minted form pins the full target triple
-as subject tokens (below); pin what is knowable at mint time; body-carry only what is not.
-Every form stays within the NATS 16-token recommendation.
+For `owner`, `any`, `child` and `ledger`, the expected target UID is carried in the body
+(`target.lifecycleUid`, §13.3) and checked by the validator. `self` derives it from the caller
+triple. Two modes also pin the target UID on the subject: `handle` pins the triple known at
+redemption, and `exact` pins the literal triple authorized by the owning profile at mint. Both
+require the body target to agree with the subject; neither may address a successor implicitly.
+The versioned instance form with a full target triple uses 17 tokens including `cotal.<space>`,
+`v1` and the generation; the subject byte bound below applies.
 
 **Explicit discrimination (never arity counting).** The forms are distinguished by the token
 after `<command>`: it is either one of the seven reserved authorization-mode tokens (`self`,
@@ -3086,10 +3155,9 @@ not. Seven modes:
   literal-triple shape `handle` carries, minus the redemption promise. There is no issuer-signed
   artifact, no redemption step, and no `sourceChain`; the row is built directly by the profile
   that owns this command under root authority for one target it names, never a standing
-  capability, never wildcarded. Broker-confined on the full target triple, exactly as `handle`;
-  the validator re-checks only currency, and a subject `<tUid>` that no longer matches the
-  current mapping is `expired`. A generic reader of this mode infers precisely a privileged,
-  grant-pinned exact triple with a current-mapping check, and nothing more.
+  capability, never wildcarded. For an ordinary effect, recheck the active mapping. A different
+  UID is `expired`. Only `auth.retire-lifecycle` may examine a non-active head, to reconcile
+  the same managed retirement as described below; it cannot start a new operation on that head.
 - `child`, static-mesh own-child (`spawner == caller`): a **distinct trusted-validator form**.
   The grant means "may ask this validator", not "already authorized"; the handler MUST
   fresh-check the immutable spawner relation against durable state and fail closed. Its
@@ -3107,7 +3175,21 @@ any request whose body target disagrees with the subject target tokens (`target-
 whose expected target lifecycle UID does not match the current mapping (`expired`). The
 subject, never the body, is the authorization boundary; handler policy only narrows.
 
-A responder that finds no current mapping for the target refuses `expired` with `outcome:
+For the auth service's `retire-lifecycle` command in `exact` mode only, compare the pinned triple with the authoritative
+lifecycle **head**, not an active-only lookup. Require subject/body agreement, the canonical
+managed operation ID for that UID, and the fresh check of the requesting Manager's registration
+(§13.9) on every call, including retries. This command MUST omit `target.mappingRevision`;
+reject its presence with `bad-request` before starting or resuming work. The target UID does
+not change when the barrier advances the head revision. With the matching active head,
+start or resume the §13.1 barrier under its gate. With a matching `retiring` head, resume only
+its verified same operation; a competing intent is `conflict`. With a matching `retired` head,
+verify the operation ID derived from that UID (§13.1), not an intent on the terminal head,
+and return completed without another effect. A different UID is `expired`; an absent head is
+`expired` with `ai.cotal.ep.target-unmapped`; an unreadable head is `unavailable`. None of
+these refusals permits work or a success replay. A non-active
+head confers no current authority. No other command or mode gets this exception.
+
+For ordinary target resolution, a responder that finds no current mapping for the target refuses `expired` with `outcome:
 not-executed` and `details[].kind = ai.cotal.ep.target-unmapped`, which says the instance that
 answered holds no mapping for it. A responder whose mappings are instance-local, as a manager's
 are for the agents it hosts, cannot tell a target another instance hosts from one retired
@@ -3236,8 +3318,8 @@ any of the subject, envelope, grant or application-admission checks below.
 | `class` | `ephemeral` \| `journal` | MUST | the submission's declared delivery contract; MUST equal the command's contract class (`class-mismatch`); immutable per submission. (`record` is a state contract, never a request class; the action composite is a command marker, not a class; an action command's submissions are `journal`) |
 | `replyExpected` | boolean | MUST | the verb: `true` = call (a reply is expected on the reply rail; `deadlineMs` required; the caller subscribes its exact nonce before publishing), `false` = cast (fire-and-forget; a responder MUST NOT reply). The subject shape is identical for both; the verb never changes the grammar |
 | `goalId` | string | action commands | MUST for a command whose contract declares the action composite: the client-generated goal id (§13.6); absent otherwise. `id` remains the per-request idempotency key |
-| `target` | object | per mode | `{ owner, actor, lifecycleUid, mappingRevision? }`. **Absent for `self`** (and for untargeted ops): a supplied one is `target-mismatch`, never ignored. **Required for `owner`/`any`/`child`/`ledger`/`handle`**: `owner` MUST equal the subject `<tOwner>` token (`target-mismatch`); `actor` and `lifecycleUid` are validator-compared against the current mapping (`expired` on mismatch), and in `handle` mode MUST additionally equal the subject `<tActor>`/`<tUid>` tokens (`target-mismatch`); `mappingRevision`, when present, additionally pins the exact mapping revision the caller observed |
-| `bind` | object | MAY | `{ instanceId, epoch }` — the incarnation the caller's `describe` resolved against. A responder whose own `(instanceId, epoch)` differs **MUST refuse before any effect**, at the pre-effect seam and ahead of the governed gate: `failed-precondition` when a different instance received it, `expired` when the same instance is at another epoch, both carrying `details[].kind = ai.cotal.ep.bind-refused`, which asserts the command **did not run**. **Absent on `describe`** (the bootstrap that produces the bind; a supplied one is `bad-request`) and **absent on the scatter rail** (which addresses every incarnation; `bad-request`). On the `inst` rail it MUST name the subject's instance (`bad-request` otherwise) and adds the epoch the subject grammar has no token for. It confers nothing and can only make a responder the subject already reached refuse, so it satisfies monotonic attenuation |
+| `target` | object | per mode | `{ owner, actor, lifecycleUid, mappingRevision? }`. **Absent for `self`** (and for untargeted ops): a supplied one is `target-mismatch`, never ignored. **Required for `owner`/`any`/`child`/`ledger`/`handle`/`exact`**: `owner` MUST equal the subject `<tOwner>`; in `handle` and `exact`, `actor` and `lifecycleUid` MUST also equal `<tActor>` and `<tUid>` (`target-mismatch` on disagreement). Apply §13.2's current-mapping check, or its single retirement reconciliation rule. `mappingRevision`, when present, pins the observed head revision for ordinary commands. It is forbidden on `auth.retire-lifecycle` (`bad-request`), including retries |
+| `bind` | object | MAY | `{ instanceId, epoch }` — the incarnation the caller's `describe` resolved against. A responder whose own `(instanceId, epoch)` differs **MUST refuse before any effect**, at the pre-effect seam and ahead of the governed gate: `failed-precondition` when a different instance received it, `expired` when the same instance is at another epoch, both carrying `details[].kind = ai.cotal.ep.bind-refused`, which asserts the command **did not run**. **Absent on `describe`** (the bootstrap that produces the bind; a supplied one is `bad-request`) and **absent on the scatter rail** (which addresses every incarnation; `bad-request`). On the `inst` rail a supplied bind MUST name the subject's instance (`bad-request` otherwise). The `auth.retire-lifecycle` requester MUST supply the issued instance/epoch pair (§13.9); `describe` remains unbound in the body. The epoch is not a request subject token. It confers nothing and can only make a responder the subject already reached refuse, so it satisfies monotonic attenuation |
 | `args` | object | MAY | validated against the input schema before any effect (`bad-request`) |
 | `from` | `EndpointRef` | MUST | as §5; `from.id` MUST equal the subject sender principal, and the sender UID token MUST match the caller's minted lifecycle UID (broker-enforced by the grant) |
 | `deadlineMs` | number | MUST for call/scatter and journal submissions | caller deadline budget; bounded, never unbounded. On a journal-class submission it is the **decision deadline**: the bound within which the caller expects its durable decision fact (§13.4) |
@@ -3570,7 +3652,8 @@ facts.
   `(instanceId, registrationRevision, epoch)`, where `registrationRevision` is the store
   revision of the instance's `svc….spec` record key (§13.7: it advances only on mediated
   registration writes, and the record read/watch grant that freezes it is a §13.9 matrix
-  row), at send time. Gather accepts at most one
+  row), at send time. With scoped discovery, §15.18 restricts the expected set and the result
+  to instances visible to the caller. Gather accepts at most one
   terminal reply per expected `instanceId`, attributed from the reply subject **including its
   epoch** (§13.2): a second reply from the same `(instanceId, epoch)` is classified
   `duplicate` and **reported, never silently dropped** (first reply wins); a reply from a
@@ -4238,7 +4321,11 @@ URL and never logged**; the holder **redeems** it by opening the session, which 
 CAS on the durable `session.<sessionId>` ledger row, §13.12; a second redeem is `conflict`). The grant
 is non-bearer: redemption is **presenter-equality** bound to `holder` (§13.10), so a leaked grant confers
 nothing. Authorization is the target command's own (`owner`/`any` + name authority, §13.9); a session is
-never a path around the despawn/attach authorization.
+never a path around the despawn/attach authorization. Where §15.13 governs a target, its
+`attachoffer.<sessionId>` receipt and uninterrupted permission interval are required before
+redemption, and a redeemed grant does not authorize later frames by itself. The Manager's terminal bridge enforces §15.13
+on the live session, including queued input and screen replay; frames do not pass through command
+dispatch a second time.
 
 The byte stream rides two CORE-ONLY rails, `eps.<endpoint>.<sessionId>.<epoch>.<in|out>` (§13.9), never
 stream-captured: the holder publishes `in` and subscribes `out`, the serving endpoint the reverse; the
@@ -4544,6 +4631,10 @@ published. A single-message digest subject is readable subject-confined; a chunk
 store is not, because chunk replay needs a consumer whose delivery target is body-selected
 (§13.9).
 
+The fixed space-setup key `plugin-channel-space` in this bucket has no qualifier or
+`.spec`/`.status` suffix. Its value and leader-read rules are in §8. It is an administrative
+singleton, not an endpoint record kind or a command granting write access through `epr`.
+
 **Record kinds and key grammar.** Every record kind is registered: core kinds are defined
 by this section (writer table, §13.9), and each kind's registry entry pins its **key
 grammar** (the qualifier tokens between the kind token and the `.spec`/`.status` suffix),
@@ -4684,7 +4775,8 @@ deployment's authorization ledger/callout (§9/§10), keyed by the broker-authen
 identity, never against payload- or slot-asserted scope, which is ignored. If the trusted
 view is unavailable or stale beyond its declared freshness bound, describe fails closed
 (`unavailable`) rather than answering from a weaker source; deployments MAY declare an
-endpoint's descriptor public, in which case no view is consulted and the answer says so.
+endpoint's descriptor public, in which case no view is consulted and the answer says so when
+discovery is unscoped. In a scoped space §15.17 applies also to a public descriptor.
 Descriptor visibility is never inferred from reachability of `describe` alone. A KV browse
 index (record kind `contracts`) is an advisory convenience copy; `describe` is authoritative.
 
@@ -5026,8 +5118,9 @@ maximum-capability fixture**, not an adjective: the reference fixture is an agen
 every baseline grant plus capabilities on 3 endpoints x 12 commands each, each targeted
 command in both `self` and `owner` modes, plus journaled submissions and per-goal read
 scopes for all of them. Minting MUST fail loud before emitting a credential that exceeds the
-policy gate (reference: 16 KiB); the transport bound is the CONNECT control line
-(`max_control_line`, §13.12) and the policy gate MUST be the tighter of the two. The mint
+policy gate (reference: 16 KiB before the §15.11 switch). Once a space enables that switch, the
+gate for that space is 65,024 bytes on every mint path. A credential released for CONNECT MUST fit both the gate and
+the CONNECT control line (`max_control_line`, §13.12). The mint
 MUST also refuse, before any issuance record is written, a user JWT that it releases for the
 CONNECT line whose byte size exceeds the control line minus the CONNECT envelope
 (`MAX_MINTED_JWT_BYTES`), so a composition of individually valid grants can never produce a
@@ -5367,9 +5460,9 @@ keeps the read's result from silently falsifying the CAS or effect it feeds.
 | Principal-route `owner` request publish (§13.21) | an agent credential minted from an interactive ledger row, or a static `agent-caller` mint | per command the `agent` cluster admits with `owner`, and `describe`: `ep.prin.agent.<cO>.*.*.*.<command>.owner.<cO>.<cA>.<cUid>.*`, the head's owner pinned to the caller's own owner, never wildcarded | direct, untrusted input |
 | Principal-route `grant` request publish (§13.21) | a grantee lifecycle a target's owner names in a grant (issuance is not defined in this revision) | per granted command: `ep.prin.agent.<tO>.<tA>.<tUid>.*.<command>.grant.<cO>.<cA>.<cUid>.*`, the target's principal and lifecycle literal | direct, untrusted input |
 | Principal-route reply subscribe (§13.21) | every holder of a request row above | `ep.prin-reply.*.*.*.*.*.<cO>.<cA>.<cUid>.*` (exact arity) | direct read; own reply read only |
-| Person seat control (§13.21) | a `manager-caller` view minted from an interactive ledger row | the instance-pinned request rows of `inspect` and `ps`, and per command of `despawn`, `attach`, `input` and `interrupt` the instance-pinned request row in mode `owner`, `tOwner` the caller's own owner, never wildcarded | direct, untrusted input; the Manager decides against its records |
+| Person seat control (§13.21) | a `manager-caller` view minted from an interactive ledger row | the instance-pinned request rows of `inspect` and `ps`, and per command of `despawn`, `attach`, `input` and `interrupt` the instance-pinned request row in mode `owner`, `tOwner` the caller's own owner, never wildcarded | direct, untrusted input; for §15.13 `attach`, `input` and `interrupt` the issuer must verify the Manager and session enforcement or withhold the covering grant |
 | Person event read (§13.21) | an `agent` credential minted from an interactive ledger row | subscribe `chat.<cO>.*.events.<cO>.*`; publish `$JS.API.CONSUMER.CREATE.<CHAT>.<own chathist_>.<that subject>` | direct read; own owner only |
-| Issuance (§13.15) | the `issuer` principal, minted by the party holding the space signer: one auth-service session per account, space and authority plane for its callout's user-auth issuance, renewed before expiry; one-shot per issuance window or lifecycle terminal otherwise | `$KV.cotal_issued_<space>.>` and `$KV.cotal_accepted_<space>.>` publish, `STREAM.INFO`/`STREAM.MSG.GET` on `KV_cotal_issued_<space>`, `STREAM.INFO` on `KV_cotal_accepted_<space>` (the bind-time shape check of both stores), its own ordered consumers on that store, and ONE leader-served `STREAM.MSG.GET` on `KV_cotal_auth_<space>` for source liveness; NO auth-store write, no rail row | mediated; create-only CAS on evidence, revision-CAS on the attempt row |
+| Issuance (§13.15) | the `issuer` principal, minted by the party holding the space signer: one auth-service session per account, space and authority plane for its callout's user-auth issuance, renewed before expiry; the auth plane also uses this profile for in-process retirement-requester resolution and generation closure, opening a one-shot issuer session for the operation if it has no held one; one-shot per issuance window or lifecycle terminal otherwise | `$KV.cotal_issued_<space>.>` and `$KV.cotal_accepted_<space>.>` publish, `STREAM.INFO`/`STREAM.MSG.GET` on `KV_cotal_issued_<space>`, `STREAM.INFO` on `KV_cotal_accepted_<space>` (the bind-time shape check of both stores), its own ordered consumers on that store, and ONE leader-served `STREAM.MSG.GET` on `KV_cotal_auth_<space>` for source liveness; NO auth-store write, no rail row | mediated; create-only CAS on evidence, revision-CAS on the attempt row |
 | Run admission (§14.8) | the `run-admitter` principal (one-shot, 60 s, minted per run by the hosting endpoint or the local operator) | exactly `$KV.cotal_admission_<space>.admission.v1.<endpoint>.<runId>` and `….revoked.v1.<endpoint>.<runId>` publish plus `STREAM.MSG.GET` on that store; nothing else | mediated; create-only |
 | Resume transfer write (§8) | the `transfer-writer` principal (one-shot, 5 min, per `cotal spawn --resume --detach --on` call after the CLI hashes the transcript: minted by the operator holding the space signer, or on a user-auth space exchanged as the `transfer-writer` view, §10) | publish exactly `$O.cotal_xfer_<space>_<instanceId>.C.<hex>` and `$O.cotal_xfer_<space>_<instanceId>.M.<name>` (one object of one instance's bucket), plus `$JS.API.DIRECT.GET.OBJ_cotal_xfer_<space>_<instanceId>.` followed by each of those two subjects; no consumer, no stream API, no other object | direct; object-pinned |
 | Resume transfer read (§8) | the `transfer-reader` principal (one-shot, 5 min, minted per `transcript-receive` or sweep by the receiving manager from the space signer, or issued to a remote manager by the host's `transferReader` authority operation for that manager's own instance) | `STREAM.CREATE`, `STREAM.INFO`, `STREAM.MSG.GET`, `STREAM.PURGE` and `CONSUMER.CREATE` on its own `OBJ_cotal_xfer_<space>_<instanceId>` only, publish `$O.cotal_xfer_<space>_<instanceId>.M.>` (the stock delete marker), `$JS.API.INFO`, and that stream's `$JS.FC.OBJ_cotal_xfer_<space>_<instanceId>.>` flow control; every other credential, seats, the spawn capability, the supervisor, the provisioner and other instances' readers included, holds nothing that names `OBJ_cotal_xfer_` or `$O.cotal_xfer_` | mediated; instance-pinned |
@@ -5385,7 +5478,7 @@ keeps the read's result from silently falsifying the CAS or effect it feeds.
 | Claim / action / checkpoint commits | the owning endpoint's commit path | its own record keys (`goal`/`cp`/`lease`/`goaleff`/`epname`/`epmig` grammars, §13.7, per the writer table; the three coordination kinds are enumerated HERE because a shared registry profile does not confer a grant; a kind absent from this enumeration is default-denied however it is registered, and that default-deny binds every principal in this table, including the composed profile in the row below) + the enumerated commit fact families of the Result row above, never `dec.>`/`quar.>`; its goal/checkpoint FENCING reads (the terminal-commit's spec read, epoch/deadline currency) are leader-served `$JS.API.STREAM.MSG.GET.KV_cotal_records_<space>` (read service above; the records bucket's Direct Get is NON-fencing only) | mediated (validates fencing, lease clock, lifecycle, epoch) |
 | Goal-writer commits (journal-class actions) | the **goal-writer** principal: the commit principal of the row above, composed with three additions and nothing else | the composed profile is exactly (i) everything the commit row grants, inherited rather than restated, (ii) the per-goal first-wins bind leaf `epf.<endpoint>.goal.*.*.*.*.bind`, (iii) the reconcile index subtree `goalidx.<endpoint>.>` in the records bucket, key-pinned to this endpoint, and (iv) a currency read of its OWN issuance gate `epgate.<endpoint>.<instanceId>` before the first terminal-fact CAS, so a superseded writer declines to commit. That read carries the NAMED RESIDUAL this section requires of every bucket-blind read: the auth store is not Direct-Get enabled, so the read is a leader-served body-selected `STREAM.MSG.GET` that cannot be key-pinned to the single gate key, and the profile can therefore read any row of that bucket's gate and ledger METADATA, never bearer bytes. It is the same residual class the one-shot serve-executor profile carries, here on a standing connection, and it is a fast-fail belt rather than the fence; the durable fence is barrier revocation. `goalidx` is enumerated HERE and NOT on the commit row, because the index is written create-only BEFORE the goal binds, so the principal that writes it is the one that also binds; granting it on the bare commit row would widen every commit principal to a key only this profile needs. This profile holds NO records consumer create: the sweep that enumerates the index runs over the provisioner (row below), never over this standing connection, which is why an index write grant is not an index enumeration grant | mediated (as the commit row, plus the bind's create-only CAS per subject) |
 | Contract-artifact publication | the contract publisher principal | publish `epc.<digest-hex>` (`epc.*`), create-only per subject (`Nats-Expected-Last-Subject-Sequence: 0`; a digest subject is written at most once); read-back via the reader row below | mediated, immutable once published |
-| Contract-artifact read | trusted infra directly (`DIRECT.GET.EPC_<space>.cotal.<space>.epc.>`); untrusted callers via the read mediator | contract artifacts are content-addressed and public (verify-on-read is the tamper boundary, §13.7), so exposure is not the risk; the confused-deputy INJECTION is, so an untrusted caller's artifact fetch is mediated onto its own reply rail exactly like any other read; trusted infra fetches directly | mediated for callers / direct for infra |
+| Contract-artifact read | trusted infra directly (`DIRECT.GET.EPC_<space>.cotal.<space>.epc.>`); untrusted callers via the read mediator | stock contract artifacts are public and verified by digest (§13.7). Mediate every caller fetch onto its own reply rail. With scoped discovery, check current authorization for the entire referenced closure on each fetch (§15.17); knowing the digest is insufficient. Trusted infrastructure may read directly for its own work | mediated for callers / direct for infra |
 | Record write ingress (`epr`) | the owning instance | publish `epr.<endpoint>.<instanceId>.<epoch>.<kind>.<qualifier...>`; the instance's ONLY path to `svc`/`goal`/`cp` status writes; the epoch token is pinned by the serve credential, so the record writer reads the writing epoch from the broker-authenticated subject, never from payload | direct; epoch-pinned ingress to the mediated writer |
 | Record writer consume + `spec`/`status` writes | the kind's separately scoped spec/status writer principal (writer table); **one principal and one consumer PER KIND**, never a single writer draining every kind | consume: `$JS.API.CONSUMER.CREATE.EPR_<space>.<recwD-k>.cotal.<space>.epr.*.*.*.<kind>.>` (full-tail single filter on the `<kind>` token of §13.2's `epr` grammar; `recwD-k = recw_<space>-<kind>`) + `$JS.API.CONSUMER.INFO.EPR_<space>.<recwD-k>` + `$JS.API.CONSUMER.MSG.NEXT.EPR_<space>.<recwD-k>` + `$JS.ACK.EPR_<space>.<recwD-k>.>`; write: `$KV.cotal_records_<space>.<that kind's §13.7 key grammar>.{spec,status}`; its writer-table stale-writer fence (the FRESH lifecycle-mapping `processEpoch` currency read; current ONLY at `state: "active"`, §13.1, so a `retiring` or `retired` mapping refuses the write) is leader-served `$JS.API.STREAM.MSG.GET.KV_cotal_records_<space>` (a FENCING read, read service above); the kind token in the ingress subject is what keeps the writer separation the writer table declares | mediated per kind below, no row left open |
 | Reader/pool/effects consumer provisioning (one-shot, at capability mint / endpoint setup) | the provisioner | exact full-tail extended creates for every pre-created durable this matrix names: `$JS.API.CONSUMER.CREATE.EPW_<space>.<poolD>.cotal.<space>.epw.<e>.<pool>.>`, `$JS.API.CONSUMER.CREATE.EPF_<space>.<effD>.cotal.<space>.epf.<e>.dec.>`, `$JS.API.CONSUMER.CREATE.EPF_<space>.<decD>.cotal.<space>.epf.<e>.dec.<cO>.<cA>.<cUid>.>`, `$JS.API.CONSUMER.CREATE.EPF_<space>.<goalD>.cotal.<space>.epf.<e>.goal.<cO>.<cA>.<cUid>.>` (per action capability), `$JS.API.CONSUMER.CREATE.EPE_<space>.<eveD-n>.<granted full-tail subtree>`, `$JS.API.CONSUMER.CREATE.KV_cotal_records_<space>.<recD-n>.$KV.cotal_records_<space>.<granted subtree>` (the reader-config seam is an ALLOWLIST: the `<granted subtree>` kind token MUST be a registered caller-readable record kind, so it REFUSES every authority-control kind (`oblig` above all, plus `govern`/`policy`/`uid`/`frontier`) and every unregistered kind, and for a dual-token kind whose atomic head is authority (`lifecycle`, head `lifecycle.<owner>.<actor>`) it admits only a filter strictly deeper than the head, never one that can match the head key itself; so no reader durable is ever pre-created over the `oblig.` subtree the sealed records scanner owns nor over an authority head, nats-server#8274), every create PULL, every filter a full literal tail; plus matching `CONSUMER.DELETE` for deprovisioning (lifecycle-keyed names, §13.1) | mediated, trusted provisioning only |
@@ -5398,6 +5491,7 @@ keeps the read's result from silently falsifying the CAS or effect it feeds.
 | Session `.out` publish | the serving instance (per-session credential) | `eps.<endpoint>.<sessionId>.<epoch>.out` exact | direct |
 | Session `.out` subscribe | the session's caller (per-session credential) | `eps.<endpoint>.<sessionId>.<epoch>.out` exact | direct read |
 | Chat-session admission index, owner quota and sweep cursor (§10) | the trusted auth path (§9/§10), admission and its sweep only | `$KV.cotal_auth_<space>.chatholder.<owner>.<holderHash>` (create-only, then revision-pinned CAS, never deleted), `….chatowner.<owner>` (create-only when absent, then revision-pinned CAS), `….chatsweep.cursor` (revision-pinned CAS); exact arity on each, never a `chat…>` wildcard. The chat principal's own leaf holds none of them | mediated |
+| Governed attachment offer receipt (§15.13 only) | the trusted auth path (§9/§10) | `$KV.cotal_auth_<space>.attachoffer.<sessionId>`; create-only by the offer recorder and leader-served read by the trusted auth path. No new consumer, client, Manager or bridge grant. | mediated; separate from one-use session redemption |
 | Session ledger (one-use redemption, credential ids, revocation state, authenticated close) | the trusted auth path (§9/§10) | `$KV.cotal_auth_<space>.session.<sessionId>`, create-only CAS per `sessionId`, monotonic state (§13.6) | mediated |
 | Credential ledger (issuance gate, descendant enumeration, lineage index, revocation) | the trusted auth path (§9/§10) | writes: `$KV.cotal_auth_<space>.cred.<lifecycleUid>.<credentialId>` + `….gate.<lifecycleUid>` (the issuance gate, revision-pinned CAS is the mint fence, §13.1) + `….epgate.<endpoint>.<instanceId>` + `….epcred.<endpoint>.<instanceId>.<credentialId>` + the exact `….eprepair.<endpoint>.<instanceId>` interrupted-repair cursor (the disjoint endpoint families, §13.1: same protocol, explicit prefixes, never arity; the repair executor is pinned to one exact cursor key) + `….stage.>` (implementation staging/tombstone fences; NEVER under `cred.`/`epcred.`, §13.1) + `….natkey.<userNkey>` (create-only native-key issuance evidence, §13.1) + `….srcgate.<issuerKeyId>.<id>` (per-handle source gate, §13.1) + `….bysrc.<issuerKeyId>.<id>.<lifecycleUid>.<credentialId>` (the per-ancestor lineage index) + `….session.<sessionId>` (create-CAS `issuing`, finalize-CAS `active`, §13.6) + `….plane` (the ONE plane-ownership claim row, §13.13: create/revision-CAS by the barrier profile only, exact arity, never `plane.>`); reads: **leader-served `$JS.API.STREAM.MSG.GET.KV_cotal_auth_<space>`** (with `allow_direct=false` a KV get is exactly this body-selected `last_by_subj` call against the stream LEADER; read-your-writes, not a follower-served `DIRECT.GET`; the body-selection trades broker confinement for trusted profile custody; the separate tool-result snapshot reader below holds the same leader-read verb without ledger write authority) for gate/session/row state, which is why the mint and session fences are revision-pinned CAS *writes* rather than reads (a read is never a fence, §13.1); and **fence-free prefix enumeration through the SEALED auth-ledger scanner, never a runtime consumer create**: no standing or runtime-reachable auth credential (the takeover/retirement/handle-revocation barrier, the session sweep, any replayable executor) holds `$JS.API.CONSUMER.CREATE` on `cotal_auth_<space>`, because a consumer-create request BODY is not subject-ACL confinable: an extended `CONSUMER.CREATE.<stream>.<name>.<filter>` grant still admits a body with `durable_name` (equal to the subject name token) and a push `deliver_subject`, a DURABLE exporter of every current and future row that SURVIVES the credential's connection close and revocation; a subject ACL cannot constrain that body, so the only safe runtime grant is none. The dynamic-enumeration `CONSUMER.CREATE` lives in exactly ONE profile, a SEALED scanner the trusted auth process opens for itself and NEVER hands out: its credential, connection, and identity seed reach no caller, child, log, or persistence (a process-memory compromise reaches it, the SAME residual class as the account signing seed the process already holds; never broker confinement, never a network-reachable JWT). The scanner is pinned to ONE literal consumer name under a FORCED config: pull (no `deliver_subject`), ephemeral (no `durable_name`), `AckPolicy.None`, `DeliverPolicy.LastPerSubject`, memory storage, bounded inactivity; re-read and bind-verified before use and unconditionally deleted after, with every scan over the stream serialized on that one name, and the injected scanner bonded to its exact space so a hand-assembled or foreign-space scanner never enumerates. The scan is FENCE-FREE by construction: under the history=1 store a same-subject `active→revoked` overwrite EVICTS the pre-scan revision, so a sequence/`STREAM.INFO` cutoff would DROP that subject and leave its holder un-revoked; a LastPerSubject read carries no upper cutoff and, draining to a freshly re-observed zero pending (never a stale local count), returns each subject's CURRENT last, so a concurrent overwrite is SEEN, never dropped. It enumerates exactly `cred.<lifecycleUid>.>`, `bysrc.<issuerKeyId>.<id>.>`, `stage.>` (operation-intent discovery), or `session.>`. The barrier's family enumeration and the expiry sweep are executable reads, not prose. The tool-result profiles below add only their listed auth-store verbs and families; no untrusted profile gains an auth-store grant | mediated |
 | Tool-result consent record (§13.19) | the trusted auth mint writer, never its derived host writers | `$KV.cotal_auth_<space>.consent.*` publish; retained auth leader-read authority checks the recorded consent. The revocation writer has no consent write grant | mediated; consent schema, authenticated holder/target and expiry checks |
@@ -5425,11 +5519,62 @@ keeps the read's result from silently falsifying the CAS or effect it feeds.
 | Drain commit applier (§13.8 accepted-self recovery) | a per-op, per-repair principal (`local.epapl_<opId-hash>`, CONNZ principal-tagged) the retirement drain mints ONLY after the commit key passes the CLOSED self-commit class: the key's kind must resolve in the canonical frozen kind registry to a NON-authority definition whose targeted `spec`/`status` half is registered to the §13.8 commit-path writer, at exact arity (which structurally excludes every authority HEAD, including the 3-token lifecycle head) with every qualifier token validated; a key outside the class refuses BEFORE any credential exists (the confused-deputy closure: a forged accepted-self row cannot turn `oblig.`/`govern.`/`policy.`/`uid.`/`frontier.`/a lifecycle head/an unregistered kind into a granted coordinate) | exactly ONE `$KV.cotal_records_<space>.<commitKey>` publish row plus its connection-scoped reply inbox; NO reads, NO wildcards. It executes the mediator-validated command verbatim: the resolved, canonically digest-verified intent bytes at the pinned base revision, written by guarded CAS; a CAS loss reports the another-writer conflict and the drain's re-enumeration re-classifies (landed / superseded), never a blind retry. NAMED residual: KV subject permissions cannot distinguish CAS from overwrite or DEL/PURGE, so within its one granted key a compromised applier can overwrite or delete for the credential's short life — the confinement is the exact key, the closed class, and the op-bounded lifetime, never write semantics. RETIREMENT-FENCE residual (§13.1/§13.13): no credential-ledger row backs this bearer, so the retirement fence guarantees KILL-LIVE (cluster-verified eviction of any live connection before the frontier), never deny-new — the connection is minted non-reconnecting so a KICK is durable in one round, and a fresh connect with a still-unexpired held bearer+seed after that point-in-time scan is the accepted residual, dominated by data-account signing-seed compromise (signing-key rotation is the only true deny-new) | mediated |
 | Drain route reconciler (§13.8 accepted-pool repair) | a per-op, per-repair principal (`local.eprec_<opId-hash>`, CONNZ principal-tagged) the retirement drain mints only to execute a MEDIATOR-DERIVED closed repair command: the mediator reads the item's durable acceptance decision itself (a leader-served fencing read), binds it to the obligation row (fingerprint/sourceSeq/route/horizon), and derives the exact EPW item subject plus the canonical acceptance item bytes (§13.6); the executor re-validates the exact six-token item shape for its own space and holds NO derivation authority (row-supplied coordinates or bytes never reach a grant) | exactly ONE `cotal.<space>.epw.<endpoint>.<pool>.<cOwner>.<cActor>.<cUid>.<id>` create-only publish row plus its connection-scoped reply inbox; a lost create is benign (a concurrent enqueue won; the drain re-reads establishment either way, so a no-op executor still fails closed); the payload-blind enqueue residual is confined to the one item subject for the credential's short life. RETIREMENT-FENCE residual (§13.1/§13.13): no credential-ledger row backs this bearer, so the retirement fence guarantees KILL-LIVE (cluster-verified eviction of any live connection before the frontier), never deny-new — the connection is minted non-reconnecting so a KICK is durable in one round, and a fresh connect with a still-unexpired held bearer+seed after that point-in-time scan is the accepted residual, dominated by data-account signing-seed compromise (signing-key rotation is the only true deny-new) | mediated |
 | Drain effects canceller (§13.8 option-(i) retirement cancel) | a per-op, per-repair principal (`local.epcan_<opId-hash>`, CONNZ principal-tagged) the retirement drain mints only to execute a MEDIATOR-DERIVED effects-cancel repair: the mediator reads and row-binds the acceptance decision itself and derives the exact completion subject (the `eff` marker or the goal `result` coordinate; the executor re-validates that exact shape for its own space); the cancelled terminal is built by the CORE validated builders, which refuse a foreign or absent target — a retirement cancels only ITS OWN target's accepted work — and never fabricate success (the effects union's `cancelled` member, or the goal union's first-class `cancelled` state with the digest-bound retirement attribution) | exactly ONE completion-subject create-publish row plus its connection-scoped reply inbox; CREATE-ONLY, so first-terminal-wins is structural (a racing real completion that landed first wins and the cancel loses its create harmlessly; the drain re-reads the winner either way, so a no-op executor still fails closed); the payload-blind single-subject create residual is confined to the one marker for the credential's short life. RETIREMENT-FENCE residual (§13.1/§13.13): no credential-ledger row backs this bearer, so the retirement fence guarantees KILL-LIVE (cluster-verified eviction of any live connection before the frontier), never deny-new — the connection is minted non-reconnecting so a KICK is durable in one round, and a fresh connect with a still-unexpired held bearer+seed after that point-in-time scan is the accepted residual, dominated by data-account signing-seed compromise (signing-key rotation is the only true deny-new) | mediated |
-| Auth endpoint rail (the `auth` listener, §13.2) | the auth service's dedicated LISTENER credential: serve + derived replies on the `ep.one.auth` class rail, standing with the plane. The surface is GENERIC — "retire a lifecycle (owner, actor, lifecycleUid)" — never caller-specific; the TARGET rides the subject as the `handle` triple (`ep.one.auth.retire-lifecycle.handle.<tO>.<tA>.<tUid>.<cO>.<cA>.<cUid>.<nonce>`) and caller attribution is the SUBJECT-derived, broker-ACL-enforced caller triple. The reply target is DERIVED from the parsed request (responder instance + caller triple + nonce), so no caller- or payload-supplied reply target can arrive at all — the bound-reply rule became structural rather than a check. Serve-time authz is the RAIL-TIME serve-issuance-gate check, fresh per request: ONE leader-served `STREAM.MSG.GET` of `epgate.<serveEndpoint>.<serveInstanceId>` — coordinates the caller NAMES but which do NOT authorize — requiring (a) the row is present and not `retired`, (b) `row.principal == principalKey(callerOwner, callerActor)` (THE PRINCIPAL CROSS-CHECK: a caller may only be authorized by its OWN serve registration; naming a foreign row buys a refusal, never an authorization), and (c) `row.processEpoch == serveEpoch` (a superseded predecessor after a restart is refused). An absent or TTL-expunged row reads ABSENT and refuses fail-closed. This binding is ALIAS-LEVEL, not incarnation-level: the gate is keyed by the PERSISTED `instanceId` and its row carries no lifecycle uid, so a same-principal predecessor presenting the current epoch still passes — binding the publishing incarnation would require a gate-row schema change. The four-outcome idempotence table answers in operator vocabulary (already-retired = success; the same stable opId resumes; a foreign operation refuses naming it; a stale incarnation refuses naming the current one), and every refusal is a COMPLETE no-op stated as such | subscribe `ep.one.auth.>` QUEUE-QUALIFIED (queue group `auth`; §13.9 forbids a plain subscribe of the class rail) + publish `ep.reply.auth.<instanceId>.<epoch>.*.*.*.*` (REPLY PLANE ONLY: the request and reply planes are disjoint in the grammar, so the listener credential cannot express a request subject at all — the self-forge is closed structurally, not by carving replies out of a shared subtree) (replies ONLY: the handler only ever responds on the DERIVED reply subject, and the reply plane cannot express a request subject at all, so a request is unpublishable by the listener credential, closing the self-forge where a compromised listener publishes a request as an authorized caller and passes its own subject-derived check) + `$JS.API.INFO` + the ONE serve-issuance-gate read row + its connection-scoped inbox; NO store writes, NO consumer authority, NO scanner/plane reach — every executing right stays with the plane's own registry and retirement deps (the drain rides the plane's ONE sealed records scanner) | mediated **NOW A CONFORMING ENDPOINT (Cotal #399, closed): the plane registers `svc.auth.<instanceId>`, publishes contract artifacts, and serves the reserved `describe`, so a generic client discovers and invokes this command the way it would any other registered endpoint (the two rows immediately below). The rail answers the v1 envelope; a legacy `{op,args}`/`{ok,data,error}` body is refused `unsupported-version`.** |
-| Retirement requester (per-despawn, §13.2) | an EPHEMERAL one-shot credential the space manager mints per despawn (`retirement-requester` profile, five-minute window): request + reply ONLY, for exactly ITS OWN caller triple AND exactly ONE grant-pinned TARGET incarnation (the `handle` triple is literal in the grant; the per-request nonce is the only wildcard token), so a leaked requester cannot be re-aimed at another lifecycle. The manager derives a STABLE opId from the retiring lifecycleUid, so a despawn retry, a same-name-spawn nudge, and the auth service's boot resume all drive the SAME operation. The requester holds no executing right — a leaked credential can only ask the rail to retire a lifecycle, and the rail's fresh serve-issuance-gate check (including the principal cross-check) + idempotence table bound what that ask can do | publish exactly `ep.one.auth.retire-lifecycle.handle.<tO>.<tA>.<tUid>.<cO>.<cA>.<cUid>.*` (its minting manager's own caller triple, its one target) + subscribe its own reply-plane filter `ep.reply.*.*.*.<cO>.<cA>.<cUid>.*` and its connection-scoped inbox; nothing else | mediated **`handle`-MODE DEVIATION, stated explicitly (Cotal #399): this row is NOT redemption-minted.** `handle` is normatively redemption-minted only - its triple pinned at redemption from an issuer-signed capability artifact, carrying attenuation, conferral through the trusted auth service, and ledgered `sourceChain` lineage. **This path has NO issuer-signed artifact, NO redemption step and NO `sourceChain`**: the row is built directly from the minting manager's own coordinates under root authority. `handle` is used because it is the ONLY mode with arity 3 (every other mode resolves against the CURRENT mapping, the wrong semantics for retiring a NAMED incarnation), and the reader-facing invariant - the validator re-checks only currency - IS honoured by the serve-time mapping check. What is absent is delegation lineage and artifact revocation; there is no independent issuer/holder boundary on this one-shot path whose revocation would change this requester's authority. Genuine redemption-shaping is tracked at #399. |
-| Registered auth instance (Cotal #399, the M4 conformance closure) | the auth service's own boot registration, over the plane's registration credential (§13.1) | the plane registers `svc.auth.<instanceId>` through the standard `registerServiceInstance` path (the same record shape and registration barrier every other endpoint uses), publishes its `retire-lifecycle` contract artifacts to the content-addressed contract store, and serves the reserved `describe` alongside the command: a generic client's `resolveService` now discovers this endpoint, its closure digests, and its current instance/epoch the way it would any other registered service, closing the round-8 `#399` gap named in the two preceding rows; subscribe `ep.one.auth.>` QUEUE-QUALIFIED (queue group `auth`) + describe reply on the same reply-plane rows as any other registered endpoint + the registration-barrier and contract-artifact publish rows shared by every `registerServiceInstance` caller; no additional store authority beyond that shared registration path | mediated |
-| Retirement requester, describe + registered-endpoint call (Cotal #399, the M4 conformance closure) | the same `retirement-requester` profile above, now calling through the generic client (`resolveService` + `invokeCommand`) instead of a hand-built subject | in addition to the exact-mode `retire-lifecycle` request row already granted above, the profile carries the baseline wildcard-endpoint `describe` row (`epDescribeAllGrantRow`, pinned to this caller's own triple) and a bounded contract-store direct-get row (`$JS.API.DIRECT.GET.<EPC stream>.<space>.epc.>`) so the requester can resolve the endpoint's registered contract digests before it calls; the request itself is still minted in `exact` mode, target-pinned to the one incarnation named at mint time; publish the same exact-mode request row as above + the describe wildcard row + the contract-store direct-get row; subscribe its own reply-plane filter and connection-scoped inbox; nothing else | mediated |
+| Auth endpoint rail (the `auth` listener, §13.2) | the auth service's dedicated LISTENER credential: serve + derived replies on its class and instance rails under the §13.9 serve rows, standing with the plane. The surface is GENERIC — "retire a lifecycle (owner, actor, lifecycleUid)" — never caller-specific; the TARGET rides the subject as an `exact` triple (the requester addresses `ep.v1.inst.auth.<I>.retire-lifecycle.exact.<tO>.<tA>.<tUid>.<cO>.<cA>.<cUid>.<g>.<nonce>`) and caller attribution is the SUBJECT-derived, broker-ACL-enforced caller triple. The reply target is DERIVED from the parsed request (responder instance + caller triple + nonce), so no caller- or payload-supplied reply target can arrive at all — the bound-reply rule became structural rather than a check. Serve-time authz is the RAIL-TIME serve-issuance-gate check, fresh per request: ONE leader-served `STREAM.MSG.GET` of `epgate.<serveEndpoint>.<serveInstanceId>` — coordinates the caller NAMES but which do NOT authorize — requiring (a) the row is present and not `retired`, (b) `row.principal == principalKey(callerOwner, callerActor)` (THE PRINCIPAL CROSS-CHECK: a caller may only be authorized by its OWN serve registration; naming a foreign row buys a refusal, never an authorization), and (c) `row.processEpoch == serveEpoch` (a superseded predecessor after a restart is refused). An absent or TTL-expunged row reads ABSENT and refuses fail-closed. This binding is ALIAS-LEVEL, not incarnation-level: the gate is keyed by the PERSISTED `instanceId` and its row carries no lifecycle uid, so a same-principal predecessor presenting the current epoch still passes — binding the publishing incarnation would require a gate-row schema change. The four-outcome idempotence table answers in operator vocabulary (already-retired = success; the same stable opId resumes; a foreign operation refuses naming it; a different target UID refuses with `expired` without naming its successor), and every refusal is a COMPLETE no-op stated as such | subscribe `ep.one.auth.>` QUEUE-QUALIFIED (queue group `auth`; §13.9 forbids a plain subscribe of the class rail); also serve `ep.v1.inst.auth.<I>.describe.>` and `ep.v1.inst.auth.<I>.retire-lifecycle.>` for its own `<I>` and publish their replies on `ep.v1.reply.auth.<I>.<E>.*.*.*.*.*` under the versioned serve row above; publish `ep.reply.auth.<instanceId>.<epoch>.*.*.*.*` (REPLY PLANE ONLY: the request and reply planes are disjoint in the grammar, so the listener credential cannot express a request subject at all — the self-forge is closed structurally, not by carving replies out of a shared subtree) (replies ONLY: the handler only ever responds on the DERIVED reply subject, and the reply plane cannot express a request subject at all, so a request is unpublishable by the listener credential, closing the self-forge where a compromised listener publishes a request as an authorized caller and passes its own subject-derived check) + `$JS.API.INFO` + the ONE serve-issuance-gate read row + its connection-scoped inbox; NO store writes, NO consumer authority, NO scanner/plane reach — every executing right stays with the plane's own registry and retirement deps (the drain rides the plane's ONE sealed records scanner) | mediated **NOW A CONFORMING ENDPOINT (Cotal #399, closed): the plane registers `svc.auth.<instanceId>`, publishes contract artifacts, and serves the reserved `describe`, so a generic client discovers and invokes this command the way it would any other registered endpoint (the two rows immediately below). The rail answers the v1 envelope; a legacy `{op,args}`/`{ok,data,error}` body is refused `unsupported-version`.** |
+| Retirement requester (per despawn, §13.2) | `retirement-requester`, a one-shot five-minute Manager credential with its own caller triple and one literal target incarnation. `exact` is a root-authorized target pin, not a redeemed `handle`. Keep the stable operation ID derived from the retiring lifecycle across retries. The auth service applies its fresh serve-issuance check and the §13.2 retirement head check, including on same-operation resume and completed replay. The requester has no executing right. | publish `ep.v1.inst.auth.<I>.retire-lifecycle.exact.<tO>.<tA>.<tUid>.<cO>.<cA>.<cUid>.<g>.*`; subscribe `ep.v1.reply.auth.<I>.<E>.<cO>.<cA>.<cUid>.<g>.*` and `_INBOX_<connId>.>`. `<I>` and `<E>` are the literal authorized auth instance and serving epoch selected by the issuer, distinct from the lifecycle being retired | mediated |
+| Registered auth instance (Cotal #399, the M4 conformance closure) | the auth service's own boot registration, over the plane's registration credential (§13.1) | the plane registers `svc.auth.<instanceId>` through the standard `registerServiceInstance` path (the same record shape and registration barrier every other endpoint uses), publishes its `retire-lifecycle` contract artifacts to the content-addressed contract store, and serves the reserved `describe` alongside the command: a generic client's `resolveService` now discovers this endpoint, its closure digests, and its current instance/epoch the way it would any other registered service; the dedicated auth listener, not this registration credential, holds the versioned instance serve and reply rows in the auth-listener entry above; subscribe `ep.one.auth.>` QUEUE-QUALIFIED (queue group `auth`) + describe reply on the same reply-plane rows as any other registered endpoint + the registration-barrier and contract-artifact publish rows shared by every `registerServiceInstance` caller; no additional store authority beyond that shared registration path | mediated |
+| Retirement requester, contract resolution | the same `retirement-requester` in either discovery mode | publish `ep.v1.inst.auth.<I>.describe.<cO>.<cA>.<cUid>.<g>.*`; receive only its attributed reply at `<E>` on the rail above. No class or scatter publish, artifact-fetch command or JetStream grant. Resolve only the standard `retire-lifecycle` command using the public cluster and schema closures supplied with the requester. In a scoped space the descriptor and its entire disclosed closure must pass §15.17 for this caller before release. Refuse a hidden responder without a descriptor; a digest match cannot make a hidden declaration visible. Match the local closures only against that fresh authorized declaration and validate the command's input and output (§13.7). A missing or mismatched closure fails resolution before invocation; never fetch it with the requester credential. Fence previously issued wildcard and raw reads before scoped enablement. If the deployment cannot resolve and retire on these rows, refuse enablement. | mediated |
+| Plugin channel state initialization (§8) | Provisioner with explicit initialization authority | `$KV.cotal_records_<space>.plugin-channel-space` publish, no wildcard. Initialize off with expected prior subject sequence zero; the subject grant alone does not enforce the write condition. | Setup only; no supported enable or replacement write. |
 | Governance head (registration linearization) | the provisioner-registration principal | the **unsplit** governance head `$KV.cotal_records_<space>.govern.<endpoint>` (§13.7): it reads the head FRESH under the frozen registration gate (a FENCING read, read service above: leader-served `$JS.API.STREAM.MSG.GET.KV_cotal_records_<space>` last-by-subject on the head key, never the follower-served `DIRECT.GET` the records bucket would allow) and is the head's ONLY writer (slot-take CAS in phase 1, promote CAS after the spec publish); the SAME principal holds the write on `$KV.cotal_records_<space>.policy.<endpoint>.>` (each immutable policy version is published exactly once, before the stage CAS that names it). The immutability of a policy version is a TRUSTED-WRITER INVARIANT, not a broker-enforced subtraction: KV create/update/delete all publish to the one `$KV.…policy.<endpoint>.<digest>` subject, and NATS subject permissions cannot distinguish the create-CAS header or the `KV-Operation` header, so a subject grant cannot forbid an overwrite or DEL. The invariant is upheld by the writer's create-only CAS plus every reader's SELF-CERTIFICATION (§13.7: the value must digest to the key), so a changed-byte overwrite is REFUSED on read; the residual, confined to this prefix, is that a buggy or compromised provisioner could still DEL or same-byte-overwrite an enforced version and (history 1) destroy its availability, at which point admission pauses fail-closed rather than admitting under a lost policy. No agent, endpoint, observer, admin, or host profile holds any grant. The head is NEVER-DELETED (the `lifecycle`-head discipline): no grant permits DEL/PURGE on `govern.>`; a reader treats only TRUE ABSENCE as a virgin head, and a deletion marker refuses loudly as corruption (§13.12 retention floor), never as absence | mediated |
+
+For either requester row, check that the requesting Manager's caller triple may discover and
+call the selected auth instance at epoch `<E>`. An absent or hidden instance gives the same
+fixed refusal and no credential. Use a fresh five-minute generation `<g>` and a fresh NATS user
+public key `<K>` used only for this issuance, with no renewal. Before release, the trusted auth
+path stages the §13.1 ledger row `cred.<cUid>.rreq.<g>.<K>` and wins the revision-pinned
+mint CAS on the Manager lifecycle's issuance gate. The signed JWT expires at the horizon. Its `credentialId` is `rreq.<g>.<K>`, `sourceChain` is `["root"]`, and `exp`
+is the generation horizon. Its signed CONNZ `holderPrincipal` is `<cO>.rreq_<K>`: reserve that
+holder for this credential alone or refuse to issue. The four broker rows still pin the
+Manager's own caller triple; the holder tag is for eviction, never for command authorization.
+The sole §13.15 source is this exact key in `cotal_auth_<space>`. Write the ordinary accepted
+row, then return the reference with the credential on the authenticated mint response. The
+requester has no read grant on either store.
+
+On both `describe` and `retire-lifecycle`, the auth listener passes the **request-subject**
+reference to its auth plane's in-process resolver. That code uses the separate §13.9 `issuer`
+credential, held by the auth plane or opened for this resolution and closed afterwards. It
+performs the §13.15 resolution and a leader-served read of the named credential row on that
+connection. Require the exact source form above, matching UID, generation, holder, expiry and
+active state. Require the recorded auth reply filter to equal the literal filter in the requester
+row for this serving instance and epoch. No store permission transfers to the listener. Only
+`retire-lifecycle` requires `bind: {instanceId: <I>, epoch: <E>}`; reject its absence with
+`bad-request` before effect. Neither the bind nor a reply subscription proves issuance.
+
+On hide or responder replacement, fence new mints and enumerate every affected requester,
+including those still being issued. Hold all serving replicas at an admission barrier: stop new
+requests for these generations and settle or fence in-flight start and publish operations through
+their durable start or actual publication. A timeout does not settle either operation. Keep the
+barrier closed across restart until the durable closure is confirmed. For each, the issuer revision-CASes
+`attempt.v1.<cO>.<cA>.<cUid>.<g>` from `active` to `revoked` (or `prepared` to `aborted`),
+retaining the evidence digest and TTL. At or beyond the horizon §13.15 already refuses new
+admission and forbids that write. The trusted auth path revokes the exact `cred.` row, enforces
+revocation of `<K>` on every serving broker, and verifies cluster-wide eviction of the row's
+holder under §13.1. Do not evict the Manager's standing principal. A ledger write without
+broker enforcement is insufficient. If exact enforcement or the complete census is unavailable,
+refuse the switch or replacement.
+
+Order admission and final reply publication against closure on all serving instances. Once
+closed, an admitted request that has not durably started retirement cannot start it. A retirement
+already started completes under its original UID and operation ID; closure never erases it.
+Suppress replies not yet released and settle outstanding publications before completing the
+change. A reply already released has the §13.1 in-deadline residual. A retry needs a newly
+authorized requester. Subscribe to the literal instance/epoch reply for the current nonce before
+publishing. No legacy, class, or client-filtered wildcard fallback is allowed.
+
+For §15.14 DM mediation the new intake, private copy/receipt, settlement and recipient handoff
+grants have no wire rows in this revision. Their grant set is empty for every profile. Define
+their concrete resources, operations, confined reply paths and consumer names in this matrix
+with the handoff contract before any reference issuer provisions them. Existing `delivery` and
+`provisioner` profiles cannot supply them by implication.
 
 Terminal pool cleanup settlement is lease-fenced across the two profiles above: the executor
 CASes the item's lease (or observes the winning settled lease), publishes/observes the exact
@@ -5642,7 +5787,7 @@ maximum-capability CONNECT line. The two floors are checked at the tier that can
   grant set at the policy ceiling, the maximum-capability agent credential and the
   maximum-command serve credential, the encoded credentials, the resulting CONNECT
   lengths), so the floor is a measured quantity; the reference deployment's configured value
-  is 65536; a derived number, not an assertion. The 16 KiB policy gate remains a distinct
+  is 65536; a derived number, not an assertion. The §13.9 policy gate remains a distinct
   mint-time cap on credential authority, refused loudly at minting. The same assertion pass
   checks `max_payload ≥` the largest serialized **bounded decision fact** fixture (the
   maximum `RejectionFact`/`QuarantineFact` under the token and detail bounds, §13.4) AND
@@ -5921,8 +6066,11 @@ no purge; a row ends only by its own TTL, below), and the evidence and source-in
 later write on the same key by a holder of the issuer's bucket-wide row is inert to every
 resolver; only the attempt row advances, by CAS. The issuer also writes the
 **accepted row** (`cotal_accepted_<space>`, keyed by a token the launching party chose) naming the
-reference, create-only. A client learns which generation it was bound under by reading that one
-row over a per-key `DIRECT.GET` grant its ceiling carries; it never trusts what it proposed or
+reference, create-only. A client ordinarily learns which generation it was bound under by reading that one
+row over a per-key `DIRECT.GET` grant its ceiling carries. The one-shot retirement requester
+still gets an accepted row, but receives the issuer-selected reference with the credential under §13.9 and has no such raw read;
+neither path treats issuance as proof of broker acceptance. A §15 reader needs the separate
+per-connection acceptance and request attribution specified in §15.10. A client never trusts what it proposed or
 what a file says, and it refuses a row naming another owner, actor or lifecycle.
 
 **Retention.** Every row of a generation in either store (its evidence, each attempt state, each
@@ -5959,8 +6107,9 @@ generation is before its horizon, the evidence exists, the attempt row is `activ
 is unexpired, every source is live, a second read of the attempt row returns the same revision,
 and the generation is still before its horizon after that read. Any other outcome refuses. A
 retirement of a generation at or past its horizon writes nothing, since every reader already
-refuses it. The
-one source shape this revision issues against is a static incarnation's credential ledger family
+refuses it. A retirement requester has the one exact `cred.<cUid>.rreq.<g>.<K>` source in
+`cotal_auth_<space>` specified in §13.9; the issuer checks that row, not just its family gate.
+A static incarnation instead uses its credential ledger family
 (`cred.<lifecycleUid>` on `cotal_auth_<space>`), whose liveness is its issuance gate not being
 `retired`; a lifecycle terminal retires every issuance indexed to that family
 (`bysource.v1.…`), so a retired incarnation's generations refuse to resolve afterwards.
@@ -5997,9 +6146,12 @@ apart from a listing generation's rows (below).
 
 **Listing issuance.** A credential on the legacy rail MAY carry one **listing generation**. It lets
 the credential ask the registry's `endpoints` question (§13.20) and nothing else on the versioned
-rail. The issuer adds three rows: the request publish for `registry` `endpoints` on the `one` route
-of `ep.v1` under the listing generation, the reply subscribe on that caller's own `ep.v1` reply rail,
-and the per-key `DIRECT.GET` of the listing's accepted row. That row's token is the first 32
+rail. The issuer grants the request publish for `registry` `endpoints` on the `one` route of
+`ep.v1` under the listing generation and the reply subscribe on that caller's own `ep.v1` reply
+rail. The third stock grant reads the listing's accepted row by per-key `DIRECT.GET`. In scoped
+discovery the issuer MUST omit that grant unless its reply destination is proved confined
+(§15.10). If omitted, use the confined bootstrap required by §15.16, never a broader read.
+The issuer still records the binding. That row's token is the first 32
 lowercase hex characters of SHA-256 over `"cotal.listing.v1\0"`, the connection id, `"\0"`, and the
 horizon in decimal. The connection id is the credential's nkey on a static mint and the inbox name
 at a user-auth callout. The horizon is the credential's expiry on a static mint and the bearer's
@@ -6011,7 +6163,9 @@ and before its horizon, and the ceiling being minted is byte-identical to the re
 Otherwise it mints the credential without the listing rows.
 It never replaces a row, and it never refuses a credential for this reason. A client finds its
 listing generation by deriving the token from the credential its connection presented and reading
-the row; a credential that holds no grant for that read has no listing generation. An issued
+the row. In scoped discovery §15.16 permits a confined replacement for this read, bound to the
+same credential and generation. Without either authorized path a client cannot use a listing
+generation. Neither path is proof to a server that a future request used that connection. An issued
 credential MAY instead carry the `endpoints` request row on its own generation. Whether it does is
 fixed at its first issuance, so a renewal of a credential issued without it stays byte-identical.
 An issued credential without that row has no listing generation either. A client reports any
@@ -6456,8 +6610,9 @@ path and provider credentials in a client or sandbox are outside this consent co
 `EVP_<space>` stream. Their envelope retains the corresponding event channel name, and their
 AG-UI frame retains its thread, epoch and sequence. The rail carries only `TOOL_CALL_ARGS` and
 `TOOL_CALL_RESULT`. On authenticated spaces, an owner may read its own actors' payloads and an
-admin may read all payloads. Foreign access requires a concrete `events.<owner>.<actor>` read
-grant. Ordinary chat wildcards, including event-channel patterns, MUST NOT confer payload reads.
+admin may read all payloads while discovery is unscoped. In a scoped space the admin profile
+adds no payload access. Apply §15.22 to each live payload and §15.23 to each retained read.
+Foreign access requires a concrete `events.<owner>.<actor>` read grant. Ordinary chat wildcards, including event-channel patterns, MUST NOT confer payload reads.
 An open broker provides no such isolation. A writer may publish only its own principal's payloads.
 
 Publication is on by default where the connector maps payloads. Withholding MUST preserve the
@@ -6660,8 +6815,9 @@ retain each for at most one hour and MUST NOT store arguments.
 A space MAY run a **registry**: a registered endpoint named `registry`, cluster `ai.cotal.registry`,
 that answers discovery questions from the space's own records. Each question is one untargeted,
 ephemeral, read-only command with its own capability. Every answer is `{ rows, next?, source }`,
-paged by `{ limit?, after? }`. This revision defines one question. The registry's `describe` is
-public (§13.7).
+paged by `{ limit?, after? }`. Without scoped discovery the registry answers the question below.
+Section 15.17 adds two questions and changes which endpoint rows are returned when discovery
+is scoped. The registry's `describe` is public (§13.7), subject to the caller grants in §15.17.
 
 **`endpoints`** (capability `registry.endpoints`) lists the registered endpoints the caller holds at
 least one command on, and for each the request forms its recorded ceiling covers. `limit` is 1 to
@@ -6678,8 +6834,15 @@ least one command on, and for each the request forms its recorded ceiling covers
 - `commands` holds each declared command whose request forms the ceiling covers, as
   `{ name, class, forms, instances? }`. Instances that declare one name with a different class,
   targeting or mode set give one entry per declaration, each projected over the instances that
-  declare it. `instances` is present only when some instances do not declare that entry's
-  declaration. A form is `{ rail, route?, mode?, literals, covered }`, where `rail` is
+  declare it. In the stock listing `instances` is present only when some instances do not declare
+  that entry's declaration. In a scoped listing, group only instances with the same declaration
+  and the same effective form coverage (§15.17). Compare authorized combinations as sets of
+  literal wire coordinates, ignoring enumeration order. The `instanceId` on an instance route
+  is its actual ID, never a placeholder meaning “this instance”. Thus otherwise identical
+  instance-pinned forms for A and B go in separate entries. Equal class forms without an
+  instance position can share an entry only if their full projected coverage agrees. Set
+  `instances` to the contributing IDs if
+  that group is a proper subset of the endpoint's listed instances. A form is `{ rail, route?, mode?, literals, covered }`, where `rail` is
   `ep`, `ep.v1` or `epj`. For each parameter position the form uses (`instanceId`, `targetOwner`,
   `targetActor`, `targetUid`, `nonce`), `literals` lists the tokens named there by the ceiling
   patterns that can match a subject of the form, plus the ids of the instances that declare it at
@@ -6766,13 +6929,15 @@ that is that principal, that lifecycle and that runtime, or nobody. It does not 
 is still the one the alias maps to: a command on this route is about the addressed process itself.
 
 **Authority words.** The token after `<command>` is this route's own closed set of two words,
-`owner` and `grant`. It is not the §13.2 mode set: `exact` there includes a current-mapping check
-this route does not have. A distinct word gives a distinct subject and a distinct row, so no
+`owner` and `grant`. It is not the §13.2 mode set: `exact` there verifies the target against
+the authoritative head under that section's command-specific rules. This route does not. A distinct word gives a distinct subject and a distinct row, so no
 wildcard on `owner` reaches `grant`.
 
-- `owner`: the caller's row pins the head's owner to the caller's own owner and spans the actor,
-  lifecycle and runtime. It covers the caller's own actor as a target, so a command that must not
-  be called by the principal it is about refuses that itself (§13.22).
+- `owner`: the caller's row pins the head's owner to the caller's own owner. In the stock
+  ungoverned profile it spans the actor, lifecycle and runtime. In the governed form (§15.19),
+  `describe`, reads and acting commands all pin the actor and lifecycle; only the runtime spans
+  processes in that lifecycle. The stock row covers the caller's own actor. A command that
+  prohibits calls by the principal it is about enforces that restriction itself (§13.22).
 - `grant`: the caller's row pins the target's owner, actor and lifecycle literally and spans the
   runtime. A grant names one grantee lifecycle and one target lifecycle; a later lifecycle of either
   matches nothing. How a grant is issued and revoked is not defined in this revision.
@@ -6789,6 +6954,7 @@ command so that a word added to the set later admits nothing a command did not l
 
 ```
 owner caller, per command:          pub  P.ep.prin.agent.<cOwner>.*.*.*.<command>.owner.<cOwner>.<cActor>.<cUid>.*
+pinned owner caller (§15.19):       pub  P.ep.prin.agent.<cOwner>.<pActor>.<pUid>.*.<command>.owner.<cOwner>.<cActor>.<cUid>.*
 grant caller, per command and grant: pub  P.ep.prin.agent.<pOwner>.<pActor>.<pUid>.*.<command>.grant.<gOwner>.<gActor>.<gUid>.*
 every caller with a row above:      sub  P.ep.prin-reply.*.*.*.*.*.<cOwner>.<cActor>.<cUid>.*
 serving principal:                  sub  P.ep.prin.agent.<pOwner>.<pActor>.<pUid>.*.*.*.*.*.*.*
@@ -6833,11 +6999,21 @@ is self-asserted there, and the route's guarantees are outside the security clai
 whatever the row's scope. A parent cannot hand its kind to the agents it spawns, so no agent
 credential carries these rows. They ride the person's sign-in, and a process that uses that sign-in,
 such as a shell running as the person where they are signed in, uses them too.
-A `manager-caller` view minted from an interactive row carries the Manager's `inspect` and `ps`, and owner-mode
-`despawn`, `attach`, `input` and `interrupt` (§9), on its instance, the target owner pinned to the
-caller's own. An `agent` credential minted from one subscribes `chat.<owner>.*.events.<owner>.*`:
+In the stock profile an interactive `manager-caller` view carries `inspect` and `ps` and the
+owner-mode `despawn`, `attach`, `input` and `interrupt` rows on its Manager instance (§9). The
+latter pin the caller's own owner, not a target actor or lifecycle. Where §15.13 applies, mint a
+row covering `input` or `interrupt` only if every reachable Manager enforces `message` through
+the actual effect on the verified target. Mint `attach` only if the Manager and its terminal
+bridge also enforce that section through redemption and frame release. Otherwise omit the row;
+before the change takes effect, fence existing covering grants, offers and sessions or refuse
+the change (§15.5). Interactive kind does not waive these checks.
+
+An `agent` credential minted from an interactive row subscribes `chat.<owner>.*.events.<owner>.*`:
 every post a principal under its owner makes on the event channels (§13.19) of the agents under that
-owner. It also holds one create of its own `chathist_` reader with that filter. A view or credential
+owner in the stock binding. It also holds one create of its own `chathist_` reader with that filter. These are the
+stock rows: with scoped discovery on, §§15.22–15.24 separate ordinary posts, live event posts
+and trusted retained reads. An interactive credential has no visibility or `read` exception
+for event posts merely because it holds the old subscription. A view or credential
 minted from a `managed-agent` row, or with no kind, carries none of these rows from its kind, though
 its scope may grant some of the same commands (§9). A Manager still decides each call against its
 own records (§9), and bounds `inspect` and `ps` to the caller's owner unless the caller holds `admin`.
@@ -7715,7 +7891,9 @@ with no details. A repeated confirm of an attachment still in state `attached` c
 past its expiry before the server has tombstoned it: its expiry and row stay as they were. Once the
 server has turned it into an expired tombstone, a confirm while the bytes still exist (a reservation
 from a re-put holds them) is a new attachment with a new 14-day expiry; after the bytes are removed it
-is refused. An attachment lapses 14 days after it is made unless pinned.
+is refused. An attachment lapses 14 days after it is made unless pinned. In scoped discovery,
+§15.22 also requires original-source and publisher evidence for an event attachment; a sequence
+on the scoped event rail does not name a CHAT entry. Installing support changes no unscoped read.
 
 **Serving across a lease change.** The server checks that it still serves the endpoint immediately
 before every store write and before every reply, a refusal included, and a request that would take a
@@ -7899,7 +8077,8 @@ split, mediated, written by the driver's commit path only.
 **Inventory reads.** The list-only run-operator credential additionally permits
 `$JS.API.DIRECT.GET.KV_cotal_records_<space>` for non-fencing inventory reads. This permission
 MUST NOT be added to single-run read or checkpoint-answer credentials. It grants no consumer
-creation or record writes. Admission and revocation reads MUST remain leader-served.
+creation or record writes. With scoped discovery on, §15.17 requires confinement or withdrawal
+of this inventory read. Admission and revocation reads MUST remain leader-served.
 
 **Native personal participation.** An approved personal native lifecycle MAY opt into workflow
 turns through the manager's self-mode `turn-participate` command. The request body is empty. The
@@ -7923,7 +8102,10 @@ and deadline protocol below is unchanged.
 **Turn notices.** A run's `turn` reaches its seat through the hosting manager, and the seat reads
 it with its own self-mode `turn-pending`. The manager MUST publish a turn notice to the seat
 whenever the set that seat's `turn-pending` would answer changes: on accepting a turn, on its
-yield, cancellation or deadline, and once per seat holding a turn after the boot reconcile. The
+yield, cancellation or deadline, and once per seat holding a turn after the boot reconcile.
+Where §15.13 governs a turn, apply its current directed-wake check to these notices too. Removal
+of a withdrawn turn alone sends no final notice to that target. The seat's next independently
+authorized pull reflects the current set; an unrelated eligible turn keeps its own notices. The
 notice is published by the manager's serve connection on the seat's own reply rail (§13.2), under
 the reserved nonce `turn-pending-notice-v1`:
 `ep[.v1].reply.manager.<instanceId>.<epoch>.<owner>.<actor>.<uid>[.<generation>].turn-pending-notice-v1`,
@@ -8407,13 +8589,23 @@ A client copy is not an authority source. A later revision defines the read and 
 these records. No client or server writer may store or edit them until that interface is specified.
 The audit trail is part of the same store (§15.6).
 A space can enable policy writes only in user-auth mode with enforced revocation and verified
-eviction (§13.1, §13.9). The authority MUST refuse to enable or accept tag, grant, and forbid
-writes in open mode, in static credential mode, or while any credential that could carry
-affected access cannot be revoked and its live connections verified evicted. In particular,
-waiting for a copied static credential to expire (§13.15) does not meet this requirement. If a
+eviction (§13.1, §13.9). Open and static credential modes accept no policy writes. Refuse
+enablement, a new admission or a change that can add access if an affected credential cannot
+be revoked and its live connections verified evicted. If that capability is lost in an already
+governed space, apply §15.5 to a withdrawal-only write. Waiting for a copied static credential
+to expire (§13.15) does not establish eviction. If a
 space uses more than one credential mode, credentials outside §15 MUST NOT provide another way
-for a governed principal to exercise that access. A policy-enabled space MUST NOT switch to a
-mode that cannot enforce its stored policy.
+for a governed principal to exercise that access. Before enablement, and before admitting a
+new profile, overlapping credential or placement, verify that every affected native grant can
+be withdrawn under §15.5 without leaving it usable. Recheck before any policy write that
+would create new overlap, even if it admits no new profile. Overlap means a native revocation,
+eviction or isolation needed for one binding would also interrupt another. Refuse an admission
+or newly allowing change if it cannot meet the withdrawal and replacement checks in §§15.5 and
+15.11. Check the actual revocation and eviction scopes, including when a credential is reused on
+several connections. If a placement can only
+retire the lifecycle root and has no independent way to contain the path while preserving an
+otherwise admitted lifecycle, do not enable policy there or admit that placement. A policy-enabled
+space MUST NOT switch to a mode that cannot enforce its stored policy.
 
 A tag groups objects for discovery. It affects access only if an access rule matches it. Tags on an
 agent card (§6) are self-reported and MUST NOT enter the authority store or affect access.
@@ -8421,8 +8613,9 @@ agent card (§6) are self-reported and MUST NOT enter the authority store or aff
 ### 15.1 Record schema
 
 Records are scoped to one authenticated space. The following JSON shapes are closed. All fields are
-required except for the legacy assignment case below. The authority sets `v`, the rule
-`id`, writer identity, and timestamps. Timestamps are positive safe integers in Unix milliseconds.
+required except for the legacy assignment case below. Existing rules written under the subject-side
+delegation check keep that side and scope. The authority sets `v`, the rule `id`, writer identity
+and timestamps. Timestamps are positive safe integers in Unix milliseconds.
 
 | Record | Fields | Key within the space |
 | --- | --- | --- |
@@ -8430,8 +8623,8 @@ required except for the legacy assignment case below. The authority sets `v`, th
 | Access rule | `{ v: 1, id, who, action, which, effect, author, createdAt }` | `id`, 32 lowercase hexadecimal characters drawn at random by the authority and never reused within the space |
 
 A tag is `name` or `name:value`. Each component MUST match `[a-z0-9][a-z0-9_-]{0,63}`.
-The limit is 64 ASCII bytes per component, or 129 bytes for a tag with a value. Tags compare
-exactly. The authority MUST reject invalid spellings, not normalize them. `writerOwner` is the
+The limit is 64 ASCII bytes per component, or 129 bytes for a tag with a value. Compare tags
+byte for byte. The authority MUST reject invalid spellings, not normalize them. `writerOwner` is the
 person key of the writer if the writer is a person, or of the agent's owner at the time of the
 write. The authority MUST derive it from the authenticated identity and MUST NOT store more than
 64 assignments for one owner on one object. A person and their agents share that limit and share
@@ -8459,18 +8652,19 @@ mixed-version checks.
 | `channel` | Concrete channel name (§3) |
 | `endpoint` | `[name, owner]`, using the endpoint name and owner token (§2, §13.2). This identifies the object that carries tags, not the instance a `call` rule may reach. |
 | `template` | Stable space template ID, 1 to 64 ASCII letters, digits, underscores, or hyphens |
+| `role` | Role name (§4). The queue exists from the first persona, rule or request that names it. Its records remain under that name while it has no holder. |
 
 A template is a saved launch configuration registered under a stable ID in that space. `launch`
 means asking the authority to start an agent from that configuration. It does not bypass any
 admission requirements for starting an agent. This section defines neither the configuration
 format nor a way to write a template or request its launch.
 
-When storing an assignment or rule, the authority MUST resolve exact non-channel references to
-existing objects in this space. Valid channel names are policy objects whether or not a channel
-exists under that name. A channel name stays under every rule that names it by ID or pattern,
-and in every tag selector its retained assignments satisfy, for tag-edit checks and compiled
-permission rows. Deleting a channel does not remove its policy records. The name does not appear
-in channel listings while the channel is absent. The channel's return under that name does not by
+When storing an assignment or rule, the authority MUST resolve exact references in this space.
+Kinds other than `channel` and `role` require an existing object. Valid channel names are policy
+objects whether or not a channel exists under that name. A channel name stays under every rule
+that names it by ID or pattern, and in every tag selector its retained assignments satisfy, for
+tag-edit checks and compiled rows. Deleting a channel does not remove its policy records. Those
+records alone do not list an absent name (§15.23). The channel's return under that name does not by
 itself change any policy decision or cause credential reissue. To change tag-based policy for
 the name, change its assignments through the ordinary authorized and fenced tag write (§15.2, §15.5).
 A revoked permanent agent ID cannot pass tags or exact access rules to an agent that later uses
@@ -8497,29 +8691,68 @@ assignment owner, but a retired recorded writer cannot supply the writer cap for
 
 `who` selects agents or people. `which` selects objects of one kind, including people. A person
 can be the target even when `who` selects an agent. The action MUST permit the selected target
-kind. Each selector is either an exact `{ kind, id }` or `{ kind, tags }`. The latter requires all
-of 1 to 16 distinct tags. Their order does not affect the match. In addition, `which` can be
-`{ kind: "channel", pattern }` with a channel pattern under §3. Each rule has exactly one
-`action` and an `effect` of `may` (grant) or
-`may-not` (forbid).
+kind. A selector has one of the following forms:
 
-The actions for channels are `read`, including retained content, and `post`. For an endpoint the
-action has the shape `{ call: command, instanceId }`, where `command` is one exact name from the
-registered contract (§13.7) and `instanceId` names one exact registered endpoint instance (§13.2).
-`which` MUST match the endpoint of that registration. A tag match does not authorize any other
-instance. The intended registration MUST still be current for a match to take effect. For a
-template the action is `launch`. The management actions are `tags` on the object being tagged
-and `access` on the people or agents the edited rule governs. A specification for another action
-MUST define its target kind and access paths before a reader or writer accepts it. A rule MUST NOT
-change an object's identity, confer ownership, or bypass the action's existing admission checks.
-This revision defines rules written from the subject's side, by delegation. A separate
-specification defines rules written from the object's side, using the same tag trust rule (§15.3).
+| Selector | Members |
+| --- | --- |
+| `{ kind, id }` | The object with that stable ID |
+| `{ kind, tags }` | Objects with all of 1 to 16 distinct tags, in any order, under §15.3 |
+| `{ kind: "channel", pattern }` | Names matching the channel pattern (§3) |
+| `{ kind, owner }` | The agents or endpoints under one owner, according to `kind` |
+| `{ kind, all: true }` | Every object of that kind, including later ones |
 
-Direct messages, anycast, and the principal route retain their baseline grants (§4, §13.21 and
-Appendix B). This section does not govern them until a later revision specifies their actions
-and access paths. This section does not extend the message envelope or define a management
-endpoint, request subject, error code, or CLI exit status. It specifies the tag-edit refusal
-that the later write interface MUST return (§15.2).
+Each form MAY also carry `except`, a list of 1 to 16 selectors of the same kind. None may use
+`all` or have an `except` of its own. Subtract the union of their matches from the enclosing set.
+An exception grants no access. Each selector matches only its own kind. A run's actor (§14) has
+no permanent ID. Only `owner` and `all` of kind `agent` can match it. The authority MUST reject an
+unknown or malformed selector or exception. It MUST NOT treat a failed exception as empty.
+The tag trust and edit checks (§15.2, §15.3) apply to exception tags.
+
+Each rule has one `action` and an `effect` of `may` (grant) or `may-not` (forbid). The following
+object actions are the actions an admission can originate, under the recommendation for pending
+owner decision 10 (§15.8). `read` includes retained content.
+
+| Target kind | Object actions | Controller for object-side rules |
+| --- | --- | --- |
+| `channel` | `discover`, `read`, `post` | Space owner |
+| `agent` | `discover`, `message` | Agent's owner and space owner |
+| `person` | `discover`, `message` | Person and space owner |
+| `role` | `message` | Space owner. Holding the role gives no control over it. |
+| `endpoint` | `discover`, `call` | Proved service owner (§13.1, §13.15) |
+| `template` | `launch` | Space owner |
+
+A role has no separate listing and a template has no discovery read. Neither has a `discover`
+action. Before a reader or writer accepts a later kind, its specification MUST define its ID
+grammar, lifetime, controller, actions and every path that enforces or reveals each action. A
+later action MUST likewise define its target kind and access paths. No rule changes an object's
+identity, confers ownership or bypasses existing admission checks.
+
+For an instance pin, `{ call: command, instanceId }` selects one exact command on the named
+registered instance (§13.2, §13.7). `call` may also select a list of 1 to 32 command names. Each
+command and request form MUST be independently authorized (§15.20). `which` MUST match the
+endpoint of the current registration. Neither tags nor a list widen an instance pin.
+
+> **Pending owner decision 1.** The recommended first release accepts named commands only.
+
+This revision does not specify `"*"` as a command selector.
+
+`tags` governs assignments on the object being tagged. `access` governs the side on which a rule
+is written: `who` for delegation, `which` for admission (§15.8). Each new rule write MUST state
+one side. The authority MUST record that side and the writer's verified scope. An object-side
+`may` is an admission (pending owner decision 10, §15.8). An object-side `may-not` forbids the
+selected subjects from acting on the controlled object. Neither side may be inferred from the
+effect.
+
+The baseline is a separate authority record, at most one per space. It holds independent grants
+and has the absence and replacement semantics of §15.8. A later revision defines the encoding of
+the baseline and of the recorded side and scope. Until it does, a space has only the stock
+baseline (§15.8). This section does not extend the message
+envelope or assign a management endpoint, request subject, error code or CLI exit status. The
+later write interface MUST return the tag-edit refusal in §15.2.
+
+Direct and relayed messages are governed by §15.13 and §15.14, entry to a role queue and release
+to its holder by §15.15, and commands on the principal route by §15.19. These decisions narrow
+the grants in §4, §13.21 and Appendix B.
 
 ### 15.2 Who may write
 
@@ -8547,11 +8780,11 @@ channel to listings. `access` permits writing and removing access rules within t
 authorized reach. Neither permission grants access to the target by itself.
 Authority over an assignment lets the caller request its removal, not bypass the rule edit check.
 The authority MUST check these actions against committed policy before applying the proposed
-write. For an `access` check, the caller MUST be allowed to manage rules for the entire scope
-of `who` that the write governs, not only the subjects that match at the time of the write.
+write. For a subject-side `access` check, the caller MUST be allowed to manage rules for the entire
+scope of `who` that the write governs, not only the subjects that match at the time of the write.
 
-An authenticated space owner acting as a person can write rules for people and for every agent in
-the space. Any other member can write rules only for agents that member owns. An agent, including
+On the subject side, an authenticated space owner acting as a person can write for people and
+for every agent in the space. Any other member can write only for agents they own. An agent, including
 one acting for the space owner, can write rules only for agents under its own owner. A selector
 does not expand that reach: this test is on `who`, not `which`. The authority MUST reject an
 out-of-reach exact subject at write time and MUST restrict tag matches to the writer's reach at
@@ -8565,18 +8798,19 @@ holds `tags` and meets the assignment removal and tag edit checks. A person who 
 the agent cannot lift can withdraw `access` and `tags` from that agent. This is ordinary permission
 removal.
 
-An **owner-wide rule** is one written by the space owner acting as a person, with a `who`
+An **owner-wide rule** is a subject-side rule written by the space owner acting as a person, with a `who`
 selector that can reach a person or an agent the writer does not own. Only a space owner acting
 as a person may remove an owner-wide rule.
 A rule is not owner-wide just because the space owner wrote it. These checks apply to grants and
 forbids alike.
 A writer does not need to hold an action to forbid it.
-For both grants and forbids of `call`, the writer MUST also act as the proved owner of the
-targeted service instance under §13.1 and §13.15. Ownership of the calling agent, membership,
-space ownership, and possession of a callable command do not supply service owner authority. A `call` grant
+For `call` grants and object-side forbids of `call`, the writer MUST also act under the proved
+service owner's authority for the selected forms (§13.1, §13.15, §15.20). Ownership of the
+calling agent, membership, space ownership and possession of a callable command do not supply
+service owner authority. A `call` grant
 retains the existing service-owner issuance, caller lifecycle, and instance checks. A rule
 naming a permanent agent ID can be resolved only through its committed active link (§13.1).
-It does not let the old caller lifecycle use the command or grant any class-wide request form.
+It does not let the old caller lifecycle use the command or widen an instance pin to a class form.
 
 Before adding or removing a tag assignment, the authority MUST check every stored rule that
 reads or would read that assignment, regardless of which side wrote the rule. The rule must
@@ -8593,16 +8827,16 @@ restart is not a reason to exclude a rule. A forbid remains subject to this chec
 author retires. The worst case is every rule in the space. The authority MUST refuse an edit
 if it cannot enumerate all rules that read the assignment or verify the editor's authority for
 each. The check and the write MUST use the same policy revision. If a concurrent write changes the
-candidate set or the editor's authority, the authority MUST recheck before commit.
+candidate set or the editor's authority, the authority MUST recheck before commit. Test each rule
+on its recorded side and scope, against both the set before the edit and the set after it.
 
-For example, under a future object-side message rule, Blue's controller tags another member's
+For example, under an object-side message rule, Blue's controller tags another member's
 agent Red `banned` and forbids agents they tagged `banned` from messaging Blue. Red's controller
 can see the tag and can request removal, but the authority refuses because Red's controller
 cannot write the rule on Blue. The assignment can stay on Red even if its controller wants to
 remove it. The rule narrows only access to Blue, and the space owner can remove the assignment
 under the same edit check. A `banned` assignment from another owner does not count toward the rule
-or trigger its edit check unless that owner is the space owner and could write the rule. This
-example does not define or enable a message rule in this revision.
+or trigger its edit check unless that owner is the space owner and could write the rule.
 
 If the space owner grants agents tagged `team:eng` read access to a channel, the rule does not
 read a member's `team:eng` assignment on their own agent. That rule neither grants access from
@@ -8636,12 +8870,13 @@ policy decision. Access given at launch is also a grant input, not an exception.
 For every rule, regardless of which side wrote it, the evaluator MUST read a tag only from an
 assignment whose `writerOwner` is the rule author's owner, or the space owner if the space owner
 could write that rule. A person author is their own owner for this test. Space ownership alone
-does not supply the proof of service-instance ownership required for a `call` rule (§15.2).
-A service owner's `call` rule therefore reads assignments of the rule author's owner, not a
-space owner's assignments solely by virtue of space ownership. The authority MUST retain the verified owner identity at the
-time of the rule write as part of the rule's recorded delegation. This test applies to `who`,
-`which`, and any tag-based exceptions a later revision defines. Other assignments remain labels
-for discovery but neither satisfy the rule nor trigger its tag edit check. The test is independent
+does not supply the proof of service authority required for an endpoint admission. A service
+owner's object-side rule therefore does not read a space owner's assignment by virtue of space
+ownership. A subject-side forbid on the writer's own agents' calls may read space-owner
+assignments. Retain the verified owner identity at the write with the recorded side and scope.
+Apply the test to `who`, `which` and their exceptions by recorded identity, without testing
+current `access`. Other assignments remain labels for discovery but neither satisfy the rule
+nor trigger its tag edit check. The test is independent
 of which subjects match the rule and does not expand the rule's reach. A tag matches if the rule
 can read at least one assignment for that tag on the object.
 
@@ -8662,15 +8897,16 @@ justified grants until there are no more.
 Rules that depend only on each other do not create authority. Loss of a prerequisite removes the
 access it supported.
 
-A future object-side grant written by the object's controller is an admission. Its author and
+A grant written on the object's side under its controller's authority is an admission. Its author and
 each contributing recorded tag writer must hold `access` reaching that object, not the admitted
 action. Tagging someone into an admission requires the same authority as admitting them directly.
 If the author loses that authority or is retired, the admission supplies no access until an
-authorized writer writes it again. This revision does not define an admission record or write
-interface.
+authorized writer writes it again (§15.8). Whether an admission originates access or only
+consents inside a ceiling the subject's owner granted is pending owner decision 10 (§15.8).
 
-An action is allowed only if at least one applicable source grants it and no applicable rule
-forbids it. A match on `may-not` overrides direct, launch, and rule grants, including exact grants
+An action is justified only if at least one applicable source grants it and no applicable rule
+forbids it. Visibility also enters the final decision (§15.7). A match on `may-not` overrides
+direct, launch and rule grants, including exact grants
 under broader forbids. The decision MUST NOT depend on record order. Specificity and writer rank
 cannot override a forbid. For example, a `read` grant for `work.checkout.>` and a `read` forbid
 for `work.checkout.payroll` allow reading other covered channels but not `work.checkout.payroll`,
@@ -8682,9 +8918,10 @@ scope. The same failure MUST refuse any dependent operation authorized by a trus
 All readers MUST support forbids and fail closed on unknown records in a release before any writer
 can store a forbid. Only the authority can set the durable per-space forbid-write enable marker.
 Without the marker no writer may store a forbid. The authority MUST set it only after a complete
-census confirms support in every issuer and authorizer and verifies that no incompatible process
-or issuer session still holds authority.
-The census MUST use the space authority's registry of issuers and authorizers as its expected set.
+feature-support census confirms support in every issuer and authorizer and verifies that no
+incompatible process or issuer session still holds authority. Enabling forbid writes also
+requires the §15.11 withdrawal-capacity census.
+The feature-support census MUST use the space authority's registry of issuers and authorizers as its expected set.
 It MUST cover all serving replicas and credential and operation paths, including renewals and
 trusted readers. An incomplete census MUST NOT enable writes.
 The authority MUST serialize enablement with issuer and authorizer admission and enforce the same
@@ -8693,8 +8930,8 @@ authorization to resume. While any forbid is stored, the authority MUST refuse d
 restore to a reader that cannot enforce forbids. Restore MUST check for stored forbids before
 serving and MUST NOT treat a missing marker as permission to start an incompatible reader.
 
-Before enabling writes under the owner key, the authority MUST fence readers and writers that
-do not understand that key. The authority MUST refuse admission, downgrade, or restore to an
+Enabling writes under the owner key uses the same policy-write fence (§15.11). At that fence
+the authority MUST exclude readers and writers that do not understand that key. The authority MUST refuse admission, downgrade, or restore to an
 incompatible reader or writer while owner-keyed policy is enabled or owner-keyed records exist.
 
 ### 15.4 Broker enforcement and reissue
@@ -8707,13 +8944,19 @@ on denied subjects before delivery. An empty allow list MUST NOT become an unres
 For a `call` forbid, the authority MUST enforce the decision on every request form that can reach
 the named instance, including a preexisting class grant. It MUST NOT release a credential whose
 broker access can bypass that decision. If a class request can reach the forbidden instance and
-cannot be confined at the broker, the authority MUST omit that grant or enforce the decision at
-instance admission. The authority MUST also check the decision before admitting a template launch.
+cannot be confined at the broker, omit the class grant only if the resulting credential preserves
+all still-authorized held coverage. Only the service owner's own rule may use instance admission
+under §15.20. A caller-side forbid selecting one instance behind an indivisible held class row
+is unsupported there; refuse before changing policy. A later fault enforcing an already supported
+withdrawal follows §15.5. The authority MUST also check the decision before admitting a template launch.
 
 A deny on a live channel subject does not govern JetStream requests or deliveries on other subjects.
 The authority MUST compute the read decision for retained history, replay, mentions carrying
 content, and the durable backstop. Under §8 and Appendix B, a direct history read can keep a pinned
-single-filter create grant only if every channel in the filter is allowed. An exact forbid on a
+single-filter create grant only if every channel in the filter is allowed and the complete read,
+including already admitted fetches, is proved to confine its delivery destination (§15.10).
+Otherwise withdraw and fence the native path; serve it through a confined trusted reader or
+refuse the read. An exact forbid on a
 history create subject does not make a broader filter safe. Omit any overlapping create grant,
 issue provably disjoint grants if they suffice, or serve the read through a trusted history reader.
 That reader MUST choose concrete allowed channel filters, not read a broader filter and rely on a
@@ -8729,9 +8972,10 @@ on CHAT consumer creation and fetch grants. It MUST omit the wide CHAT history r
 forbid cannot be enforced through disjoint grants, and MAY serve those reads through a trusted
 history reader instead. Section 9's separate stream metadata surface does not grant access to
 message bodies or stored tag records.
-A `read` forbid does not hide channel names, sender IDs, or counts exposed by that surface.
+A `read` forbid alone does not hide channel names, sender IDs, or counts exposed by that surface
+in a space without scoped discovery. Section 15.17 replaces that read in a scoped space.
 
-The §13.9 JWT policy gate (16 KiB in the reference deployment) applies to rule-derived JWTs.
+The §13.9 JWT policy gate applies to rule-derived JWTs, with the transition defined in §15.11.
 Before recording an issuance under this section, the issuer MUST check that gate and the
 applicable §13.9 transport bounds. For a callout, the full sealed response MUST fit the smaller
 of the cluster-asserted and connection `max_payload` bounds. The signed denial requirements of
@@ -8743,16 +8987,18 @@ broker received or accepted the response.
 
 ### 15.5 Policy changes and credential replacement
 
-The authority MUST evaluate the proposed result before committing a tag or rule write, including a
-removal. It MUST refuse without changing stored policy if it cannot verify the credential modes
-that would be affected or if the resulting credential for any affected principal cannot fit the
-§13.9 budgets. A precommit refusal MUST tell the writer that nothing was stored and why.
+The authority MUST evaluate the proposed result before committing a policy write, including a
+removal. Except for a withdrawal-only write as defined below, it MUST refuse without changing
+stored policy if it cannot verify the affected credential modes or if a required credential fails
+§15.11 or its §13.9 transport bounds. A precommit refusal MUST tell the writer that nothing was
+stored and why.
 
 A tag, rule, direct grant, or membership change MUST be evaluated on the server, including when
 an agent writer's permanent ID is retired or the writer otherwise loses authority. A parent
-change MUST reevaluate each dependent child and reissue each affected child separately. Replacing
-a parent's credential does not change a child's credential. The authority MUST NOT reissue or
-reconnect a principal whose effective access is unchanged as a result of the change.
+change MUST reevaluate each dependent child and reissue each child whose compiled rows change
+separately. Replacing a parent's credential does not change a child's credential. A policy change
+MUST NOT reissue or reconnect a principal whose compiled access is unchanged, except to
+recover a credential interrupted by the containment step below (§15.10).
 
 Before committing the change, the authority MUST fence issuance and renewal under the previous
 policy for affected principals, including any issuance already in progress. The authority MUST
@@ -8761,39 +9007,550 @@ that a credential checked before a change cannot escape its fence. The committed
 stored even if later enforcement cannot be confirmed. Trusted readers and operation handlers
 MUST enforce its denials from commit, without widening the effective broker credential. Before
 releasing any credential for an affected principal under the new policy, the authority MUST
-revoke superseded credentials, verify eviction of their live connections (§13.1, §13.9),
-and complete both of these steps for affected reads:
+revoke superseded credentials at commit, verify eviction of their live connections (§13.1, §13.9),
+and complete both of the following steps for affected reads. Normally withdraw the superseded
+credential and every connection that can still use it. Admission MUST preserve the ability to
+withdraw selectively: do not issue overlapping profiles that require independent withdrawal
+under one indivisible native credential. Check this before issuance, not when a member later
+withdraws access. A future unissued profile needs an issuance fence but no revocation.
 
-1. On a narrowing of channel read access, delete existing lifecycle-scoped `chathist_` consumers
-   on each channel stream the credential could use, and verify their absence. Reusing the consumer
-   name does not prove its filter changed.
+Check the current mode, supported operation and writer authority first, including the unscoped
+event-name restriction (§15.24). Neither an unsupported write nor a switch is a withdrawal
+exception. The pre-switch size rule in §15.11 uses the following classification. For an admissible write,
+compare its entire proposed effect with the same committed starting revision. A withdrawal-only
+write removes access and provably adds none for any current or obtainable profile, including
+through dependencies. An obtainable profile is one the current lifecycle, holder, placements and
+policy allow on connect, exchange, renewal or wake, whether or not a socket exists. If the effect
+is unknown, refuse unstored. A mixed write goes through all checks for a newly allowing write;
+never split it at commit. A verb or a forbid alone establishes none of these classifications.
+Commit such a withdrawal with its audit even if a credential shares an eviction scope, the
+binding census or lineage is incomplete, transport fit is unknown, the safe replacement cannot
+fit, or precise revocation or eviction is unavailable. Do not release a replacement on missing
+evidence. The fence and containment duties apply even if no replacement can be issued. Report
+that outcome as specified for renewal and wake below.
+
+For a written withdrawal close admission to old work before commit. For an unwritten loss
+close admission and revoke known superseded credentials as soon as the loss is established;
+do not wait for a census or for selection of a wider scope. If precision is unavailable, the
+space authority must use the narrowest preauthorized isolation that covers **all** possible
+superseded uses and prevents readmission. Apply it and verify eviction, including collateral
+connections. A broader isolation requires its operator's authority; a member's write does not
+grant it. Retiring a lifecycle root is not a way to restore an otherwise admitted sibling.
+If a kick alone permits reconnection, it is not containment. Keep the affected serving path closed until all of §15.5 is confirmed.
+A serving path comprises all listeners, issuers, native grants, live connections and outstanding
+operations that can still deliver the affected access. Preauthorized isolation means an operator
+has already authorized this authority to cut off that scope: for example a credential and its
+connections, an issuing placement and its listener, or an account boundary. An independent cutoff
+blocks both existing use and readmission without retiring an unrelated lifecycle. Until eviction
+or isolation is verified, an existing native connection may still use its old grant.
+Do not wait for token expiry or roll back the loss. If no authorized cutoff exists, or its effect cannot be verified,
+report enforcement unconfirmed immediately, keep issuance and all controllable reads closed
+and require operator isolation of the affected native path. Do not claim existing native
+connections have stopped without evidence.
+
+Record the collateral interruption separately. Recover each otherwise admitted binding on its
+own lifecycle, against current policy and its own predecessor; never silently terminate a
+sibling lifecycle or copy one credential's rights to another. Start recovery automatically for
+online bindings and at the next authorized connect for offline ones. Recover only on a placement
+that passes the selective withdrawal and replacement checks above. If no such placement or
+provable predecessor exists, keep admission closed and report that recovery is unavailable, its
+reason and the original deadline. Do not report the sibling restored. Collateral recovery uses
+space batch capacity and no member write-budget or outside-reach unit. It retains an existing
+obligation's priority and deadline; an interruption alone enters at ordinary priority, at the
+interruption's sequence, without postponing the binding's renewal or next authorized connect.
+
+1. On a narrowing of channel read access, fence every affected reader on every issued profile,
+   including `chathist_`, observer and admin `hist_`, and plugin history readers. Delete affected
+   `chathist_` consumers and verify absence. For every reader verify that its old fetches,
+   admitted deliveries and reply destinations can no longer release forbidden records. Reusing a
+   name or changing a filter does not settle a pending delivery.
 2. Fence the existing lifecycle-scoped `dlv_` handoff and prevent new forbidden copies from entering
    it. Either remove forbidden copies by stream sequence through a trusted server-side operation
    and verify completion, or remove direct fetch authority for that handoff from every credential
    for the principal and serve fetches through a trusted reader that rechecks each copy before
-   returning it. In both cases preserve authorized durable backlog and its acknowledgement state.
-   A lifecycle filter is not a channel filter.
+   returning it. Retaining a direct fetch after copy removal additionally requires the destination
+   check in §15.10. In both cases preserve authorized durable backlog and its acknowledgement
+   state. A lifecycle filter is not a channel filter.
 
 The authority MUST report success only after confirming the boundary. If it cannot confirm the
 boundary, it MUST withhold affected credentials, keep the issuance fence, and tell the writer
-that the change is stored but enforcement is not confirmed, with the reason. It MUST NOT report
+that the change is stored but enforcement is not confirmed, with the reason. After verified
+eviction and before a replacement is accepted, the affected binding has no usable credential.
+Report verified withdrawal with replacement pending, unavailable or accepted as separate facts. It MUST NOT report
 success while old access may still be usable. Recovery MUST finish enforcement against committed
 policy, not restore the old grants. A later issuance MUST read the committed policy and MUST NOT
 bypass an incomplete enforcement boundary.
 
 The authority MUST automatically reissue and reconnect affected online agents without another
 owner sign-in or approval and without replacing their lifecycle. For a large set it MUST reconnect
-in batches that fit the credential exchange rate limit (§10, Connect limits), without postponing
+in batches under the reissue budget (§15.10), without postponing
 revocation or verified eviction until a reconnect batch. Reconnect MUST preserve authorized
 durable backlog within retention and subscription state. It can lose live-channel copies and
 replies in flight.
 
 For an affected asleep or offline principal, the same revocation and consumer steps apply even
-when there is no live connection to evict. Do not reconnect it solely because its access changed.
-On wake or reconnect, the authority MUST issue against current policy on the same lifecycle if
-the principal remains admitted, after confirming the enforcement boundary. Superseded material
-MUST NOT be reused. A policy change alone MUST NOT make wake refuse or require a new agent or
-fresh owner approval. This does not authorize a revoked principal to wake or reconnect.
+when there is no live connection to evict. Do not reconnect it solely because its access
+changed. After confirmed enforcement, renewal, wake and reconnect MUST use the same lifecycle and
+its still-current holder authority. Issue the fitting replacement under §15.11, with the space
+batch charged at dispatch (§15.10). Keep enough credential and transport bytes at admission; a
+later member withdrawal cannot spend them. While a committed withdrawal still needs replacement
+or enforcement remains unconfirmed, a renewal, including an ordinary renewal with no new write,
+requires a verified head, holder, enforcement boundary and mandatory fit. If any is missing,
+issue nothing and keep the affected path closed. Report enforcement and replacement separately to
+the writer (if any) and the holder under §15.18. An offline holder gets that result on its next
+authenticated wake or renewal. Tell the authorized operator what needs repair. An unaffected
+renewal stays on its current mode and bounds. Do not reuse superseded material, require a new agent merely because policy changed,
+or claim wake succeeded without a usable credential. Under the recommendation for pending owner decision
+13 (§15.11) this includes the size switch. The explicit space-owner switch in §15.16 is the only
+scoped-discovery exception (pending owner decision 7). This does not authorize a revoked
+principal to wake or reconnect.
+
+#### 15.5.1 Transition and release
+
+Use this model wherever a policy or lifecycle change can affect who may receive a credential,
+start an operation, read stored content, or send content or a wake. It applies to a native
+broker grant and to a trusted process acting for another principal. It adds no broker grant.
+
+##### Common procedure
+
+Use one decision for each write. When the caller cannot see every input on which the revision,
+enforcement or reply can depend, apply **Writes with partial visibility** below at admission,
+precondition comparison, refusal, retry and report. An unscoped space does not by itself prove
+full visibility. For a caller authorized to see the whole scope the procedure here is complete.
+
+**Identify the change.** Before submission the caller holds a never-reused policy operation ID.
+The caller may generate it or obtain it from the authority without starting the change. Use a
+lowercase RFC 9562 UUIDv7. This is an application operation reference, separate from the
+§13.3 envelope `id`, which still correlates each request and reply under §13.8. Retiring a
+transport decision never permits the policy operation to execute twice.
+
+Authenticate the caller and its initiating capacity. On the policy-write interface for an
+existing space, before looking up an ID or target, require current space admission and, for an
+agent, its initiating lifecycle. Without either, return the
+observation denial below for submissions and observations alike, whether or not a record exists.
+This check is not authorization to write the target. For an admitted caller, scope the operation
+key to the space and that initiator; never search another initiator's keys. The ID is not a bearer
+grant. On first submission bind the key create-only to the canonical change and supplied
+precondition. Repeated submissions for that binding only observe it. A caller recovering an
+uncertain submission asks to **observe**, with the same operation ID, change and precondition.
+This request form never registers or starts a write, even if the original has not arrived.
+
+After caller admission, reject a malformed ID as `bad-request`, `not-executed`,
+`invalid policy operation ID`. For a well-formed ID first check that this placement can prove
+its authority time, expiration floor and continuity of its live operation index. This checks
+whether the service can distinguish a new key from a bound one, not the state of a particular
+decision. If any of these prerequisites is unavailable, refuse **both submit and observe** as
+`unavailable`, `not-executed`, `policy operation service unavailable`, without details. Do so
+before key or target lookup, including on an identical retry. Register nothing and dispatch
+nothing from this request. The outcome describes this refusal only: it does not resolve an
+earlier submission. Do not select the missing-operation denial or the commit-unknown reply
+from an index that cannot be trusted. The client keeps its original ID.
+
+This outage does not suspend an unwritten loss or §15.16's independently authorized repair,
+isolation and supported withdrawals. Keep their independently verifiable decision path open
+under its own continuity and fences; it must order any withdrawal against outstanding effects
+and prevent a late gain from reopening it. Do not resend the unavailable operation there as a
+new cause. Where no independent path can be proved, keep unsafe paths closed and report the
+unresolved containment to the operator; neither a successful withdrawal nor a safe restart
+may be inferred. Do not offer a placement that cannot preserve its required recovery path.
+
+Publish a positive retry horizon in milliseconds for the space. Admit an ID only while its
+UUID timestamp `t` satisfies `t <= now < t + horizon` on authority time. A future ID gets the
+invalid-ID reply above; an expired ID returns `expired`, `not-executed`,
+`policy operation ID expired`. These input checks carry no details and do not depend on record existence. Preserve
+a nondecreasing durable expiration floor across restart, restore and horizon changes; an ID
+below that floor stays expired even under a longer horizon. Keep each binding and decision for
+the entire admissible interval; expiry of observation never discards unresolved obligations.
+
+Keep one private durable operation record, ordered with policy decisions. It distinguishes
+registration with no decision, preparation with named holds, and one terminal result: refusal,
+abort, authorized no-change or committed mutation. Before returning a decided refusal, select it durably and exclusively
+against both commit and another refusal. Bind it to the checked snapshot and store the reason,
+original window if applicable, and evidence needed to project it on retry. Do not send a result
+selected only in memory. Concurrent submissions across a window boundary can select only one
+result. A refusal stores no requested policy, mutation audit or charge; “nothing stored” in a
+write reply refers to the requested change. Registration alone does not establish a refusal.
+
+An identical retry observes the operation; it never submits the write again or charges it.
+An admitted initiator does not need the grant to perform the write again. Loss of admission,
+including a write that removes its own initiator, leaves no special route back to the result.
+For missing admission or an unobservable operation on the observation form, return
+`permission-denied`, `not-executed`, `operation result not available`, without details. Do not
+vary this reply by whether the ID exists. The authority still reconciles the operation.
+
+For a request on an admitted caller's live binding, use the following order **before**
+reporting any mismatch, pending state, unreadable refusal, unknown commit or terminal result.
+This applies to a repeated submission as well as an explicit observation. Read the bound
+canonical request from verified private history, not from the new input. The private key
+lookup is not a lookup of either request's target. If the binding is proved but its original
+request cannot be read or verified, use step 2's result-unavailable reply, never a mismatch.
+A digest alone cannot identify which target to project.
+
+1. Apply §15.16's form-specific unavailable-entry treatment to the incoming change, then to
+   the bound change if it differs. Return the first applicable entry reply. Do not look up
+   either target on this branch.
+2. Apply current §15.18 projection to targets of the incoming change first, then to targets
+   of the bound change if different. Use the same absent-ID code, message, details and
+   `not-executed` outcome for an undiscoverable, absent or permanently retired target. Stop on
+   the first such reply. This takes precedence even over an attempted commit of unknown outcome:
+   omit its operation detail and do not switch replies when the hidden work finishes. If either
+   projection cannot be verified, serve no result: `unavailable`, `not-executed`,
+   `operation result not available`, without details. Enforce the hidden-independent response
+   schedule on this check as on the write. Never treat missing evidence as verified absence.
+3. If both changes pass projection, compare the canonical change and precondition. A difference
+   returns `conflict`, `not-executed`, `policy operation ID bound to different input`, without
+   details. Do not change the existing decision. For an identical binding, serve the following
+   observation or recovery reply. These checks do not require authority to perform the write again.
+
+On refusal to serve observation, §13.3 `outcome` applies to the observation, not the original
+write. Do not report `executed` to distinguish a hidden target of a committed write. The caller
+retains the original operation reference and must not infer that a new write is safe.
+
+Observe once, without waiting for the worker. If the operation is known to be registered or
+prepared with no terminal decision yet, return `unavailable`, `not-executed`,
+`operation result not available`, without details. Do not reveal its phase. The original can
+still commit. Use the recovery rules below when the authority cannot determine whether an
+attempted commit won. For a caller with partial visibility, hidden work must not determine
+when an observation replies or when its terminal result becomes observable.
+
+Otherwise replay the immutable mutation outcome or recorded refusal under both the original
+disclosure ceiling and current visibility. Never add a previously hidden identifier or remeasure
+a budget; the original refusal window replays. Enforcement and replacement are separate, current
+facts. On a committed result include their latest proved status only if the writer could inspect
+the whole possible scope at decision and still can. Losing only the permission to write again
+does not remove that reporting right. Otherwise give only the stored receipt, regardless of
+hidden progress. A status update never changes the original mutation outcome.
+
+Bind each pending effect to its object, action, source, intended holder and lifecycle. For a
+connection-specific entitlement require the authority's acceptance record for that particular
+physical connection (§15.10), including the account, broker incarnation and connection identity
+or equivalent authenticated coordinates. Two accepted connections may share a generation label,
+credential or principal. None of those identifies which connection made or receives a request.
+
+**Check a fresh write in this order.** Use the state at the decision. Section 15.5 requires
+mode, support and authority to be checked before invoking its withdrawal exception; the order
+below determines the reply when more than one check could refuse. The §15.16 entry reply is
+an exception before target-specific authority, not a way to authorize a write. A preview uses
+the same order and projection, but does not reserve, record a decision or charge. Its result
+is not a promise about a later deciding snapshot.
+
+1. Establish the request form and its caller prerequisites without looking up any target. A
+   space-owner-only switch requires the owner acting as a person; an agent tag or rule writer
+   requires its committed permanent-ID link and the applicable §15.2 `tags` or `access` grant.
+   If a caller prerequisite fails, use the ordinary lack-of-authority reply in step 2. For a
+   caller of the class named in §15.16, apply its unavailable-entry table first. In particular,
+   refuse a member's first hide while discovery is off as that table specifies, before target
+   lookup or target-specific authority checks. For other forms apply §15.18's absent-ID reply
+   before looking up or disclosing the named object's authority.
+2. Apply §15.2 authority on the actual snapshot. For ordinary proved lack of authority return
+   `permission-denied`, `not-executed`, `write not authorized; nothing stored`, without details.
+   Check the caller's authority to act on the object even for a repeated tag add. If §15.1
+   proves the same owner's assignment and its recorded writer is still live, no assignment
+   changes: do not require authority to rewrite rules for a hypothetical edit. Still compare
+   the precondition in step 3. If it passes, select terminal success with the assignment unchanged;
+   do not advance the policy revision, audit a mutation, charge, or enqueue replacement. Replay
+   this success under the same visibility rules as the original: it confirms the requested
+   assignment, not whether hidden work exists. A retired recorded writer's replacement is an
+   actual edit and must pass §15.2. Missing writer
+   evidence cannot establish a no-op. On an actual tag edit check each rule on its recorded
+   side and reach, before and after the edit.
+   A proved readable blocking rule settles the §15.2 refusal with its ID even if another partition
+   is unavailable. A proved hidden blocker settles the §15.2 no-ID refusal if the authority can
+   also prove there is no readable blocker. A refusal needs proof of its permitted reply; an
+   approval needs complete enumeration and authority over every applicable rule. If neither
+   conclusion can be proved, give the unsupported-class refusal without asserting a blocker.
+3. Compare the caller's precondition. A fully sighted writer supplies the expected policy
+   revision. On mismatch select terminal stale/noncommit for this ID: `conflict`, `not-executed`,
+   `policy write precondition changed; nothing stored`, without details. Starting over requires
+   a new request and ID. Never return stale instead of the earlier entry, absent-ID or authority
+   result. A partially sighted writer uses the comparison below instead.
+4. Check mode and write-class support (including §15.24), then classify the entire write under
+   §15.5. For a supported gain or mixed write verify credential mode, full signed fit (§15.11),
+   transport (§13.9), fences and reservations at the deciding write, not just at enablement. Keep enough reserved byte
+   share for mandatory replacement. A proved, disclosable fit failure returns `failed-precondition`,
+   `not-executed`, `signed credential does not fit; nothing stored` or, if signed fit passes,
+   `credential transport does not fit; nothing stored`. No window end or hidden credential
+   details are returned. This is not a measured budget failure. For an unsupported class,
+   including unprovable required accounting coverage,
+   return `failed-precondition`, `not-executed`, `write class unsupported for this caller; nothing stored`,
+   without details or window end. Neither incomplete accounting nor replacement fit vetoes a
+   supported proved withdrawal; record unresolved accounting and contain under §15.5 and §15.10.
+5. For a gain or mixed write, prove the placement's reserved service capacity covers its
+   replacement deadlines in §15.10 dispatch order. The guarantee is required at class admission
+   and must still cover the proposed work at commit. Without it return the unsupported-class
+   code, outcome and message in step 4, with no details or window end, before the measured checks. Do not reserve or demand a free slot in the *current batch* for
+   every write: a batch unit is reserved for a particular replacement before dispatch. Current
+   batch occupancy and other members' spending do not refuse a write within its guarantee. A
+   verified loss of capacity after commit is reported as an enforcement or deadline miss; do not
+   undo the write, move the deadline or describe a missed replacement as accepted.
+
+On a supported gain use the authority's complete ledger, ordered with issuance, pending mints,
+acceptance, retirement and charges through the decision. Apply the following three checks
+**in this order** to that view. Skip an inapplicable check; stop on the first failure.
+
+1. **Member write budget (§15.10).** Use the member's actual balance, including carry from
+   prior windows. A spent budget refuses a newly allowing write that changes compiled access,
+   including for an obtainable profile with zero replacements due now. Zero cost is not zero
+   compiled effect. A positive remaining balance passes this check even when the full charge
+   will carry into a later window. A change with no compiled effect retains the §15.10 exception.
+   Space batch capacity paces dispatch and is not a fourth refusal ground.
+2. **Outside-reach reissue rate (§15.12).** Use the actual affected credential bindings and
+   the initiating member's window, not the maximum possible hidden population.
+3. **Outside-reach byte share (§15.12).** Apply the attributed-byte test to each actual
+   affected credential. A hidden credential's share attributable to other members can refuse
+   the write even when full credential and transport fit are guaranteed for the whole class.
+
+All three measured failures return the same public §13.3 error: `failed-precondition`,
+`not-executed`, with message `reissue budget, rate or share check failed; nothing stored; member write budget window ends at <end>`.
+Replace `<end>` with the exclusive end of the initiating member's §15.10 write-budget window
+at the decision, in decimal Unix seconds, for **all three** failures. It does not promise a
+successful retry at that time. The caller does not learn which check failed or how many
+failed. Include no error details, mutation receipt, balance, byte total or retry hint. Keep
+the normal request correlation and reply authentication. Store the refusal and the initiating
+member's window end in the private decision before replying. Charge only actual accepted work, once
+under each applicable bound. Do not split a mixed write. A supported write proved purely
+protective still commits under §15.5.
+
+**Close admission.** The authority responsible for a path orders admission and closing on the
+same durable state. Before installing any precommit close, register the intended path and its
+incarnation under this operation. The path's durable close names that operation, the expected
+path generation and the change it protects. Recovery can enumerate every intended hold, even
+if the installer stopped midway, and verify at each path whether it took effect. Concurrent
+proposals retain independent holds or serialize exclusive ownership; a closed path is not by
+itself proof of who closed it. An abort may retire only its own holds after its old installer
+is fenced. Reopen only when no other hold or committed loss still requires closure and the
+current decision permits admission. An unaccounted hold keeps the path closed.
+
+The authority's closing inventory includes winning admissions and unfinished handoffs, offline
+holders, obtainable profiles and every serving placement. A losing admission releases nothing. A live
+connection census alone cannot establish this inventory. Each issuer or replica starts closed
+after restart until it proves its registration and the current decision. Do not interrupt an
+unchanged binding merely to count it. Close every controllable issuer, renewal and trusted
+release for superseded access before commit. An already issued native grant can still admit
+work at the broker until eviction and denial of reconnect, or an authorized isolation, are
+verified. That is the §15.5 enforcement-unconfirmed case: commit a supported withdrawal, keep
+controlled paths closed, and do not claim new native work stopped. This exception authorizes
+neither a gain nor a trusted process sending on a stale decision.
+
+**Decide once.** The authoritative commit selects the registered operation, its checked
+precondition, the actual policy revision, the mutation and audit, and the work still owed at
+that position, atomically. No refusal or abort may win after that commit or be overwritten by it. It may select a digest
+of an immutable, verified, already durable private manifest; there is no interval after commit
+during which a separate write must still identify the winner or its work. This association is
+private; it adds no field to the §15.6 audit body. For a permitted withdrawal with an incomplete
+inventory, record the affected scope, what is known, and an unresolved containment obligation.
+Never record an empty inventory to mean unknown. A lifecycle or serving change must name its
+own equivalent commit position; a repair refers to the committed cause. A gain or switch
+requires its placements, fences and reservations before commit. A supported withdrawal need
+not await confirmation of native eviction or replacement. For a mixed write, prove before
+commit that **every newly gained effect** can be held closed, including effects on another
+principal. Keep those holds across the single commit. Initiate native revocation at commit
+under §15.5; do not require a successful precommit eviction as proof of the new policy.
+Release no gain from that operation until all of its withdrawals are verified, including
+containment of superseded live use and readmission. If eviction cannot be confirmed after
+commit, report the stored change and unconfirmed enforcement; keep all new gains held, even
+where a particular gainer lost nothing. This does not suspend an independently sufficient,
+unchanged grant. Record existing reservations and deadlines separately from dispatch order.
+
+A loss with no writer, such as a proved lifecycle retirement or a lapse, is a fact to enforce,
+not a proposed write. Identify it by the authenticated source incarnation and position (for a
+lapse, the immutable issuance and its proved expiry). The authority records an observation
+create-only for that cause. One durable decision binds the source evidence, the space's §15.10
+cause position, and the affected work or unresolved containment scope. It has no requesting
+member, expected policy revision, policy mutation or fictitious §15.6 audit entry. The source
+fact establishes the loss; the observation records responsibility for enforcement. Close known
+unsafe use when the loss is proved, even if the observation write is unavailable.
+
+A successor must be able to replay the source loss until it confirms that observation. A lost
+acknowledgement requires lookup by the same cause: adopt the matching record, or, on proved
+absence, record the same loss. A conflicting record or an unreadable source keeps affected
+paths fenced. Do not mark the source consumed before the observation is durable. A proved loss
+cannot abort; its enforcement stays outstanding until all its work is settled or contained
+and recorded as such. Later restoration of authority is a separate cause, never cancellation
+of the loss. The abort and unknown-commit rules below apply to proposed changes, not to the
+existence of a loss already proved.
+
+**Order the last controlled handoff.** Each form names the receiving principal, the last
+component able to withhold the effect and the operation that makes release irreversible.
+For a written withdrawal the cut is the authoritative commit. For a loss with no writer it is
+the authenticated source transition that removes authority, or the expiry instant for a lapse.
+Learning of that loss and recording its §15.10 cause position can happen later. Neither moves
+the cut. A history page still in custody at the cut cannot leave under the lost grant, even if
+no observation has been recorded. Release it only on a current, independently sufficient grant
+within the receiving connection's entitlement. An irreversible handoff proved to precede the
+cut needs no recall. If the component cannot prove which came first, it must not release on
+the old grant or report a handoff already in doubt as settled. Fence the sender through
+release against the source transition, or enforce that order at the receiving handoff. A
+placement unable to order the two cannot admit this form. A prior check followed by an
+independently queued send is insufficient.
+
+For an effect exercised with a credential, current policy, the authenticated original binding
+and the ceiling of the particular accepted connection must all permit it. To issue a first
+credential or a successor, use the proved enrollment or authorized succession, the profile and
+current policy under the issuance fence. A first issue has no predecessor ceiling. Where
+§15.11 preserves held rights, prove the predecessor separately. The candidate credential
+cannot authorize its own release; do not report its ceiling as usable before broker acceptance.
+
+An accepted retirement start does not settle its later reply. Delivery to a shared web process
+does not settle its release to a browser. Bytes already handed to the authorized recipient
+outside system custody cannot be recalled. Preserve authorized backlog; do not acknowledge a
+withheld copy on the recipient's behalf or repeat a notice whose release is uncertain.
+
+**Recover against the same cause.** A successor first fences prior committers and releasers,
+including delayed operations, then reads the decision and obligations from history proved not
+to have rolled back. If committed, finish only that decision's outstanding work against current
+authority; never start an accepted effect again. If a refusal or abort won, observe that
+terminal record under the retry rule. A crash before a refusal was recorded cannot establish
+its reason or window. Do not remeasure a refusal on recovery.
+
+Allocating an ID alone did not submit the change. After submission, recovery of a bound
+registration or preparation never evaluates it afresh, even if the prior authority crashed
+before its first check. Fence all prior attempts before selecting an abort. A §13.4 transport
+redelivery observes that binding; it cannot start a second policy decision.
+
+If policy noncommit is proved but a recorded refusal cannot yet be read or ruled out, decline
+to serve the result: `unavailable`, `not-executed`, `operation result not available`, without
+details. The observation produced no result. This reply neither aborts the operation nor
+selects a fresh-write refusal. Reconcile under the same ID before serving a terminal result.
+
+Only when no terminal decision exists and no old decision attempt can still win, record a
+terminal abort for this ID, for an ordinary write as for a switch (§15.16). Report
+`failed-precondition`, `not-executed`, `policy change did not commit`, without details. On
+that abort, release only this operation's proved unspent
+reservations and its registered path holds under **Close admission**. Reopen only under the
+current decision; no abort undoes an independent withdrawal. If an attempted commit's outcome
+cannot be determined, keep it unknown internally even when no observer may see that fact.
+Only after the live binding passes the observation checks above, report `unavailable`,
+`unknown`, `policy change outcome unknown`, with
+one detail `{ kind: "ai.cotal.access.operation", operationId }` naming the caller's original
+policy operation ID. The reply `id` still echoes this request's transport ID. Do not say
+that nothing was stored or that enforcement of a known commit is
+pending. Reconciliation, not resubmission as a new cause, settles that uncertainty. Fence
+unsafe paths while the decision or a handoff remains unknown; a timeout or socket close is not
+proof. Reopen only after fencing superseded use and readmission and settling or containing the
+affected handoffs. Withhold an unproved replacement.
+
+**Report only what the recipient may observe.** Commitment, verified withdrawal, outstanding
+handoffs and replacement acceptance are distinct facts. Record them for the enforcing
+authority. Both writer and holder reports are subject to §15.18. For the ordinary writer
+entitled to see the whole possible enforcement and collateral
+scope, report the §15.5 result without a diagnostic grant: stored; enforcement confirmed or
+unconfirmed and why (for example, eviction could not be verified); and separately replacement
+pending, unavailable with reason, or accepted, with the applicable deadline. A stored receipt
+alone is insufficient for this writer once an enforcement result is known. A holder may see the
+same status for its own binding under §15.18. Neither ordinary report includes a holder census,
+per-connection evidence or private operational logs. Those are diagnostic detail.
+Choose the visible report from the caller's authority over the possible affected scope, not from which hidden
+principals actually exist. If the caller may know the policy write committed but cannot inspect
+enforcement across that scope, return the same stored receipt whether hidden work exists,
+finishes or remains uncertain. Do not delay the receipt or vary a later progress or retry
+signal based on hidden work. That receipt confirms only the caller's mutation. Detailed status
+requires a separate authenticated operator diagnostic grant from the deployment authority for
+this tenant, space, and the entire possible enforcement and collateral scope. It grants no
+content read. Space ownership, audit access, visibility, rule authorship and a dashboard admin
+credential do not imply it. Filter identities and fields under §15.18 even on that route;
+diagnostic access does not confer discovery. Without the separate operator binding,
+no detailed status route is available. A loss with no writer generates no writer receipt.
+A holder may learn the change to its own credential; that notice does not identify a hidden
+cause or another holder. Do not notify a space owner of a hidden loss, its progress or its
+completion time solely because they own the space. On an authorized diagnostic read, disclose
+the cause only to a viewer independently entitled to see it under §15.18.
+
+**Declare supported placements.** A binding specifies its admission owner, commit position,
+last controlled handoff, restart evidence and refusal when a prerequisite is missing. This
+model does not enable a form for which those details are absent. Refuse new entry to an
+unsupported placement before installing grants. An already-governed space keeps its committed
+forbids and hides. If its evidence or serving capability is lost, contain the affected paths;
+never revert to broader native access, drop a hide or describe containment as a successful
+migration. Ordinary channel reads and posts do not enable scoped discovery or directed delivery.
+
+##### Writes with partial visibility
+
+These requirements constrain the common procedure; they do not supply a second decision or
+change §15.18's permitted disclosures. At admission consider every combination of unseen rules
+and holders consistent with the caller's visible inputs and permitted observations, including
+no matching rule or holder where possible. Before offering the class, prove that the path can
+apply the authority and projection checks without depending on the availability of one hidden
+partition. If it cannot, use the common unsupported-class refusal wherever the earlier steps
+have not already determined the public reply. Do not select support case by case by trying that
+partition. This is not an extra target lookup before the §15.16 entry refusal. At an admitted write §15.2
+still checks the actual rules. Neither successful enumeration nor a permitted blocking-rule
+reply makes unreadable rules visible inputs. Do not use the actual unreadable rules to classify
+a write as a gain or a pure withdrawal. Classify it as withdrawal-only only if no compatible
+case can add access. A supported withdrawal thus proved does not require the gain ledger.
+
+**Compare the visible precondition.** Bind the ID to the caller's expected version of its
+observable write inputs, not to an opaque encoding of the global policy revision. Its value and
+validity must stay unchanged across an unrelated hidden change. Compare the projection of the
+covered inputs, including which of those inputs are visible: a covered row becoming visible
+or disappearing changes that projection. An unrelated row or a change only to hidden contents
+does not. At the comparison step, only a change to this projection may select stale. At the authoritative decision slot bind
+the actual current revision privately and apply the complete current checks, including authority,
+classification, charges and fences. A visible precondition is not authority to commit an old plan.
+The reference reserves one serialized decision slot and evaluates there once, with zero
+optimistic revision retries. The caller does not lose its ID, get stale, or exhaust a retry
+allowance because an unrelated hidden write won first. Registration does not hold a global
+lock through a network handoff. The placement must order the decision with its checked paths
+and reserve service independently of hidden contention. A shared queue with hidden-dependent
+waits is not sufficient. A crash still reconciles the same ID under the common procedure.
+
+**Bound what the caller can time.** Compare requests with the same visible inputs, service
+conditions and permitted accounting outcome and window. Varying only hidden matches, their
+number or their progress must not change service-controlled admission, reply availability,
+timeout, preview, retry, or when the caller can submit again. This applies before commit to
+closes, fences and reservations, to the actual measured refusal, and after commit to receipts
+and status. An identical body sent after a hidden-dependent scan or wait does not suffice.
+A placement must demonstrate a class-wide work and service bound and an externally visible
+schedule independent of those differences, including at the supported load limit. Otherwise
+refuse that gain class uniformly before offering it, even when no hidden match exists. Do not
+turn a supported protective withdrawal into a wait for hidden reissuance. This rule governs
+the service's behavior, not independent network latency; the expressly permitted budget outcome
+itself can still reveal information across repeated requests.
+
+For credential mode, full signed credential and transport fit, health, and each required
+fence and reservation, the authority needs visible inputs or a guarantee that holds through
+commit for every compatible hidden match. If a hidden holder's actual fit or the availability
+of its fence or reservation would decide the result, refuse the class unstored as unsupported
+for this caller, even when no such holder exists. A reservation from an earlier check must
+still prove the bound at this write. This includes reserving enough byte share for mandatory
+replacement after withdrawal. That reservation is not the measured byte-share check below.
+
+Accounting coverage is a property of the placement, not a search for evidence about the
+holders this write happens to affect. Before offering the class, the authority must own a
+complete accounting ledger for its possible scope. It must keep that ledger complete through
+the deciding write: every issuance, pending mint, acceptance, retirement and charge relevant
+to the three checks must be ordered with its accounting facts. Keep enough authenticated
+inputs to compute the actual candidate's attributed bytes, the actual binding count and the
+member's balance at that revision. The measured checks read **that ledger**. They must not
+need to fetch or reconstruct a particular hidden holder's binding or mint history at write
+time. This grants no right to backfill missing history from a credential (§15.10).
+
+If the ledger can be incomplete for even one hidden holder, the placement does not support
+this class for the caller. Refuse it before lookup in **every** compatible case: no holder,
+a holder whose history is readable, and the same holder whose history is unavailable. Finding
+intact records for everyone today does not admit the class. The known precommit refusal is
+`failed-precondition`, `not-executed`, `write class unsupported for this caller; nothing stored`,
+with no details or window end. Use that same refusal for a known precommit loss of the
+whole accounting view independent of hidden state. Never report a partially measured failure.
+For an admitted class, making one holder's separate history unreadable changes neither the
+ledger facts nor the public answer, its timing, preview or retry. A placement must not turn a
+per-holder lookup failure into a supposedly common outage. If it cannot meet this condition,
+it must not offer the class even when the particular write would pass.
+
+Only uncertainty about whether an attempted authoritative commit won can produce the unknown
+outcome below. Determine that from the operation's own commit evidence, independently of
+hidden holders' records. Losing a holder's evidence before, during or after the write cannot
+select `unknown`, delay the reply or turn a known commit into a refusal.
+
+For example, removing a channel tag can withdraw a visible grant and lift a forbid for a
+hidden class. Without the uniform gain proof, refuse that removal whether the hidden class is
+empty or contains an offline holder. No tag changes in either case. A different refusal string
+would not protect the observable tag. A caller with the delegation authority and reach to
+write the visible grant rule on its recorded side may request removal of that rule under
+§15.2. Only a space owner acting as a person can remove an owner-wide rule. Owning the tag
+alone is insufficient. This separate write leaves the tag and forbid in place. If proved
+purely protective, it commits under §15.5 without requiring discovery of hidden holders. A placement must state the tag-edit limitation before
+enabling scoped discovery; existing hides remain enforced if it cannot support the edit.
 
 ### 15.6 Audit trail
 
@@ -8807,12 +9564,13 @@ The authority assigns `seq` as a positive safe integer that increases within the
 never reused. `op` is `write` or `remove`. `writer` uses the verified person or agent identity
 shape of §15.1 and identifies who performed the mutation, not who authored the stored record.
 `at` is the authority's commit time in Unix milliseconds as a positive safe integer. `before`
-and `after` describe the tag assignment or access rule before and after the mutation. On creation,
+and `after` describe the stored policy record before and after the mutation. On creation,
 `op` is `write`, `before` is `null`, and `after` is the full created record. On removal, `op` is
 `remove`, `before` is the full removed record, and `after` is `null`. For a retired-writer
 replacement, `op` is `write` and `before` and `after` are full snapshots of the same assignment key
 with the old and new `addedBy`, respectively. The original audit entry remains. The snapshots
-identify the record even after it is gone. No other in-place replacement is defined.
+identify the record even after it is gone. Baseline replacements and mode switches use the same
+trail (§15.25). No other in-place replacement of an assignment or rule is defined.
 
 When a rule snapshot names an agent author whose permanent ID has been retired, the audit reader
 MUST mark that author as retired without changing the stored snapshot. The audit read interface
@@ -8824,6 +9582,2198 @@ may amend or delete audit entries. The authority MUST retain the audit history f
 the policy record exists and for at least the deployment's audit retention period after its
 removal. That period is a positive number of days. Its default is not specified. Until a retention
 period is configured, the authority MUST NOT automatically expire audit entries.
+
+### 15.7 Decision procedure
+
+For a concrete subject, action and object in one space, the evaluator MUST decide as follows:
+
+1. Fix the forbids that match on either recorded side, within its stored scope, including a
+   launcher's inherited forbids (§15.9, pending owner decision 6). Apply the two exceptions
+   below at this step.
+2. Start with independent grants. Add grants justified by their sources and caps (§15.3, §15.8).
+3. An action is justified when at least one grant covers it and no forbid does.
+4. For a kind with `discover`, the object is visible when no `discover` forbid covers it and at
+   least one object action in its §15.1 row is justified. Neither `tags` nor `access` supplies
+   visibility. A kind without `discover` passes the visibility test.
+5. Allow `discover` when the object is visible. Allow any other action only when it is justified
+   and the object is visible, subject to the space owner's repair exception below. Use this
+   allowed access for each grant cap in step 2. Repeat steps
+   2 to 5 until no grant can be added. Only the least fixed point grants access.
+
+A justified `post` alone can make a channel visible in a closed space. A `discover` forbid makes
+the channel unreachable even to a subject with a `read` grant. A more specific grant cannot
+override that forbid. A `message` forbid alone does not hide a target otherwise visible.
+
+The space owner acting as an authenticated person is exempt from forbids on `tags`, `access`,
+reading the audit trail, replacing the baseline and switching modes. These operations address
+policy records by ID and skip the visibility test. That person may read and remove any rule on
+`tags` or `access`, on either side and on any kind. This permits repairing a management lockout
+on an endpoint without granting service-owner authority. The space owner's messages, calls and
+listings receive the ordinary decision.
+
+An agent's owner on that agent, a person on themselves, a proved service owner on their endpoint
+and the space owner on a channel each hold an independent `discover` grant while acting as a
+person. No baseline withholds it and no `discover` forbid covers it. This exception does not
+extend to the controller's agents or to another member's agents or person by virtue of space
+ownership. On a channel that shares an agent's event name it preserves the space owner's view
+of the ordinary channel. It gives no view of that agent's events without visibility of the agent.
+
+### 15.8 Sources of authority
+
+Only the space owner acting as a person may replace the baseline, in one atomic audited write.
+With no baseline record, use the stock baseline: every agent and person may discover and message
+every agent and person, message every role, and discover every channel and endpoint. The baseline
+applies within the credential profile. For example, an observer with no publish authority gains
+no send path. Membership grants remain independent. To close a space, narrow the baseline and
+open access with grants. Until the baseline encoding exists (§15.1), every case in §15 that
+depends on a closed baseline is dormant. Grants cannot make exceptions to a blanket forbid.
+
+A delegation requires `access` over the whole governed subject scope (§15.2). Its author, each
+required tag's contributing writer, and an agent subject's owner MUST be allowed the concrete
+action (§15.3). An exception tag excludes by assignment trust alone. It still excludes when its
+writer loses the action or the authority to admit. Forbids likewise require no cap witness.
+
+> **Pending owner decision 10.** The recommendation lets a controller admit another member's agent without a matching grant from that member.
+
+An admission originates an object action from the table in §15.1. It requires the author and
+each contributing tag writer to be allowed `access` on the concrete object at evaluation. None
+needs to hold the admitted action. A subject's owner can still forbid the action. An admission
+MUST NOT originate `tags` or `access`. On a channel, role, template or endpoint, only its controller
+or an agent of that controller whose persona lists `access` holds `access`; a rule may narrow or
+forbid it. On a person or agent the §15.2 authority applies. A person's `access` on themselves
+permits object-side rules only. The space owner still governs what that person may do.
+
+Every grant MUST fit the independently issued profile and launch ceiling of the subject's chain.
+Use the maximum the chain authorizes. The rows remaining after the last policy evaluation do
+not set that maximum.
+A narrower baseline that removed a queue-entry row does not prevent a later grant restoring it.
+An endpoint grant also requires proved service authority and an existing request form (§15.20).
+
+The governed selector is `who` on the subject side and `which` on the object side. Record the
+object-side scope as the controller identity: one owner's agents, one person, one service owner's
+endpoints, or the space for the space owner. The authority MUST check ID, owner, pattern and
+`all` selectors over everything they can ever select. It MUST NOT subtract exceptions to make a
+write fit the scope. For an object-side write, check `access` on each object. An `owner` or `all`
+selector requires unnarrowed `access` over its whole recorded scope at the write. Only the space
+owner can use object-side `all`, and nobody can use it for endpoints.
+
+Check a governed tag selector against matching objects within the recorded scope at the write.
+Test each later tag edit under §15.2, including `access` on an object that would join the rule.
+A later gain of `access` alone cannot add an object to the rule. A new object under the same
+controller does not by itself join a tag selector. Objects outside the controller's scope never
+match it. An object's ID does not move between controllers. Absent channel names still match
+under §15.1. The authority MUST refuse a write that fails its stated side's checks in full. It
+MUST NOT clip the write or try the other side. Removal requires authority over the whole stored
+scope, even if fewer objects match today. A space owner may remove a member's rule on their own
+agent. An endpoint's object-side `call` and `discover` rules remain its service owner's.
+
+### 15.9 Launcher inheritance
+
+> **Pending owner decision 6.** The recommendation passes a launcher's forbids to its descendants without capping their own admissions by the launcher's grants.
+
+At launch and each renewal, walk the launch chain through the admin or parentless root. Collect
+the root's forbids before stopping. A forbid whose `who` covers an ancestor covers each descendant
+for the same action on the same object. Naming the ancestor as an object does not pass a forbid
+to descendants. A sibling started by someone else is not a descendant. A delegated grant stays
+within the launcher's access. An admission to the child
+remains its own. A change covering an ancestor MUST be enforced for every affected descendant
+under §15.5, from commit for mediation and by fenced reissue for changed rows.
+
+Each new launch edge MUST record the parent's permanent agent ID or verified person key. Refuse
+a cycle or a missing parent. A restart linked to the same permanent ID keeps its place. Only the
+owner, or a launcher the owner registered for that purpose, may choose to continue that ID. A
+later revision defines that registration. A
+new holder of the parent alias cannot take its place. An unresolved parent requires restoration
+under the same ID or a new launch of the child.
+
+An older edge that records only an alias keeps its existing lookup for unchanged operation. The
+current holder does not prove who launched the child. Use the authority's authenticated launch
+and alias history for this child at the time of the edge to bound the possible parents. The
+records must come from the authority's custody, not from an owner or candidate parent.
+This revision does not require that older deployments have such records. Incomplete history
+cannot establish an empty set. Without a complete set, a withdrawal needs a proof independent
+of parent identity; otherwise its effect is unknown. A newly allowing or unknown-effect write that needs an unresolved
+edge waits unstored for repair. If a withdrawal provably adds no access under **every** possible
+parent, commit it under §15.5 and contain every possibly affected descendant; no unproved edge
+grants or restores access. If that affected set cannot be bounded and isolated, report enforcement
+unconfirmed and request operator isolation. Identify the unresolved edges to their owner. The
+child's owner may supply a parent ID as a lookup hint. An assertion by the owner does not
+add or exclude any possible parent. Keep the restrictions of every possible parent until the authority
+proves who launched the child from authenticated records for that edge. Re-evaluate current
+policy before lifting containment. Without that proof containment does not expire. A restart
+or launch that continues the same permanent ID inherits it. The owner may launch a new child
+under current launch authority with a new ID and a verified edge; this does not release the
+old child or any surviving descendant from containment. Retirement ends the old child's own
+admission, not the restrictions on surviving descendants. A verified new edge records the
+authenticated launcher for the new child as required above. An unchanged running child
+MUST NOT be stopped or refused renewal merely because of the upgrade.
+
+### 15.10 Enforcement paths
+
+Every broker row, per-operation check, listing, preview and explanation MUST use the §15.7
+decision. An implementation MAY share work across subjects only where it has established equal
+decisions at that revision. Equal tags and owners alone do not establish this. Conformance for
+each listing path MUST include a selector that covers everyone except one.
+
+| Access path | Where the decision takes effect |
+| --- | --- |
+| Channel `read` and `post` | Broker on live subjects (§15.4), broker or trusted reader on retained content (§15.23) |
+| Direct and relayed `message` | Delivery daemon on direct messages (pending owner decision 3, §15.14) and directed mentions, trusted component on relays (§15.13) |
+| Role `message` | Broker on queue entry, delivery daemon on release to a holder when mediation is on (§15.15) |
+| `discover` in a scoped space | Registry on reads, and the authority wherever a hide changes broker rows |
+| Endpoint `call` | Broker, with instance admission only for the service owner's own restrictions (§15.20) |
+| Principal-route commands | Broker on the caller's request rows (§15.19) |
+| Template `launch`, `tags`, `access` | Authority at the operation |
+
+Only the broker, a trusted component of the space, or the side the decision protects may enforce
+it. The endpoint host is trusted only for its service owner's rules. The process serving the
+principal route is the target and MUST NOT be relied on to enforce a caller's limit. Denying a
+broker subject, omitting a grant and admitting a request at its destination are distinct: a
+mediator may narrow a route the ceiling supplies, but cannot create a missing route.
+
+A read of stored content MUST use a trusted reader or meet the native record and destination
+checks below on the actual deployment. This includes direct messages, role work, history and the
+daemon handoff. The same requirement applies to every retained consumer operation or other read
+that can name a destination, including presence and registry gets and watches and payload reads,
+even when message mediation is on and scoped discovery is off. A publish or subscribe row alone
+does not establish that confinement (§9).
+
+Before enabling policy writes, DM mediation, role mediation or scoped discovery, inventory the
+resulting combination, including features that remain off. Use §15.11's list of enabling writes for the
+withdrawal-capacity census. At any such fence check capacity for the resulting profiles and placements. For each obtainable
+profile and read operation, identify the records it can return, who selects its destination and who can receive
+there. Include old credentials, consumers, pending pulls and watches. Confinement must hold at
+both ends: every record is allowed for the viewer and no caller can redirect it to another
+recipient or to a subject where it would be accepted as a different kind of message.
+
+To retain a native read, identify the broker-enforced constraint that fixes or validates *each*
+response and delivery destination for that operation, the authenticated credential to which it
+is confined, and the subscription grants on that destination. Verify those constraints for the
+installed server version, grants, existing consumers and outstanding requests. A test of the
+normal client's chosen inbox is a positive control only. If any permitted form lets the reader
+choose an unchecked destination, that operation fails the check. The stock raw reads described
+in §9 have no destination guarantee from a durable name, a pinned filter or a per-key grant.
+
+| Read in the resulting space | What may remain |
+| --- | --- |
+| DM original, including `dm-reader` and elevated history | With DM mediation off, check each profile's own operation: neither an exact lifecycle bind nor elevated access exempts a fetch or history read from either check. Replace unconfined reads or refuse enablement. With mediation on, §15.14 withdraws native recipient reads; only the checked handoff may reach the recipient. |
+| TASK original | With role mediation off, a shared queue requires both universal holder eligibility (§15.15) and confined delivery. With it on, only the daemon reads originals. |
+| Mixed backstop and per-member DLV handoff | Only the daemon reads the mixed store. Keep a member's native DLV fetch only after the record and destination checks both pass, including old pulls. Removing forbidden copies under §15.5 establishes neither destination confinement nor recall of an admitted delivery. Otherwise withdraw and fence the native fetch and serve the preserved authorized backlog through a confined reader, or refuse enablement. |
+| History, replay and payload reads | Check each profile's create, bind, fetch and direct get on the actual source stream. A pinned filter confines records, not the reply or push destination. Keep a native read only if both are confined. |
+| KV gets, watches and metadata reads | With discovery off, keep the existing visibility but not an unconfined delivery path: withdraw raw gets, watch creation, existing watches and metadata requests that fail the destination check. Use a confined reader for required operations or refuse enablement. With discovery on, also apply §§15.16–17 even to a destination-confined read. |
+
+Replace an unconfined operation with a trusted reader that selects the records and the final
+destination. Withdraw its raw grants and fence every old delivery under §15.5. A read is required
+if the wire contract or the granted profile's specified operations promise it in the resulting
+modes. An implementation cannot declare it optional because its native path is unconfined.
+If a required native read fails the two checks and no confined reader exists, that combination
+of modes stays off. Other reads
+may instead be disabled and fenced. If a required operation has no safe path, an outstanding
+delivery cannot be fenced, or the inventory is incomplete, refuse enablement. A switch left off
+preserves its feature semantics, not an unsafe grant around another enabled feature. Installation
+alone leaves the existing space on its previous paths and makes no confinement claim for them.
+
+A decision that depends on a connection's accepted authority requires two facts. First, the
+space authority must have authenticated broker evidence of admission for that particular
+connection and correlated it uniquely to the credential admitted. Record an immutable binding:
+space, broker connection incarnation, authenticated principal and lifecycle, profile, issuance
+identity, effective permission and read-entitlement snapshot at admission, and its designated
+predecessor acceptance ID or its verified start on an empty lineage. A server-local connection number needs the server
+incarnation too. A successful mint, §13.15 accepted row, shared generation, client-chosen inbox
+name or disconnect event does not establish this fact. Second, the trusted reader must attribute
+this request to that binding by a trusted ingress or a broker-confined request route unique to
+the binding. Also confine the reply to that accepted binding: an independent connection with
+the same generation must not be able to subscribe to it or redirect it. A caller-supplied
+reference, including a copied one, does not suffice. If either the request or the reply cannot
+be confined, do not release scoped bytes. This includes an unattributable legacy request.
+
+The **acceptance record** is the immutable binding above, written on authenticated evidence of
+what the broker actually admitted. Its **acceptance ID** identifies that one record uniquely in
+the space, never a generation shared by two connections. A lineage is the ordered sequence of
+accepted bindings for one independently authorized admission to a space, principal, lifecycle
+and profile. Its unique, never-reused ID remains the same across replacements.
+
+When §15 policy writes are enabled, an enrollment supplies **one first start per
+(space, lifecycle UID)** across all profiles. The requirements below for starts, retries and
+ordered replacement of a lineage head govern those admissions. They do not change stock §10
+credential exchange, including `dm-reader`, while policy writes are off.
+The enrolling authority binds that start to the authenticated holder and the profile it admits.
+Verify its §13.1 active lifecycle mapping and live holder grant. For a §10 chat leaf verify the
+active session row, active `chatholder` index, current parent pin and holder exchange. A change
+of profile cannot consume the enrollment again. To start a second lineage, even for a different
+profile, use the separate session authorization below. Do not enable a governed path that needs
+another independent admission if its authority cannot supply one. A new enrollment after
+retirement has its own UID. A root row, bare UID reservation or repeated exchange is not a start.
+
+An additional independent session on the same lifecycle needs a separate recorded authorization
+from an authority independently authorized to admit another session for that holder and profile.
+The issuer must verify that an existing admission mechanism gives the writer that authority.
+These are requirements on trustworthy evidence, not a new grant type. If the deployment has
+no such independently authorized mechanism, it cannot issue a second governed session. The
+record must name
+the space, lifecycle, profile and authenticated holder, explicitly admit another session and be
+consumable once. For either kind of start, atomically consume its decision and reserve its one
+empty lineage; concurrent retries must find the same reservation. If the consumption history is
+unverifiable, do not treat it as unused. While policy writes are enabled, a second independent
+profile on the same lifecycle cannot start without this separate authorization. This includes
+a `dm-reader` alongside an `agent`. A stock
+lifecycle grant, new socket or client nonce is not that authorization.
+
+A retry finds the same reservation and recorded attempt. Never release superseded rights. If
+the head is empty, the same authorized holder may make a new attempt on that reservation only
+after the authority proves that the previous attempt never reached acceptance and cannot still
+reach it. Verify expiry or fence and withdraw the old release; expiry alone does not establish
+nonacceptance. Once both facts are proved, atomically replace that attempt with a new attempt
+ID only if the head is still empty and the old attempt is still current. Recheck holder,
+profile and current policy before minting. Do not spend
+another start. On uncertain acceptance, reconcile the original attempt or keep issuance closed.
+If acceptance occurred, use its recorded head and the replacement procedure instead.
+
+The lineage head is empty until acceptance and then points to its latest acceptance ID; the
+issuance identity names the signed credential, not that acceptance. For a renewal or replacement,
+bind the holder and one issuer-identified mint attempt to the named lineage and expected prior
+acceptance ID. An attempt identifies one issuance. Return its recorded outcome on retry only
+while it remains current. Without a proved first start or that predecessor binding, mint nothing.
+The one-use reconnect claim below is the extra authority to exchange after eviction. Neither a
+client-supplied ID nor a lost response can turn a replacement into a first start.
+
+For a nonempty head, a proved failed attempt does not advance the head or reopen a consumed
+reconnect claim. Record failure only after proving the broker never accepted that attempt and
+it can no longer land. A later ordinary §10 exchange may replace its attempt ID on the same
+lineage. Verify the holder and profile and current policy; compare and set the failed attempt
+and its unchanged expected predecessor together. Concurrent retries find the one new attempt;
+a changed head requires reconciliation against the winner. A disconnect or expiry proves
+neither nonacceptance nor failure. Do not retry an uncertain release as a new attempt.
+
+At ordinary renewal as at any replacement, reserve the successor attempt first. Then bar reuse
+of the predecessor credential, close its whole physical connection, verify eviction, and settle
+or fence pending operations through final handoff. **All of this precedes release** of the
+successor credential to any holder or broker. Acceptance comes later. No predecessor right,
+including unrelated access on that socket, is usable between release and acceptance. A failed
+successor does not revive the old credential. Do not retire a different lineage.
+
+If eviction or final handoff cannot be verified before release, withhold the successor. If the
+broker has already accepted it without that proof, this is a containment fault: close mediated
+paths for both bindings, revoke both issuances, and verify eviction or apply the narrowest
+preauthorized isolation under §15.5. Record the observed acceptance, not a successful ordered
+replacement. Report enforcement unconfirmed until containment is proved. Do not select either
+binding for use on the strength of the head record. Recover only under the verified admission
+and predecessor rules below. Closing the predecessor as part of ordinary holder renewal is a
+§10 exchange, not a policy-induced or collateral interruption. It costs no member reissue unit
+and gives no §15.10 policy-eviction reconnect allowance. A separate policy withdrawal or
+collateral isolation retains its own cause and accounting even during renewal.
+
+Reserve one exclusive current attempt against the expected predecessor. A competing attempt
+on that lineage finds the reservation: it gets no credential, new start or independent slot.
+Only an authenticated retry of the reserved attempt can reconcile its outcome. Release the
+reservation only on ordered acceptance or proved failure, subject to the withdrawal fence
+below. Fence all other candidates before releasing native authority to the broker. Keep service-mediated
+use closed until positive broker evidence advances that attempt and expected head together.
+For rights the broker makes usable immediately at acceptance, the reservation must make that
+acceptance the sole possible successor: no competing head change, older usable credential or
+pending predecessor handoff may cross it. Recovery may record the already ordered acceptance
+but may not choose a different winner. If a placement can expose native rights before it can
+establish that ordering, do not release the credential there. A database write after an
+unfenced admission cannot repair the interval. A withdrawal can supersede the reservation under
+§15.5: contain every candidate it could have released without waiting for a head verdict. Keep
+the affected paths closed on uncertainty.
+Independent lineages require distinct start authorizations. Their connections have distinct
+heads and snapshots even when the generation is the same.
+Retirement closes admission of new work on the old binding. Before confirming it,
+settle or fence every admitted operation through its final delivery to the governed destination.
+Neither closing the socket nor observing a handler return proves that a queued reply cannot
+still be delivered. When acceptance, attribution, predecessor or final delivery cannot be
+verified, withhold the affected result or replacement and report enforcement unconfirmed. For
+example, if two sockets can lawfully publish on the same listing-generation route, seeing a
+request on that route does not distinguish the sockets. Do not select the newer entitlement
+or their union. Without per-connection acceptance and request attribution, do not enable a read
+that needs those facts. Without an authenticated lineage, acceptance record and ordered head
+advance, do not enable held-row compilation, admit a write that can add access, or issue its
+replacement (§15.11). For a §15.5 withdrawal, commit and contain without using the unproved
+head. A historical issuance can supply a head only if the authority can establish the same
+independent admission, accepted binding and uninterrupted ordered succession up to the current
+head from authenticated evidence. Missing history cannot be backfilled from a signed credential.
+Otherwise keep the path off for that admission. A future independent admission starts empty only
+after the old unprovable path is verifiably retired or isolated from governed access and the new
+admission meets the same rules as any other. This gives readers no new broker or store grants.
+
+Compute the whole effect before a write, including changes through tags, visibility, admission
+caps and launch inheritance. A change confined to mediated paths reissues nobody and MUST NOT be
+refused for credential size. This includes a gain served only by the trusted history reader. A
+change to a compiled row reissues only the principals whose rows change, under §15.4 and §15.5.
+A `message` forbid can remove a principal-route row even when it changes no direct-message row.
+A tag write is subject to the same preview, size check and fences as the rule that reads it.
+Reissue caused by a policy change runs in batches under the authority's **reissue budget**,
+which MUST be finite and separate from the client exchange rate limit (§10). Keep three counts:
+
+| Count | Unit and time of charge |
+| --- | --- |
+| Member's write budget | At commit, once per affected principal for that write, whether it changes one credential or several. Include principals within the writer's reach as well as outside it. Charge the member the writer acts for. |
+| Member's outside-reach rate (§15.12) | At the same commit, once per affected credential binding outside that member's reach. Two independent accepted bindings count separately even if their credential bytes or generation match. Several changed rows on one binding count once. |
+| Space batch budget | One unit per distinct replacement credential admitted to a batch, regardless of how many committed writes it fulfills. Reserve the unit before dispatch. Reconcile a retry of the same attempt against its reservation. |
+
+For each count the space authority records its finite positive limit and window duration in
+whole seconds. Use fixed, half-open UTC windows anchored at Unix time zero for that schedule;
+a position at the upper boundary belongs to the next window. Order a change at commit using
+a trusted clock and record its window, schedule revision and cause sequence. Clock rollback
+never reopens a closed window. The policy mutation, audit, member charges (or unresolved charge
+records), and changed queue obligations commit as one recoverable decision. Concurrent writers
+must compare with the balance after the preceding decision; replay after a crash applies that
+decision once. A tentative reservation or refused write never becomes a charge. An unwritten
+loss has the same durable ordering and queue decision without a fictitious policy mutation.
+
+Count an offline head once if its credential can still be used or its holder remains entitled
+to renew it and the write changes its required replacement. Expiry with a live renewal right
+does not erase the head. An expired or retired credential with no right to reconnect or renew
+requires no replacement and counts zero; retain its history. With proved absence of a prior binding,
+a future first start costs zero outside-reach reissue units; do not invent a binding or a
+reconnect. Fence pending admissions and revoke every unaccepted credential that could still
+confer superseded rights. They supply no held access. A principal that requires no replacement
+costs no member reissue unit. If the authority cannot enumerate all issued credentials, pending
+mints and accepted bindings for the affected profiles, refuse enablement or a dependent write
+that can add access. Unknown binding state is not absence. For a withdrawal-only write or
+unwritten loss, apply §15.5 containment. Record any unresolved accounting obligation at the
+original change: record the responsible member, affected scope, window and change position,
+leaving the indeterminate principal or binding count unknown. Complete that charge once from
+verified evidence at its original position. After rollover, settle the recorded historical
+window, not the discovery window. Recompute that member's write-budget carry from that position,
+crediting each intervening window's allowance once. The outside-reach rate measures bindings
+in the original window; settling it does not spend a unit in the current window. Do not reverse
+an already committed withdrawal or charge an unrelated member. Until the resulting balance can
+be proved, refuse gains that depend on it. No accounting delay may keep withdrawn access open.
+
+A member requests a retirement or end of lifecycle when one of that member's
+principals, or the member as a person, issues the command that ends it. Count those reissues
+against that member too. A process exit or crash is an unwritten loss nobody requested.
+A launch, session admission, activation or change of served commands that only changes
+eligibility under unchanged policy consumes **zero member write-budget units**, including for
+mandatory viewer withdrawals. It remains subject to §15.12's outside-reach rate and share;
+each dispatched replacement still consumes a space batch slot. A policy or grant mutation in
+the same request retains its own write charge. A requested retirement remains chargeable as
+above. Do not waive either by calling the request an activation. The switch that a member's
+first hide turns on is charged to the space, not to the member (§15.12).
+When a member's count is spent, refuse that member's further writes that newly allow access. A
+write accepted before then is charged in full, and a charge beyond the count carries into the
+following windows until it is repaid. The refusal stores nothing and gives a reason that names
+the budget and the end of the window, with no count or identity. The space count only paces
+batches. No write is refused because of what other members spent. Each batch serves the reissues
+of the subject's owner's and the space owner's writes first, then the rest in commit order. A
+principal has at most one queue entry. It carries the separate bindings and deadlines that
+still need replacement. Recompute each against current policy at dispatch. A later change
+updates the entry; a renewal discharges only the work for the binding it replaces. Combining
+queue entries never pools ceilings, resets a deadline or cancels an earlier commit charge.
+Order the pending *bindings*, not entire principal entries. For each binding take the earliest
+still-outstanding owner-priority commit, if any, otherwise its earliest outstanding commit.
+Dispatch by priority class, then by that commit's sequence in the space's policy order, then by
+lineage ID in byte order. Use the same durable order for rule and non-rule causes, including
+admission changes, observed losses and collateral interruption. Call this the replacement-cause
+sequence. Assign a position once when recording the cause and link it to the §15.6 audit `seq`
+when there is one. An unwritten loss has a cause position without a member mutation record.
+Retries keep the position. Remove fulfilled obligations before choosing the next binding; do
+not transfer priority between siblings. Bind each space batch reservation to its batch window,
+lineage, expected predecessor and one mint attempt. Immediately before dispatch, recheck all
+four against the outstanding obligation. If superseded, retired or no longer needed, return
+an unused slot to its original window only after proving the attempt was never dispatched and
+cannot still dispatch. Mark the slot spent durably before dispatch can begin. A lost response
+retains that debit; reconciliation of the same attempt consumes no new slot. If a distinct
+signed attempt is needed after a proved failure, it needs its own slot. Never recycle a spent
+slot or move unused capacity out of a closed window. Recompute the remaining queued work and
+capacity against the original deadline, without a second member charge or a new deadline. Reserve capacity at admission to meet deadlines in the
+stated dispatch order. A deadline does not reorder the queue. If availability or lost capacity
+makes the deadline impossible, report the miss under the rule below.
+
+None of the counts blocks a withdrawal-only change, an unwritten loss or a change with no
+compiled effect. An optional refill already eligible under §15.11 in a required replacement
+costs no second principal or binding charge. A row deferred under the rate is *ineligible*
+until the viewer's scheduled renewal, even if another replacement has room and adds no charge.
+For an offline viewer use the first otherwise authorized connect at or after the retained renewal
+time; going offline or reconnecting early must not accelerate a deferred gain.
+Revocation and verified eviction (§15.5) never wait for a batch. Record the live binding's
+scheduled renewal deadline at issuance and retain it across eviction. Report that time to the
+writer as the end of any authority-imposed wait; for an asleep or offline principal report its
+next connection. Schedule replacement early enough to meet the deadline. If relying on ordinary
+renewal, reserve capacity within both §10 limits; an ordinary 429 does not complete reissue or
+extend the deadline. For a live, available client confirm broker acceptance of current authority
+by that time. If the client, broker or enforcement is unavailable, report the unmet deadline and
+which enforcement remains unconfirmed. Never report a gain as usable before acceptance or let
+superseded access continue because the replacement failed.
+
+After verified policy eviction the authority may designate one reconnect for each evicted
+binding, including an otherwise admitted binding interrupted by collateral isolation, only after
+verified withdrawal. The same proof and deadline apply. Its one-use allowance spends no second
+member charge or ordinary §10 allowance.
+Bind the designation to the space, eviction, predecessor binding, lifecycle, profile, intended
+holder's proof-of-possession key and replacement attempt. The authority sets a finite expiry
+at designation, capped by the remaining lifetime of the authenticated holder's authority for
+that lifecycle and profile. Loss of that authority invalidates the designation immediately;
+the evicted credential itself cannot authorize a reconnect. Deliver it only to that holder over
+an authenticated path. Claim it atomically after verifying the holder and before admitting the
+exchange. Bind the resulting exchange proof to the same attempt and holder. At callout, recheck
+the holder's authority, attempt, proof and expiry, then consume the claim
+once for the authenticated broker connection attempt. Replays, an ordinary connect racing the
+exchange, and a callout for another attempt have no exception. If the deployment cannot bind
+both stages in this way, it cannot advertise this replacement path.
+
+An unclaimed or unconsumed designation expires without moving the deadline, refunding the write
+charge or transferring the allowance. Expiry prevents a new admission; it does not disprove an
+admission before expiry. After an uncertain response, reconcile only the recorded attempt and
+its broker acceptance. If that cannot be established, leave it unconfirmed and keep the fence.
+Never mint a second bypass to resolve uncertainty. A later ordinary connect uses §10 and current
+policy without bypassing the outstanding fence. An unwritten loss that no member requested
+is charged to nobody, and an activation is charged under §15.12. Each
+follows a write or a lifecycle that the budget or the connect limits of §10 already bounded. In
+a space that accepts policy writes those connect limits MUST be enforced. The numbers are
+deployment settings, and a later revision specifies defaults. The authority MUST report both
+limits and the window in the space owner's access state (§15.25). Conformance drives one
+member's writes that newly allow access until one is refused within the window. It checks that
+the refusal stores nothing and names the budget and the window's end. It checks that a
+§15.5 withdrawal admitted in the current mode, an unwritten loss and an otherwise admissible
+change with no compiled effect still proceed despite the spent budget, and that
+another member's write that newly allows access is still accepted. Large sweeps, such as the
+space owner's switch in §15.16, MUST be resumable with renewable authority and may take as many
+windows as they need.
+
+Installing support for these rules MUST NOT change an existing credential, interrupt a renewal
+or switch a path. Each mode starts at an explicit fenced write. An open development space has no
+access control and its startup MUST say so. Neither it nor a static-credential space accepts
+policy writes (§15).
+
+### 15.11 Credential issuance
+
+Once enabled in a space, the size bound is **65,024 bytes on the signed user credential** on
+every mint path. A receiver that checks the size of a credential it is given MUST accept one up
+to 65,024 bytes in every space. The issuer enforces the lower gate where the switch is off. This
+replaces the deployment's §13.9 policy gate for that space. The CONNECT and sealed-response
+transport bounds still apply. Check before recording issuance. A new space starts with the bound
+on. In an existing space only the space owner acting as a person may switch it on, after a
+census that names each credential above it and every grant or stored rule that contributes to
+its size.
+
+> **Pending owner decision 13.** If an admitted credential exceeds the bound, the recommendation refuses the switch rather than stopping the credential.
+
+The authority MUST refuse the switch while any admitted credential cannot fit. Keep the switch
+off, or separately stop the affected admission through its existing authorized lifecycle path.
+Confirm the stop, including that the same over-bound profile cannot renew or wake. Its owner
+may then make a new admission with fewer launch grants if current rules permit it. Repeat the
+size census over issued and obtainable profiles; stopping a socket or editing a local credential
+file is not a remedy. Before the switch an unchanged renewal keeps its bounds. A separately
+authorized write supported in the current mode that provably only withdraws access commits
+under §15.5, even if it removes or narrows a compiled row. Contain the old grant; any replacement
+must fit the limits in force. This neither enables a mode nor accepts an otherwise unsupported
+forbid. Until the switch, refuse other policy changes that alter a compiled row, including
+changes to older rules, operator grants, assignments, the baseline and discovery settings. A
+repair has the same tests. A mediated-only change needs no size switch. An unwritten loss of
+access takes effect in either mode. Switching only the signed-size limit does not revoke or
+replace a credential whose effective authority is unchanged; use the new encoding when the
+issuer next signs that holder's credential.
+
+For example, consider an existing wildcard grant near its pre-switch §13.9 limit. With forbid
+writes off, a first forbid narrowing that wildcard is an enabling write, not a pure legacy
+withdrawal. Test the mandatory replacement under the **current lower limit**, including all
+unrelated held rights. If neither safe spelling fits, store neither the switch nor that forbid;
+leave existing admissions and coverage intact. With forbid writes already on, every issued
+and obtainable governed profile must already have this reservation under that same limit,
+including profiles that predate installation. Later admissions must preserve the reservation.
+A supported withdrawal in a reserved space commits and the fitting replacement preserves the
+unrelated held rights. A placement or capacity fault after admission is a fault, not the
+normal result of a member's withdrawal. No holder has to enable the higher size limit to use
+its existing reservation.
+
+An inherited flag is a forbid-write marker already on when the authority adopts or recovers
+the space. If even one issued or obtainable profile lacks a verified withdrawal reservation at
+the active limits, the whole space is in recovery. Keep every stored forbid in force. Do not
+clear the flag, roll back policy or treat the space as newly ungoverned. Refuse new forbid
+writes, new governed admissions (including launches needing one), expansions of coverage and
+compiled gains. Entering recovery alone interrupts **no** existing binding and does not change
+the conditions for an unchanged renewal. It neither excuses an unreadable policy record under
+§15.3 nor grants safe use after a separate withdrawal or loss under §15.5. Enforce those causes
+on their own evidence. Independent mediated-only changes that neither change forbids nor need
+the missing proof can proceed. Apply unwritten losses and otherwise supported, separately
+authorized withdrawal-only writes to their entire effect. Do not implement a grant removal
+by inserting a new forbid, or combine a deletion with a newly allowing re-grant during recovery.
+
+Only the space owner acting as a person may request revalidation of the already-enabled mode.
+On that request the space authority runs the feature-support and withdrawal-capacity censuses
+at one fence under the **current** limits. The write being considered records the verified
+reservation and ends recovery; it does not set the flag again or change any rule. Commit only
+if policy, admissions and placements still match the proof. A failed request stores no change,
+keeps every forbid in force and leaves the space in recovery. A restart can finish the same
+authorized decision, but does not request a new one. An installation or ordinary first switch
+never sets the flag first and defers the census.
+
+Before the size switch, an independently removable legacy grant uses its existing grant
+authority and spelling. For a channel ACL that spells out each declared subscription and its
+history-create row, keep narrower declared rows even when a wildcard covers them. On deletion,
+remove only rows no longer supported. Do not compact the old list retroactively by the rule
+below. With other inputs fixed, removing only these rows cannot increase the signed length.
+Check the actual new credential and transport envelope before replacement release, not as a
+precondition for committing the withdrawal: connection-specific inputs can differ.
+Conformance checks each stock issuer and applicable profile with fixed signing inputs: delete
+one grant, compare both permission sets and signed sizes, and verify that separately supported
+rights survive. Include a wildcard with independently supported contained rows. If deleting
+a grant requires adding rows, apply the inherited-encoding rule below rather than assuming
+the replacement shrinks. Preserve every unaffected admission. A deletion does not authorize
+narrowing a wildcard by installing a new forbid.
+
+An inherited issuer may instead have omitted narrower rows covered by a broad grant. Deleting
+the broad grant withdraws its authority even when spelling the still-allowed rights now costs
+more. Never infer residual grants from the old wildcard. Compute them from current authority,
+including any rights to future names. If neither a verified equivalent spelling nor an already
+authorized equivalent path fits, commit the authorized withdrawal, fence the old issuance and
+stop service on that binding under §15.5. Do not truncate unrelated rights and report a
+successful replacement. Report enforcement separately from the missing replacement to the
+writer and authenticated holder within their visibility; tell the authorized operator which
+active limit or missing proof prevents recovery. No shortage reauthorizes the deleted grant.
+
+There are two ways back. The issuer may replace the same binding once it proves equivalent
+remaining coverage and fit on an authorized placement. Only the space owner acting as a person
+may first request the higher size limit; that switch can refuse its census and need not make
+the replacement fit. Alternatively, an operator with existing lifecycle authority can separately
+stop the affected admission and confirm it can no longer renew or wake. Its owner may then
+request a new admission with fewer grants, which current policy and capacity can refuse. A
+new governed admission remains unavailable until the space exits recovery. Do not select
+that loss on the holder's behalf. Until a replacement or new admission is actually
+accepted, report the binding unavailable. This is a compatibility limit for unreserved
+inherited encodings, not a continuity guarantee or permission to admit this state after a
+successful enabling census.
+
+Enabling policy writes, forbid writes, owner-keyed policy, the size bound, DM or role mediation,
+or scoped discovery requires the following check. Enabling forbid writes for the first time is
+a switch even if other policy writes are already on. Classify that switch before testing for a
+withdrawal-only write. If the switch is refused, tell the writer that neither the switch nor
+any inseparable rule was stored. At that fence the authority MUST complete the
+withdrawal-capacity census: prove the step 1 reservation below for every issued and
+obtainable governed profile in the resulting mode. Include existing admissions, each independent accepted binding, offline and
+asleep holders, and every placement on which they may renew or wake. Check the limits that
+apply in that mode. A credential that fits today does not establish this reservation. Order
+changes to admissions, coverage and placements with the withdrawal-capacity census through
+commit. If this census is incomplete or any profile's reservation cannot be proved, refuse the entire
+enabling write. Keep the prior mode and admissions unchanged. An authorized operator may
+separately stop the failing admission as described above. Report that admission's stop to its
+authenticated holder or controller, without exposing other admissions or the space owner's
+access state (§15.25). The stop does not retire the permanent ID.
+After confirming the admission can no longer issue, renew or wake, a new switch request must
+repeat the census while ordering concurrent admissions, coverage and placements with commit. A switch request
+does not authorize that stop or impose a deadline for it.
+
+At enablement, before admitting a governed profile, and before granting coverage that would
+enter step 1 on acceptance, reserve room for **step 1 only** after any sequence of authorized
+member withdrawals, whoever the initiating member is. Protect all still-allowed held
+coverage, its required restrictions and still-eligible held acting pins.
+This reservation buys no new pin or refill. The group tests in steps 2–6 still apply to each
+actual candidate. Every governed holder, including the space owner, gets the same protection. An own-object hide or forbid must also meet §15.12's rule against
+adding allow rows to somebody else's credential.
+
+Use a sum, without relying on compaction savings. For fixed exact grants count each row the
+profile would hold on acceptance, separately in its field and direction. Include every allow and deny row either permitted
+spelling can require after narrowing; count a row at its longest encoded JSON string length,
+plus one comma. For variable rows multiply the maximum encoded length plus comma by their
+maximum count. A fixed list of literal names uses their actual lengths and count. A namespace
+whose names or number of required rows can vary needs numeric count and length limits from
+this specification. Today's population,
+operator forecasts and a proposed limit on future launches do not count. If either limit is
+absent, or no finite inventory covers the allowed and denied spellings, do not admit that
+native coverage. This is a failed bound: at enablement it refuses the entire switch, not just
+that profile. There is no search over subsets. In particular, do not bound a wildcard by
+the length of its present spelling or assume that a smaller grant has a shorter deny list.
+
+**Open owner decision:** How the first governed release preserves or replaces coverage whose
+required rows can grow, including channel families, admin reads, acting pins and launch
+patterns, remains undecided; descriptions of stock wildcard or family coverage apply with
+policy writes off and do not waive the reservation in a governed space. The issuance order and
+examples below apply only to coverage admitted under these checks.
+
+Add the fixed permission structure, claims, header, signature and encoding overhead to the
+row bound. Check the resulting signed size and the complete applicable transport envelope on
+every admitted placement. For the §15.12 share, count the row bytes that can be charged to
+outside members, including rows that can lose owner support, using its base64url byte rule.
+If support cannot be proved to remain owner-only, count the row as outside for this bound.
+At enablement, a failed bound refuses the whole switch as stated above. After enablement,
+when considering a new admission or additional coverage, use a confined mediated path only
+where the contract permits it and it preserves the requested rights. Otherwise refuse the
+new admission or coverage; do not turn off an existing admitted path to make the request fit.
+Do not refuse a later conforming
+withdrawal, object creation or launch to save an earlier wildcard. Recheck before adding held
+coverage or a placement with a lower limit. An independent infrastructure failure requires
+containment and repair under §15.5. Conformance includes one member's repeated withdrawals
+affecting a different member's principal and the space owner's principal; both keep the
+unrelated rights in step 1.
+
+Use one canonical spelling for both the full candidate that will be signed and the owners-only
+comparison (§15.12). For each candidate, discard any representation that changes coverage,
+including coverage of later targets. A wildcard requires a grant for every later target it
+would reach under current policy. An absent channel name that a rule already covers belongs
+in the decision now. A hide on a set that can be listed MUST be compiled by omission (§15.18).
+Construct two permission blocks. Keep native fields fixed outside this compilation, including
+mandatory profile restrictions and the structural wildcards each wire form requires. In the
+literal block, emit one row per eligible concrete target in the selector positions. Use it
+only if that list is complete for present and future coverage. In the pattern block, use the
+union of the specified native translations of the eligible positive selectors intersected with
+the profile ceiling in that field. Use each resulting literal or pattern once. A tag contributes
+its proved matches, not a pattern inferred from their common prefix. Add the restrictions
+needed by those allows: use the native translation of each applicable forbid or grant exception
+only where its entire intersection with the allows must be excluded. For the remaining exclusions
+use their complete literal list. Never let a deny suppress an independently allowed exception.
+If a required intersection is not a native pattern or complete finite literal set, or either
+block cannot express the decision in full, discard that block. Do not invent wildcards from a
+sample of names, search for intermediate covers, or mix pieces of the two blocks to improve size.
+
+Within each field and polarity, remove duplicate rows. Remove a row strictly contained in
+another row of that polarity only when doing so preserves every required restriction and
+coverage, including broker admission of permitted subscription filters. For equivalent rows
+retain the lexicographically first encoded row. Sort each array by unsigned byte order of the
+RFC 8785 UTF-8 encoding of its strings. Compare the complete eligible blocks by UTF-8 byte
+length, then lexicographic byte order. If only one is eligible use it; if neither is eligible
+the candidate has no native encoding. Apply the same construction at every group and to the
+owners-only comparison. An older equivalent spelling does not change the result.
+
+The precommit check MUST size the same credential the issuer would release. Held rows and pins
+come from the broker-confirmed predecessor of the credential being replaced, within the same
+space, principal, lifecycle and profile. Order replacements within that lineage. Once a newer
+binding is accepted, an earlier release cannot become its successor. Fence late acceptance or
+keep issuance closed. Simultaneous independent connections keep their own accepted ceilings:
+do not union them or borrow held rows from a different predecessor. An authorized start on a
+verified empty lineage has no held rows. Unknown predecessor state is not an empty lineage. Check all affected bindings
+before committing a write. An issuance record or an unaccepted release supplies no held rows.
+At each step, compile the complete candidate including prior reservations, sign it as for the
+real mint and test both its JWT size and the applicable §13.9 transport bound: the encoded
+CONNECT line or the entire sealed response. For an offline binding check every placement its
+admission permits for the next connection: the client, issuer path and broker listener that can
+handle it. Use the smallest verified applicable limit, including any lower client limit. When
+future connection coordinates do not yet exist, prove an upper bound on the actual serialized
+candidate for each allowed placement. Bound every variable input after encoding: connection
+name and escaping, broker and client identifiers including decimal width, expiry, user and
+signer keys, wrapper claims, nonce, signature and sealing or CONNECT framing. Use the actual
+signer, serializer and transport format, or a verified bound on the lengths they emit. Fixed-width
+stand-ins prove only that width. One sample connection, a shortest legal name or the longest
+observed response does not bound all legal inputs. A placement may constrain inputs only when
+it enforces those constraints at every issue and renewal without losing held coverage. Do not
+record a synthetic mint or mark it accepted. Without a verified bound refuse a newly allowing write
+that requires a replacement. For a §15.5 withdrawal or unwritten loss, contain the old access
+and report replacement unavailable under §15.5 until a fit is verified. Always recheck at actual connection. A group that passes the JWT
+gate but fails transport does not fit. For this issuance, include step 1 and every additional group its step requires. The advance
+withdrawal reservation protects step 1; it does not reserve a proposed gain. Only a group that
+its own step permits the issuer to omit may be left
+out for lack of room, and then only as a whole. Never drop a deny, expand coverage or select
+a subset by arrival order. Recheck the final candidate before recording issuance.
+
+1. Keep the effective coverage of held rows that remains allowed, including still-eligible
+   acting pins. Equivalent row spellings may replace one another only if they grant identical
+   access over all present and future subjects, with every deny and profile restriction applied.
+   Exclude rows a loss nobody wrote narrowed and rows the current activation newly charges to
+   others (§15.12).
+   If this floor does not fit, refuse a proposed write that can add access. A withdrawal-only
+   write still commits under §15.5. Issue the fitting replacement protected at admission. If
+   that verified capacity has failed independently of the write, follow the explicit unavailable
+   outcome for renewal and wake in §15.5.
+   For an unwritten loss only, step 3 permits omitting the whole acting list if the kept pins cannot fit.
+   If the remaining mandatory floor still fails either bound, enforce the loss, issue nothing
+   and report replacement unavailable. Do not describe that outcome as a usable reduced
+   credential. Verified withdrawal and failure to issue are separate outcomes.
+2. Take together all exact replacements for held rows narrowed by losses nobody wrote since the
+   last accepted issuance. If they do not all fit, omit the whole group. No target or name whose
+   held row this group replaces enters any later group of this issuance, even on omission.
+   Two narrowed patterns, or two retirements while the subject was away, are resolved together.
+
+After step 2, reserve together all rows the proposed write requires except new acting pins.
+Keep this reservation in every later candidate. Recompaction may change its spelling, not its
+effective coverage. A write MUST NOT take room from held access or from step 2 replacements
+that fit without the write. If the combined required candidate does not fit, refuse a write
+that can add access. For a withdrawal-only write, use the capacity reserved before admission;
+never dispatch an over-bound replacement or charge the withdrawal for a capacity fault.
+Step 3 alone admits new acting pins. Continue with the room still available:
+
+3. Take all other eligible targets of the principal-route acting list together (§15.19). If a proposed policy change would add access by making a target eligible,
+   refuse that write when the group does not fit. Launch or session admission is not such a write: do not refuse an otherwise eligible
+   target because its viewer's group does not fit (§15.19). An issuance without such a write may omit the group. If an unwritten loss leaves no room even for kept
+   pins, omit the whole acting list. A write MUST NOT drop kept pins to make room for itself.
+4. Take as one group the other still-allowed rows omitted earlier for size or share that the
+   subject's owner or the space owner supports, and newly eligible optional `describe` and read
+   pins with that support (§15.19). Omit the whole group if it does not fit.
+5. At activation take the alias's event-post and payload rows that activation adds or newly
+   charges to others, as one group. They must fit the size bound and, for rows caused by
+   others, their share (§15.12).
+6. Take as one group the remaining still-allowed rows left out earlier that others alone cause,
+   including newly eligible optional `describe` and read pins supported only by others (§15.19).
+   Omit the whole group if it exceeds their share or does not fit.
+
+A row waiting under the rate is in no group before the viewer's own scheduled renewal. When
+restoring access, the owner's waiting rows come before other members' rows, except for access
+kept in step 1 or replaced in step 2. Classify a withdrawal by effective authority, not by
+encoded length. A forbid that only narrows a wildcard remains a §15.5 withdrawal if its exact
+replacement list is larger. The admission check above must already cover that representation.
+Commit the withdrawal in the enabled mode, contain superseded access, and issue the verified
+replacement. If the bound cannot be re-established, report the capacity fault under §15.5;
+do not silently drop other held access or make the holder wait for the writer to undo the rule.
+Before the size switch, commit a supported withdrawal under the bounds already in force as
+specified above. Do not combine it with an unproved switch or gain. In a valid replacement use
+any freed room in the stated order.
+
+An unwritten loss such as retirement or lapse has no write to refuse. Never leave lost access
+in force. Confirm revocation, eviction and consumer fences (§15.5) before issuing the safe
+reduced credential. Until confirmed, issue nothing. Once withdrawal is confirmed, report it as
+such. If a replacement cannot fit the mandatory floor, report no replacement. Report usable
+reduced access only upon broker acceptance. Distinguish both from unconfirmed enforcement.
+Show the omitted access
+and the named rows still available to the subject's owner and the space owner, projected under
+§15.18, until room is available. Loss of a pattern need not remove all access to its names.
+
+### 15.12 Another member's writes
+
+For accounting, classify the affected credential by the policy subject it represents: a managed
+agent by its verified owner and permanent ID, a person's interactive, CLI, observer or admin
+profile by its verified `[issuer, sub]`. Use the acting writer's §15.2 subject-side reach at the
+committed starting revision, regardless of which side or action the write actually uses. A
+space owner acting as a person reaches people and agents in the space. Other writers reach only
+managed agents under their verified owner, including when an agent acts for the space owner.
+Thus changing an interactive person's profile is outside an ordinary agent writer's reach even
+when their owner strings match. Object control, visibility and the ability to call an endpoint
+do not bring a viewer's credential inside that reach. For an eligibility change attributed to a
+target rather than a policy writer, use that target's verified person or agent capacity under
+the same rule. Unknown subject or writer scope is not inside reach.
+
+Bill the member for whom the writer acts; all that member's agents share one account. Billing
+an agent's work to the space owner does not give the agent the person's space-wide reach. These
+two bounds count compiled effects outside that reach. Keep the two-owner support test below
+separate from reach, and count within-reach principals too for §15.10's member write budget. A
+mediated-only change costs nothing. Apply both bounds:
+
+- **Share of credential bytes.** Reserve part of each credential for its owner and the space
+  owner. Attribute the compacted candidate's permission rows as specified below. The remaining
+  share is one bound for all other members together. One member's gain can therefore leave no
+  room for another member's gain. This is a byte bound on one credential; the §15.10 member's
+  write budget is separate. Refuse another member's newly allowing write
+  if it raises their combined bytes above that share or raises them while already above it.
+  Apply §15.11's withdrawal-capacity check to the byte share as well as total size. A later
+  member withdrawal may not exhaust the replacement of an otherwise admitted holder. A
+  change that frees bytes, or one by either owner, is not refused by this attribution test.
+  The §15.11 mandatory reservation still applies before admitting new held coverage or new
+  outside support that can sustain it after owner withdrawal. Count that possible loss of
+  support then, even if the current charge is zero. In a correctly reserved profile, removing
+  owner support alone cannot take its mandatory replacement above the reserved share.
+  Reattributing an unchanged held row reissues nobody. An observed over-share charge on an
+  unchanged credential can remain visible; it is not permission to admit that state at a switch
+  or issue a replacement above its bound. If a previously verified reservation has failed,
+  commit a supported withdrawal, contain old access and withhold the unproved replacement under
+  §15.5. A later write that does not increase the charge passes the attribution test, not all
+  admission tests. Alias activation has the separate group check below.
+- **Rate of reissue.** Count each credential outside the initiating member's reach once per
+  change that reissues it within the window. Refuse a write above the rate when the writer's
+  policy newly allows access. A withdrawal admissible under §15.5 still counts, but MUST proceed
+  regardless of the rate. Rate exemption does not enable a mode or unfreeze a compiled change.
+  Restoring a row already allowed and omitted for size or share is not access added by the writer. Restore it only if it fits at its place in §15.11. Its restoration
+  MUST NOT cause refusal of a protective write. There is no aggregate rate bound on the reissues
+  several members cause together.
+
+For the byte share, use the same binding, candidate targets, baseline and snapshot twice. For
+owner support, evaluate §15.7 using only the two owners' rule support, including its transitive
+requirements. Keep mandatory broker and profile restrictions. Do not recover extra targets from
+a later refill step or reuse a grant whose only authorization came from someone else. Apply
+the canonical representation rule of §15.11 independently to the full and owners-only results.
+Use the full result unchanged for attribution, pricing and issuance.
+
+Attribute each row of the **full candidate** once, in its own permission field and direction:
+
+- An allow belongs to the owners if their effective allowed subjects cover everything that row
+  would grant after the full candidate's denies. Check future subjects too. An owners' wildcard
+  may therefore support a full candidate's literal. If a compacted row covers both owner and
+  outside access and the owners do not cover the whole grant, charge the whole row to others.
+- A deny belongs to the owners if all subjects it excludes from matching full-candidate allows
+  are independently forbidden by them or covered by deny rows in their comparison encoding.
+  Mere absence of an owner allow is not an owner forbid. A restriction imposed by the broker
+  profile itself belongs to the owners. Joint support in either polarity counts as owner support.
+  Missing policy or incomplete coverage evidence makes the check unavailable. Do not assign a
+  zero charge. Refuse a newly allowing write that requires that check without storing or charging
+  it; omit an optional refill with unproved support. If the policy effect is proved withdrawal-only
+  but byte attribution is unavailable, commit and contain under §15.5 as for any other withdrawal.
+  Withhold an unsized mandatory replacement.
+
+Measure the UTF-8 length of the full candidate's RFC 8785 permission block. From **that same
+block**, delete the outside-attributed entries, leaving field names, arrays (even empty ones)
+and all other values in place. Do not recompile. The length difference `b` counts each removed
+JSON string with quotes and escaping, and only the commas its removal saves. The outside share
+used is `ceil(4*b/3)` bytes, the unpadded base64url length of `b` bytes. Keys, brackets, fixed
+claims, header and signature consume the total size limit but none of the outside share. Do not
+subtract the sizes of two signed JWTs: the owners-only compilation determines support, not cost.
+For example, if both owners and others support `a`, and only others support `b`, then changing
+`["a","b"]` to `["a"]` removes four JSON bytes, so this field contributes four bytes to `b`.
+The signed-size and transport tests still use the complete real credential and envelope (§15.11).
+
+For a write newly allowing access, apply the outside-reach share and rate checks before commit
+as well as the §15.10 member-budget check. Failure of any applicable check stores nothing and
+incurs no charge. The §15.10 carry into a later window applies only to a write that passed these
+checks. Charge the accepted change once under each applicable bound; fulfilling its queued
+replacement does not charge it again.
+
+The numeric share, rate and window are not specified in this revision. Until they are,
+conformance checks only that each is finite and enforced. A refusal under either
+bound stores nothing and gives a generic reason, with no principal, rule or count the writer
+may not see. An unwritten loss such as retirement, lapse or end of lifecycle is the authority's
+change. Charge no member under these two bounds. The reissue budget of §15.10 still counts a
+retirement a member's own principal requested. No budget keeps lapsed access in force.
+
+Within an enabled mode, a member's hide or forbid on their own object MUST NOT require an
+additional allowed row on another member's credential or fail for that credential's size or share. This relies on the
+recommendation for pending owner decision 3 (§15.14): direct messages are mediated. In a scoped
+space no channel grant pattern reaches another owner's agent's event posts. A service owner can
+narrow a held class row at instance admission (§15.20). Removing a concrete row from a viewer's
+credential still reissues that viewer. For the first hide that enables scoped discovery (pending
+owner decision 7), the combined request is a mode change, not a §15.5 withdrawal-only write.
+The entry refusal in §15.16 applies before attempting the cut.
+Apply the switch's compatibility, isolation and replacement-capacity checks before committing
+either part; a member-triggered switch may not strand any admitted holder. If they pass, commit
+both parts together, but charge the switch as the authority's change with policy otherwise
+unchanged. Charge the member only the hide's effect in the scoped space.
+
+Attribute a new launch or alias activation to the target agent's authenticated owning member,
+an interactive session admission to that session's verified member, and a newly served command
+on an unchanged lifecycle to that target's same verified member. Use the same rule for
+reactivation. A service retry is not a new initiator. One operation that admits a session and
+changes its alias/serve eligibility has one cause; deduplicate each viewer binding across those
+effects. When a policy write itself changes eligibility, use the actual writer and the policy-write
+checks instead; never relabel a newly allowing write as a launch to obtain deferral. No unknown
+member may create uncharged additions. A loss without a member request still takes effect
+under §15.10. Apply the withdrawal/addition rate split below to all these eligibility changes;
+new principal-route pins still use their own §15.11 groups, not the event rows' step 5.
+
+A change of holder counts under the rate as a change by the alias's owner. The activation fence
+is the §15.5 fence that orders a successor's activation at an alias against the credential
+changes it causes. At the activation fence, compute support for the successor. A held row counts
+as newly charged when its bytes are unchanged but only others support it now. An already charged
+held row is not newly charged. Check the alias's group at step 5 of §15.11. If it does not fit,
+omit every row of the group, including any newly charged held row. Withdraw held rows under the
+fence before activation. Do not remove other rows to make room. The launch goes ahead, with
+reduced access recorded for viewers whose rows were omitted.
+
+Use the §13.1 activation operation ID for these changes. Before the alias head CAS, record the
+expected head, successor UID, affected lineage heads, cause sequence, required withdrawals,
+charges and deferrals. Keep successor issuance and serving closed until each unsafe predecessor
+path is verifiably fenced. A missing withdrawal proof leaves activation pending; inability to
+fit an optional viewer gain does not. Reconcile an uncertain head CAS before deciding its
+outcome. On a confirmed win, resume only that operation and its obligations; open the successor
+gate last. On a proved loss, burn the losing UID under §13.1, cancel additions never dispatched
+and recompute affected viewers against the actual head and current policy. Never restore a
+revoked bearer, blindly re-add prior rows, or charge a second member unit to repair the same
+interruption. Charge each committed viewer reduction at its recorded cause, even before dispatch;
+charge no uncommitted gain. Release only provably unused batch reservations under §15.10. On uncertainty keep unsafe paths fenced. An independent
+policy withdrawal still commits while activation is pending.
+
+Always apply the withdrawal. Compute the rate before activating, including this change's
+mandatory withdrawals and all proposed additions as one set for the initiating member, before
+omitting additions for size or share. Count distinct affected bindings across both halves. If admitting that set would exceed the rate,
+apply and charge only the withdrawals that change a binding. Defer *all* additions for this
+activation until each viewer's own scheduled renewal. Do not select early viewers to spend the
+remaining units. The deferral applies even if the share would also keep an addition out. When both halves
+proceed on one binding they cost one rate unit, not two. A deferred addition alone costs no
+reissue at activation. Its later ordinary renewal does not charge the member again. A pending
+replacement after withdrawal, another issuance caused by the activation or an unrelated reissue
+MUST leave the deferred additions out. Order renewal
+against the activation fence. A viewer whose row was already out is not evicted again on the next
+withdrawal. At the scheduled renewal restore only what fits under §15.11.
+
+### 15.13 Directed delivery
+
+`message` to a person or agent governs every path that delivers content or a wake to one
+addressed principal: a direct send, a mention's directed copy or wake, an acting command on the
+principal route, Manager terminal input, and a trusted relay such as a hook or run turn. Check
+the principal that initiated the operation and the intended target before handoff. In a space
+that mediates messages, close any path that cannot make that check. A post received because
+both parties may use the channel requires `post` and `read`. It does not require `message`.
+What a person does by hand in their own terminal is outside this decision.
+
+A Manager attachment (§13.6) requires `message` for input and visibility of the agent for
+output. On loss of either, close the whole attachment and refuse pending redemptions before
+reporting the change applied. Manager `input` and `interrupt` require `message` to the actual
+target, including through `manager-caller`. The §13.2 `owner` and `any` request subjects carry
+only the target owner, not the actor or lifecycle. The Manager MUST check the authenticated
+initiator and verified target and hold that decision through the terminal write or interrupt.
+For a redeemed attachment, the bridge MUST enforce current `message` permission before applying
+each input or resize frame, and current visibility before releasing replay or live output.
+Bind both to the original holder, target lifecycle and serving epoch. On withdrawal, close
+admission and settle or fence in-flight callbacks before commit so no later terminal write or
+output release can use the old decision. Receipt of bytes on a session subject is not handoff
+to the terminal. When the bridge closes an open attachment for policy, only the authenticated
+holder of that session receives its §13.6 `end` reason `closed` on its bound control route.
+This is not process exit or despawn. Refuse an unredeemed offer, including one issued before
+the withdrawal, with `permission-denied`, `not-executed` and `attachment unavailable` to the
+authenticated holder. Invalidate that offer under the withdrawal fence so a later gain cannot
+redeem it. If the §13.6 one-use create already won, close the `issuing` row and revoke the pair;
+no finalize may release it. Do not claim a session row was consumed before its create. Neither
+response carries replay, terminal output, target or rule detail.
+
+Before the serving endpoint releases a signed governed offer, the trusted auth path records
+it create-only at `attachoffer.<sessionId>` in the space's §13.12 auth store. Record the
+signed-offer digest, expiry, holder principal and lifecycle, target principal and lifecycle,
+serving endpoint and instance, holder and serving epochs, and the verified authorization
+position at issuance. The endpoint must obtain confirmation for its own offer under the
+issuance fence. Neither endpoint nor holder gets native access to the receipt. An uncertain
+create is reconciled against the same key and digest. This is not the §13.6 redemption row.
+
+The authorization interval is per `(space, holder principal and lifecycle, target principal
+and lifecycle, serving endpoint and instance)`. It covers a continuous run of positions at
+which both required permissions held for that pair. A withdrawal **ends the interval at its
+own committed position**. There is no later offer-row update to wait for or lose in a crash.
+A gain starts a different interval. Creation, redemption and restart must be able to prove
+continuity from the offer's position through the release fence, using the complete ordered
+policy/audit history (§15.3, §15.6) and applicable authority and lifecycle changes (§15.5,
+§15.10). Allowed decisions at issuance and redemption do not prove permission held between them.
+Retain this evidence while the offer can be used or an admitted redemption is unsettled. If
+a placement cannot order and retain all required changes, do not enable governed attachments
+there. A recovered receipt is evidence of preparation only; losing the interval proof leaves
+redemption closed even if permission was restored.
+
+Require the authenticated redeemer to be the recorded holder. Order offer release, one-use
+§13.6 create, finalize and credential release against withdrawal. For an otherwise valid,
+unconsumed offer, a proved loss since issuance or an offer creation that loses to withdrawal
+returns `permission-denied`, `not-executed`, `attachment unavailable`, with no grant. A proved
+stale holder or serving epoch alone returns `expired`, `not-executed`, with the same message;
+a verified permission loss takes precedence. Unverifiable authority, epochs or continuity
+return `unavailable` without disclosing the target. Report `not-executed` only if no effect
+could have begun. If a create or finalize may already have won, reconcile the original
+session instead of issuing again; apply the close rule above. Keep §13.6's one-use conflict
+for an already redeemed grant.
+
+The authority MUST NOT issue or retain a covering command or session grant unless it verifies
+that every Manager and bridge reachable through that grant enforces these checks. At enablement,
+refuse the whole write if a required path cannot enforce them. Enabling governed attachment
+checks does not authorize stopping a holder to make that path fit (§15.11). If an enforcing path later fails, contain the affected
+grants, outstanding offers and sessions under §15.5. Neither broker admission on an owner row
+nor an optional handler check is sufficient.
+Do not issue an actor pin on a mode with no actor token. A separate caller-side `call` forbid
+still requires §15.20 enforcement.
+
+A relay MUST use the initiator recorded when work was admitted. A run's actor inherits the
+starter's forbids but gains none of the starter's access (pending owner decision 6, §15.9).
+Check a turn to an existing agent for the run's actor and that target before sending its notice
+and before handing over its brief. Recheck anything not yet released against current policy at
+release, even if the target pulls for it. Admission or storage of a first copy is not handoff
+or a correlated reply. If a forbid commits before handoff, withhold that copy; do not report
+it delivered. Use the original §13.6 goal ID, fingerprint, target lifecycle and accepted
+absolute turn deadline. Refuse governed run-turn admission before any notice if it has no
+finite accepted deadline. At acceptance the goal owner records an `unclaimed` handoff marker
+in durable private relay state keyed by the original goal reference and fingerprint. Every notice, pull,
+retry and release worker consults the same goal fence. Check current policy before the
+conditional claim. Order the claim and the final handoff against the committed policy head:
+recheck before the brief leaves trusted custody, and settle or fence in-flight releases before
+confirming enforcement (§15.5). Winning the claim alone never authorizes a later release.
+On withdrawal close notice and pull admission and attempt the mutually exclusive change
+`unclaimed` to `closed`.
+A confirmed close, with every release path requiring the claim, proves there was and can be no
+handoff. A missing marker, a missing `pulledAt`, a socket close or a timeout proves none of this.
+
+- If the close wins, the current goal owner commits this §13.6 terminal result fact: `state: failed`,
+  `data: {code:"permission-denied", handoff:"not-executed", reason:"turn unavailable"}`.
+- If a claim won or its result is unknown, withhold further release. A status read before the
+  original deadline reports the goal's recorded nonterminal §13.6 state with `handoff: "unconfirmed"`,
+  or the winning terminal if one is present. Do not invent a `pending` terminal or state. Do not reoffer the brief. Reconcile only the original
+  goal: a valid yield or previously committed terminal keeps its ordinary result. At the
+  original deadline the current goal owner first checks for a winning terminal, then reads the
+  handoff marker under the same goal fence. If `closed`, finish the `not-executed` branch above
+  even if the closer crashed before committing the terminal. If still `unclaimed`, close it
+  conditionally and use the winner. If the read confirms no marker or the claim won without
+  a confirmed outcome, do not infer non-execution. Fence further handoffs, late checkpoint
+  creation and resume effects for this goal. If it has an unsettled §13.6 checkpoint, attempt
+  its one-use `expired` settlement and read the winner. Keep a prior `expired` or `resumed`
+  fact unchanged; `resumed` alone proves neither handoff nor successful completion. If no
+  checkpoint was created, require a leader-confirmed absence under the fence; a failed read
+  cannot stand for absence. Reconcile any earlier independently verifiable terminal before
+  writing. With no winning terminal, commit the terminal result fact at the original deadline
+  (or recover that decision after restart): `state: failed`, `data: {code:"deadline-exceeded",
+  handoff:"unconfirmed", reason:"turn-deadline"}`. This says the wait failed; it does not say
+  the harness never ran. A lost store reply requires rereading the winning fact. If the store
+  cannot be read, return `unavailable` with the original goal reference, never a fabricated terminal.
+
+Both branches use first-terminal-fact-wins. A later observation cannot change the terminal,
+start a second effect, or extend the deadline. None of these reports names the target or rule.
+The once-task `turn-unconfirmed` command is not a run-turn report. Refuse an enabling write that depends
+on a run host unable to record this outcome. After enablement refuse a new unsupported
+admission; a later enforcement failure follows §15.5. No ordinary DM, reverse grant or further
+wake is part of this settlement. Suppress §14's terminal set-change notice arising solely from
+that withdrawn turn; a content-free body is still a directed wake. Do not suppress a separately authorized notice for an
+unrelated turn. Do not recall content already handed over.
+
+On a reply path accept only a reply correlated to an open request by responder or holder,
+caller, nonce and request identity, or a trusted notice bound to the admitted work and the
+recipient lifecycle. The notices are the daemon's outcome and take notice, a directed mention
+wake checked against the original post and target below, a status, and a run host's first or
+repeated notice for a checked turn (§14). Drop any other record on this
+path. A valid reply remains authorized under the original request's deadline and transport
+guarantees after a policy change. It does not require reverse `message` access. Reissue may
+still lose a reply in flight. A new direct message with `replyTo` requires a new decision.
+
+In a mediated space, bind a mention's unique visible target and lifecycle at the original
+post's publish position (§4). The service that authenticates and admits the original post must
+preserve those facts, or the directed-delivery service must reconstruct them from authenticated
+records ordered with admission: the source incarnation and sequence, sender lifecycle, its
+authority to post on that channel and the visible resolution that selected one target lifecycle.
+A present roster does not prove them. Without that evidence disable directed copies and wakes on
+that path. This does not refuse an otherwise supported forbid write or block an authorized ambient post. Before a directed copy or wake, verify the sender's current reach
+to that same lifecycle and the target's current channel read. If publish-time resolution or
+the handoff binding cannot be proved, do not send a directed copy or wake. Never resolve a
+successor from the display name during delayed processing. The ambient post remains. A conforming client MUST wake on the daemon's notice
+only. The raw live post remains ambient, including for a target allowed to read it. Its
+publish acknowledgment says nothing about mention resolution, copy or wake. Before looking up
+names, apply the deployment's finite per-post limit to the number of submitted mention entries,
+including repeats. If exceeded, produce no directed effect for the post; do not choose a
+prefix. A later revision fixes a common limit. In the admitted set, an absent, hidden,
+ambiguous, unproved or message-forbidden target produces no targeted copy, wake or identifying
+sender notice. The ambient post has the same result in every case.
+
+Only §4's independently proved case, a uniquely resolved target the sender may discover and
+message but which may not read the channel, is eligible for a sender notice. Recheck disclosure
+at release. Include only the sender's own channel, message ID and submitted names that still
+qualify; no other roster identity, rule, counts or reason. If none qualify, send no notice.
+Use a checked disposition bound to the original and the sender lifecycle as in §15.14, not an
+unchecked DM or a reply to a caller-chosen destination. Missing evidence makes that notice
+unavailable, not an evaluated denial. A decision about when a sender learns a DM outcome does
+not change the separate channel publish acknowledgment.
+Before enabling a mode that can refuse a directed mention, inventory issued and obtainable
+receiving sessions, including offline clients and queued posts. Require a verified receiving
+path that implements the checked notice as the only protocol-directed wake. An older client
+that automatically wakes on the raw `mentions` field cannot retain that route in the resulting
+mode. Preserve its independently entitled ambient channel read through a supported replacement,
+or refuse the enabling write in full and leave its current session and policy unchanged. Tell
+the writer the feature is unavailable without identifying another member's clients, versions or
+counts. Do not interrupt the session merely to pass this check. No declaration by another session, and
+no pending label, establishes enforcement. After enablement refuse incompatible admissions and
+renewals. If the check later fails, contain the affected path under §15.5 and report what is
+unconfirmed. Do not suppress an authorized ambient post or loosen the channel's read decision.
+This governs wakes the protocol directs. It cannot stop a recipient from choosing how to react
+to text they are independently entitled to read.
+
+### 15.14 Direct messages
+
+Enable message mediation at the first policy revision whose decision can refuse a direct send:
+a baseline that withholds universal `message` or `discover` among agents and people (dormant
+until the baseline encoding exists, §15.8), or a forbid
+covering either action on an agent or person. Fence the switch with that write. For this switch and for the independent role switch (§15.15), verify the replacement reader
+before committing the enabling write. Retire the old path and admit the checked path under the
+same §15.5 fence. Do not report the switch applied until the daemon confirms the revision,
+superseded credentials are revoked, eviction is verified and the consumer and handoff fences
+are complete on all affected profiles, including admin and service credentials. Once enabled,
+DM mediation stays on. Intake keeps the direct-message retention
+limits. During an outage messages may accumulate, publication may fail, and configured limits
+may discard originals before evaluation. No outage permits unchecked delivery.
+
+Before the switch, the authority MUST verify that every broker eligible to host the mediated
+streams supports the configured recovery mechanism. The reference implementation targets NATS
+Server 2.15.3 for new DM mediation. This does not change the broker minimum for other stock
+spaces. Broker version alone is insufficient. Before enabling, verify that each retained
+original to be migrated keeps its authenticated recipient pin, or proof that it was unpinned,
+and its original identity and lifecycle bindings. Fence new ingress at the same cut. Verify
+the actual private storage, receipt, read, settlement and recipient handoff grants across all
+placements and profiles. Require a compatible checked reader and a confined destination. The
+reference NATS binding MUST refuse DM mediation until §13.9 defines the wire rows for its
+intake, private storage, settlement and handoff. This revision grants none of those new rights;
+passing a broker capability test or setting a deployment option cannot enable them.
+If any of this cannot be proved, refuse the enabling write without changing policy; never
+strip a pin or silently discard retained work to complete migration. Once mediation is on,
+an incompatible placement, restart or restore MUST NOT reopen unchecked delivery (§15.26).
+
+Only the daemon may write to the path a recipient reads. Deliver a record the deployed reader
+accepts with the original authenticated sender. Otherwise compatible readers MUST be admitted
+first (§15.26). Capture each original once. Identify it by the incarnation and sequence of its
+intake stream and bind it to the sender and recipient lifecycle intervals containing that
+position. Do not compare it to a delivered stream's sequence. Order activation and retirement of both
+aliases against intake positions in that stream. Retain the original bindings for as long as a
+retained original or copy can depend on them. If custody of a binding is uncertain, withhold the
+copy. With no valid sender interval, drop it without an outcome. With a valid sender but no
+recipient interval, make no copy and give the hidden-recipient outcome. A successor at either
+alias cannot acquire the message. Validate the delivered envelope under §5. The daemon MUST
+authenticate the original sender from intake evidence, not from an envelope claim or its own
+publish identity.
+
+For an allowed original, store the copy and a private receipt atomically, conditional on no
+prior disposition for that original. The reference uses one JetStream atomic publish batch on
+one stream configured with `allow_atomic`: the private receipt starts the batch and the copy
+commits it. Neither part is readable as a committed record on its own. Key settlement by the original intake incarnation and sequence, not by an envelope ID
+or a finite deduplication window. Preserve the envelope ID and verify the original stored headers
+under §5. Do not copy the sender's transport deduplication header to the repost. If the daemon
+uses a broker deduplication key, distinguish each full intake identity and record kind; two
+originals with the same envelope ID must still settle independently. At ingress preserve any
+authenticated recipient-lifecycle pin, including a pin for an offline recipient, in the original's
+trusted evidence. Refuse a send path or migration that cannot carry it; never resolve the alias
+afresh in its place. Before making a copy, compare that pin with the verified recipient lifecycle
+at the original intake position. A proved mismatch gets no copy. For a valid sender the
+addressed lifecycle is absent: use the same no-reachable-recipient answer and timing whether
+the alias is empty, has a hidden successor, or has a visible successor. Do not decide or report
+refusal against the successor. For a pinned send the visible-recipient refusal applies only
+when the pin matches a visible recipient and the sender lacks `message` permission. If the pin or intake
+binding cannot be verified, hold the original unresolved rather than treating it as a mismatch.
+
+Apply §8's age and count from original intake on the original sender-to-recipient subject.
+Every newer stored original on that subject counts, including one later refused without a copy.
+Private copies, receipts and control records do not advance that count or restart the age.
+
+Before acknowledging a copied original, confirm the exact durable receipt. For an evaluated
+original that gets no copy, condition its terminal disposition on the same absent disposition
+as the copy commit. Only one can win. Order the first durable disposition, including the actual
+batch commit, against the policy revision used to decide it. If policy changes first, decide
+an unsettled original again. If storage wins first, the withdrawal census MUST include its
+waiting copy. Close old write admission and settle or fence in-flight writes before declaring
+the census complete; an uncertain commit is not an absent copy. Confirm the durable disposition and record any outcome
+owed to the original sender in that commit before acknowledging intake. An invalid sender produces
+no outcome. Unknown provenance is not proof of an invalid sender or absent recipient; hold
+unresolved intake within its retention limits. After an uncertain write, reconcile by reading
+its exact disposition; a missing reply does not authorize repeating the write. Keep the record
+while unsettled intake, a retained copy, or an outstanding outcome can depend on it. Recovery
+of an owed outcome uses the same original and sender lifecycle and must not duplicate it.
+Storage evidence does not establish delivery or present read access. A person key is
+a policy identity: resolve the addressed principal to its verified person and deliver only to
+the addressed principal. No person-wide mailbox or fan-out to the person's sessions is defined.
+
+Before committing a switch or later denial, close affected reads on every issued profile and
+fence any old subscription, pull, acknowledgment, destination or trusted handoff that could
+still release or settle an unchecked original or copy. Withdraw the stock DM
+fetch and acknowledgment grants on such paths and verify the old credentials and consumers can
+no longer use them. At each mediation switch, retire the affected pre-switch consumers,
+including lifecycle DM inboxes and admin DM history consumers for DM, and shared role
+consumers for TASK. Preserve authorized backlog and settlement evidence before deleting the
+old consumers under a provisioning fence. Verify absence and settle or fence pending pulls,
+acknowledgments and their destinations through restart; deleting a consumer alone does not
+recall a release. Leave the other plane's consumers alone unless its own fence requires it.
+The daemon writes the copy to private storage. A trusted reader owns the
+native fetch and acknowledgment there. For each read it verifies the addressed recipient's
+lifecycle and current entitlement, then releases only the authorized copy to that recipient's
+bound destination. The recipient cannot fetch the private copy directly or choose a different
+destination. A client acknowledgment settles only its own authorized handoff. Recheck every
+unacknowledged copy at cutover.
+Do not lose acknowledged intake outside the stated retention and storage limits or store a
+second delivered record for one original. On migration or restore, verify original identity,
+recorded disposition and store continuity before allowing any old or new handoff to release.
+Later losses of reach must be ordered against copy release and apply to waiting copies. Select disallowed copies by original identity, even where
+one alias subject contains several lifecycles' records. Until selective removal is verified, a
+trusted reader MUST control the recipient's read of that subject and withhold disallowed copies.
+If the boundary cannot be verified, keep affected release closed (§15.5).
+For each disallowed waiting copy, durably record withdrawal against its original identity. It
+cannot be released again after a later gain, even if its bytes are retained. The intake receipt
+remains evidence that the copy was stored. For a copy proved never handed off, commit the owed
+refusal with its withdrawal. A prior or uncertain handoff cannot justify telling the sender that
+nothing reached the recipient; reconcile outstanding attempts without reopening release. A timeout
+alone is not a withdrawal. Remove an entire subject only if every copy on it is disallowed.
+Preserve allowed copies and their acknowledgement state. Confirm this boundary before reporting
+success (§15.5). A client may already hold a copy. This section does not prescribe an intake subject or stream transform.
+
+> **Pending owner decision 3.** The recommendation acknowledges storage at publish and reports a refusal asynchronously after the daemon evaluates the message.
+
+A broker acknowledgement means stored. The daemon sends an outcome only for an evaluated send
+it did not deliver. For a visible recipient with no allowed `message`, report refusal without
+naming a rule. For a hidden recipient or a name verified to have no reachable recipient,
+report no reachable recipient by that name, with the same answer and timing. Missing evidence
+is not an evaluated refusal. When discovery is scoped, resolve a send's target from the
+sender's verified visible set before checking name uniqueness. A hidden name is absent for this
+read; a raw presence lookup is not proof of scoped resolution. Refuse an incomplete read rather
+than using a partial candidate set. No outcome is sent on delivery or when intake discarded the
+original before evaluation.
+An acknowledged send without an outcome has unknown delivery status.
+
+Write the outcome directly to the sender's read path as a control record. Bind it to the sender
+lifecycle and the original's intake identity. An outcome MUST NOT go through message intake,
+require a reverse grant or produce a further outcome. The same outcomes apply to a person's web
+session. The refused recipient receives neither notice nor content.
+
+> **Pending owner decision 9.** The recommendation retains content-free refusals for the target's controller and the space owner, subject to visibility and a deployment retention limit.
+
+Record refusals separately from the §15.6 audit trail. Record time, action, sender and target,
+without content or rule ID. Count repeated attempts from one sender to one target in one entry
+per interval. The deployment MUST set retention. Only the target's controller and the space
+owner may read the record. Either reader, including the space owner, must be able to discover
+both sender and target to receive the entry or its count. Derive refusal history pages and their continuations from those visible
+entries only. Give no indication that any other entry exists.
+
+### 15.15 Role requests
+
+`message` on a role authorizes entry to its queue, not delivery to any particular holder.
+Compile the `svc.<role>.<sender>` publish row only for allowed roles, under §15.11. With
+mediation off, holders may keep the shared queue subject to §15.10 and the eligibility check
+below. If scoped discovery is on but mediation is off,
+the registry MUST give a holder the task stream's creation time needed to bind a role it holds.
+Verify the request's accepted holder lifecycle and current role before returning only that time
+for the stream it may bind. If the binding cannot be verified, return no timestamp. The holder
+MUST NOT have task `STREAM.INFO` in a scoped space.
+
+Keep shared delivery only while the authority proves that every admitted holder can receive
+every original it might fetch, including redeliveries. Enable and fence role mediation before
+any policy, holder admission or change of reach that could make one such delivery forbidden,
+even if there is only one holder or every holder would be refused. Do not rely on the current
+queue being empty. In a scoped space a shared bind must also prove the stream incarnation and
+confine all bind metadata and deliveries. If native consumer info would expose hidden-dependent
+counts, withhold that grant and use a verified confined binding. If shared binding cannot meet
+these conditions, mediate or refuse enablement before opening access.
+When mediation is on, retain each queued request as one item that no holder can read directly.
+The daemon owns the native TASK body read and settlement. It releases a copy only to the
+eligible holder's bound lifecycle and attempt; a holder cannot bind a native consumer to read
+that original or fetch another holder's copy. Withdraw the holder's stock TASK fetch,
+acknowledgment and take grants. Before committing the switch or a later denial, verify that no
+prior credential, consumer, surviving delivery destination, admitted pull, take or acknowledgment
+can release or settle work outside the new authority. Fence concurrent issuance as in §15.5.
+Keep release closed if any outstanding attempt or destination cannot be accounted for.
+
+Order asks within each role by arrival at the authority. Authenticate the asking holder's
+current lifecycle and role and bind the sender to its original intake lifecycle. For each ask,
+use the lowest original intake sequence still waiting whose sender may message that holder.
+Select, claim and release under the same verified policy revision; if it changes first, do
+not release the old selection. Do not remove an item skipped for that holder. If missing evidence could change which
+item is first, withhold release. A bounded scan may resume past verified skips only while its
+ask, holder, policy, stream incarnation and prefix of queued and claimed work remain valid. Restart
+from the earliest affected position when they change. A scan limit is not an empty queue. A
+retired holder cannot receive a pending release. Never substitute a successor for a retired
+original sender; if that sender may no longer message the holder, skip the original for this
+holder. Loss of permission to enter the role queue bars new entries. It does not remove a
+previously admitted original or skip it on that ground: release it in order if the original
+sender may still message this holder and the other claim conditions hold. Verified removal of
+the stored queue item ends its eligibility but does not prove completion. If loss or retirement races an
+admitted handoff, settle or fence it before any reassignment. This order does not guarantee
+delivery order across holders.
+
+Bind each release attempt to the original sender, role, stream incarnation and sequence, the
+holder's lifecycle, and a fresh attempt identity. Claim and cancel contend on the same durable
+record. Confirm the claim before handoff. As in §8.1, the first winning claim ends the sender's
+cancellation window; returning it for redelivery does not reopen cancellation. At cutover a
+verified legacy take keeps cancellation closed. It does not confer a mediated attempt: settle
+or fence the legacy handoff and require a fresh authorized claim before any further release.
+For the current attempt, return and acknowledgment contend on its recorded revision and cannot
+both win. After an uncertain transition, read the authoritative claim and removal records for
+that original and attempt before resuming; a timeout authorizes neither a repeat nor a return.
+Apply §8.1's delete/recreate barrier or an equivalent exclusion through the actual deletion.
+Merely comparing creation times before deleting by sequence cannot protect a replacement stream.
+Confirm removal of the exact original in the same stream incarnation before reporting completion.
+Return unacknowledged work only after the old attempt can no longer release or settle. A returned
+request keeps its original position and identity; decide again before releasing a new attempt. A body release does not complete the request. The daemon owns settlement of the
+original; the stock take-after-pull protocol in §8.1 does not authorize mediated delivery.
+The stock empty-control-state restore in §8.1 MUST NOT reopen a mediated queue. Restore each
+original with its sender lifecycle, first-claim or cancel decision, attempt and settlement
+state, including removals and notices owed. Verify continuity with later decisions and fence
+old holders before resuming. Missing proof keeps release, cancellation and settlement closed;
+a restored request is not evidence that it waits or can be cancelled.
+
+A request no reachable holder asks for stays waiting. Authenticate status, cancel and retries
+against the original sender lifecycle as well as the original request. On an authenticated
+lookup, absence, a different lifecycle and an unproved original sender binding MUST give the
+same unknown-request reply, including for a cancel retry. It discloses no request state and
+changes none. Keep uncertain work unresolved internally. A service-wide inability to perform
+lookups may return one fixed unavailable response independent of the named request. Report
+the same waiting state whether no holder exists or none is reachable. A waiting request
+produces no refusal outcome. A client may stop waiting on its own deadline. A holder
+list, status or take notice MUST NOT name a holder hidden from the sender. Omit hidden current
+and previous holder fields and timestamps that depend only on a hidden holder. Use the same
+omission when those fields are absent. Apply this projection to each answer and retry. The
+original sender may observe its own request's first claim, loss of cancellation and settlement,
+even if the holder is hidden. A take notice may report that first claim without identifying
+the holder. Do not send an extra notice merely because one hidden holder replaced another.
+Whenever DM mediation is on, deliver an owed take notice as a checked control record bound to
+the original and its sender lifecycle (§15.13), even if the role queue is still shared. Never
+put that notice through ordinary DM intake or give it to a successor. Do not promise that a
+request is cancellable when its claim has already won. A diagnostic read may show only reasons the reader may know.
+Use the same reason when no holder exists and when no holder is visible to the reader. It never
+returns a body or an undiscoverable party. A later revision defines the reply and notice encoding.
+
+### 15.16 Scoped discovery
+
+Scoped discovery is one setting for the whole space. A `discover` forbid or a baseline that
+withholds `discover` MUST NOT be stored while it is off. A member can block messages without
+turning it on. Once on, the setting stays on. No reverse migration is defined.
+
+> **Pending owner decision 7.** The recommendation enables hiding in all governed spaces through a safe first hide or a space-owner switch with advance notice of session interruptions.
+
+**Entry is unavailable in this revision.** Here a governed space is a user-auth space with
+§15 policy writes enabled. Policy writes and scoped discovery are separate settings. Creating
+an otherwise supported space without requesting scoped discovery starts it unscoped, including
+when creation requests policy writes. Each other requested setting must pass its own requirements.
+Do not treat installation or a create request as permission to enable policy writes.
+
+Refuse scoped creation and every off-to-on transition, even in an empty space. A restore,
+import or migration that would create a scoped space or turn discovery on is such an entry.
+A restart of the same space in its existing mode is not. Keep supported independent withdrawals
+available in the existing mode. For each refused entry, report the outcome to its caller:
+
+| Request | State and reply |
+| --- | --- |
+| Create in scoped mode | Create no space. Tell the caller scoped creation is unavailable and no space was created. Never substitute unscoped creation. |
+| Space owner requests the switch | Keep discovery off and prior admissions unchanged. Tell the owner scoped discovery is unavailable and nothing from the refused request was stored, including any rule submitted with it. |
+| Member requests a first hide | Keep discovery off. Tell the member hiding is unavailable, nothing from this request was stored and no request was sent to the space owner. Create no owner request or access-state entry for it. Give the same refusal whether the named target exists, is absent or is hidden from the member. |
+| Restore, import or migrate into scoped mode | Tell the caller scoped entry is unavailable and the operation was not applied. Create no new space; leave any existing destination unchanged. Do not retry in unscoped mode. |
+
+None of these refusals queues a later switch, asks the owner to approve it or returns census
+counts. Apply this unavailable-entry response before any target lookup; §15.18's ordinary
+ID-lookup response does not take precedence here. A restore or import into an unscoped space
+also refuses the whole operation if it would store a forbidden `discover` rule or a baseline
+that withholds discovery. Do not ignore that rule and restore the rest. A separately submitted,
+supported unscoped operation keeps its own result.
+
+On a restart of a previously scoped space, retain the committed setting, rules and admissions.
+A restart does not prove that the current binary can serve them. Before opening any scoped
+listener, issuer or reader, verify the stored mode, non-rollback continuity, client declarations
+and all required wire and destination bindings under §15.26. If any is missing, start only in
+fenced recovery: no viewer content, listing, new admission, renewal or bulk fallback. Report
+scoped service unavailable to the operator. Allow independently authenticated repair, isolation
+and supported withdrawals under §15.5 without reopening a read or reporting enforcement that
+has not been verified. If these operations cannot be isolated, refuse service startup entirely.
+Do not overwrite a scoped space with an empty or unscoped one to make it start.
+
+The entry procedure through the end of §15.16 applies only after the event-post binding (§15.22), listing
+schemas and trusted reader (§15.17), and session declaration encoding (§15.26) are specified,
+implemented and verified. Under that later procedure, a new governed space must verify the
+same scoped services, issuers, grants, client declarations and confined request and reply
+paths required on an existing space's switch. Each supported client must be able to obtain
+its own accepted listing generation and reach the scoped reads on authorized rows. A declaration,
+a bootstrap confined to retiring a lifecycle, or a raw store read cannot establish those paths. Refuse scoped
+creation or the whole switch if any required binding is unspecified or unimplemented. After
+those checks a newly created governed space starts scoped and cannot admit a client that lacks
+the declaration. An existing space switches
+by an explicit act of the space owner or as part of a member's first hide. The size bound MUST already be on. Both switch paths require the §15.11 withdrawal
+reservation for the resulting scoped mode. The owner's choice to interrupt an incompatible
+client does not waive that check. For a member's hide, verify that no session would be stopped and that every admitted session still
+able to reconnect has declared scoped discovery, including asleep and offline sessions. Check
+each session with its credential. Commit the switch and hide together or neither. If any check
+fails, including the withdrawal-capacity check, refuse the hide, tell the member hiding is not
+yet available and the space owner has been
+asked, and show that request in the space owner's access state. Return no census counts to the
+member.
+
+Before a space-owner switch, show how many principals will be reissued, how many live sessions
+lack the declaration and would stop, and, separately, how many admitted offline sessions have
+unknown support. The owner may choose to proceed despite interruption, including refusal on wake
+of an old client (§15.26). These administrative counts are an exception to §15.18. Show the
+other effects: event posts move to a separate rail, grant patterns cease to reach other owners'
+agents' events, the admin profile loses its read of every payload, and retained reads under a
+pattern or of event channels go through the trusted reader. Explain that pre-switch posts a
+managed agent made under its own event name count as events, even if intended as ordinary posts.
+
+For that later switch, persist one cut ID and the prospective interruption set before staging.
+Stage the complete replacement, frontiers and mapping behind verified barriers that hold both
+old and new traffic. Reconciliation must distinguish these temporary fences from ending an
+admission. Do not spend the owner's interruption authorization, revoke a holder solely for this
+switch, or irreversibly close its live session before the mode decision. If the placement cannot
+hold the old path safely during final verification without such an interruption, refuse this
+switch without attempting it. An independently authorized lifecycle stop is a separate operation.
+
+Commit the switch, mapping and authorized interruption set together while all affected paths
+remain fenced. Give each staged cut one durable terminal decision, either `aborted` or
+`committed`, never both. On refusal or restart, the space policy authority first fences every
+prior committer for this cut. Read its decision from the authoritative, non-rollback history.
+If no commit has won, conditionally record `aborted` against this cut's still-staged state in
+the same decision order as commit. A late commit cannot win after abort. If the conditional
+write loses or its reply is lost, read its terminal winner. Never resume the uncommitted
+switch after a crash. A new attempt needs a new request and cut ID.
+
+On verified abort, release the switch-only barriers and recover the prior mode and still-current
+admissions; never undo an independent withdrawal. On verified commit, finish the authorized
+stops and recover forward. If prior writers cannot be fenced, the staging record is missing
+without continuity proof, or the terminal decision cannot be established, open neither path.
+Keep both fenced until the authority proves the outcome, report the unresolved cut to the
+operator immediately, and allow authenticated repair and withdrawals as above. No timeout or
+operator retry picks the winner. Do not report a refused switch after its commit.
+At commit, revoke every credential still carrying a withdrawn read and verify eviction without
+waiting for a batch (§15.5). Include the raw account-info grant and any listing-generation
+bootstrap read that fails §15.10 destination confinement. A read of one's own accepted row
+is not an account-wide browse. Its key restriction does not by itself confine its reply.
+Before switching, provide a confined way for a supported client to obtain its own generation
+under §13.15, or refuse the switch. Fence outstanding reads and their old destinations. Census
+all issued and obtainable profiles. Reissue and reconnect only affected bindings, in batches
+under §15.10; withdrawing a native read or bootstrap row is a change. Leave genuinely unchanged
+bindings connected unless verified containment itself interrupted them (§15.5). An offline
+holder takes its authorized replacement on its next wake or renewal. Remove every consumer those reads created,
+including presence and registry watches, or verify it cannot deliver to any destination a client
+still holds. Fence the old event publishers and history consumers (§15.22, §15.23). Establish
+the §15.22 event-post frontier for memberships already open before admitting posts on the new
+rail. Report the withdrawal applied only after the whole boundary is confirmed. Report a replacement separately
+as pending until its connection is accepted, or report verified disconnection rather than a
+successful reconnect. Retain the prior credential's recorded renewal deadline for that report
+(§15.10). Later hides reissue only viewers whose
+compiled rows change. Removing a hidden agent's event rows or a pin to a hidden person's session
+does not withdraw ordinary posts under their channel names.
+
+### 15.17 Scoped reads
+
+The registry answers `agents`, `channels` and `endpoints` for the calling credential. A page
+uses one verified snapshot of policy and authoritative input. Bind the §13.20 recorded ceiling
+to the credential actually accepted for the connection carrying this request (§9, §15.23).
+A disclosure read of an active issuance record alone does not establish that acceptance. Fence
+final serialization and release against retirement of that binding and a change of policy. Refuse an incomplete read with a fixed answer that names no hidden entity. Every
+continuation uses its own request and proof; an earlier cursor carries no authority.
+
+Filter before ordering, grouping, or applying row and byte limits. Derive continuations only
+from visible emitted rows. The endpoint continuation in §13.20 is a name boundary, not a lookup;
+its behavior does not depend on whether a row exists at that name. `agents` projects presence by
+visible principal, including nested channel modes, before counting. A scoped agent reads the
+roster when it acts. It has no raw watch and no live roster feed. `channels` projects by visible
+concrete name and returns visible counts and a join cursor with a separate position for each
+source stream (§15.23). A later revision defines the `agents` and `channels` wire schemas. Do not
+serve these reads or enable scoped discovery before those schemas and the reader are available.
+
+In a scoped space `endpoints` MUST include every discoverable endpoint, with no commands when the
+caller holds none. Filter `[name, owner]` before grouping, paging or inspecting instances of that
+name. For each visible instance and target, intersect that instance's declared forms with the
+accepted request ceiling and its applicable `call` decision, including a service-owner rule
+enforced at instance admission (§15.20). For the same declaration, form separate command
+entries when the permitted forms or target combinations differ. Never union A's and B's
+coverage and attribute the result to both. If B has no covered form, only A contributes to
+the command even if both declare it. Apply §13.20's scoped `instances` rule. From those
+results compute covered forms, target positions, literals and the marker
+for a command too large to project. Apply §13.20's other-value and wildcard markers only within
+that authorized domain; neither grants access to a hidden target or instance. Nothing from a
+hidden instance or target may affect these fields. A listed form does not guarantee instance
+admission. Withdraw wildcard endpoint `describe`. Keep concrete `describe` only on a route where
+the caller has an authorized callable form on that route. An instance-only form gives neither
+class nor scatter `describe`. Bootstrapping the registry gives only the authentic contract
+closure of the listing command, not a general permission to describe it. Project the instance,
+clusters, commands, attributes, events,
+record keys, targets and schema references for that viewer before returning a descriptor, even
+one declared public. An inline document and the complete closure reachable from a returned
+digest must meet the same disclosure rule. Do not return an unfiltered cluster digest in place
+of the projection. Never rewrite a command schema under its declared digest. If its authentic
+contract cannot be disclosed safely, withhold that declaration. For each artifact fetch, verify
+that the digest is reachable from a declaration the viewer may see now and that its authentic
+closure is disclosable. A digest known from an old descriptor is not authority. Refuse an
+unreachable digest as an unknown one. Fence raw caller reads; a cache hit and an independent
+fetch both need the same check at release. Bootstrap the registry with the authorized listing command's
+contract only; neither its descriptor nor its references may advertise other surfaces by default.
+
+The following inventory lists the scoped reads this revision specifies. Every row MUST have a
+conformance check. An implementation MUST map every field of an answer a server component writes
+that carries a principal, a channel or an endpoint to a row of this inventory, to a `message`
+path (§15.13) or to an observation §15.18 states, and MUST NOT serve an unmapped field in a
+scoped space. Conformance includes a census of those fields. Projection (§15.18) applies to
+every server answer, listed or not, and to the final answer as well as to its inputs. Inventory
+native broker reads and derived fields for every issued profile, including §14's run-operator
+records Direct Get. Map broker-derived fields and totals too, even if they name no record.
+If a hidden record alone can change a returned total, project it from visible inputs or withdraw
+and fence the native read. This includes the account storage total in `$JS.API.INFO`: shared
+resource contention (§15.18) does not entitle a viewer to the account's byte count. Apply the
+same confinement to any presenter of the total. No viewer may retain a native read that can
+return an unprojected governed record.
+
+| Read | Required scoped behavior |
+| --- | --- |
+| Presence Direct Get, watch creation and consumer info | Replace with `agents`. Project nested channel modes. |
+| Registry `STREAM.MSG.GET`, Direct Get, watch creation and consumer info | Replace with `channels`. |
+| Durable channel members, by channel or family | Filter channel keys and member IDs, including offline members, before grouping. |
+| Presence and registry `STREAM.INFO` by subject filter | Withdraw. |
+| Chat `STREAM.INFO` | Withdraw. Return visible counts and join positions through `channels`. |
+| Event payload `STREAM.INFO` | Withdraw. |
+| Own-owner and concrete event channel and payload reads | Apply the Appendix B event-payload rows for the viewer's profile. Enforce by name, publisher and record form (§15.22). Use the trusted reader for retained records. |
+| Channel patterns on the chat rail | Keep ordinary posts under matching names. Move managed event posts off this rail. Preserve eligible own-owner reads under §15.22. |
+| Isolated plugin channel live and retained reads | No governed EXT read is specified. Refuse an admission or switch that relies on one (§15.23). A legacy plugin name reads its CHAT original under the CHAT rules. |
+| Observer and admin channel membership feed | Project for the governed person or refuse to issue the profile. |
+| Daemon's boot and single-channel membership answer | End an exact hidden membership under §7. A family has one interval: exclude a hidden child from live delivery, family expansion and queued release without ending eligible siblings. Fence every path that previously covered the child before applying the hide. Project each answer by concrete channel. |
+| Manager run list, `run-status` and journal | Replace a hidden identity with one fixed placeholder, the same for every hidden identity, before counts and paging. A later revision names the placeholder. Whether a step was answered remains visible. |
+| DM and TASK `STREAM.INFO` and role consumer info | No viewer, including admin, gets raw stream info on either stream in a scoped space, independently of mediation. Only trusted services may use required native metadata internally. Section 15.15 confines the shared bind; never return hidden-dependent consumer counts. |
+| Stock DM and role body fetches and acknowledgments | Withdraw unchecked native grants when the respective mediation is on. Verify the replacement paths and withdrawal under §§15.14–15.15. A scoped admin has neither raw intake tap, even with both mediation switches off. |
+| Mention resolution, notice, wake and copy | Filter before resolving the name. A hidden target is unresolved. Check target channel read only after resolving a visible target. Do not send a directed wake or copy to an unresolved name. |
+| Holder list, request status and take notice | Project for the sender. |
+| Wildcard endpoint `describe` | Replace with `endpoints`. |
+| Manager `ps`, `inspect` and agent-targeted commands | Project and check each target. Close attachments on loss of visibility or input authority. |
+| Manager `status`, agent count and stop impact | Count only discoverable agents. |
+| Host reading for a run's actor | Decide every read for that actor. |
+| Preview, explanation and refusal records (pending owner decision 9) | Project names, groups, counts and both sides of a preview. |
+
+For a new durable family join, require one admitted §7 `allowSubscribe` entry and proof that
+the viewer may discover and read every channel the requested pattern covers. If a hide or read restriction excludes a child, refuse the
+family join without naming an excluded child, its occupancy, a rule or a count;
+do not silently admit a subset. Test coverage of the
+pattern, not occupancy of an excluded name. A live subscription with an exception under §15.18
+does not prove this durable join. The §15.11 decision on admitting family coverage stays open.
+
+For an already admitted family, hiding one child leaves the family's membership interval and
+siblings' acknowledgments intact. A copy already accepted in the pre-authorization INBOX is
+existing backlog even if it has not reached DELIVER or the member. Withhold it in trusted
+custody; hiding alone neither deletes nor acknowledges an existing copy. Ordinary retention
+still applies (§8). Fence any old delivery to the viewer. An unhide does not reopen a removed
+membership, synthesize a missed copy or undo retention. Release surviving backlog only after
+checking its original position, current decision and accepted entitlement (§15.23).
+
+### 15.18 Projection
+
+For otherwise identical requests, changing only hidden entities MUST NOT change the serialized
+answer body, except for disclosures this section explicitly permits. Compare nested references,
+totals, cursors, errors and before and after results as part of the body. The three broker cases
+below concern broker behavior and routing metadata; they do not let an ordinary listing reveal
+hidden entities. Do not return a count of hidden entries or a signal that any were withheld. Refuse a write naming an undiscoverable
+ID as if it did not exist, except for repair by record ID under §15.7. A refusal or its preview
+may disclose that an unseen rule blocked a tag edit (§15.2) or that a size, share, rate or reissue
+budget check failed, without disclosing any hidden row, count or identity. A budget refusal
+gives the end of the window as its only time. The space owner's switch counts
+in §15.16 are the administrative exception. In a visible run, §15.17 permits the fixed placeholder
+for an unidentified participant and the fact that a step was answered. This does not disclose
+identity-derived keys, text, counts or timestamps. An authorized recipient of an addressed DM
+or role body receives its §5 authenticated sender; reverse discovery is not required. This
+reveals only the sender attribution that accompanies that body, not a roster entry or a right
+to inspect the sender. Section 15.15 permits the original sender to observe its own request's
+claim and settlement without identifying a hidden holder. Conformance compares serialized bodies with
+the same viewer, accepted entitlement, request, visible inputs and permitted observations.
+
+On a compiled rail where the allowed set can be listed, omit hidden names instead of issuing a
+deny under a wildcard. A hidden name and an unused name outside the viewer's grants MUST receive
+the same broker refusal. This applies to principal-route pins, instance rows and channels granted
+by name. Three cases limit what the broker can hide:
+
+1. A channel `read` or `post` pattern, or a live own-owner event pattern, may cover future names.
+   Keep it only where all later targets would be allowed. Within a kept pattern deny a hidden
+   name. Before activating a newly hidden name under an existing pattern, apply its denial and
+   verify all prior covering credentials, consumers and admitted releases are fenced (§15.5).
+   If that cannot be confirmed, keep activation closed. The viewer can distinguish the refusal
+   from an unused name under the pattern and see that its credential changed. Content and listings remain protected.
+2. Withdrawing a row tells its former holder the grant changed. A literal `post` on an unused
+   channel name can create the channel, so its holder can also distinguish that from refusal.
+3. A service class address contains no owner. A class request can reach an instance whose service
+   owner hid it and receive a refusal naming the answering instance and epoch in its reply subject.
+   A hidden instance MUST refuse class and scatter `describe` before building any descriptor.
+   Use the same fixed refusal body for every hidden responder. It carries no instance, epoch,
+   descriptor, contract reference or hidden-dependent reason. The reply-subject exception does
+   not extend to caller-facing diagnostics, logs, retry hints or aggregate results. A visible
+   instance decides `describe` on the requested route: forbidding one command does not close
+   it while another remains callable on that route.
+
+For scoped scatter (§13.5), freeze the complete authorized set of `(instanceId,
+registrationRevision, epoch)` triples at send time. Obtain it from a confined scoped source
+under this caller's accepted entitlement and current decision. A partial page or raw registry
+read is not the expected set. A hidden responder contributes no entry, classification, count, completion condition
+or retry hint to a server-produced result, including as `unexpected` or `late`. A hidden-only
+set gives the same answer as no visible instances. At release recheck the caller's authority
+for the frozen visible set. If it changed or completeness cannot be proved, return
+`failed-precondition` with `scatter unavailable`, no aggregate and no details. Churn confined
+to hidden instances does not invalidate the visible set or change the answer. This is not a
+partial deadline result. Ordinary churn of a still-visible instance keeps its §13.5 meaning.
+The routing observation above
+does not authorize repeating the subject in another surface.
+
+> **Pending owner decision 2.** The recommendation permits a security-boundary claim for content and server records only after every scoped read enforces the decision and the remaining disclosures are stated.
+
+A product making that claim MUST enforce every read in §15.17, including the DM and role body
+paths when their mediation is on, and state its limits. A rule does not promise anonymity,
+suppress names in user-written text, hide the authenticated sender on a
+shared post, or hide positions in shared streams. The three broker cases above, participation by
+an unidentified party in a visible run and contention for one broker account's resources also
+remain observable. While directed mentions are ungoverned, an older client can still wake on
+an ambient mention. Such a client is not an enforcement path for a governed wake (§15.13). A hide preview MUST identify any applicable
+broker case and say what the viewer can still observe. These guarantees do not equal isolation
+in a separate space.
+
+### 15.19 Principal-route rows
+
+On the §13.21 route both `describe` and a command whose capability ends in `.read` read about
+the target and require its visibility. Every other current command acts on the target and
+requires `message`, even without a body. This includes `interrupt` and `command-cancel`. A new
+command declares which check it requires through the same capability suffix. Apply the decision
+to each eligible `grant` and `owner` form for that command on the caller's credential. Keep an
+allowed `grant` pin to its original lifecycle or omit it. No target-side check replaces that
+omission. Removing the caller's row stops new requests; it does not settle a previously queued
+`turn`. For work still held by the broker or a trusted relay, order the last release to the
+bound target with withdrawal under §15.13; if withdrawal wins, withhold the input and any
+new directed wake. If the bound target already received the input into its own process before
+withdrawal, that handoff has occurred. The target's later local handling of those same bytes
+is not another grant to send or wake. A broker acknowledgment, a relay queue insert or an
+unattributed handler reply does not prove which case occurred. Keep uncertain work fenced;
+never redeliver it to settle the ambiguity.
+
+For a governed §13.21 `owner` caller form, issue only literal target pins, including under
+the stock baseline. This applies to `describe`, reads and acting commands. Do not keep an
+actor or lifecycle wildcard, even with no forbids today: this binding supplies no proof that
+every future session serves that command. The ungoverned stock profile is unchanged. Before
+the first enabling write that would govern these principal-route rows, independently of
+scoped discovery, apply §15.11 to held coverage including future coverage. If its mandatory
+floor cannot be represented, refuse that write. In particular a still-authorized held stock
+owner wildcard over future actors or lifecycles prevents enablement: literal pins to all
+present targets cannot replace it. Leave the prior mode and admissions unchanged (§15.11).
+
+Use the §15.1 person key `[issuer, sub]` from the upstream identity provider's verified `iss`
+and `sub`. A Cotal owner string, the bearer's claims, and `sub` without its issuer are not this
+key. Verify the person's relation to each target from its authoritative lifecycle or interactive
+session record. Require both the declared command/form and a current trusted serving record.
+Bind that record to the authenticated target lifecycle, process incarnation, accepted serving
+connection, verified handler set and its §13.21 ready subscription. The trusted host must
+observe handler installation and broker-confirmed readiness on that connection and order
+changes to either with caller issuance and retirement. A broad serve grant, an agent's own
+readiness report, advisory presence or a successful request is not this record. On confirmed
+unsubscribe, handler removal or loss of the serving connection, close its record and reevaluate
+affected callers. A restart cannot reuse the previous process's readiness: require new proof.
+If the deployment cannot observe these transitions or exclude a second uncontrolled subscriber,
+it cannot enable that governed form. Loss of evidence after admission is unavailability, not
+proof of a new grant or a completed withdrawal. Include an interactive session only when its verified person key
+matches and it serves the command; an acting call to that session requires `message` to that person.
+
+For each eligible target pin owner, actor and lifecycle in the head of the caller's `owner`
+row; leave only its runtime position open there under §13.21. Keep the `owner` word, literal
+command and caller's own triple. The caller and target owner MUST match. Issue no new pin
+without positive target and serve evidence. A failed lookup of a held target proves neither
+retirement nor continuing authority: keep its §15.11 reservation, report verification unavailable,
+and contain any release whose authority cannot be confirmed (§15.5). Do not issue an unverified
+replacement or erase the pin as a proved loss. A supervised restart may keep the lifecycle pin
+only if the old runtime is fenced and no replacement runtime can receive any request under it
+before the host confirms the new serving record for the same eligible command and form. An `owner` pin cannot be used on a `grant` row.
+
+A verified launch, session admission or change to a lifecycle's serve eligibility triggers
+recompilation for affected callers. Reissue only for changed rows, subject to §15.12's rate
+deferral. For new acting pins use §15.11 step 3. For new `describe` and read pins required by
+a policy write, reserve them after step 2. When eligibility changes without a policy write,
+treat new read and `describe` pins as optional additions in step 4 or 6 according to support; neither can displace
+a held row. A deferred gain starts no earlier than broker acceptance at the permitted renewal.
+
+Apply §15.11 at every issuance. A target that lapsed and returned with the same pin since the
+last accepted issuance remains a kept pin. Without a loss at an issuance or a withdrawal there
+is no eviction. A change with no compiled effect issues nothing and changes no pin. A launch or
+newly admitted session MUST NOT be refused because another credential lacks room for its pins.
+Record reduced access. A policy write making a target eligible is different: refuse it when the
+new target and all other eligible waiting targets do not fit together, even if its own pin fits.
+Withdrawing a pin frees room for the entire waiting group if it now fits. Reach to a new target
+starts only after accepted reissue.
+
+For example, a person's acting `owner` row for `turn` covers agents Blue and Green and the person's
+other session. The authenticated space owner writes a subject-side forbid on that person sending
+`message` to agents under the person's owner except Blue (§15.2).
+The forbid covers future agents. With the stock baseline and no other restrictions, retain the
+pinned `owner` row for Blue and one for each allowed session that serves `turn`, including the
+other session if eligible. Withdraw Green's `turn` pin. The `message` forbid does not change
+an independently eligible `describe` pin. If the
+space owner later excepts Green too, the new acting pins for Green must pass the group check. Under a
+baseline that withheld `message`, the exception alone would not let the person act on Green.
+
+### 15.20 Endpoint calls
+
+Select commands only from verified instance declarations. A service owner's object-side rule
+admits another member's agent. That is the recommendation for pending owner decision 10 (§15.8).
+Apply the grant cap for the recorded side and the proved service owner's authority, then
+intersect with the existing request-form ceiling for rail, route, target mode and instance. A
+command list does not create a request form. A class-wide command covers a later registration
+only within the proved service owner's authority. Do not admit a registration outside that
+boundary while the existing class row can still reach it.
+
+For an object-side admission, service authority means the §15.8 controller's allowed `access`
+on the service object, established by §13.1 and §13.15's authenticated service registration
+and lifecycle records. Check the instance's actual service owner, not the namespace string,
+host, or caller. The §13.2 space operator holds the provisioning authority for reference
+single-label names. An ordinary operator view, registry writer or remote Manager credential
+does not confer it. Provisioning a name does not make the operator the controller of someone
+else's service. No combined-signature delegation of object-side class authority is defined.
+A non-operator controller on a single-label name can originate an authorized `inst` admission,
+not a `one` or `all` admission. In particular **no operator may originate a cross-owner
+`manager` class grant**. Installing this revision does not revoke independent stock profile
+rights. At governed enablement do not carry a previously operator-originated cross-owner
+`manager` class grant as a valid object-side admission. If it is held coverage the enabling
+write must preserve, refuse the switch under §15.11. Do not silently drop it or relabel its origin.
+
+Classify the requested §13.2 route before selecting rows. `one`, `all` and `inst` are different
+forms even when the class has only one instance. Apply these disjoint cases to a new grant:
+
+| Requested route | Required proof and result |
+| --- | --- |
+| `one` or `all` | Require the subject's ceiling for that very form and the single-controller confinement below. For a single-label name, also require the space operator to act as the actual service controller. If any condition fails, refuse the entire request; **do not try `inst` instead**. On success issue only the authorized class form. |
+| `inst` | Verify each selected instance's authenticated service owner, registration and command form against the granting controller and the subject's instance-route ceiling. Issue literal rows for the complete eligible instance set under §15.11. If any requested instance is outside scope or the required set cannot fit, refuse the request in full. Never issue `one` or `all` in its place. |
+
+Single-controller confinement means every credential that can serve the named class belongs
+to the same proved service controller, and every issuer and registration path for that class
+enforces this restriction before any later server can receive a class request. Census issued,
+renewable and otherwise obtainable serve credentials and fence changes to that boundary with
+the grant. A roster of today's responders, a name declaration or an unenforced registration
+setting does not suffice. If this invariant cannot be proved, class requests are refused.
+For reverse-DNS class forms the §13.2 name-bound owner must also be the proved service controller.
+An unconfined class grant is refused even when the controller could separately request `inst`.
+For an instance selector, a verified registration or change of service controller triggers a
+new decision on the affected instance set. No existing literal covers a new instance. Preserve
+still-authorized held pins, fence losses under §15.5, and require the complete proposed gain
+to fit before issuing it. Only an accepted replacement admits the new rows. An explicitly
+named instance never becomes a selector for its siblings. Compile the authorized command,
+target mode and target; an untargeted row does not cover a targeted command.
+
+Apply a `call` rule to every form the caller holds on both request rails (§13.2) and the
+journal submission rail (§13.2, §13.4). A journal submission has no instance position. Refuse an
+instance pin for a journaled command. Do not widen it to the class. The append stores a submission;
+it is not the first canonical acceptance. Order that decision against policy commit. For a
+previously undecided original, prove the original stream incarnation and position, the
+submitter's authenticated lifecycle and accepted request ceiling at append, and the executor
+instances authorized to act on that original. Check current permission and order the first
+canonical decision against the committed policy revision. A generation or claimed instance in
+a submission is not this proof. For owner-specific execution on a shared class journal, prove
+that every instance able to make the decision enforces the required service authority. A
+placement restriction can narrow that set only if it fences all other executors from deciding
+or effecting the original; naming an intended instance does not confine execution to it.
+A switch that depends on a journal form requires a specified, implemented source and placement
+binding and a fence for undecided submissions; refuse the whole switch without them. After
+enablement refuse a new unsupported form without displacing a holder. A proven withdrawal
+in the existing mode still follows §15.5. A forbid committed first precludes acceptance. An
+existing durable decision stands: replay it under §13.4, without admitting a second effect. A
+separately governed later handoff still needs its own check.
+
+For an already appended, undecided, valid submission, distinguish the §13.4 decision key from
+proof that the caller may perform the operation. If the canonicalizer can authenticate the
+original position, caller-scoped key and fingerprint but cannot establish the append-time
+ceiling, current permission or executor confinement, decide `rejected` with `unavailable`.
+Do not record an evaluated denial or an authorization revision that was never verified. A
+proved policy denial uses `permission-denied`. Use the usual create-only decision, reconcile
+any winning fact for that key and acknowledge only after fulfilling §13.4 for that winner.
+Never enqueue or effect work on a rejection. Recovery of the missing evidence does not reopen
+that decision. A distinct authorized request follows normal admission and idempotency rules.
+
+Malformed or over-ceiling originals that §13.4 can authenticate and identifies for quarantine
+still take its durable quarantine path. For a valid submission whose original or decision key
+cannot be authenticated, write no caller-addressed fact and do not acknowledge the submission.
+An evidence failure is not a syntax defect.
+Withhold that original and report the unavailable journal to its operator; resume against the
+original after evidence recovers. Process independent submissions where the existing consumer
+can make progress; if its pending bound is reached, report the resulting admission outage.
+Do not skip the stuck original or disable the bound to claim the journal is available. If a
+decision write is uncertain, reconcile the same key before reporting a terminal result.
+
+Fence the superseded binding when a ceiling changes. If the replacement carries a listing
+route, bind it to a fresh eligible generation under §13.15. Never overwrite an immutable
+accepted row or reuse a token for different rights. A profile with no listing entitlement
+keeps no listing rows. A legacy credential without expiry cannot acquire a listing generation;
+apply §13.15's omission rule on a token conflict. Do not invent expiry or issue a listing grant
+to permit an unrelated command. Where the proposed mode requires that listing, prove a fresh
+eligible binding and confined path before enabling it, or refuse the switch. On loss of proof
+after a supported withdrawal keep the unproved listing closed; a mint without listing rows
+is not a successful restoration of required listing coverage. A new instance already reached
+through class rows changes no caller row.
+
+A member may forbid their own agents from making calls on the subject side without service or
+operator authority, even for class-wide calls to a single-label endpoint. A caller-side forbid
+needs enforcement on the caller's credential. Only a service owner's rule may narrow at instance
+admission, and only if a class row the ceiling already supplies can carry the request there.
+A caller-side forbid on instance A cannot be enforced by asking A to reject after it receives
+the request. If the caller holds `one` or `all` spanning A and B, removing that indivisible row
+also removes its still-authorized class operation on B. In this binding that combination does
+not support an instance-selective caller-side forbid. Do not enable support over such held
+coverage, grant a new incompatible class row, or store that unsupported operation. State in
+preview that nothing was changed. Do not translate it into `inst`, delete the whole class grant,
+or move the writer's rule to the service-owner side. Removing the entire class right is a
+different, supported withdrawal; an instance-only caller can withdraw its literal A row while
+keeping B. Use service-owner admission only for the service owner's independently authorized
+rule. Refuse enablement of a form with neither enforcement path. If an already enabled path loses the ability to prove or issue its replacement,
+a supported withdrawal follows §15.5; temporary unavailability does not make the form unsupported.
+Tell the caller of a refused call or request without naming the blocking rule.
+
+### 15.21 People on channels
+
+A person is a policy identity across all their interactive principals. Apply the same decision to
+every profile they can obtain, including CLI operator mints, observers, admins and
+`session-caller`. For that profile check the attachment's input and output under §15.13; it has no bulk channel read. A profile that
+retains an unfiltered read around the decision MUST NOT be issued. The one exception is the
+admin profile's existing payload read while scoped discovery is off. Preserve that read's
+existing scope under §15.24. At a switch enabling any mode listed in §15.11, §15.10 requires a confined delivery
+path for the same authorized payloads, or refusal of the switch.
+With scoped discovery on, remove the all-payload read and apply §15.22 to the person.
+
+A `read` forbid for one person on one channel narrows each credential's live subscriptions and
+retained history, replay and content-bearing mention paths as in §15.4. A backend serving a
+person's web session is a trusted reader and MUST decide for that person. Upgrade it or fence
+it before enabling writes. A set of unrelated channel names with no equivalent safe pattern
+requires one row per name on a compiled path and is subject to §15.11.
+
+### 15.22 Event channels
+
+One name can carry two forms of record: ordinary channel posts and the events of a principal
+that held the alias. There is one channel policy ID (§15.1). Match the rule on the name and
+decide access according to the form. In the table, X is the principal whose lifecycle published
+the event. An event post's X is a managed agent. A payload's X may also be a person's session.
+Only the publishing principal may publish as X, even among sessions of the same person. The
+table describes the scoped decision. For an existing unscoped space preserve the enforcement
+on each rail that §15.24 describes; installation neither extends a chat-only forbid to the
+payload rail nor lifts an existing denial.
+
+| Decision on the name | Ordinary record | Event post by X | Payload by X |
+| --- | --- | --- | --- |
+| Forbid or exception | Applies | Applies | Applies |
+| `discover` for lookup, listing or join | Discover the name | Discover the name and X | Discover the name and X |
+| Source of `read` | Any grant covering the name | A grant by name, or a covering pattern for a viewer under X's owner, or a person's session read of its own owner's agents (§13.21). In scoped discovery each requires visibility of X and obeys the channel's read decision. Without scoped discovery, any covering pattern. | A grant by name, or a viewer under X's owner. Without scoped discovery, also the admin profile's payload read (§13.19). |
+| Source of `post` | Any grant covering the name | X, provided its `allowPublish` covers the name | X, provided its payload publication is not withheld |
+
+A grant by name resolves to the channel by ID or by tag after exceptions. An `all` selector on
+channels counts as a pattern. A launch pattern bounds a grant by name. Alone it gives no read of
+another owner's agent's payload, or of that agent's event posts in a scoped space. A pattern in
+a forbid or exception still covers every matching name. In scoped discovery a `post` forbid on
+the name removes both event publish rows. Apply §15.24 while unscoped. No grant carries from one form to another or opens a rail the publisher's
+ceiling withheld. Hiding X removes X's events for the viewer. It does not hide
+an independently visible ordinary channel or its posts. Its configuration stays the space owner's.
+
+In a scoped space managed event posts MUST use a separate rail that no ordinary channel pattern
+covers. Recompute the own-owner event coverage and grants by name against the full scoped
+policy, including visibility and fences on the actual publishers. Keep an own-owner pattern only
+if its resulting effective coverage meets §§15.11, 15.18 and 15.24.
+In this section and §§15.17–19 and 15.23–24, a kept pattern or family means coverage actually
+admitted under §15.11. The open owner decision supplies no such admission. A variable list of
+foreign EVP names requires the same §15.11 count and encoded-length limits. On the chat rail,
+any such admitted pattern covers ordinary posts, including names of event shape. A
+person's session keeps its sender-bounded read of its own owner's ordinary posts under such
+names (§13.21). Its retained side is served under §15.23. This revision assigns neither a
+publish nor a live subscribe subject for the separate scoped event-post rail. Every scoped
+space needs both, including for future publishers. Apply §15.16's unconditional entry refusal;
+do not substitute CHAT, EVP or a private subject. A later binding must specify the subjects,
+sender and reader grants, retained source and durable handoff. Each must be implemented and
+verified before entry; a wire assignment alone is insufficient. Moving an event post to that
+rail preserves the channel's §4 delivery class,
+including its durable backstop for eligible members within retention. This does not turn a
+separate tool payload into a channel post.
+
+At a switch permitted by that later binding, keep publication on the new rail closed and order joins and leaves against the
+cut. For every concrete or family durable membership open at that cut, including an offline
+member's, establish `join[S]` at the last stream-wide sequence assigned by the new event-post
+source incarnation `S` at the cut. Use zero only with proof that `S` has never assigned a
+sequence. Settle or fence pre-cut writes, imports and replay before taking that head. Do not
+republish an old CHAT original as a new-rail original; its membership position stays in CHAT.
+Preserve the membership's lifecycle, generation and CHAT interval. The first new-rail post
+after the cut is in that open interval without a rejoin; normal read and delivery checks still
+apply. A membership closed before the cut gains no interval on `S`; a join after it takes its
+own frontier (§7). Commit the complete mapping and the switch together before opening the
+rail. If the membership census, source continuity or cut cannot be proved, refuse the switch
+and any hide inseparable from that switch. This does not undo a committed withdrawal or refuse
+a supported withdrawal-only write in the prior mode (§15.5). Do not invent a frontier, skip
+offline members or expose the private position in a reply (§15.23).
+
+A payload-stream record is an event payload. On the scoped event-post rail only its publisher
+can write its events. For chat records under an event-shaped name, record the cutover position
+only after fencing every old credential that could still publish an event there. After that
+position each chat record is ordinary, including a managed agent's post under its own
+event-shaped name. Prove the CHAT incarnation, the record's position after the fenced cut
+and the authenticated CHAT sender for any sender-bounded read. Apply ordinary channel post
+and read bounds. Neither posting nor reading such a record requires an event-publisher
+interval, event visibility or an EVP grant. This does not open a second path for managed
+event production. On a replacement CHAT source establish its own ordinary-only publication
+fence before its first append; do not compare a position there to the old cut. For a record
+at or before the original cut, match the authenticated
+sender to the principal in the name and resolve that sender by the committed link at the record's
+stream incarnation and sequence. A match to a managed agent makes the record its event even if
+the agent intended an ordinary post. A person's session posting under its own name, or a different
+identified sender posting there, produces an ordinary record. Do not serve an unattributable
+record. For records classified as events, track publisher identity separately for each alias
+and original source incarnation, including pre-cut CHAT and EVP. Before admitting the
+publisher's first event write to that source, fence event writes as that alias by any other
+lifecycle and record the source's last assigned sequence
+as its opening frontier. When publishing authority for that alias and source is withdrawn from the lifecycle or
+transferred to another lifecycle, fence new writes. Confirm that each pending append under it either settled
+or was rejected by the fence and cannot still append. Record the last assigned sequence as its
+closing frontier.
+An original belongs to the publisher only above the opening frontier and at or below the closing
+frontier, if closed. Commit the predecessor's closing frontier before opening a successor
+interval on the same source incarnation. The successor's opening frontier cannot be less than
+that close. Without a confirmed close do not admit a successor publisher or extend attribution
+beyond the last proved original. A gap grants nothing. These are publisher frontiers, not membership or listing positions.
+
+For pre-existing records, accept a migrated interval only with authenticated evidence of the
+original source incarnation, its opening frontier and exclusive publishing authority through the
+original append. A retired publisher requires a proved closing frontier; never infer an open
+interval from a missing close. Authenticated attribution at an individual original append
+proves only that record, not an interval. A current alias, a wall-clock interval, a copied sequence or matching restored bytes
+alone proves none of this. Retain the evidence while an original or queued copy depends on it;
+a restored reader must establish continuity back to that original before release.
+
+At migration preserve every within-retention record an admitted viewer remains entitled to
+read under the resulting rules, including unacknowledged in-interval durable backlog. Include
+offline holders. If the authority cannot exclude such an obligation for an unattributed record
+or cannot prove how to honor it, refuse the whole switch, leaving the prior mode unchanged.
+A record proved outside every such obligation need not block the switch; a later individual
+read still withholds it without proof. A successor inherits no predecessor event or ID rule.
+
+The §13.23 `confirm-attach` operation takes a CHAT sequence. It cannot confirm a post from a
+different source by substituting its sequence, or authorize artifact bytes by channel name
+alone. While unscoped, §13.23 continues to govern confirmed attachments for their own lifetime,
+including after the CHAT post expires. Installation does not change those reads. Check channel
+access on behalf of the actual reader; never reopen a prior denial. Before a scoped cut, include
+unexpired attachments in the retained-obligation census even if their source posts have expired.
+For each still-entitled read, prove the record kind, its binding and a way to serve the attachment
+for its remaining lifetime under the resulting rules. Refuse the switch if any such obligation
+cannot be excluded or preserved. A name of event shape does not establish a record kind.
+
+Once scoped, an ordinary attachment retains its §13.23 checks. On an event-shaped name, the
+trusted attachment authority records the kind and original binding when it verifies the post at
+confirmation, or establishes them from authenticated migration evidence. That evidence can
+outlive CHAT. Do not classify an ambiguous legacy row on such a name as ordinary. For an event
+post or payload, require a binding to the original source incarnation, sequence, record kind
+and authenticated publisher, and require the reader to be entitled to that record under
+§15.23. A channel reader who cannot see that event attachment receives the same `unknown digest`
+as for an absent attachment, including on each chunk. Filter it before list counts, ordering,
+paging or expiry information. If authority cannot be verified, do not claim a definitive denial
+or absence; use a uniform unavailable response that does not distinguish hidden attachments.
+This revision supplies no cross-source index or new read grant.
+
+### 15.23 Retained reads
+
+At the scoped switch withdraw history-create rows with a pattern in the channel position or
+an event-shaped channel name on every stream holding channel records, including chat, plugin
+channels and payloads. Fence existing consumers (§15.5). A row naming one ordinary channel with
+wildcards only at sender positions may stay within §15.4. The trusted history reader MUST serve
+retained channel and event reads on their original sources: CHAT for legacy posts (including
+plugin channel names), EVP for payloads, and the separate event-post source only after a later
+binding permits entry (§15.16). Apply this also for a governed person. Never infer or move an
+original's position from its logical name.
+
+At each enabling fence in §15.11 read the leader's `plugin-channel-space` key under §8 and
+establish whether `EXT_<space>` exists using trusted stream info. Only a confirmed missing
+stream is absent. If it exists, verify its identity and determine from admitted coverage,
+issued and obtainable profiles, and retained delivery obligations whether any depends on an
+isolated EXT publish, subscription, retained original or private membership frontier. That
+dependency is an isolated placement for this check; neither a stream name nor a count proves
+one. An off-state record plus a proved unused, empty optional store does not block a first
+forbid. A nonempty store is not by itself proof of a viewer entitlement. Refuse the whole
+enabling write if the state cannot be read as off, the census is incomplete or an obligation
+depends on isolated EXT. Do not serve such a placement or issue a grant for it. After
+enablement refuse a new request for that unsupported coverage without displacing an existing
+holder. Fence matching creates, binds,
+fetches, acknowledgments, outstanding deliveries, unchecked Direct Get and `STREAM.MSG.GET`
+requests and their replies on each source; verify consumer cleanup under §15.5.
+
+EVP uses owner and actor rather than a channel-position filter. For every governed viewer,
+including an observer, admin or sibling under the publisher's owner, withdraw native EVP
+history creates and unchecked Direct Get and `STREAM.MSG.GET` reads at the scoped switch.
+Fence existing consumers, binds, pulls, acknowledgments, outstanding deliveries and direct-read
+replies. Appendix B lists the profile changes. Use the trusted reader for per-record release.
+Census the independent §13.19 publish on `cotal.<space>.evp.<owner>.<actor>` and the live
+payload subscribes as well. A permitted read creates no publish right; an allowed publisher
+keeps only its own permitted publish. A retirement or change of alias holder does not give a
+viewer a native history create.
+
+Apply the name's `discover` decision first (§15.7). Never list a forbidden name. Otherwise list
+the name if an ordinary channel is visible there or the present holder is visible, from that
+holder's activation, even before its first publication. A listed name need not have any readable
+records. A former holder's records alone do not list a name. A free alias and a hidden holder
+give the same answer for those records. They remain readable by name where allowed, on a
+separate known-name history read with positions derived only from records visible on that read.
+Do not put predecessor-only records in a listing cursor or a join's listed-channel backfill. A requester
+need not find a name in a listing before asking for its history. Hold readable predecessor records
+fixed: returning them for a known name must not distinguish vacancy from a hidden successor.
+Do not enumerate that name, or report its present occupancy, because its history was readable.
+
+For a listed name compute counts, watermark, join position and backfill from just the ordinary
+records and present holder's records the viewer may read. Return one reader-issued cursor with
+a position for each source stream. Never compare positions from different streams as one number.
+Only a qualifying visible record may advance its source position, never a hidden append or the
+raw stream head. Use the same initial position for a source with no qualifying record regardless
+of its hidden traffic. For §15.18 compare cursor bytes with the visible records and their native
+positions held fixed. The permitted observation of shared positions covers a change in a visible
+record's own sequence; it does not permit a hidden-only source, count or watermark in the reply.
+
+At a scoped durable join the authority takes the private §7 membership frontier and the
+reader's visible backfill positions at the same join cut. Capture a private frontier for each
+source of durable posts, including CHAT and the scoped event-post rail. A legacy `ext.<plugin>.<resource...>`
+join uses CHAT. An isolated join would require a frontier from its original EXT incarnation,
+not CHAT; refuse that join while the isolated binding is unsupported. Capture corresponding
+frontiers at leave. Apply the §7 membership interval to each post only within its source and
+incarnation. Never use a CHAT sequence to order a post from another stream, substitute a public
+position for a private frontier, or return the raw private frontier to the viewer. For example, if the last visible CHAT record is 10 and
+hidden record 11 is the frontier at join, backfill reports 10 and durable inclusion starts
+after 11. On a failed join, keep partial durable state fenced and undo only the attempted
+membership generation. Release the cleanup fence only after confirming that the generation
+cannot admit, queue or hand off a copy and no pending effect from it can still complete. If
+cleanup is uncertain, keep that generation fenced through recovery. Do not report a durable
+join or discard a separately confirmed, still-authorized live subscription (§7).
+
+Replacing a source stream is a new cut, even under the same stream name. A planned replacement
+must keep both sources fenced against publication during the cut. Order it with joins, leaves
+and publisher changes. Settle or prevent late appends on the predecessor, record its final
+stream-wide frontier for every still-open membership, and preserve its within-retention
+originals, queued obligations and ack state. Do not remove the old source while it is needed
+to establish or serve those obligations. On the successor, before admitting any new post,
+establish its identity, its opening head and proof that no post owed during the transition is
+being skipped. In the same durable decision open an interval there for each continuing
+membership, concrete or family, online or offline, with its same lifecycle and generation.
+A previously closed membership gets no new interval. Reopen publication only after verifying
+the entire mapping. No rejoin is required. The old and new intervals remain separate.
+
+Refuse a planned replacement if this cannot be proved. After an unexpected recreation or an
+uncertain transition, fence publication and durable handoff on the affected source, including
+already queued copies whose membership is in doubt; do not acknowledge them. Report the
+backstop unavailable and reconcile that cut from authenticated evidence. Independently proved
+old-source obligations and other sources keep their own intervals. Do not use a new head as
+proof of what preceded it, require a rejoin to erase a gap, or claim a restored backlog that
+was lost. If continuity cannot be established, leave the affected path unavailable. An
+independent withdrawal still commits and is contained; missing frontiers do not reopen access.
+
+For a scoped leave, give the operation one never-reused decision ID and order concurrent
+membership changes and source appends with that decision. Fix the complete set of the principal's
+open generations for the channel and all their source-incarnation frontiers durably before any
+tombstone. Fence concurrent rejoins through settlement; do not capture a later generation for
+this leave. If the decision provably cannot commit, close none and keep the live subscription.
+On an uncertain commit or partial application, withhold affected handoffs without acknowledging
+them. Return `unavailable` with unknown outcome on a §13.3 call; never report leave complete or
+expose the private positions. If committed, finish its generation-guarded tombstones at the
+recorded positions. Restore the unchanged memberships only after proving this decision absent
+**and** fencing every pending attempt so it cannot still commit. Keep the fence on missing proof.
+Confirm leave and close the live subscription only after all closures are confirmed. Authorized
+backlog inside the recorded intervals remains deliverable within retention. Unscoped leave keeps
+the §7 single-source contract; installing this binding does not move its frontier.
+
+To serve a retained record, including a queued copy, the trusted reader MUST verify both:
+
+1. Committed policy allows the original. For ordinary CHAT, apply the record-kind test in
+   §15.22 and the ordinary channel and authenticated sender restrictions, not an event-publisher
+   interval or the current alias holder's visibility. For an event post or payload, resolve its
+   own publisher at the original stream incarnation and sequence, including while the alias is free. Evaluate that
+   original permanent agent ID or verified person key and channel name against current policy.
+   For a retired publisher use the authenticated owner and controller of that original publisher
+   at publication, retained with its source binding, for owner selectors and the §15.22 test
+   for a viewer under X's owner. Compare the viewer's verified owner in the view being evaluated;
+   neither today's alias owner nor a successor supplies X's owner. These historical attributes
+   identify the object, not a live delegation. Use retained assignments on that object with their
+   recorded writers and current §15.3 caps. Retirement does not revive a writer's grant authority;
+   apply §15.1 to forbids. Withhold if a required identity, owner relation, assignment or cap is
+   unproved.
+2. The entitlement of the credential under which this viewer's connection was last accepted
+   allows the record. The authority retains that credential's policy revision and issuance
+   ceiling. The revision preserves the authority inputs at acceptance, including tag assignments and their
+   writers, lineage and the scope of any future cover. Supply the record's independently verified
+   CHAT sender and channel for an ordinary record, or original publisher for an event (step 1),
+   to that fixed entitlement, even for a record created later. An accepted cover proved to include that later publisher suffices if current policy
+   also permits the read. Do not import a later grant, tag, or alias occupant to turn an old
+   denial or missing proof into permission. A recorded mint, an unaccepted credential and the launch ceiling alone do not suffice.
+
+A loss binds from commit. A gain that changes a live row arrives with the accepted reissue.
+A retained-only gain reissues nobody. If the accepted entitlement already allowed the record,
+serve it at once when policy allows it again. Otherwise it waits for the next accepted issuance.
+Preview and explanation MUST show that wait. At issuance record retained authority separately:
+intersect the retained operations in this profile's issuance ceiling with its retained grants
+and restrictions at that revision. Record which original publishers each grant covers. An
+ID-pinned grant does not follow a successor. A grant by channel name covers a later publisher
+only if its fixed selection, visibility and viewer-to-publisher conditions at issuance cover
+that publisher under step 2; a literal list of then-present IDs is not future coverage. Bind
+that snapshot only on verified acceptance. Omitting or
+deferring an optional **live** row for size, share or rate neither subtracts an independently
+authorized retained read from this snapshot nor adds one. A profile without a retained-read
+entitlement gets none. A trusted reader must check both steps above at release. Neither a live
+deny against the current holder nor a
+native create row decides the read of a predecessor. The viewer can read a visible predecessor's
+allowed events by name even when the current holder is hidden, and cannot read a hidden
+predecessor's events by acquiring a live grant on the current holder.
+
+### 15.24 Change of holder
+
+On direct-message intake use alias patterns over an owner or kind, never a compiled grant naming
+one recipient (pending owner decision 3, §15.14). Resolve messages by original position
+(§15.14). On a scoped live event or payload rail, a grant by name follows the alias. For an
+own-owner pattern, including the interactive session's cover of event posts, deny a hidden publisher inside the pattern only if every later publisher
+would be allowed. Otherwise replace the pattern with rows naming the eligible publishers, as
+when a tag or owner forbid can reach future publishers or a closed baseline does not grant them
+access. Lower a `read` forbid inside an event pattern on the same terms. These exact event rows
+name aliases, not lifecycle pins.
+
+For exact enumeration a fresh issuance lists active allowed publishers only, including when
+the policy grants a literal name. Keep the name's policy while it is vacant (§15.1), but issue
+no new exact live event or payload row for that vacant alias. Following the alias identifies
+the next target to evaluate; it does not preauthorize that target or remove ordinary CHAT access.
+Exact enumeration does not promise coverage of future publishers. A wildcard requires proof for future publishers and
+the §15.11 reservation. Do not retain superseded authority if an exact replacement does not
+fit; apply the §15.5 withdrawal and report replacement separately. A credential already issued
+keeps an otherwise permitted alias row through a vacancy until the next issuance. Before confirming a successor's activation,
+the authority MUST check reach through each such row under the §15.5 fence. Remove the row
+before an unreachable successor activates. A permitted successor uses a surviving row without
+reissue unless support has changed as in §15.12. For a viewer issued during the vacancy, or a
+new publisher not on its list, a live read starts only with reissue. Apply the size, share, rate
+and group order in §15.11 and §15.12. Do not refuse the launch to fit the viewer's row. Only
+changed rows reissue viewers.
+
+Without scoped discovery, native retained readers keep their owner-and-actor filters. Install
+changes no live or retained read and no publication right. A `read` or `post` forbid stored
+before install keeps its enforcement rail by rail on every profile and renewal. If it denied
+chat only, do not extend it to payloads until the scoped switch. Do not reopen an existing denial. Preview and explanation MUST describe
+the actual enforcement, including a remaining admin payload read. Once scoped, use §15.22 for
+all records and all profiles.
+
+While unscoped, refuse a new `read` or `post` forbid whose selector after exceptions contains any
+name of event shape: `events.<owner>.<actor>` with the two principal tokens of §2. An edit to
+a grandfathered forbid that brings another such name into its effective set counts as a new
+forbid for that name. Test IDs, patterns and trusted tag matches by name, whether or not a holder exists. For example, `>` covers such names and waits
+for scoped discovery. `>` except `events.*.*` covers none and passes this test. Refuse a tag
+edit that would add any such name to either kind of stored forbid, including by removing an
+exception tag. Apply that test per name even if a pre-install forbid already covers another
+such name. This is a restriction on which writes the unscoped mode supports, not a credential
+fit or budget refusal. Apply it before the §15.5 classification. While scoped discovery remains
+off, the refused forbid is not stored and prior policy still governs. An authorized writer may
+remove supporting grants or assignments where that actually removes the read. An authorized
+operator may separately stop the affected admission and fence the outstanding paths (§15.5).
+Refusing the rule does neither. An admitted session that
+has not declared scoped discovery blocks a member-triggered switch (§15.16); only the space
+owner may choose the specified interruption on the explicit switch. An edit that only removes
+names is subject to the ordinary write checks. A change of holder never alters this gate.
+
+### 15.25 Change records
+
+Policy has a revision. Mediators MUST check committed policy and never use a revision older
+than the content they decide about. A mediator unable to verify that policy MUST refuse the
+operation. The §15.5 fences order each change, including a mode switch or change of alias holder,
+against credential release and every affected mediator, stream and consumer. Do not report the
+change applied before all confirm the new revision. A committed, unconfirmed change stays
+stored and fenced. Recovery resumes from committed policy.
+
+Add baseline replacement and each mode switch to the §15.6 audit trail. Commit the change and
+the audit of its writer, time and before and after records atomically. Use the same log for both
+parts of a composite change. A refusal that stores nothing creates no mutation record. A lapse
+of a rule author's grant and removal of a rule are policy changes subject to evaluation, fencing
+and audit. A caller authorized to remove rules by a retired author may list those rules and
+remove them in one write. This grants no authority over the author's other rules.
+
+The space owner may read the current access state: whether message mediation and scoped
+discovery are on, the stored baseline or its absence, what the census admits and pending hide
+requests (pending owner decision 7). The authority MUST offer a preview of a tag write, rule
+write, baseline replacement or mode switch without storing it. Show groups that gain or lose
+access with a bounded sample of each, the current matches of a tag selector and any reason the
+write would be refused. Do not enumerate every pair. Warn a member when their write would remove
+their own management authority. When a client offers to remove a channel or its messages, state
+that rules and tag assignments remain on the name.
+
+For live event access the preview MUST explain each applicable consequence:
+
+- A grant by name follows the alias to an eligible successor, and room for only one of the
+  alias's two activation rows under the size bound or share leaves both rows out.
+- Omitting a group does not evict a viewer that held none of it or displace another row, but
+  withdrawing a held row requires a fence and any refill must wait its turn under §15.11.
+- A row waiting under the rate stays out through an unrelated reissue even after room opens in
+  the share and may return at the viewer's own scheduled renewal if the other bounds allow.
+
+Give the same reason in the reduced-access notice. Distinguish a refused write from an accepted
+issuance that left a group out. Explain which named rows remain when a wildcard is lost and
+which accumulated losses were evaluated together since the viewer's last accepted issuance.
+
+The authority MUST explain an allowed or refused concrete operation from the rules and grants
+that decided it. A member can read the current rules covering their own entities this way.
+Authorize and project preview, access state and explanation (§15.18). Holding `access` over a
+subject does not entitle the reader to learn who is hidden from that subject. Name a blocking
+rule in a tag-edit refusal only as §15.2 allows.
+
+> **Pending owner decision 12.** The recommendation leaves member access to change history out of the first release.
+
+This revision does not specify a member history of their own entities. Only the authenticated
+space owner acting as a person reads the audit trail (§15.6). An explanation gives no access to
+historical authors or replaced records.
+
+### 15.26 Mixed versions
+
+Before enabling writes, deploy the registry questions, daemon and evaluator on all applicable
+paths with the new modes dormant. Serve the stock baseline in the absence of a stored baseline
+and continue to enforce existing §15 rules. Installation MUST NOT write policy. New launch edges
+record stable parent IDs from this release without changing the admission of running children
+(pending owner decision 6, §15.9).
+
+Extend the complete census and admission fence of §15.3 with two independent checks:
+
+1. **Reading.** Every process that reads the common store MUST validate the whole vocabulary of
+   the proposed record, even on an unrelated credential path. Refuse the write if a record
+   would make an existing reader unable to issue or renew. Recognizing a base forbid does not
+   establish support for new actions, kinds, selectors, admissions, baselines or settings.
+2. **Serving.** Every process on a path the record changes MUST enforce its meaning. This includes
+   issuers, trusted readers, hosted backends, registry answers, direct delivery, role release and
+   outcomes. Check clients where the mode changes what their holders or senders must do,
+   including §15.13's check for a receiving client that wakes on a raw mention. Parsing alone
+   cannot enable a mode.
+
+Run both gates on admission, renewal and restore. Serialize them with enablement and reject
+incompatible starts, reconnects, downgrades and restores before serving. Servers ship before
+clients rely on a new path and before writers may store a record that depends on it. If the
+feature-support census is incomplete or a serving path cannot confirm support, do not enable
+that vocabulary or mode. Once enabled, loss of a runtime binding, replacement or containment
+proof on an otherwise supported withdrawal follows §15.5; it does not make an unsupported
+record storable. A complete inventory of serving processes (§15.3) does not establish a
+complete inventory of read paths and destinations (§15.10), of pending and accepted credentials
+(§15.10), or of sizes on permitted placements (§15.11). Check each against its own expected set.
+
+A client declares at credential exchange and every renewal that it reads through scoped
+discovery. The declaration belongs to one session and its credential. It can only narrow what is
+offered and MUST NOT restore any bulk read. No session declares support for another. In a scoped
+space refuse a credential, including on wake, to a session that has not declared support, and
+identify the required client update. Refuse only after the exchange's proof verifies. Before
+that the exchange answers as §10 requires for a refused proof. The space owner's explicit switch
+is the §15.5 exception described in §15.16 (pending owner decision 7). A member-triggered switch
+MUST NOT stop a session or make an admitted old client unable to wake. A later revision
+specifies the exchange field's encoding. Until it does, scoped discovery
+and every requirement that depends on the declaration are dormant.
 
 ---
 
@@ -8861,6 +11811,39 @@ placeholders:
 - `inbox = _INBOX_<connId>.>`
 
 Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per listed token.
+The raw read rows below describe stock profiles. For every profile in a §15 space, §15.10
+also governs reads listed as available without DM mediation, role mediation or scoped discovery.
+Remove or replace an unconfined read before the enabling write; installation alone changes none.
+
+**Event payloads (§13.19).** `EVP` below is `EVP_<space>`; `F` is one live filter from the
+profile's row below. `<owner>` is that credential's verified principal owner, also for an
+observer. `R = hist_<readerId>_<n>` for each integer `n` from 0 to 7. A static mint uses its
+signing user nkey as `readerId`; a callout uses `<serverId>_<clientId>` from the broker, not the
+client's chosen connection name. For stock history these viewers may publish to `$JS.API.STREAM.INFO.EVP`,
+`$JS.API.CONSUMER.CREATE.EVP.R.F`, and `$JS.API.CONSUMER.<INFO|MSG.NEXT|DELETE>.EVP.R`.
+Substitute the stream name, reader and complete filter; this is not a bare create. This group
+includes no EVP Direct Get, `STREAM.MSG.GET` or `$JS.ACK` permission.
+
+| Viewer | Stock live subscribe and history filters `F` | Stock payload publish | With scoped discovery |
+| --- | --- | --- | --- |
+| Agent, including interactive `agent` | `P.evp.<owner>.*` plus `P.evp.<other-owner>.<actor>` for each concrete foreign event channel in `allowSubscribe`. Ordinary chat patterns add no payload filter. EVP history grant above. | `P.evp.<owner>.<actor>` unless payload publication was withheld. | Compile only authorized live coverage under §§15.22, 15.24. Remove the native history and stream-info group; use the trusted reader for retained bodies. Check the original publish grant and `post` separately. |
+| Observer | `P.evp.<owner>.*`; EVP history grant above. | None. | Narrow live coverage for the governed viewer; remove native history and stream-info grants and use the trusted reader for retained bodies. No publish. |
+| Admin | `P.evp.>`; EVP history grant above. | None. | Remove the all-payload read and native history and stream-info group. Only independently authorized live coverage and trusted filtered reads remain. No publish. |
+| Operator, `dm-reader`, `session-caller`, and other member views without EVP rows | No EVP live or history read. | None. | Switching adds no EVP grant. Check any service acting for the viewer under the viewer's own authority. |
+
+| Plugin placement | Stock and governed viewer rows |
+| --- | --- |
+| Legacy plugin name on CHAT | Use the profile's existing CHAT rows. The name creates no grant. |
+| Separately provisioned isolated EXT | The supported authority issues no isolated publish, live subscribe or retained read. Refuse governed use of that placement (§8, §15.23). |
+
+An isolated routing configuration must deny the bare reserved `ext` name and `ext.>` on the
+legacy CHAT publish and subscribe paths and the matching legacy history creates. Those denies
+in a low-level builder do not activate isolation or authorize a new EXT row.
+No scoped event-post publish or subscribe subject is assigned here (§15.22).
+
+Backup, restore and stream provisioning are infrastructure operations, not viewer profiles or
+permission to serve payloads. Census them separately wherever a service can present content.
+Fence all outstanding reads and deliveries under §15.23, including any broader older grants.
 
 ### Agent
 
@@ -8879,14 +11862,16 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
   (§13.9 event-read row), incl. the caller's own per-goal subtree
   `P.epe.*.*.*.goal.<owner>.<actor>.<uid>.>`; the live tail of watch, granted per
   capability, none by default
+- The agent row of the event-payload table above: `P.evp.<owner>.*` and its permitted concrete foreign payload filters.
 - `P.chat.*.*.<ch>` for every `allowSubscribe` channel, the **live read boundary**: native core-sub join/leave is a `sub.allow`-bounded subscribe to this subject (wildcard sender owner+actor), so an agent whose ACL permits a channel joins it alone with no manager. Wildcards preserved (e.g. `P.chat.*.*.team.>` for `allowSubscribe: team.>`); a `team.>` grant matches strictly deeper channels, not the bare `team`; a `>` grant is read-all chat in the space on credential compromise
-- from an `interactive` row (§13.21): `P.chat.<owner>.*.events.<owner>.*`, the live event channels of the agents under its owner
+- from an `interactive` row (§13.21): `P.chat.<owner>.*.events.<owner>.*`, its stock live read of the event channels of agents under its owner. At the scoped switch this chat filter carries only eligible ordinary posts; live event rows require §§15.22 and 15.24.
 
 `pub.allow`:
 
 - `P.chat.<owner>.<actor>.<ch>` for every `allowPublish` channel (post ACL; none by default)
+- `P.evp.<owner>.<actor>` unless payload publication is withheld; the filter-scoped EVP consumer group above for stock history. The publish and read are independent.
 - `P.inst.*.*.<owner>.<actor>` (DM any recipient, forge-locked to me as sender)
-- `P.svc.*.<owner>.<actor>` (anycast any role, as me)
+- `P.svc.*.<owner>.<actor>` in the stock profile. With role-entry policy, mint only rows that cover allowed roles, whether or not delivery is mediated (§15.15).
 - `P.live.<manager|delivery>.<owner>.<actor>` (plane liveness probe, as me, §6.1; the agent holds no `live` serve filter)
 - with the serve row above: `P.ep.prin-reply.agent.<owner>.<actor>.<uid>.*.*.*.*.*`,
   replies under its own principal-route head; from an `interactive` row also
@@ -8897,7 +11882,9 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
   profile hold no principal-route row; the static `agent-caller` profile (below) holds the caller rows
 - with a listing generation `<g>` (§13.15): `P.ep.v1.one.registry.endpoints.<owner>.<actor>.<uid>.<g>.*`
   and `$JS.API.DIRECT.GET.KV_cotal_accepted_<space>.$KV.cotal_accepted_<space>.accepted.v1.<token>`,
-  the listing's own accepted row and no other
+  the listing's own accepted row and no other. In scoped discovery use the direct read only if
+  its destination is confined under §15.10; otherwise withdraw it and use the confined bootstrap
+  required by §15.16.
 - endpoint request forms per minted capability (§13.9): every agent gets the baseline set
   (`describe` on all endpoints; the delivery endpoint's durable join/leave/list commands;
   self-targeted manager commands with authz-mode `self`, including `run-answer`, which the manager
@@ -8917,22 +11904,25 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
   reader consumers and re-authorizes each read. Live event progress is the caller's own core
   subscription to granted `P.epe.…` subtrees within `allowSubscribe` (bytes land only on its
   own subscription, never a caller-chosen subject)
-- `$JS.API.INFO`
-- `$JS.API.STREAM.INFO.<CHAT|KV|CHKV|DLVKV>`: CHAT plus the world-readable presence/registry/lease KVs only; **not** DM/DLV/EPC (an agent reaches those by name — its own pre-created `dmD`/`dlvD`, or a subject-scoped `DIRECT.GET` on EPC — and `subjects_filter` is a request-body field, so INFO there would only leak inbox/delivery subject metadata). `TASK` rides the `role` gate below, not this row.
-- `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.*.*.<ch>>` for every `allowSubscribe` channel (history reads; the single filter the server pins to the body, the agent's only CHAT consumer create. The live tail is the core `sub.allow` subscription above, not a JetStream consumer)
-- from an `interactive` row (§13.21): `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.<owner>.*.events.<owner>.*>`, its one history read of the event channels of the agents under its owner
+- `$JS.API.INFO` without scoped discovery. With scoped discovery on, remove this grant from the profile (§15.17).
+- `$JS.API.STREAM.INFO.<CHAT|EVP|KV|CHKV|DLVKV>`: CHAT, EVP and the world-readable presence/registry/lease KVs; **not** DM/DLV/EPC (the stock agent binds its own pre-created `dmD`/`dlvD` and fetches contracts through the mediator; `subjects_filter` is a request-body field, so INFO would expose stream metadata). `TASK` rides the `role` gate below, not this row. With scoped discovery on, withdraw CHAT and EVP `STREAM.INFO` as well as the raw presence and registry info rows. The caller obtains visible counts and join positions through `channels` (§15.17).
+- `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.*.*.<ch>>` for every `allowSubscribe` channel (stock history reads; the server pins the single filter). Where §15.4 applies, keep this grant only with proved filter and destination confinement (§15.10). The live tail is a core subscription.
+- from an `interactive` row (§13.21): `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.<owner>.*.events.<owner>.*>`, its stock history read of the event channels of the agents under its owner. Withdraw this native create at the scoped switch and fence its consumer; use §15.23 instead.
 - `$JS.API.CONSUMER.INFO.<CHAT>.<chatHistD>`
 - `$JS.API.CONSUMER.MSG.NEXT.<CHAT>.<chatHistD>`
 - `$JS.API.CONSUMER.DELETE.<CHAT>.<chatHistD>`
-- `$JS.API.CONSUMER.INFO.<DM>.<dmD>`
-- `$JS.API.CONSUMER.MSG.NEXT.<DM>.<dmD>`
-- `$JS.ACK.<DM>.<dmD>.>` (DM inbox: BIND-ONLY its own pre-created `dmD`, never create)
+- Without DM mediation: `$JS.API.CONSUMER.INFO.<DM>.<dmD>`, `$JS.API.CONSUMER.MSG.NEXT.<DM>.<dmD>`,
+  and `$JS.ACK.<DM>.<dmD>.>` (bind only its own pre-created `dmD`, never create). With mediation,
+  withdraw the unchecked stock fetch and acknowledgment; use the verified recipient path in §15.14.
 - `$JS.API.CONSUMER.INFO.<DLV>.<dlvD>`, and when `allowSubscribe` is nonempty also
   `$JS.API.CONSUMER.MSG.NEXT.<DLV>.<dlvD>` and `$JS.ACK.<DLV>.<dlvD>.>`, the **durable
   backstop**. It binds only its own pre-created per-member DELIVER consumer `dlvD`, which carries the
   trusted reader's re-authorized handoff (§8). With an empty `allowSubscribe` the consumer does not
   exist and only the info row is granted, so the read answers that the consumer is absent. The agent
   holds no grant on the mixed pre-auth `INBOX` fan-out stream.
+- Without scoped discovery, the native presence and registry read grants below apply. With
+  scoped discovery on, withdraw their Direct Get, `STREAM.MSG.GET`, watch create/info, and
+  stream-info grants under §15.17. This does not withdraw the principal's own presence write.
 - `$JS.API.DIRECT.GET.<KV>` (the on-demand presence read, §6)
 - `$JS.API.CONSUMER.CREATE.<KV>.>`
 - `$JS.API.CONSUMER.INFO.<KV>.>`
@@ -8943,14 +11933,14 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
 - `$JS.API.CONSUMER.CREATE.<CHKV>.>`
 - `$JS.API.CONSUMER.INFO.<CHKV>.>`
 - `$JS.API.STREAM.MSG.GET.<DLVKV>` (delivery lease/readiness; read-only, non-gating)
-- for its own role and for each `role:<r>` token in its capabilities (§13.15), each `<role>` with
-  its own `svcD`: `$JS.API.STREAM.INFO.<TASK>`, `$JS.API.CONSUMER.INFO.<TASK>.<svcD>`,
-  `$JS.API.CONSUMER.MSG.NEXT.<TASK>.<svcD>`, `$JS.ACK.<TASK>.<svcD>.>` (stream-level state is
-  gated with the bind grants, so a role-less agent holds nothing at all on `TASK`), and
-  `P.take.<role>.<owner>.<actor>` (the take of a request that role's consumer delivered, as me,
-  §8.1)
+- Without role mediation, each of its roles (§13.15) has one `svcD` with
+  `$JS.API.CONSUMER.INFO.<TASK>.<svcD>`, `$JS.API.CONSUMER.MSG.NEXT.<TASK>.<svcD>`,
+  `$JS.ACK.<TASK>.<svcD>.>` and `P.take.<role>.<owner>.<actor>` (§8.1). Only an unscoped holder
+  has `$JS.API.STREAM.INFO.<TASK>`; a scoped holder gets the bind time under §15.15 and no raw
+  `CONSUMER.INFO` exposing hidden-dependent fields. With role
+  mediation, withdraw the stock fetch, acknowledgment and take grants; use §15.15.
 
-`pub.deny` (the agent binds these consumers, never creates them; its only consumer-create grant is the pinned per-channel `chatHistD` history create):
+`pub.deny` (the agent binds these DM, TASK and delivery consumers; the separately listed stock CHAT, EVP and watch creates do not authorize a create on those streams):
 
 - `$JS.API.CONSUMER.CREATE.<DM>`
 - `$JS.API.CONSUMER.CREATE.<DM>.>`
@@ -8964,7 +11954,7 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
 
 A bare/multi-filter consumer create on `CHAT` is **not** explicitly denied (that would also deny the
 pinned `chatHistD` create the agent needs), so it is default-denied (the agent holds no such allow),
-leaving the single-filter history consumer above as the agent's only CHAT consumer.
+leaving only the listed single-filter `chatHistD` create grants on CHAT. EVP uses its own reader names.
 
 ### Agent caller
 
@@ -8988,12 +11978,16 @@ Nothing else: no presence, channel, delivery, endpoint or serve row.
 `sub.allow`:
 
 - `P.chat.>`
+- `P.evp.<owner>.*` for the observer principal's owner
 - `inbox`
 
-Application publish is denied. `pub.allow` contains only read/control verbs needed to read
-CHAT history, presence, and channel registry:
+Application publish is denied. The following stock read/control grants apply only where §§15.17
+and 15.21–15.23 permit them. In scoped discovery, withdraw bulk presence, channel registry and
+membership reads, including consumer and stream-info paths. Use the authorized viewer's scoped
+reads instead or refuse the profile. The stock `pub.allow` includes the EVP stream-info and
+filter-scoped consumer group above, with `F = P.evp.<owner>.*`, and the following rows:
 
-- `$JS.API.INFO`
+- `$JS.API.INFO` without scoped discovery. With scoped discovery on, remove this grant from the profile (§15.17).
 - `$JS.API.STREAM.INFO.<CHAT>`
 - `$JS.API.STREAM.INFO.<KV>`
 - `$JS.API.CONSUMER.CREATE.<CHAT>`
@@ -9020,7 +12014,7 @@ CHAT history, presence, and channel registry:
 The membership feed (`MEMKV`) is read-only for this profile and, per §8's membership-feed
 paragraph, display-only and not part of the contract a client must implement.
 
-The profile's only `CONSUMER.DELETE` rows name its eight history readers on `CHAT`,
+The profile's only `CONSUMER.DELETE` rows name its eight history readers per stream on CHAT and EVP,
 `hist_<readerId>_<n>`. A static credential's `readerId` is its user nkey, which its holder proves by
 signing. Under the auth callout the inbox id is a nonce the client chooses, so the callout sets
 `readerId` to `<serverId>_<clientId>`: the admitting server's id and the client id that server
@@ -9050,14 +12044,18 @@ exception. A skipped delete does not prove the consumer is gone and grants no ad
 
 ### Admin
 
-Admin has observer grants, with `sub.allow = [P.chat.>, P.inst.>, P.svc.>, inbox]`, the
+Stock admin has observer grants with the all-owner EVP filter replacing the observer filter for
+both live and history. Its `sub.allow` is `[P.chat.>, P.inst.>, P.svc.>, P.evp.>, inbox]`.
+Remove `P.evp.>` at the scoped switch and apply the table above. Omit
+both raw taps (`P.inst.>` and `P.svc.>`) when discovery is scoped. With discovery unscoped,
+omit `P.inst.>` with DM mediation and `P.svc.>` with role mediation. The stock
 god-view is the **messaging plane only**, enumerated: it deliberately excludes `P.ep.>`,
 `P.epe.>`, `P.epf.>`, `P.epj.>`, `P.ept.>`, `P.epr.>`, `P.epw.>`, `P.eps.>`, and `P.epc.>`
 (a space-wide `P.>` would plain-subscribe every `ep.one` request rail, collecting reply
 nonces the queue-qualified-only rule exists to protect, and every core-only session
 frame; §13.2, §13.11). Plus DM history read grants:
 
-- `$JS.API.STREAM.INFO.<DM>`
+- `$JS.API.STREAM.INFO.<DM>` only without scoped discovery and without DM mediation
 - `$JS.API.CONSUMER.CREATE.<DM>`
 - `$JS.API.CONSUMER.CREATE.<DM>.>`
 - `$JS.API.CONSUMER.INFO.<DM>.>`
@@ -9065,6 +12063,15 @@ frame; §13.2, §13.11). Plus DM history read grants:
 - `$JS.API.CONSUMER.DELETE.<DM>.hist_<readerId>_<n>` for each `n` in `0..7`, its DM history readers
 - `$JS.ACK.<DM>.>`
 
+These are stock grants. Scoped admin receives neither intake tap nor unchecked DM history or
+TASK reads, even if the corresponding mediation is off. Apply §15.17 to any replacement view;
+if it cannot be projected, do not serve it. With discovery unscoped, DM mediation withdraws
+`P.inst.>` and unchecked DM history; role mediation withdraws `P.svc.>` and unchecked TASK reads. Each switch
+also fences existing consumers, destinations, credentials and in-flight reads of its affected
+intake before commit. Refuse to issue an admin profile that cannot meet either applicable restriction. A dashboard can present a mediated body only through
+the trusted reader for the authorized viewer. The unscoped channel event-payload exception in
+§15.21 does not grant access to DM or role intake. Whether a separate, recorded space-owner
+audit power may read blocked DM bodies is pending an owner decision. This draft grants none.
 Admin still has no application publish grants.
 
 ### Scoped host profiles (formerly `manager`)
@@ -9072,12 +12079,26 @@ Admin still has no application publish grants.
 There is **no allow-all credential**. The privileged host duties are split into scoped,
 single-function profiles, each granting only the verbs its function needs and none other:
 
+- `retirement-requester`: the two §13.9 requester rows are its entire grant set in either
+  discovery mode. With `P = cotal.<space>`, publish `P.ep.v1.inst.auth.<I>.describe.<cO>.<cA>.<cUid>.<g>.*`
+  and `P.ep.v1.inst.auth.<I>.retire-lifecycle.exact.<tO>.<tA>.<tUid>.<cO>.<cA>.<cUid>.<g>.*`.
+  Subscribe `P.ep.v1.reply.auth.<I>.<E>.<cO>.<cA>.<cUid>.<g>.*` and `_INBOX_<connId>.>`. No
+  class route, contract-fetch publish or raw store read. The Manager is the attributed caller;
+  `<cO>.rreq_<K>` is the separately evictable holder of its one-shot key. Only the auth
+  plane's in-process `issuer` session resolves the requester evidence for the listener. Require
+  the §13.9 instance/epoch binding and fresh projected descriptor before matching the verified local contract. The
+  older reference mint includes wildcard describe and EPC Direct Get; those are implementation
+  gaps, not grants to copy. Replace and fence that profile before claiming conformance.
 - `provisioner`: pre-creates the per-instance lifecycle-scoped durables (`dm_…-<uid>`,
   `svc_…`, the per-member `dlv_…-<uid>` handoff) AND the trusted control-surface consumers of
   the §13.9 matrix; `poolD`, `effD`, and the read mediator's reader durables
   (`decD`/`goalD`/`eveD-n`/`recD-n`, owned by the mediator, never by callers, §13.9
   "Mediated reads"), all PULL with exact full-tail filters; and mints scoped credentials;
-  ephemeral onboarding authority. It also publishes `$SYS.REQ.USER.INFO` to observe its own
+  ephemeral onboarding authority. Do not recreate an unchecked stock inbox or shared role
+  consumer after its mediation fence. Provision no new DM intake, copy, receipt, settlement or
+  handoff rights: §13.9 assigns none in this revision. A later binding must list them before
+  enabling §15.14. For role mediation require the verified path in §15.15. Never give either
+  private store's rights to a recipient. It also publishes `$SYS.REQ.USER.INFO` to observe its own
   native connection identity through the configured system account's import, with replies on
   its existing scoped inbox. It holds no arbitrary-user/account query or system credential;
   the response is not a permission ceiling, lifecycle or authorization to apply changes.
@@ -9180,10 +12201,15 @@ single-function profiles, each granting only the verbs its function needs and no
   `delivery-admin` control tier is deleted with the v0 rail (§13.11). For anycast request status
   (§8.1) it serves `P.take.*.*.*`, queue-grouped, and publishes only under its `.reply.` leaf; reads
   `STREAM.INFO` and `STREAM.MSG.GET` on `TASK`, and `STREAM.MSG.DELETE` there to remove a request
-  its sender cancelled; creates, reads and writes `KV_cotal_anycast_<space>`; and publishes a
-  sender's notice on `P.inst.*.*.<owner>.<actor>` as itself. The `TASK` read reaches every request
-  body in the space and the delete reaches any request, so both are bounded only by the profile's
-  trust. For `confirm-attach` (§13.23) it also holds `STREAM.MSG.GET` on `CHAT`, a strict subset of
+  its sender cancelled; creates, reads and writes `KV_cotal_anycast_<space>`; and in the stock
+  binding publishes a sender's notice on `P.inst.*.*.<owner>.<actor>` as itself. With DM
+  mediation on, replace that notice publish with the checked §15.15 control handoff, even for
+  a shared role queue. The native `TASK` grant is stream-wide. With role mediation on, the trusted
+  daemon may read originals only to decide or settle their authorized delivery, and delete only
+  for the verified settlement of that original, including a winning cancellation. Fence old
+  daemon operations and confine their replies before switching. Neither a holder
+  nor a presenter serving the holder inherits the daemon's raw read or delete grant (§15.15).
+  For `confirm-attach` (§13.23) it also holds `STREAM.MSG.GET` on `CHAT`, a strict subset of
   its whole-stream consume, read in one sealed place that returns the subject and the referenced
   artifact digests only.
 - `artifact-data` (draft): the `artifacts` endpoint's request path, held by the delivery daemon only
@@ -9295,6 +12321,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-01 | **Messages, discovery, roles and admission under access rules (§13.9, §13.20, §13.21, §15), additive except where marked.** Add the `role` kind, the `message` and `discover` actions, the `owner`, `all` and `except` selectors, `call` with a command list, the per-space baseline and admission (§15.1, §15.7 to §15.9). Specify mediated direct messages and their outcomes, role release, scoped discovery and its registry questions, projection, pinned `owner` rows on the principal route, endpoint calls, people on channels, event channels, retained reads, change of holder, change records and mixed versions (§15.13 to §15.26). Not additive: the §13.9 policy gate becomes 65,024 bytes on every mint path in a space that switches it on (§15.11); reissue after a policy change runs under the authority's reissue budget instead of the client exchange rate limit (§15.5, §15.10); and §15.4 states that a `read` forbid alone does not hide stream metadata without scoped discovery. Several parts follow recommendations marked as pending owner decisions. |
 | 2026-12-01 | **Tags and access rule contract (§9, §15, Appendix B), additive.** Define tag assignments, rule reach and evaluation, authorized tag edits, the audit trail, reader-first rollout, and verified credential replacement. This revision defines no management endpoint and enables no writes. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |
 | 2026-11-30 | **`options` and `set-option` on the `agent` endpoint (§6, §13.21, §13.22), additive.** The `agent` cluster advances to revision 10 with the owner-only `options` (`agent.options.read`) and `set-option` (`agent.options.write`): the harness's session settings, read fresh from the connector, and one write at a time in turn with `set-model`. A write the harness has not answered shows as `unsettled` until its own late answer. Presence `agentEndpoint` gains optional `options` and `setOption` flags, and a new `options: { seq }` field moves on every change a read would show. The earlier commands and their digests are unchanged. |
