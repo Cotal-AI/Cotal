@@ -5,7 +5,7 @@ on:
       coordinate:
         description: Installed source and expected custody
         type: choice
-        options: [baseline, retained, '0.192.0', '0.193.1']
+        options: [baseline, retained, '0.192.0', '0.193.1', dead-socket-repair]
         default: baseline
       offline_operation:
         description: Operation to verify after a retained update and crash
@@ -37,6 +37,7 @@ jobs:
           /bin/launchctl print "gui/$(id -u)" >/dev/null
           mkdir -p "$RUNNER_TEMP/hosted-update-evidence"
           sw_vers > "$RUNNER_TEMP/hosted-update-evidence/macos-version.txt"
+          if [[ "$COORDINATE" == dead-socket-repair ]]; then exit 0; fi
           archive="nats-server-v2.14.0-darwin-$(uname -m)"
           if [[ "$archive" == *x86_64 ]]; then archive="${archive%x86_64}amd64"; fi
           cd "$RUNNER_TEMP"
@@ -47,6 +48,8 @@ jobs:
           shasum -a 256 -c nats.sha256
           tar -xzf "$archive.tar.gz"
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+        env:
+          COORDINATE: ${{ inputs.coordinate || 'retained' }}
       - run: pnpm install --frozen-lockfile --child-concurrency=2
       - run: pnpm --filter cotal-ai... --workspace-concurrency 3 build
       - run: pnpm --filter @cotal-ai/seat build:native
@@ -56,9 +59,14 @@ jobs:
           COORDINATE: ${{ inputs.coordinate || 'retained' }}
         run: |
           versions=0.151.2,0.151.3
+          if [[ "$COORDINATE" == dead-socket-repair ]]; then
+            COTAL_TEST_UPGRADE_FIXTURE_VERSIONS="$versions" node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/hosted-update-packages" --workspace-source
+            exit 0
+          fi
           if [[ "$COORDINATE" == 0.19* ]]; then versions=0.151.2,0.193.2; fi
           COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true COTAL_TEST_UPGRADE_FIXTURE_VERSIONS="$versions" node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/hosted-update-packages" --workspace-source
       - name: Update an occupied installed LaunchAgent
+        if: inputs.coordinate != 'dead-socket-repair'
         shell: bash
         env:
           COORDINATE: ${{ inputs.coordinate || 'retained' }}
@@ -66,6 +74,12 @@ jobs:
         run: |
           if [[ "$OFFLINE_OPERATION" == none ]]; then OFFLINE_OPERATION=; fi
           node --import tsx bin/smoke/macos-hosted-manager-update.smoke.mjs "$RUNNER_TEMP/hosted-update-packages" "$RUNNER_TEMP/hosted-update-evidence" "$COORDINATE" "$OFFLINE_OPERATION"
+      - name: Repair an unrecorded dead LaunchAgent socket
+        if: inputs.coordinate == 'dead-socket-repair'
+        shell: bash
+        run: |
+          export DO_NOT_TRACK=1 COTAL_TELEMETRY=off
+          node bin/smoke/macos-dead-socket-repair.smoke.mjs "$RUNNER_TEMP/hosted-update-packages/cotal-ai-0.151.2.tgz" "$RUNNER_TEMP/hosted-update-evidence"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
