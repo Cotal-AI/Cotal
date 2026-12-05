@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { win32 } from "node:path";
-import { debuglog, stripVTControlCharacters } from "node:util";
+import { format, stripVTControlCharacters } from "node:util";
 import { CommandFailure } from "@cotal-ai/workspace";
 
 export const codexWindowsInstaller = "https://chatgpt.com/codex/install.ps1";
@@ -15,7 +15,11 @@ const olderInstallLine = /^==> We found an older Codex install at (.+)$/;
 const questionLine = /\?\s*(?:\[[^\]]+\])?\s*:?$|\?[^\r\n]*:\s*$|\[(?:y(?:es)?\s*[/|]\s*n(?:o)?|n(?:o)?\s*[/|]\s*y(?:es)?)\]\s*:?$/i;
 const stopTimeoutMs = 10_000;
 const promptQuietMs = 750;
-const trace = debuglog("cotal-codex-console");
+function trace(message: string, ...args: unknown[]): void {
+  if (process.env.COTAL_SMOKE_CODEX_CONSOLE === "1" && process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted") {
+    process.stderr.write(`[Codex console] ${format(message, ...args)}\n`);
+  }
+}
 
 type Emit = (line: string) => void;
 

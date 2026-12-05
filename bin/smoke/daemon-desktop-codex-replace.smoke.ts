@@ -35,14 +35,15 @@ interface Frame {
 
 const bridgeDiagnostics = `data:text/javascript,${encodeURIComponent(`
   const resources = () => JSON.stringify(process.getActiveResourcesInfo());
-  process.once('beforeExit', () => console.error('[bridge] beforeExit', resources()));
-  setInterval(() => console.error('[bridge] active resources', resources()), 15_000).unref();
+  process.once('beforeExit', () => console.error('[Codex smoke preload] beforeExit', resources()));
+  setInterval(() => console.error('[Codex smoke preload] active resources', resources()), 15_000).unref();
 `)}`;
 
 async function request(label: string, replace?: true): Promise<Frame[]> {
   console.log(`[Codex smoke] ${label}: starting bridge`);
-  const child = spawn(process.execPath, ["--import", bridgeDiagnostics, cli, "daemon", "desktop", "--daemon-home", daemonHome], {
-    env: { ...env, NODE_DEBUG: "cotal-codex-console" }, windowsHide: true, timeout: 180_000,
+  // Service planning validates process.execArgv for the scheduled task. Keep the smoke preload out of it.
+  const child = spawn(process.execPath, [cli, "daemon", "desktop", "--daemon-home", daemonHome], {
+    env: { ...env, NODE_OPTIONS: `--import=${bridgeDiagnostics}`, COTAL_SMOKE_CODEX_CONSOLE: "1" }, windowsHide: true, timeout: 180_000,
   });
   const exited = once(child, "exit");
   const drained = once(child.stderr, "end");
