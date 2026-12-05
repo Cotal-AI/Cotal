@@ -490,7 +490,7 @@ function registrationResult(opts: SetupOptions, steps: SetupStep[], r: RegisterR
 }
 
 /** States that will not become `connected` however long anyone waits. */
-const TERMINAL = new Set<ServiceConnectionState>(["refused", "ended", "account-mismatch", "conflict", "unsupported", "not-registered", "not-requested", "not-signed-in", "local-state-error", "credential-expired"]);
+const TERMINAL = new Set<ServiceConnectionState>(["refused", "ended", "account-mismatch", "conflict", "unsupported", "not-registered", "not-requested", "not-signed-in", "local-state-error", "reconnect-not-saved", "credential-expired"]);
 
 /**
  * Connect, retrying while the space is still waiting for its owner. Only an answer that cannot

@@ -18,7 +18,7 @@ import { dirname, join } from "node:path";
 import { CommandFailure, homeCotalDir, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
-import { managerViaDaemon, queryDaemon, registerViaDaemon } from "./client.js";
+import { managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@cotal-ai/auth";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
 import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeSourceEdit, startInstalled } from "./install.js";
@@ -36,7 +36,7 @@ import { finishLogoutCleanup, pendingLogoutCleanups } from "./logout-cleanup.js"
 /** Which Cotal copy runs the background service. Only its kind is public, never its path. */
 export type ServiceOwner = ReturnType<typeof installationOwner>;
 
-export type RepairStepName = "service-owner" | "service-running" | "agent-apps" | "connectors" | "spaces" | "stale-registration" | "service-registration" | "sign-out-cleanup" | "account";
+export type RepairStepName = "service-owner" | "service-running" | "agent-apps" | "connectors" | "spaces" | "stale-registration" | "service-registration" | "sign-out-cleanup" | "space-reconnect" | "account";
 export const REPAIR_CONSENTS = ["takeover", "start-stopped", "remove-old-registration", "replace-service-registration"] as const;
 export type RepairConsent = (typeof REPAIR_CONSENTS)[number];
 export type RepairOutcome = "ok" | "fix" | "needs-you" | "cannot" | "unchecked";
@@ -390,7 +390,7 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
       const own = step.spaces.filter(space => scope.spaces.has(space));
       return [own.length ? { ...step, spaces: own, found: `${own.length === 1 ? "1 space has" : `${own.length} spaces have`} stopped on this computer.` } : { step: "spaces", outcome: "ok", found: "Every space on this computer is running." }];
     }
-    if (step.step === "stale-registration") return step.space !== undefined && scope.spaces.has(step.space) ? [step] : [];
+    if (step.step === "stale-registration" || step.step === "space-reconnect") return step.space !== undefined && scope.spaces.has(step.space) ? [step] : [];
     if (step.step === "account") return step.space === scope.idpUrl ? [step] : [];
     if (step.step === "connectors" && step.outcome === "fix") {
       const own = failed?.some(space => scope.spaces.has(space)) === true;
@@ -407,7 +407,11 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
   const owner = ownerStep(probe, version);
   if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
   if (probe.service.kind === "socket-in-use") return { digest: digestOf([owner]), steps: [owner] };
-  const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...accountSteps(status)];
+  const reconnect = (status?.reconnectNotSaved ?? []).map((space): RepairStep => ({
+    step: "space-reconnect", outcome: "fix", space,
+    found: "This space won't reconnect by itself after a restart, because Cotal couldn't save that.", change: "Make this space reconnect after a restart.",
+  }));
+  const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
   for (const { space, damaged } of status?.serviceIdentityRepair ?? []) {
     if (status?.account?.spaces.some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && status.account?.mode === "account")))) continue;
     steps.push({ step: "service-registration", outcome: "fix", consent: "replace-service-registration", space,
@@ -434,7 +438,7 @@ function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
     const steps = [...plan.steps, ...cleanup];
     return recordConnectorFailures({ steps, digest: digestOf(steps, plan.digest) }, probe.status);
   }
-  const steps = plan.steps.filter(step => (step.step === "stale-registration" || step.step === "service-registration") && step.space === opts.repairSpace);
+  const steps = plan.steps.filter(step => (step.step === "stale-registration" || step.step === "service-registration" || step.step === "space-reconnect") && step.space === opts.repairSpace);
   return { steps, digest: digestOf(steps, opts.repairSpace) };
 }
 
@@ -554,6 +558,11 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
   if (step.step === "sign-out-cleanup") {
     finishLogoutCleanup(opts.daemonHome ?? homeCotalDir(), step.space!);
     return "Cotal finished cleaning up after you signed out.";
+  }
+  if (step.step === "space-reconnect") {
+    const result = await serviceViaDaemon({ ...opts, op: "service-connect", space: step.space! });
+    if (!result.ok || result.result.state !== "connected") throw new Error(result.ok ? result.result.message : result.message);
+    return "This space will reconnect after a restart.";
   }
   if (step.step === "service-owner" && service.kind === "lifetime") {
     await repairLinuxLifetime(opts.paths, service.digest, () => readLifetimeRepairReceipt(opts));

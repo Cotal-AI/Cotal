@@ -46,6 +46,7 @@ const SETTLED_SPACE_STATE: Record<string, string> = {
   disconnected: "Disconnected",
   unavailable: "Unreachable",
   "local-state-error": "Local records unusable",
+  "reconnect-not-saved": "This space won't reconnect by itself after a restart, because Cotal couldn't save that.",
   "account-mismatch": "Account mismatch",
   "not-signed-in": "Not signed in",
   "not-registered": "Not registered on this computer",
@@ -113,6 +114,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
     ? "The space couldn't confirm the old registration is closed, so nothing changed."
     : row.serviceIdentityNeedsRepair === "damaged" ? "This computer's registration in this space is damaged. Repair registers it again."
     : "This computer's registration in this space was lost. Repair registers it again.", action: "repair", label: "Repair" };
+  if (row.observed === "reconnect-not-saved") return { text: SETTLED_SPACE_STATE["reconnect-not-saved"]!, action: "repair", label: "Repair" };
   if (row.custodyRecovery) return { text: "This space is set up under another sign-in on this computer.", action: "recover", label: "Move to this account" };
   if (row.windowsActivationDeferred === true) return { text: "The installed release takes effect the next time the background service starts.", action: "restart-service", label: "Restart background service" };
   if (saved.startsWith("The local space connection is held by ")) return { text: "This space is set up under another sign-in on this computer.", action: "remove", label: "Remove" };
