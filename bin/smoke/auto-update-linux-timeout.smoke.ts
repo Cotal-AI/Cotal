@@ -142,7 +142,9 @@ const wait = setInterval(() => { if (fs.existsSync(${JSON.stringify(exitPermit)}
   console.log(JSON.stringify({ outcome, interrupted, pids, updaterGroup, sentinel: sentinel.pid, journalPreserved: true, unavailableBusStayedFenced: true, mainExitDrained: true }));
 } finally {
   if (ownedUnit && existsSync(linuxUpdateReceipt())) {
-    ctl("stop", ownedUnit);
+    try { ctl("stop", ownedUnit); } catch (error) {
+      if ((error as { status?: number }).status !== 5) throw error;
+    }
     try { ctl("reset-failed", ownedUnit); } catch { /* unit already unloaded */ }
   }
   sentinel.kill();

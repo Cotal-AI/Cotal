@@ -116,7 +116,7 @@ function launchLinuxUpdate(r: Receipt, node: string, entry: string): void {
   native("systemd-run", ["--quiet", `--unit=${unit(r)}`, `--description=${description(r)}`, "--slice=app.slice", "--remain-after-exit", "--service-type=exec",
     "-p", `RuntimeMaxSec=${r.limitMs}ms`, "-p", "TimeoutStartSec=8s", "-p", "KillMode=control-group", "-p", "KillSignal=SIGKILL",
     "-p", `StandardOutput=file:${log.replaceAll("%", "%%")}`, "-p", "StandardError=inherit", "-p", "UMask=0077",
-    ...Object.keys(env).filter(key => /^(HOME|PATH|LANG|LC_\w+|TMPDIR|XDG_\w+|DBUS_SESSION_BUS_ADDRESS|COTAL_\w+|npm_config_\w+|DO_NOT_TRACK|NO_COLOR|\w*_PROXY|NODE_EXTRA_CA_CERTS)$/.test(key)).map(key => `--setenv=${key}`),
+    ...Object.entries(env).filter(([key, value]) => value !== undefined && /^(HOME|PATH|LANG|LC_\w+|TMPDIR|XDG_\w+|DBUS_SESSION_BUS_ADDRESS|COTAL_\w+|npm_config_\w+|DO_NOT_TRACK|NO_COLOR|\w*_PROXY|NODE_EXTRA_CA_CERTS)$/.test(key)).map(([key, value]) => `--setenv=${key}=${value}`),
     "--", ...[node, entry].map(value => value.replaceAll("$", "$$$$").replaceAll("%", "%%")), "update", "--self"], env);
 }
 
