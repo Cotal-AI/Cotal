@@ -1290,6 +1290,8 @@
   "env:COTAL_CONTROL_VERSION": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_CONVERSATION_APPROVAL": "internal:connector plumbing the identity command writes for the native connector",
   "env:COTAL_CREDS": "current:spawn --creds",
+  "env:COTAL_DAEMON_NATIVE_SERVICE": "internal:marker the installed service unit sets so daemon serve knows its service manager started it",
+  "env:COTAL_DAEMON_WORKER_UNIT": "internal:handoff between a Cotal process and the child it starts",
   "env:COTAL_DEBUG": "pending:config",
   "env:COTAL_DEFAULT_AGENT": "current:config set",
   "env:COTAL_DEFAULT_PERSONA": "current:config set",

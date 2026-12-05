@@ -1,9 +1,9 @@
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import {
   copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, ownedLaunchArtifactDirs, principalKey, rejectionText, SpawnRefused,
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSeat } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, executionIdentity, holdStandaloneSeat, retainConnectorSeat } from "@cotal-ai/workspace";
 import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
 import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
@@ -134,6 +134,8 @@ export class SeatCustody {
       removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));
       throw new SpawnRefused(rejectionText(error));
     }
+    const identity = executionIdentity();
+    const retained = identity?.standaloneManagerHome ? holdStandaloneSeat(dirname(dirname(dirname(identity.loadedEntry)))) : undefined;
     let handle: AgentHandle;
     try {
       handle = await runtime.spawn(name, spec, cwd, reserved);
@@ -144,6 +146,10 @@ export class SeatCustody {
     let got: RuntimeReference | undefined;
     try {
       this.deps.watchConnectorHolder(handle, holder);
+      if (retained) {
+        retained.launched(handle.pid);
+        watchProvedExit(handle, retained.ended, () => true);
+      }
       if (reserved === undefined) return handle;
       const reference = handle.reference;
       got = reference === undefined ? undefined : { kind: reference.kind, id: reference.id };

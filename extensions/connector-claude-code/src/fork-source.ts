@@ -37,7 +37,7 @@ function readTranscript(store: ClaudeLocalStore, directory: string, session: str
  *  of the transcript it would give; with one, it answers the bytes only when they still have that
  *  revision. Claude Code writes the transcript, so the seat reads it only between two answers from
  *  the command mod that agree no main turn is running and none started, and reads it twice. It
- *  refuses with `{ ok: false }` and nothing else. The directory is checked, never used to find a file. */
+ *  refuses with `{ ok: false }` and nothing else. The directory is only checked; it does not locate a file. */
 export function claudeForkSource(deps: {
   /** The seat's working directory, as its transcript records it. */
   directory: string;

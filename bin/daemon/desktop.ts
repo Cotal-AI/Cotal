@@ -171,7 +171,7 @@ function intentionalStop(target: ReturnType<DesktopBridgeOptions["resolveTarget"
 }
 
 /** Read only a startup refusal line written during this install attempt, never an earlier launch's log. */
-function attemptStartupRefusal(state: string, attemptStartedAt: number): string | undefined {
+function attemptStartupRefusal(state: string, attemptStartedAt: number): { message: string; reason?: "SOCKET_IN_USE" } | undefined {
   let bytes: Buffer | undefined;
   try { bytes = readLocalRecordSource(nativeDaemonLog(state), nativeDaemonLogBytes, true); }
   catch { return undefined; }
@@ -189,12 +189,13 @@ function attemptStartupRefusal(state: string, attemptStartedAt: number): string 
     launchIndex = Number.isFinite(launchedAt) && launchedAt >= attemptStartedAt ? i : -1;
   }
   if (launchIndex < 0) return undefined;
-  let refusal: string | undefined;
+  let refusal: { message: string; reason?: "SOCKET_IN_USE" } | undefined;
   for (let i = launchIndex + 1; i < lines.length; i++) {
     const line = lines[i]!;
+    if (refusal && line === "daemon startup refusal code: SOCKET_IN_USE") refusal.reason = "SOCKET_IN_USE";
     if (!line.startsWith("daemon startup refused:")) continue;
     const reason = line.slice("daemon startup refused:".length).trim().slice(0, 500);
-    if (reason) refusal = reason;
+    if (reason) refusal = { message: reason };
   }
   return refusal;
 }
@@ -864,10 +865,16 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const stoppedByYou = stoppedService && (req.op === "status" || req.op === "status-watch") && target !== undefined && intentionalStop(target);
     const stoppedAccount = stoppedService && (req.op === "status" || req.op === "status-watch") ? stoppedServiceAccountDetail(target?.home) : undefined;
     const notAnswering = e instanceof CommandFailure && (req.op === "setup" || req.op === "install") && e.code === "DEPENDENCY_UNAVAILABLE" && e.native?.code === "NOT_ANSWERING";
+    const endpointConflict = (req.op === "setup" || req.op === "install") && e instanceof EndpointRefusal && ["SOCKET_WRONG_OWNER", "PEER_UID_MISMATCH", "PEER_NOT_LOCK_OWNER"].includes(e.code);
+    if (endpointConflict) {
+      emit({ v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: e.message, native: { code: "SOCKET_IN_USE" }, remedy: "choose Repair." } });
+      return;
+    }
     const refusal = notAnswering && target && startedAt !== undefined ? attemptStartupRefusal(target.paths.state, startedAt) : undefined;
     const rawWait = notAnswering && e.native?.detail && typeof e.native.detail === "object" ? (e.native.detail as { waitSeconds?: unknown }).waitSeconds : undefined;
     const waitSeconds = typeof rawWait === "number" && Number.isInteger(rawWait) && rawWait > 0 ? rawWait : undefined;
-    const baseMessage = notAnswering ? `Cotal asked the background service on this computer to start, and it ${waitSeconds !== undefined ? `did not answer within ${waitSeconds} seconds.` : "has not answered."}${refusal ? ` It refused to start: ${refusal}` : ""}`
+    const native = refusal?.reason ? { code: "NOT_ANSWERING", detail: { waitSeconds, startupReason: refusal.reason } } : e instanceof CommandFailure ? e.native : undefined;
+    const baseMessage = notAnswering ? `Cotal asked the background service on this computer to start, and it ${waitSeconds !== undefined ? `did not answer within ${waitSeconds} seconds.` : "has not answered."}${refusal ? ` It refused to start: ${refusal.message}` : ""}`
       : e instanceof CommandFailure && (e.code === "CONFLICT" || req.op === "setup" || req.op === "install" || req.op === "remove-service" || req.op === "restart" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? e.message
       : e instanceof CommandFailure && req.op === "update-settings" && e.native?.code === "OPERATION_FAILED" ? e.message
       : code === "NOT_RUNNING" ? (stoppedByYou
@@ -884,7 +891,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.`
       : baseMessage;
     emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : {}),
-      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native: e.native } : {}),
+      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native } : {}),
     } });
   }
 }

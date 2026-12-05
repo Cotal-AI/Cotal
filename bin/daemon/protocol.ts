@@ -46,8 +46,8 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   status: { required: [], optional: [] },
   "status-watch": { required: [], optional: [] },
   "manager-start": { required: ["space"], optional: [] },
-  "manager-status": { required: ["space"], optional: [] },
-  "manager-repair-cleanup": { required: ["space"], optional: [] },
+  "manager-status": { required: ["space"], optional: ["afterRemoval"] },
+  "manager-repair-cleanup": { required: ["space"], optional: ["withdrawnOnly"] },
   "managers-stop": { required: [], optional: [] },
   "managers-prepare-restart": { required: [], optional: ["checkWorkflowsOnly", "holdWorkflowsOnly", "checkHostedHandoff"] },
   "managers-abort-restart": { required: [], optional: [] },
@@ -95,8 +95,8 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "space-recover"; readonly space: string; readonly candidate: string; readonly holder: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "space-intent"; readonly space: string; readonly enabled: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-start"; readonly space: string }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-repair-cleanup"; readonly space: string }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-status"; readonly space: string }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-repair-cleanup"; readonly space: string; readonly withdrawnOnly?: true }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-status"; readonly space: string; readonly afterRemoval?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-stop" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-prepare-restart"; readonly checkWorkflowsOnly?: true; readonly holdWorkflowsOnly?: true; readonly checkHostedHandoff?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-abort-restart" }
@@ -130,6 +130,8 @@ export interface DaemonUpdateStatus {
   readonly automatic: boolean;
   readonly notify?: boolean;
   readonly failures: number;
+  /** The newest release did not start on this machine, and the installation went back to `to`. */
+  readonly fallback?: { readonly version: string; readonly to?: string; readonly reason: string; readonly at: string };
 }
 
 export interface DaemonStatus {
@@ -389,6 +391,14 @@ export function parseRequest(line: string): ParsedRequest {
   }
   if (op === "manager-start" || op === "manager-status" || op === "manager-repair-cleanup" || op === "connect-check" || op === "register" || op === "service-connect" || op === "service-disconnect" || op === "service-status") {
     if (!isDaemonSpaceName(obj.space)) return bad(id, "space must be 1-64 characters of [A-Za-z0-9_-]");
+    if (op === "manager-status" && obj.afterRemoval !== undefined) {
+      if (obj.afterRemoval !== true) return bad(id, "afterRemoval must be true when present");
+      return { ok: true, request: { v, id, op, space: obj.space, afterRemoval: true } };
+    }
+    if (op === "manager-repair-cleanup" && obj.withdrawnOnly !== undefined) {
+      if (obj.withdrawnOnly !== true) return bad(id, "withdrawnOnly must be true when present");
+      return { ok: true, request: { v, id, op, space: obj.space, withdrawnOnly: true } };
+    }
     return { ok: true, request: { v, id, op, space: obj.space } };
   }
   if (typeof obj.idp !== "string") return bad(id, "idp must be the provider's auth base URL");

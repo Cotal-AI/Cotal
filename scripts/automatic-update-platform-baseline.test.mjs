@@ -4,6 +4,24 @@ import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import * as baseline from './automatic-update-platform-baseline.mjs';
 import { ServerResponse } from 'node:http';
+import { hostedConsentSeatRetained, retainsHostedConsentSeat } from './hosted-consent-seat.mjs';
+
+test('hosted stop consent preserves the lifecycle for retaining Linux releases', () => {
+  assert.equal(retainsHostedConsentSeat('0.164.10'), false);
+  assert.equal(retainsHostedConsentSeat('0.193.1'), false);
+  assert.equal(retainsHostedConsentSeat('0.194.0'), true);
+  assert.equal(retainsHostedConsentSeat('0.197.1'), true);
+  const seat = {name: 'upgrade_proof_worker', id: 'owner.worker', lifecycleUid: 'original', status: 'running'};
+  const inventory = (instanceId, current) => JSON.stringify({result: {kind: 'seats', items: [current], managers: [{instanceId, state: 'answered'}]}});
+  const report = {agentBefore: inventory('previous', seat), managerHost: {space: 'space', after: {exit: 0, stdout: inventory('successor', seat)}, statusAfter: {exit: 0, stdout: JSON.stringify({result: {managers: [{space: 'space', state: 'answering', instanceId: 'successor'}]}})}}};
+  assert(hostedConsentSeatRetained(report));
+  for (const current of [{...seat, lifecycleUid: 'different'}, {...seat, id: 'other.worker'}, {...seat, status: 'exited'}]) {
+    report.managerHost.after.stdout = inventory('successor', current);
+    assert.equal(hostedConsentSeatRetained(report), false);
+  }
+  report.managerHost.after.stdout = inventory('wrong-manager', seat);
+  assert.equal(hostedConsentSeatRetained(report), false);
+});
 
 test('historical source bootstrap cutoff is isolated from the upgrade environment', () => {
   const env = { PATH: '/node', npm_config_before: 'old', NPM_CONFIG_BEFORE: 'other' };
@@ -442,6 +460,7 @@ test('source-root refuses non-repositories and untracked product inputs', () => 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { create } from 'tar';
 import { parse as parseYaml } from 'yaml';
 
@@ -1008,4 +1027,33 @@ test('every Windows npm cell records the prefix leftovers after its update witho
   assert.match(block, /report\.windowsPrefixLeftovers = prefixLeftovers\(prefix\)/);
   assert.match(block, /catch \(error\) \{ report\.windowsPrefixLeftovers = \{ unreadable: error\.message \}/);
   assert.ok(!block.includes('check('), 'an observation, never an assertion');
+});
+
+test('the rollback cell wiring in the driver uses only names the driver declares or imports', async () => {
+  const ts = (await import('typescript')).default;
+  const files = ['automatic-update-platform-baseline.mjs', 'windows-rollback-cell.mjs'].map(name => fileURLToPath(new URL(`./${name}`, import.meta.url)));
+  const program = ts.createProgram(files, { allowJs: true, checkJs: true, noEmit: true, module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext, target: ts.ScriptTarget.ES2022, skipLibCheck: true, types: ['node'] });
+  // 2304, 2552 and 2551 are an undeclared name, which `node --check` accepts and a Windows run reports as a ReferenceError.
+  const undeclared = ts.getPreEmitDiagnostics(program).filter(d => [2304, 2551, 2552].includes(d.code) && files.includes(d.file?.fileName))
+    .map(d => `${d.file.fileName.split('/').pop()}:${d.file.getLineAndCharacterOfPosition(d.start).line + 1} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`);
+  assert.deepEqual(undeclared, []);
+});
+
+test('the sampler the driver starts for the rollback cell takes a tick against the real recovery reader', async () => {
+  const { startMappingSampler, recoveryRecord } = await import('./windows-rollback-cell.mjs');
+  const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const call = /rollbackSampler = startMappingSampler\(prefix, undefined, (\(\) => [^;]+)\);/.exec(driver);
+  assert.ok(call, 'the driver starts the sampler with a phase reader');
+  const home = mkdtempSync(join(tmpdir(), 'sampler-driver-'));
+  try {
+    writeFileSync(join(home, 'update-recovery.json'), JSON.stringify({ v: 1, phase: 'restoring' }));
+    // Evaluate the driver's own phase expression, with the names the driver has in scope at that line.
+    const phase = new Function('recoveryRecord', 'cotalHome', `return (${call[1]});`)(recoveryRecord, home);
+    assert.equal(phase(), 'restoring');
+    const sampler = startMappingSampler(home, async () => { await new Promise(done => setTimeout(done, 5)); return []; }, phase);
+    await new Promise(done => setTimeout(done, 40));
+    const { restoreWindow, failures } = await sampler.stop();
+    assert.ok(restoreWindow.from, 'the tick read the recovery record and saw the restore');
+    assert.deepEqual(failures, []);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

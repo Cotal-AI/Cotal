@@ -45,6 +45,7 @@ export type EndpointProblemCode =
   | "DIR_WRONG_OWNER"
   | "DIR_WRONG_MODE"
   | "SOCKET_NOT_SOCKET"
+  | "SOCKET_LOCK_UNSAFE"
   | "SOCKET_WRONG_OWNER"
   | "SOCKET_WRONG_MODE"
   | "ALREADY_RUNNING"
@@ -58,7 +59,7 @@ export type EndpointProblemCode =
 export class EndpointRefusal extends Error {
   readonly code: EndpointProblemCode;
   readonly remedy?: string;
-  constructor(code: EndpointProblemCode, message: string, remedy?: string) {
+  constructor(code: EndpointProblemCode, message: string, remedy?: string, readonly startupReason?: "SOCKET_IN_USE") {
     super(message);
     this.name = "EndpointRefusal";
     this.code = code;

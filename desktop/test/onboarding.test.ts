@@ -205,6 +205,7 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
           { step: "manager", outcome: "running", detail: "application check" },
         ] as const;
         metadata.forEach((progress, i) => send({ v: 1, event: "setup-progress", line: `opaque diagnostic ${i}`, progress }, i));
+        send({ v: 1, event: "setup-progress", line: "discover: still waiting for the sign-in provider (10 s)", progress: { step: "discover", outcome: "running", detail: "still waiting for the sign-in provider (10 s)" } }, metadata.length);
         await new Promise<void>(resolve => { releaseSetup = resolve; });
         if (options.setupCode) return { v: 1, event: "result", ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: `Exact setup reason: ${options.setupCode}`, native: { code: options.setupCode } } };
         assert.ok(r.space);
@@ -1348,6 +1349,7 @@ test("linked first run needs sign-in approval then connect, with one panel and s
     assert.deepEqual([...a.doc.querySelectorAll<HTMLElement>("#setup-progress li")].map(li => li.dataset.state), ["done", "done", "running", "waiting", "waiting"]);
     assert.equal(a.node<HTMLDetailsElement>("details").open, false);
     assert.match(a.node("setup-lines").textContent!, /opaque diagnostic/);
+    assert.deepEqual([...a.doc.querySelectorAll("#setup-lines li")].map(li => li.textContent).slice(-1), ["Still waiting for the sign-in provider (10 s)."]);
     assert.doesNotMatch(a.node("setup-progress").textContent!, /opaque diagnostic/);
     await a.setup();
     assert.equal(a.node("connection-title").textContent, "This computer is connected");
@@ -1552,6 +1554,27 @@ test("a stale registration blocking removal offers Repair for that space", async
     await a.click("repair-apply");
     assert.equal(a.calls.filter(call => call.op === "repair-apply").at(-1)?.space, "team");
     assert.match(a.node("repair-title").textContent ?? "", /old registration in team was removed/);
+  } finally { a.dom.window.close(); }
+});
+
+test("automatic removal shows progress and offers Repair only after failure", async () => {
+  const space = { space: "team", desired: false, observed: "not-requested" };
+  const options = { installed: true, account: { mode: "account", hostSupport: "supported", spaces: [
+    { ...space, removal: { state: "running" } },
+  ] } };
+  const a = await app(options);
+  const row = () => a.doc.querySelector('#connected-spaces [data-space="team"]');
+  try {
+    assert.equal(row()?.querySelector('[role="status"]')?.textContent, "Removing this space…");
+    assert.equal(row()?.querySelector("button"), null);
+    options.account.spaces = [{ ...space, removal: { state: "failed" } }];
+    await a.push();
+    assert.deepEqual([...row()!.querySelectorAll("button")].map(button => button.textContent), ["Repair"]);
+    assert.match(row()?.textContent ?? "", /Removing this space from this computer didn't finish\. Choose Repair to finish it\./);
+    options.account.spaces = [];
+    await a.push();
+    assert.equal(row(), null);
+    assert.equal(a.calls.some(call => call.op === "repair-apply" || call.op === "repair-plan"), false);
   } finally { a.dom.window.close(); }
 });
 

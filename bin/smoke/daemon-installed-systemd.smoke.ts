@@ -15,6 +15,7 @@ import { managerViaDaemon } from "../daemon/client.js";
 import { daemonManagerRoot } from "../daemon/manager-root.js";
 import { recordedSystemdArgv } from "../daemon/install-identity.js";
 import { recordedManagerInvocation } from "../daemon/manager-unit.js";
+import { isLinuxServiceNode, verifyLinuxServiceNode } from "../daemon/service-node.js";
 import type { DaemonStatus } from "../daemon/protocol.js";
 import { installFixtureSeat } from "./_fixture-seat.mjs";
 import { withInstalledServiceSpace } from "./fixtures/installed-service-manager.js";
@@ -140,7 +141,12 @@ async function runCell(label: Cell, registry: string) {
     assert.equal(await systemctl(["is-active", unit]), "active");
     assert.equal(await systemctl(["show", unit, "--property=FragmentPath", "--value"]), source);
     assert.equal(await systemctl(["show", unit, "--property=MainPID", "--value"]), String(status.pid));
-    if (expectRootNode) assert.equal(statSync(recordedSystemdArgv(readFileSync(source, "utf8"))[0]!).uid, 0, "the unit pins root-owned Node");
+    if (expectRootNode) {
+      const node = recordedSystemdArgv(readFileSync(source, "utf8"))[0]!;
+      assert.ok(isLinuxServiceNode(daemonHome, node));
+      verifyLinuxServiceNode(daemonHome, node);
+      assert.equal(createHash("sha256").update(readFileSync(node)).digest("hex"), createHash("sha256").update(readFileSync(process.execPath)).digest("hex"), "the unit's private Node matches the root-owned Node");
+    }
     assert.equal(status.runtimeNotice, undefined);
     assert.equal(status.hostedHandoff, true, `${manager} uses a rolling worker`);
     return status.pid;

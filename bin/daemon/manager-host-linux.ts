@@ -59,8 +59,13 @@ async function workerLaunchReason(error: { stdout?: string; stderr?: string; cod
   return "systemd-run did not complete and supplied no usable diagnostic";
 }
 
+// The manager's environment grows with whatever the desktop session exports, so reading it is bounded
+// far above the few properties every other call asks for.
+const environmentBytes = 8 * 1024 * 1024;
+
 async function native(command: string, args: string[], env = daemonUserServiceEnv(), timeout = 8000, message: string | { unit: string; worker: boolean } = unavailable): Promise<string> {
-  try { return (await exec(command, ["--user", "--no-ask-password", ...args], { env, timeout, maxBuffer: 16_384, windowsHide: true })).stdout.trim(); }
+  const maxBuffer = args[0] === "show-environment" ? environmentBytes : 16_384;
+  try { return (await exec(command, ["--user", "--no-ask-password", ...args], { env, timeout, maxBuffer, windowsHide: true })).stdout.trim(); }
   catch (error) {
     if (typeof message !== "string") {
       const reason = await workerLaunchReason(error as Parameters<typeof workerLaunchReason>[0], message.unit, env);

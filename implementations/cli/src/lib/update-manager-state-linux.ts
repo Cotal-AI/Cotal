@@ -2,7 +2,7 @@ import { lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, statS
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
-import { assertRecordIdentity, CONNECTOR_WRITE_ENV, executionIdentity, findCotalRoot, homeCotalDir, type ProcessIdentityRecord } from "@cotal-ai/workspace";
+import { assertRecordIdentity, CONNECTOR_WRITE_ENV, executionIdentity, findCotalRoot, homeCotalDir, readLocalRecordSource, type ProcessIdentityRecord } from "@cotal-ai/workspace";
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
@@ -11,6 +11,33 @@ export function readSupervisorEnvironment(pid: number): NodeJS.ProcessEnv {
     const split = value.indexOf("=");
     return split < 0 ? [] : [[value.slice(0, split), value.slice(split + 1)]];
   }));
+}
+
+/** Attribute a private launcher using its protected receipt and the running Node inode. */
+export function standaloneManagerInstall(pid: number, argv: readonly string[]): string | undefined {
+  if (process.platform !== "linux") return;
+  const child = argv.indexOf("__service-manager");
+  const entry = child - (argv[child - 1] === "--no-color" ? 2 : 1);
+  const launch = argv[entry];
+  const logical = launch?.endsWith("/lib/node_modules/cotal-ai/dist/cotal.js") ? launch : undefined;
+  const launcher = logical ? argv[entry - 1] : launch;
+  if (!launcher || !isAbsolute(launcher) || !/^standalone-[a-f0-9]{64}\.mjs$/.test(basename(launcher))) return;
+  try {
+    const root = dirname(launcher), store = dirname(root), daemon = dirname(store), home = dirname(daemon);
+    if (basename(store) !== "app-manager-runtimes" || basename(daemon) !== "daemon" || !/^[a-f0-9]{64}$/.test(basename(root))) return;
+    if (realpathSync.native(launcher) !== launcher || ![home, daemon, store, root].every(path => {
+      const info = lstatSync(path);
+      return info.isDirectory() && info.uid === process.getuid!() && (info.mode & 0o777) === 0o700;
+    })) return;
+    const native = statSync(`/proc/${pid}/exe`), retained = lstatSync(join(root, "cotal-node"));
+    if (!retained.isFile() || native.dev !== retained.dev || native.ino !== retained.ino) return;
+    if (readLocalRecordSource(join(root, "standalone.json"), 128, true)?.toString() !== '{"v":1}\n') return;
+    const bytes = readLocalRecordSource(`${launcher}.json`, 8192, true);
+    if (!bytes) return;
+    const row = JSON.parse(bytes.toString("utf8"));
+    return row?.v === 1 && typeof row.logicalEntry === "string" && (!logical || row.logicalEntry === logical) && resolve(row.logicalEntry) === row.logicalEntry &&
+      row.logicalEntry.endsWith("/lib/node_modules/cotal-ai/dist/cotal.js") ? row.logicalEntry : undefined;
+  } catch { return; }
 }
 
 function canonical(path: string): string {

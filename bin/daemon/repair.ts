@@ -108,7 +108,7 @@ export interface RepairProbe {
     | { readonly kind: "none" }
     | { readonly kind: "this" }
     | { readonly kind: "lifetime"; readonly digest: string }
-    | { readonly kind: "lifetime-unverified" }
+    | { readonly kind: "socket-in-use"; readonly foreignOwner?: true }
     | { readonly kind: "record"; readonly digest: string }
     | { readonly kind: "source-edit"; readonly digest: string }
     /** `temporary`: the other copy is under App Translocation or on a read-only volume (`temporaryCopy`). */
@@ -119,13 +119,17 @@ export interface RepairProbe {
   readonly thisTemporary?: boolean;
 }
 
-async function readStatus(opts: RepairOptions): Promise<{ readonly status?: DaemonStatus; readonly unknown: boolean; readonly lifetimeLost?: boolean }> {
+async function readStatus(opts: RepairOptions): Promise<{ readonly status?: DaemonStatus; readonly unknown: boolean; readonly lifetimeLost?: boolean; readonly socketUse?: "foreign-owner" | "unverified-listener" }> {
   try {
     const reply = await queryDaemon({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid });
     return reply.ok ? { status: reply.result, unknown: false } : { unknown: true };
   } catch (error) {
     if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return { unknown: false };
-    if (error instanceof EndpointRefusal && error.code === "PEER_NOT_LOCK_OWNER") return { unknown: true, lifetimeLost: process.platform === "linux" };
+    if (opts.paths.dir !== undefined && error instanceof EndpointRefusal && ["SOCKET_WRONG_OWNER", "PEER_UID_MISMATCH"].includes(error.code))
+      return { unknown: true, socketUse: "foreign-owner" };
+    if (error instanceof EndpointRefusal && error.code === "PEER_NOT_LOCK_OWNER")
+      return process.platform === "linux" ? { unknown: true, lifetimeLost: true }
+        : { unknown: true, ...(opts.paths.dir !== undefined ? { socketUse: "unverified-listener" } : {}) };
     throw error;
   }
 }
@@ -152,12 +156,13 @@ export async function probeRepair(opts: RepairOptions): Promise<RepairProbe> {
 }
 
 async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
-  const { status, unknown, lifetimeLost } = await readStatus(opts);
+  const { status, unknown, lifetimeLost, socketUse } = await readStatus(opts);
   const here = thisCopyTemporary() ? { thisTemporary: true as const } : {};
   if (lifetimeLost) {
     const receipt = await readLifetimeRepairReceipt(opts).catch(() => undefined);
-    return { statusUnknown: true, status: undefined, ...here, service: receipt ? { kind: "lifetime", digest: receipt.unitSha256 } : { kind: "lifetime-unverified" } };
+    return { statusUnknown: true, status: undefined, ...here, service: receipt ? { kind: "lifetime", digest: receipt.unitSha256 } : { kind: "socket-in-use" } };
   }
+  if (socketUse) return { status, statusUnknown: unknown, service: { kind: "socket-in-use", ...(socketUse === "foreign-owner" ? { foreignOwner: true } : {}) } };
   const edit = pendingServiceSourceEdit(opts.paths);
   if (edit) return { status, statusUnknown: unknown, service: { kind: "source-edit", digest: edit }, ...here };
   try {
@@ -219,7 +224,7 @@ const temporaryHere: RepairStep = { step: "service-owner", outcome: "cannot", ac
 function ownerStep(probe: RepairProbe, version: string): RepairStep {
   const { status, service } = probe;
   if (service.kind === "lifetime") return { step: "service-owner", outcome: "fix", found: "The running background service lost its local record.", change: "Restore the record without stopping the background service or its agents." };
-  if (service.kind === "lifetime-unverified") return { step: "service-owner", outcome: "cannot", found: "Cotal couldn't verify the running background service. Repair will leave the service and its agents running." };
+  if (service.kind === "socket-in-use") return { step: "service-owner", outcome: "cannot", found: service.foreignOwner ? "Another user account owns the background service's place on this computer. Repair leaves it in place." : "A program answers where the background service should run, but Repair cannot verify it. Repair leaves it running." };
   if (service.kind === "source-edit") return { step: "service-owner", outcome: "fix", found: "A change to the background service did not finish.", change: "Finish the change without stopping the background service." };
   if (service.kind === "record") return { step: "service-owner", outcome: "fix", found: "Cotal couldn't read its background service record.", change: "Restore the record without stopping the background service." };
   if (service.kind === "unverified") return { step: "service-owner", outcome: "cannot", action: "reinstall", found: "Cotal can't confirm the background service on this computer is the one it set up, so Repair won't change it. Download Cotal and install it again to replace the service." };
@@ -320,10 +325,18 @@ function staleCleanupSteps(status: DaemonStatus | undefined, onlyHosted: boolean
   const pendingRemovals = new Set((status?.account?.spaces ?? [])
     .filter(row => row.desired === false && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")
     .map(row => row.space));
-  return (status?.managers ?? []).filter(manager => staleCleanup(manager) && (!onlyHosted || manager.hostingIntent === true || pendingRemovals.has(manager.space))).map(manager => ({
-    step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: manager.space,
-    found: `An old copy of this computer's agent host is still registered in ${manager.space}.`,
-    ...(manager.hostingIntent === true
+  const automatic = new Map((status?.account?.spaces ?? []).filter(row => !row.desired).map(row => [row.space, row.removal?.state]));
+  const eligible = (manager: HostedManager) => {
+    const removal = automatic.get(manager.space);
+    if (removal === "running") return false;
+    return staleCleanup(manager) && (!onlyHosted || manager.hostingIntent === true || pendingRemovals.has(manager.space));
+  };
+  const candidates = new Map((status?.managers ?? []).filter(eligible).map(manager => [manager.space, manager.hostingIntent === true]));
+  for (const [space, removal] of automatic) if (removal === "failed" && !candidates.has(space)) candidates.set(space, false);
+  return [...candidates].map(([space, hostingIntent]) => ({
+    step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space,
+    found: `An old copy of this computer's agent host is still registered in ${space}.`,
+    ...(hostingIntent
       ? { change: "Remove the old registration and start the agent host again." }
       : { change: "Remove the old registration. This space stays disconnected from this computer.", disconnected: true as const }),
   }));
@@ -382,7 +395,7 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
   const { status } = probe;
   const owner = ownerStep(probe, version);
   if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
-  if (probe.service.kind === "lifetime-unverified") return { digest: digestOf([owner]), steps: [owner] };
+  if (probe.service.kind === "socket-in-use") return { digest: digestOf([owner]), steps: [owner] };
   const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...accountSteps(status)];
   return recordConnectorFailures({ digest: digestOf(steps), steps }, status);
 }
@@ -472,7 +485,13 @@ export async function startSpaces(step: RepairStep, read: () => Promise<DaemonSt
 /** Run the plan the person approved. Refuses when the computer changed since that plan. */
 export async function applyRepair(opts: RepairOptions & { readonly digest: string; readonly consent: readonly RepairConsent[]; readonly throwOnFailure?: boolean; readonly onFailure?: (error: unknown) => void; readonly scope?: RepairScope }): Promise<RepairResult> {
   const scoped = (plan: RepairPlan) => opts.scope ? scopePlan(plan, opts.scope) : plan;
-  const probe = await probeRepair(opts);
+  let probe = await probeRepair(opts);
+  const pending = probe.status?.account?.spaces.find(row => row.removal?.state === "running" && (!opts.removalSpace || row.space === opts.removalSpace)
+    && (!opts.scope || opts.scope.spaces.has(row.space)));
+  if (pending) {
+    await managerViaDaemon(opts, { op: "manager-status", space: pending.space, afterRemoval: true });
+    probe = await probeRepair(opts);
+  }
   const plan = scoped(repairPlanFor(opts, probe));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
@@ -556,7 +575,7 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
     return "The agent app connectors were set up again.";
   }
   if (step.step === "stale-registration") {
-    const result = await managerViaDaemon(opts, { op: "manager-repair-cleanup", space: step.space! }) as HostedManager & { repair?: { state?: unknown; message?: unknown; detail?: unknown } };
+    const result = await managerViaDaemon(opts, { op: "manager-repair-cleanup", space: step.space!, ...(step.disconnected ? { withdrawnOnly: true as const } : {}) }) as HostedManager & { repair?: { state?: unknown; message?: unknown; detail?: unknown } };
     // Removed, but the start or disconnect after it did not finish: a failed step in its own words.
     if (result.repair?.state === "removed-unfinished" && typeof result.repair.message === "string")
       throw Object.assign(new Error(result.repair.message), { native: { code: "CLEANUP_UNFINISHED", detail: { reason: result.repair.detail } } });

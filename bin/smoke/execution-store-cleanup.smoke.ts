@@ -46,7 +46,7 @@ if (["linux", "darwin"].includes(process.platform)) {
     assert.equal(existsSync(dirname(first.root)), true, "third publication retains oldest generation");
     assert.equal(selectExecutionProgram(installed).root, third.root);
     assert.equal(existsSync(second.root), true, "previous remains for rollback and loaded processes");
-    assert.equal(JSON.parse(readFileSync(executionDescriptorPath(installed), "utf8")).previous, undefined);
+    assert.deepEqual(JSON.parse(readFileSync(executionDescriptorPath(installed), "utf8")).previous, { id: second.id, version: second.version, inventorySha256: second.inventorySha256 }, "the descriptor names the generation it replaced");
     assert.equal(warnings.length, 0);
 
     mkdirSync(join(store, ".installing-Ab1234"));

@@ -165,6 +165,17 @@ await cell("desktop Repair offers guarded cleanup for a requested removal and le
   assert.equal(done[0]?.changed, "The old registration in left was removed and the space stays disconnected from this computer.");
 });
 
+await cell("Desktop Repair waits for automatic removal and offers its failed space only", () => {
+  const probe: RepairProbe = { statusUnknown: false, service: { kind: "this" }, status: status({
+    managers: [refused("running", STALE, false), refused("failed", "disconnect did not finish", false), refused("dormant", STALE, false)],
+    account: { mode: "account", hostSupport: "supported", spaces: [
+      { space: "running", desired: false, observed: "not-requested", removal: { state: "running" } },
+      { space: "failed", desired: false, observed: "not-requested", removal: { state: "failed", reason: "disconnect did not finish" } },
+    ] },
+  }) };
+  assert.deepEqual(planFrom(probe, VERSION, true).steps.filter(item => item.step === "stale-registration").map(item => [item.space, item.disconnected]), [["failed", true]]);
+});
+
 await cell("W3: a service record Repair cannot verify is a cannot step, never Repair again", () => {
   const probe = probeFailure(Object.assign(new Error("the systemd receipt does not name this daemon home's unit in the user manager's unit directory; nothing was changed"), { code: "CONFLICT" }));
   assert.ok(probe, "a refusal while reading the service record becomes a plan, not a thrown error");

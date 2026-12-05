@@ -26,7 +26,7 @@ export function machinesUrl(provider: string, spaceId: string, instanceId: strin
   return url.href;
 }
 
-export interface ComputerSpace { space: string; desired: boolean; observed: string; lastRefusal?: string; removalNeedsRepair?: true; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
+export interface ComputerSpace { space: string; desired: boolean; observed: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
 /** States a space passes through without anyone acting. A space that was just turned on reports `not-requested` while its Manager boots. */
 const PASSING_SPACE_STATE: Record<string, string> = {
   "not-requested": "Starting",
@@ -66,13 +66,16 @@ export function spaceStateKnown(observed: string): boolean {
 }
 export interface SpaceRowRefusal { text: string; action: "recover" | "sign-in" | "apps" | "check" | "remove" | "restart-service" | "repair"; label: string }
 const KEEPS_TRYING = "Cotal keeps trying by itself.";
-const REMOVAL_REPAIR: SpaceRowRefusal = { text: "Removing this space from this computer didn't finish. Choose Repair to finish it.", action: "repair", label: "Repair" };
+const REMOVAL_COPY = {
+  running: "Removing this space…",
+  failed: { text: "Removing this space from this computer didn't finish. Choose Repair to finish it.", action: "repair", label: "Repair" },
+} as const;
 /** What a space row says about the refusal the background service saved, and the one action for it.
  *  The service's own sentence is never shown: it can name a sign-in address or a command. */
 export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   const saved = row.lastRefusal ?? "";
   const check = (text: string): SpaceRowRefusal => ({ text, action: "check", label: "Check again" });
-  if (row.removalNeedsRepair) return REMOVAL_REPAIR;
+  if (row.removalNeedsRepair || row.removal?.state === "failed") return REMOVAL_COPY.failed;
   if (row.custodyRecovery) return { text: "This space is set up under another sign-in on this computer.", action: "recover", label: "Move to this account" };
   if (row.windowsActivationDeferred === true) return { text: "The installed release takes effect the next time the background service starts.", action: "restart-service", label: "Restart background service" };
   if (saved.startsWith("The local space connection is held by ")) return { text: "This space is set up under another sign-in on this computer.", action: "remove", label: "Remove" };
@@ -85,7 +88,8 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   return check("Can't connect this space.");
 }
 export function computerSpaceState(row: ComputerSpace, ready = false): string {
-  if (row.lastRefusal || row.windowsActivationDeferred === true) return spaceRowRefusal(row).text;
+  if (row.removal?.state === "running") return REMOVAL_COPY.running;
+  if (row.lastRefusal || row.removal?.state === "failed" || row.windowsActivationDeferred === true) return spaceRowRefusal(row).text;
   if (row.observed === "connected") return ready ? "Connected" : "Starting";
   if (row.observed === "approval-pending") return "Waiting for owner approval";
   if (row.observed === "removed on this computer") return "Removed on this computer";
@@ -154,7 +158,7 @@ export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnect
   return { word: "Connected", dot: "ok", title: input.verified ? "This computer is connected" : input.rows.length ? "No space is using this computer" : "This computer is connected to your account", description: input.verified ? "Your spaces can use the agent applications on this computer." : "Turn on the spaces that can use it in the dashboard." };
 }
 export function computerSpaces(account: { spaces: ComputerSpace[] }): ComputerSpace[] {
-  return account.spaces.filter(row => row.desired || row.removalNeedsRepair || row.observed === "connected" || row.observed === "removed on this computer");
+  return account.spaces.filter(row => row.desired || row.removal || row.removalNeedsRepair || row.observed === "connected" || row.observed === "removed on this computer");
 }
 
 export function canonicalProvider(value: string): string {
@@ -478,6 +482,7 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "MOVE_NOT_NEEDED": return { title: "Cotal doesn't need moving", description: "This copy isn't on a disk image or in a temporary App Translocation folder. Check again to continue.", action: "refresh", label: "Check again" };
     case "DAEMON_LOST": return repair("The background service stopped", "The background service stopped before Cotal could confirm the result. Repair checks what changed and starts the service again if needed.");
     case "NOT_ANSWERING": return repair("The background service has not started", "Cotal asked the background service on this computer to start, and it has not answered. Repair checks why and fixes what it can.");
+    case "SOCKET_IN_USE": return repair("The background service could not start", SERVICE_START_SOCKET_IN_USE);
     case "SERVICE_RECORD_UNREADABLE": return repair("The background service record couldn't be read", "Repair checks the existing service and restores its record if Cotal can verify it.");
     case "ANOTHER_INSTALLATION": return repair("Another copy of Cotal runs the background service", "Repair can move it to this app. Your spaces and sign-in stay as they are.");
     // A service started by hand or by a container has no unit Cotal can stop, so no button here can fix it.
@@ -506,17 +511,30 @@ export function approvalUrl(value: unknown): string {
   return url.href;
 }
 
+const WAITING_LINE = /^(?:discover: asking the sign-in provider for your spaces|(?:discover|sign-in): still waiting for the sign-in provider \(\d+ s\)|connect: still starting the agent host \(\d+ s\))$/;
+
+/** A setup report line as the details list shows it. Only the lines setup prints while it waits lose their "step: " label and gain a capital and a full stop; every other line is shown as the daemon wrote it. */
+export function setupDetailLine(line: string): string {
+  if (!WAITING_LINE.test(line)) return line;
+  const text = line.slice(line.indexOf(": ") + 2);
+  return `${text[0]!.toUpperCase()}${text.slice(1)}.`;
+}
+
 /** A daemon message or remedy that names a command, a path, a file or a web address is for a terminal, not a window. */
 export function forTerminal(text: string): boolean {
   return /`|\bcotal\s|systemctl|loginctl|launchctl|schtasks|https?:\/\/|(?:^|[\s(])(?:\/|~\/|[A-Za-z]:\\)\S/.test(text);
 }
+
+export const SERVICE_START_SOCKET_IN_USE = "Another program is already using the background service's place on this computer, so the service can't start.";
 
 export function requireResult(frame: Frame, power = false): Record<string, unknown> {
   if (frame.v !== 1 || frame.event !== "result" || frame.ok !== true) {
     if (power && (frame.v !== 1 || frame.event !== "result" || frame.ok !== false || !frame.error?.code)) throw new Error("The service did not return a result.");
     const message = frame.error?.message ?? frame.message ?? (power ? "" : "The daemon did not confirm this operation.");
     const remedy = frame.error?.remedy && !forTerminal(frame.error.remedy) && !/[`]|\/|\\/.test(frame.error.remedy) ? frame.error.remedy : undefined;
-    const shown = forTerminal(message) ? power ? "" : "The background service refused this request. Repair shows what it found." : message;
+    const native = frame.error?.native;
+    const socketInUse = native?.code === "SOCKET_IN_USE" || native?.code === "NOT_ANSWERING" && native.detail?.startupReason === "SOCKET_IN_USE";
+    const shown = socketInUse ? SERVICE_START_SOCKET_IN_USE : forTerminal(message) ? power ? "" : "The background service refused this request. Repair shows what it found." : message;
     throw new DaemonRefusal(frame.error?.code ?? "OPERATION_FAILED", [shown, remedy ? `Next: ${remedy}` : ""].filter(Boolean).join("\n"), frame.error?.native?.code, remedy, frame.error?.native?.detail ?? frame.error?.detail, frame.result, frame.error?.agents);
   }
   if (!frame.result || typeof frame.result !== "object" || Array.isArray(frame.result)) throw new Error("The daemon returned an unsupported result.");

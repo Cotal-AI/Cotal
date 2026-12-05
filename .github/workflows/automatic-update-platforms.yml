@@ -699,6 +699,7 @@ jobs:
           import { verifyResults } from './scripts/upgrade-matrix-plan.mjs';
           import { matchKnownRefusal } from './scripts/upgrade-matrix-refusals.mjs';
           import { evaluateManualDaemonState } from './scripts/daemon-manual-acceptance.mjs';
+          import { endedSeatAssertion, hostedConsentSeatRetained, retainedSeatAssertion, retainsHostedConsentSeat } from './scripts/hosted-consent-seat.mjs';
           const root = process.env.RUNNER_TEMP + '/upgrade-results';
           mkdirSync(root, { recursive: true });
           const plan = JSON.parse(readFileSync(process.env.RUNNER_TEMP + '/upgrade-plan/plan.json'));
@@ -897,7 +898,7 @@ jobs:
               const assertions = {
                 ...otherHomeAssertions,
                 ...deadUpdaterEvidence?.assertions,
-                'windows-rollback': cell.windowsRollback === true && ok('update refused for the foreign drive root') && ok('previous version restored and reconciled') && ok('selected CLI is the source version') && ok('every extension is at the source version') && ok('cotal status exits zero after rollback') && ok('no paused recovery record after rollback') && ok('drive root owned by another account'),
+                'windows-rollback': cell.windowsRollback === true && ok('update refused for the foreign drive root') && ok('previous version restored and reconciled') && ok('selected CLI is the source version') && ok('every extension is at the source version') && ok('cotal status exits zero after rollback') && ok('no paused recovery record after rollback') && ok('no temporary package folder left in the prefix') && ok('drive root owned by another account'),
                 'project-trust-migrated': projectTrustAssertions?.['project-trust-migrated'] === true && ok('existing project trust migrates and untrusted projects still refuse'),
                 'candidate-source-identity': pairedEvidence?.sourceIdentity === true,
                 'candidate-next-target': report.candidateNext?.targetVersion === (cell.followOnAction ? cell.targetVersion : finalTarget),
@@ -926,8 +927,10 @@ jobs:
                 'daemon-restart': ok('native daemon remains active at its expected generation') && (cell.platform !== 'darwin' || ok('launchd transition observed exactly one daemon restart')),
                 'hosted-manager-restored': pairedEvidence?.hostedManagerRestored === true && ok('hosted Manager restored after both update hops'),
                 'stop-consent': paired && cell.scenario === 'agent-stop-consent'
-                  ? pairedEvidence?.firstRefusal === true && pairedEvidence?.hostedManagerRestored === true && ok('daemon-hosted consent ends owned seat')
-                  : report.calls.some(call => Array.isArray(call.argv) && call.argv.includes('--stop-agents') && call.exit === 0),
+                  ? pairedEvidence?.firstRefusal === true && pairedEvidence?.hostedManagerRestored === true && ok(endedSeatAssertion)
+                  : report.calls.some(call => Array.isArray(call.argv) && call.argv.includes('--stop-agents') && call.exit === 0)
+                    && (cell.scenario !== 'agent-stop-consent' || (retainsHostedConsentSeat(cell.sourceVersion)
+                      ? ok(retainedSeatAssertion) && hostedConsentSeatRetained(report) : true)),
                 'owned-stack-cleanup': (cell.scenario === 'agent-stop-consent' ? ok('owned daemon-hosted Manager stop succeeds') && report.cleanup === 'receipt-guarded native removal confirmed' : ok('owned local stack cleanup succeeds')) && (cell.scenario !== 'container-manager' || ok('foreign container cleanup succeeds')),
                 'aged-scheduler': ok('native scheduler performed the aged update') && report.agedState?.automaticUpdate?.attempt?.version === finalTarget
                   && ['updated to ', 'repaired and updated to '].some(prefix => report.agedState.automaticUpdate.attempt.result === prefix + finalTarget),

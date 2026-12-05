@@ -219,14 +219,14 @@ function settleLinuxUpdate(): "absent" | "pending" | "settled" {
   if (result === "success" && r.restoreOnly && !readUpdateRecovery()) {
     writeSecretFileAtomic(attemptPath(), `${JSON.stringify({ ...attempt, linuxInterrupted: undefined, next: Date.now() })}\n`);
   }
-  // The empty unit no longer has authority; retire the fence before collecting it.
+  // The empty unit has lost its authority; retire the fence before collecting it.
   rmSync(linuxUpdateReceipt());
   if (state) try { native("systemctl", [state.get("ActiveState") === "failed" ? "reset-failed" : "stop", unit(r)]); }
   catch { /* An empty transient unit can also disappear when its user manager exits. */ }
   return "settled";
 }
 
-/** A stopped owned unit can have changed runtime policy, but it can no longer run update work. */
+/** A stopped owned unit can have changed runtime policy, but it cannot run update work. */
 function stoppedChangedUnit(r: Receipt, state: Map<string, string>, terminal: boolean): boolean {
   return terminal && identifiesUnit(r, state) && ["inactive", "failed"].includes(state.get("ActiveState") ?? "") &&
     ["", group(r)].includes(state.get("ControlGroup") ?? "unknown") && groupEmpty(r);

@@ -104,7 +104,7 @@ import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_proces
 import { promisify } from "node:util";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Transform } from "node:stream";
 import { peerCredentials } from "@cotal-ai/seat";
 import { connect as connectNats } from "@nats-io/transport-node";
@@ -480,6 +480,8 @@ let catalogSpace: string | undefined;
 let catalogTarget: string | undefined;
 let deregisterMode: "unsupported" | "unknown" | undefined;
 let deregisterRequests = 0;
+let holdRemoval: Promise<void> | undefined;
+let retainedDesiredSpace: string | undefined;
 const jwtsIssued: string[] = [];
 /** R11: the IdP rejects the session handle, as for an expired or revoked session. */
 let idpRevoked = false;
@@ -580,7 +582,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (accountHang && req.method === "GET") { accountHangs++; return; }
     if (accountHttp !== 200) { res.writeHead(accountHttp); res.end(accountHttp === 304 ? undefined : "{}"); return; }
     const snapshot = catalog as { account: unknown; spaces: { id: string }[] };
-    const spaces = accountDesired ? snapshot.spaces.map(row => {
+    const spaces = snapshot.spaces.filter(row => accountDesired || row.id === retainedDesiredSpace).map(row => {
       if (!process.argv.includes("--account-custody-repro") || req.headers.host === new URL(idpOrigin).host) return row;
       if (process.env.CUSTODY_RELEASE_ENTRY) return { id: row.id, slug: row.id, name: row.id, kind: "team", role: "owner", unavailable: "fixture authority unavailable" };
       const aliasRow = JSON.parse(JSON.stringify(row));
@@ -588,7 +590,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
       auth.idp.url = `http://${req.headers.host}/api/auth`;
       for (const field of ["url", "agentProvisioningUrl", "managerAuthorityUrl"]) if (auth.endpoints[field]) auth.endpoints[field] = auth.endpoints[field].replace(idpOrigin, `http://${req.headers.host}`);
       return aliasRow;
-    }) : [];
+    });
     res.setHeader("etag", JSON.stringify(accountRevision));
     res.end(JSON.stringify({ v: 1, machineId, revision: accountRevision, account: process.argv.includes("--account-custody-repro") ? { ...(snapshot.account as object), idpUrl: `http://${req.headers.host}/api/auth`, ...custodySubject(req.headers.host) } : snapshot.account, spaces, bindingRevisions: Object.fromEntries(spaces.map(row => [row.id, accountBindingRevision])), ...(accountRepairPlan ? { repair: { request: "plan", revision: 1 } } : {}) })); return;
   }
@@ -606,6 +608,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
   if (catalogSpace && catalogTarget && req.url?.startsWith(`/space/${catalogSpace}/`)) {
     if (req.url.endsWith("/endpoint-deregister")) {
       deregisterRequests++;
+      await holdRemoval;
       if (deregisterMode === "unsupported") { res.writeHead(404); res.end("{}"); return; }
       if (deregisterMode === "unknown") { req.socket.destroy(); return; }
     }
@@ -3581,10 +3584,23 @@ process.stdin.once('data', () => {
             await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A1 desired 200 connects real broker service");
             await waitAccount(s => s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "A2 account desired starts answering Manager");
           } finally { await stopStatusPoll?.(); }
-          if (process.argv.includes("--desktop-refused-removal")) {
+          if (process.argv.includes("--desktop-refused-removal") || process.argv.includes("--desktop-auto-removal")) {
+            const autoRemoval = process.argv.includes("--desktop-auto-removal");
+            const uncertain = process.argv.includes("--uncertain-removal-authority");
+            const concurrent = process.argv.includes("--concurrent-removal-repair");
+            const before = await observed();
+            retainedDesiredSpace = DENY;
+            const other = before.managers.filter((row: any) => row.space !== ON).map((row: any) => ({ space: row.space, state: row.state, pid: row.pid, instanceId: row.instanceId }));
+            assert.ok(other.length, "the fixture must have a different hosted space");
+            const othersUnchanged = (s: Record<string, any>) => other.every((prior: any) => s.managers?.some((row: any) => row.space === prior.space && row.state === prior.state && row.pid === prior.pid && row.instanceId === prior.instanceId));
             const cleanupPath = managerCleanupFile(home, ON);
             const cleanup = JSON.parse(readFileSync(cleanupPath, "utf8"));
-            assert.equal(cleanup.instanceId, (await observed()).managers.find((row: any) => row.space === ON)?.instanceId);
+            assert.equal(cleanup.instanceId, before.managers.find((row: any) => row.space === ON)?.instanceId);
+            const dormant = managerCleanupFile(home, "dormant");
+            mkdirSync(dirname(dormant), { recursive: true, mode: 0o700 });
+            writeFileSync(dormant, JSON.stringify({ ...cleanup, space: "dormant" }), { mode: 0o600 });
+            const dormantBefore = readFileSync(dormant, "utf8");
+            if (uncertain || concurrent || !autoRemoval) writeFileSync(cleanupPath, JSON.stringify({ ...cleanup, storeIdentity: { ...cleanup.storeIdentity, id: randomUUID() } }), { mode: 0o600 });
             const identityDir = join(daemonManagerRoot(ON, home), ".cotal");
             const identityName = readdirSync(identityDir).find(name => /^remote-manager\..+\.json$/.test(name));
             assert.ok(identityName, "the Manager saved its remote identity");
@@ -3594,19 +3610,55 @@ process.stdin.once('data', () => {
             writeFileSync(identityPath, JSON.stringify({ ...identity, instanceId: mintLifecycleUid() }), { mode: 0o600 });
             const refusedRemoval = (s: Record<string, any>) => s.account?.spaces?.some((row: any) => row.space === ON && row.desired === false && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")
               && s.managers?.some((row: any) => row.space === ON && row.state === "refused" && row.hostingIntent === false && row.lastRefusal === "Manager cleanup identity differs from its recorded instance");
-            const requested = await exchangeDesktopRequest({ paths }, { op: "space-intent", space: ON, enabled: false });
+            const requestsBefore = deregisterRequests;
+            let releaseRemoval!: () => void;
+            if (autoRemoval && !uncertain) holdRemoval = new Promise<void>(resolve => { releaseRemoval = resolve; });
+            const requestRemoval = exchangeDesktopRequest({ paths }, { op: "space-intent", space: ON, enabled: false });
+            if (holdRemoval) {
+              try {
+                await waitAccount(s => deregisterRequests > requestsBefore || refusedRemoval(s), "The account removal reaches guarded cleanup or the baseline refusal");
+                if (deregisterRequests > requestsBefore) {
+                  const running = (await observed()).account?.spaces?.find((row: any) => row.space === ON);
+                  assert.deepEqual(running?.removal, { state: "running" });
+                  assert.equal(running.lastRefusal, undefined);
+                }
+              } finally { holdRemoval = undefined; releaseRemoval(); }
+            }
+            const requested = await requestRemoval;
             assert.equal(requested.ok, true, JSON.stringify(requested));
             assert.equal(accountDesired, false);
+            if (autoRemoval && !uncertain) {
+              await waitAccount(s => !s.account?.spaces?.some((row: any) => row.space === ON) && !existsSync(cleanupPath) && othersUnchanged(s),
+                "Account reconciliation finishes the requested removal without any Repair request", s => ({ account: s.account?.spaces, managers: s.managers }));
+              if (!existsSync(cleanupPath)) assert.ok(deregisterRequests > requestsBefore, "the automatic removal reached the guarded endpoint");
+              assert.equal(readFileSync(dormant, "utf8"), dormantBefore);
+              return;
+            }
             await waitAccount(refusedRemoval, "Desktop removal leaves the stale cleanup refusal on the account and Manager");
             const refusalPath = join(dirname(cleanupPath), "manager-refusal.json");
             const first = statSync(refusalPath).mtimeMs;
-            await waitAccount(s => refusedRemoval(s) && statSync(refusalPath).mtimeMs > first, "Account reconciliation retries the same refused disconnect");
-            console.log("REFUSED_REMOVAL", JSON.stringify({ first, retry: statSync(refusalPath).mtimeMs, account: (await observed()).account?.spaces?.find((row: any) => row.space === ON) }));
+            if (autoRemoval && uncertain) {
+              await waitAccount(s => refusedRemoval(s) && s.account?.spaces?.some((row: any) => row.space === ON && row.removal?.state === "failed" && /authority/.test(row.removal.reason)),
+                "Uncertain cleanup authority leaves the removal refused and records the automatic failure");
+              await sleep(31_000);
+              const after = await observed();
+              assert.ok(refusedRemoval(after) && othersUnchanged(after));
+              assert.equal(statSync(refusalPath).mtimeMs, first, "the same refusal is not retried on the next poll");
+              assert.equal(deregisterRequests, requestsBefore, "uncertain authority sends no deregistration request");
+              assert.equal(readFileSync(dormant, "utf8"), dormantBefore);
+              const plan = await cli("repair");
+              assert.equal(plan.code, 0, plan.err);
+              assert.ok(plan.doc.result.steps.some((step: { step: string; space?: string }) => step.step === "stale-registration" && step.space === ON));
+              return;
+            }
+            await waitAccount(s => refusedRemoval(s) && (statSync(refusalPath).mtimeMs > first || s.account?.spaces?.some((row: any) => row.space === ON && row.removal?.state === "failed")),
+              "The stale disconnect stays refused until Repair");
+            writeFileSync(cleanupPath, JSON.stringify(cleanup), { mode: 0o600 });
             const repair = await cli("repair");
             assert.equal(repair.code, 0, repair.err);
             const staleStep = (step: { step: string; space?: string }) => step.step === "stale-registration" && step.space === ON;
             assert.ok(repair.doc.result.steps.some(staleStep), JSON.stringify(repair.doc));
-            const bridgeRequest = async (request: Record<string, unknown>) => {
+            const bridgeFrame = async (request: Record<string, unknown>) => {
               const bridge = spawn(cliNode, [cliEntry, "daemon", "desktop"], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], timeout: 90_000 });
               let output = "", diagnostics = "";
               bridge.stdout.on("data", bytes => { output += String(bytes); });
@@ -3614,24 +3666,64 @@ process.stdin.once('data', () => {
               bridge.stdin.end(JSON.stringify(request) + "\n");
               const code = await new Promise<number | null>((resolve, reject) => { bridge.once("error", reject); bridge.once("close", resolve); });
               assert.equal(code, 0, diagnostics + output);
-              const desktop = JSON.parse(output.trim().split("\n").at(-1)!);
+              return JSON.parse(output.trim().split("\n").at(-1)!);
+            };
+            const bridgeRequest = async (request: Record<string, unknown>) => {
+              const desktop = await bridgeFrame(request);
               assert.equal(desktop.ok, true, JSON.stringify(desktop));
               return desktop.result;
             };
             const plan = await bridgeRequest({ op: "repair-plan" }) as import("../daemon/repair.js").RepairPlan;
             console.log("REFUSED_REMOVAL_PLANS", JSON.stringify({ plain: repair.doc.result.steps.filter(staleStep), desktop: plan.steps.filter(staleStep) }));
             assert.ok(plan.steps.some(staleStep), "Desktop Repair omits the stale registration for the requested removal");
-            const before = await observed();
-            const other = before.managers.filter((row: any) => row.space !== ON).map((row: any) => ({ space: row.space, state: row.state, pid: row.pid, instanceId: row.instanceId }));
-            assert.ok(other.length, "the fixture must have a different hosted space");
             const scoped = await bridgeRequest({ op: "repair-plan", space: ON }) as import("../daemon/repair.js").RepairPlan;
             assert.equal(scoped.steps.length, 1);
             assert.ok(staleStep(scoped.steps[0]!) && scoped.steps[0]!.disconnected === true);
+            if (concurrent) {
+              const race = process.argv.includes("--removal-shutdown") ? "shutdown" : process.argv.includes("--removal-signout") ? "sign-out" : "repair";
+              await killAndAwaitExit(child, "SIGTERM");
+              let release!: () => void;
+              holdRemoval = new Promise<void>(resolve => { release = resolve; });
+              let applied: Promise<any> | undefined;
+              let closing: Promise<unknown> | undefined;
+              try {
+                child = await startDaemon();
+                const retry = await waitAccount(() => deregisterRequests > requestsBefore, "The same pair receives one fresh guarded attempt after restart");
+                assert.ok(deregisterRequests > requestsBefore, JSON.stringify(retry.account));
+                assert.equal((await observed()).account?.spaces?.find((row: any) => row.space === ON)?.removal?.state, "running");
+                let returned = false;
+                applied = bridgeFrame({ op: "repair-apply", space: ON, digest: scoped.digest, consent: ["remove-old-registration"] });
+                void applied.then(() => { returned = true; }, () => { returned = true; });
+                await sleep(1_500);
+                assert.equal(returned, false, "Desktop Repair waits while automatic removal owns the queue");
+                if (race === "shutdown") closing = killAndAwaitExit(child, "SIGTERM");
+                if (race === "sign-out") closing = bridgeFrame({ op: "logout", idp: idpUrl, stopAgents: true });
+                if (closing) { void closing.catch(() => {}); await sleep(500); }
+              } finally { holdRemoval = undefined; release(); }
+              if (closing) {
+                const [operation, repairResult] = await Promise.allSettled([closing, applied]);
+                assert.equal(operation.status, "fulfilled");
+                if (race === "shutdown") assert.notEqual(child.signalCode, "SIGKILL", "daemon shutdown must finish without the fixture's kill escalation");
+                if (race === "sign-out") assert.equal((operation.value as { ok?: boolean }).ok, true, JSON.stringify(operation.value));
+                assert.ok(repairResult.status === "rejected" || repairResult.value?.ok === false, "queued Repair must not act across shutdown or sign-out");
+                check(`Automatic cleanup, queued Repair and ${race} all settle`, true);
+                return;
+              }
+              const result = await applied;
+              assert.equal(result?.ok, false, JSON.stringify(result));
+              assert.equal(result?.error?.native?.code, "PLAN_CHANGED", JSON.stringify(result));
+              const after = await bridgeRequest({ op: "repair-plan", space: ON });
+              assert.deepEqual(after.steps, []);
+              assert.equal(deregisterRequests, requestsBefore + 2, "only the automatic old and current IDs reached the guarded endpoint");
+              assert.equal(readFileSync(dormant, "utf8"), dormantBefore);
+              check("Desktop Repair waits for the restarted automatic attempt and finds no cleanup left", !existsSync(cleanupPath));
+              return;
+            }
             const applied = await bridgeRequest({ op: "repair-apply", space: ON, digest: scoped.digest, consent: ["remove-old-registration"] }) as import("../daemon/repair.js").RepairResult;
             assert.equal(applied.repaired, true, JSON.stringify(applied));
             assert.equal(applied.steps.length, 1);
             await waitAccount(s => !s.account?.spaces?.some((row: any) => row.space === ON) && !existsSync(cleanupPath)
-              && other.every((prior: any) => s.managers?.some((row: any) => row.space === prior.space && row.state === prior.state && row.pid === prior.pid && row.instanceId === prior.instanceId)),
+              && othersUnchanged(s),
               "Scoped desktop Repair finishes removal and leaves the other Managers unchanged");
             return;
           }
@@ -6587,6 +6679,8 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
               }
               const code = await new Promise<number | null>((resolve, reject) => { updater.once("error", reject); updater.once("close", resolve); });
                console.log("RH self-update", JSON.stringify({ code, output }));
+               assert.doesNotMatch(output, new RegExp(`Managers outside the machine daemon were not all read[^\\n]*Manager pid ${manager.pid}(?:\\D|$)`));
+               assert.doesNotMatch(output, new RegExp(`kill -TERM ${manager.pid}(?:\\D|$)`));
                if (retainedIncompatibleWorker) {
                  assert.notEqual(code, 0, "an incompatible worker must fail the update");
                  assert.match(output, /owner supports \[1\]; worker requires one of \[2\]/);

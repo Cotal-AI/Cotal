@@ -17,7 +17,7 @@ export interface AccountComputerStatus {
   /** Present while a Cloud read is being retried. `notice` is the one sentence every view shows. */
   cloud?: { state: "retrying"; since?: string; reason?: string; notice?: string };
   /** `observed` is launch readiness. `machineService` is set while that separate registration is not connected. */
-  spaces: { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }[];
+  spaces: { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" } | { state: "failed"; reason: string }; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }[];
 }
 
 export function validAccountComputerStatus(raw: unknown): raw is AccountComputerStatus {
@@ -38,6 +38,8 @@ export function validAccountComputerStatus(raw: unknown): raw is AccountComputer
       if (!row || typeof row !== "object") return false;
       const s = row as Record<string, unknown>;
       if (s.windowsActivationDeferred !== undefined && s.windowsActivationDeferred !== true) return false;
+      const removal = s.removal as Record<string, unknown> | undefined;
+      if (removal !== undefined && (!removal || s.desired !== false || (removal.state !== "running" && (removal.state !== "failed" || typeof removal.reason !== "string")))) return false;
       const recovery = s.custodyRecovery as Record<string, unknown> | undefined;
       if (recovery !== undefined && (!recovery || typeof recovery !== "object" || typeof recovery.holder !== "string" || typeof recovery.candidate !== "string" || !/^[0-9a-f]{64}$/.test(recovery.candidate))) return false;
       return typeof s.space === "string" && typeof s.desired === "boolean" && typeof s.observed === "string" && (s.machineService === undefined || typeof s.machineService === "string") && (s.lastRefusal === undefined || typeof s.lastRefusal === "string");

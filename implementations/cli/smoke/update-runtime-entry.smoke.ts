@@ -11,9 +11,12 @@ import { pathToFileURL } from "node:url";
 import type { ExtensionsManifest } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "../../../bin/smoke/sentinel.mjs";
 import { SEED_BUILTINS } from "../src/seed/paths.js";
+import { thirdPartyRoutes } from "./update-runtime-closure.fixture.js";
 
 const currentClosure = /installed package closure is current/;
 const integrityOf = (archive: Buffer): string => `sha512-${createHash("sha512").update(archive).digest("base64")}`;
+
+const notServed = (unserved: readonly string[]): string => `the fixture registry does not serve ${unserved.join(", ")}; add it to the closure update-runtime-closure.fixture.ts pins`;
 
 function run(args: string[], cwd: string, env: NodeJS.ProcessEnv, onSpawn?: (child: ReturnType<typeof spawn>) => void): Promise<{ status: number | null; output: string; stdout: string }> {
   return new Promise((resolveRun, reject) => {
@@ -38,6 +41,7 @@ export async function repairRuntimeEntry(assert: typeof strictAssert): Promise<v
   const registry = createServer((request, response) => {
     registryRequests.push(`${request.method} ${request.url} [${request.headers["npm-command"] ?? "no npm-command"}]`);
     const name = decodeURIComponent(request.url ?? "");
+    if (closure?.handle(request, response)) return;
     if (name === "/cotal-ai" || name === `/${pkg}`) {
       const packageName = name.slice(1);
       response.setHeader("content-type", request.headers.accept?.includes("install-v1") ? "application/vnd.npm.install-v1+json" : "application/json");
@@ -48,10 +52,14 @@ export async function repairRuntimeEntry(assert: typeof strictAssert): Promise<v
     } else if (name === "/tmux.tgz" && !refuseArchive) {
       response.end(archive);
     } else {
+      // npm's update notifier asks for /npm, and the archive route is refused on purpose in one phase. Anything else is a package the
+      // fixture should serve.
+      if (name !== "/npm" && name !== "/tmux.tgz") unserved.push(name);
       response.writeHead(404).end();
     }
   });
-  let origin: string, archive: Buffer, refuseArchive = false;
+  const unserved: string[] = [];
+  let origin: string, archive: Buffer, refuseArchive = false, closure: ReturnType<typeof thirdPartyRoutes> | undefined;
   try {
     const seed = join(config, "cotal", "seed");
     mkdirSync(seed, { recursive: true });
@@ -75,12 +83,27 @@ export async function repairRuntimeEntry(assert: typeof strictAssert): Promise<v
     await new Promise<void>((resolveListen, reject) => registry.once("error", reject).listen(0, "127.0.0.1", resolveListen));
     origin = `http://127.0.0.1:${(registry.address() as AddressInfo).port}`;
     env.npm_config_registry = origin;
+    closure = thirdPartyRoutes(repo, home, () => origin);
     const cliEntry = join(repo, "bin/dist/cotal.js");
-    const cli = (...args: string[]) => run([cliEntry, ...args], home, { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" });
+    const cli = async (...args: string[]) => {
+      const result = await run([cliEntry, ...args], home, { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" });
+      assert.deepEqual(unserved, [], notServed(unserved));
+      return result;
+    };
     // Observe the fixture's empty custody without scanning host processes. The package repair uses the real updater and npm.
-    const selfUpdate = () => run(["--input-type=module", "-e", `
-      const { executeUpdate, updateRuntime } = await import(${JSON.stringify(new URL("../dist/commands/update.js", import.meta.url).href)});
-      process.exitCode = await executeUpdate(true, { ...updateRuntime, reportRunningManager: async () => "none" });
+    // The updater re-executes this process, node flags included, for its extension verifiers. Given subcommand arguments the
+    // script therefore runs the CLI entry, as the real entry would, instead of starting another update.
+    const selfUpdate = async () => {
+      const result = await selfUpdateRun();
+      assert.deepEqual(unserved, [], notServed(unserved));
+      return result;
+    };
+    const selfUpdateRun = () => run(["--input-type=module", "-e", `
+      if (process.argv.length > 2) await import(${JSON.stringify(pathToFileURL(cliEntry).href)});
+      else {
+        const { executeUpdate, updateRuntime } = await import(${JSON.stringify(new URL("../dist/commands/update.js", import.meta.url).href)});
+        process.exitCode = await executeUpdate(true, { ...updateRuntime, reportRunningManager: async () => "none" });
+      }
     `, cliEntry], home, env);
     const added = await cli("ext", "add", `${pkg}@${version}`);
     assert.equal(added.status, 0, added.output);
@@ -213,10 +236,13 @@ async function repairPackedOffline(assert: typeof strictAssert, repo: string, ve
   const resume = join(home, "npm-resume");
   const pkg = "@cotal-ai/tmux";
   const archiveResponse = (res: import("node:http").ServerResponse): void => { res.end(archive); };
+  const unserved: string[] = [];
+  let closure: ReturnType<typeof thirdPartyRoutes> | undefined;
   const registry = createServer((req, res) => {
     const path = decodeURIComponent(req.url ?? "");
+    if (closure?.handle(req, res)) return;
     if (path === "/tmux.tgz") return archiveResponse(res);
-    if (path !== `/${pkg}`) { res.writeHead(404).end(); return; }
+    if (path !== `/${pkg}`) { if (path !== "/npm") unserved.push(path); res.writeHead(404).end(); return; }
     res.setHeader("content-type", req.headers.accept?.includes("install-v1") ? "application/vnd.npm.install-v1+json" : "application/json");
     res.setHeader("vary", "Accept");
     res.end(JSON.stringify({ name: pkg, "dist-tags": { latest: version }, versions: {
@@ -231,7 +257,11 @@ async function repairPackedOffline(assert: typeof strictAssert, repo: string, ve
       npm_config_fetch_retries: "0", npm_config_userconfig: join(home, "user.npmrc"), npm_config_globalconfig: join(home, "global.npmrc") });
     for (const dir of [env.COTAL_HOME!, config, env.XDG_RUNTIME_DIR!, env.TMPDIR!, tools]) mkdirSync(dir, { mode: 0o700 });
     const cliEntry = stagePackedCli(assert, repo, home, env);
-    const cli = (...args: string[]) => run([cliEntry, ...args], home, env);
+    const cli = async (...args: string[]) => {
+      const result = await run([cliEntry, ...args], home, env);
+      assert.deepEqual(unserved, [], notServed(unserved));
+      return result;
+    };
     const success = async (...args: string[]) => {
       const result = await cli(...args);
       assert.equal(result.status, 0, result.output);
@@ -239,8 +269,6 @@ async function repairPackedOffline(assert: typeof strictAssert, repo: string, ve
     };
     const npm = spawnSync("/bin/sh", ["-c", "command -v npm"], { env, encoding: "utf8" });
     assert.equal(npm.status, 0, npm.stderr);
-    const seeded = await success("ext", "seed");
-    assert.match(seeded.output, /built-in claude reconciled/);
     const packed = spawnSync(npm.stdout.trim(), ["pack", "--ignore-scripts", "--json", "--pack-destination", home, "--cache", join(home, "pack-cache")], {
       cwd: join(repo, "extensions/tmux"), env, encoding: "utf8", timeout: 30_000,
     });
@@ -249,6 +277,10 @@ async function repairPackedOffline(assert: typeof strictAssert, repo: string, ve
     await new Promise<void>((listen, reject) => registry.once("error", reject).listen(0, "127.0.0.1", listen));
     origin = `http://127.0.0.1:${(registry.address() as AddressInfo).port}`;
     env.npm_config_registry = origin;
+    closure = thirdPartyRoutes(repo, home, () => origin);
+    // The seed installs the built-in connectors' own dependencies, so it reads this registry too, not the public one.
+    const seeded = await success("ext", "seed");
+    assert.match(seeded.output, /built-in claude reconciled/);
     await success("ext", "add", `${pkg}@latest`);
     await new Promise<void>(close => registry.close(() => close()));
     env.npm_config_offline = "true";

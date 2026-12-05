@@ -714,6 +714,17 @@ If connector retention refuses because another account can delete a folder's con
 self-update reports that folder in the CLI. Cotal Desktop's Updates settings run the desktop
 installer and cannot retry the npm update.
 
+While npm replaces the installed package on Windows, the update's npm worker uses a private copy of
+the installed identity helper, `creation.node`, so the worker does not hold that file in the tree
+npm is replacing. An update with a background service installed can still map another helper from
+that tree. The copy is made in a new folder in the update's temporary scratch folder that only
+your account can use, after the installed file matches the build receipt beside it. The receipt shows
+the file is not corrupted. It sits in the same folder, so the trust in the installed tree is the same
+as before. If the file does not match, or the private folder cannot be made, the update stops and says
+so. It does not load the installed file instead. The update removes the copy when it finishes. A
+killed update leaves its scratch folder, as it did before. An update from a release without this
+change still maps the installed helper for its first npm run.
+
 From 0.167.1, self-update restores owner write permission on user-owned package, `dist`,
 `node_modules` and `lib` directories before checking release archives. It leaves file modes and
 other accounts' directories unchanged. If write access still fails, it names the user-owned
@@ -808,6 +819,32 @@ reconciliation of other extensions, even if its original source directory is gon
 it is not installed. Reinstall it with `cotal ext add <original-spec>` or drop the entry with
 `cotal ext remove <package>`. An installed local copy is kept even when its source directory is gone.
 
+
+### A release that does not start [#release-that-does-not-start]
+
+On Linux and macOS, a release that an update installed is unconfirmed until its background service has
+started, told the service manager it is ready, and answered one status request. If the service of an
+unconfirmed release exits with an error three times in a row, the next start runs the version it
+replaced, once. The daemon records the update as failed, with the version that did not start and the
+reason, in `cotal daemon status` under Updates. A start that the service manager, the system or a person
+stopped is not counted, and a release that has answered once is never left. Another daemon home on the
+same installation counts its own starts, and a release that any home has confirmed is not left.
+
+After that, the automatic update does not install the version that did not start again by itself, and
+takes a newer version when there is one. The record says so: `Cotal 0.152.0 did not start, so Cotal went back to 0.151.2`.
+With automatic updates off, it ends with `Run cotal update --self to try 0.152.0 again, or wait for a newer version`,
+and that command installs the version again and counts its starts the same way. A later successful update
+to a newer version clears the record.
+
+The service log has the error text of the failed starts: `journalctl --user -u cotal-daemon` on Linux, or
+`daemon.log` in the daemon folder on macOS. Once the older release answers, the store keeps the selected
+release and the one it replaced, and removes the others.
+
+On Linux an update swaps the daemon's worker and does not restart its owner process, so a new release's
+owner first starts at the next service restart or reboot. The version Cotal goes back to may therefore
+never have run as an owner on this computer. The guard acts only in a release that contains it, so it
+protects the update after the release that ships it, and the first update from an earlier release only
+when that earlier release is still the installed package. Windows keeps its own activation behavior.
 
 ### Update availability [#update-availability]
 
