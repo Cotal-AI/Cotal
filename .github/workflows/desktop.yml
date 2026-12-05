@@ -17,6 +17,10 @@ on:
         description: 'Run debug Mac and Windows app updates with real native services and an occupied fixture PTY'
         type: boolean
         default: false
+      codex_windows_preserve_files:
+        description: 'Verify the real Windows Codex update preserves unrelated files without manual sorting'
+        type: boolean
+        default: false
       updater_fixture_head:
         description: 'Immutable reviewed source head containing the shared real-seat fixture'
         type: string
@@ -186,6 +190,8 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 12
         run: pnpm exec tsx bin/smoke/daemon-desktop-codex-replace.smoke.ts
+        env:
+          CODEX_SMOKE_PRESERVE_FILES: ${{ inputs.codex_windows_preserve_files && '1' || '0' }}
       - name: Verify the saved Codex selection on Windows
         if: runner.os == 'Windows'
         run: pnpm exec tsx packages/workspace/smoke/codex-selection.smoke.ts

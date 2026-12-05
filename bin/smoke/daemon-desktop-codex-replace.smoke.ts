@@ -118,7 +118,7 @@ async function seedNpmConflict() {
 }
 
 let census: Awaited<ReturnType<typeof watchCodexProcesses>> | undefined;
-try {
+proof: try {
   mkSecretDir(root);
   mkSecretDir(daemonHome);
   for (const dir of [env.HOME!, env.COTAL_HOME!, env.XDG_CONFIG_HOME!, env.APPDATA!, env.TEMP!, bin]) mkdirSync(dir, { recursive: true });
@@ -150,6 +150,15 @@ try {
   writeFileSync(extra, "keep this file");
   const refusalFrames = await request(census, "2: unrelated file", { replace: true });
   const refused = refusalFrames.at(-1)!;
+  if (process.env.CODEX_SMOKE_PRESERVE_FILES === "1") {
+    assert.equal(readFileSync(extra, "utf8"), "keep this file", "Unrelated file must stay at its original path");
+    assert.equal(refused.ok, true, `Codex update must finish without manual file sorting: ${JSON.stringify(refused)}`);
+    assert.match(refused.result?.app?.version ?? "", /^\d+\.\d+\.\d+/);
+    const apps = (await request(census, "inventory after preserving unrelated file", { inventory: true })).at(-1)?.result?.apps;
+    assert.equal(apps?.find(app => app.name === "codex")?.version, refused.result?.app?.version);
+    console.log("[Codex smoke] Update finished and unrelated file remains in place");
+    break proof;
+  }
   assert.equal(refused.ok, false);
   assert.equal(refused.error?.native?.code, "CODEX_REPLACE_FAILED", JSON.stringify(refused));
   assert.equal(refused.error?.native?.detail?.recovery, "folder");
