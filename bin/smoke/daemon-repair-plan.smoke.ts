@@ -129,6 +129,8 @@ await cell("W2: an old registration in a disconnected space says the space stays
   assert.equal(step(true).change, "Remove the old registration and start the agent host again.");
   assert.equal(step(false).change, "Remove the old registration. This space stays disconnected from this computer.");
   assert.equal(step(false).disconnected, true, "the window's consent reads the same fact");
+  const desktop = planFrom({ status: status({ managers: [stale(true), { ...stale(false), space: "demo" }] }), statusUnknown: false, service: { kind: "this" } }, VERSION, true);
+  assert.deepEqual(desktop.steps.filter(item => item.step === "stale-registration").map(item => item.space), ["team"]);
   assert.notEqual(planFrom({ status: status({ managers: [stale(true)] }), statusUnknown: false, service: { kind: "this" } }, VERSION).digest, planFrom({ status: status({ managers: [stale(false)] }), statusUnknown: false, service: { kind: "this" } }, VERSION).digest);
 });
 

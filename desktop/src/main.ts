@@ -1209,7 +1209,7 @@ async function applyRepair(plan: RepairPlanView): Promise<void> {
     const raw = await request({ op: "repair-apply", digest: plan.digest, consent });
     const result: RepairResultView = { steps: Array.isArray(raw.steps) ? raw.steps : [], repaired: raw.repaired === true, ...(Array.isArray(raw.remaining) ? { remaining: raw.remaining } : {}) };
     repairDone = true; repairApproved = plan;
-    const failed = result.steps.find(step => step.failed);
+    const failed = result.steps.find(step => step.failed && (step.step !== "stale-registration" || step.disconnected !== true));
     repairFailedDigest = failed ? plan.digest : undefined;
     problem = undefined; clearDetails();
     refreshAfterAction = true;

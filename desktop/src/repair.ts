@@ -90,12 +90,14 @@ export function approvedAlready(fresh: RepairPlanView, approved: RepairPlanView)
 }
 
 export function resultScreen(result: RepairResultView): RepairResultScreen {
-  const failed = result.steps.find(step => step.failed);
+  const isRelevant = (step: RepairStepView) => step.step !== "stale-registration" || step.disconnected !== true;
+  const steps = result.steps.filter(isRelevant);
+  const failed = steps.find(step => step.failed);
   // A repaired computer was checked again and nothing was left.
-  const remaining = result.remaining ?? (result.repaired ? [] : undefined);
+  const remaining = result.remaining?.filter(isRelevant) ?? (result.repaired ? [] : undefined);
   const left = new Set((remaining ?? []).map(stepKey));
   // Fixed: the step changed something and the new check no longer finds it.
-  const fixed = result.steps.flatMap(step => step.changed && !left.has(stepKey(step)) && !leftAsItWas(step.changed) ? [step.changed] : []);
+  const fixed = steps.flatMap(step => step.changed && !left.has(stepKey(step)) && !leftAsItWas(step.changed) ? [step.changed] : []);
   const rows = new Map<string, RepairResultRow>();
   const add = (step: RepairStepView) => {
     if (step.outcome === "ok" || step.outcome === "unchecked" || rows.has(stepKey(step))) return;
@@ -106,7 +108,7 @@ export function resultScreen(result: RepairResultView): RepairResultScreen {
   if (failed) rows.set(stepKey(failed), { key: stepKey(failed), text: failed.failed!, outcome: "failed" });
   else if (remaining) remaining.forEach(add);
   // No new check: a step the run left as it was is still left, never a fix.
-  else result.steps.filter(step => step.changed && leftAsItWas(step.changed)).forEach(add);
+  else steps.filter(step => step.changed && leftAsItWas(step.changed)).forEach(add);
   const count = rows.size;
   const tail = failed ? (fixed.length ? "Then Repair stopped at a step it couldn't finish." : "Repair stopped at a step it couldn't finish.")
     : !remaining ? "Repair couldn't check this computer again."

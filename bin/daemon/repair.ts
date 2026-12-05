@@ -93,6 +93,7 @@ export interface RepairOptions {
   readonly peerUid?: PeerUid;
   readonly peerPid?: PeerPid;
   readonly report?: (line: string) => void;
+  readonly onlyHostedRegistrations?: boolean;
 }
 
 const APPLICATIONS: Record<string, string> = { claude: "Claude Code", codex: "Codex", hermes: "Hermes", jcode: "Jcode", opencode: "OpenCode", pi: "pi" };
@@ -314,8 +315,8 @@ function spacesStep(status: DaemonStatus | undefined): RepairStep {
 const staleCleanup = (manager: HostedManager): boolean => /Manager cleanup identity differs from its recorded instance/.test(`${manager.reason ?? ""} ${manager.lastRefusal ?? ""}`);
 
 /** One step per space with an old registration of this computer's agent host left in it. */
-function staleCleanupSteps(status: DaemonStatus | undefined): RepairStep[] {
-  return (status?.managers ?? []).filter(staleCleanup).map(manager => ({
+function staleCleanupSteps(status: DaemonStatus | undefined, onlyHosted: boolean): RepairStep[] {
+  return (status?.managers ?? []).filter(manager => staleCleanup(manager) && (!onlyHosted || manager.hostingIntent === true)).map(manager => ({
     step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: manager.space,
     found: `An old copy of this computer's agent host is still registered in ${manager.space}.`,
     ...(manager.hostingIntent === true
@@ -373,18 +374,18 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
 }
 
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
-export function planFrom(probe: RepairProbe, version: string): RepairPlan {
+export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistrations = false): RepairPlan {
   const { status } = probe;
   const owner = ownerStep(probe, version);
   if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
   if (probe.service.kind === "lifetime-unverified") return { digest: digestOf([owner]), steps: [owner] };
-  const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status), ...accountSteps(status)];
+  const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...accountSteps(status)];
   return recordConnectorFailures({ digest: digestOf(steps), steps }, status);
 }
 
 /** Read this computer and say what Repair would do. Changes nothing. */
 export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
-  return planFrom(await probeRepair(opts), opts.version);
+  return planFrom(await probeRepair(opts), opts.version, opts.onlyHostedRegistrations);
 }
 
 /** Why a step did not finish, in words the window can show, and what the person can do next. */
@@ -461,7 +462,7 @@ export async function startSpaces(step: RepairStep, read: () => Promise<DaemonSt
 export async function applyRepair(opts: RepairOptions & { readonly digest: string; readonly consent: readonly RepairConsent[]; readonly throwOnFailure?: boolean; readonly onFailure?: (error: unknown) => void; readonly scope?: RepairScope }): Promise<RepairResult> {
   const scoped = (plan: RepairPlan) => opts.scope ? scopePlan(plan, opts.scope) : plan;
   const probe = await probeRepair(opts);
-  const plan = scoped(planFrom(probe, opts.version));
+  const plan = scoped(planFrom(probe, opts.version, opts.onlyHostedRegistrations));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
   if (missing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Repair needs your approval for this step; nothing was changed", { native: { code: "CONSENT_REQUIRED", detail: { step: missing.step } } });
