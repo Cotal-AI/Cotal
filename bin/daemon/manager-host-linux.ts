@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { spaceSegment } from "@cotal-ai/workspace";
-import { assertSocketPathFits, checkDir, daemonUserServiceEnv } from "./endpoint.js";
+import { assertSocketPathFits, checkDir, daemonUserServiceEnv, EndpointRefusal } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
 import { WorkerLaunchFailure } from "./worker-startup-report.js";
 import { retireSystemdEnvironment, systemdEnvironmentProperties, systemdEnvironmentUnits } from "./systemd-environment.js";
@@ -90,7 +90,7 @@ function alive(id: Pick<ManagerIdentity, "pid" | "birth">): boolean {
 }
 
 async function unitAbsent(unit: string): Promise<boolean> {
-  const state = await native("systemctl", ["show", "--property=LoadState,ActiveState,Job", unit]);
+  const state = await native("systemctl", ["show", "--property=LoadState,ActiveState,Job", unit], undefined, 3000);
   return /^LoadState=not-found$/m.test(state) && /^ActiveState=inactive$/m.test(state) && /^Job=(?:0|)$/m.test(state);
 }
 
@@ -104,21 +104,35 @@ async function retireStoppedEnvironment(folder: string, unit: string): Promise<v
   try { await retireInactiveEnvironment(folder, unit); } finally { lock.release(); }
 }
 
+function prepareEnvironmentFolder(folder: string, refuse: (reason: string) => Error): void {
+  const shown = folder.replace(/[^\x20-\x7e]/g, "?").slice(0, 100);
+  try { mkdirSync(folder, { recursive: true, mode: 0o700 }); }
+  catch (error) { throw refuse(`could not create private systemd environment folder ${shown} (${(error as NodeJS.ErrnoException).code ?? "unknown error"})`); }
+  try { checkDir(folder); }
+  catch (error) {
+    if (error instanceof EndpointRefusal && error.code === "DIR_WRONG_MODE") {
+      const command = `chmod 700 '${folder.replaceAll("'", "'\\''")}'`;
+      throw refuse(shown === folder && command.length <= 145 ? `private systemd environment folder needs mode 0700; run ${command}` : `private systemd environment folder ${shown} needs mode 0700; run chmod 700 on that folder`);
+    }
+    if (error instanceof EndpointRefusal && error.code === "DIR_WRONG_OWNER") throw refuse(`private systemd environment folder ${shown} belongs to another user; restore ownership`);
+    throw refuse(`could not verify private systemd environment folder ${shown} (${(error as NodeJS.ErrnoException).code ?? "unknown error"})`);
+  }
+}
+
 async function launchUserUnit(folder: string, unit: string, { node, args, root, env }: ManagerLaunch, properties: readonly string[] = [], message: string | typeof workerLaunch = unavailable, extraEnv: readonly string[] = []): Promise<void> {
   const entries = Object.entries(env).filter(([key, value]) => value !== undefined && (extraEnv.includes(key) || /^(HOME|USER|LOGNAME|PATH|LANG|LC_\w+|TMPDIR|XDG_\w+|COTAL_\w+|DO_NOT_TRACK|NO_COLOR|\w*_PROXY|NODE_EXTRA_CA_CERTS)$/.test(key)));
   const childEnv = { ...daemonUserServiceEnv(), ...Object.fromEntries(entries) };
   const refuse = (reason: string) => message === workerLaunch ? new WorkerLaunchFailure(reason) : new Error(reason);
-  try { mkdirSync(folder, { recursive: true, mode: 0o700 }); checkDir(folder); }
-  catch { throw refuse(`private systemd environment folder ${folder.replace(/[^\x20-\x7e]/g, "?").slice(0, 100)} must be owned by this user with mode 0700; restore its ownership and permissions`); }
-  const lock = await acquireLockAsync(join(folder, "launch.lock"), { waitMs: 5000 }).catch(() => { throw refuse("could not acquire the private systemd environment launch lock within five seconds"); });
+  prepareEnvironmentFolder(folder, refuse);
+  const lock = await acquireLockAsync(join(folder, "launch.lock"), { waitMs: 30_000 }).catch(() => { throw refuse("could not acquire the private systemd environment launch lock within thirty seconds"); });
   try {
     const previousUnits = systemdEnvironmentUnits(folder);
     if (previousUnits.includes(unit)) {
       if (!await unitAbsent(unit)) throw refuse("systemd still has the requested unit loaded or a start job pending");
       retireSystemdEnvironment(folder, unit);
     }
-    for (const previous of previousUnits) {
-      if (previous !== unit) await retireInactiveEnvironment(folder, previous).catch(() => {});
+    for (const previous of previousUnits.filter(name => name !== unit).slice(0, 3)) {
+      await retireInactiveEnvironment(folder, previous).catch(() => {});
     }
     let environment: string[];
     try { environment = systemdEnvironmentProperties(folder, unit, Object.fromEntries(entries)); }

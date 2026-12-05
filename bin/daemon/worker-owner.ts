@@ -102,6 +102,8 @@ export async function pinDaemonOwner(paths: DaemonPaths, home: string, args: str
   execCurrentProcess([node, ...process.execArgv, entry, ...args]);
 }
 
+function workerEnvironmentFolder(paths: DaemonPaths): string { return join(paths.state, "worker-environment"); }
+
 async function retainedWorkerLaunch(options: Options, generation: Generation, retained: () => void): Promise<void> {
   const { machineHome: home, ownerUnit, logicalEntry, opts } = options;
   const existing = executionIdentity();
@@ -114,7 +116,7 @@ async function retainedWorkerLaunch(options: Options, generation: Generation, re
     node: `${dirname(entry)}/cotal-node`, root: dirname(entry),
     args: [entry, "daemon", "serve", ...(opts.sessionDir ? ["--daemon-home", opts.sessionDir] : [])],
     env: { ...process.env, COTAL_DAEMON_NATIVE_SERVICE: undefined, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_DAEMON_WORKER_UNIT: generation.ticket.unit, COTAL_DAEMON_WORKER_NONCE: generation.ticket.nonce },
-  }, join(opts.paths.state, "worker-environment"));
+  }, workerEnvironmentFolder(opts.paths));
 }
 
 function stageGeneration(options: Options, generations: Map<string, Generation>, version: string, report: (evidence: string, failed?: boolean) => void): Promise<Peer> {
@@ -142,13 +144,13 @@ function stageGeneration(options: Options, generations: Map<string, Generation>,
     generation.ready = peer => { advance(5, "worker initialized"); clear(); resolve(peer); };
     generation.failed = error => {
       clear(); generations.delete(unit); generation.current?.channel.close();
-      void linuxDaemonWorkerHost.stop(unit, join(options.opts.paths.state, "worker-environment")).catch(() => {});
+      void linuxDaemonWorkerHost.stop(unit, workerEnvironmentFolder(options.opts.paths)).catch(() => {});
       reject(error);
     };
     generation.authenticated = () => advance(4, "worker authenticated");
     advance(1, evidence);
     void retainedWorkerLaunch(options, generation, () => advance(2, "worker runtime retained")).then(() => {
-      if (!generations.has(unit)) return linuxDaemonWorkerHost.stop(unit, join(options.opts.paths.state, "worker-environment")).catch(() => {});
+      if (!generations.has(unit)) return linuxDaemonWorkerHost.stop(unit, workerEnvironmentFolder(options.opts.paths)).catch(() => {});
       advance(3, "systemd started the worker process");
     }, error => generation.failed?.(error));
   });
@@ -391,7 +393,7 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
     const stop = async () => {
       await peer.calls.call("close", [true]).catch(() => {});
       peer.channel.close();
-      await linuxDaemonWorkerHost.stop(peer.generation.ticket.unit, join(opts.paths.state, "worker-environment")).catch(error => log(`daemon: retiring worker: ${error.message}`));
+      await linuxDaemonWorkerHost.stop(peer.generation.ticket.unit, workerEnvironmentFolder(opts.paths)).catch(error => log(`daemon: retiring worker: ${error.message}`));
       retiring.delete(peer);
     };
     if (!peer.pending.size) void stop();
@@ -445,7 +447,7 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
         if (writer === next) {
           writer = undefined;
           generations.delete(next.generation.ticket.unit);
-          await linuxDaemonWorkerHost.stop(next.generation.ticket.unit, join(opts.paths.state, "worker-environment"));
+          await linuxDaemonWorkerHost.stop(next.generation.ticket.unit, workerEnvironmentFolder(opts.paths));
           next.channel.close();
         } else retire(next);
       }
@@ -497,11 +499,11 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
         closed = true;
         for (const generation of generations.values()) generation.failed?.(new Error("The daemon owner is stopping"));
         await replacement?.catch(() => {});
-        for (const peer of retiring) { peer.channel.close(); void linuxDaemonWorkerHost.stop(peer.generation.ticket.unit, join(opts.paths.state, "worker-environment")).catch(() => {}); }
+        for (const peer of retiring) { peer.channel.close(); void linuxDaemonWorkerHost.stop(peer.generation.ticket.unit, workerEnvironmentFolder(opts.paths)).catch(() => {}); }
         await Promise.all([...generations.values()].map(async generation => {
           const peer = generation.current;
           if (peer) { await peer.calls.call("close", [retain()]).catch(() => {}); peer.channel.close(); }
-          await linuxDaemonWorkerHost.stop(generation.ticket.unit, join(opts.paths.state, "worker-environment")).catch(() => {});
+          await linuxDaemonWorkerHost.stop(generation.ticket.unit, workerEnvironmentFolder(opts.paths)).catch(() => {});
         }));
         for (const socket of sockets) socket.destroy();
         closeListener();
