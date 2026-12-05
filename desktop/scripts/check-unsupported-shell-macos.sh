@@ -57,7 +57,7 @@ start_app() {
   pid=$!
 }
 window_copy() { /usr/bin/osascript "$out/window.applescript" "$pid" > "$1"; }
-note='Cotal couldn’t make the cotal command available in your terminal for this shell.'
+note="The cotal terminal command isn't set up for your shell (tcsh). Everything in Cotal works without it."
 marker="$home/Library/Application Support/ai.cotal.desktop/command-line-note-shown"
 start_app first
 for _ in $(seq 1 40); do
