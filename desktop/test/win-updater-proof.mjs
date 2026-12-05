@@ -546,6 +546,8 @@ proof: try {
       desc = await until('reopen hidden app after failure', () => ui('describe'), value => value.visible === true, 30_000);
     }
     failure.appAfterReopen = desc;
+    const currentDump = await ui('dump');
+    writeFileSync(join(out, 'app-ui-before-settings.json'), JSON.stringify(currentDump, null, 2));
     await ui('settings');
     const settingsDump = await ui('dump');
     failure.settingsUpdateSummary = settingsDump.nodes.find(item => item.id === 'settings-update-summary')?.text ?? (await ui('text', 'settings-update-summary'));
