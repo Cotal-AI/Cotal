@@ -9,6 +9,7 @@ export interface ExecutionIdentity {
   readonly hostedManagerHome?: string;
   readonly daemonRuntimeHome?: string;
   readonly daemonRuntimeNode?: string;
+  readonly standaloneManagerHome?: string;
   /** The private virtual-store root containing the loaded pnpm CLI and its dependencies. */
   readonly retainedPnpmRoot?: string;
 }
@@ -62,9 +63,13 @@ export function executionIdentity(): ExecutionIdentity | undefined {
   if (record.retainedPnpmRoot !== undefined && typeof record.retainedPnpmRoot !== "string") throw new Error("invalid retained pnpm runtime root");
   const hosted = (typeof record.hostedManagerHome === "string" && privateRuntime(record.hostedManagerHome, loaded, "app-manager-runtimes", record.retainedPnpmRoot))
     || (typeof record.daemonRuntimeHome === "string" && privateRuntime(record.daemonRuntimeHome, loaded, "daemon-runtimes", record.retainedPnpmRoot));
+  const standalone = typeof record.standaloneManagerHome === "string" && process.platform === "linux" &&
+    privateRuntime(record.standaloneManagerHome, loaded, "app-manager-runtimes");
+  if (record.standaloneManagerHome !== undefined && !standalone) throw new Error("invalid retained standalone Manager runtime");
+  const privateCopy = hosted || standalone;
   if (record.retainedPnpmRoot !== undefined && !hosted) throw new Error("loaded pnpm runtime is outside the owning generation store");
   for (const entry of [record.logicalEntry, record.loadedEntry]) {
-    if (hosted && entry === record.logicalEntry && entry !== record.loadedEntry) continue;
+    if (privateCopy && entry === record.logicalEntry && entry !== record.loadedEntry) continue;
     if (realpathSync.native(entry) !== entry) throw new Error("invalid execution entry identity");
     const root = dirname(dirname(entry));
     const meta = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { name?: unknown; bin?: { cotal?: unknown } };
@@ -75,10 +80,10 @@ export function executionIdentity(): ExecutionIdentity | undefined {
     const rel = relative(join(dirname(dirname(logical)), ".cotal-generations"), loaded);
     const parts = rel.split(sep);
     if ((isAbsolute(rel) || parts.length !== 2 || !/^[a-f0-9]{32}$/.test(parts[0]!) || parts[1] !== "cotal-ai") &&
-        !hosted)
+        !privateCopy)
       throw new Error("loaded execution identity is outside the owning generation store");
   }
-  if (record.launchEntry !== undefined && (!isAbsolute(record.launchEntry) || (hosted ? record.launchEntry : realpathSync.native(record.launchEntry)) !== record.logicalEntry)) throw new Error("execution launch route differs from logical entry");
+  if (record.launchEntry !== undefined && (!isAbsolute(record.launchEntry) || (privateCopy ? record.launchEntry : realpathSync.native(record.launchEntry)) !== record.logicalEntry)) throw new Error("execution launch route differs from logical entry");
   return record;
 }
 

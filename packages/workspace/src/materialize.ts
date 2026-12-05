@@ -17,6 +17,8 @@ import {
 } from "./extensions.js";
 import { extensionCorePeerProblem } from "./extension-core-peer.js";
 import { pinConnectorConfig } from "./connector-retention.js";
+import { standaloneConnectorRefusal } from "./standalone-connector-refusal.js";
+import { executionIdentity } from "./execution-identity.js";
 import { claimExtensionMutationLockAsync } from "./extension-mutation.js";
 import { diagnosePeerSkew, upgradeRemedy } from "./import-diagnosis.js";
 import { SEEDED_EXTENSIONS } from "./official-connectors.js";
@@ -268,12 +270,22 @@ export async function materializeFromManifest<T extends Extension = Extension>(
   ref: ExtensionRef,
   opts: { hint?: (ref: ExtensionRef) => string; expectedGeneration?: string } = {},
 ): Promise<T> {
+  // The extension lock can create a missing config directory. Diagnose a lost held copy
+  // before requesting it so a failed launch does not recreate part of the old connector set.
+  if (executionIdentity()?.standaloneManagerHome) {
+    try { pinConnectorConfig(); }
+    catch (error) { throw standaloneConnectorRefusal(error, opts.expectedGeneration); }
+  }
   await enqueueLoad(() =>
     withExtensionLock(async () => {
       // Fix this process on one connector copy before it reads the manifest it imports from. Its later reads and
       // every launch then use the copy this code came from, and a holder keeps that copy while the process lives.
-      pinConnectorConfig();
-      const ext = loadExtensionsManifest().extensions.find((candidate) =>
+      let manifest: ReturnType<typeof loadExtensionsManifest>;
+      try {
+        pinConnectorConfig();
+        manifest = loadExtensionsManifest();
+      } catch (error) { throw standaloneConnectorRefusal(error, opts.expectedGeneration); }
+      const ext = manifest.extensions.find((candidate) =>
         extensionProvides(candidate).some((provided) => provided.kind === ref.kind && provided.name === ref.name),
       );
       if (!ext) {
@@ -298,7 +310,8 @@ export async function materializeFromManifest<T extends Extension = Extension>(
           if (coreProblem) throw new Error(`${coreProblem} ${extensionReinstallAdvice(ext)}`);
         }
       }
-      await loadOne(ext, ref);
+      try { await loadOne(ext, ref); }
+      catch (error) { throw standaloneConnectorRefusal(error, opts.expectedGeneration); }
     }),
   );
   return registry.resolve<T>(ref.kind, ref.name);

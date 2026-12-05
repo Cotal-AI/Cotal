@@ -6,14 +6,15 @@ import {
   assertRecordIdentity, brokerAddressKey, commandIsCotalSupervisor, identityRecord,
   MANAGER_PIDFILE, readMeshRegistry, readProcessCommand, recordedLocalProcessPaths,
   probeLiveness, readProcessRecord, spaceKey, spaceSegment, type ProcessIdentityRecord,
-  localProcessPathCandidates, verifyIdentityPin, homeCotalDir, loadMeshes, stackJournalPath,
+  localProcessPathCandidates, verifyIdentityPin, homeCotalDir, loadMeshes, stackJournalPath, logicalExecutionEntry,
+  type MeshEntry,
 } from "@cotal-ai/workspace";
 import { STACK_ADAPTER, STACK_DEFINITION } from "./stack-journal.js";
 import { entryScript } from "../seed/paths.js";
-import { observeServiceProcess, serviceInstances } from "./service-instances.js";
+import { managerRuntimeWarning, observeServiceProcess, serviceInstances } from "./service-instances.js";
 import { isCliEntry, supervisorInstallScope, supervisorProcessUid } from "./manager-proc.js";
 import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
-import { readSupervisorEnvironment, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
+import { readSupervisorEnvironment, standaloneManagerInstall, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
 import { serviceDefinitionStore } from "./service-definitions.js";
 
 /** Read-only update admission: skip roots that do not stat, or saved broker definitions
@@ -38,6 +39,9 @@ export interface OwnUpdateManager {
   readonly server: string;
   readonly instanceId: string;
   readonly process?: ProcessIdentityRecord;
+  readonly runtimeWarning?: string;
+  readonly retainedRuntime?: true;
+  readonly service?: { definition: string; instanceId: string };
 }
 
 export interface ForeignUpdateManager {
@@ -127,7 +131,7 @@ function unprovenManagerEntry(pid: number, uid: number, pin: ProcessIdentityReco
 /** Local records pin a Manager before an exchange, including hosts without a process-table census. */
 export function recordedUpdateManagers(
   flags: { space?: unknown; server?: unknown; on?: unknown } = {},
-  installedEntry: string = entryScript(),
+  installedEntry: string = logicalExecutionEntry() ?? entryScript(),
 ): OwnUpdateManager[] {
   const registry = readMeshRegistry();
   if (registry.unusable.length) throw registry.unusable[0];
@@ -206,21 +210,8 @@ function addProcessTableSupervisors(pids: Set<number>): void {
   }
 }
 
-/** Install-wide candidates, independent of the selected mesh. Records supply roots, not liveness. */
-export function localUpdateManagers(
-  flags: { space?: unknown; server?: unknown; on?: unknown } = {},
-  installedEntry: string = entryScript(),
-  onSkippedLiveManager?: () => void,
-  daemonOwnsHostedManagers = false,
-): UpdateManager[] {
-  if (process.platform !== "linux") return recordedUpdateManagers(flags, installedEntry);
-  const registry = readMeshRegistry();
-  if (registry.unusable.length) throw registry.unusable[0];
-  const entries = registry.entries;
-  const matches = (space: string, server: string) =>
-    (typeof flags.space !== "string" || flags.space === space) &&
-    (typeof flags.server !== "string" || brokerAddressKey(flags.server) === brokerAddressKey(server));
-  const known = new Map<number, { root: string; space: string; server: string }>();
+function managerRecords(entries: readonly MeshEntry[], matches: (space: string, server: string) => boolean, space: unknown) {
+  const known = new Map<number, Pick<OwnUpdateManager, "root" | "space" | "server" | "runtimeWarning" | "service">>();
   for (const entry of entries) {
     if (skipUpdateStack(entry.root, entry.space)) {
       console.log(`  ${entry.space}: folder is gone; leaving its processes untouched, continuity not checked`);
@@ -228,7 +219,7 @@ export function localUpdateManagers(
     }
     if (!matches(entry.space, entry.server)) continue;
     for (const path of recordedLocalProcessPaths(MANAGER_PIDFILE, entry.root)) {
-      if (path.space && typeof flags.space === "string" && path.space !== flags.space) continue;
+      if (path.space && typeof space === "string" && path.space !== space) continue;
       if (path.unread) blocked(`${path.path}: ${path.unread}`);
       const record = readProcessRecord(path.path, commandIsCotalSupervisor);
       if (record.state === "unknown" || record.state === "unattributable") blocked(`unresolved process record ${path.path}`);
@@ -248,9 +239,30 @@ export function localUpdateManagers(
       const root = definition.root ?? definition.launch.options.root;
       if (typeof root !== "string") blocked(`Manager service ${instance.instanceId} has no root`);
       const server = definition.launch.options.server;
-      known.set(instance.process.pid, { root, space: entry.space, server: typeof server === "string" ? server : entry.server });
+      known.set(instance.process.pid, {
+        root, space: entry.space, server: typeof server === "string" ? server : entry.server,
+        runtimeWarning: managerRuntimeWarning(instance), service: { definition: instance.definition, instanceId: instance.instanceId },
+      });
     }
   }
+  return known;
+}
+
+/** Install-wide candidates, independent of the selected mesh. Records supply roots, not liveness. */
+export function localUpdateManagers(
+  flags: { space?: unknown; server?: unknown; on?: unknown } = {},
+  installedEntry: string = logicalExecutionEntry() ?? entryScript(),
+  onSkippedLiveManager?: () => void,
+  daemonOwnsHostedManagers = false,
+): UpdateManager[] {
+  if (process.platform !== "linux") return recordedUpdateManagers(flags, installedEntry);
+  const registry = readMeshRegistry();
+  if (registry.unusable.length) throw registry.unusable[0];
+  const entries = registry.entries;
+  const matches = (space: string, server: string) =>
+    (typeof flags.space !== "string" || flags.space === space) &&
+    (typeof flags.server !== "string" || brokerAddressKey(flags.server) === brokerAddressKey(server));
+  const known = managerRecords(entries, matches, flags.space);
   const pids = new Set(known.keys());
   addProcessTableSupervisors(pids);
   const ownEntry = realpathSync(installedEntry);
@@ -303,10 +315,13 @@ export function localUpdateManagers(
       catch { /* Without proof, keep checking installation and process ownership below. */ }
     }
     let loaded = false;
+    const retained = standaloneManagerInstall(pid, argv);
+    if (retained && retained !== ownEntry) continue;
     for (const arg of argv) {
       if (!isAbsolute(arg) && !cwd) continue;
       try { if (realpathSync(isAbsolute(arg) ? arg : resolve(cwd!, arg)) === ownEntry) loaded = true; } catch { /* Non-path argv is not install evidence. */ }
     }
+    if (retained === ownEntry) loaded = true;
     if (!loaded) {
       if (supervisorInstallScope(pid, uid, command.command, ownEntry) === "foreign") continue;
       // A different resolvable cotal entry is affirmative evidence of another installation.
@@ -367,7 +382,7 @@ export function localUpdateManagers(
     if (!("token" in pin) || assertRecordIdentity(pin).kind !== "match") blocked(`Manager pid ${pid} changed or has no process creation identity`);
     const instanceId = readUpdateManagerIdentity(root, space);
     if (typeof flags.on === "string" && instanceId !== flags.on) continue;
-    const candidate: OwnUpdateManager = { pid, root, space, server, instanceId, process: pin };
+    const candidate: OwnUpdateManager = { pid, root, space, server, instanceId, process: pin, runtimeWarning: recorded?.runtimeWarning, service: recorded?.service, ...(retained === ownEntry ? { retainedRuntime: true } : {}) };
     if (!loaded) mappedInstallManagers.add(candidate);
     result.set(JSON.stringify([pid, pin.token]), candidate);
   }

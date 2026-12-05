@@ -91,7 +91,8 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // file joined the list; the fixture arms of the same forks and saved sessions were gated instead.
 // 34 → 35 on 2026-12-05: the Linux updater timeout suite starts real transient systemd user units and
 // refuses to run without --real-systemd, which no CI job passes.
-const EXPECTED_EXEMPTIONS = 35;
+// The foreground Manager npm smoke also needs two guarded release archives.
+const EXPECTED_EXEMPTIONS = 36;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -102,6 +103,7 @@ const standing = (reason: string): UngatedExemption => ({ reason, recheckBy: "20
 const rerunOwed = (reason: string): UngatedExemption => ({ reason, recheckBy: "2026-12-08" });
 
 const UNGATED: Record<string, UngatedExemption> = {
+  "smoke:foreground-manager-npm:live": standing("needs two same-source packed release closures, public npm dependencies and a disposable Linux host with nats-server"),
   // Need external tooling no CI runner has.
   "smoke:orca:live": standing("drives the public orca CLI"),
   "smoke:orca-e2e:live": standing("drives the public orca CLI"), "smoke:pi": standing("needs a pi install"), "smoke:codex-live": standing("needs a logged-in codex CLI"),

@@ -16,6 +16,7 @@ import { installedDaemonIdentity, linuxMissingProgram, planUninstall, preflightI
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { isDaemonStatusInterrupted, legacyMachineConnectionNotice, legacyMachineConnectionVersion, waitForHostedGeneration, waitForInstalledDaemonGeneration } from "./update-generation.js";
 import { cleanupExecutionStore } from "../execution-store.js";
+import { collectStandaloneRuntimes } from "../standalone-runtime-cleanup.js";
 import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
 import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
@@ -35,6 +36,15 @@ import { prepareRestoreFence } from "./update-restore-fence.js";
 import { windowsActivationDeferred } from "./update-windows-result.js";
 import type { DaemonStatus } from "./protocol.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
+
+function reconcileManagerRestart(manager: Exclude<ReturnType<typeof localUpdateManagers>[number], { ownership: "foreign" }>): string {
+  const { root, service, space } = manager;
+  const prefix = `\`cd ${shellPath(root)} && `, target = shellPath(space);
+  if (service && service.definition !== "stack-manager")
+    return `${prefix}cotal service restart ${shellPath(service.definition)} --instance ${shellPath(service.instanceId)} --with-agents --yes --space ${target}\``;
+  if (findMesh(space)?.userAuth?.remote) return `${prefix}cotal manager restart --with-agents --yes --space ${target}\``;
+  return `${prefix}cotal down --with-agents --yes --space ${target} && cotal up --space ${target}\``;
+}
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
  *  from before that marker never waits there, so its child keeps the line. */
@@ -150,6 +160,12 @@ async function collectConnectorSets(flags: Record<string, unknown>, verifiedVers
       const managers = localUpdateManagers({}, entry, () => holders.push(undefined));
       for (const manager of managers) {
         if (manager.ownership === "foreign") { holders.push(undefined); continue; }
+        // A retained process holds its connector root on disk. A startup warning means that
+        // proof is incomplete, so keep every set rather than waiting on its endpoint.
+        if (manager.retainedRuntime) {
+          if (manager.runtimeWarning) holders.push(undefined);
+          continue;
+        }
         if (!manager.instanceId) return;
         if (!manager.process || assertRecordIdentity(manager.process).kind !== "match") return;
         const target = await resolveControlTarget({ space: manager.space, server: manager.server }, "control-caller-admin", manager.instanceId, { onRefusal: "throw", readOnly: true });
@@ -698,9 +714,7 @@ const composed: Command = { ...command, async run(args) {
     retainedReconciliation = true;
     for (const manager of managers) {
       if (manager.ownership === "foreign" || hasUnreadMappedUpdateManager(flags, manager)) continue;
-      const command = findMesh(manager.space)?.userAuth?.remote
-        ? `\`cd ${shellPath(manager.root)} && cotal manager restart --with-agents --yes --space ${shellPath(manager.space)}\``
-        : `\`cd ${shellPath(manager.root)} && cotal down --with-agents --yes --space ${shellPath(manager.space)} && cotal up --space ${shellPath(manager.space)}\``;
+      const command = reconcileManagerRestart(manager);
       console.log(`Manager ${manager.instanceId} keeps its agents on the previous version and takes the installed version at its next restart. When their work is finished, restart from its recorded folder: ${command}`);
     }
   }, onOfflineVersionCheckSkipped() { packageCheck = "offline"; }, isCurrent() {
@@ -978,6 +992,7 @@ const composed: Command = { ...command, async run(args) {
   }
   if (!(staged && args.values.self === true) && logicalExecutionEntry() && !updateRuntime.checkout() && args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT) cleanupExecutionStore(executionInstallRoot());
   await update(args, runtime);
+  if (!process.exitCode && !args.values.check && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT) collectStandaloneRuntimes();
   if (!process.exitCode && legacyOwner !== undefined) {
     const active = await queryDaemon({ paths: daemonPaths() }).catch(() => undefined);
     if (active?.ok && active.result.pid !== legacyOwner && active.result.version === replacementVersion) console.log(legacyMachineConnectionNotice);

@@ -88,7 +88,6 @@
     "implementations/cli/src/lib/local-process-stop.ts": [169],
     "implementations/cli/src/lib/restore.ts": [382],
     "implementations/cli/src/lib/service-process.ts": [217],
-    "implementations/cli/src/lib/update-managers.ts": [167],
     "implementations/cli/src/seed/reconcile.ts": [240],
     "implementations/delivery/src/delivery.ts": [1102],
     "implementations/manager/src/boot.ts": [333],
