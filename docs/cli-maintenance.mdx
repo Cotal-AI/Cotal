@@ -22,11 +22,13 @@ On Linux, `cotal update` and `cotal update --self` leave a running controller st
 alone when its recorded process proves it was launched from a separate installation. This also
 applies when the stack is selected in the current folder.
 
-A local Manager whose launch entry cannot be attributed also refuses the update. The refusal
-reports its start time, working directory, launch entry arguments, and missing paths. Stop that
-process if it is a leftover, or run the update from the installation that owns it. Restore that
-installation first if its launch entry is gone. A missing external entry can have been a symlink
-into this installation, so its location alone does not prove that the Manager belongs elsewhere.
+When a standalone Manager's launch entry is missing, the Linux update census can skip it if its
+Cotal home, project state, runtime directory and connector config are separate, and the census
+finds no local record or live reference tying it to this installation. A missing launch entry
+alone does not show where the Manager belongs because it could have been a symlink.
+If the Manager may hold this installation's state, the refusal gives its PID, owner, start time
+and a `kill -TERM <pid>` command. Confirm the process still matches and stop it through its host
+or with the printed command. Stopping can end its running seats. Retry after it exits.
 
 On Windows, after a local stack has stopped, updates use Windows process inspection to check
 whether another local Manager may serve the space. A failed inspection does not establish that

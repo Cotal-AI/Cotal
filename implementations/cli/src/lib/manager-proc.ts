@@ -9,7 +9,7 @@ import { cotalRoot } from "./paths.js";
 import {
   assertManagerCanSpare, armManagerShutdownIntent, assertRecordIdentity, disarmManagerShutdownIntent,
   canonicalLocalProcessPath, commandIsCotalSupervisor, identityRecord, localProcessPath, parsePid, probeLiveness,
-  readPidfile, readProcessCommand, readProcessRecord, reclaimDeadPreUpgradeRecord,
+  readMeshRegistry, readPidfile, readProcessCommand, readProcessRecord, reclaimDeadPreUpgradeRecord,
   MANAGER_DELIVERY_AWARE_MARKER, MANAGER_LOGFILE, MANAGER_PIDFILE, MANAGER_SHUTDOWN_INTENT, MANAGER_SPARE_CAPABILITY,
   type CommandReader, type LivenessProbe, type LocalProcess, type LocalProcessContext, type ManagerSpareSeats, type ProcessIdentityRecord,
   type ProcessRecord, type ProcessRecordState, type SeatCap,
@@ -23,6 +23,7 @@ import { seedBeforeLaunch } from "../seed/launch.js";
 import { lastLoggedLine, type LogStart } from "./private-log.js";
 import { withManagerName } from "./up-manager-name.js";
 import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
+import { readSupervisorEnvironment, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -148,7 +149,7 @@ export function managerUp(space: string = folderSpace(), root: string = cotalRoo
  *  one of its arguments resolves to this process's own CLI entry. A node binary, a loader, and any
  *  other absolute argument are not that entry. A foreign user counts only with a proven same entry.
  *  On Linux, a validated native mapping can identify a renamed installation. An unresolved entry
- *  with no installation evidence refuses.
+ *  with no installation evidence refuses unless the supervisor's state is separate.
  *  One whose argv names no space serves what its
  *  environment or folder selects: a service unit sets `COTAL_SPACE` and passes no `--space`, so that
  *  variable names the space it serves, and one it reads for another space is not a manager of this one.
@@ -195,6 +196,12 @@ export function supervisorMayServe(space: string, installedEntry?: string): bool
     if (scope === "unknown" && pin && entry && Array.isArray(argv)) {
       const mapped = mappedManagerInstallScope(pin, argv, entry);
       if (mapped !== "unknown") return mapped === "local";
+      try {
+        const registry = readMeshRegistry();
+        const cwd = readlinkSync(`/proc/${pid}/cwd`);
+        const env = readSupervisorEnvironment(pid);
+        if (!registry.unusable.length && supervisorStateIsSeparate(pin, uid, argv, cwd, env, entry, registry.entries.map(row => row.root))) return false;
+      } catch { /* An incomplete read leaves custody unresolved. */ }
     }
     if (scope === "unknown") throw new Error(`local Manager continuity cannot be established: supervise pid ${pid}, user ${uid} has no proven CLI entry for this installation; inspect this process, then stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} before retrying; no Manager instance was guessed`);
     return true;

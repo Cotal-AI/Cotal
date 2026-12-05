@@ -44,6 +44,9 @@ on:
       - 'bin/smoke/daemon-worker-start-progress.smoke.ts'
       - 'bin/smoke/daemon-pnpm-runtime.smoke.ts'
       - 'bin/smoke/daemon-systemd-start-observer.smoke.ts'
+      - 'bin/smoke/daemon-installed-systemd.smoke.ts'
+      - 'bin/smoke/fixtures/installed-service-*.ts'
+      - 'implementations/auth/smoke/_hosted-auth-fixture.ts'
       - 'packages/seat/**'
       - 'packages/workspace/src/execution-identity.ts'
       - 'packages/workspace/native/**'
@@ -198,6 +201,15 @@ jobs:
           systemctl --user show-environment > /dev/null
           test "$(loginctl show-user "$USER" --property=Linger --value)" = yes
           printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+      - name: Smoke-test the globally installed Linux background service
+        if: runner.os == 'Linux'
+        timeout-minutes: 18
+        run: |
+          system_node=$(mktemp -d "$RUNNER_TEMP/cotal-system-node.XXXXXX")
+          trap 'rm -rf -- "$system_node"' EXIT
+          sudo install -o root -g root -m 0755 "$(command -v node)" "$system_node/node"
+          export PATH="$system_node:$PATH"
+          TMPDIR="$RUNNER_TEMP" pnpm smoke:daemon-installed-systemd --real-systemd --expect-root-node
       - name: Verify native hosted Manager exit evidence
         if: runner.os == 'Linux'
         run: pnpm exec tsx bin/smoke/daemon-manager-exit.smoke.ts
