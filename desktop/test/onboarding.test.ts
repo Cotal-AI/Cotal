@@ -1555,6 +1555,27 @@ test("a stale registration blocking removal offers Repair for that space", async
   } finally { a.dom.window.close(); }
 });
 
+test("automatic removal shows progress and offers Repair only after failure", async () => {
+  const space = { space: "team", desired: false, observed: "not-requested" };
+  const options = { installed: true, account: { mode: "account", hostSupport: "supported", spaces: [
+    { ...space, removal: { state: "running" } },
+  ] } };
+  const a = await app(options);
+  const row = () => a.doc.querySelector('#connected-spaces [data-space="team"]');
+  try {
+    assert.equal(row()?.querySelector('[role="status"]')?.textContent, "Removing this space…");
+    assert.equal(row()?.querySelector("button"), null);
+    options.account.spaces = [{ ...space, removal: { state: "failed" } }];
+    await a.push();
+    assert.deepEqual([...row()!.querySelectorAll("button")].map(button => button.textContent), ["Repair"]);
+    assert.match(row()?.textContent ?? "", /Removing this space from this computer didn't finish\. Choose Repair to finish it\./);
+    options.account.spaces = [];
+    await a.push();
+    assert.equal(row(), null);
+    assert.equal(a.calls.some(call => call.op === "repair-apply" || call.op === "repair-plan"), false);
+  } finally { a.dom.window.close(); }
+});
+
 const runningService = { availability: "running", version: "0.192.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
 const reviewer = { id: "agent:team:reviewer-1", label: "reviewer in My team", kind: "agent" };
 

@@ -320,10 +320,18 @@ function staleCleanupSteps(status: DaemonStatus | undefined, onlyHosted: boolean
   const pendingRemovals = new Set((status?.account?.spaces ?? [])
     .filter(row => row.desired === false && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")
     .map(row => row.space));
-  return (status?.managers ?? []).filter(manager => staleCleanup(manager) && (!onlyHosted || manager.hostingIntent === true || pendingRemovals.has(manager.space))).map(manager => ({
-    step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: manager.space,
-    found: `An old copy of this computer's agent host is still registered in ${manager.space}.`,
-    ...(manager.hostingIntent === true
+  const automatic = new Map((status?.account?.spaces ?? []).filter(row => !row.desired).map(row => [row.space, row.removal?.state]));
+  const eligible = (manager: HostedManager) => {
+    const removal = automatic.get(manager.space);
+    if (removal === "running") return false;
+    return staleCleanup(manager) && (!onlyHosted || manager.hostingIntent === true || pendingRemovals.has(manager.space));
+  };
+  const candidates = new Map((status?.managers ?? []).filter(eligible).map(manager => [manager.space, manager.hostingIntent === true]));
+  for (const [space, removal] of automatic) if (removal === "failed" && !candidates.has(space)) candidates.set(space, false);
+  return [...candidates].map(([space, hostingIntent]) => ({
+    step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space,
+    found: `An old copy of this computer's agent host is still registered in ${space}.`,
+    ...(hostingIntent
       ? { change: "Remove the old registration and start the agent host again." }
       : { change: "Remove the old registration. This space stays disconnected from this computer.", disconnected: true as const }),
   }));
@@ -472,7 +480,13 @@ export async function startSpaces(step: RepairStep, read: () => Promise<DaemonSt
 /** Run the plan the person approved. Refuses when the computer changed since that plan. */
 export async function applyRepair(opts: RepairOptions & { readonly digest: string; readonly consent: readonly RepairConsent[]; readonly throwOnFailure?: boolean; readonly onFailure?: (error: unknown) => void; readonly scope?: RepairScope }): Promise<RepairResult> {
   const scoped = (plan: RepairPlan) => opts.scope ? scopePlan(plan, opts.scope) : plan;
-  const probe = await probeRepair(opts);
+  let probe = await probeRepair(opts);
+  const pending = probe.status?.account?.spaces.find(row => row.removal?.state === "running" && (!opts.removalSpace || row.space === opts.removalSpace)
+    && (!opts.scope || opts.scope.spaces.has(row.space)));
+  if (pending) {
+    await managerViaDaemon(opts, { op: "manager-status", space: pending.space, afterRemoval: true });
+    probe = await probeRepair(opts);
+  }
   const plan = scoped(repairPlanFor(opts, probe));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
@@ -556,7 +570,7 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
     return "The agent app connectors were set up again.";
   }
   if (step.step === "stale-registration") {
-    const result = await managerViaDaemon(opts, { op: "manager-repair-cleanup", space: step.space! }) as HostedManager & { repair?: { state?: unknown; message?: unknown; detail?: unknown } };
+    const result = await managerViaDaemon(opts, { op: "manager-repair-cleanup", space: step.space!, ...(step.disconnected ? { withdrawnOnly: true as const } : {}) }) as HostedManager & { repair?: { state?: unknown; message?: unknown; detail?: unknown } };
     // Removed, but the start or disconnect after it did not finish: a failed step in its own words.
     if (result.repair?.state === "removed-unfinished" && typeof result.repair.message === "string")
       throw Object.assign(new Error(result.repair.message), { native: { code: "CLEANUP_UNFINISHED", detail: { reason: result.repair.detail } } });
