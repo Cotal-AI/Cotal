@@ -5,17 +5,25 @@ on:
       coordinate:
         description: Installed source and expected custody
         type: choice
-        options: [baseline, retained, '0.192.0', '0.193.1', '0.195.0']
+        options: [baseline, retained, '0.192.0', '0.193.1', '0.195.0', slow-sign-in]
         default: baseline
       offline_operation:
         description: Operation to verify after a retained update and crash
         type: choice
         options: [none, stop, remove, sign-out]
         default: none
+      version:
+        description: slow-sign-in only. Published cotal-ai version under test (x.y.z)
+        type: string
+        default: ''
+      signInDelaySeconds:
+        description: slow-sign-in only. Seconds the fixture identity provider waits before each token answer
+        type: string
+        default: '0'
 permissions:
   contents: read
 concurrency:
-  group: macos-hosted-update-${{ github.ref }}-${{ inputs.coordinate || 'retained' }}-${{ inputs.offline_operation || 'stop' }}
+  group: macos-hosted-update-${{ github.ref }}-${{ inputs.coordinate || 'retained' }}-${{ inputs.offline_operation || 'stop' }}-${{ inputs.version }}-${{ inputs.signInDelaySeconds }}
   cancel-in-progress: true
 jobs:
   installed-service:
@@ -59,6 +67,7 @@ jobs:
             baseline|retained) versions=0.151.2,0.151.3 ;;
             0.192.0|0.193.1) versions=0.151.2,0.193.2 ;;
             0.195.0) versions=0.151.2,0.196.1 ;;
+            slow-sign-in) exit 0 ;;
             *) exit 1 ;;
           esac
           COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true COTAL_TEST_UPGRADE_FIXTURE_VERSIONS="$versions" node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/hosted-update-packages" --workspace-source
@@ -67,6 +76,8 @@ jobs:
         env:
           COORDINATE: ${{ inputs.coordinate || 'retained' }}
           OFFLINE_OPERATION: ${{ inputs.offline_operation || 'stop' }}
+          VERSION_UNDER_TEST: ${{ inputs.version }}
+          SIGN_IN_DELAY_SECONDS: ${{ inputs.signInDelaySeconds || '0' }}
         run: |
           if [[ "$OFFLINE_OPERATION" == none ]]; then OFFLINE_OPERATION=; fi
           node --import tsx bin/smoke/macos-hosted-manager-update.smoke.mjs "$RUNNER_TEMP/hosted-update-packages" "$RUNNER_TEMP/hosted-update-evidence" "$COORDINATE" "$OFFLINE_OPERATION"
