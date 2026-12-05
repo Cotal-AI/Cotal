@@ -18,14 +18,15 @@ const [packages, output, mode = 'baseline', offlineOperation] = process.argv.sli
 assert(packages && output);
 assert.equal(process.platform, 'darwin');
 assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
-assert(['baseline', 'retained', '0.192.0', '0.193.1'].includes(mode));
+assert(['baseline', 'retained', '0.192.0', '0.193.1', '0.195.0'].includes(mode));
 assert(!offlineOperation || mode === 'retained' && ['stop', 'remove', 'sign-out'].includes(offlineOperation));
 const published = /^\d/.test(mode);
+const retained = mode === 'retained' || mode === '0.195.0';
 const home = homedir();
 const cotalHome = join(home, '.cotal');
 assert(!existsSync(cotalHome), 'requires a clean disposable runner account');
 const A = published ? mode : '0.151.2';
-const B = published ? '0.193.2' : '0.151.3';
+const B = mode === '0.195.0' ? '0.196.1' : published ? '0.193.2' : '0.151.3';
 const root = mkdtempSync(join(realpathSync(process.env.RUNNER_TEMP), 'hosted-update-'));
 const prefix = join(root, 'prefix');
 const pkg = join(prefix, 'lib/node_modules/cotal-ai');
@@ -228,7 +229,7 @@ async function capture(space, instance, reader) {
   assert(lease, 'Manager must hold its broker lease');
   assert.equal(lease.info.instanceId, instance);
   assert.equal(lease.info.pid, manager.pid);
-  const launch = mode === 'retained' ? managerJob(space, manager.pid) : undefined;
+  const launch = retained ? managerJob(space, manager.pid) : undefined;
   return { service: { ...identity(service.pid), version: service.version }, manager: { ...identity(manager.pid), instance, ...(launch ? { launch } : {}) },
     seat: { ...identity(seats[0].pid), id: seats[0].id, lifecycleUid: seats[0].lifecycleUid },
     lease: { holder: lease.info.holder, instance: lease.info.instanceId, revision: lease.revision, created: lease.created } };
@@ -288,7 +289,7 @@ async function observeUpdate(reader, peer, before, runUpdate) {
   const events = readFileSync(join(root, 'seat-events.log'), 'utf8').trimEnd().split('\n');
   (report.seatTransport ??= []).push(events);
   assert.deepEqual(events.filter(line => line.startsWith('start ')), [`start ${before.seat.pid}`]);
-  if (mode === 'retained') {
+  if (retained) {
     const cut = samples.findIndex(row => row.serviceAlive === false);
     assert(cut > 0, 'must sample the native service transition');
     const first = samples[cut - 1].sentAt;
@@ -417,7 +418,7 @@ try {
     report.scheduler = await until(() => json(attempt), row => row.result !== 'fixture due');
     console.log('OCCUPIED SCHEDULER', JSON.stringify(report.scheduler));
   };
-  if (mode === 'retained') {
+  if (retained) {
     await observeUpdate(reader, peer, report.before, async () => {
       await startScheduler();
       assert.equal(report.scheduler.result, `updating to ${B}`);
