@@ -65,6 +65,7 @@ export function nativeStub(scenario) {
       if (command === "open_codex_recovery") {
         state.codexRecovery = (state.codexRecovery ?? 0) + 1;
         await new Promise(resolve => { window.__finishCodexRecovery = resolve; });
+        if (state.codexRecoveryError) throw state.codexRecoveryError;
         return null;
       }
       if (command === "open_browser") {
@@ -128,6 +129,7 @@ export function nativeStub(scenario) {
           if (state.codexReplace === "folder-missing") return failure("CODEX_REPLACE_FAILED", "The older Codex installation is no longer at the expected location. Choose Check again.", { recovery: "check-again" });
           await new Promise(resolve => { window.__codexProgress = resolve; });
           const resuming = state.agentApps.some(app => app.name === "codex" && app.pendingCodexUpdate);
+          if (!resuming) send({ v: 1, event: "agent-app-progress", name: "codex", line: "Starting OpenAI’s installer…" });
           send({ v: 1, event: "agent-app-progress", name: "codex", line: resuming ? "Verifying the updated Codex executable…" : "Replacing the older Codex installation…" });
           await new Promise(resolve => { window.__codexFinish = resolve; });
           if (state.codexReplace === "refused") return failure("CODEX_REPLACE_FAILED", "Move any unrelated files out of the older Codex folder before updating it.", { recovery: "folder", output: "Refusing to replace non-empty directory" });
@@ -560,10 +562,12 @@ const appsScenarios = [
       assert.equal(await row.locator(".app-bar").count(), 0);
       await update.evaluate(button => { button.click(); button.click(); });
       await row.getByText("Checking Codex…", { exact: true }).waitFor();
+      await page.waitForFunction(() => document.querySelector("#announcer")?.textContent === "Checking Codex.");
       assert.equal(await row.locator(".app-bar").count(), 1);
       assert.equal(await row.getByRole("button").count(), 0);
       await page.evaluate(() => window.__codexProgress());
       await row.getByText("Replacing the older Codex installation…", { exact: true }).waitFor();
+      await page.waitForFunction(() => document.querySelector("#announcer")?.textContent === "Updating Codex.");
       await page.evaluate(() => window.__codexFinish());
       await row.getByText({ done: "Codex is installed", refused: "Move any unrelated files out of the older Codex folder before updating it." }[outcome], { exact: true }).waitFor();
       if (outcome === "done") await row.getByText("Cotal uses the standalone copy verified by Update Codex.").waitFor();
@@ -652,6 +656,23 @@ const appsScenarios = [
     await row.getByText("Verifying the updated Codex executable…", { exact: true }).waitFor();
     await page.evaluate(() => window.__codexFinish());
     await row.getByText("Codex is installed", { exact: true }).waitFor();
+  } },
+  { name: "agent-apps-codex-folder-open-failed", state: { ...connectedApps, platform: "win32", codexReplace: "refused", agentApps: noApps,
+    codexRecoveryError: "The Codex folder could not be found." }, act: async page => {
+    await openApps(page);
+    await appButton(page, "Install: Codex").click();
+    await appButton(page, "Update Codex").click();
+    const row = page.locator('[data-app="codex"]');
+    await row.getByText("Checking Codex…", { exact: true }).waitFor();
+    await page.evaluate(() => window.__codexProgress());
+    await row.getByText("Replacing the older Codex installation…", { exact: true }).waitFor();
+    await page.evaluate(() => window.__codexFinish());
+    await appButton(page, "Open folder: Codex").click();
+    await row.getByText("Opening Windows…", { exact: true }).waitFor();
+    await page.evaluate(() => window.__finishCodexRecovery());
+    await row.getByText("The Codex folder could not be found.", { exact: true }).waitFor();
+    assert.equal(await row.getByRole("button").count(), 0);
+    assert.equal(await page.locator("#apps-refresh").isEnabled(), true);
   } },
   { name: "agent-apps-before-setup", state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local" }, act: async page => {
     await page.locator("#sign-in-panel:not([hidden])").waitFor();
