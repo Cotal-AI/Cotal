@@ -12,6 +12,7 @@ import { expectedTrustRemedy } from './project-trust-upgrade.mjs';
 import { knownRefusals } from './upgrade-matrix-refusals.mjs';
 import { matchSource16410Refusal, source16410Refusals } from './source-16410-refusal.mjs';
 import { manualNpmProbeFixture } from './candidate-manual-npm-test-fixture.mjs';
+import { endedSeatAssertion, retainedSeatAssertion } from './hosted-consent-seat.mjs';
 const workflow = parse(readFileSync(new URL('../.github/workflows/automatic-update-platforms.yml', import.meta.url), 'utf8'));
 const summary = workflow.jobs['release-summary'].steps.find(s => s.name === 'Verify expected coordinate census and assertion contract').run;
 const program = summary.split("<<'NODE'\n")[1].split('\nNODE')[0];
@@ -142,7 +143,8 @@ function fixture(change = () => {}, { scenario = 'configured', channel = 'npm', 
     .replace("'./scripts/upgrade-matrix-refusals.mjs'", JSON.stringify(new URL('./upgrade-matrix-refusals.mjs', import.meta.url).href))
     .replace("'./scripts/candidate-next-evidence.mjs'", JSON.stringify(new URL('./candidate-next-evidence.mjs', import.meta.url).href))
     .replace("'./scripts/project-trust-upgrade.mjs'", JSON.stringify(new URL('./project-trust-upgrade.mjs', import.meta.url).href))
-    .replace("'./scripts/daemon-manual-acceptance.mjs'", JSON.stringify(new URL('./daemon-manual-acceptance.mjs', import.meta.url).href)));
+    .replace("'./scripts/daemon-manual-acceptance.mjs'", JSON.stringify(new URL('./daemon-manual-acceptance.mjs', import.meta.url).href))
+    .replace("'./scripts/hosted-consent-seat.mjs'", JSON.stringify(new URL('./hosted-consent-seat.mjs', import.meta.url).href)));
   const env = { ...process.env, RUNNER_TEMP: root, GITHUB_STEP_SUMMARY: join(root, 'summary.md'), EXPECTED_CANDIDATE_ARTIFACT: '42', EXPECTED_CANDIDATE_DIGEST: 'sha256:fixed', EXPECTED_NEXT_ARTIFACT: '43', EXPECTED_NEXT_DIGEST: 'sha256:next', EXPECTED_FOLLOW_ON_ARTIFACT: '44', EXPECTED_FOLLOW_ON_DIGEST: 'sha256:follow', EXPECTED_HARNESS_SOURCE: harnessSource };
   try { execFileSync(process.execPath, [join(root, 'summary.mjs')], { env, stdio: 'pipe', cwd: new URL('..', import.meta.url) }); return { exit: 0, root }; }
   catch (error) { return { exit: error.status, stderr: error.stderr.toString(), root }; }
@@ -467,7 +469,7 @@ function hostedChainEvidence(data, directory) {
     if (stage === 'between hops') report.calls.splice(report.calls.findIndex(call => call.label === 'candidate second hop under test'), 0, ...commands);
     else report.calls.push(...commands);
   }
-  report.assertions.push({name: 'hosted Manager restored after both update hops', passed: true}, {name: 'daemon-hosted consent ends owned seat', passed: true}, {name: 'owned daemon-hosted Manager stop succeeds', passed: true});
+  report.assertions.push({name: 'hosted Manager restored after both update hops', passed: true}, {name: endedSeatAssertion, passed: true}, {name: 'owned daemon-hosted Manager stop succeeds', passed: true});
 }
 test('actual summary accepts hosted consent source chain only with both restored Manager captures', () => {
   for (const phase of ['candidate', 'published']) {
@@ -531,7 +533,7 @@ test('actual hosted consent summary rejects absent, wrong, stale or unbound Mana
     d => { d.report.calls.find(c => c.label === 'after update hosted Manager seats').stdout = '{}'; },
     d => { d.report.calls.find(c => c.label === 'upgrade under test').argv.pop(); },
     d => { d.report.nextHop.secondHop.update.exit = 2; d.report.calls.find(c => c.label === 'candidate second hop under test').exit = 2; },
-    d => { d.report.assertions = d.report.assertions.filter(a => a.name !== 'daemon-hosted consent ends owned seat'); },
+    d => { d.report.assertions = d.report.assertions.filter(a => a.name !== endedSeatAssertion); },
   ]) {
     const result = fixture((data, directory) => { hostedChainEvidence(data, directory); change(data); }, {scenario: 'agent-stop-consent', sourceVersion: '0.164.10', targetVersion: '0.164.11'});
     assert.notEqual(result.exit, 0);
@@ -675,6 +677,28 @@ test('daemon consent summary uses daemon cleanup proof and cannot inherit standa
     d.report.assertions.push({ name: 'owned daemon-hosted Manager stop succeeds', passed: true });
   }, { scenario: 'agent-stop-consent' });
   assert.equal(result.exit, 0, result.stderr);
+});
+test('retaining daemon consent summary requires the original seat on an answering Manager', () => {
+  const options = {scenario: 'agent-stop-consent', sourceVersion: '0.197.1', targetVersion: '0.197.2'};
+  const retained = d => {
+    const {report} = d;
+    const space = 'hosted-space';
+    const seat = { name: 'upgrade_proof_worker', id: 'owner.worker', lifecycleUid: 'original-lifecycle', status: 'running' };
+    const inventory = (instanceId, items) => JSON.stringify({result: {kind: 'seats', items, managers: [{instanceId, state: 'answered'}]}});
+    report.state = 'agent'; report.agentHost = 'daemon';
+    report.cleanup = 'receipt-guarded native removal confirmed';
+    report.calls = [{argv: ['update', '--self', '--stop-agents'], exit: 0}];
+    report.agentBefore = inventory('old-manager', [seat]);
+    report.managerHost = {space, after: {exit: 0, stdout: inventory('new-manager', [seat])}, statusAfter: {exit: 0, stdout: JSON.stringify({result: {managers: [{space, state: 'answering', instanceId: 'new-manager'}]}})}};
+    report.assertions.push({name: retainedSeatAssertion, passed: true}, {name: 'owned daemon-hosted Manager stop succeeds', passed: true});
+  };
+  assert.equal(fixture(retained, options).exit, 0);
+  for (const change of [
+    d => { d.report.assertions.find(a => a.name === retainedSeatAssertion).name = endedSeatAssertion; },
+    d => { const result = JSON.parse(d.report.managerHost.after.stdout); result.result.items[0].lifecycleUid = 'replacement'; d.report.managerHost.after.stdout = JSON.stringify(result); },
+    d => { const result = JSON.parse(d.report.managerHost.after.stdout); result.result.items = []; d.report.managerHost.after.stdout = JSON.stringify(result); },
+    d => { const status = JSON.parse(d.report.managerHost.statusAfter.stdout); status.result.managers[0].state = 'starting'; d.report.managerHost.statusAfter.stdout = JSON.stringify(status); },
+  ]) assert.notEqual(fixture(data => { retained(data); change(data); }, options).exit, 0);
 });
 test('actual workflow census refuses missing manual/recovery/status requirements', () => {
   for (const name of ['no manual step or refusal', 'no paused recovery record', 'cotal status exits zero']) assert.notEqual(fixture(d => { d.report.assertions = d.report.assertions.filter(a => a.name !== name); }).exit, 0);
@@ -837,6 +861,7 @@ test('the summary step grades every planned project-trust coordinate', () => {
     writeFileSync(join(root, 'upgrade-plan/plan.json'), JSON.stringify({ ...plan, cells }));
     for (const cell of cells) writeTrustCensusCell(root, cell, plan, { harnessSource, harnessSha256: harnessSha256(cell.platform) });
     writeFileSync(join(root, 'summary.mjs'), program
+      .replace("'./scripts/hosted-consent-seat.mjs'", JSON.stringify(new URL('./hosted-consent-seat.mjs', import.meta.url).href))
       .replace("'./scripts/upgrade-matrix-plan.mjs'", JSON.stringify(new URL('./upgrade-matrix-plan.mjs', import.meta.url).href))
       .replace("'./scripts/upgrade-matrix-refusals.mjs'", JSON.stringify(new URL('./upgrade-matrix-refusals.mjs', import.meta.url).href))
       .replace("'./scripts/candidate-next-evidence.mjs'", JSON.stringify(new URL('./candidate-next-evidence.mjs', import.meta.url).href))
