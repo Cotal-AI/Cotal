@@ -207,7 +207,28 @@ try {
   try { await run(node, ['--input-type=module', '-e', readManagerTaskScript]); }
   catch (error) { record('runner-shell task read failed', error.message); }
   record('fixture Manager start requested', {});
-  const managerReply = JSON.parse(await run(node, ['--input-type=module', '-e', startManagerScript]));
+  const observerFile = join(out, 'manager-process-observations.ndjson');
+  const observerScript = `
+    $ErrorActionPreference='Stop'
+    $seen=@{}
+    $deadline=[DateTime]::UtcNow.AddSeconds(110)
+    while ([DateTime]::UtcNow -lt $deadline) {
+      $rows=@(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'node.exe' OR Name = 'cotal-desktop.exe'")
+      foreach ($p in $rows) {
+        $key=[string]$p.ProcessId+':'+[string]$p.CreationDate
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key]=$true
+        $owner=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -ErrorAction SilentlyContinue
+        $row=@{at=[DateTime]::UtcNow.ToString('o');pid=$p.ProcessId;parentPid=$p.ParentProcessId;name=$p.Name;session=$p.SessionId;sid=$owner.Sid;ownerResult=$owner.ReturnValue}
+        [IO.File]::AppendAllText($env:COTAL_PROOF_PROCESS_LOG,($row|ConvertTo-Json -Compress)+[Environment]::NewLine)
+      }
+      Start-Sleep -Milliseconds 500
+    }
+  `;
+  const observer = spawn(ps, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(observerScript, 'utf16le').toString('base64')], { env: { ...env, COTAL_PROOF_PROCESS_LOG: observerFile }, windowsHide: true, stdio: 'ignore' });
+  let managerReply;
+  try { managerReply = JSON.parse(await run(node, ['--input-type=module', '-e', startManagerScript])); }
+  finally { observer.kill(); }
   record('fixture Manager start returned', { state: managerReply.result?.state, reason: managerReply.result?.reason });
   assert.ok(managerReply.ok && managerReply.result?.state === 'answering', JSON.stringify(managerReply));
   manager = managerReply.result;

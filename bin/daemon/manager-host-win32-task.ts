@@ -33,6 +33,8 @@ export async function managerTask(task: ManagerTask, operation: "inspect" | "sta
     if (traceFile) appendFileSync(traceFile, JSON.stringify({ at: new Date().toISOString(), phase, role, callerPid: process.pid, operation, ...data }) + "\n");
   };
   const script = `
+[Console]::WriteLine('COTAL_PROOF_SCRIPT_ENTRY')
+[Console]::Error.WriteLine('COTAL_PROOF_SCRIPT_ENTRY')
 $ErrorActionPreference='Stop'
 function Trace($phase,$data=$null) {
   if ($env:COTAL_TASK_TRACE) {
@@ -77,13 +79,41 @@ switch($env:COTAL_TASK_OP){
 Trace 'before-result'
 ConvertTo-Json -Compress -InputObject $instances
 `;
-  trace("parent-before-exec");
-  const stdout = await runManagerTaskHelper(operation, () => exec(system32("WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+  const helperEnv = { ...process.env, COTAL_TASK_NAME: task.name, COTAL_TASK_SID: windowsUserSid(), COTAL_TASK_NODE: task.argv[0],
+    COTAL_TASK_ARGS: task.argv.slice(1).map(windowsArgument).join(" "), COTAL_TASK_CWD: task.cwd, COTAL_TASK_OP: operation,
+    COTAL_TASK_TRACE: traceFile, COTAL_TASK_ROLE: role, COTAL_TASK_CALLER: String(process.pid) };
+  const runProbe = (source: string, label: string, closeInput: boolean) => {
+    const started = Date.now();
+    trace("parent-before-exec", { label, closeInput, envKeys: Object.keys(helperEnv).sort() });
+    const pending = exec(system32("WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(source, "utf16le").toString("base64")], {
     windowsHide: true, timeout: 20_000, maxBuffer: 16_384,
-    env: { ...process.env, COTAL_TASK_NAME: task.name, COTAL_TASK_SID: windowsUserSid(), COTAL_TASK_NODE: task.argv[0],
-      COTAL_TASK_ARGS: task.argv.slice(1).map(windowsArgument).join(" "), COTAL_TASK_CWD: task.cwd, COTAL_TASK_OP: operation,
-      COTAL_TASK_TRACE: traceFile, COTAL_TASK_ROLE: role, COTAL_TASK_CALLER: String(process.pid) },
-  })).then(stdout => { trace("parent-exit", { ok: true }); return stdout; }, error => { trace("parent-exit", { ok: false, reason: error.message }); throw error; });
+      env: helperEnv,
+    });
+    const child = pending.child;
+    child.once("spawn", () => trace("child-spawn", { label, pid: child.pid, elapsedMs: Date.now() - started }));
+    child.stdout?.on("data", (bytes: Buffer) => trace("child-stdout", { label, elapsedMs: Date.now() - started, bytes: bytes.length, marker: bytes.toString().includes("COTAL_PROOF_SCRIPT_ENTRY") }));
+    child.stderr?.on("data", (bytes: Buffer) => trace("child-stderr", { label, elapsedMs: Date.now() - started, bytes: bytes.length, marker: bytes.toString().includes("COTAL_PROOF_SCRIPT_ENTRY") }));
+    if (closeInput) child.stdin?.end();
+    return pending.then(result => { trace("parent-exit", { label, ok: true, elapsedMs: Date.now() - started }); return result; }, error => {
+      trace("parent-exit", { label, ok: false, elapsedMs: Date.now() - started, code: error.code, signal: error.signal, killed: error.killed }); throw error;
+    });
+  };
+  const trivial = "[Console]::WriteLine('COTAL_PROOF_SCRIPT_ENTRY'); [Console]::Error.WriteLine('COTAL_PROOF_SCRIPT_ENTRY')";
+  const measure = async (source: string, label: string, closeInput: boolean) => {
+    try { await runProbe(source, label, closeInput); } catch { /* Measurement only. */ }
+  };
+  if (traceFile && operation === "inspect") await measure(trivial, "trivial", false);
+  let stdout: string;
+  try { stdout = await runManagerTaskHelper(operation, () => runProbe(script, "task", false)); }
+  catch (error) {
+    if (traceFile && operation === "inspect") {
+      await measure(trivial, "trivial-closed-input", true);
+      // The last read may outlast the daemon's request deadline; its separate trace survives.
+      await measure(script, "task-closed-input", true);
+    }
+    throw error;
+  }
+  stdout = stdout.replace(/^COTAL_PROOF_SCRIPT_ENTRY\r?\n/, "");
   const rows = JSON.parse(stdout);
   if (rows === null) return;
   if (!Array.isArray(rows) || rows.some(row => !Number.isSafeInteger(row?.pid) || !Number.isSafeInteger(row.session) || !/^[a-f0-9]{32}$/.test(row?.invocation))) throw new Error("Unreadable Manager task instances");
