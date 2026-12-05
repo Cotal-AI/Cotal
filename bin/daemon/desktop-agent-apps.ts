@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
 import { checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, resolveOnPath, saveCodexSelection, windowsCodexSelection } from "@cotal-ai/workspace";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
-import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
+import { clearCodexReplacementConsent, codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, hasCodexReplacementConsent, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
 
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
 
@@ -359,7 +359,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
   if (replace) {
     const dir = folder(installer.binDir);
     const resumed = codexReplacementIdentity(dir);
-    if (resumed) return await finishCodexReplacement(app, dir, "", download, resumed);
+    if (resumed && hasCodexReplacementConsent(dir)) return await finishCodexReplacement(app, dir, "", download, resumed);
     requireOlderCodexFolder(dir);
   }
   const before = await accountPath();
@@ -405,6 +405,7 @@ async function finishCodexReplacement(app: Declared, dir: string, detail: string
     const version = await versionOf(executable, path, 60_000);
     if (!version) throw new Error("The new Codex did not report its version");
     saveCodexSelection(dir, version, identity);
+    clearCodexReplacementConsent();
     return { app: await row(app, path, version) };
   } catch (error) {
     throw codexReplacementFailure("Codex was replaced, but Cotal couldn’t verify that Windows can find it.", `${detail}\n${shownLine(String(error))}`);

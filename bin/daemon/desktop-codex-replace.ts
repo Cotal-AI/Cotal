@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
-import { lstatSync } from "node:fs";
+import { lstatSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { win32 } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { CommandFailure } from "@cotal-ai/workspace";
+import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { CommandFailure, homeCotalDir, readLocalRecordSource } from "@cotal-ai/workspace";
 
 export const codexWindowsInstaller = "https://chatgpt.com/codex/install.ps1";
 export const codexReplaceBlocked = "Cannot replace older standalone install without confirmation:";
@@ -17,6 +18,23 @@ const stopTimeoutMs = 10_000;
 const promptQuietMs = 750;
 
 type Emit = (line: string) => void;
+
+const consentFile = () => join(homeCotalDir(), "codex-replacement.json");
+
+export function hasCodexReplacementConsent(folder: string): boolean {
+  try { return JSON.parse(readLocalRecordSource(consentFile(), 8192, true)?.toString() ?? "null")?.folder === folder.toLowerCase(); }
+  catch { return false; }
+}
+
+export function clearCodexReplacementConsent(): void {
+  rmSync(consentFile(), { force: true });
+}
+
+function saveCodexReplacementConsent(folder: string): void {
+  const file = consentFile();
+  mkSecretDir(dirname(file));
+  writeSecretFileAtomic(file, `${JSON.stringify({ folder: folder.toLowerCase() })}\n`);
+}
 
 /** Approve one matching replacement and decline npm removal only after the new junction exists. */
 export function codexReplacementConsole(dir: string, write: Emit, progress: Emit, replaced: () => boolean) {
@@ -98,6 +116,7 @@ export function requireOlderCodexFolder(dir: string): void {
 
 export async function replaceStandaloneCodex(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string) {
   requireOlderCodexFolder(dir);
+  clearCodexReplacementConsent();
   const result = await runReplacementConsole(powershell, taskkill, command, dir, env, timeoutMs, progress, clean).catch(error => {
     if (error instanceof CommandFailure) throw error;
     throw codexReplacementFailure("Cotal couldn’t start OpenAI’s Codex installer.", clean(String(error)));
@@ -147,7 +166,14 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
       outputWorker.dispose();
     }
   };
-  const prompts = codexReplacementConsole(dir, input => proc.write(input), progress, () => {
+  let journalFailed = false;
+  const prompts = codexReplacementConsole(dir, input => {
+    if (input === "y\r") {
+      try { saveCodexReplacementConsent(dir); }
+      catch { journalFailed = true; return; }
+    }
+    proc.write(input);
+  }, line => { if (!journalFailed) progress(line); }, () => {
     try { return lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true && lstatSync(win32.join(dir, "codex.exe"), { throwIfNoEntry: false })?.isFile() === true; }
     catch { return false; }
   });
@@ -169,7 +195,8 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
       stopping = true;
       clearTimeout(timer);
       clearTimeout(promptTimer);
-      void stopCodexConsole(taskkill, proc.pid, exited, () => observedExit, closeConsole).then(result => finish(result.code, result.stopFailure));
+      void stopCodexConsole(taskkill, proc.pid, exited, () => observedExit, closeConsole).then(result =>
+        finish(result.code, result.stopFailure ?? (journalFailed ? "Cotal couldn’t save the Codex update before approving it." : undefined)));
     };
     const handlePrompt = (prompt: ReturnType<typeof prompts.push>) => {
       if (prompt) {
@@ -182,6 +209,7 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
       output = (output + chunk).slice(-16_384);
       if (stopping) return;
       handlePrompt(prompts.push(chunk));
+      if (journalFailed) stop();
       if (!stripVTControlCharacters(chunk).trim() && !chunk.includes("\n")) return;
       clearTimeout(promptTimer);
       if (!stopping && prompts.awaitingLine) promptTimer = setTimeout(() => handlePrompt(prompts.quiet()), promptQuietMs);

@@ -34,6 +34,7 @@ Object.assign(env, {
 const bin = join(env.LOCALAPPDATA!, "Programs", "OpenAI", "Codex", "bin");
 const extra = join(bin, "unrelated.txt");
 const record = join(env.LOCALAPPDATA!, "Cotal", "codex-selection.json");
+const journal = join(dirname(record), "codex-replacement.json");
 const powershell = join(env.SystemRoot ?? env.SYSTEMROOT!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 
 interface Frame {
@@ -212,6 +213,10 @@ async function verifyReplacementRefusals(census: Awaited<ReturnType<typeof watch
     syncBuiltinESMExports();
   `)}`;
   rmSync(record);
+  assert.ok(!existsSync(journal), "successful verification consumes the consent journal");
+  const alreadyLinked = (await request(census, "managed junction without consent journal", { replace: true, skipInstaller: true, fault })).at(-1);
+  assert.equal(alreadyLinked?.error?.native?.detail?.recovery, "check-again");
+  assert.ok(!existsSync(record), "the existing junction cannot create a selection without consent");
   rmSync(bin);
   const missing = (await request(census, "missing location", { replace: true, skipInstaller: true, fault })).at(-1);
   assert.equal(missing?.error?.native?.detail?.recovery, "check-again");
@@ -288,12 +293,14 @@ async function verifyInterruptedReplacements(census: Awaited<ReturnType<typeof w
     assert.match(interrupted?.error?.message ?? "", reason);
     assert.ok(lstatSync(bin).isSymbolicLink(), "the interruption happened after the swap");
     assert.ok(!existsSync(record), "a failed update did not publish the record");
+    assert.ok(existsSync(journal), "the matching approval was journaled before the swap");
     const retry = await request(census, `finish without reinstalling: ${fault}`, {
       replace: true, resume: true, ...(fault === "version" ? { fault: delayedVersionPreload() } : {}),
     });
     assert.equal(retry.at(-1)?.ok, true, JSON.stringify(retry.at(-1)));
     assert.equal(retry.at(-1)?.result?.app?.version, version);
     assert.equal(JSON.parse(readFileSync(record, "utf8")).executable, join(bin, "codex.exe"));
+    assert.ok(!existsSync(journal), "the successful retry consumed the journal");
     assert.equal(readlinkSync(bin), link);
   }
 }
