@@ -1174,7 +1174,7 @@ for (const option of ["ownProviderFailed", "oldDaemon"] as const) test(`${option
   } finally { a.dom.window.close(); }
 });
 
-test("tray Settings preserves the chooser and dashboard retains the verified target while hidden polling continues", async () => {
+test("Home closes the chooser and the tray dashboard retains the verified target while hidden polling continues", async () => {
   const a = await app({ installed: true, connected: true });
   try {
     await a.click("another-space");
@@ -1183,7 +1183,7 @@ test("tray Settings preserves the chooser and dashboard retains the verified tar
     assert.equal(a.node("settings-panel").hidden, false);
     await a.click("view-connection");
     assert.equal(a.node("connection-view").hidden, false);
-    assert.equal(a.node("space-panel").hidden, false);
+    assert.equal(a.node("space-panel").hidden, true);
     assert.equal(a.node("connected-spaces").hidden, false);
     assert.equal(a.node("connection-title").textContent, "This computer is connected");
     await a.emit("desktop-open-dashboard");
