@@ -41,8 +41,18 @@ export type StaleCleanupOutcome =
   | { readonly state: "removed"; readonly message: string }
   /** The old registration was removed, but starting the host or finishing the disconnect did not. */
   | { readonly state: "removed-unfinished"; readonly message: string; readonly detail: string }
-  | { readonly state: "still-answers"; readonly message: string }
-  | { readonly state: "kept"; readonly message: string };
+  | { readonly state: "still-answers" | "kept"; readonly message: string; readonly reason?: StaleCleanupReason };
+
+export type StaleCleanupReason = "authority" | "still-running" | "liveness-uncertain" | "registration-changing" | "unsupported" | "unconfirmed" | "unfinished";
+
+export class StaleCleanupRefusal extends Error {
+  constructor(readonly reason: StaleCleanupReason, message: string) { super(message); }
+}
+
+export function staleCleanupFailure(error: unknown): StaleCleanupOutcome {
+  return { state: "kept", reason: error instanceof StaleCleanupRefusal ? error.reason : "unconfirmed",
+    message: "Repair could not remove the old registration." };
+}
 
 export async function repairStaleCleanup(deps: StaleCleanupDeps): Promise<StaleCleanupOutcome> {
   // Read the intent before anything else: a disconnected space must not be started again.
@@ -67,7 +77,10 @@ export async function repairStaleCleanup(deps: StaleCleanupDeps): Promise<StaleC
     catch (error) { return unfinished("the agent host didn't start again", error); }
     return { state: "removed", message: `The old registration in ${stale.space} was removed and the agent host started again.` };
   }
-  if (result.state === "refused" && (result.condition === "instance-answered" || result.condition === "instance-not-affirmed-gone"))
-    return { state: "still-answers", message: `An older copy of this computer's agent host still answers in ${stale.space}, so Repair left it alone.` };
-  return { state: "kept", message: `The space did not confirm removing the old registration in ${stale.space}, so Repair left it as it was.` };
+  if (result.state === "refused" && result.condition === "instance-answered")
+    return { state: "still-answers", reason: "still-running", message: `An older copy of this computer's agent host still answers in ${stale.space}, so Repair left it alone.` };
+  if (result.state === "refused" && result.condition === "instance-not-affirmed-gone")
+    return { state: "still-answers", reason: "liveness-uncertain", message: `The space could not confirm the old agent host in ${stale.space} stopped, so Repair left it alone.` };
+  const reason: Partial<Record<typeof result.condition, StaleCleanupReason>> = { "permission-denied": "authority", "liveness-unestablishable": "liveness-uncertain", "registration-in-flight": "registration-changing", superseded: "registration-changing" };
+  return { state: "kept", reason: reason[result.condition] ?? "unconfirmed", message: `The space did not confirm removing the old registration in ${stale.space}, so Repair left it as it was.` };
 }

@@ -967,6 +967,51 @@ test("finding 8: after applying, one line says what was fixed and only what stil
   } finally { a.dom.window.close(); }
 });
 
+test("global Repair reports a failed removal returned by the daemon", async () => {
+  const step = { step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: "team", disconnected: true,
+    found: "An old copy of this computer's agent host is still registered in team.", change: "Remove the old registration. This space stays disconnected from this computer." };
+  const { plan, applied, space } = process.env.GLOBAL_REPAIR_FIXTURE ? JSON.parse(readFileSync(process.env.GLOBAL_REPAIR_FIXTURE, "utf8")) : {
+    plan: { digest: DIGEST, steps: [step] }, space: "team", applied: { repaired: false, remaining: [step], steps: [
+      { ...step, failed: "Repair could not remove the old registration.", failureReason: "authority", detail: "Manager cleanup store identity changed: /home/person/.cotal/store.id" },
+    ] },
+  };
+  const a = await app({ installed: true, connected: true, repairPlan: plan, repairApply: applied });
+  try {
+    await a.emit("desktop-open-repair");
+    assert.ok(a.node("repair-consent").textContent?.includes(space));
+    await a.click("repair-apply");
+    assert.equal(a.node("repair-title").textContent, "Repair stopped at a step it couldn't finish.");
+    assert.ok(a.node("repair-steps").textContent?.includes(space));
+    assert.match(a.node("repair-steps").textContent ?? "", /Repair could not remove the old registration/);
+    assert.match(a.node("repair-steps").textContent ?? "", /Cotal couldn't confirm that registration belongs to this computer, so it left it in place\./);
+    assert.doesNotMatch(a.node("refusal-detail").textContent ?? "", /store\.id|cotal endpoint/);
+  } finally { a.dom.window.close(); }
+});
+
+test("Repair on the unfinished result opens a fresh scoped disconnect plan", async () => {
+  const step = { step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: "team", disconnected: true,
+    found: "An old copy of this computer's agent host is still registered in team.", change: "Remove the old registration." };
+  const { plan, applied, followUp, space } = process.env.UNFINISHED_REPAIR_FIXTURE ? JSON.parse(readFileSync(process.env.UNFINISHED_REPAIR_FIXTURE, "utf8")) : {
+    plan: { digest: DIGEST, steps: [step] }, space: "team", applied: { repaired: false, steps: [{ ...step, failed: "Repair could not finish this step.", failureReason: "unfinished" }] },
+    followUp: { digest: "b".repeat(64), steps: [{ ...step, finishDisconnect: true, found: "Removing team from this computer didn't finish.", change: "Finish disconnecting this space from this computer." }] },
+  };
+  const a = await app({ installed: true, connected: true, repairPlan: plan, repairApply: applied,
+    serviceControl: request => request.op === "repair-plan" && request.space === space ? followUp : undefined });
+  try {
+    await a.emit("desktop-open-repair");
+    await a.click("repair-apply");
+    const button = a.node("repair-steps").querySelector("button");
+    assert.equal(button?.textContent, "Repair");
+    const failure = `Cotal removed the old registration in ${space}, but couldn't finish disconnecting the space.`;
+    assert.equal(button?.previousElementSibling?.textContent, failure);
+    assert.equal(a.node("repair-apply").textContent, "Home");
+    button!.click(); await settle();
+    assert.equal(a.calls.filter(request => request.op === "repair-plan").at(-1)?.space, space);
+    assert.equal(a.node("repair-apply").textContent, "Repair");
+    assert.match(a.node("repair-consent").textContent ?? "", /Repair finishes disconnecting/);
+  } finally { a.dom.window.close(); }
+});
+
 test("finding 9: a step that fails shows where Repair stopped, keeps the service's words in Details, and does not offer the same plan as new", async () => {
   const move = { step: "service-owner", outcome: "fix", consent: "takeover", agents: [], owner: { kind: "cli" }, found: "A command-line install of Cotal runs the background service.", change: "Use this app for the background service." };
   const a = await app({ installed: true, connected: true, repairPlan: { digest: DIGEST, steps: [move, stoppedService] }, repairApply: { repaired: false, steps: [{ ...move, failed: "This app's service did not start, so the other copy of Cotal runs the background service again. The agents it ran stopped and do not start again by themselves.", detail: "this installation's background service did not start (it did not answer within 60s)" }, stoppedService] } });

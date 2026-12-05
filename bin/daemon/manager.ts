@@ -33,7 +33,7 @@ import { readHostedAgents, readServeBound } from "./agents.js";
 import { lostConnection } from "./lost-connection.js";
 import { brokerUnavailable } from "./broker-reachability.js";
 import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthority, managerCleanupFile, rebindRemovedManagerCleanup, readStaleManagerCleanup, STALE_MANAGER_CLEANUP, StaleManagerAuthorityRefusal } from "./manager-cleanup.js";
-import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
+import { repairStaleCleanup, staleCleanupFailure, StaleCleanupRefusal, type StaleCleanup, type StaleCleanupDeps, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { plainManagerReason } from "./manager-reason.js";
 import { hostedManagerChildren, HostedWorkflowsActive } from "./manager-children.js";
@@ -421,7 +421,7 @@ function staleCleanupDeps(home: string, space: string, live: {
     },
     deregister: async (request) => {
       const provider = registry.has("auth-provider", cleanup!.provider) ? registry.resolve<AuthProvider>("auth-provider", cleanup!.provider) : undefined;
-      if (!provider?.deregisterEndpoint) throw new Error("guarded removal is unsupported for this space's provider; nothing was changed");
+      if (!provider?.deregisterEndpoint) throw new StaleCleanupRefusal("unsupported", "guarded removal is unsupported for this space's provider; nothing was changed");
       const deregister = provider.deregisterEndpoint.bind(provider);
       return parseRemoteEndpointDeregisterResult(await withIdpSessionDir(home, () => deregister({
         store: workspaceSecretStore(cleanup!.root), dir: userAuthStateDir(cleanup!.root, space, { readOnly: true }), request,
@@ -1281,8 +1281,13 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       await attachingUnits;
       if (options?.withdrawnOnly && existsSync(daemonManagerIntentFile(space, home))) throw new Error("This computer is set to host the space again.");
       const child = live.get(space)?.child;
-      if (blockedUnits.has(space) || child instanceof ManagerUnit || (options?.withdrawnOnly && child && child.exitCode === null && child.signalCode === null)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "The hosted Manager's unit must be verified dead before repairing its registration", "The background service kept the Manager registration.");
+      if (blockedUnits.has(space) || child instanceof ManagerUnit || (options?.withdrawnOnly && child && child.exitCode === null && child.signalCode === null)) return { ...status(space), repair: { state: "kept", reason: "liveness-uncertain", message: "The hosted Manager's unit must be verified dead before repairing its registration" } };
       if (options?.expected && readManagerCleanup(home, space)?.phase === "unknown") throw new Error("Previous cleanup was not confirmed.");
+      if (!options?.expected && status(space).registrationCleanup === "pending" && !status(space).hostingIntent) {
+        try { await this.disconnect(space); }
+        catch (error) { return { ...status(space), repair: { state: "removed-unfinished", message: "Repair could not finish this step.", detail: safeDiagnostic(String(error)) } }; }
+        return { ...status(space), repair: { state: "removed", message: `The old registration in ${space} was removed and the space stays disconnected from this computer.` } };
+      }
       const deps = staleCleanupDeps(home, space, {
         rebind: (cleanup, current) => {
           rebindRemovedManagerCleanup(home, cleanup, current);
@@ -1296,7 +1301,13 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       const outcome = await repairStaleCleanup(expected ? { ...deps, read: () => {
         const pair = deps.read();
         return pair?.recorded === expected.recorded && pair.current === expected.current ? pair : undefined;
-      } } : deps);
+      } } : deps).catch(error => {
+        if (error instanceof StaleManagerAuthorityRefusal) {
+          if (expected) throw error;
+          return staleCleanupFailure(new StaleCleanupRefusal("authority", error.message));
+        }
+        return staleCleanupFailure(error);
+      });
       notify();
       return { ...status(space), repair: outcome };
     },

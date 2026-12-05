@@ -479,6 +479,7 @@ const accountRegisters: { requestId: string; status: number; proposalId?: string
 let catalogSpace: string | undefined;
 let catalogTarget: string | undefined;
 let deregisterMode: "unsupported" | "unknown" | undefined;
+let refuseDeregisterAt: number | undefined;
 let deregisterRequests = 0;
 let holdRemoval: Promise<void> | undefined;
 let retainedDesiredSpace: string | undefined;
@@ -609,7 +610,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (req.url.endsWith("/endpoint-deregister")) {
       deregisterRequests++;
       await holdRemoval;
-      if (deregisterMode === "unsupported") { res.writeHead(404); res.end("{}"); return; }
+      if (deregisterMode === "unsupported" || deregisterRequests === refuseDeregisterAt) { res.writeHead(404); res.end("{}"); return; }
       if (deregisterMode === "unknown") { req.socket.destroy(); return; }
     }
     if (req.url.endsWith("/service-endpoint-authority")) {
@@ -3676,6 +3677,31 @@ process.stdin.once('data', () => {
             const plan = await bridgeRequest({ op: "repair-plan" }) as import("../daemon/repair.js").RepairPlan;
             console.log("REFUSED_REMOVAL_PLANS", JSON.stringify({ plain: repair.doc.result.steps.filter(staleStep), desktop: plan.steps.filter(staleStep) }));
             assert.ok(plan.steps.some(staleStep), "Desktop Repair omits the stale registration for the requested removal");
+            if (process.env.UNFINISHED_REPAIR_FIXTURE) {
+              refuseDeregisterAt = deregisterRequests + 2;
+              const applied = await bridgeRequest({ op: "repair-apply", digest: plan.digest, consent: ["remove-old-registration"] }) as import("../daemon/repair.js").RepairResult;
+              assert.ok(applied.steps.some(step => staleStep(step) && step.failureReason === "unfinished"), JSON.stringify(applied));
+              const followUp = await bridgeRequest({ op: "repair-plan", space: ON }) as import("../daemon/repair.js").RepairPlan;
+              assert.equal(followUp.steps.length, 1);
+              assert.ok(staleStep(followUp.steps[0]!) && followUp.steps[0]!.finishDisconnect);
+              const completed = await bridgeRequest({ op: "repair-apply", space: ON, digest: followUp.digest, consent: ["remove-old-registration"] });
+              assert.equal(completed.repaired, true, JSON.stringify(completed));
+              assert.equal(completed.steps[0]?.changed, `${ON} is removed from this computer.`);
+              assert.equal(existsSync(cleanupPath), false);
+              writeFileSync(process.env.UNFINISHED_REPAIR_FIXTURE, JSON.stringify({ plan, applied, followUp, completed, space: ON }), { mode: 0o600 });
+              check("Scoped Repair finishes the disconnect after the old registration was removed", true);
+              return;
+            }
+            if (process.env.GLOBAL_REPAIR_FIXTURE) {
+              writeFileSync(cleanupPath, JSON.stringify({ ...cleanup, storeIdentity: { ...cleanup.storeIdentity, id: "00000000-0000-4000-8000-000000000000" } }), { mode: 0o600 });
+              const applied = await bridgeRequest({ op: "repair-apply", digest: plan.digest, consent: ["remove-old-registration"] }) as import("../daemon/repair.js").RepairResult;
+              assert.equal(applied.repaired, false);
+              assert.ok(applied.steps.some(step => staleStep(step) && step.failed === "Repair could not remove the old registration." && step.failureReason === "authority"), JSON.stringify(applied));
+              assert.ok(applied.remaining?.some(staleStep), JSON.stringify(applied));
+              writeFileSync(process.env.GLOBAL_REPAIR_FIXTURE, JSON.stringify({ plan, applied, space: ON }), { mode: 0o600 });
+              check("Global Desktop Repair returns the failed removal and the remaining step", true);
+              return;
+            }
             const scoped = await bridgeRequest({ op: "repair-plan", space: ON }) as import("../daemon/repair.js").RepairPlan;
             assert.equal(scoped.steps.length, 1);
             assert.ok(staleStep(scoped.steps[0]!) && scoped.steps[0]!.disconnected === true);
