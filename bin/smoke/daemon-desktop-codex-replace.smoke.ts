@@ -1,12 +1,13 @@
 /** The actual OpenAI installer writes the current Windows user's PATH. Run on a disposable runner. */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkSecretDir } from "@cotal-ai/core";
+import { windowsApplicationPath } from "../daemon/desktop-path.js";
 
 assert.equal(process.platform, "win32");
 assert.equal(process.env.GITHUB_ACTIONS, "true");
@@ -62,6 +63,36 @@ async function request(label: string, replace?: true): Promise<Frame[]> {
   return frames;
 }
 
+/** Use the same command discovery as OpenAI's script, without calling the npm shim. */
+async function seedNpmConflict() {
+  const prefix = join(root, "npm");
+  const version = "0.173.0";
+  const powershell = join(env.SystemRoot ?? env.SYSTEMROOT!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const run = (script: string, vars: NodeJS.ProcessEnv, inherit = false) => execFileSync(powershell,
+    ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(`$ErrorActionPreference = 'Stop'; ${script}`, "utf16le").toString("base64")],
+    { windowsHide: true, timeout: 120_000, encoding: "utf8", env: vars, ...(inherit ? { stdio: "inherit" } : {}) });
+  run(`& npm.cmd install --global --prefix $env:NPM_CONFIG_PREFIX --no-audit --no-fund @openai/codex@${version}; exit $LASTEXITCODE`,
+    { ...env, NPM_CONFIG_PREFIX: prefix, NPM_CONFIG_CACHE: join(root, "npm-cache") }, true);
+  env.NPM_CONFIG_PREFIX = prefix;
+  env.NPM_CONFIG_CACHE = join(root, "npm-cache");
+  const manifest = join(prefix, "node_modules", "@openai", "codex", "package.json");
+  assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, version);
+  const shim = join(prefix, "codex.cmd");
+  const before = readFileSync(shim, "utf8");
+  run("$p = [Environment]::GetEnvironmentVariable('Path', 'User'); [Environment]::SetEnvironmentVariable('Path', ($env:CODEX_SMOKE_PREFIX + ';' + $p), 'User')",
+    { ...env, CODEX_SMOKE_PREFIX: prefix });
+  const path = await windowsApplicationPath();
+  const probeEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key.toUpperCase() !== "PATH"));
+  const selected = run("(Get-Command codex).Source", { ...probeEnv, PATH: `${path.replace(/;+$/, "")};${bin}` }).trim();
+  assert.ok(/\\npm\\/i.test(selected) && realpathSync.native(selected).toLowerCase().startsWith(`${realpathSync.native(prefix).toLowerCase()}\\`),
+    `The installer would not select the npm Codex: ${selected}`);
+  console.log(`[Codex smoke] 3: installer will detect npm-managed Codex ${version} at ${selected}`);
+  return () => {
+    assert.equal(JSON.parse(readFileSync(manifest, "utf8")).version, version);
+    assert.equal(readFileSync(shim, "utf8"), before);
+  };
+}
+
 try {
   mkSecretDir(root);
   mkSecretDir(daemonHome);
@@ -84,15 +115,17 @@ try {
   assert.equal(readFileSync(extra, "utf8"), "keep this file");
   rmSync(extra);
 
-  // This layout exercises the standalone update. The npm prompt and its ordering use a separate console fixture.
+  const verifyNpmCopy = await seedNpmConflict();
   const frames = await request("3: replacement", true);
   const done = frames.at(-1)!;
   assert.equal(done.ok, true, JSON.stringify(done));
   assert.ok(frames.some(frame => frame.line === "Replacing the older Codex installation…"));
+  assert.ok(frames.some(frame => frame.line === "Keeping your npm-managed Codex installation…"), "The installer asked about npm and Cotal declined removal");
   assert.ok(frames.some(frame => frame.line === "Checking that Windows can find Codex…"));
   assert.equal(done.result?.app?.name, "codex");
   assert.match(done.result?.app?.version ?? "", /^\d+\.\d+\.\d+/);
   assert.ok(lstatSync(bin).isSymbolicLink(), "OpenAI's installer replaced the original folder with its junction");
+  verifyNpmCopy();
   console.log("[Codex smoke] 3: replacement verified");
 } finally {
   rmSync(root, { force: true, recursive: true });

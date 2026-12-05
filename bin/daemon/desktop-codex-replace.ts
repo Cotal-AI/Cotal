@@ -36,6 +36,7 @@ export function codexReplacementConsole(dir: string, write: Emit, progress: Emit
     } else if (line === npmPrompt && confirmed && !declinedNpm && replaced()) {
       declinedNpm = answered = true;
       write("n\r");
+      progress("Keeping your npm-managed Codex installation…");
     } else if (quiet || (questionLine.test(line) && (complete || ![replacePrompt, npmPrompt, launchPrompt].some(prompt => prompt !== line && prompt.startsWith(line))))) {
       return { question: line, installed: confirmed && completed && line === launchPrompt };
     }
@@ -103,6 +104,8 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
   if (detail.includes("Refusing to replace non-empty directory")) throw codexReplacementFailure("Move any unrelated files out of the older Codex folder before updating it.", detail, "folder");
   if (/being used by another process|sharing violation/i.test(detail)) throw codexReplacementFailure("Close any running Codex processes before updating the older installation.", detail);
   if (detail.includes(codexReplaceBlocked)) throw codexReplacementFailure("OpenAI’s installer did not accept the replacement confirmation.", detail);
+  // Stopping the optional launch offer can exit nonzero after the success line. Still require
+  // a confirmed stop above, the replacement junction below, and the caller's PATH verification.
   if (result.code !== 0 && !result.installed) throw codexReplacementFailure("OpenAI’s installer stopped before completing the Codex update.", detail);
   let replaced = false;
   try { replaced = result.confirmed && lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true; }

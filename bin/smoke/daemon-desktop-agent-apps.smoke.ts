@@ -405,7 +405,8 @@ async function codexConsoleCells() {
   repeated.push(`${folderLine}${prompt} `);
   check(repeated.push(`y\r\n${prompt} `)?.installed === false, "a repeated replacement question stops the installer");
   assert.deepEqual(replies, ["y\r", "y\r", "n\r", "y\r"]); checks++;
-  assert.deepEqual(stages, Array(3).fill("Replacing the older Codex installation…")); checks++;
+  const replacing = "Replacing the older Codex installation…";
+  assert.deepEqual(stages, [replacing, replacing, "Keeping your npm-managed Codex installation…", replacing]); checks++;
   const guarded = codexReplacementConsole(dir, () => assert.fail("unexpected confirmation"), () => {}, () => false);
   check(guarded.push("Continue with another installation?")?.question === "Continue with another installation?", "an unexpected question stops without a yes/no hint");
   check(guarded.push("\r\n==> We found an older Codex install at C:\\Other\\Codex\\bin\r\nReplace it with the current Codex setup now? [y/N]: ")?.installed === false, "a replacement question for a different directory is refused");
