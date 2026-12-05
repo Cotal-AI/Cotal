@@ -9135,19 +9135,32 @@ precondition. Repeated submissions for that binding only observe it. A caller re
 uncertain submission asks to **observe**, with the same operation ID, change and precondition.
 This request form never registers or starts a write, even if the original has not arrived.
 
-Publish a positive retry horizon in milliseconds for the space. Admit a well-formed ID only
-while its UUID timestamp `t` satisfies `t <= now < t + horizon`, using authority time. An
-invalid or future ID returns `bad-request`, `not-executed`, `invalid policy operation ID`;
-an expired ID returns `expired`, `not-executed`, `policy operation ID expired`. Both are
-input checks independent of record existence. Preserve a nondecreasing durable expiration
-floor across restart, restore and horizon changes; an ID below that floor receives the expired
-reply even if a later horizon is longer. If that floor or the live decision history cannot be proved, do not accept
-new submissions. Keep each binding and decision for the entire admissible interval; expiry
-of client observation never discards unresolved authority obligations. These replies carry no
-details. For a live, observable binding apply the entry and current target projection below
-before reporting a mismatch. Different input or precondition under that binding returns
-`conflict`, `not-executed`, `policy operation ID bound to different input`, without details
-and without changing the existing decision.
+After caller admission, reject a malformed ID as `bad-request`, `not-executed`,
+`invalid policy operation ID`. For a well-formed ID first check that this placement can prove
+its authority time, expiration floor and continuity of its live operation index. This checks
+whether the service can distinguish a new key from a bound one, not the state of a particular
+decision. If any of these prerequisites is unavailable, refuse **both submit and observe** as
+`unavailable`, `not-executed`, `policy operation service unavailable`, without details. Do so
+before key or target lookup, including on an identical retry. Register nothing and dispatch
+nothing from this request. The outcome describes this refusal only: it does not resolve an
+earlier submission. Do not select the missing-operation denial or the commit-unknown reply
+from an index that cannot be trusted. The client keeps its original ID.
+
+This outage does not suspend an unwritten loss or §15.16's independently authorized repair,
+isolation and supported withdrawals. Keep their independently verifiable decision path open
+under its own continuity and fences; it must order any withdrawal against outstanding effects
+and prevent a late gain from reopening it. Do not resend the unavailable operation there as a
+new cause. Where no independent path can be proved, keep unsafe paths closed and report the
+unresolved containment to the operator; neither a successful withdrawal nor a safe restart
+may be inferred. Do not offer a placement that cannot preserve its required recovery path.
+
+Publish a positive retry horizon in milliseconds for the space. Admit an ID only while its
+UUID timestamp `t` satisfies `t <= now < t + horizon` on authority time. A future ID gets the
+invalid-ID reply above; an expired ID returns `expired`, `not-executed`,
+`policy operation ID expired`. These input checks carry no details and do not depend on record existence. Preserve
+a nondecreasing durable expiration floor across restart, restore and horizon changes; an ID
+below that floor stays expired even under a longer horizon. Keep each binding and decision for
+the entire admissible interval; expiry of observation never discards unresolved obligations.
 
 Keep one private durable operation record, ordered with policy decisions. It distinguishes
 registration with no decision, preparation with named holds, and one terminal result: refusal,
@@ -9165,13 +9178,33 @@ For missing admission or an unobservable operation on the observation form, retu
 `permission-denied`, `not-executed`, `operation result not available`, without details. Do not
 vary this reply by whether the ID exists. The authority still reconciles the operation.
 
-For an admitted observer, apply the named write's current absent-ID treatment equally to an
-undiscoverable, absent or permanently retired target before serving the recorded result. Never
-look up a target for a §15.16 unavailable-entry response. For this absent-ID response use the same code, message,
-details and `not-executed` outcome for a hidden target as for an absent one. On a refusal to
-serve observation, §13.3 `outcome` applies to the **observation**, not the original write.
-Do not report `executed` to distinguish a hidden target of a committed write. The caller must
-retain the operation reference and must not infer that a new write is safe.
+For a request on an admitted caller's live binding, use the following order **before**
+reporting any mismatch, pending state, unreadable refusal, unknown commit or terminal result.
+This applies to a repeated submission as well as an explicit observation. Read the bound
+canonical request from verified private history, not from the new input. The private key
+lookup is not a lookup of either request's target. If the binding is proved but its original
+request cannot be read or verified, use step 2's result-unavailable reply, never a mismatch.
+A digest alone cannot identify which target to project.
+
+1. Apply §15.16's form-specific unavailable-entry treatment to the incoming change, then to
+   the bound change if it differs. Return the first applicable entry reply. Do not look up
+   either target on this branch.
+2. Apply current §15.18 projection to targets of the incoming change first, then to targets
+   of the bound change if different. Use the same absent-ID code, message, details and
+   `not-executed` outcome for an undiscoverable, absent or permanently retired target. Stop on
+   the first such reply. This takes precedence even over an attempted commit of unknown outcome:
+   omit its operation detail and do not switch replies when the hidden work finishes. If either
+   projection cannot be verified, serve no result: `unavailable`, `not-executed`,
+   `operation result not available`, without details. Enforce the hidden-independent response
+   schedule on this check as on the write. Never treat missing evidence as verified absence.
+3. If both changes pass projection, compare the canonical change and precondition. A difference
+   returns `conflict`, `not-executed`, `policy operation ID bound to different input`, without
+   details. Do not change the existing decision. For an identical binding, serve the following
+   observation or recovery reply. These checks do not require authority to perform the write again.
+
+On refusal to serve observation, §13.3 `outcome` applies to the observation, not the original
+write. Do not report `executed` to distinguish a hidden target of a committed write. The caller
+retains the original operation reference and must not infer that a new write is safe.
 
 Observe once, without waiting for the worker. If the operation is known to be registered or
 prepared with no terminal decision yet, return `unavailable`, `not-executed`,
@@ -9386,7 +9419,9 @@ terminal abort for this ID, for an ordinary write as for a switch (§15.16). Rep
 that abort, release only this operation's proved unspent
 reservations and its registered path holds under **Close admission**. Reopen only under the
 current decision; no abort undoes an independent withdrawal. If an attempted commit's outcome
-cannot be determined, report `unavailable`, `unknown`, `policy change outcome unknown`, with
+cannot be determined, keep it unknown internally even when no observer may see that fact.
+Only after the live binding passes the observation checks above, report `unavailable`,
+`unknown`, `policy change outcome unknown`, with
 one detail `{ kind: "ai.cotal.access.operation", operationId }` naming the caller's original
 policy operation ID. The reply `id` still echoes this request's transport ID. Do not say
 that nothing was stored or that enforcement of a known commit is
