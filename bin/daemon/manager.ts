@@ -535,7 +535,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const repairConnectorsFor = (spaces: readonly string[]): Promise<void> => accountConnectorRepair(writer, spaces);
   let runtimeTask: Promise<string> | undefined;
   const retainAppRuntime = (source: string, logicalEntry?: string): Promise<string> => runtimeTask ??= new Promise<string>((resolve, reject) => {
-    const worker = new Worker(new URL("./manager-runtime-worker.js", import.meta.url), { workerData: { home, source, logicalEntry }, execArgv: [] });
+    const worker = new Worker(new URL("./manager-runtime-worker.js", import.meta.url), { workerData: { home, source, logicalEntry, retainedPnpmRoot: executionIdentity()?.retainedPnpmRoot }, execArgv: [] });
     worker.once("message", resolve);
     worker.once("error", reject);
     worker.once("exit", (code) => reject(new Error(`desktop Manager runtime worker exited without a result (${code})`)));
@@ -1220,7 +1220,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       return retryAdoption(true);
     },
     async prepareHandoff(): Promise<boolean> {
-      if (!independentUnits || (await import("./runtime-layout.js")).usesLinkedLinuxRuntime()) return false;
+      if (!independentUnits || (await import("./runtime-layout.js")).linkedLinuxRuntime()) return false;
       if (generationPending) throw new Error("another generation transition is in progress");
       handoffPending = generationPending = true;
       try {

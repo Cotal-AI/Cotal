@@ -85,7 +85,7 @@ does not start a command.
 
 On a writable POSIX npm or pnpm installation, `cotal update --self` prepares a complete target
 package and its dependencies in retained storage before changing the selected execution.
-On Linux, if the installation keeps its dependencies outside the Cotal package, the background service runs without the rolling worker, so an update restarts the service and its hosted Managers.
+On Linux, the background service can keep its rolling worker and hosted Managers across updates to a pnpm global installation. It first verifies a private copy of the dependencies from the local pnpm store. If the layout is unsupported or the copy cannot be verified, daemon status gives the reason and explains that an update restarts the service and its hosted Managers.
 When staging an update, Cotal restores owner write permission on a read-only retained-generation directory owned by the current account.
 The verified target's declared read-only admission decides Manager, discovery, auth and continuity policy.
 The installed transaction checks archive integrity, entry confinement, its install binding and the native
