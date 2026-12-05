@@ -1499,6 +1499,8 @@ itself. Every other check answer still stops setup as before, including an expir
 the account manages from the dashboard still ends `DEPENDENCY_UNAVAILABLE` (`UNREACHABLE`), because
 turning it on is a write to the provider that nothing retries. A daemon started by hand without an
 installed service does not keep the request across a restart.
+If the Manager is not answering when setup ends after an unreachable check, setup is `partial`
+(`OPERATION_PARTIAL`) with `UNREACHABLE` as the native code, exit 4.
 
 `--idp` is needed only when this machine is not signed in. Without it, a machine that needs a
 sign-in refuses `AUTH_REQUIRED` (`NOT_SIGNED_IN`) and names the provider's login command, before
