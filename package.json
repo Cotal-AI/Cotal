@@ -1512,6 +1512,7 @@
     "smoke:windows-service-lock": "tsx bin/smoke/windows-service-lock.smoke.ts",
     "smoke:windows-deferred-manager": "tsx bin/smoke/windows-deferred-manager.smoke.ts",
     "smoke:win32-update-job": "tsx packages/workspace/smoke/win32-update-job.smoke.ts",
+    "smoke:win32-binding-copy": "tsx packages/workspace/smoke/win32-binding-copy.smoke.ts",
     "smoke:auto-update-state": "tsx bin/smoke/auto-update-state.smoke.ts",
     "smoke:auto-update-notice": "tsx bin/smoke/auto-update-notice.smoke.ts",
     "smoke:auto-update-log": "tsx bin/smoke/auto-update-log.smoke.ts",

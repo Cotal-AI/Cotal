@@ -898,7 +898,7 @@ jobs:
               const assertions = {
                 ...otherHomeAssertions,
                 ...deadUpdaterEvidence?.assertions,
-                'windows-rollback': cell.windowsRollback === true && ok('update refused for the foreign drive root') && ok('previous version restored and reconciled') && ok('selected CLI is the source version') && ok('every extension is at the source version') && ok('cotal status exits zero after rollback') && ok('no paused recovery record after rollback') && ok('drive root owned by another account'),
+                'windows-rollback': cell.windowsRollback === true && ok('update refused for the foreign drive root') && ok('previous version restored and reconciled') && ok('selected CLI is the source version') && ok('every extension is at the source version') && ok('cotal status exits zero after rollback') && ok('no paused recovery record after rollback') && ok('no temporary package folder left in the prefix') && ok('drive root owned by another account'),
                 'project-trust-migrated': projectTrustAssertions?.['project-trust-migrated'] === true && ok('existing project trust migrates and untrusted projects still refuse'),
                 'candidate-source-identity': pairedEvidence?.sourceIdentity === true,
                 'candidate-next-target': report.candidateNext?.targetVersion === (cell.followOnAction ? cell.targetVersion : finalTarget),
