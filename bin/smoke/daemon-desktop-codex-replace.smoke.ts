@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkSecretDir } from "@cotal-ai/core";
 import { windowsApplicationPath } from "../daemon/desktop-path.js";
+import { watchCodexProcesses } from "./codex-windows-process-census.js";
 
 assert.equal(process.platform, "win32");
 assert.equal(process.env.GITHUB_ACTIONS, "true");
@@ -24,6 +25,7 @@ Object.assign(env, {
 });
 const bin = join(env.LOCALAPPDATA!, "Programs", "OpenAI", "Codex", "bin");
 const extra = join(bin, "unrelated.txt");
+const powershell = join(env.SystemRoot ?? env.SYSTEMROOT!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 
 interface Frame {
   event: string;
@@ -39,20 +41,24 @@ const bridgeDiagnostics = `data:text/javascript,${encodeURIComponent(`
   setInterval(() => console.error('[Codex smoke preload] active resources', resources()), 15_000).unref();
 `)}`;
 
-async function request(label: string, replace?: true): Promise<Frame[]> {
+async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, label: string, replace?: true): Promise<Frame[]> {
   console.log(`[Codex smoke] ${label}: starting bridge`);
   // Service planning validates process.execArgv for the scheduled task. Keep the smoke preload out of it.
+  const startedAt = Date.now();
   const child = spawn(process.execPath, [cli, "daemon", "desktop", "--daemon-home", daemonHome], {
     env: { ...env, NODE_OPTIONS: `--import=${bridgeDiagnostics}` }, windowsHide: true, timeout: 180_000,
   });
   const exited = once(child, "exit");
+  assert.ok(child.pid, "The Codex installer bridge did not start");
+  const checked = census.inspect(label, child.pid, startedAt, exited, replace === true);
   const drained = once(child.stderr, "end");
   child.stdin.end(JSON.stringify({ op: "agent-app-install", name: "codex", ...(replace ? { replace } : {}) }) + "\n");
   child.stderr.pipe(process.stderr, { end: false });
   let output = "";
-  for await (const chunk of child.stdout.setEncoding("utf8")) { output += chunk; process.stdout.write(chunk); }
-  const [code, signal] = await exited;
-  await drained;
+  const collect = async () => {
+    for await (const chunk of child.stdout.setEncoding("utf8")) { output += chunk; process.stdout.write(chunk); }
+  };
+  const [[code, signal]] = await Promise.all([exited, drained, collect(), checked]);
   console.log(`[Codex smoke] ${label}: bridge exited (${signal ?? code})`);
   assert.equal(code, 0, `The Codex installer bridge did not exit successfully (${signal ?? code}):\n${output}`);
   const frames = output.trim().split("\n").map(line => JSON.parse(line) as Frame);
@@ -67,7 +73,6 @@ async function request(label: string, replace?: true): Promise<Frame[]> {
 async function seedNpmConflict() {
   const prefix = join(root, "npm");
   const version = "0.173.0";
-  const powershell = join(env.SystemRoot ?? env.SYSTEMROOT!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const run = (script: string, vars: NodeJS.ProcessEnv, inherit = false) => execFileSync(powershell,
     ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(`$ErrorActionPreference = 'Stop'; ${script}`, "utf16le").toString("base64")],
     { windowsHide: true, timeout: 120_000, encoding: "utf8", env: vars, ...(inherit ? { stdio: "inherit" } : {}) });
@@ -93,6 +98,7 @@ async function seedNpmConflict() {
   };
 }
 
+let census: Awaited<ReturnType<typeof watchCodexProcesses>> | undefined;
 try {
   mkSecretDir(root);
   mkSecretDir(daemonHome);
@@ -100,14 +106,15 @@ try {
   // The installer identifies the older layout by its filenames; it does not run these files.
   writeFileSync(join(bin, "codex.exe"), "old Codex fixture");
   writeFileSync(join(bin, "rg.exe"), "old ripgrep fixture");
-  const blocked = (await request("1: blocked")).at(-1)!;
+  census = await watchCodexProcesses(powershell);
+  const blocked = (await request(census, "1: blocked")).at(-1)!;
   assert.equal(blocked.ok, false);
   assert.equal(blocked.error?.native?.code, "CODEX_REPLACE_REQUIRED", JSON.stringify(blocked));
   assert.equal(blocked.error?.native?.detail?.folder, bin);
   assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "old Codex fixture");
 
   writeFileSync(extra, "keep this file");
-  const refused = (await request("2: unrelated file", true)).at(-1)!;
+  const refused = (await request(census, "2: unrelated file", true)).at(-1)!;
   assert.equal(refused.ok, false);
   assert.equal(refused.error?.native?.code, "CODEX_REPLACE_FAILED", JSON.stringify(refused));
   assert.equal(refused.error?.native?.detail?.recovery, "folder");
@@ -116,7 +123,7 @@ try {
   rmSync(extra);
 
   const verifyNpmCopy = await seedNpmConflict();
-  const frames = await request("3: replacement", true);
+  const frames = await request(census, "3: replacement", true);
   const done = frames.at(-1)!;
   assert.equal(done.ok, true, JSON.stringify(done));
   assert.ok(frames.some(frame => frame.line === "Replacing the older Codex installation…"));
@@ -128,5 +135,6 @@ try {
   verifyNpmCopy();
   console.log("[Codex smoke] 3: replacement verified");
 } finally {
+  await census?.close();
   rmSync(root, { force: true, recursive: true });
 }
