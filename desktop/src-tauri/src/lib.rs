@@ -132,7 +132,11 @@ pub enum DesktopRequest {
         refresh: Option<bool>,
     },
     #[serde(rename = "agent-app-install")]
-    AgentAppInstall { name: String },
+    AgentAppInstall {
+        name: String,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        replace: Option<bool>,
+    },
     #[serde(rename = "agent-app-sign-in")]
     AgentAppSignIn { name: String },
     #[serde(rename = "repair-plan")]
@@ -205,9 +209,8 @@ impl DesktopRequest {
         if let Self::Setup { space, .. } = self {
             Self::ConnectCheck { space: space.clone() }.validate()?;
         }
-        // The webview names an installed connector's application and nothing else; the service
-        // reads every command from that connector's declaration.
-        if let Self::AgentAppInstall { name } | Self::AgentAppSignIn { name } = self {
+        // The bridge owns installer selection; the webview can only name an app and consent to replacing Codex.
+        if let Self::AgentAppInstall { name, .. } | Self::AgentAppSignIn { name } = self {
             let bytes = name.as_bytes();
             if bytes.is_empty()
                 || bytes.len() > 64
@@ -215,6 +218,11 @@ impl DesktopRequest {
                 || !bytes.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
             {
                 return Err("Invalid application name.".into());
+            }
+        }
+        if let Self::AgentAppInstall { name, replace: Some(replace) } = self {
+            if name != "codex" || !replace {
+                return Err("Invalid Codex replacement consent.".into());
             }
         }
         if let Self::RepairApply { digest, consent } = self {
@@ -267,6 +275,7 @@ pub fn browser_url(value: &str) -> Result<Url, String> {
 
 /// The stock daemon receives OS integration variables, never a terminal's agent/provider secrets.
 pub fn daemon_env_key(key: &str) -> bool {
+    if cfg!(windows) && (key.eq_ignore_ascii_case("COTAL_CODEX_BIN") || key.eq_ignore_ascii_case("CODEX_HOME")) { return true; }
     matches!(
         key.to_ascii_uppercase().as_str(),
         "PATH"
@@ -369,7 +378,9 @@ mod tests {
             r#"{"op":"setup","space":"team","idp":"https://example.com","command":"sh"}"#,
             r#"{"op":"agent-app-install","name":"claude","script":"https://example.com/x.sh"}"#,
             r#"{"op":"agent-app-install"}"#,
+            r#"{"op":"agent-app-install","name":"codex","replace":null}"#,
             r#"{"op":"agent-app-sign-in","name":"claude","args":["auth","login"]}"#,
+            r#"{"op":"agent-app-sign-in","name":"codex","replace":true}"#,
             r#"{"op":"agent-apps","path":"/foreign"}"#,
         ] {
             assert!(serde_json::from_str::<DesktopRequest>(input).is_err());
@@ -389,8 +400,15 @@ mod tests {
         assert!(DesktopRequest::RepairApply { digest: "A".repeat(64), consent: vec![] }.validate().is_err());
         assert!(DesktopRequest::RepairApply { digest: "a".repeat(63), consent: vec![] }.validate().is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-apps","refresh":true}"#).unwrap().validate().is_ok());
+        let replace = serde_json::json!({"op": "agent-app-install", "name": "codex", "replace": true});
+        let request: DesktopRequest = serde_json::from_value(replace.clone()).unwrap();
+        assert!(request.validate().is_ok());
+        assert_eq!(serde_json::to_value(request).unwrap(), replace);
+        for (name, replace) in [("codex", false), ("claude", true)] {
+            assert!(DesktopRequest::AgentAppInstall { name: name.into(), replace: Some(replace) }.validate().is_err());
+        }
         for (name, valid) in [("claude", true), ("connector-2", true), ("", false), ("-x", false), ("Claude", false), ("a b", false), ("../x", false), (&"a".repeat(65)[..], false)] {
-            assert_eq!(DesktopRequest::AgentAppInstall { name: name.into() }.validate().is_ok(), valid, "{name}");
+            assert_eq!(DesktopRequest::AgentAppInstall { name: name.into(), replace: None }.validate().is_ok(), valid, "{name}");
             assert_eq!(DesktopRequest::AgentAppSignIn { name: name.into() }.validate().is_ok(), valid, "{name}");
         }
         for (space, idp, valid) in [
@@ -518,5 +536,7 @@ mod tests {
         ] {
             assert!(daemon_env_key(key));
         }
+        assert_eq!(daemon_env_key("CODEX_HOME"), cfg!(windows));
+        assert_eq!(daemon_env_key("Codex_Home"), cfg!(windows));
     }
 }

@@ -29,6 +29,17 @@ on:
       - 'bin/cotal.ts'
       - 'bin/daemon/**'
       - 'bin/smoke/daemon-install-*.smoke.*'
+      - 'bin/smoke/daemon-desktop-codex-replace.smoke.ts'
+      - 'bin/smoke/daemon-desktop-agent-apps.smoke.ts'
+      - 'bin/smoke/codex-windows-process-census.ts'
+      - 'extensions/connector-codex/**'
+      - 'implementations/manager/src/harness-resolution.ts'
+      - 'implementations/manager/src/connector-inventory.ts'
+      - 'implementations/cli/src/commands/setup.ts'
+      - 'implementations/cli/src/commands/setup-current-connectors.ts'
+      - 'implementations/cli/src/commands/update.ts'
+      - 'implementations/cli/src/commands/spawn.ts'
+      - 'packages/core/src/advisory-lock.ts'
       - 'bin/smoke/daemon-manager-exit.smoke.ts'
       - 'bin/smoke/daemon-manager-progress.smoke.ts'
       - 'bin/smoke/daemon-worker-start-progress.smoke.ts'
@@ -40,6 +51,10 @@ on:
       - 'packages/seat/**'
       - 'packages/workspace/src/execution-identity.ts'
       - 'packages/workspace/native/**'
+      - 'packages/workspace/src/codex-selection.ts'
+      - 'packages/workspace/src/bin-path.ts'
+      - 'packages/workspace/src/local-record-source.ts'
+      - 'packages/workspace/smoke/codex-selection.smoke.ts'
       - '.github/workflows/desktop.yml'
 permissions:
   contents: read
@@ -156,6 +171,13 @@ jobs:
           node packages/seat/scripts/build-native.mjs --host
           if errorlevel 1 exit /b 1
       - run: pnpm smoke:daemon-transport
+      - name: Replace an older Codex installation through the desktop bridge
+        if: runner.os == 'Windows'
+        timeout-minutes: 12
+        run: pnpm exec tsx bin/smoke/daemon-desktop-codex-replace.smoke.ts
+      - name: Verify the saved Codex selection on Windows
+        if: runner.os == 'Windows'
+        run: pnpm exec tsx packages/workspace/smoke/codex-selection.smoke.ts
       - run: pnpm --dir desktop test
       - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
       - run: pnpm smoke:daemon-install-native

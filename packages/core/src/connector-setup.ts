@@ -73,6 +73,8 @@ export interface ConnectorAssist {
 
 /** Generic Cotal inputs a provider's status check compares against. */
 export interface ConnectorStatusInput {
+  /** Executables the host already resolved for this connector, keyed by harness; report on supplied executables instead of looking them up on PATH. */
+  readonly resolvedBinaries?: Readonly<Record<string, string>>;
   /** The running CLI's release, the version connector-installed assets are expected at. */
   readonly version: string;
   /** The command that repairs connector skills on this machine. */
