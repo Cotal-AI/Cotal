@@ -418,14 +418,14 @@ async function codexConsoleCells() {
     assert.equal(options.timeout, 10_000);
     done(null);
   });
-  check(!stopped.stopUnconfirmed && stopped.code === 1, "taskkill includes descendants and waits for console exit");
+  check(!stopped.stopFailure && stopped.code === 1, "taskkill includes descendants and waits for console exit");
   const started = Date.now();
   let closed = false;
   const unconfirmed = await Promise.race([
     stopCodexConsole("taskkill.exe", 123, new Promise(() => {}), () => { closed = true; }, (_file, _args, _options, done) => done(null)),
     delay(12_000, undefined, { ref: false }),
   ]);
-  check(unconfirmed?.stopUnconfirmed && closed && Date.now() - started >= 9_900, "a missing exit triggers the 10 second deadline and reports an unconfirmed stop");
+  check(unconfirmed?.stopFailure?.includes("couldn’t confirm that OpenAI’s installer stopped") && closed && Date.now() - started >= 9_900, "a missing exit triggers the 10 second deadline and reports an unconfirmed stop");
 }
 
 async function standardCells() {

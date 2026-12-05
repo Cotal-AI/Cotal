@@ -45,12 +45,14 @@ async function request(label: string, replace?: true): Promise<Frame[]> {
     env: { ...env, NODE_DEBUG: "cotal-codex-console" }, windowsHide: true, timeout: 180_000,
   });
   const exited = once(child, "exit");
+  const drained = once(child.stderr, "end");
   child.stdin.end(JSON.stringify({ op: "agent-app-install", name: "codex", ...(replace ? { replace } : {}) }) + "\n");
   let diagnostics = "";
   child.stderr.setEncoding("utf8").on("data", chunk => { diagnostics += chunk; process.stderr.write(chunk); });
   let output = "";
   for await (const chunk of child.stdout.setEncoding("utf8")) { output += chunk; process.stdout.write(chunk); }
   const [code, signal] = await exited;
+  await drained;
   console.log(`[Codex smoke] ${label}: bridge exited (${signal ?? code})`);
   assert.equal(code, 0, `The Codex installer bridge did not exit successfully (${signal ?? code}):\n${output}`);
   if (label.startsWith("3:")) assert.match(diagnostics, /declined npm removal after verifying the replacement/);
@@ -88,12 +90,13 @@ try {
   const shim = join(npm, "codex.cmd");
   writeFileSync(shim, "@echo This is the npm-managed fixture\r\n");
   const powershell = join(env.SystemRoot ?? env.SYSTEMROOT!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const pathCommand = "$p = [Environment]::GetEnvironmentVariable('Path', 'User'); [Environment]::SetEnvironmentVariable('Path', ($env:CODEX_SMOKE_NPM + ';' + $p), 'User')";
+  const pathCommand = "$ErrorActionPreference = 'Stop'; $p = [Environment]::GetEnvironmentVariable('Path', 'User'); [Environment]::SetEnvironmentVariable('Path', ($env:CODEX_SMOKE_NPM + ';' + $p), 'User')";
   execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", pathCommand], { env: { ...env, CODEX_SMOKE_NPM: npm }, windowsHide: true });
   const frames = await request("3: replacement", true);
   const done = frames.at(-1)!;
   assert.equal(done.ok, true, JSON.stringify(done));
   assert.ok(frames.some(frame => frame.line === "Replacing the older Codex installation…"));
+  assert.ok(frames.some(frame => frame.line === "Checking that Windows can find Codex…"));
   assert.equal(done.result?.app?.name, "codex");
   assert.match(done.result?.app?.version ?? "", /^\d+\.\d+\.\d+/);
   assert.match(readFileSync(shim, "utf8"), /npm-managed fixture/);

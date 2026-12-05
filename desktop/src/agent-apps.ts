@@ -68,9 +68,13 @@ export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (
   }
   let line = copy.querySelector<HTMLElement>(".app-line");
   if (view.line || view.tone === "busy") {
-    if (!line) { line = document.createElement("p"); line.className = "app-line"; copy.append(line); const bar = document.createElement("div"); bar.className = "app-bar"; bar.setAttribute("aria-hidden", "true"); copy.append(bar); }
+    if (!line) { line = document.createElement("p"); line.className = "app-line"; copy.append(line); }
     line.textContent = view.line ?? ""; line.title = view.line ?? "";
-  } else { line?.remove(); copy.querySelector(".app-bar")?.remove(); }
+  } else line?.remove();
+  const bar = copy.querySelector(".app-bar");
+  if (view.tone === "busy" && !bar) {
+    const progress = document.createElement("div"); progress.className = "app-bar"; progress.setAttribute("aria-hidden", "true"); copy.append(progress);
+  } else if (view.tone !== "busy") bar?.remove();
   let details = copy.querySelector<HTMLDetailsElement>("details");
   if (view.detail) {
     if (!details) { details = document.createElement("details"); const summary = document.createElement("summary"); summary.textContent = "Details"; details.append(summary, document.createElement("pre")); copy.append(details); }
@@ -301,6 +305,7 @@ export class AgentApps {
     message.classList.toggle("warning", !this.error && this.servicePending && !this.waitingForAgents && !!text);
     refresh.disabled = this.busy || this.checkingAgain;
     refresh.textContent = this.checkingAgain ? "Checking…" : "Check again";
+    list.setAttribute("aria-busy", String(this.checkingAgain));
     refresh.hidden = !this.showCheckAgain;
     if (!this.apps) { if (!list.children.length) list.replaceChildren(); return; }
     const keys = new Set(this.apps.map(app => app.name));

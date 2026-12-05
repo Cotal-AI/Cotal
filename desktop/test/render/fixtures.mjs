@@ -537,8 +537,10 @@ const appsScenarios = [
         return;
       }
       assert.equal(await row.locator(".app-line").textContent(), "C:\\Users\\Test\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin");
+      assert.equal(await row.locator(".app-bar").count(), 0);
       await update.click();
       await row.getByText("Starting OpenAI’s installer…", { exact: true }).waitFor();
+      assert.equal(await row.locator(".app-bar").count(), 1);
       assert.equal(await row.getByRole("button").count(), 0);
       await page.evaluate(() => window.__codexProgress());
       await row.getByText("Replacing the older Codex installation…", { exact: true }).waitFor();

@@ -49,7 +49,8 @@ export function codexReplacementConsole(dir: string, write: Emit, progress: Emit
     quiet() { return inspect(tail(), false, true); },
     push(chunk: string) {
       const lines = (pending + chunk).split("\n");
-      pending = (lines.pop() ?? "").slice(-4096);
+      pending = lines.pop() ?? "";
+      if (pending.length > 4096) return { question: "The installer left an oversized line waiting for input.", installed: false };
       for (const raw of lines) {
         const stop = inspect(stripVTControlCharacters(raw).trim(), true);
         answered = false;
@@ -67,17 +68,17 @@ export function codexReplacementFailure(reason: string, detail = "", recovery?: 
 /** A stop is confirmed only when taskkill succeeds and the console exits before the deadline. */
 export function stopCodexConsole(taskkill: string, pid: number, exited: Promise<number>, close: () => void,
   kill: (file: string, args: string[], options: { windowsHide: true; timeout: number }, callback: (error: Error | null) => void) => void = execFile) {
-  return new Promise<{ code: number; stopUnconfirmed: boolean }>(resolve => {
+  return new Promise<{ code: number; stopFailure?: string }>(resolve => {
     const timer = setTimeout(() => {
       try { close(); } catch { /* The console may have already exited. */ }
-      resolve({ code: -1, stopUnconfirmed: true });
+      resolve({ code: -1, stopFailure: "Cotal couldn’t confirm that OpenAI’s installer stopped; wait for it to close before trying again." });
     }, stopTimeoutMs);
     if (!Number.isSafeInteger(pid) || pid <= 0) return;
     kill(taskkill, ["/T", "/F", "/PID", String(pid)], { windowsHide: true, timeout: stopTimeoutMs }, error => {
       if (error) return;
       void exited.then(code => {
         clearTimeout(timer);
-        resolve({ code, stopUnconfirmed: false });
+        resolve({ code });
       });
     });
   });
@@ -97,7 +98,7 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
     throw codexReplacementFailure("Cotal couldn’t start OpenAI’s Codex installer.", clean(String(error)));
   });
   const detail = result.tail.join("\n");
-  if (result.stopUnconfirmed) throw codexReplacementFailure("Cotal couldn’t confirm that OpenAI’s installer stopped; wait for it to close before trying again.", detail);
+  if (result.stopFailure) throw codexReplacementFailure(result.stopFailure, detail);
   if (result.unexpectedPrompt) throw codexReplacementFailure("Cotal stopped because OpenAI’s installer asked a question it could not approve.", `${result.unexpectedPrompt}\n${detail}`);
   if (detail.includes("Could not download OpenAI’s Codex installer")) throw codexReplacementFailure("Check your internet connection because Cotal couldn’t download OpenAI’s Codex installer.", detail);
   if (result.timedOut) throw codexReplacementFailure("OpenAI’s installer took too long and was stopped.", detail);
@@ -121,7 +122,10 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
   const { _agent: agent } = proc as typeof proc & {
     _agent: { inSocket: { destroy(): void }; _conoutSocketWorker: { dispose(): void } };
   };
+  let closed = false;
   const closeConsole = () => {
+    if (closed) return;
+    closed = true;
     try { proc.kill(); }
     finally {
       agent.inSocket.destroy();
@@ -133,25 +137,25 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     try { return lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true && lstatSync(win32.join(dir, "codex.exe"), { throwIfNoEntry: false })?.isFile() === true; }
     catch { return false; }
   });
-  return new Promise<{ code: number; timedOut: boolean; confirmed: boolean; installed: boolean; tail: string[]; unexpectedPrompt?: string; stopUnconfirmed: boolean }>(resolve => {
+  return new Promise<{ code: number; timedOut: boolean; confirmed: boolean; installed: boolean; tail: string[]; unexpectedPrompt?: string; stopFailure?: string }>(resolve => {
     let output = "", timedOut = false, stopping = false, installed = false;
     let unexpectedPrompt: string | undefined;
     let promptTimer: ReturnType<typeof setTimeout> | undefined;
     let recordExit!: (code: number) => void;
     const exited = new Promise<number>(resolveExit => { recordExit = resolveExit; });
-    const finish = (code: number, stopUnconfirmed: boolean) => {
+    const finish = (code: number, stopFailure?: string) => {
       clearTimeout(timer);
       clearTimeout(promptTimer);
       clearInterval(watch);
-      trace("console settled: exit=%d, stop unconfirmed=%s", code, stopUnconfirmed);
-      resolve({ code, stopUnconfirmed, timedOut, confirmed: prompts.confirmed, installed, unexpectedPrompt, tail: stripVTControlCharacters(output).split(/[\r\n]+/).map(clean).filter(line => line && !/^==> (?:Current PowerShell session:|Future PowerShell windows:)/i.test(line)).slice(-40) });
+      trace("console settled: exit=%d, stop unconfirmed=%s", code, !!stopFailure);
+      resolve({ code, stopFailure, timedOut, confirmed: prompts.confirmed, installed, unexpectedPrompt, tail: stripVTControlCharacters(output).split(/[\r\n]+/).map(clean).filter(line => line && !/^==> (?:Current PowerShell session:|Future PowerShell windows:)/i.test(line)).slice(-40) });
     };
     const stop = () => {
       if (stopping) return;
       stopping = true;
       clearTimeout(timer);
       clearTimeout(promptTimer);
-      void stopCodexConsole(taskkill, proc.pid, exited, closeConsole).then(result => finish(result.code, result.stopUnconfirmed));
+      void stopCodexConsole(taskkill, proc.pid, exited, closeConsole).then(result => finish(result.code, result.stopFailure));
     };
     const handlePrompt = (prompt: ReturnType<typeof prompts.push>) => {
       if (prompt) {
@@ -176,7 +180,7 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
       trace("ConPTY output closed: pid=%d, exit=%d", proc.pid, exitCode);
       try { closeConsole(); } catch { /* The native console may already be gone. */ }
       recordExit(exitCode);
-      if (!stopping) finish(exitCode, false);
+      if (!stopping) finish(exitCode);
     });
   });
 }
