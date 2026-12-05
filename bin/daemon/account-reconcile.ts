@@ -377,6 +377,11 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
   };
   return { apply, localRemoval, localAddition, serial,
+    askAgain: (space: string) => serial(async () => {
+      const result = await services.register(space, true);
+      if (result.outcome === "approval-required" || result.outcome === "pending") { refusals.delete(space); retryAt.delete(space); }
+      return result;
+    }),
     accountHealth(owner: string, answering: boolean) { health.set(owner, answering ? 0 : (health.get(owner) ?? 0) + 1); },
     transfer: (space: string, account: AuthSpaceCatalogAccount, expectedHolder: string, signal: AbortSignal) => serial(async () => {
       transferSpaceCustody(space, account, expectedHolder, signal, saved, conflicts, recoverable, signedIn, desiredByOwner, refusals, retryAt, persist, observe);

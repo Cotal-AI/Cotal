@@ -87,7 +87,7 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
 }
 
 type IdentityRequest = Extract<WorkerRequest, { op: "login-start" | "login-cancel" | "logout" }>;
-type ServiceRequest = Extract<WorkerRequest, { op: "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status" }>;
+type ServiceRequest = Extract<WorkerRequest, { op: "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" }>;
 type RunManagerResult = (run: () => ManagerResult | Promise<ManagerResult>) => void;
 
 type WorkerRequestDependencies = {
@@ -170,8 +170,8 @@ function serviceRequests({ machineHome, services, diskFull, counters, notifyStat
         }));
       return;
     }
-    if (req.op === "register") {
-      replyTask(withIdpSessionDir(machineHome, () => services.register(req.space)).catch((error: unknown): RegisterResult => {
+    if (req.op === "register" || req.op === "register-again") {
+      replyTask(withIdpSessionDir(machineHome, () => (req.op === "register-again" ? reconciler.askAgain(req.space) : services.register(req.space))).catch((error: unknown): RegisterResult => {
           observeRequest(error, req.space);
           return { outcome: "refused", space: req.space, message: isDiskFull(error) ? diskFullRefusal(req.op).message : "the daemon could not complete the registration request; nothing is connected" };
         })
@@ -288,7 +288,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
         : (req.op === "agent-stop" ? managers.stopAgent(req.space, req.lifecycleUid) : account.intent(req.space, req.enabled)).then(() => status()));
       return;
     }
-    if (req.op === "connect-check" || req.op === "register" || req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-status") {
+    if (req.op === "connect-check" || req.op === "register" || req.op === "register-again" || req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-status") {
       handleService(req, write, replyTask, managerResult);
       return;
     }

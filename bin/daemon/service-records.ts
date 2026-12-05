@@ -14,7 +14,7 @@ export function removeServiceRecords(home: string, space: string): string[] {
   checkDir(dir);
   const removed: string[] = [];
   // Forget resume first. A partial removal must not automatically reconnect after a restart.
-  for (const name of ["service-connect.json", "service-store", "register-request.json", "service-identity.json"]) {
+  for (const name of ["service-connect.json", "service-store", "register-request.json", ...readdirSync(dir).filter(name => /^register-request\.json\.again-[0-9a-f]{32}$/.test(name)), "service-identity.json"]) {
     const path = join(dir, name);
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) continue;

@@ -120,6 +120,8 @@ pub enum DesktopRequest {
     ConnectCheck { space: String },
     #[serde(rename = "register")]
     Register { space: String },
+    #[serde(rename = "register-again")]
+    RegisterAgain { space: String },
     #[serde(rename = "service-connect")]
     Connect { space: String },
     #[serde(rename = "service-disconnect")]
@@ -203,6 +205,7 @@ impl DesktopRequest {
             | Self::AgentTerminal { space, .. }
             | Self::ConnectCheck { space }
             | Self::Register { space }
+            | Self::RegisterAgain { space }
             | Self::Connect { space }
             | Self::Disconnect { space }
             | Self::ServiceStatus { space } => {
@@ -354,6 +357,16 @@ mod tests {
         }
         for input in [r#"{"op":"stop","force":true}"#, r#"{"op":"stop","confirm":false}"#, r#"{"op":"stop","confirm":true}"#, r#"{"op":"stop","agents":["alpha"]}"#, r#"{"op":"stop","confirm":true,"agents":[""]}"#] {
             assert!(serde_json::from_str::<DesktopRequest>(input).map_or(true, |request| request.validate().is_err()), "{input}");
+        }
+    }
+    #[test]
+    fn register_again_accepts_only_a_space_name() {
+        let input = r#"{"op":"register-again","space":"team"}"#;
+        let request = serde_json::from_str::<DesktopRequest>(input).unwrap();
+        assert!(request.validate().is_ok());
+        assert_eq!(serde_json::to_value(request).unwrap(), serde_json::from_str::<serde_json::Value>(input).unwrap());
+        for input in [r#"{"op":"register-again","space":"../team"}"#, r#"{"op":"register-again","space":"team","requestId":"foreign"}"#] {
+            assert!(serde_json::from_str::<DesktopRequest>(input).map_or(true, |request| request.validate().is_err()));
         }
     }
     #[test]

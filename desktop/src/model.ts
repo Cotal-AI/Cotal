@@ -26,7 +26,7 @@ export function machinesUrl(provider: string, spaceId: string, instanceId: strin
   return url.href;
 }
 
-export interface ComputerSpace { space: string; desired: boolean; observed: string; lastRefusal?: string; removalNeedsRepair?: true; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
+export interface ComputerSpace { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removalNeedsRepair?: true; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
 /** States a space passes through without anyone acting. A space that was just turned on reports `not-requested` while its Manager boots. */
 const PASSING_SPACE_STATE: Record<string, string> = {
   "not-requested": "Starting",
@@ -64,7 +64,36 @@ export function networkState(observed: string): "offline" | "unreachable" | unde
 export function spaceStateKnown(observed: string): boolean {
   return OWN_SPACE_STATE.includes(observed) || Boolean(networkState(observed)) || Object.hasOwn(PASSING_SPACE_STATE, observed) || Object.hasOwn(SETTLED_SPACE_STATE, observed);
 }
-export interface SpaceRowRefusal { text: string; action: "recover" | "sign-in" | "apps" | "check" | "remove" | "restart-service" | "repair"; label: string }
+export interface SpaceRowRefusal { text: string; action: "ask-again" | "recover" | "sign-in" | "apps" | "check" | "remove" | "restart-service" | "repair"; label: string }
+const APPROVAL_EXPIRED = "The request to approve this computer's background service expired.";
+const APPROVAL_DECLINED = "The space owner declined the request to approve this computer's background service.";
+const APPROVAL_REQUESTED = "Approval requested. Waiting for the space owner to approve this computer.";
+const AGENTS_KEEP_RUNNING = "Your agents in this space keep running.";
+const ASK_AGAIN = "Ask again";
+const ATTENTION = "This space needs attention.";
+const REPAIR_LABEL = "Repair";
+const APPROVAL_REQUEST_FAILED = "The approval request could not be sent.";
+const APPROVAL_FAILURES: Record<string, SpaceRowRefusal> = {
+  unconfirmed: { text: "The space did not confirm the request.", action: "ask-again", label: ASK_AGAIN },
+  "not-signed-in": { text: "Sign in again to use this space.", action: "sign-in", label: "Sign in" },
+  "not-registered": { text: "This space is not registered on this computer.", action: "repair", label: REPAIR_LABEL },
+  "local-state-error": { text: "The background service could not save its request.", action: "repair", label: REPAIR_LABEL },
+  "unsupported-by-space": { text: "This space does not support background service approval.", action: "remove", label: "Remove" },
+  conflict: { text: "This computer's registration in this space doesn't match this account.", action: "repair", label: REPAIR_LABEL },
+  "permission-denied": { text: "This account cannot request approval in this space.", action: "ask-again", label: ASK_AGAIN },
+  "rate-limited": { text: "Try again in a few minutes.", action: "ask-again", label: ASK_AGAIN },
+};
+export function approvalFailure(row: ComputerSpace, code: string): SpaceRowRefusal {
+  const key = code === "credential-expired" || code === "not-user-auth" ? "not-signed-in" : code === "account-mismatch" ? "conflict" : code;
+  const failure = Object.hasOwn(APPROVAL_FAILURES, key) ? APPROVAL_FAILURES[key]! : { text: "", action: "ask-again" as const, label: ASK_AGAIN };
+  return { ...failure, text: [row.observed === "connected" ? AGENTS_KEEP_RUNNING : "", APPROVAL_REQUEST_FAILED, failure.text].filter(Boolean).join(" ") };
+}
+export function closedApproval(row: ComputerSpace): boolean {
+  return row.lastRefusal === "proposal-expired" || row.lastRefusal === "proposal-refused";
+}
+export function spaceConnectionRefused(row: ComputerSpace | undefined): boolean {
+  return Boolean(row?.lastRefusal) && row !== undefined && !(row.observed === "connected" && closedApproval(row));
+}
 const KEEPS_TRYING = "Cotal keeps trying by itself.";
 const REMOVAL_REPAIR: SpaceRowRefusal = { text: "Removing this space from this computer didn't finish. Choose Repair to finish it.", action: "repair", label: "Repair" };
 /** What a space row says about the refusal the background service saved, and the one action for it.
@@ -82,10 +111,12 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   if (["unreachable", "account space is currently unavailable"].includes(saved)) return check(`Can't reach this space. ${KEEPS_TRYING}`);
   if (saved.startsWith("disconnect refused")) return check(`Couldn't remove this space from this computer. ${KEEPS_TRYING}`);
   if (saved.startsWith("local removal could not stop")) return check("Couldn't remove this space from this computer.");
-  return check("Can't connect this space.");
+  if (closedApproval(row)) return { text: `${row.observed === "connected" ? `${AGENTS_KEEP_RUNNING} ` : ""}${saved === "proposal-expired" ? APPROVAL_EXPIRED : APPROVAL_DECLINED}`, action: "ask-again", label: ASK_AGAIN };
+  return { text: ATTENTION, action: "repair", label: REPAIR_LABEL };
 }
 export function computerSpaceState(row: ComputerSpace, ready = false): string {
   if (row.lastRefusal || row.windowsActivationDeferred === true) return spaceRowRefusal(row).text;
+  if (row.observed === "connected" && row.machineService === "approval-pending") return `${AGENTS_KEEP_RUNNING} ${APPROVAL_REQUESTED}`;
   if (row.observed === "connected") return ready ? "Connected" : "Starting";
   if (row.observed === "approval-pending") return "Waiting for owner approval";
   if (row.observed === "removed on this computer") return "Removed on this computer";
@@ -116,7 +147,7 @@ export function surfaceInputs(frame: SurfaceFrame | undefined, rows: readonly Co
   return {
     rows: rows.map(row => ({ ...row })),
     // A row that remembers a refusal is not connected, even when its Manager answers.
-    anyConnected: anyConnected && rows.some(row => !row.lastRefusal && row.observed === "connected"),
+    anyConnected: anyConnected && rows.some(row => !spaceConnectionRefused(row) && row.observed === "connected"),
     // A Manager can be launch-ready with no account rows. Only that verified one is Connected.
     verified,
     // An account on this computer means it was set up. A daemon that merely answers does not.
@@ -141,11 +172,11 @@ export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnect
   if (input.service === "stopped") return { word: "Service stopped", dot: "problem", title: "The background service is stopped", description: "You stopped the background service. Start it to run agents on this computer again." };
   if (input.service === "not-set-up") return { word: "Not set up", dot: "waiting", title: "This computer is not set up", description: "Set it up to use it from your spaces." };
   if (input.updating) return { word: "Updating", dot: "waiting", title: "Cotal is updating", description: "It finishes by itself. Agents keep running." };
-  const refused = (row: ComputerSpace) => Boolean(row.lastRefusal) || Object.hasOwn(SETTLED_SPACE_STATE, row.observed);
-  if (desired.some(refused) || input.rows.some(row => row.desired && row.observed === "removed on this computer" && (row.lastRefusal || row.custodyRecovery))) return { word: "Can't connect", dot: "problem", title: "Can't connect to your spaces", description: "Cotal reconnects by itself when the space answers again." };
   if (input.repairNeeded) return { word: "Repair needed", dot: "problem", title: "This computer needs a repair", description: "Repair it to use it from your spaces again." };
+  if (input.anyConnected && (desired.length === 0 || desired.some(row => row.observed === "connected" && !spaceConnectionRefused(row)))) return { word: "Connected", dot: "ok", title: "This computer is connected", description: "Your spaces can use the agent applications on this computer." };
+  const refused = (row: ComputerSpace) => spaceConnectionRefused(row) || Object.hasOwn(SETTLED_SPACE_STATE, row.observed);
+  if (desired.some(refused) || input.rows.some(row => row.desired && row.observed === "removed on this computer" && (row.lastRefusal || row.custodyRecovery))) return { word: "Can't connect", dot: "problem", title: "Can't connect to your spaces", description: "Cotal reconnects by itself when the space answers again." };
   if (desired.some(row => row.observed !== "connected" || !input.anyConnected || input.readySpaces?.has(row.space) === false)) return { word: "Starting", dot: "waiting", title: "This computer is starting", description: "It connects by itself once the spaces are ready." };
-  if (input.anyConnected) return { word: "Connected", dot: "ok", title: "This computer is connected", description: "Your spaces can use the agent applications on this computer." };
   if (input.signedOut && !input.verified) return { word: "Not set up", dot: "waiting", title: "You signed out", description: "Sign in to use this computer from your spaces again." };
   // No account and no verified Manager. A Manager that is starting stays Starting. Anything else was never set up.
   if (!input.verified && !input.accountKnown && !input.rows.length) return input.managerStarting

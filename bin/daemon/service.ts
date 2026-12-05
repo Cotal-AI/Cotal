@@ -147,7 +147,7 @@ interface Live {
 
 export interface ServiceConnections {
   /** Register without connecting, retaining the outcome for offline status. */
-  register(space: string): Promise<RegisterResult>;
+  register(space: string, again?: boolean): Promise<RegisterResult>;
   connect(space: string): Promise<ServiceConnectionResult>;
   disconnect(space: string): Promise<ServiceConnectionResult>;
   status(space: string): ServiceConnectionResult;
@@ -421,13 +421,16 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
   }
 
   return {
-    register: (space) => serial(space, async () => {
+    register: (space, again = false) => serial(space, async () => {
       if (closed || disconnecting.has(space)) return { outcome: "refused", space,
         message: "the daemon is stopping or disconnecting this space; no registration request was sent" };
       const abort = new AbortController();
       registering.set(space, abort);
       try {
-        const r = await registerDaemon(space, home, abort.signal, observe);
+        const prior = live.get(space);
+        const fresh = again && prior?.state === "refused" && closedProposalReason(prior.reason);
+        const r = await registerDaemon(space, home, abort.signal, observe, fresh);
+        if (fresh && r.outcome !== "approval-required") return r;
         const current = live.get(space);
         // Registration alone cannot replace a live transport's state or revive ended authority.
         if (!abort.signal.aborted && !closed && !current?.endpoint && current?.state !== "ended") {
