@@ -36,6 +36,8 @@ cotal attach [<name>] [--on <instance>] [--no-reconnect] [--space <s>]
 | `--no-reconnect` (`attach`) | off | End the attach when its session ends, instead of re-establishing it. For scripts that want one run and one exit code |
 
 
+When only some managers answer `ps`, the report keeps the rows it received. Its command for reading one manager also works when `cotal` is not on PATH. Replace `<instance>` with the full ID of the manager you want to read.
+
 When a single manager returns an empty list, Next checks the local default harness before offering
 `cotal spawn`. If a required executable is missing, Next names it and links to its installation guide.
 
