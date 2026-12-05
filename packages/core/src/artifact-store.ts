@@ -25,6 +25,9 @@ export interface ArtifactStoreRecord {
   blocks: number;
   name: string;
   mediaType: string;
+  /** On a direct store, the kept object's epoch: random, set when the object is kept, never reused.
+   *  A possession or reservation counts only at the epoch its record shows. Absent on other stores. */
+  epoch?: string;
 }
 
 /** Called immediately before one write or removal effect. Throws to stop it. */
@@ -59,8 +62,69 @@ export interface ArtifactStoreSpace {
   /** Every digest the store holds anything for, committed or not (a blocks-only cut included).
    *  Names only, no bytes. */
   digests(): Promise<string[]>;
-  /** Prove this store is reachable with the handles it was opened over, refusing by name. */
-  prove(): Promise<void>;
+  /** Prove this store is reachable with the handles it was opened over, refusing by name. A store that
+   *  writes while it proves runs `guard` immediately before each write; the daemon passes the bind's own
+   *  still-ours check, so a candidate that lost its lease stops writing. */
+  prove(guard?: ArtifactStoreGuard): Promise<void>;
+  /** Present on a store that takes bytes directly. The daemon then reaches the bytes only through this
+   *  facet, and the digest-keyed methods above refuse. */
+  readonly direct?: ArtifactStoreDirect;
+}
+
+/** A short-lived link and the exact headers signed into it. A bearer: never logged or stored. */
+export interface ArtifactStoreLink { url: string; headers: Record<string, string>; expiresAt: string }
+
+/** What a store holds at one key, by its own account. */
+export interface ArtifactStoredObject {
+  size: number;
+  /** The stored SHA-256 as `sha256:<hex>`, or undefined when the store recorded none. */
+  sha256?: string;
+  /** The stored checksum type, such as `FULL_OBJECT` or `COMPOSITE`, or undefined when none is reported. */
+  checksumType?: string;
+  /** The store's validator for this exact object. */
+  etag: string;
+  contentType?: string;
+  contentDisposition?: string;
+  cacheControl?: string;
+  contentEncoding?: string;
+  tagCount: number;
+}
+
+/** A key the store listed, with the store's own modification time. */
+export interface ArtifactStoreDated<T> { key: T; lastModifiedMs: number }
+
+/** A direct store's operations for one storage generation. Every key is built from validated tokens
+ *  under that generation. Every mutating call runs `guard` immediately before each send. */
+export interface ArtifactStoreDirectAt {
+  /** A PUT link for the stage key of `uploadId`, with the SHA-256, the length, create-only and the
+   *  content type signed in. */
+  uploadLink(uploadId: string, digest: string, size: number): Promise<ArtifactStoreLink>;
+  /** The stage object, or "absent" only when the store proved it absent. Anything ambiguous throws. */
+  staged(uploadId: string): Promise<ArtifactStoredObject | "absent">;
+  /** The durable copy of (digest, uploadId), or "absent" as for {@link staged}. */
+  durable(digest: string, uploadId: string): Promise<ArtifactStoredObject | "absent">;
+  /** Copy the stage to its durable key in the store, conditioned on `sourceEtag`, with safe metadata. */
+  copy(uploadId: string, digest: string, sourceEtag: string, guard: ArtifactStoreGuard): Promise<void>;
+  /** A GET link for one closed range of the durable copy of (digest, uploadId). Signs locally. */
+  rangeLink(digest: string, uploadId: string, offset: number, length: number): Promise<ArtifactStoreLink>;
+  removeStaged(uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
+  removeDurable(digest: string, uploadId: string, guard: ArtifactStoreGuard): Promise<void>;
+  /** Names only: stage upload ids and durable (digest, uploadId) pairs, with the store's times. */
+  inventory(): Promise<{ staged: ArtifactStoreDated<string>[]; durable: ArtifactStoreDated<{ digest: string; uploadId: string }>[] }>;
+}
+
+/** The direct facet of a store that takes bytes itself (SPEC 13.23 revision 3). */
+export interface ArtifactStoreDirect {
+  /** The longest a link stays usable for starting a request, in seconds: at most 300. */
+  readonly linkTtlSeconds: number;
+  /** Identifies the bound location (endpoint, region, bucket). Records carry it. */
+  readonly configId: string;
+  /** The operations under one storage generation, which the daemon allocates. */
+  at(generation: string): ArtifactStoreDirectAt;
+  /** Run this store's bind-time or daily proof against the bound bucket. Refuses by name. */
+  prove(level: "bind" | "daily", guard: ArtifactStoreGuard): Promise<void>;
+  /** Remove proof objects older than `beforeEpochMs`. Needs no generation. */
+  sweepProofs(beforeEpochMs: number, guard: ArtifactStoreGuard): Promise<number>;
 }
 
 /** The opaque handles a store opens over. The daemon passes what it holds; a store reads only the
@@ -70,6 +134,9 @@ export type ArtifactStoreHandles = Readonly<Record<string, unknown>>;
 /** A byte store for artifacts, registered under {@link ARTIFACT_STORE_KIND}. */
 export interface ArtifactStore extends Extension {
   readonly kind: typeof ARTIFACT_STORE_KIND;
+  /** Declares that this store takes bytes directly. Such a store is opened with only a `material`
+   *  handle, `(kind) => Promise<string | undefined>`, and never with a broker connection. */
+  readonly direct?: true;
   /** The storage block size this store writes in: a positive integer of at most
    *  {@link ARTIFACT_STORE_MAX_BLOCK_BYTES}. The daemon checks it once, when it resolves the store. */
   readonly blockBytes: number;
