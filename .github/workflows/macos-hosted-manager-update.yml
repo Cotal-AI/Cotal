@@ -16,6 +16,10 @@ on:
         description: slow-sign-in only. Published cotal-ai version under test (x.y.z), or tree for the checked-out build
         type: string
         default: ''
+      recoverAfterSetup:
+        description: slow-sign-in only. true makes the fixture answer fast again once setup has ended, and checks the Manager comes up by itself
+        type: string
+        default: 'false'
       signInDelaySeconds:
         description: slow-sign-in only. Seconds the fixture identity provider waits before each token answer
         type: string
@@ -23,7 +27,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: macos-hosted-update-${{ github.ref }}-${{ inputs.coordinate || 'retained' }}-${{ inputs.offline_operation || 'stop' }}-${{ inputs.version }}-${{ inputs.signInDelaySeconds }}
+  group: macos-hosted-update-${{ github.ref }}-${{ inputs.coordinate || 'retained' }}-${{ inputs.offline_operation || 'stop' }}-${{ inputs.version }}-${{ inputs.signInDelaySeconds }}-${{ inputs.recoverAfterSetup }}
   cancel-in-progress: true
 jobs:
   installed-service:
@@ -79,6 +83,7 @@ jobs:
           OFFLINE_OPERATION: ${{ inputs.offline_operation || 'stop' }}
           VERSION_UNDER_TEST: ${{ inputs.version }}
           SIGN_IN_DELAY_SECONDS: ${{ inputs.signInDelaySeconds || '0' }}
+          RECOVER_AFTER_SETUP: ${{ inputs.recoverAfterSetup || 'false' }}
         run: |
           if [[ "$OFFLINE_OPERATION" == none ]]; then OFFLINE_OPERATION=; fi
           node --import tsx bin/smoke/macos-hosted-manager-update.smoke.mjs "$RUNNER_TEMP/hosted-update-packages" "$RUNNER_TEMP/hosted-update-evidence" "$COORDINATE" "$OFFLINE_OPERATION"
