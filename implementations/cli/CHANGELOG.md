@@ -1,5 +1,16 @@
 # @cotal-ai/cli
 
+## 0.197.2
+
+### Patch Changes
+
+- 1ec212a: Recover Linux global npm downgrades by verifying connectors for the installed release in a separate set before switching the selection. Keep the newer connector copy while its processes hold it.
+- Updated dependencies [1ec212a]
+  - @cotal-ai/workspace@0.197.2
+  - @cotal-ai/core@0.197.2
+  - @cotal-ai/owner-session@0.197.2
+  - @cotal-ai/seat@0.197.2
+
 ## 0.197.1
 
 ### Patch Changes

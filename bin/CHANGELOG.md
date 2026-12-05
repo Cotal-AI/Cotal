@@ -1,5 +1,27 @@
 # cotal-ai
 
+## 0.197.2
+
+### Patch Changes
+
+- 345e673: Cotal Desktop offers Repair when an old registration blocks removing a space from this computer. Repair from that space's row checks and fixes only its removal.
+- d60b8d3: Linux automatic updates keep working after the Node that installed the service is removed. The updater runs on the Node the running service already holds.
+- 1ec212a: Recover Linux global npm downgrades by verifying connectors for the installed release in a separate set before switching the selection. Keep the newer connector copy while its processes hold it.
+- eb0c3eb: After an update replaces a hosted Manager, `cotal update` also names the replacement that is answering and its seat count. It no longer names only the Manager it replaced.
+- Updated dependencies [1f18c48]
+- Updated dependencies [1ec212a]
+  - @cotal-ai/connector-core@0.197.2
+  - @cotal-ai/cli@0.197.2
+  - @cotal-ai/workspace@0.197.2
+  - @cotal-ai/manager@0.197.2
+  - @cotal-ai/auth@0.197.2
+  - @cotal-ai/delivery@0.197.2
+  - @cotal-ai/runtime@0.197.2
+  - @cotal-ai/registry@0.197.2
+  - @cotal-ai/core@0.197.2
+  - @cotal-ai/owner-session@0.197.2
+  - @cotal-ai/seat@0.197.2
+
 ## 0.197.1
 
 ### Patch Changes
