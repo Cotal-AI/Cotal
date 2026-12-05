@@ -259,6 +259,7 @@ async function verifyInstallerJobCloses(census: Awaited<ReturnType<typeof watchC
   const workspace = new URL("../../packages/workspace/dist/index.js", import.meta.url).href;
   const daemon = pathToFileURL(join(dirname(cli), "daemon", "desktop.js")).href;
   const endpoint = pathToFileURL(join(dirname(cli), "daemon", "endpoint.js")).href;
+  const entry = join(root, "installer-job-bridge.mjs");
   const bridge = `
     import { Readable } from 'node:stream';
     import { runDesktopBridge } from ${JSON.stringify(daemon)};
@@ -266,13 +267,15 @@ async function verifyInstallerJobCloses(census: Awaited<ReturnType<typeof watchC
     import { readFileSync } from 'node:fs';
     const version = JSON.parse(readFileSync(${JSON.stringify(join(dirname(dirname(cli)), "package.json"))}, 'utf8')).version;
     const home = ${JSON.stringify(daemonHome)};
+    process.argv[1] = ${JSON.stringify(cli)};
     await runDesktopBridge({version, resolveTarget: () => ({paths: daemonPathsFor(home), home}),
       input: Readable.from(['{"op":"agent-app-install","name":"codex","replace":true}\\n'])});
   `;
+  writeFileSync(entry, bridge);
   const owner = `
     import { win32ProcessBinding, windowsCommandLine, windowsEnvironmentBlock } from ${JSON.stringify(workspace)};
     const job = win32ProcessBinding();
-    const args = ['--input-type=module', '-e', ${JSON.stringify(bridge)}];
+    const args = [${JSON.stringify(entry)}];
     const child = job.launch({ application: process.execPath, commandLine: windowsCommandLine(process.execPath, args),
       cwd: process.cwd(), environment: windowsEnvironmentBlock(process.env), log: ${JSON.stringify(log)} });
     if (!job.inJob(child.pid)) throw new Error('Bridge is outside the installer job');
