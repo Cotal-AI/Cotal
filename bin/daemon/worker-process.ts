@@ -29,7 +29,7 @@ function serviceProxy(home: string, call: ReturnType<typeof workerCalls>["call"]
   };
   const services = {
     status: space => state.get(space) ?? { space, state: "not-requested", message: "the machine service has not connected to this space" },
-    register: (space, repair) => withIdpSessionDir(home, () => change<RegisterResult>(repair ? "repair-registration" : "register", space)),
+    register: (space, repair, again) => withIdpSessionDir(home, () => change<RegisterResult>(repair ? "repair-registration" : again ? "register-again" : "register", space)),
     connect: space => change<ServiceConnectionResult>("connect", space),
     disconnect: space => change<ServiceConnectionResult>("disconnect", space),
     async resume() { throw new Error("Only the connection owner may resume its machine transports"); },

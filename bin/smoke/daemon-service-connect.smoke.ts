@@ -479,7 +479,8 @@ let accountHangs = 0;
 let accountGetGate: (() => Promise<void>) | undefined;
 let catalog: unknown;
 const accountTargets = new Map<string, string>();
-const closedProposal = process.argv.includes("--account-closed-proposal");
+const declinedProposal = process.argv.includes("--account-declined-proposal");
+const closedProposal = declinedProposal || process.argv.includes("--account-closed-proposal");
 const accountRegisters: { requestId: string; status: number; proposalId?: string; reason?: string }[] = [];
 let catalogSpace: string | undefined;
 let catalogTarget: string | undefined;
@@ -3746,6 +3747,13 @@ process.stdin.once('data', () => {
             if (closedProposal) {
               const { requestId, proposalId } = accountRegisters.at(-1)!;
               assert.ok(proposalId);
+              const closedReason = declinedProposal ? "proposal-refused" : "proposal-expired";
+              if (declinedProposal) {
+                const proposal = await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "proposal-read", input: { proposalId }, granter: operator } as never) as { record?: { revision: number } };
+                const decision = await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "decide", granter: { kind: "owner", owner: fixture.owner },
+                  input: { proposalId, expectedProposalRevision: proposal.record?.revision ?? 0, expectedNameRevision: 0, decision: "refuse", callerCeiling: [] } } as never);
+                assert.match(JSON.stringify(decision), /refused/);
+              } else {
               const bucket = epAuthBucket(ON), proposalKey = `svcprop.${proposalId}`;
               const writer = await openAuthorityClient({ server: servers, space: ON, dataAccount: { pub: ctx[0]!.auth.account.pub, signingSeed: ctx[0]!.auth.account.signingSeed! },
                 label: "daemon smoke proposal expiry", grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.KV_${bucket}`, `$JS.API.STREAM.MSG.GET.KV_${bucket}`, `$KV.${bucket}.${proposalKey}`, `$KV.${bucket}.svccap.space`], subscribe: [`_INBOX_${id}.>`] }), log: () => {} });
@@ -3757,9 +3765,10 @@ process.stdin.once('data', () => {
                 await kv.update(proposalKey, JSON.stringify({ ...JSON.parse(proposal.string()), expiresAtMs }), proposal.revision);
                 await kv.update("svccap.space", JSON.stringify({ ...cap, pending: cap.pending.map(row => row.proposalId === proposalId ? { ...row, expiresAtMs } : row) }), capacity.revision);
               } finally { await writer.close(); }
+              }
               await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.machineService === "refused"), "closed proposal becomes refused");
               const firstDenial = accountRegisters.length, poll = accountPolls, started = Date.now();
-              assert.deepEqual(accountRegisters.at(-1), { requestId, status: 409, proposalId: undefined, reason: "proposal-expired" });
+              assert.deepEqual(accountRegisters.at(-1), { requestId, status: 409, proposalId: undefined, reason: closedReason });
               while (Date.now() - started < 50_000 && (Date.now() - started < 35_000 || accountPolls < poll + 7)) await sleep(250);
               assert.ok(accountPolls >= poll + 7, "account polls continued past the registration backoff");
               const json = await cli("status");
@@ -3767,8 +3776,30 @@ process.stdin.once('data', () => {
               const row = json.doc.result?.account?.spaces?.find((r: any) => r.space === ON);
               console.log("  closed proposal observation", JSON.stringify({ firstDenial, accountPolls: accountPolls - poll, registers: accountRegisters, row, service: { state: service.doc.result?.state, reason: service.doc.result?.reason } }));
               assert.equal(accountRegisters.length, firstDenial, "later account polls must not replay the closed proposal");
-              check("account row preserves the authority reason without losing launch readiness", json.code === 0 && row?.observed === "connected" && row.machineService === "refused" && row.lastRefusal === "proposal-expired", row);
-              check("service status preserves the authority reason and keeps the same answering Manager", service.code === 0 && service.doc.result?.state === "refused" && service.doc.result.reason === "proposal-expired" && service.doc.result.manager?.state === "answering" && service.doc.result.manager.pid === pending.managers?.find((r: any) => r.space === ON)?.pid, service);
+              check("account row preserves the authority reason without losing launch readiness", json.code === 0 && row?.observed === "connected" && row.machineService === "refused" && row.lastRefusal === closedReason, row);
+              check("service status preserves the authority reason and keeps the same answering Manager", service.code === 0 && service.doc.result?.state === "refused" && service.doc.result.reason === closedReason && service.doc.result.manager?.state === "answering" && service.doc.result.manager.pid === pending.managers?.find((r: any) => r.space === ON)?.pid, service);
+              const reread = await observed();
+              assert.equal(reread.account?.spaces?.find((r: any) => r.space === ON)?.lastRefusal, closedReason);
+              assert.equal(accountRegisters.length, firstDenial, "Check again sends no fresh request");
+              const replay = await ask(paths.socket, { op: "register", space: ON });
+              assert.equal(resultOf(replay).reason, closedReason);
+              assert.equal(accountRegisters.at(-1)?.requestId, requestId);
+              console.log("  explicit register still replays the closed proposal", closedReason, requestId);
+              const asked = resultOf(await ask(paths.socket, { op: "register-again", space: ON }));
+              assert.equal(asked.outcome, "approval-required");
+              assert.notEqual(asked.requestId, requestId);
+              assert.notEqual(asked.proposalId, proposalId);
+              const repeated = resultOf(await ask(paths.socket, { op: "register-again", space: ON }));
+              assert.equal(repeated.requestId, asked.requestId);
+              assert.equal(repeated.proposalId, asked.proposalId);
+              const approved = await approve(host, ON, fixture.owner);
+              assert.equal(approved.pid, asked.proposalId);
+              await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined && !r.lastRefusal), "fresh approval connects without stopping the agent host");
+              assert.equal((await observed()).managers?.find((r: any) => r.space === ON)?.pid, pending.managers?.find((r: any) => r.space === ON)?.pid);
+              const removed = await ask(paths.socket, { op: "service-disconnect", space: ON }, 100_000);
+              assert.equal(removed.ok, true);
+              await waitAccount(s => !s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected"), "Remove disconnects the space");
+
               return;
             }
             if (!hostedShape) await approve(host, ON, fixture.owner);
