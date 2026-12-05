@@ -633,7 +633,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   };
   const status = (space: string): HostedManager => {
     const view = rawStatus(space);
-    const code = view.state === "refused" ? startupFailure(space) : undefined;
+    const code = view.state === "refused" || view.state === "restarting" ? startupFailure(space) : undefined;
     const target = code === "update-pending" ? live.get(space)?.deferredWindowsTarget : undefined;
     return { ...view, hostingIntent: existsSync(daemonManagerIntentFile(space, home)), ...(code ? { startupFailure: code } : {}), ...(target && hasDeferredWindowsManagerStart(target) ? { windowsActivationDeferred: true } : {}), ...(view.next ? { next: command(view.next) } : {}), ...(view.reason ? { reason: command(view.reason) } : {}), ...(view.lastRefusal ? { lastRefusal: command(view.lastRefusal) } : {}) };
   };

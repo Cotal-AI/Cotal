@@ -17,7 +17,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
+async function app(options: { serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; managerRestarting?: Record<string, unknown>; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -157,7 +157,7 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
         return ok({ idp: r.idp ?? COTAL_CLOUD_IDP, localLoginCleared: true, idpSessionRevoked: !(r as Record<string, unknown>).localOnly, disconnectedSpaces: ["team"] });
       }
       if (stopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", ...(stoppedByYou ? { detail: { installed: true, stopped: "by-you", ...(options.account?.mode !== "signed-out" ? { account: { idpUrl: String(options.account?.idpUrl ?? COTAL_CLOUD_IDP) } } : {}) } } : {}) } } satisfies Frame;
-      const statusPayload = () => ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: managerRows ?? (options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : [...managers.values()]) });
+      const statusPayload = () => ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: managerRows ?? (options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerRestarting ? [{ space: "team", state: "restarting", restarts: 2, hostingIntent: true, ...options.managerRestarting }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : [...managers.values()]) });
       if (r.op === "status-watch") {
         if (options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
         if (options.statusError) return { v: 1, event: "result", ok: false, error: { code: "NOT_ANSWERING", message: "The service did not answer." } };
@@ -860,6 +860,55 @@ test("a start that outlasts its bound becomes the failure card with Repair", asy
     await a.tick();
     assert.equal(a.node("recover").textContent, "Repair");
     assert.equal(a.node("connection-title").textContent, "The agent host for this space stopped");
+  } finally { a.dom.window.close(); }
+});
+
+const SIGN_IN_WAIT = "Can't reach the sign-in service. Cotal keeps trying by itself.";
+const UNREACHABLE_REASON = "idp request to the sign-in host/token timed out after 30000ms - the IdP is unreachable or not responding";
+
+test("a Manager restarting because the sign-in service does not answer shows one row, never the stopped screen", async () => {
+  const a = await app({ installed: true, managerRestarting: { reason: UNREACHABLE_REASON, startupFailure: "space-unavailable" } });
+  try {
+    await a.click("login"); await a.login();
+    await a.tick();
+    assert.equal(a.node("notice").textContent, SIGN_IN_WAIT);
+    assert.equal(a.node("notice").hidden, false);
+    assert.equal(a.node("notice").classList.contains("error"), false, "it is a wait, not an error");
+    assert.notEqual(a.node("connection-title").textContent, "The agent host for this space stopped");
+    assert.equal(a.node("recovery-panel").hidden, true, "no Repair button for a wait that ends by itself");
+    assert.doesNotMatch(a.node("refusal-detail").textContent ?? "", /timed out|idp request|The agent host for this space stopped/, "the raw reason stays off the screen");
+  } finally { a.dom.window.close(); }
+});
+
+test("the sign-in wait leaves by itself when the next status no longer reports it", async () => {
+  const a = await app({ installed: true, managerRestarting: { reason: UNREACHABLE_REASON, startupFailure: "space-unavailable" } });
+  try {
+    await a.click("login"); await a.login();
+    await a.tick();
+    assert.equal(a.node("notice").textContent, SIGN_IN_WAIT);
+    a.options.managerRestarting = undefined;
+    await a.push();
+    assert.notEqual(a.node("notice").textContent, SIGN_IN_WAIT, "the row clears without a click");
+  } finally { a.dom.window.close(); }
+});
+
+test("every other restarting Manager keeps the stopped screen", async () => {
+  for (const extra of [{ reason: "Manager exited (code 3)" }, { reason: UNREACHABLE_REASON, startupFailure: "start-failed" }, { reason: UNREACHABLE_REASON, startupFailure: "space-unavailable", connection: { state: "unreachable", reason: "127.0.0.1 is not answering" } }]) {
+    const a = await app({ installed: true, managerRestarting: extra });
+    try {
+      await a.click("login"); await a.login();
+      await a.tick();
+      assert.notEqual(a.node("notice").textContent, SIGN_IN_WAIT, JSON.stringify(extra));
+    } finally { a.dom.window.close(); }
+  }
+});
+
+test("a reason that only reads like the sign-in wait does not change the screen", async () => {
+  const a = await app({ installed: true, managerRestarting: { reason: "the sign-in provider could not be reached", startupFailure: "start-failed" } });
+  try {
+    await a.click("login"); await a.login();
+    await a.tick();
+    assert.notEqual(a.node("notice").textContent, SIGN_IN_WAIT, "the typed failure decides, not the words");
   } finally { a.dom.window.close(); }
 });
 
