@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
 import {
   assertLifecycleToken, BASELINE_LIFECYCLE_ENDPOINT, controlReplyFrom, dialerFor, drainAndClose,
-  invokeRepairingSplit, issuedUserCaller, jwtFromCreds, mkSecretDir, parseRemoteEndpointDeregisterResult,
+  EpEnvelopeError, invokeRepairingSplit, issuedUserCaller, jwtFromCreds, mkSecretDir, parseRemoteEndpointDeregisterResult,
   registry, resolveService, standaloneConnectOpts, unansweredRequest, writeSecretFileAtomic,
   type AuthProvider, type EpCaller,
 } from "@cotal-ai/core";
@@ -37,7 +37,7 @@ import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observa
 import { plainManagerReason } from "./manager-reason.js";
 import { hostedManagerChildren, HostedWorkflowsActive } from "./manager-children.js";
 import { appendManagerLog, managerExitReason, managerLogLines, managerStartupLine, managerStderrTail, observeChildExit, safeDiagnostic } from "./manager-unit-log.js";
-import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, repairConnectorGeneration, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { isManagerStartFailureCode, isManagerStatusScopeRefused, ManagerStartupError, managerStartupCode, managerStatusScopeRefusal, repairConnectorGeneration, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import {
   observeGenerationWork,
   holdGenerationWorkflows,
@@ -717,7 +717,9 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         l.exchangeFailedUntil = Date.now() + 5000;
         l.lastExchangeError = error;
       }
-      return { ok: false as const, error: epRailFailure(controlClient, error, { instanceId: selected }).error ?? (error instanceof Error ? error.message : String(error)) };
+      const brokerStatusDenied = error instanceof EpEnvelopeError && error.code === "permission-denied" && error.outcome === "not-executed"
+        && error.message.startsWith("the call for manager.status was REFUSED BY THE BROKER,");
+      return { ok: false as const, brokerStatusDenied, error: epRailFailure(controlClient, error, { instanceId: selected }).error ?? (error instanceof Error ? error.message : String(error)) };
     }
   };
   const refresh = async (space: string): Promise<HostedManager> => {
@@ -1014,6 +1016,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     child.stdout?.on("data", (chunk: string) => stdoutLine(chunk));
     child.stderr?.on("data", (chunk: string) => stderrLine(chunk));
     let last: unknown;
+    let statusScopeDenied = false;
     while (!ended && !closed && !l.stopping) {
       try {
         if (child instanceof ManagerUnit && !ready) for (const frame of await child.observations()) report(frame);
@@ -1036,6 +1039,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
             return { ...l.view };
           }
           last = reply.error;
+          if (!reply.ok && "brokerStatusDenied" in reply && reply.brokerStatusDenied) { statusScopeDenied = true; break; }
         }
       } catch (error) {
         last = error;
@@ -1051,10 +1055,15 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     }
     startup.seal(); l.startup = undefined;
     if (closed && child instanceof ManagerUnit) return l.view;
-    const expired = !ended && !closed && !l.stopping && startup.silent();
+    const expired = !statusScopeDenied && !ended && !closed && !l.stopping && startup.silent();
     const deadlineReason = await stopChild(l, expired ? { reason: `The background service stopped the Manager after no startup progress for ${managerStartupSilenceMs / 1000} seconds`, lastLine: startup.lastLine ?? startup.lastEvidence ?? "no startup evidence received", log: logged } : undefined);
     if (deadlineReason && !authorityTerminal) nativeReason = deadlineReason;
     if (closed || l.stopping) return l.view;
+    // The pinned status read is in SPAWN_VIEW_READS in packages/core/src/provision-permission-builders.ts.
+    if (statusScopeDenied) {
+      logged(`${managerStatusScopeRefusal}\n`);
+      return refuse(l, managerStatusScopeRefusal, `ask the space owner to grant your CLI actor the spawn scope, then run \`cotal daemon setup --space ${space}\``, "permission-denied");
+    }
     const reason = plainManagerReason(safeDiagnostic(nativeReason ?? (last instanceof Error ? last.message : typeof last === "string" ? last : "the Manager exited before answering status")), "the Manager exited before answering status").slice(0, 1500);
     l.startupFailure = nativeCode ?? managerStartupCode(last);
     if (authorityTerminal) return refuse(l, reason, authorityStatus === 403
@@ -1432,6 +1441,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       };
       const intended = spaces();
       await Promise.all(intended.map(async (space) => {
+        if (isManagerStatusScopeRefused(status(space))) return;
         if (blockedUnits.has(space)) { if (!live.get(space)?.child) recordRefusal(space, blockedUnits.get(space)); return; }
         if (live.get(space)?.child instanceof ManagerUnit) return;
         const invalid = recordError(space);

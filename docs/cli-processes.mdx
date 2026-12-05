@@ -1346,6 +1346,9 @@ publish with at most 32 independent acknowledgements in flight, keeping their cr
 verify-on-read checks. The daemon waits for the child's initialization notice before exchanging a
 pinned caller credential and probing its endpoint. The notice alone never marks it answering.
 A permanent refusal, such as a missing sign-in or scope, stops automatic retries.
+If the broker refuses the Manager status request after the Manager starts, the daemon stops that
+attempt and keeps the refusal. Ask the space owner to grant the CLI actor the `spawn` scope, then
+rerun `cotal daemon setup --space <space>`.
 A damaged hosting or refusal record appears as a refusal for that space with the file path. Other
 spaces still answer status. Run `cotal daemon setup --space <space>` to repair the record after a
 successful Manager readiness probe.

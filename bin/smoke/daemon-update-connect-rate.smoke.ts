@@ -245,6 +245,8 @@ const broker = await createBrokerAuth("ducr-broker");
 const stamp = Date.now();
 const spaces = [`ducr-on-${stamp}`, `ducr-off-${stamp}`] as const;
 const [ON, OFF] = spaces;
+const superviseOnly = process.argv.includes("--status-scope-refusal");
+let restrictedCliUid: string | undefined;
 const accounts = await Promise.all(spaces.map((s) => createSpaceAccountAuth(broker, s)));
 const handles: AuthServiceHandle[] = [];
 const deliveries: Awaited<ReturnType<typeof startDeliveryService>>[] = [];
@@ -285,7 +287,9 @@ try {
   for (const c of ctx) {
     await setupSpaceStreams({ servers, space: c.space, creds: await mintCreds(c.auth, newIdentity(), "provisioner") });
     const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(c.store, c.space))!, idpOrigin, "machine-owner");
-    grantActor(c.stateDir, { owner, actor: "cli", scope: ["supervise", "spawn", "run", "role:default"], allowSubscribe: [">"], allowPublish: [">"] });
+    const restricted = superviseOnly && c.space === ON;
+    const grant = grantActor(c.stateDir, { owner, actor: "cli", scope: restricted ? ["supervise"] : ["supervise", "spawn", "run", "role:default"], allowSubscribe: restricted ? [] : [">"], allowPublish: restricted ? [] : [">"] });
+    if (restricted) restrictedCliUid = grant.lifecycleUid;
   }
 
   for (const c of ctx) {
@@ -456,6 +460,34 @@ try {
   );
 
   daemonChild = await startDaemonProcess();
+
+  if (superviseOnly) {
+    const start = () => managerViaDaemon({ paths }, { op: "manager-start", space: ON }) as Promise<HostedManager>;
+    const started = Date.now();
+    const result = await start();
+    console.log("supervise-only Manager startup", { elapsedMs: Date.now() - started, result });
+    assert.equal(result.state, "refused");
+    assert.equal(result.startupFailure, "permission-denied");
+    assert.equal(result.restarts, 0);
+    assert.equal(result.pid, undefined);
+    assert.match(result.lastRefusal ?? "", /broker.*(?:Manager status|manager\.status)/i);
+    assert.match(result.next ?? "", /space owner.*\bspawn\b/);
+    assert.ok(Date.now() - started < 60_000, "a broker status denial must not wait out the startup deadline");
+    await killAndAwaitExit(daemonChild, "SIGTERM");
+    daemonChild = await startDaemonProcess();
+    await sleep(1500);
+    const saved = await managerViaDaemon({ paths }, { op: "manager-status", space: ON }) as HostedManager;
+    assert.equal(saved.state, "refused");
+    assert.equal(saved.lastRefusal, result.lastRefusal);
+    assert.equal(saved.pid, undefined);
+    assert.equal(saved.restarts, 0);
+    const c = ctx[0]!;
+    const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(c.store, ON))!, idpOrigin, "machine-owner");
+    assert.ok(restrictedCliUid);
+    grantActor(c.stateDir, { owner, actor: "cli", lifecycleUid: restrictedCliUid, scope: ["supervise", "spawn"], allowSubscribe: [], allowPublish: [] });
+    assert.equal((await start()).state, "answering");
+    check("a supervise-only Manager is refused once and recovers after explicit retry with spawn scope", true);
+  } else {
 
   for (const space of [ON, OFF]) {
     const setupProc = spawn(process.execPath, [cliEntry, "daemon", "setup", "--space", space, "--json"], {
@@ -647,6 +679,7 @@ try {
       && offAfterRateLimit.reason === undefined,
     { before: offRecovered, after: offAfterRateLimit },
   );
+  }
   }
 } finally {
   if (daemonChild) await killAndAwaitExit(daemonChild, "SIGTERM").catch(() => {});
