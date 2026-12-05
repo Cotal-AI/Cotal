@@ -49,6 +49,7 @@ function settledAttempt(before: Attempt, recorded: Attempt, ended: { code: numbe
 interface UpdateHost {
   version: string;
   node?: string;
+  /** Keeps the child-process fixtures independent of the host's user manager. */
   testDetachedUpdater?: boolean;
   eligible(): boolean | "pending";
   prepare(): Promise<void>;
