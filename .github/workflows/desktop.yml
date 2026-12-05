@@ -21,6 +21,10 @@ on:
         description: 'Run only the native Windows updater proof with the connector permissions refusal case'
         type: boolean
         default: false
+      updater_windows_task_timing:
+        description: 'Run only read-only Windows Task Scheduler timing diagnostics'
+        type: boolean
+        default: false
       updater_fixture_head:
         description: 'Immutable reviewed source head containing the shared real-seat fixture'
         type: string
@@ -79,7 +83,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   render:
-    if: ${{ !inputs.updater_windows_permissions }}
+    if: ${{ !inputs.updater_windows_permissions && !inputs.updater_windows_task_timing }}
     runs-on: ubuntu-24.04
     # The render suite takes 10 to 25 minutes on a hosted runner, depending on the runner, and grows with
     # every case. At 25 the job was cancelled with every case so far passing.
@@ -112,7 +116,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   native-build:
-    if: ${{ !inputs.updater_windows_permissions }}
+    if: ${{ !inputs.updater_windows_permissions && !inputs.updater_windows_task_timing }}
     strategy:
       fail-fast: false
       matrix:
@@ -643,14 +647,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   updater-arm:
-    if: inputs.updater_apply && !inputs.updater_windows_permissions
+    if: inputs.updater_apply && !inputs.updater_windows_permissions && !inputs.updater_windows_task_timing
     uses: ./.github/workflows/desktop-mac-updater.yml
     with:
       runner: macos-15
       mode: explicit
       fixture_head: ${{ inputs.updater_fixture_head }}
   updater-followup:
-    if: inputs.updater_apply && !inputs.updater_windows_permissions
+    if: inputs.updater_apply && !inputs.updater_windows_permissions && !inputs.updater_windows_task_timing
     needs: updater-arm
     strategy:
       fail-fast: false
@@ -667,7 +671,7 @@ jobs:
       mode: ${{ matrix.mode }}
       fixture_head: ${{ inputs.updater_fixture_head }}
   updater-windows:
-    if: inputs.updater_apply || inputs.updater_windows_permissions
+    if: (inputs.updater_apply || inputs.updater_windows_permissions) && !inputs.updater_windows_task_timing
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -721,6 +725,17 @@ jobs:
             ${{ runner.temp }}/win-updater-result/
           if-no-files-found: error
           retention-days: 7
+  updater-windows-task-timing:
+    if: inputs.updater_windows_task_timing
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - name: Time Windows Task Scheduler reads
+        run: node desktop/test/win-task-read-timing.mjs
   # Each platform's installers attach as soon as its build stages them, so a slow macOS notarization
   # never holds back Windows and Linux. When every build has ended, any platform without installers fails
   # this job by name.
