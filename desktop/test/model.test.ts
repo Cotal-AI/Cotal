@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
+import { signInUnreachable, SIGN_IN_UNREACHABLE, COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
 
 test("a blank space label is the space id and a label with a character stays", () => {
   assert.equal(shownSpaceLabel(" ", "team"), "team");
@@ -397,4 +397,17 @@ test("computer sign-out confirmation, signed-out account detection, and failed-d
   assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "meshes"), "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud.");
   assert.equal(localOnlyLogoutConfirmationCopy("https://cotal.cloud/api/auth", "daemon"), "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud.");
   assert.equal(localOnlyLogoutConfirmationCopy("https://example.com/api/auth", "session"), "This disconnects your spaces on this computer and stops any agents running in them. It does not revoke your sign-in at example.com.");
+});
+
+test("only a restarting Manager with the typed space-unavailable failure and no lost connection is waiting for sign-in", () => {
+  assert.equal(SIGN_IN_UNREACHABLE, "Can't reach the sign-in service. Cotal keeps trying by itself.");
+  assert.equal(signInUnreachable({ state: "restarting", startupFailure: "space-unavailable" }), true);
+  for (const manager of [undefined, null, {}, "restarting",
+    { state: "refused", startupFailure: "space-unavailable" },
+    { state: "starting", startupFailure: "space-unavailable" },
+    { state: "answering", startupFailure: "space-unavailable" },
+    { state: "restarting", startupFailure: "start-failed" },
+    { state: "restarting" },
+    { state: "restarting", startupFailure: "space-unavailable", connection: { state: "unreachable", reason: "x" } },
+    { state: "restarting", reason: "idp request timed out" }]) assert.equal(signInUnreachable(manager), false, JSON.stringify(manager));
 });

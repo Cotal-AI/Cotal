@@ -75,6 +75,7 @@ try {
   const crashed = await restart;
   assert.equal(crashed.state, "restarting");
   assert.match(crashed.lastExit ?? "", /^Manager exited \(code 3\)/);
+  assert.equal(crashed.startupFailure, "start-failed", "a restarting Manager carries its typed start failure, which the app reads instead of the reason text");
   assert.equal(crashed.connection, undefined, "a non-network crash does not restore the previous outage");
   console.log("PASS hosted outage is cleared on relaunch and a later crash cannot restore it");
 
