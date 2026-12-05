@@ -9,6 +9,11 @@ const read = (file: string) => readLocalRecordSource(file, 8192, true)?.toString
 const selectionLock = () => join(homeCotalDir(), "codex-selection.json.lock");
 const replacementJournal = () => join(homeCotalDir(), "codex-replacement.json");
 
+function readSelection(file: string): string | undefined {
+  try { return read(file); }
+  catch { /* Leave an unreadable selection for the next check. */ }
+}
+
 export function readCodexReplacementJournal(folder: string): boolean {
   try {
     const text = read(replacementJournal());
@@ -82,10 +87,11 @@ function managedCodexIdentity(folder: string, root: string) {
   if (isAbsolute(fromRoot) || fromRoot.split(sep)[0] === "..") return "unrelated" as const;
   const selection = currentSelection(folder);
   if (!selection) return;
-  const releasePath = relative(join(root, "releases").toLowerCase(), selection.target);
+  const releasePath = relative(join(root, "releases").toLowerCase(), resolvedCurrent);
   const [release, ...parts] = releasePath.split(sep);
   const version = /^(\d+\.\d+\.\d+(?:-[0-9a-z.-]+)?)-(?:x86_64|aarch64)-pc-windows-msvc$/.exec(release ?? "")?.[1];
-  if (version && parts.join(sep) === (normalized === bin.toLowerCase() ? join("bin", "codex.exe") : "codex.exe")) return { ...selection, version, root };
+  const expected = normalized === bin.toLowerCase() ? join(resolvedCurrent, "bin", "codex.exe") : join(resolvedCurrent, "codex.exe");
+  if (version && parts.length === 0 && selection.target === expected) return { ...selection, version, root };
 }
 
 function verifyNewCodexRelease(folder: string, executable: string, saved: string) {
@@ -116,7 +122,7 @@ export function saveCodexSelection(folder: string, version: string, verified: No
 /** Recover a completed desktop update only while its recorded executable still matches. */
 export function verifiedCodexReplacementVersion(folder: string): string | undefined {
   try {
-    const saved = read(recordPath());
+    const saved = readSelection(recordPath());
     if (!saved) return;
     const current = verifyNewCodexRelease(folder, join(folder, "codex.exe"), saved);
     if (!current || current === "unrelated") return;
@@ -147,7 +153,7 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
       }
     } catch { /* A missing executable or unreadable junction invalidates the selection. */ }
   };
-  const saved = read(file);
+  const saved = readSelection(file);
   if (saved === undefined) return;
   const selected = inspect(saved);
   if (selected === "other-folder") return;
@@ -165,7 +171,7 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
     return;
   }
   try {
-    const latest = read(file);
+    const latest = readSelection(file);
     const replacement = inspect(latest);
     if (replacement === "other-folder") return;
     if (replacement) return replacement;
