@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -151,9 +151,42 @@ let serviceInstalled = false;
 let appInstalled = false;
 let cleanupError;
 const resumeServiceProof = process.env.WIN_UPDATER_RESUME_SERVICE === '1';
-async function nativeService() {
+async function nativeService(action = 'inspect', version = '0.164.9', directory = installDir) {
   const script = fileURLToPath(new URL('../src-tauri/installers/service-task.ps1', import.meta.url));
-  return JSON.parse(await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', 'inspect'], { env: { ...env, COTAL_SETUP_ROOT: installDir, COTAL_SETUP_VERSION: '0.164.9' } }));
+  const result = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', action], { env: { ...env, COTAL_SETUP_ROOT: directory, COTAL_SETUP_VERSION: version } });
+  return action === 'inspect' ? JSON.parse(result) : result.trim();
+}
+async function proveResumeGuards() {
+  const statePath = join(setupHome, 'service-update.json');
+  const helper = fileURLToPath(new URL('../src-tauri/installers/service-update.mjs', import.meta.url));
+  await run(process.execPath, [helper, 'prepare', installDir, '0.164.9']);
+  await nativeService('enable');
+  rmSync(statePath);
+  const stopped = await nativeService();
+  assert.equal(stopped.enabled, true);
+  assert.equal(stopped.instances, 0);
+  const marker = join(out, 'stopped-finish-interruption.json');
+  const preload = new URL('win-updater-interrupt-finish.mjs', import.meta.url).href;
+  const target = join(root, 'N1-setup.exe');
+  await assert.rejects(() => run(target, ['/S', '/UPDATE'], { env: { ...env, NODE_OPTIONS: `--import=${preload}`, WIN_UPDATER_INTERRUPT_MARKER: marker }, timeout: 420_000 }));
+  assert.equal(JSON.parse(readFileSync(marker, 'utf8')).state.running, false);
+  await run(target, ['/S', '/UPDATE'], { timeout: 420_000 });
+  const after = await nativeService();
+  assert.equal(after.enabled, true);
+  assert.equal(after.instances, 0);
+  record('previously stopped service remains stopped', { before: stopped, after });
+
+  const foreign = join(root, 'foreign-installation');
+  mkdirSync(foreign, { recursive: true });
+  const own = await nativeService();
+  assert.equal((await nativeService('inspect', '0.164.9', foreign)).foreign, true);
+  writeFileSync(statePath, JSON.stringify({ schema: 1, installPath: foreign, targetVersion: '0.164.9', phase: 'ready', installed: true, running: true, taskEnabled: true, receiptDigest: own.receiptDigest }));
+  try {
+    await assert.rejects(() => nativeService('recover', '0.164.9', foreign), /owned task changed/i);
+    assert.deepEqual(await nativeService(), own);
+    assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).phase, 'ready');
+    record('foreign task was not touched by recovery', { before: own, after: await nativeService() });
+  } finally { rmSync(statePath, { force: true }); }
 }
 async function proveResumeService() {
   const target = join(root, 'N1-setup.exe');
@@ -187,6 +220,7 @@ async function proveResumeService() {
   assert.equal(native.enabled, true, `Rerun must enable the original service: ${JSON.stringify({ rerun, native, service })}`);
   await until('rerun restored ready service', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.state === 'ready');
   assert.equal(existsSync(statePath), false);
+  await proveResumeGuards();
   writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, rerun, native }, null, 2));
 }
 proof: try {
