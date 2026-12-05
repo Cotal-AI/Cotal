@@ -4,10 +4,11 @@
  *
  * Covered: only interactive, paginated conversations recorded for exactly the launch directory are
  * listed, newest first, under a fixed title and the digest of the snapshot a fork carries. Another
- * directory, a non-interactive source, a mismatched id and an unreadable chain are left out. A
- * launch from a listed row stages those exact bytes. A changed store, a changed revision, a raw id,
- * a row from another directory and a saved store with a live name are refused. A live source still
- * stages.
+ * directory, a non-interactive source, a mismatched id and an unreadable chain are left out. The
+ * capture of a listed row returns those exact bytes, and a launch that carries them stages them. A
+ * capture under a changed store or revision, or of a row changed since it was listed, is refused. A
+ * launch without bytes, with another row, directory or revision, or without an approval is refused,
+ * and so is a raw id. A live source still stages.
  *
  * Run: tsx extensions/connector-codex/smoke/saved-sessions.smoke.ts
  */
@@ -19,7 +20,7 @@ import type { LaunchOpts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { approvedCodexForkLaunch } from "../src/approved-fork.js";
 import { readForkBundle } from "../src/fork-bundle.js";
-import { listCodexSavedSessions } from "../src/saved-sessions.js";
+import { captureCodexSavedSession, listCodexSavedSessions } from "../src/saved-sessions.js";
 import { codexConnector } from "../src/extension.js";
 
 if (process.platform !== "linux") skipSuite("Codex saved sessions are offered on Linux only");
@@ -72,9 +73,18 @@ try {
 
   const store = list.supported ? list.store : "";
   const row = rows[0]!;
+  const capture = (o: Partial<{ id: string; store: string; revision: string }> = {}) =>
+    captureCodexSavedSession({ cwd, id: row.id, store, revision: row.revision!, ...o }).then((b) => b, (e: Error) => e.message);
+  const snapshot = await capture();
+  check("the capture of a listed row returns the snapshot it was listed at",
+    snapshot instanceof Uint8Array && sha(snapshot) === row.revision && codexConnector.sessions?.capture === captureCodexSavedSession);
+  const captureRefusals = { store: await capture({ store: "0".repeat(64) }), revision: await capture({ revision: rows[1]!.revision! }) };
+  check("a capture under another store or revision is refused", captureRefusals.store === "another store" &&
+    captureRefusals.revision === "changed since it was listed", captureRefusals);
+  const bytes = snapshot as Uint8Array;
   const launch = (o: Partial<LaunchOpts>): LaunchOpts => ({
     space: "s", name: "forked", cwd, workspaceRoot: root, lifecycleUid: "lc1", resume: row.id, resumeFromHandle: true,
-    resumeSource: { cwd, store, revision: row.revision! }, ...o,
+    resumeSource: { cwd, store, revision: row.revision!, snapshot: bytes }, ...o,
   } as LaunchOpts);
   const staged = approvedCodexForkLaunch(launch({}));
   check("a listed row stages its exact snapshot", staged?.revision === row.revision && sha(staged?.text ?? "") === row.revision);
@@ -85,14 +95,14 @@ try {
 
   const refuse = (o: LaunchOpts) => { try { approvedCodexForkLaunch(o); return "accepted"; } catch (e) { return (e as Error).message; } };
   const refusals = {
-    store: refuse(launch({ resumeSource: { cwd, store: "0".repeat(64), revision: row.revision! } })),
-    revision: refuse(launch({ resumeSource: { cwd, store, revision: rows[1]!.revision! } })),
+    noBytes: refuse(launch({ resumeSource: { cwd, store, revision: row.revision! } })),
+    revision: refuse(launch({ resumeSource: { cwd, store, revision: rows[1]!.revision!, snapshot: bytes } })),
     otherRow: refuse(launch({ resume: rows[1]!.id })),
-    directory: refuse(launch({ cwd: other, resumeSource: { cwd: other, store, revision: row.revision! } })),
-    liveName: refuse(launch({ resumeSource: { cwd, store: "live:rt", revision: row.revision! } })),
+    directory: refuse(launch({ cwd: other, resumeSource: { cwd: other, store, revision: row.revision!, snapshot: bytes } })),
+    store: refuse(launch({ resumeSource: { cwd, store: "other", revision: row.revision!, snapshot: bytes } })),
     unapproved: refuse(launch({ resumeFromHandle: undefined })),
   };
-  check("a changed store or revision, another row, another directory, a live name without bytes and an unapproved launch are refused",
+  check("a launch without bytes, with another revision, row, directory or store name, or unapproved is refused",
     Object.values(refusals).every((m) => m === INVALID), refusals);
   let raw = "accepted";
   try { codexConnector.buildLaunch({ space: "s", name: "raw", cwd, resume: row.id, validateOnly: true } as LaunchOpts); } catch (e) { raw = (e as Error).message; }
@@ -100,7 +110,7 @@ try {
 
   // A conversation written to since it was listed no longer forks under the old revision.
   rollout(3, "03", { history_base: { thread_id: id(1) }, forked_from_id: id(1), note: "changed" }, 3_000);
-  check("a row changed since it was listed is refused", refuse(launch({})) === INVALID);
+  check("a capture of a row changed since it was listed is refused", await capture() === "changed since it was listed");
   const live = readForkBundle(home, id(2), cwd);
   // Another sessions directory at the same path is another store.
   renameSync(join(home, "sessions"), join(home, "sessions-old"));

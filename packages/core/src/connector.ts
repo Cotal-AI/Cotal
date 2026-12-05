@@ -443,6 +443,22 @@ export interface ConnectorSessions {
    *  harness did not answer. A rejection's text and a `supported: false` reason stay in the Manager's
    *  host log. */
   list(opts: SavedSessionListOpts): Promise<SavedSessionList>;
+  /** The exact snapshot of one listed session at the store and revision it was listed at, for a
+   *  connector whose launch cannot read its store itself. A manager calls it when it redeems that
+   *  session's handle and hands the bytes to the launch as {@link SavedSessionSource.snapshot}, up to
+   *  {@link LOCAL_FORK_SNAPSHOT_MAX_BYTES}. Starts no model and changes no saved state. Rejects when
+   *  the store or the session changed since the listing, or the harness did not answer; the text
+   *  stays in the Manager's host log. */
+  capture?(opts: SavedSessionCaptureOpts): Promise<Uint8Array>;
+}
+
+/** The listed session {@link ConnectorSessions.capture} reads. */
+export interface SavedSessionCaptureOpts extends SavedSessionListOpts {
+  /** The listed row's native id. */
+  id: string;
+  /** The store and revision the row was listed at. */
+  store: string;
+  revision: string;
 }
 
 /** Manager-facing wrapper for one connector's catalog lookup. */

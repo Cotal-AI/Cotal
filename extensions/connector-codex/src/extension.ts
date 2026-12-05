@@ -18,7 +18,7 @@ import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel,
 import { askAppServer } from "./app-server-once.js";
 import { approvedCodexForkLaunch } from "./approved-fork.js";
 import { FORK_FILE_ENV, FORK_FILE_NAME, FORK_REVISION_ENV } from "./fork-bundle.js";
-import { listCodexSavedSessions } from "./saved-sessions.js";
+import { captureCodexSavedSession, listCodexSavedSessions } from "./saved-sessions.js";
 import type { CodexSkill } from "./app-server.js";
 import { codexSkillEntries } from "./skills.js";
 import { CODEX_FIXED_OPTIONS, launchedWidening, launchRefusal } from "./fixed-options.js";
@@ -210,7 +210,7 @@ export const codexConnector: Connector = {
   ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
   // The operator's saved conversations, which a launch forks through the same approved path
   // (saved-sessions.ts). A raw thread id is still refused.
-  sessions: { list: listCodexSavedSessions },
+  sessions: { list: listCodexSavedSessions, capture: captureCodexSavedSession },
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     const sessionEnv = codexSessionEnv(opts);
     refuseUnsupported(opts);

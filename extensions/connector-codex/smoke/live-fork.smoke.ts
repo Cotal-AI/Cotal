@@ -30,7 +30,7 @@ import { findRollout } from "../src/agui-rollout.js";
 import { approvedCodexForkLaunch, forkApprovedCodexBundle, takeApprovedCodexFork } from "../src/approved-fork.js";
 import { FORK_FILE_ENV, FORK_FILE_NAME, FORK_REVISION_ENV, parseForkBundle, readForkBundle } from "../src/fork-bundle.js";
 import { codexForkSource } from "../src/fork-source.js";
-import { listCodexSavedSessions } from "../src/saved-sessions.js";
+import { captureCodexSavedSession, listCodexSavedSessions } from "../src/saved-sessions.js";
 import { codexConnector } from "../src/extension.js";
 
 const bin = process.env.COTAL_CODEX_FORK_BIN;
@@ -180,7 +180,9 @@ try {
   process.env.CODEX_HOME = homes.a;
   let savedStaged: ReturnType<typeof approvedCodexForkLaunch>;
   try {
-    savedStaged = approvedCodexForkLaunch(launch({ resumeSource: { cwd, store: savedList.supported ? savedList.store : "", revision: savedRow?.revision ?? "" } }));
+    const savedStore = savedList.supported ? savedList.store : "", savedRevision = savedRow?.revision ?? "";
+    const savedBytes = await captureCodexSavedSession({ cwd, id: source, store: savedStore, revision: savedRevision });
+    savedStaged = approvedCodexForkLaunch(launch({ resumeSource: { cwd, store: savedStore, revision: savedRevision, snapshot: savedBytes } }));
   } finally { delete process.env.CODEX_HOME; }
   const savedFork = await forkApprovedCodexBundle({ codexHome: homes.d, bundle: parseForkBundle(Buffer.from(savedStaged!.text), savedStaged!.revision, cwd), bin: bin!, cwd, configOverrides: [] });
   const d = await open(homes.d);
