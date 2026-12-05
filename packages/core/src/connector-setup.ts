@@ -73,7 +73,6 @@ export interface ConnectorAssist {
 
 /** Generic Cotal inputs a provider's status check compares against. */
 export interface ConnectorStatusInput {
-  readonly resolvedBinaries?: Readonly<Record<string, string>>;
   /** The running CLI's release, the version connector-installed assets are expected at. */
   readonly version: string;
   /** The command that repairs connector skills on this machine. */

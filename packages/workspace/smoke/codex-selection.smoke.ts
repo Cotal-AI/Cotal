@@ -21,7 +21,7 @@ try {
   writeFileSync(other, "other", { mode: 0o700 });
   const file = statSync(executable, { bigint: true });
   const record = join(root, "codex-selection.json");
-  writeFileSync(record, `${JSON.stringify({ target: realpathSync.native(executable).toLowerCase(), identity: `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}` })}\n`, { mode: 0o600 });
+  writeFileSync(record, `${JSON.stringify({ target: realpathSync.native(executable).toLowerCase(), identity: `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}`, executable, version: "0.174.0", verifiedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
   const env = { LOCALAPPDATA: root, PATH: terminal };
   assert.equal(preferredWindowsCodex({ ...env, COTAL_CODEX_BIN: other }, "win32"), other);
   assert.equal(preferredWindowsCodex(env, "win32"), executable);

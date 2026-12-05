@@ -22,29 +22,34 @@ function standaloneFolder(env: NodeJS.ProcessEnv) {
 }
 
 /** Record the exact executable after the Windows replacement bridge verifies it. */
-export function saveCodexSelection(folder: string): void {
+export function saveCodexSelection(folder: string, version: string): void {
   if (process.platform !== "win32" || standaloneFolder(process.env)?.toLowerCase() !== folder.toLowerCase()) throw new Error("Unexpected standalone Codex folder");
   const selection = currentSelection(folder);
   if (!selection) throw new Error("The standalone Codex replacement could not be verified");
   const file = recordPath();
   mkSecretDir(dirname(file));
   const lock = acquireLock(selectionLock(), { label: "Codex selection", waitMs: 2000 });
-  try { writeSecretFileAtomic(file, `${JSON.stringify(selection)}\n`); }
+  try { writeSecretFileAtomic(file, `${JSON.stringify({ ...selection, executable: join(folder, "codex.exe"), version, verifiedAt: new Date().toISOString() })}\n`); }
   finally { lock.release(); }
 }
 
 /** Resolve the Windows operator pin or verified replacement before the caller's ordinary PATH lookup. */
-export function preferredWindowsCodex(env: NodeJS.ProcessEnv = process.env, platform = process.platform): string | undefined {
+export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, platform = process.platform): { executable: string; updated?: true } | undefined {
   if (platform !== "win32") return;
   const override = env.COTAL_CODEX_BIN?.trim();
-  if (override) return override;
+  if (override) return { executable: override };
   const file = recordPath();
   const folder = standaloneFolder(env);
   const select = (saved: string | undefined) => {
     if (!saved || !folder) return;
     try {
+      const { target, identity, executable, version, verifiedAt } = JSON.parse(saved);
       const current = currentSelection(folder);
-      if (current && saved === `${JSON.stringify(current)}\n`) return join(folder, "codex.exe");
+      const expected = join(folder, "codex.exe");
+      if (current && current.target === target && current.identity === identity && typeof executable === "string" && executable.toLowerCase() === expected.toLowerCase()
+          && typeof version === "string" && /^\d+\.\d+/.test(version) && typeof verifiedAt === "string" && Number.isFinite(Date.parse(verifiedAt))) {
+        return { executable: expected, updated: true as const };
+      }
     } catch { /* A missing executable or unreadable junction invalidates the selection. */ }
   };
   const saved = read(file);
@@ -62,6 +67,11 @@ export function preferredWindowsCodex(env: NodeJS.ProcessEnv = process.env, plat
     }
   } finally { lock.release(); }
   return;
+}
+
+/** Return the selected executable without its display provenance. */
+export function preferredWindowsCodex(env = process.env, platform = process.platform): string | undefined {
+  return windowsCodexSelection(env, platform)?.executable;
 }
 
 /** Forward the Windows selection through an existing connector input, when one is present. */

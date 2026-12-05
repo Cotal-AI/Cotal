@@ -126,7 +126,7 @@ export function nativeStub(scenario) {
           send({ v: 1, event: "agent-app-progress", name: "codex", line: "Replacing the older Codex installation…" });
           await new Promise(resolve => { window.__codexFinish = resolve; });
           if (state.codexReplace === "refused") return failure("CODEX_REPLACE_FAILED", "Move any unrelated files out of the older Codex folder before updating it.", { recovery: "folder", output: "Refusing to replace non-empty directory" });
-          const app = { ...state.agentApps.find(item => item.name === "codex"), state: "signed-out", version: "0.174.0" };
+          const app = { ...state.agentApps.find(item => item.name === "codex"), state: "signed-out", version: "0.174.0", selectedByUpdate: true };
           state.agentApps = state.agentApps.map(item => item.name === "codex" ? app : item);
           return ok({ app });
         }
@@ -549,6 +549,7 @@ const appsScenarios = [
       await row.getByText("Replacing the older Codex installation…", { exact: true }).waitFor();
       await page.evaluate(() => window.__codexFinish());
       await row.getByText({ done: "Codex is installed", refused: "Move any unrelated files out of the older Codex folder before updating it." }[outcome], { exact: true }).waitFor();
+      if (outcome === "done") await row.getByText("Cotal uses the standalone copy verified by Update Codex.").waitFor();
       assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests), [{ op: "agent-app-install", name: "codex" }, { op: "agent-app-install", name: "codex", replace: true }]);
       assert.deepEqual(await row.getByRole("button").allTextContents(), [{ done: "Sign in", refused: "Open folder" }[outcome]]);
       assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:codex", "agent-app-install:codex"]);

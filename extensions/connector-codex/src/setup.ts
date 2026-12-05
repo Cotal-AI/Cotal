@@ -356,13 +356,13 @@ export function installPersonalCodex(
   });
 }
 
-function statusRow({ version, resolvedBinaries }: ConnectorStatusInput): ConnectorStatusRow {
+function statusRow({ version }: ConnectorStatusInput): ConnectorStatusRow {
   const row = (state: ConnectorStatusRow["state"], text: string): ConnectorStatusRow => ({ label: "Codex plugin", state, text });
   let installed: ReturnType<typeof installedPlugin>;
   try {
     const blocked = protectedMarketplaceCause("cotal update");
     if (blocked?.nonDirectory && hasCachedPlugin()) return row("warn", `stale · ${blocked.cause}. ${blocked.remedy}`);
-    const codex = runCodex.bind(undefined, resolveSetupCodex(resolvedBinaries?.codex).path);
+    const codex = runCodex.bind(undefined, resolveSetupCodex().path);
     installed = installedPlugin(codex(...COTAL_PLUGIN_LIST));
     if (installed && marketplaceRegistrationStale(configuredMarketplace(codex))) {
       const config = join(codexHome(), "config.toml");

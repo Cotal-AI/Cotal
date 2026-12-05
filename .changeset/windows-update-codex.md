@@ -1,7 +1,6 @@
 ---
 "cotal-ai": patch
 "@cotal-ai/workspace": patch
-"@cotal-ai/core": patch
 "@cotal-ai/cli": patch
 "@cotal-ai/manager": patch
 "@cotal-ai/connector-codex": patch

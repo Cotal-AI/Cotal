@@ -4,6 +4,7 @@ import { DaemonRefusal } from "./model";
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
 export interface AgentApp {
   name: string; title: string; maker?: string; state: AgentAppState; version?: string;
+  selectedByUpdate?: true;
   missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
@@ -56,11 +57,12 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
   if (activity?.kind === "update-failed") return { tone: "failed", status: activity.message, line: activity.folder, action: activity.recovery === "folder"
     ? { kind: "open-codex-folder", label: "Open folder" } : { kind: "retry-update", label: "Try again" } };
   const version = app.version ? ` · version ${app.version}` : "";
-  if (activity?.kind === "updated") return { tone: isReady(app) ? "ready" : "warn", status: "Codex is installed", ...(app.state === "signed-out" ? { action: { kind: "sign-in", label: "Sign in" } } : {}) };
+  const selection = app.selectedByUpdate === true ? { line: "Cotal uses the standalone copy verified by Update Codex." } : {};
+  if (activity?.kind === "updated") return { tone: isReady(app) ? "ready" : "warn", status: "Codex is installed", ...selection, ...(app.state === "signed-out" ? { action: { kind: "sign-in", label: "Sign in" } } : {}) };
   if (activity?.kind === "failed") return { tone: "failed", status: `${activity.action === "install" ? "Couldn’t install" : "Couldn’t sign in"}: ${activity.message}`, action: { kind: activity.action, label: "Try again" }, ...(activity.detail ? { detail: activity.detail } : {}) };
-  if (app.state === "signed-in") return { tone: "ready", status: `Signed in${version}` };
-  if (app.state === "installed") return { tone: "ready", status: `Installed${version}` };
-  if (app.state === "signed-out") return { tone: "warn", status: `Installed${version}, not signed in`, action: { kind: "sign-in", label: "Sign in", primary: true } };
+  if (app.state === "signed-in") return { tone: "ready", status: `Signed in${version}`, ...selection };
+  if (app.state === "installed") return { tone: "ready", status: `Installed${version}`, ...selection };
+  if (app.state === "signed-out") return { tone: "warn", status: `Installed${version}, not signed in`, ...selection, action: { kind: "sign-in", label: "Sign in", primary: true } };
   if (!app.install) return { tone: "off", status: SYSTEM_NAMES[platform] && app.maker ? `No installer for ${SYSTEM_NAMES[platform]}` : "Not installed" };
   if (app.install.needs?.length) return { tone: "off", status: `Needs ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} installed first` };
   return { tone: "missing", status: `Not installed · ${installsFrom(app)}`, action: { kind: "install", label: "Install" } };

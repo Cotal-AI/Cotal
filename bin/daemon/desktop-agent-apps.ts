@@ -2,12 +2,12 @@
  *  account's PATH finds it, and its maker's installer and sign-in. The webview names a connector and
  *  nothing else; every command comes from that connector's cached install declaration. */
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
-import { checkedHarnessInstall, cmdSpawnSpec, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, preferredWindowsCodex, resolveOnPath, saveCodexSelection } from "@cotal-ai/workspace";
+import { checkedHarnessInstall, cmdSpawnSpec, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, resolveOnPath, saveCodexSelection, windowsCodexSelection } from "@cotal-ai/workspace";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex } from "./desktop-codex-replace.js";
 
@@ -20,6 +20,7 @@ export interface AgentApp {
   readonly maker?: string;
   readonly state: AgentAppState;
   readonly version?: string;
+  readonly selectedByUpdate?: true;
   /** Required executables this account's PATH does not find. */
   readonly missing?: readonly string[];
   /** The maker's installer for this system: where it downloads from, and the executables it needs
@@ -37,8 +38,11 @@ type Emit = (line: string) => void;
 
 /** Use the shared pin only for the official Codex connector's declared Codex command. */
 export function desktopAppBinary(app: Pick<Declared, "name" | "pkg">, command: string): string {
-  return app.name === "codex" && app.pkg === OFFICIAL_CONNECTORS.codex && command === "codex"
-    ? preferredWindowsCodex() ?? command : command;
+  return codexSelection(app, command)?.executable ?? command;
+}
+
+function codexSelection(app: Pick<Declared, "name" | "pkg">, command: string) {
+  if (app.name === "codex" && app.pkg === OFFICIAL_CONNECTORS.codex && command === "codex") return windowsCodexSelection();
 }
 
 /** The Windows system directory, from which PowerShell and taskkill run. Never a PATH lookup. */
@@ -147,11 +151,13 @@ async function signedIn(app: Declared, path: string): Promise<boolean | undefine
 
 async function row(app: Declared, path: string): Promise<AgentApp> {
   const env = { ...process.env, PATH: path };
+  const selected = codexSelection(app, app.requires[0]!);
   const missing = app.requires.filter(command => !resolveOnPath(desktopAppBinary(app, command), env));
   const installer = system ? app.install?.installers[system] : undefined;
   const needs = installer?.needs?.filter(command => !resolveOnPath(command, env));
   const base = {
     name: app.name, title: app.install?.title ?? app.name, ...(app.install ? { maker: app.install.maker } : {}),
+    ...(selected?.updated ? { selectedByUpdate: true as const } : {}),
     ...(installer ? { install: { source: new URL(installer.script).host, ...(needs?.length ? { needs } : {}) } } : {}),
     ...(app.install?.signIn ? { signIn: true as const } : {}),
     ...(Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg ? {} : { package: app.pkg }),
@@ -298,7 +304,7 @@ function shellStartupFiles(): { files: string[]; line: (dir: string) => string }
 
 /** Put `dir` on this account's PATH the way the makers' instructions do: the user PATH on Windows,
  *  the login shell's startup files elsewhere. Returns where it wrote. */
-async function addToAccountPath(dir: string, first = false): Promise<string> {
+async function addToAccountPath(dir: string): Promise<string> {
   if (process.platform === "win32") {
     const root = systemRoot();
     if (!root) throw new CommandFailure("refused", "UNSUPPORTED", "the Windows system directory is unavailable; PATH was not changed");
@@ -310,19 +316,13 @@ async function addToAccountPath(dir: string, first = false): Promise<string> {
     const script = [
       "$ErrorActionPreference = 'Stop'",
       "$d = $env:COTAL_ADD_PATH",
-      "$first = $env:COTAL_ADD_PATH_FIRST -eq '1'",
       "$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
       "try {",
       "  $p = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
       "  $kind = if ($key.GetValueNames() -contains 'Path') { $key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }",
       "  $have = @($p -split ';' | Where-Object { $_ } | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') })",
       "  $added = -not ($have -contains $d.TrimEnd('\\'))",
-      "  if ($first) {",
-      "    $rest = @($p -split ';' | Where-Object { $_ -and [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\\') -ine $d.TrimEnd('\\') })",
-      "    $next = (@($d) + $rest) -join ';'",
-      "    $added = $next -cne $p",
-      "    if ($added) { $key.SetValue('Path', $next, $kind) }",
-      "  } elseif ($added) { $key.SetValue('Path', $(if ($p) { $p.TrimEnd(';') + ';' + $d } else { $d }), $kind) }",
+      "  if ($added) { $key.SetValue('Path', $(if ($p) { $p.TrimEnd(';') + ';' + $d } else { $d }), $kind) }",
       "} finally { $key.Close() }",
       "if ($added) {",
       "  Add-Type -Namespace Cotal -Name UserEnvironment -MemberDefinition '[DllImport(\"user32.dll\", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, UIntPtr wParam, string lParam, uint flags, uint timeout, out UIntPtr result);'",
@@ -330,7 +330,7 @@ async function addToAccountPath(dir: string, first = false): Promise<string> {
       "  [void][Cotal.UserEnvironment]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 1000, [ref]$result)",
       "}",
     ].join("\n");
-    const ran = await run(win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { env: { ...process.env, COTAL_ADD_PATH: dir, COTAL_ADD_PATH_FIRST: first ? "1" : "0" }, timeoutMs: 30_000 });
+    const ran = await run(win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { env: { ...process.env, COTAL_ADD_PATH: dir }, timeoutMs: 30_000 });
     if (ran.code !== 0) throw new CommandFailure("failed", "OPERATION_FAILED", `the user PATH could not be changed: ${ran.tail.at(-1) ?? `exit ${ran.code}`}`);
     return "your user PATH";
   }
@@ -390,22 +390,11 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
 async function finishCodexReplacement(app: Declared, dir: string, detail: string) {
   try {
     const executable = win32.join(dir, "codex.exe");
-    const installed = realpathSync.native(executable).toLowerCase();
-    let path = await accountPath();
-    if (!await versionOf(executable, path)) throw new Error("The new Codex did not report its version");
-    saveCodexSelection(dir);
-    const findsUpdatedCodex = () => {
-      const selected = resolveOnPath("codex", { ...process.env, PATH: path });
-      return !!selected && realpathSync.native(selected).toLowerCase() === installed;
-    };
-    let pathAdded: string | undefined;
-    if (!findsUpdatedCodex()) {
-      try { pathAdded = await addToAccountPath(dir, true); }
-      catch { /* Cotal can use the verified selection independently of terminal Path. */ }
-      if (pathAdded) path = await accountPath();
-      if (!findsUpdatedCodex()) pathAdded = undefined;
-    }
-    return { app: await row(app, path), ...(pathAdded ? { pathAdded } : {}) };
+    const path = await accountPath();
+    const version = await versionOf(executable, path);
+    if (!version) throw new Error("The new Codex did not report its version");
+    saveCodexSelection(dir, version);
+    return { app: await row(app, path) };
   } catch (error) {
     throw codexReplacementFailure("Codex was replaced, but Cotal couldn’t verify that Windows can find it.", `${detail}\n${shownLine(String(error))}`);
   }
