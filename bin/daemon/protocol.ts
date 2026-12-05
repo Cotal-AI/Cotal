@@ -135,7 +135,7 @@ export interface DaemonUpdateStatus {
 }
 
 export interface DaemonStatus {
-  readonly serviceIdentityRepair?: readonly { readonly space: string; readonly unconfirmed?: true }[];
+  readonly serviceIdentityRepair?: readonly { readonly space: string; readonly damaged?: true; readonly unconfirmed?: true }[];
   readonly hostedHandoff?: true;
   readonly runtimeNotice?: string;
   readonly vitals?: import("@cotal-ai/manager").ComputerVitals;

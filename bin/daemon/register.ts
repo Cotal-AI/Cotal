@@ -23,12 +23,12 @@ import { lstatSync, readdirSync } from "node:fs";
 import { decodeJwt } from "jose";
 import { contractDigest, parseServiceRegistrationWitness, resolveAuthProvider, serviceWitnessDigest, ServiceAuthorityTransportError, singleDocumentClosure, VOID_SCHEMA_DIGEST, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceRegistrationWitness } from "@cotal-ai/core";
 import { claimIdentityRecord, codeSpan, findMesh, FsSecretStore, homeCotalDir, isDiskFull, readLocalRecordSource, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
-import { ACCOUNT_MISMATCH_MESSAGE, connectCheck, DAEMON_ENDPOINT, readDaemonServiceIdentity } from "./connect.js";
+import { ACCOUNT_MISMATCH_MESSAGE, connectCheck, readDaemonServiceIdentity } from "./connect.js";
 import type { RegisterResult } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { diskFullRefusal } from "./disk-state.js";
 import type { ObserveWrite } from "./write-observation.js";
-import { daemonRegisterFile } from "./service-records.js";
+import { DAEMON_ENDPOINT, daemonRegisterFile, hasDaemonServiceRegistrationRecords } from "./service-records.js";
 import { closeRemoteServiceRegistration } from "@cotal-ai/auth";
 
 /** The daemon's existing void liveness contract. It reports no machine metadata or vitals.
@@ -105,6 +105,7 @@ const registerBody = (space: string, identity: { accountPublicKey: string; endpo
 export async function closeLostServiceRegistration(space: string, home: string, signal: AbortSignal): Promise<void> {
   const file = daemonRegisterFile(space, home);
   const saved = readLocalRecordSource(file, 4096, true);
+  if (!saved && !hasDaemonServiceRegistrationRecords(space, home)) return;
   const record = saved && parseRecord(space)(JSON.parse(saved.toString()));
   if (!record) throw new Error("The space could not identify the old registration, so nothing changed.");
   const entry = findMesh(space);

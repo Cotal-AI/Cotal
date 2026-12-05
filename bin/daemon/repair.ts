@@ -19,6 +19,7 @@ import { CommandFailure, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon, registerViaDaemon } from "./client.js";
+import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@cotal-ai/auth";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
 import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeSourceEdit, startInstalled } from "./install.js";
 import { repairLinuxLifetime } from "./install-linux-repair.js";
@@ -61,6 +62,7 @@ export interface RepairStep {
   /** A stale-registration step for a space the person disconnected: it stays disconnected. */
   readonly disconnected?: true;
   readonly finishDisconnect?: true;
+  readonly damagedServiceIdentity?: true;
   /** The connectors step, narrowed to one account: one of that account's own spaces stopped on connector setup,
    *  so a request from it may run the step. Present only in a plan narrowed by `scopePlan`. */
   readonly ownFailure?: true;
@@ -369,7 +371,7 @@ export function accountSteps(status: DaemonStatus | undefined): RepairStep[] {
 }
 
 function digestOf(steps: readonly RepairStep[], recordDigest?: string): string {
-  return createHash("sha256").update(JSON.stringify(steps.map(({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect }) => ({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect })))).update(recordDigest ?? "").digest("hex");
+  return createHash("sha256").update(JSON.stringify(steps.map(({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity }) => ({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure, finishDisconnect, damagedServiceIdentity })))).update(recordDigest ?? "").digest("hex");
 }
 
 /** The spaces and the account one request may act on. */
@@ -405,10 +407,12 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
   if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
   if (probe.service.kind === "socket-in-use") return { digest: digestOf([owner]), steps: [owner] };
   const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...accountSteps(status)];
-  for (const { space } of status?.serviceIdentityRepair ?? []) {
+  for (const { space, damaged } of status?.serviceIdentityRepair ?? []) {
     if (status?.account?.spaces.some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && status.account?.mode === "account")))) continue;
     steps.push({ step: "service-registration", outcome: "fix", consent: "replace-service-registration", space,
-      found: `This computer needs a new registration in ${space}.`, change: "Close the old request and send a new one for approval." });
+      ...(damaged ? { damagedServiceIdentity: true as const } : {}),
+      found: damaged ? "This computer's registration in this space is damaged. Repair registers it again." : `This computer needs a new registration in ${space}.`,
+      change: "Close the old request and send a new one for approval." });
   }
   return recordConnectorFailures({ digest: digestOf(steps), steps }, status);
 }
@@ -599,9 +603,12 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
   if (step.step === "service-registration") {
     const reply = await registerViaDaemon({ ...opts, space: step.space!, repair: true });
     const result = reply.ok ? reply.result : undefined;
-    if (result?.outcome === "approval-required") return "A new registration request was sent. The space owner still needs to approve it.";
+    if (result?.outcome === "approval-required") return step.damagedServiceIdentity ? "Repair set the damaged registration aside and asked the space owner to approve this computer again." : "A new registration request was sent. The space owner still needs to approve it.";
     if (result?.outcome === "registered" || result?.outcome === "pending") return "The space accepted the new registration request.";
-    throw Object.assign(new Error(result?.message ?? "The space could not confirm the new registration request."), { native: { code: "SERVICE_REGISTRATION_REPAIR" } });
+    const reason = result?.message === SERVICE_REGISTRATION_ACTIVE ? "The old registration is still active, so nothing changed. Try again in a moment."
+      : result?.message === SERVICE_REGISTRATION_UNCONFIRMED ? SERVICE_REGISTRATION_UNCONFIRMED
+        : "The space couldn't confirm the new registration request.";
+    throw Object.assign(new Error(reason), { native: { code: "SERVICE_REGISTRATION_REPAIR" } });
   }
   return startSpaces(step, async () => (await readStatus(opts)).status, space => managerViaDaemon(opts, { op: "manager-start", space }));
 }

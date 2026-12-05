@@ -1224,9 +1224,15 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
         const identity = join(directory, "service-identity.json");
         const original = readFileSync(request);
         assert.equal(JSON.parse(original.toString()).instanceId, JSON.parse(readFileSync(identity, "utf8")).instanceId);
+        const damage = process.argv.includes("--service-identity-directory");
         renameSync(identity, `${identity}.fixture-moved`);
+        if (damage) {
+          mkdirSync(identity, { mode: 0o700 });
+          writeFileSync(join(identity, "marker"), "preserve-me", { mode: 0o600 });
+          assert.equal(resultOf(await ask(paths.socket, { op: "register", space: DENY })).outcome, "approval-required");
+        }
         const readiness = resultOf(await ask(paths.socket, { op: "connect-check", space: ON }));
-        check("Readiness refuses identity loss while the registration request survives", readiness.outcome === "local-state-error" && !existsSync(identity), readiness);
+        check("Readiness does not replace an unusable identity while the request survives", readiness.outcome === "local-state-error" && (damage ? statSync(identity).isDirectory() : !existsSync(identity)), readiness);
         const posts = hits.filter(hit => hit.space === ON && hit.method === "POST").length;
         const retry = resultOf(await ask(paths.socket, { op: "register", space: ON }));
         check("Registration keeps the original request and sends no new POST", retry.outcome === "local-state-error" && readFileSync(request).equals(original)
@@ -1242,7 +1248,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
         if (active || lost) {
           check("Repair preserves the old local records without confirmation", first.result?.repaired === false && !existsSync(identity) && readFileSync(request).equals(original), first.result);
           if (active) {
-            check("Repair does not close an active registration", first.result.steps[0]?.failed === "The old registration is still active, so nothing changed."
+            check("Repair does not close an active registration", first.result.steps[0]?.failed === "The old registration is still active, so nothing changed. Try again in a moment."
               && !hits.some(hit => hit.space === ON && hit.path === "/service-endpoint-host" && hit.operation === "decide"));
             return;
           }
@@ -1252,6 +1258,22 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
         }
         const applied = lost ? await apply() : first;
         assert.equal(applied.result?.repaired, true, JSON.stringify(applied));
+        if (damage) {
+          assert.equal(resultOf(await ask(paths.socket, { op: "service-status", space: ON })).state, "approval-pending");
+          const archives = () => readdirSync(directory).filter(name => name.startsWith(".damaged-service-identity-"));
+          assert.equal(archives().length, 1);
+          assert.equal(readFileSync(join(directory, archives()[0]!, "service-identity.json", "marker"), "utf8"), "preserve-me");
+          check("One Repair preserves the damaged entry and replaces the closed request", applied.result.steps[0]?.changed === "Repair set the damaged registration aside and asked the space owner to approve this computer again."
+            && JSON.parse(readFileSync(request, "utf8")).instanceId !== JSON.parse(original.toString()).instanceId);
+          const good = readFileSync(identity);
+          renameSync(identity, `${identity}.healthy`);
+          writeFileSync(identity, "{damaged", { mode: 0o600 });
+          const removed = resultOf(await ask(paths.socket, { op: "service-disconnect", space: ON }));
+          check("Disconnect preserves the damaged bytes and withdraws only this space", removed.state === "disconnected" && !existsSync(identity)
+            && archives().some(name => { const path = join(directory, name, "service-identity.json"); return statSync(path).isFile() && readFileSync(path, "utf8") === "{damaged"; })
+            && readFileSync(`${identity}.healthy`).equals(good));
+          return;
+        }
         const after = JSON.parse(readFileSync(request, "utf8"));
         const replacement = JSON.parse(readFileSync(identity, "utf8")).instanceId;
         check("One Repair closes the old proposal and submits one replacement", after.instanceId === replacement

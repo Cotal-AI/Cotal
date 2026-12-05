@@ -26,7 +26,7 @@ export function machinesUrl(provider: string, spaceId: string, instanceId: strin
   return url.href;
 }
 
-export interface ComputerSpace { space: string; desired: boolean; observed: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; hostingNeedsRepair?: true; serviceIdentityNeedsRepair?: "lost" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
+export interface ComputerSpace { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; hostingNeedsRepair?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
 const SPAWN_SCOPE_REFUSAL = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 /** States a space passes through without anyone acting. A space that was just turned on reports `not-requested` while its Manager boots. */
 const PASSING_SPACE_STATE: Record<string, string> = {
@@ -82,6 +82,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   if (row.hostingNeedsRepair) return { text: "This space's agent host can't start until Repair removes an old registration.", action: "repair", label: "Repair" };
   if (row.serviceIdentityNeedsRepair) return { text: row.serviceIdentityNeedsRepair === "unconfirmed"
     ? "The space couldn't confirm the old registration is closed, so nothing changed."
+    : row.serviceIdentityNeedsRepair === "damaged" ? "This computer's registration in this space is damaged. Repair registers it again."
     : "This computer's registration in this space was lost. Repair registers it again.", action: "repair", label: "Repair" };
   if (row.custodyRecovery) return { text: "This space is set up under another sign-in on this computer.", action: "recover", label: "Move to this account" };
   if (row.windowsActivationDeferred === true) return { text: "The installed release takes effect the next time the background service starts.", action: "restart-service", label: "Restart background service" };
@@ -97,8 +98,8 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
 export function computerSpaceState(row: ComputerSpace, ready = false): string {
   if (row.removal?.state === "running") return REMOVAL_COPY.running;
   if (row.lastRefusal || row.removalNeedsRepair || row.hostingNeedsRepair || row.serviceIdentityNeedsRepair || row.removal?.state === "failed" || row.windowsActivationDeferred === true || (row.observed === "local-state-error" && !row.desired)) return spaceRowRefusal(row).text;
+  if (row.observed === "approval-pending" || row.machineService === "approval-pending") return "Approval requested. Waiting for the space owner to approve this computer.";
   if (row.observed === "connected") return ready ? "Connected" : "Starting";
-  if (row.observed === "approval-pending") return "Waiting for owner approval";
   if (row.observed === "removed on this computer") return "Removed on this computer";
   const network = networkState(row.observed);
   return network ? NETWORK_SPACE_STATE[network] : SETTLED_SPACE_STATE[row.observed] ?? PASSING_SPACE_STATE[row.observed] ?? "Starting";

@@ -3172,7 +3172,7 @@ export const scenarios = [
     assert.equal(await page.locator("#connection-title").textContent(), "Waiting for owner approval");
     assert.equal(await page.locator("#dashboard").isVisible(), false);
     assert.equal(await page.locator("#view-apps").isVisible(), true);
-    assert.match(await page.locator("#connected-spaces").textContent(), /Waiting for owner approval/);
+    assert.match(await page.locator("#connected-spaces").textContent(), /Waiting for (?:the space )?owner (?:to approve|approval)/);
     assert.equal(await page.locator(".connection-card.has-refusal").count(), 0);
   } },
   { name: "approval-refresh", state: { installed: true, signedIn: true, serviceState: "approval-pending" }, act: async page => {
