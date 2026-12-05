@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
 import { CotalEndpoint, managerBucket, managerLeaseKey, mintCreds, mintLifecycleUid, nativeNkeySigner, newIdentity, provisionAgentDurables, setupSpaceStreams, standaloneConnectOpts, type ManagerLeaseInfo } from "@cotal-ai/core";
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
@@ -21,6 +22,8 @@ export interface UpdateParticipantContext {
   report: Record<string, unknown>;
   label?: string;
   sessionHome?: string;
+  /** Whole seconds the fixture identity provider waits before answering a token request. Default 0. */
+  signInDelaySeconds?: number;
   participantRoute?: (broker: string) => Promise<{ url: string; close: () => Promise<void> }>;
   prepareRecords?: (context: { server: string; space: string; auth: Parameters<typeof mintCreds>[0]; owner: string }) => Promise<void>;
   observeHostedManager?: (reader: CotalEndpoint, peer: CotalEndpoint, watchLease: WatchLease) => void;
@@ -57,7 +60,11 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
   let peer: CotalEndpoint | undefined;
   let route: Awaited<ReturnType<NonNullable<UpdateParticipantContext["participantRoute"]>>> | undefined;
   let tokenReads = 0;
+  const signInDelaySeconds = context.signInDelaySeconds ?? 0;
+  assert(Number.isInteger(signInDelaySeconds) && signInDelaySeconds >= 0, "signInDelaySeconds must be whole seconds");
+  const pendingDelays = new AbortController();
   const close = async () => {
+    pendingDelays.abort();
     report.participant = { ...report.participant as object, tokenReads, localManagerStarted: false };
     const errors: unknown[] = [];
     const closeServer = async (server: Server | undefined) => {
@@ -84,6 +91,9 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
       response.setHeader("content-type", "application/json");
       if (request.url === "/jwks") return void response.end(JSON.stringify({ keys: [jwk] }));
       if (request.url !== "/api/auth/token") { response.writeHead(404); response.end("{}"); return; }
+      if (signInDelaySeconds) {
+        try { await sleep(signInDelaySeconds * 1000, undefined, { signal: pendingDelays.signal }); } catch { request.destroy(); return; }
+      }
       if (request.headers.authorization !== `Bearer ${session}`) { response.writeHead(401); response.end("{}"); return; }
       try {
         tokenReads++;
