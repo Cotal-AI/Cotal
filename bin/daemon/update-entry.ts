@@ -22,7 +22,7 @@ import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.j
 import { connectorConfigDir, findMesh, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath, spaceFromSegment } from "@cotal-ai/workspace";
 import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
-import { boundedLinuxUpdater, cleanLinuxUpdate, linuxUpdateUnresolved } from "./update-linux.js";
+import { boundedLinuxUpdater, recheckLinuxUpdate } from "./update-linux.js";
 import { releaseWatcherActivation, usesHostedGenerationWatcher, waitForLegacySeats } from "./update-watcher-admission.js";
 import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLifecycle } from "./update-generation-win32.js";
 import { assertUpdateDaemon, hasUpdateDaemonLifetime, observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
@@ -415,7 +415,7 @@ const command = registry.resolve<Command>("command", "update");
 registry.unregister("command", "update");
 const composed: Command = { ...command, async run(args) {
   const bounded = boundedLinuxUpdater(process.env.COTAL_UPDATE_PARENT ? process.ppid : process.pid);
-  if (process.platform === "linux" && !bounded && args.values.check !== true && !args.values.auto && !args.values.notify && cleanLinuxUpdate() === "pending") throw new Error(linuxUpdateUnresolved);
+  if (process.platform === "linux" && !bounded && args.values.check !== true && !args.values.auto && !args.values.notify) recheckLinuxUpdate();
   const finishRollback = args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT;
   if (finishRollback) finishNativeStartupRollback();
   let hostedSpaces: string[] = [];

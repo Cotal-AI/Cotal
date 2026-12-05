@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { cleanLinuxUpdate, linuxUpdateReceipt, linuxUpdateUnresolved, startLinuxUpdate } from "../daemon/update-linux.js";
+import { cleanLinuxUpdate, linuxUpdateReceipt, recheckLinuxUpdate, startLinuxUpdate } from "../daemon/update-linux.js";
 import { updateActivationBlocked } from "@cotal-ai/workspace";
 
 assert.equal(process.platform, "linux");
@@ -18,6 +18,7 @@ const group = (pid: number) => readFileSync(`/proc/${pid}/cgroup`, "utf8").trim(
 const ctl = (...args: string[]) => execFileSync("systemctl", ["--user", ...args], { encoding: "utf8", timeout: 8000 }).trim();
 const root = (name: string) => join(home, name);
 const unit = () => `cotal-update-${JSON.parse(readFileSync(linuxUpdateReceipt(), "utf8")).id}.service`;
+const manualUpdate = () => spawnSync(process.execPath, ["bin/dist/cotal.js", "update", "--self", "--plain"], { encoding: "utf8", timeout: 20_000 });
 async function until<T>(read: () => T | undefined, ms = 15_000): Promise<T> {
   const end = performance.now() + ms;
   do {
@@ -47,7 +48,7 @@ writeFileSync(${JSON.stringify(journal)}, ${JSON.stringify(JSON.stringify(unfini
 spawn(process.execPath, [${JSON.stringify(child)}], {detached: true, stdio: 'ignore'});
 setInterval(() => {}, 1000);`);
   const birth = capture(sentinel.pid!);
-  startLinuxUpdate(process.execPath, fixture, preflight.version, 0, false, 3000);
+  startLinuxUpdate(process.execPath, fixture, preflight.version, 0, false, 20_000);
   ownedUnit = unit();
   const pids: number[] = await until(() => existsSync(marker) ? JSON.parse(readFileSync(marker, "utf8")) : undefined);
   const updaterGroup = group(pids[0]!);
@@ -55,22 +56,28 @@ setInterval(() => {}, 1000);`);
   assert.ok(pids.every(pid => group(pid) === updaterGroup));
   assert.notEqual(group(sentinel.pid!), updaterGroup);
   assert.equal(updateActivationBlocked(), true);
+  assert.throws(recheckLinuxUpdate, /automatic update is in progress.*runtime limit stops it by/);
+  const pending = manualUpdate();
+  assert.equal(pending.status, 2, pending.stdout || pending.stderr);
+  assert.match(pending.stdout + pending.stderr, /automatic update is in progress.*runtime limit stops it by/);
   const saved = readFileSync(journal, "utf8");
   // A temporary loss of the user bus cannot authorize recovery or say the updater stopped.
   const actualRuntime = process.env.XDG_RUNTIME_DIR, actualBus = process.env.DBUS_SESSION_BUS_ADDRESS;
   try {
     process.env.XDG_RUNTIME_DIR = home;
     process.env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${root("unavailable-bus")}`;
-    assert.throws(cleanLinuxUpdate);
+    assert.throws(recheckLinuxUpdate, /systemd user manager could not be queried.*Restore access.*cotal update --self/);
+    const refused = manualUpdate();
+    assert.equal(refused.status, 2, refused.stdout || refused.stderr);
+    assert.match(refused.stdout + refused.stderr, /systemd user manager could not be queried.*Restore access/);
     assert.ok(existsSync(linuxUpdateReceipt()));
     assert.equal(updateActivationBlocked(), true);
     assert.equal(readFileSync(journal, "utf8"), saved);
-    assert.match(linuxUpdateUnresolved, /Run `cotal update --self`/);
   } finally {
     if (actualRuntime === undefined) delete process.env.XDG_RUNTIME_DIR; else process.env.XDG_RUNTIME_DIR = actualRuntime;
     if (actualBus === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS; else process.env.DBUS_SESSION_BUS_ADDRESS = actualBus;
   }
-  await until(() => ctl("show", "-p", "SubState", "--value", ownedUnit!) === "failed" ? true : undefined);
+  await until(() => ctl("show", "-p", "SubState", "--value", ownedUnit!) === "failed" ? true : undefined, 25_000);
   assert.equal(cleanLinuxUpdate(), "settled");
   const outcome = JSON.parse(readFileSync(attempt, "utf8"));
   assert.equal(outcome.failures, 1);
@@ -81,7 +88,58 @@ setInterval(() => {}, 1000);`);
   assert.equal(capture(sentinel.pid!), birth);
   assert.equal(cleanLinuxUpdate(), "absent");
   assert.equal(JSON.parse(readFileSync(attempt, "utf8")).failures, 1);
-  console.log(JSON.stringify({ outcome, pids, updaterGroup, sentinel: sentinel.pid, journalPreserved: true, unavailableBusStayedFenced: true }));
+  writeFileSync(attempt, JSON.stringify(preflight));
+  rmSync(marker);
+  startLinuxUpdate(process.execPath, fixture, preflight.version, 0, false, 20_000);
+  ownedUnit = unit();
+  await until(() => existsSync(marker) ? true : undefined);
+  const nativeTools = root("native");
+  mkdirSync(nativeTools);
+  const systemctl = execFileSync("which", ["systemctl"], { encoding: "utf8" }).trim();
+  writeFileSync(join(nativeTools, "systemctl"), `#!/bin/sh
+${JSON.stringify(systemctl)} "$@" | sed 's/^KillSignal=9$/KillSignal=15/'
+`, { mode: 0o700 });
+  const path = process.env.PATH;
+  try {
+    process.env.PATH = `${nativeTools}:${path}`;
+    const refused = manualUpdate();
+    assert.equal(refused.status, 2, refused.stdout || refused.stderr);
+    assert.ok((refused.stdout + refused.stderr).includes(`systemctl --user stop ${ownedUnit}`));
+    assert.equal(updateActivationBlocked(), true);
+  } finally { process.env.PATH = path; }
+  ctl("stop", ownedUnit);
+  try { ctl("reset-failed", ownedUnit); } catch { /* systemd already unloaded the stopped unit */ }
+  await until(() => {
+    try { return ctl("show", "-p", "LoadState", "--value", ownedUnit!) === "not-found" ? true : undefined; }
+    catch (error) { return (error as { status?: number; stdout?: string }).status === 4 ? true : undefined; }
+  });
+  const resumed = manualUpdate();
+  assert.ok(!(resumed.stdout + resumed.stderr).includes("Automatic update custody unresolved"), "the named command reaches normal update checks after the unit is gone");
+  assert.equal(cleanLinuxUpdate(), "absent");
+  const interrupted = JSON.parse(readFileSync(attempt, "utf8"));
+  assert.equal(interrupted.result, "Automatic updater ended before completing");
+  assert.equal(interrupted.failures, 1);
+  assert.ok(interrupted.linuxInterrupted);
+  assert.equal(readFileSync(journal, "utf8"), saved);
+  assert.equal(capture(sentinel.pid!), birth);
+  const mainExit = root("main-exit.cjs");
+  const exitPermit = root("exit-permit");
+  rmSync(marker);
+  writeFileSync(mainExit, `const fs = require('node:fs');
+const {spawn} = require('node:child_process');
+const child = spawn(process.execPath, [${JSON.stringify(child)}], {detached: true, stdio: 'ignore'});
+child.unref();
+const wait = setInterval(() => { if (fs.existsSync(${JSON.stringify(exitPermit)})) clearInterval(wait); }, 25);`);
+  startLinuxUpdate(process.execPath, mainExit, preflight.version, 1, false, 20_000);
+  ownedUnit = unit();
+  await until(() => existsSync(marker) ? true : undefined);
+  const mainExitGroup = group(JSON.parse(readFileSync(marker, "utf8"))[0]);
+  writeFileSync(exitPermit, "");
+  await until(() => ctl("show", "-p", "SubState", "--value", ownedUnit!) === "exited" ? true : undefined);
+  assert.equal(cleanLinuxUpdate(), "settled");
+  assert.ok(!existsSync(`/sys/fs/cgroup${mainExitGroup.slice(3)}/cgroup.events`), "main exit drains detached descendants without ExitType=cgroup");
+  assert.equal(capture(sentinel.pid!), birth);
+  console.log(JSON.stringify({ outcome, interrupted, pids, updaterGroup, sentinel: sentinel.pid, journalPreserved: true, unavailableBusStayedFenced: true, mainExitDrained: true }));
 } finally {
   if (ownedUnit && existsSync(linuxUpdateReceipt())) {
     ctl("stop", ownedUnit);
