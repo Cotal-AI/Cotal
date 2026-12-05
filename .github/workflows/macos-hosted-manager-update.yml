@@ -5,17 +5,27 @@ on:
       coordinate:
         description: Installed source and expected custody
         type: choice
-        options: [baseline, retained, '0.192.0', '0.193.1']
+        options: [baseline, retained, '0.192.0', '0.193.1', failing-target]
         default: baseline
       offline_operation:
         description: Operation to verify after a retained update and crash
         type: choice
         options: [none, stop, remove, sign-out]
         default: none
+      failing_mode:
+        description: With failing-target, what the second version cannot start
+        type: choice
+        options: [owner, later, daemon, healthy]
+        default: owner
+      failing_method:
+        description: With failing-target, how the update is triggered
+        type: choice
+        options: [manual, automatic]
+        default: manual
 permissions:
   contents: read
 concurrency:
-  group: macos-hosted-update-${{ github.ref }}-${{ inputs.coordinate || 'retained' }}-${{ inputs.offline_operation || 'stop' }}
+  group: macos-hosted-update-${{ github.ref }}-${{ inputs.coordinate || 'retained' }}-${{ inputs.offline_operation || 'stop' }}-${{ inputs.failing_mode }}-${{ inputs.failing_method }}
   cancel-in-progress: true
 jobs:
   installed-service:
@@ -54,11 +64,27 @@ jobs:
         shell: bash
         env:
           COORDINATE: ${{ inputs.coordinate || 'retained' }}
+          FAILING_MODE: ${{ inputs.failing_mode }}
         run: |
+          if [[ "$COORDINATE" == failing-target && "$FAILING_MODE" == later ]]; then export COTAL_TEST_UPGRADE_FIXTURE_BREAK=owner-later; elif [[ "$COORDINATE" == failing-target && "$FAILING_MODE" != healthy ]]; then export COTAL_TEST_UPGRADE_FIXTURE_BREAK="$FAILING_MODE"; fi
           versions=0.151.2,0.151.3
           if [[ "$COORDINATE" == 0.19* ]]; then versions=0.151.2,0.193.2; fi
           COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true COTAL_TEST_UPGRADE_FIXTURE_VERSIONS="$versions" node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/hosted-update-packages" --workspace-source
+      - name: Update an installed LaunchAgent to a release that does not start
+        if: inputs.coordinate == 'failing-target'
+        shell: bash
+        env:
+          FAILING_MODE: ${{ inputs.failing_mode }}
+          FAILING_METHOD: ${{ inputs.failing_method }}
+        run: node scripts/automatic-update-failing-target.mjs "$RUNNER_TEMP/hosted-update-packages" "$RUNNER_TEMP/hosted-update-evidence" "$FAILING_MODE" "$FAILING_METHOD"
+      - name: Launchd view of the job
+        if: always() && inputs.coordinate == 'failing-target'
+        shell: bash
+        run: |
+          /bin/launchctl list | grep -i cotal > "$RUNNER_TEMP/hosted-update-evidence/launchctl-list.txt" || true
+          cp -R "$HOME/Library/LaunchAgents" "$RUNNER_TEMP/hosted-update-evidence/launchagents" 2>/dev/null || true
       - name: Update an occupied installed LaunchAgent
+        if: inputs.coordinate != 'failing-target'
         shell: bash
         env:
           COORDINATE: ${{ inputs.coordinate || 'retained' }}

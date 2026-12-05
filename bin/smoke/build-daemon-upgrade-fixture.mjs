@@ -7,9 +7,10 @@
 // Deployment is offline. --workspace-source copies the installed workspace dependency closure.
 // On Windows use --workspace-source and Node's bundled npm (no shell shim).
 // Native dependencies remain specific to the build host.
-// COTAL_TEST_UPGRADE_FIXTURE_BREAK=daemon|owner|manager makes the second version's service (daemon: owner and
+// COTAL_TEST_UPGRADE_FIXTURE_BREAK=daemon|owner|owner-later|manager makes the second version's service (daemon: owner and
 // worker, owner: only the owner process), or its Manager entry, throw at start while its --version and
-// pre-install check still pass.
+// pre-install check still pass. owner-later breaks the owner only while a file named break-owner exists in the Cotal
+// home, so an update can finish on the new release and the break shows at the next service start.
 // No cleanup is performed on failure: retain the output for inspection, then use a new path.
 import {
   copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync,
@@ -209,8 +210,9 @@ for (const version of versions) {
   const broken = process.env.COTAL_TEST_UPGRADE_FIXTURE_BREAK;
   if (broken && version === versions[1]) {
     const serve = ['dist/daemon/command.js', 'async function serve(args) {'];
-    const target = { daemon: [...serve, ''], owner: [...serve, 'if (!process.env.COTAL_DAEMON_WORKER_UNIT) '], manager: ['dist/daemon/manager-entry.js', 'async run(args) {', ''] }[broken];
-    if (!target) throw new Error('COTAL_TEST_UPGRADE_FIXTURE_BREAK must be daemon, owner or manager');
+    const target = { daemon: [...serve, ''], owner: [...serve, 'if (!process.env.COTAL_DAEMON_WORKER_UNIT) '],
+      'owner-later': [...serve, 'if (!process.env.COTAL_DAEMON_WORKER_UNIT && process.getBuiltinModule("node:fs").existsSync(process.getBuiltinModule("node:path").join(process.env.COTAL_HOME ?? process.getBuiltinModule("node:path").join(process.getBuiltinModule("node:os").homedir(), ".cotal"), "break-owner"))) '], manager: ['dist/daemon/manager-entry.js', 'async run(args) {', ''] }[broken];
+    if (!target) throw new Error('COTAL_TEST_UPGRADE_FIXTURE_BREAK must be daemon, owner, owner-later or manager');
     const file = join(build, target[0]);
     const source = readFileSync(file, 'utf8');
     if (source.split(target[1]).length !== 2) throw new Error(`The ${broken} break needs exactly one anchor in ${target[0]}`);

@@ -2,7 +2,9 @@
 // Update an installed native service to a release that cannot start it, then record what the user is left with.
 //   COTAL_TEST_UPGRADE_FIXTURE_BREAK=<mode> COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true \
 //     node bin/smoke/build-daemon-upgrade-fixture.mjs <fixture-dir> --workspace-source
-//   node scripts/automatic-update-failing-target.mjs <fixture-dir> <output-dir> <daemon|owner|healthy|second|newer|retry> <manual|automatic> [<extra-fixture-dir>]
+//   node scripts/automatic-update-failing-target.mjs <fixture-dir> <output-dir> <daemon|owner|later|healthy|second|newer|retry> <manual|automatic> [<extra-fixture-dir>]
+// later: the fixture is built with COTAL_TEST_UPGRADE_FIXTURE_BREAK=owner-later. The update finishes on 0.151.3 as `updated to`, then the file
+//   break-owner is created in the Cotal home and the service is restarted, so the start guard alone sees the three failed starts.
 // healthy is the control: a fixture built without a break must be selected, answer and be confirmed.
 // second: 0.151.2 -> 0.151.3 (starts, confirmed) -> 0.151.4, whose owner cannot start, so the fallback goes to the retained 0.151.3.
 //   The main fixture pair is healthy (0.151.2, 0.151.3); the extra pair (0.151.3, 0.151.4) is built with the owner break.
@@ -25,8 +27,8 @@ import { promisify } from 'node:util';
 import { configureCandidateRegistry } from './automatic-update-platform-baseline.mjs';
 
 const [packages, output, brokenMode, method, extra] = process.argv.slice(2);
-assert(packages && output && ['daemon', 'owner', 'healthy', 'second', 'newer', 'retry'].includes(brokenMode) && ['manual', 'automatic'].includes(method),
-  'usage: automatic-update-failing-target.mjs <fixture-dir> <output-dir> <daemon|owner|healthy|second|newer|retry> <manual|automatic> [<extra-fixture-dir>]');
+assert(packages && output && ['daemon', 'owner', 'later', 'healthy', 'second', 'newer', 'retry'].includes(brokenMode) && ['manual', 'automatic'].includes(method),
+  'usage: automatic-update-failing-target.mjs <fixture-dir> <output-dir> <daemon|owner|later|healthy|second|newer|retry> <manual|automatic> [<extra-fixture-dir>]');
 assert(['second', 'newer', 'retry'].includes(brokenMode) === Boolean(extra), 'second, newer and retry need the extra fixture, the others none');
 assert(brokenMode !== 'retry' || method === 'manual', 'retry runs the command the manual sentence names');
 assert(brokenMode !== 'newer' || method === 'automatic', 'newer observes the automatic update');
@@ -201,7 +203,12 @@ try {
     if (method === 'manual') { channel.latest = target; await cli('update', '--self'); await observeUntilQuiet(unit, () => true, 10 * 60_000); }
     else { await startScheduler(unit, target); await observeUntilQuiet(unit, isDone); }
   };
+  const controlUnit = verb => process.platform === 'linux'
+    ? spawnSync('systemctl', ['--user', '--no-ask-password', verb, unit], { encoding: 'utf8', timeout: 150_000 })
+    : verb === 'restart' ? spawnSync('/bin/launchctl', ['kickstart', '-k', `gui/${process.getuid()}/${unit}`], { encoding: 'utf8', timeout: 150_000 })
+      : spawnSync(process.execPath, [entry, 'daemon', verb, ...(verb === 'stop' ? ['--yes'] : []), '--json'], { encoding: 'utf8', timeout: 150_000, env });
   const restartUnit = async accepted => {
+    if (brokenMode === 'later') writeFileSync(join(cotalHome, 'break-owner'), '', { mode: 0o600 });
     // The update was accepted. A broken owner shows up when the unit next starts, as after a reboot.
     const restarted = process.platform === 'linux'
       ? spawnSync('systemctl', ['--user', '--no-ask-password', 'restart', unit], { encoding: 'utf8', timeout: 150_000 })
@@ -226,13 +233,13 @@ try {
     report.retirement = { generations: names.filter(name => /^[a-f0-9]{32}$/.test(name)), marks: names.filter(name => /^\.(left|confirmed)-/.test(name)), descriptor: descriptor ? read(join(generationStore, descriptor)) : undefined };
     const restarts = [];
     for (let i = 0; i < 3; i++) {
-      spawnSync('systemctl', ['--user', '--no-ask-password', 'restart', unit], { encoding: 'utf8', timeout: 150_000 });
+      controlUnit('restart');
       const row = await waitReady(back);
       restarts.push({ version: row?.daemon.version, state: row?.daemon.state, error: row?.daemon.error });
     }
-    spawnSync('systemctl', ['--user', '--no-ask-password', 'stop', unit], { encoding: 'utf8', timeout: 150_000 });
+    controlUnit('stop');
     const down = await sample(unit);
-    spawnSync('systemctl', ['--user', '--no-ask-password', 'start', unit], { encoding: 'utf8', timeout: 150_000 });
+    controlUnit('start');
     const cold = await waitReady(back);
     report.afterRetirement = { restarts, whileStopped: { state: down.daemon.state, error: down.daemon.error }, cold: { version: cold?.daemon.version, state: cold?.daemon.state, error: cold?.daemon.error }, nrestarts: native(unit).NRestarts };
   };
@@ -252,7 +259,7 @@ try {
   if (brokenMode !== 'daemon' && brokenMode !== 'healthy' && accepted(first)) {
     report.updateAccepted = report.samples.at(-1);
     await restartUnit(`updated to ${first}`);
-    if (process.platform === 'linux' && ['owner', 'second'].includes(brokenMode)) await afterFallback(brokenMode === 'second' ? B : A, brokenMode === 'second' ? 1 : 0);
+    if (brokenMode === 'later' || process.platform === 'linux' && ['owner', 'second'].includes(brokenMode)) await afterFallback(brokenMode === 'second' ? B : A, brokenMode === 'second' ? 1 : 0);
   }
   if (brokenMode === 'retry') {
     const sentence = read(attemptFile)?.result;
@@ -340,7 +347,7 @@ try {
     ...(brokenMode === 'daemon' ? {} : {
       failedGenerationRemoved: report.store.generations === (brokenMode === 'second' ? 1 : 0),
       // The mark of a generation the guard left stays, with the descriptor: it keeps selection on the installed tree.
-      ...(process.platform === 'linux' ? (() => {
+      ...(report.afterRetirement ? (() => {
         const back = brokenMode === 'second' ? B : A, after = report.afterRetirement, kept = report.retirement;
         return {
           // (a) three restarts after the fallback and after retirement: each starts and the daemon answers as the version Cotal went back to
