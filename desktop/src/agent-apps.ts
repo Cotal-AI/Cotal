@@ -200,6 +200,7 @@ export class AgentApps {
   private progress(name: string, kind: "installing" | "updating" | "signing-in"): (line: string) => void {
     return line => {
       const current = this.activity.get(name);
+      if (kind === "updating" && line === "Starting OpenAI’s installer…") this.host.announce("Updating Codex.");
       const url = kind === "signing-in" ? signInUrl(line) : undefined;
       this.activity.set(name, { kind, line, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
       this.host.changed();
@@ -232,7 +233,7 @@ export class AgentApps {
     const kind = replace ? "updating" : "installing";
     this.activity.set(name, { kind }); this.message = ""; this.host.changed();
     this.lastIdlePickup = -Infinity;
-    this.host.announce(replace ? "Updating Codex." : `Installing ${title}.`);
+    this.host.announce(replace ? "Checking Codex." : `Installing ${title}.`);
     try {
       const result = await appRequest({ op: "agent-app-install", name, ...(replace ? { replace } : {}) }, this.progress(name, kind));
       if (replace && (!result.app || result.app.state === "missing")) throw new Error("Cotal could not verify the installed Codex.");
@@ -305,10 +306,10 @@ export class AgentApps {
     try {
       await invoke("open_codex_recovery");
       this.activity.set(name, { ...activity, recovery: undefined });
-    } catch {
-      this.activity.set(name, activity);
-      this.message = "The Codex folder couldn’t be opened.";
-      this.host.announce(this.message);
+    } catch (error) {
+      const message = refusalMessage(error);
+      this.activity.set(name, { ...activity, message, recovery: "check-again" });
+      this.host.announce(message);
     } finally { this.host.changed(); }
   }
 

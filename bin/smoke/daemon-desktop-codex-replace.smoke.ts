@@ -8,7 +8,8 @@ import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { mkSecretDir, writeSecretFileCreateOnly } from "@cotal-ai/core";
+import { mkSecretDir, registry, writeSecretFileCreateOnly, type Connector } from "@cotal-ai/core";
+import { ConnectorInventory } from "../../implementations/manager/src/connector-inventory.js";
 import { homeCotalDir, OFFICIAL_CONNECTORS, resolveOnPath } from "@cotal-ai/workspace";
 import { desktopAppBinary } from "../daemon/desktop-agent-apps.js";
 import { resolveHarness } from "../../implementations/manager/src/harness-resolution.js";
@@ -197,6 +198,7 @@ try {
   const codex = join(bin, "codex.exe");
   assert.equal(desktopAppBinary({ name: "codex", pkg: OFFICIAL_CONNECTORS.codex }, "codex"), codex, "sign-in uses the standalone executable");
   assert.equal(resolveHarness("codex", ["codex"], { codex: join(npm.prefix, "codex.cmd") }, lookup).binaries.codex, codex);
+  await verifyManagerBootPin(path, codex);
   const connector = new URL("../../extensions/connector-codex/dist/index.js", import.meta.url).href;
   const statusAndLaunch = `
     import assert from 'node:assert/strict';
@@ -233,6 +235,35 @@ try {
 } finally {
   await census?.close();
   rmSync(root, { force: true, recursive: true });
+}
+
+/** A selected Codex at boot must not become an ordinary pinned Path executable on refresh. */
+async function verifyManagerBootPin(path: string, executable: string) {
+  registry.register({ kind: "connector", name: "codex", requires: ["codex"], buildLaunch: () => ({ command: "codex", args: [] }) } as Connector);
+  const previous = process.env.PATH;
+  process.env.PATH = path;
+  const saved = readFileSync(record);
+  try {
+    const inventory = new ConnectorInventory(
+      { execution: "runtime", installedExtensions: false, expectedConnectorGeneration: "" },
+      { seatLaunch: { classSpawnEnabled: () => true }, harnessResolution: { forgetCatalog: () => {} } } as unknown as ConstructorParameters<typeof ConnectorInventory>[1],
+      () => undefined,
+    );
+    const selected = () => inventory.connectorStatuses.find(row => row.agent === "codex")?.binaries.codex;
+    await inventory.inspectConnectorsAtBoot();
+    assert.equal(selected(), executable);
+    rmSync(record);
+    await inventory.refreshConnectors("codex");
+    assert.match(selected() ?? "", /\\npm\\codex\.cmd$/i, "boot selection did not pin the standalone path after the record was removed");
+    writeFileSync(record, saved);
+    await inventory.refreshConnectors("codex");
+    assert.equal(selected(), executable, "a restored verified selection supersedes the Path pin");
+    console.log("[Codex smoke] Manager inventory boot and refresh preserve the Codex pin rule");
+  } finally {
+    writeFileSync(record, saved);
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+  }
 }
 
 async function verifyReplacementRefusals(census: Awaited<ReturnType<typeof watchCodexProcesses>>) {
