@@ -420,13 +420,14 @@ async function codexConsoleCells() {
     done(null);
   });
   check(!stopped.stopFailure && stopped.code === 1, "taskkill includes descendants and waits for console exit");
-  let observedExit: number | undefined;
-  const alreadyExited = await stopCodexConsole("taskkill.exe", 123, Promise.resolve(1), () => observedExit,
+  let recordExit!: (code: number) => void;
+  const exitsAfterKill = new Promise<number>(resolve => { recordExit = resolve; });
+  const alreadyExited = await stopCodexConsole("taskkill.exe", 123, exitsAfterKill, () => undefined,
     () => assert.fail("an exited console needs no fallback"), (_file, _args, _options, done) => {
-      observedExit = 1;
       done(new Error("process already exited"));
+      queueMicrotask(() => recordExit(1));
     });
-  check(!alreadyExited.stopFailure && alreadyExited.code === 1, "a taskkill error does not hide an exit already observed");
+  check(!alreadyExited.stopFailure && alreadyExited.code === 1, "a taskkill error does not hide a later console exit event");
   const started = Date.now();
   let closed = false;
   const unconfirmed = await Promise.race([
