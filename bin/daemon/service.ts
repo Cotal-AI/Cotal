@@ -180,6 +180,83 @@ function hasDaemonConnectIntent(space: string, home: string): boolean {
   return intentSpace(daemonConnectIntentFile(space, home)) === space;
 }
 
+function cancel(l: Live): void {
+  l.abort.abort();
+  // Source close aborts its own credential pull. Retain that first close promise, because
+  // a second close may return before the first one's pull has settled.
+  l.sourceClosing ??= l.source?.close().catch(() => {});
+}
+
+async function teardown(l: Live): Promise<void> {
+  l.closing ??= (async () => {
+    const ep = l.endpoint;
+    cancel(l);
+    l.endpoint = undefined; l.source = undefined; l.brokerUp = false; l.flush = undefined;
+    const drains = [...l.serving].map((handle) => handle.stop().catch(() => {}));
+    await ep?.stop().catch(() => {});
+    await Promise.all(drains);
+    l.serving.clear();
+    await l.sourceClosing;
+    await l.readying;
+  })();
+  await l.closing;
+  l.closing = undefined;
+}
+
+/** Ask the space to accept this witness as ready, on a fresh access bearer from the source, under
+ *  one persisted ready request per witness. Sets `connected` only if the broker is still up. */
+async function ready(l: Live, space: string, witness: ServiceRegistrationWitness, store: SecretStore, dir: string): Promise<void> {
+  const signal = l.abort.signal;
+  signal.throwIfAborted();
+  const provider = resolveAuthProvider();
+  const flush = l.flush;
+  if (!flush) { l.state = "unavailable"; return; }
+  await flush();
+  signal.throwIfAborted();
+  const requestId = await readyRequestId(store, witness);
+  if (requestId === undefined) { l.state = "local-state-error"; return; }
+  let token: string;
+  try { token = await l.source!.bearer(); } catch { return sourceFailed(l); }
+  let answer;
+  try {
+    answer = (await provider.serviceEndpointAuthority!({ store, dir, request: { v: 1, kind: "service-endpoint-authority", operation: "ready", requestId,
+      space, accountPublicKey: witness.accountPublicKey, endpoint: witness.endpoint, instanceId: witness.instanceId, witness },
+      proof: { kind: "service-access", token }, signal })).result;
+  } catch (e) {
+    if (!(e instanceof ServiceAuthorityTransportError)) { /* a local failure: no claim */ }
+    l.state = "unavailable";
+    return;
+  }
+  if (answer.state === "ready") {
+    if (l.brokerUp && l.endpoint && l.flush === flush && l.serving.size > 0) l.state = "connected";
+    else if (l.state !== "unavailable") l.state = "connecting";
+    return;
+  }
+  if (answer.state === "denied" && answer.reason === "rate-limited") { l.state = "unavailable"; return; }
+  l.state = "ended";
+  l.reason = answer.state === "denied" && ENDED.has(answer.reason) ? answer.reason : "unrecognized";
+  // Do not await teardown from inside the ready promise it must settle.
+  setImmediate(() => void teardown(l));
+}
+
+/** Start a `ready` for the current broker connection, at most one at a time. Never rejects: a
+ *  failure leaves the state not connected. */
+function readyOnce(l: Live, space: string, witness: ServiceRegistrationWitness, store: SecretStore, dir: string): Promise<void> {
+  l.readying ??= ready(l, space, witness, store, dir)
+    .catch(() => { if (l.state !== "ended") l.state = "unavailable"; })
+    .finally(() => { l.readying = undefined; });
+  return l.readying;
+}
+
+function sourceFailed(l: Live, error?: unknown): void {
+  const s = l.source?.state();
+  if (error instanceof ServiceAccessNotYetValidError) l.state = "credential-not-yet-valid";
+  else if (s?.state === "ended") { l.state = "ended"; l.reason = ENDED.has(s.reason) ? s.reason : "unrecognized"; }
+  else if (s?.state === "unavailable" && s.cause === "store") l.state = "local-state-error";
+  else if (s?.state === "unavailable" && s.cause === "credential-expired") l.state = "credential-expired";
+  else l.state = "unavailable";
+}
+
 export function createServiceConnections(home: string = homeCotalDir(), observe?: ObserveWrite): ServiceConnections {
   const live = new Map<string, Live>();
   const queue = new Map<string, Promise<unknown>>();
@@ -206,83 +283,6 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
 
   /** State changes from endpoint callbacks between awaits; read it fresh. */
   const stateOf = (l: Live): ServiceConnectionState => l.state;
-
-  function cancel(l: Live): void {
-    l.abort.abort();
-    // Source close aborts its own credential pull. Retain that first close promise, because
-    // a second close may return before the first one's pull has settled.
-    l.sourceClosing ??= l.source?.close().catch(() => {});
-  }
-
-  async function teardown(l: Live): Promise<void> {
-    l.closing ??= (async () => {
-      const ep = l.endpoint;
-      cancel(l);
-      l.endpoint = undefined; l.source = undefined; l.brokerUp = false; l.flush = undefined;
-      const drains = [...l.serving].map((handle) => handle.stop().catch(() => {}));
-      await ep?.stop().catch(() => {});
-      await Promise.all(drains);
-      l.serving.clear();
-      await l.sourceClosing;
-      await l.readying;
-    })();
-    await l.closing;
-    l.closing = undefined;
-  }
-
-  /** Ask the space to accept this witness as ready, on a fresh access bearer from the source, under
-   *  one persisted ready request per witness. Sets `connected` only if the broker is still up. */
-  async function ready(l: Live, space: string, witness: ServiceRegistrationWitness, store: SecretStore, dir: string): Promise<void> {
-    const signal = l.abort.signal;
-    signal.throwIfAborted();
-    const provider = resolveAuthProvider();
-    const flush = l.flush;
-    if (!flush) { l.state = "unavailable"; return; }
-    await flush();
-    signal.throwIfAborted();
-    const requestId = await readyRequestId(store, witness);
-    if (requestId === undefined) { l.state = "local-state-error"; return; }
-    let token: string;
-    try { token = await l.source!.bearer(); } catch { return sourceFailed(l); }
-    let answer;
-    try {
-      answer = (await provider.serviceEndpointAuthority!({ store, dir, request: { v: 1, kind: "service-endpoint-authority", operation: "ready", requestId,
-        space, accountPublicKey: witness.accountPublicKey, endpoint: witness.endpoint, instanceId: witness.instanceId, witness },
-        proof: { kind: "service-access", token }, signal })).result;
-    } catch (e) {
-      if (!(e instanceof ServiceAuthorityTransportError)) { /* a local failure: no claim */ }
-      l.state = "unavailable";
-      return;
-    }
-    if (answer.state === "ready") {
-      if (l.brokerUp && l.endpoint && l.flush === flush && l.serving.size > 0) l.state = "connected";
-      else if (l.state !== "unavailable") l.state = "connecting";
-      return;
-    }
-    if (answer.state === "denied" && answer.reason === "rate-limited") { l.state = "unavailable"; return; }
-    l.state = "ended";
-    l.reason = answer.state === "denied" && ENDED.has(answer.reason) ? answer.reason : "unrecognized";
-    // Do not await teardown from inside the ready promise it must settle.
-    setImmediate(() => void teardown(l));
-  }
-
-  /** Start a `ready` for the current broker connection, at most one at a time. Never rejects: a
-   *  failure leaves the state not connected. */
-  function readyOnce(l: Live, space: string, witness: ServiceRegistrationWitness, store: SecretStore, dir: string): Promise<void> {
-    l.readying ??= ready(l, space, witness, store, dir)
-      .catch(() => { if (l.state !== "ended") l.state = "unavailable"; })
-      .finally(() => { l.readying = undefined; });
-    return l.readying;
-  }
-
-  function sourceFailed(l: Live, error?: unknown): void {
-    const s = l.source?.state();
-    if (error instanceof ServiceAccessNotYetValidError) l.state = "credential-not-yet-valid";
-    else if (s?.state === "ended") { l.state = "ended"; l.reason = ENDED.has(s.reason) ? s.reason : "unrecognized"; }
-    else if (s?.state === "unavailable" && s.cause === "store") l.state = "local-state-error";
-    else if (s?.state === "unavailable" && s.cause === "credential-expired") l.state = "credential-expired";
-    else l.state = "unavailable";
-  }
 
   /** Any throw inside a connect leaves nothing running: the endpoint and source are torn down and
    *  the answer is a fixed failure classification. */
