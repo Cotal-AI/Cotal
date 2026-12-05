@@ -712,10 +712,10 @@ export function connectorConfigDir(): string {
   return (id && (pinnedRoot(id) ?? inheritedWrite(id))) ?? selectedConnectorConfig();
 }
 
-/** Prove that this installation selected a connector copy for the release it is running. */
-export function hasCurrentConnectorSelection(): boolean {
+/** Prove that this installation selected its running release, or allow layouts without retention. */
+export function hasCurrentConnectorSelection({ allowUnretained = false } = {}): boolean {
   const id = identity();
-  return id !== undefined && currentConfig(id) !== undefined;
+  return id === undefined ? allowUnretained : currentConfig(id) !== undefined;
 }
 
 /** Describe a retained installation's read-only inventory when its current set is absent. */

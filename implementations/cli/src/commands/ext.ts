@@ -496,8 +496,8 @@ async function installExtensionSetOnCopy(
     if (result.status !== 0) {
       const localFailure = opts?.localOperand === undefined ? undefined : localTarballFailure(result.output, npmPrefix, requests[0]!, opts.localOperand);
       const stopped = result.status !== null && !pendingMutation;
-      const reason = stopped && opts?.automatic ? (await import("./update-release.js")).npmRegistryFailure(result.output) : undefined;
-      throw new Error(localFailure ?? `extension set npm install failed: ${npmInstallFailure(result.output, result.scrub)}`, reason ? { cause: reason } : undefined);
+      const reason = stopped ? (await import("./update-release.js")).npmRegistryFailure(result.output) : undefined;
+      throw new Error(localFailure ?? `extension set npm install failed: ${npmInstallFailure(result.output, result.scrub, reason)}`, reason ? { cause: reason } : undefined);
     }
     recordRegistryArchives(npmPrefix, archives);
     process.env.XDG_CONFIG_HOME = stage.config;
@@ -718,7 +718,8 @@ async function installCandidate(pkg: string, resolved: string, dir: string, reco
   // realpath would escape the prefix and Node could no longer resolve the linked core from it.
   const r = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", resolved], dir, seeding);
   if (r.status !== 0) {
-    fail(pkg, `npm install failed: ${npmInstallFailure(r.output, r.scrub)}`);
+    const reason = (await import("./update-release.js")).npmRegistryFailure(r.output);
+    fail(pkg, `npm install failed: ${npmInstallFailure(r.output, r.scrub, reason)}`);
   }
 
   return verifyCandidate(pkg, resolved, dir, recorded, seeding, staged, note);
@@ -865,11 +866,11 @@ function localTarballFailure(output: string, prefix: string, request: ExtensionI
     "For distribution, use a dependency npm can install from a registry.";
 }
 
-/** Why `npm install` did not finish, as one line. A spawn that cannot find npm says so. Any other
- *  output keeps its last lines, joined, so a stored seed reason never carries a newline. */
-function npmInstallFailure(output: string, scrub?: (text: string) => string): string {
+/** Why `npm install` did not finish, as one line for the stored seed reason. */
+function npmInstallFailure(output: string, scrub?: (text: string) => string, reason?: string): string {
   const lines = output.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
   if (lines.some((line) => /^spawn error: spawn npm ENOENT\b/.test(line))) return "npm is not on PATH";
+  if (reason === "unreachable" || reason === "timeout") return "npm could not reach the configured registry";
   const tail = lines.slice(-8).join(" ");
   return tail ? scrub?.(tail) ?? tail : "npm install produced no output";
 }
