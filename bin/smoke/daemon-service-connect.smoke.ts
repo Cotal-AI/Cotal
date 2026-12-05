@@ -7117,34 +7117,66 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             const secondAfter = resultOf(await ask(paths.socket, { op: "manager-status", space: OFF }));
             check("U2 update waits for both hosted Managers to answer again", secondAfter.state === "answering");
           } else {
-            await npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", join(upgradeFixture!, "cotal-ai-0.151.3.tgz")]);
-            if (process.argv.includes("--generation-cold-seed-repro")) {
-              const payload = join(globalPrefix, "lib/node_modules/cotal-ai/seeded-connectors/claude");
-              renameSync(payload, `${payload}.held`);
-              try {
-                await sleep(8000);
-                const held = await cli("status", "--space", ON);
-                const row = held.doc.result?.managers?.[0];
-                check("3A replacement restarts before reconcile and refuses stale connectors without an old Manager", held.doc.result?.version === "0.151.3" && row?.state === "refused" && row?.pid === undefined && /reconcil|seed/i.test(String(row?.reason)), held);
-              } finally { renameSync(`${payload}.held`, payload); }
-              // Recovery must happen on the daemon's backed-off retry, without another setup.
-              let recovered: Awaited<ReturnType<typeof cli>> | undefined;
-              for (let i = 0; i < 240; i++) {
-                recovered = await cli("status", "--space", ON);
-                if (recovered.doc.result?.managers?.[0]?.state === "answering") break;
-                await sleep(500);
-              }
-              check("3A failed startup reconciliation retries into an answering new-generation Manager", recovered?.doc.result?.version === "0.151.3" && recovered?.doc.result?.managers?.[0]?.state === "answering", recovered);
-              return;
-            }
+            const archive = join(upgradeFixture!, "cotal-ai-0.151.3.tgz");
+            const coldSeed = process.argv.includes("--generation-cold-seed-repro");
             if (connectorUpgrade) {
-              const payload = join(globalPrefix, "lib/node_modules/cotal-ai/seeded-connectors/claude");
-              renameSync(payload, `${payload}.held`);
+              const stagedPrefix = join(root, "staged-upgrade");
+              const staged = join(stagedPrefix, "lib/node_modules/cotal-ai");
+              const installed = dirname(dirname(cliEntry));
+              await npmRun(["install", "-g", "--prefix", stagedPrefix, "--ignore-scripts", archive]);
+              const payload = "seeded-connectors/claude";
+              const program = "dist/cotal-program.js";
+              const hold = (relative: string) => renameSync(join(staged, relative), join(staged, `${relative}.held`));
+              const release = (relative: string) => renameSync(join(installed, `${relative}.held`), join(installed, relative));
+              hold(payload);
+              if (!coldSeed) hold(program);
+              const before = resultOf(await ask(paths.socket, { op: "status" }));
+              const waitForStatus = async (matches: (status: Record<string, any>) => boolean) => {
+                const deadline = Date.now() + 120_000;
+                let observed: Record<string, any> = {};
+                do {
+                  const frame = await ask(paths.socket, { op: "status" }, 1000).catch(() => undefined);
+                  if (frame?.ok) {
+                    observed = resultOf(frame);
+                    if (matches(observed)) return observed;
+                  }
+                  await sleep(250);
+                } while (Date.now() < deadline);
+                throw new Error(`expected replacement state was not observed: ${JSON.stringify(observed)}`);
+              };
+              const managerIn = (status: Record<string, any>) => status.managers?.find((row: any) => row.space === ON);
+              const hasRunningSeats = (status: Record<string, any>) => status.agents?.some((row: any) =>
+                row.space === ON && row.agents?.some((agent: any) => agent.state === "running")) ?? false;
+              const persona = join(daemonManagerRoot(ON, home), ".cotal", "agents", "default.md");
+              const personaBefore = readFileSync(persona, "utf8");
+              assert.equal(hasRunningSeats(before), false);
+              // Publish B only after both obstructions are in place.
+              renameSync(installed, join(stagedPrefix, "previous"));
+              renameSync(staged, installed);
               try {
-                await sleep(5000);
-                const held = await cli("status", "--space", ON);
-                check("U0 missing replacement connector blocks activation without stopping old daemon", held.doc.result?.version === "0.151.2" && held.doc.result?.managers?.[0]?.state === "answering", held);
-              } finally { renameSync(`${payload}.held`, payload); }
+                if (!coldSeed) {
+                  try {
+                    const held = await waitForStatus(status => status.generation?.installed === "0.151.3"
+                      && status.generation.waiting.includes("entry verification did not confirm its version"));
+                    const row = managerIn(held);
+                    check("U0 an unverifiable replacement leaves the original daemon and Manager answering",
+                      held.version === "0.151.2" && held.pid === before.pid && row?.state === "answering"
+                      && row.pid === manager.pid && row.instanceId === manager.instanceId && !hasRunningSeats(held), held);
+                  } finally { release(program); }
+                }
+                const held = await waitForStatus(status => status.version === "0.151.3" && managerIn(status)?.state === "refused");
+                const row = managerIn(held);
+                check("3A replacement restarts before reconcile and refuses stale connectors without an old Manager",
+                  held.pid !== before.pid && row.pid === undefined && row.hostingIntent === true
+                  && /reconcil|seed/i.test(String(row.reason)) && !hasRunningSeats(held)
+                  && readFileSync(persona, "utf8") === personaBefore, held);
+              } finally { release(payload); }
+              const recovered = await waitForStatus(status => status.version === "0.151.3" && managerIn(status)?.state === "answering");
+              check("3A failed startup reconciliation retries into an answering new-generation Manager",
+                !hasRunningSeats(recovered) && readFileSync(persona, "utf8") === personaBefore, recovered);
+              if (coldSeed) return;
+            } else {
+              await npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", archive]);
             }
           }
           if (activeTarget) {
