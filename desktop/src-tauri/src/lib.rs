@@ -126,6 +126,8 @@ pub enum DesktopRequest {
     Disconnect { space: String },
     #[serde(rename = "service-status")]
     ServiceStatus { space: String },
+    #[serde(rename = "manager-start")]
+    ManagerStart { space: String },
     #[serde(rename = "agent-apps")]
     AgentApps {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -205,7 +207,8 @@ impl DesktopRequest {
             | Self::Register { space }
             | Self::Connect { space }
             | Self::Disconnect { space }
-            | Self::ServiceStatus { space } => {
+            | Self::ServiceStatus { space }
+            | Self::ManagerStart { space } => {
                 if space.is_empty()
                     || space.len() > 64
                     || !space
@@ -254,7 +257,7 @@ impl DesktopRequest {
 
     pub fn timeout_seconds(&self) -> u64 {
         // An installer may run for 15 minutes and a browser sign-in for 10; the service stops either first.
-        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::AgentAppInstall { .. } | Self::AgentAppSignIn { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
+        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::ManagerStart { .. } | Self::AgentAppInstall { .. } | Self::AgentAppSignIn { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
             1200
         } else if matches!(self, Self::Stop { .. }) {
             300
@@ -369,6 +372,9 @@ mod tests {
         let start = serde_json::from_str::<DesktopRequest>(r#"{"op":"start"}"#).unwrap();
         assert!(start.validate().is_ok());
         assert_eq!(serde_json::to_value(start).unwrap(), serde_json::json!({"op": "start"}));
+        let manager_start = serde_json::from_str::<DesktopRequest>(r#"{"op":"manager-start","space":"team"}"#).unwrap();
+        assert!(manager_start.validate().is_ok());
+        assert_eq!(serde_json::to_value(manager_start).unwrap(), serde_json::json!({"op":"manager-start","space":"team"}));
         let service = serde_json::from_str::<DesktopRequest>(r#"{"op":"service"}"#).unwrap();
         assert!(service.validate().is_ok());
         let remove = serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service"}"#).unwrap();

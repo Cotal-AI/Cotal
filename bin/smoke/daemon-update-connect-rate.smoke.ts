@@ -485,7 +485,19 @@ try {
     const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(c.store, ON))!, idpOrigin, "machine-owner");
     assert.ok(restrictedCliUid);
     grantActor(c.stateDir, { owner, actor: "cli", lifecycleUid: restrictedCliUid, scope: ["supervise", "spawn"], allowSubscribe: [], allowPublish: [] });
-    assert.equal((await start()).state, "answering");
+    if (process.env.SPAWN_GRANT_FIXTURE) {
+      const afterGrant = await managerViaDaemon({ paths }, { op: "manager-status", space: ON }) as HostedManager;
+      assert.equal(afterGrant.state, "refused");
+      const bridge = spawn(process.execPath, [cliEntry, "daemon", "desktop"], { cwd: participant, env: childEnv, stdio: ["pipe", "pipe", "pipe"], timeout: 100_000 });
+      let output = "", errors = "";
+      bridge.stdout.on("data", chunk => { output += String(chunk); });
+      bridge.stderr.on("data", chunk => { errors += String(chunk); });
+      bridge.stdin.end(JSON.stringify({ op: "manager-start", space: ON }) + "\n");
+      assert.equal(await new Promise(resolve => bridge.once("close", resolve)), 0, errors);
+      const frame = JSON.parse(output.trim().split("\n").at(-1)!);
+      assert.ok(frame.ok && frame.result?.state === "answering", output);
+      writeFileSync(process.env.SPAWN_GRANT_FIXTURE, JSON.stringify({ space: ON, refused: afterGrant, started: frame.result }), { mode: 0o600 });
+    } else assert.equal((await start()).state, "answering");
     check("a supervise-only Manager is refused once and recovers after explicit retry with spawn scope", true);
   } else {
 

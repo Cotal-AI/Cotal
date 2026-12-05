@@ -3386,6 +3386,27 @@ process.stdin.once('data', () => {
               assert.equal(connected.code, 0, JSON.stringify(connected));
               assert.equal(connected.doc.result?.state, "connected");
               assert.ok(existsSync(intentFile(ON)), "positive control: accepted service records its connection intent");
+              if (process.env.PARTIAL_REMOVAL_FIXTURE) {
+                const store = join(home, "daemon", spaceSegment(ON), "service-store");
+                const held = `${store}.held`;
+                renameSync(store, held);
+                writeFileSync(store, "invalid store", { mode: 0o600 });
+                let disconnected;
+                try {
+                  const reply = await exchangeDesktopRequest({ paths }, { op: "service-disconnect", space: ON });
+                  assert.ok(reply.ok);
+                  assert.equal(resultOf(reply).state, "local-state-error");
+                  assert.equal(existsSync(intentFile(ON)), false);
+                  assert.ok(existsSync(store));
+                  disconnected = resultOf(reply);
+                } finally { rmSync(store); renameSync(held, store); }
+                const retried = await exchangeDesktopRequest({ paths }, { op: "service-disconnect", space: ON });
+                assert.ok(retried.ok);
+                assert.equal(resultOf(retried).state, "disconnected");
+                assert.equal(existsSync(store), false);
+                writeFileSync(process.env.PARTIAL_REMOVAL_FIXTURE, JSON.stringify({ space: ON, disconnected, repaired: resultOf(retried) }), { mode: 0o600 });
+                return;
+              }
               const instanceId = connected.doc.result.manager.instanceId as string;
               const seatName = `direct_withdrawal_${mode ?? "supported"}`;
               const seat = spawn(process.execPath, [cliEntry, "spawn", "--on", instanceId, "--space", ON, "--harness", "daemon-smoke", "--name", seatName, "--no-events", "--detach", "--json"], { cwd: participant, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -3549,6 +3570,16 @@ process.stdin.once('data', () => {
             check(label, predicate(value), detail(value)); return value;
           };
           const hostedShape = process.argv.includes("--account-hosted");
+          if (process.argv.includes("--account-spawn-grant")) {
+            const grant = (scope: string[]) => grantActor(ctx[0]!.stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: cliLifecycle, scope, allowSubscribe: [], allowPublish: [] });
+            grant(["supervise"]);
+            accountDesired = true;
+            const before = await waitAccount(s => s.managers?.some((row: any) => row.space === ON && row.state === "refused" && /space owner must grant.*spawn scope/.test(row.lastRefusal ?? "")), "The account's Manager is refused without spawn permission");
+            assert.ok(before.managers?.some((row: any) => row.space === ON && row.state === "refused"));
+            grant(["supervise", "spawn"]);
+            await waitAccount(s => s.managers?.some((row: any) => row.space === ON && row.state === "answering"), "Account polling starts the Manager after the grant without a Desktop request");
+            return;
+          }
           const stopStatusPoll = retiredAppRuntime ? pollStartupStatus(paths.socket) : undefined;
           try {
             accountDesired = true;
