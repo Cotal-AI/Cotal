@@ -1,4 +1,4 @@
-import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
@@ -32,7 +32,7 @@ function pnpmKey(nodeHash: string, root: string, source: string, inventory: stri
 
 /** Verify and retain the runtime off the serving thread. A Manager's lazy imports and the
  * bearer commands it gives seats must keep working even if the installed app disappears. */
-function retainAppRuntime(home: string, source: string, storeName = "app-manager-runtimes", installedCli = false, pnpmRoot?: string): string {
+function retainAppRuntime(home: string, source: string, storeName = "app-manager-runtimes", installedCli = false, pnpmRoot?: string, standalone = false): string {
   const inventory = (root: string, installedSource = false) => {
     if (!lstatSync(root).isDirectory()) throw new Error("the Cotal app runtime is not a real directory");
     return pnpmRoot ? pnpmInventory(root) : JSON.stringify(executionInventory(root, installedSource));
@@ -51,7 +51,7 @@ function retainAppRuntime(home: string, source: string, storeName = "app-manager
     if (!existsSync(store)) mkSecretDir(store);
     checkDir(store);
   } else ensureDir(store);
-  const key = pnpmRoot ? pnpmKey(nodeHash, pnpmRoot, source, expected) : executionSha256(`${nodeHash}\n${expected}`);
+  const key = pnpmRoot ? pnpmKey(nodeHash, pnpmRoot, source, expected) : executionSha256(`${standalone ? "standalone\n" : ""}${nodeHash}\n${expected}`);
   const retained = join(store, process.platform === "win32" ? key.slice(0, 24) : key);
   const verify = (root: string): void => {
     checkDir(root);
@@ -66,7 +66,10 @@ function retainAppRuntime(home: string, source: string, storeName = "app-manager
       if (process.platform === "win32") mkSecretDir(staging);
       const runtime = join(staging, "runtime");
       if (pnpmRoot && pnpm) copyPnpmRuntime(pnpmRoot, runtime, pnpm.instances);
-      else cpSync(source, runtime, { recursive: true, verbatimSymlinks: true });
+      else {
+        if (standalone) parentPort!.postMessage({ copying: true });
+        cpSync(source, runtime, { recursive: true, verbatimSymlinks: true, mode: standalone ? constants.COPYFILE_FICLONE : 0 });
+      }
       protectExecutionCopy(runtime, false);
       const node = retainedManagerNode(staging);
       copyFileSync(nodeSource, node);
@@ -74,6 +77,7 @@ function retainAppRuntime(home: string, source: string, storeName = "app-manager
       verify(staging);
       if ((pnpmRoot ? readPnpmRuntime(pnpmRoot, source).inventory : inventory(source, true)) !== expected)
         throw new Error("The installed Cotal runtime changed while it was being retained");
+      if (standalone) writeSecretFileAtomic(join(staging, "standalone.json"), '{"v":1}\n');
       // A seat may still use this bearer command. Never replace a published copy.
       try { renameSync(staging, retained); }
       catch (error) {
@@ -96,29 +100,31 @@ function reusePnpmRuntime(root: string, source: string): string {
   return retained;
 }
 
-function retainCliRuntime(home: string, source: string, logicalEntry: string, daemonRuntimeNode?: string, retainedPnpmRoot?: string): string {
-  const pnpmRoot = retainedPnpmRoot ?? pnpmRuntimeRoot(source);
+function retainCliRuntime(home: string, source: string, logicalEntry: string, daemonRuntimeNode?: string, retainedPnpmRoot?: string, standalone = false): string {
+  const pnpmRoot = standalone ? undefined : retainedPnpmRoot ?? pnpmRuntimeRoot(source);
   const store = daemonRuntimeNode ? "daemon-runtimes" : "app-manager-runtimes";
   // The native owner already prepared the initial worker's store. Reverify the private
   // tree against its content address without rediscovering or copying the same closure.
   const retained = retainedPnpmRoot && dirname(dirname(retainedPnpmRoot)) === join(home, "daemon", store)
-    ? reusePnpmRuntime(retainedPnpmRoot, source) : retainAppRuntime(home, source, store, !existsSync(join(source, "desktop-runtime.json")), pnpmRoot);
+    ? reusePnpmRuntime(retainedPnpmRoot, source) : retainAppRuntime(home, source, store, !existsSync(join(source, "desktop-runtime.json")), pnpmRoot, standalone);
   const runtime = join(retained, "runtime");
   const loadedEntry = join(runtime, pnpmRoot ? relative(pnpmRoot, source) : "", "dist", "cotal.js");
   const program = relative(retained, join(dirname(loadedEntry), "cotal-program.js")).split(sep).map(encodeURIComponent).join("/");
-  const launcher = `Object.defineProperty(globalThis, Symbol.for('cotal.execution.identity'), {value:Object.freeze(${JSON.stringify({ logicalEntry, launchEntry: logicalEntry, loadedEntry, ...(pnpmRoot ? { retainedPnpmRoot: runtime } : {}), ...(daemonRuntimeNode ? { daemonRuntimeHome: home, daemonRuntimeNode } : { hostedManagerHome: home }) })})});
+  const owner = standalone ? { standaloneManagerHome: home } : daemonRuntimeNode ? { daemonRuntimeHome: home, daemonRuntimeNode } : { hostedManagerHome: home };
+  const launcher = `Object.defineProperty(globalThis, Symbol.for('cotal.execution.identity'), {value:Object.freeze(${JSON.stringify({ logicalEntry, launchEntry: logicalEntry, loadedEntry, ...(pnpmRoot ? { retainedPnpmRoot: runtime } : {}), ...owner })})});
 Object.defineProperty(globalThis, Symbol.for('cotal.execution.started'), {value:true});
-process.argv[1] = ${JSON.stringify(loadedEntry)};
+${standalone ? `if (process.argv[2] !== ${JSON.stringify(logicalEntry)}) throw new Error('The retained Manager launch does not name its installation');\nprocess.argv.splice(2, 1);\n` : ""}process.argv[1] = ${JSON.stringify(loadedEntry)};
 await import(${pnpmRoot ? JSON.stringify(`./${program}`) : "'./runtime/dist/cotal-program.js'"});\n`;
   const key = executionSha256(launcher);
-  const file = join(retained, `${daemonRuntimeNode ? "daemon" : "manager"}-${process.platform === "win32" ? key.slice(0, 24) : key}.mjs`);
+  const file = join(retained, `${standalone ? "standalone" : daemonRuntimeNode ? "daemon" : "manager"}-${process.platform === "win32" ? key.slice(0, 24) : key}.mjs`);
   if (!existsSync(file)) writeSecretFileAtomic(file, launcher);
   protectedExecutionEntry(file);
   if (!lstatSync(file).isFile() || readFileSync(file, "utf8") !== launcher) throw new Error("The retained Manager launcher does not match the installation identity");
+  if (standalone) writeSecretFileAtomic(`${file}.json`, JSON.stringify({ v: 1, logicalEntry }));
   return file;
 }
 
-const { home, source, logicalEntry, daemonRuntimeNode, retainedPnpmRoot } = workerData as {
-  home: string; source: string; logicalEntry?: string; daemonRuntimeNode?: string; retainedPnpmRoot?: string;
+const { home, source, logicalEntry, daemonRuntimeNode, retainedPnpmRoot, standalone } = workerData as {
+  home: string; source: string; logicalEntry?: string; daemonRuntimeNode?: string; retainedPnpmRoot?: string; standalone?: boolean;
 };
-parentPort!.postMessage(logicalEntry ? retainCliRuntime(home, source, logicalEntry, daemonRuntimeNode, retainedPnpmRoot) : retainAppRuntime(home, source));
+parentPort!.postMessage(logicalEntry ? retainCliRuntime(home, source, logicalEntry, daemonRuntimeNode, retainedPnpmRoot, standalone) : retainAppRuntime(home, source));

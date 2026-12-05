@@ -6,7 +6,7 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { CommandFailure, assertRecordIdentity, codeSpan, shellPath, canonicalRoot, commandIsCotalSupervisor, homeCotalDir, isCommandFailure, maintenanceAdmitsStackWork, readMaintenanceJournal, readProcessCommand, readServiceStopRequest, resolveNativeServiceTarget, loopbackListeners, processGroupMembers, processGroupOf, serviceAdapterReadiness, serviceMetadataDigest, spaceKey, serviceAdapterKernelStopPlan, serviceAdapterKernelStopResult, serviceAdapterStopPlan, serviceAdapterStopAbandonment, serviceAdapterStopRefusal, serviceAdapterStopResult, type ServiceAdapterStopAbandonment, type ServiceAdapterAttempt, type ServiceAdapterKernelStopPlan, type ServiceAdapterPreservedStop, type ServiceAdapterStopPlan, type ServiceAdapterContext, type ServiceDefinitionInput, type ControllerStackView, type OutputWarning, isWorkspaceTargetError, oneLine, targetErrorCode, workspaceErrorParts, type MeshTargetError, type ProcessIdentityRecord } from "@cotal-ai/workspace";
 import { loadCotalConfig, openPrivateAppend, ProjectConfigTrustError, spawnEnvAllow } from "@cotal-ai/core";
 import { isTrustedProject, migrateProjectTrust } from "@cotal-ai/workspace";
-import type { SeatCap } from "@cotal-ai/workspace";
+import { STANDALONE_MANAGER_COPY_PROGRESS, type SeatCap } from "@cotal-ai/workspace";
 import { refuseRecordedSupervisor } from "./service-supervision.js";
 import { serviceInstallIntents } from "./service-install-intent.js";
 import { serviceUninstallIntents } from "./service-uninstall-intent.js";
@@ -18,7 +18,7 @@ import { instanceProjection, observeServiceProcess, processServiceHost, requireP
 import { maintenanceStackView, STACK_ADAPTER, STACK_DEFINITION, stackMemberRecord } from "./stack-journal.js";
 import { askCustodian, custodiedPlatform, custodyLog, removeCustodyCapability, startCustodiedService } from "./service-custody-win32.js";
 import { seedBeforeLaunch } from "../seed/launch.js";
-import { lastLoggedLine, privateLog, SERVICE_LOG_QUOTE } from "./private-log.js";
+import { lastLoggedLine, privateLog, SERVICE_LOG_QUOTE, type LogStart } from "./private-log.js";
 import { inOwnScope } from "./service-scope.js";
 import { targetWords } from "./confirmation-required.js";
 import { retirePreviousBootManagerStop } from "./service-manager-reboot.js";
@@ -489,7 +489,7 @@ export async function readinessAddressSurvivors(space: string, names?: readonly 
   return warnings;
 }
 
-export async function serviceReadiness(row: ServiceInstanceSnapshot, definition: ServiceDefinitionInput, adapter?: { provider: LoadedServiceAdapter; context: ServiceAdapterContext }, foreground = false): Promise<ServiceInstanceSnapshot> {
+export async function serviceReadiness(row: ServiceInstanceSnapshot, definition: ServiceDefinitionInput, adapter?: { provider: LoadedServiceAdapter; context: ServiceAdapterContext }, foreground = false, observeProgress?: () => void): Promise<ServiceInstanceSnapshot> {
   const deadline = Date.now() + definition.readiness.timeoutMs;
   // A foreground native child can still be registering after the background observation window.
   // Keep its controller alive while the adapter reports pending; each observation stays bounded.
@@ -498,6 +498,7 @@ export async function serviceReadiness(row: ServiceInstanceSnapshot, definition:
   // service answered with, or what a failed request saw.
   let seen: { status: number } | { failure: string } | undefined;
   do {
+    observeProgress?.();
     const state = observeServiceProcess(row.record.value);
     if (gone(state)) throw new CommandFailure("failed", "OPERATION_FAILED", "the owned service process exited before readiness was established", { target: { instanceId: row.name, requestId: row.record.value.requestId } });
     if (state !== "running") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "service process ownership could not be re-established while observing readiness; no replacement was launched", { target: { instanceId: row.name, requestId: row.record.value.requestId } });
@@ -512,6 +513,7 @@ export async function serviceReadiness(row: ServiceInstanceSnapshot, definition:
           const process = row.record.value.process, observedAt = Date.parse(observation.observedAt);
           if (observation.process.pid !== process.pid || observation.process.token !== process.token || observedAt < began - 1000 || observedAt > Date.now() + 1000 || (adapter.provider.declaration.readiness === "endpoint") !== (observation.native !== undefined) || (adapter.provider.declaration.readiness === "listener") !== (observation.listener !== undefined)) throw new Error("unattributed adapter observation");
           if (observeServiceProcess(row.record.value) !== "running") throw new Error("process changed during adapter observation");
+          observeProgress?.();
           return transition(row, { state: "running", readiness: observation.native ? "endpoint-serving" : observation.listener ? "broker-listener-reported" : "adapter-process-running", adapterReadiness: observation });
         }
       } catch {
@@ -547,6 +549,23 @@ export async function serviceReadiness(row: ServiceInstanceSnapshot, definition:
   }
   throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the owned process did not establish its declared readiness before the deadline; it was not relaunched or automatically killed", { target: instanceProjection(uncertain), remedy: "inspect service status/logs with the original full instance ID before another start" });
 }
+
+/** Forward just the copy notice from the newly launched Manager's private startup log. */
+function managerCopyProgress(path: string, start: LogStart | undefined): (() => void) | undefined {
+  if (process.platform !== "linux" || start === undefined) return;
+  let shown = false;
+  return () => {
+    if (shown) return;
+    try {
+      const slice = ownedLogSlice(path, start, 24);
+      if (slice && !slice.replaced && !slice.truncated && slice.bytes.toString().split("\n").includes(STANDALONE_MANAGER_COPY_PROGRESS)) {
+        shown = true;
+        process.stderr.write(`${STANDALONE_MANAGER_COPY_PROGRESS}\n`);
+      }
+    } catch { /* Optional progress must not affect readiness. */ }
+  };
+}
+
 
 /** A target the adapter could not resolve, as the refusal its code and remedy name. */
 function targetRefusal(error: MeshTargetError): CommandFailure {
@@ -741,6 +760,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
     let log: number | undefined;
     // Where this launch's own log lines start, so a failure quotes this launch and not an earlier one.
     let logFrom: number | undefined;
+    let observeProgress: (() => void) | undefined;
     let exitCode: number | null = null, exitSignal: NodeJS.Signals | null = null;
     let exited = false;
     let done!: () => void;
@@ -780,6 +800,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
           const info = fstatSync(log);
           if (!info.isFile() || info.uid !== process.getuid!() || (info.mode & 0o077) !== 0) throw new Error("unprotected log target");
           logFrom = info.size;
+          if (declaredAdapter?.pin.name === "manager-service") observeProgress = managerCopyProgress(path, { offset: info.size, dev: info.dev, ino: info.ino });
         }
         const launchChild = value.launch.type === "adapter" && value.launch.adapter === "nats-broker" ? spawnBroker : spawn;
         const started = options.foreground || options.keepScope ? launch : inOwnScope(launch, env, { space: value.space, instanceId: id, launchRequestId });
@@ -806,7 +827,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
     // and that exit is then settled below with the code this parent observed.
     if (value.readiness.type === "process") await Promise.race([exit, delay(Math.min(PROCESS_SETTLE_MS, value.readiness.timeoutMs))]);
     let running: ServiceInstanceSnapshot;
-    try { running = await serviceReadiness(row, value, adapter, options.foreground === true); }
+    try { running = await serviceReadiness(row, value, adapter, options.foreground === true, observeProgress); }
     catch (error) {
       // Only an exit of the pinned child itself is settled here, with the exit this parent observed.
       if (!isCommandFailure(error) || error.code !== "OPERATION_FAILED" || observeServiceProcess(row.record.value) === "running") throw error;

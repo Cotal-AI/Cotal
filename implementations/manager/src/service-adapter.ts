@@ -11,14 +11,14 @@ import {
   releaseExitedServiceStopReservation, requestLocalStop, reserveNativeServiceStop, resolveNativeServiceTarget, serviceAdapterAttempt, serviceMetadataDigest,
   seatCapText, stopReservationPath, userViewAuth, type LocalProcess, type NativeServiceStopRequest, type ProcessIdentityRecord, type ServiceAdapterAttempt, type ServiceAdapterContext,
   type ServiceAdapterStopAbandonment, type ServiceAdapterStopContext, type ServiceAdapterStopPlan, type ServiceAdapterStopRefusal, type ServiceAdapterStopResult,
-  type ServicePreset,
+  MANAGER_SERVICE_READINESS_MS, type ServicePreset,
 } from "@cotal-ai/workspace";
 import { managerServiceLaunchSpec, managerServicePreservedExitScope, managerServiceStopScope } from "./service-child.js";
 import { managerServiceReadiness, observeManagerService } from "./service-observation.js";
 import { ptyPlatformRefusal } from "./runtime/index.js";
 
 const managerPreset: ServicePreset = {
-  kind: "service-preset", name: "manager", adapter: "manager-service", timeoutMs: 60000,
+  kind: "service-preset", name: "manager", adapter: "manager-service", timeoutMs: MANAGER_SERVICE_READINESS_MS,
   summary: "the manager that starts and keeps your agents running in this space",
   defaults: { root: { space: "root" }, runtime: { value: "pty" } },
 };

@@ -18,6 +18,7 @@ export * from "./extensions.js";
 export * from "./extension-core-peer.js";
 export * from "./harness-install.js";
 export * from "./connector-retention.js";
+export { holdStandaloneRuntime, holdStandaloneSeat, holderDead as connectorHolderDead, type ConnectorHolder } from "./connector-holder-identity.js";
 export * from "./materialize.js";
 export * from "./local-process.js";
 export * from "./seat-record-path.js";

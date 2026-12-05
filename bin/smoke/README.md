@@ -12,6 +12,14 @@ or in a PID namespace: the shard's initial orphan-process sweep is not limited t
 
 ## Live broker suites
 
+On a disposable Linux test machine with `nats-server`, run
+`pnpm smoke:foreground-manager-npm:live <N-packs> <N+1-packs>` with the guarded
+same-source candidate pair built from the checked-out revision. The smoke installs both
+versions with npm into private prefixes via the candidate registry and runs the
+zero-seat, occupied, removed-connector-root, startup-fallback, and simultaneous-start
+controls, and checks when a PID-less holder releases its copy. Use a short private
+`TMPDIR` so Pi’s Unix control socket fits.
+
 `pnpm smoke:local-write-quota` drives the built CLI with native quota errors injected at
 directory creation and filesystem publication. It checks saved prepared records and retry,
 and keeps missing-path errors separate from quota failures. It needs Linux and `strace` on

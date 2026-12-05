@@ -23,7 +23,7 @@ import { seedBeforeLaunch } from "../seed/launch.js";
 import { lastLoggedLine, type LogStart } from "./private-log.js";
 import { withManagerName } from "./up-manager-name.js";
 import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
-import { readSupervisorEnvironment, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
+import { readSupervisorEnvironment, standaloneManagerInstall, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -258,6 +258,13 @@ function thisCliEntry(): string | undefined {
 /** Attribute a supervisor using its absolute entry, numeric owner and mount namespace.
  * A different namespace alone cannot exclude a bind-mounted installation. */
 export function supervisorInstallScope(pid: number, uid: number, command: string | readonly string[], entry: string | undefined): "local" | "foreign" | "unknown" {
+  if (entry && process.platform === "linux" && uid === process.getuid?.()) {
+    try {
+      const argv = typeof command === "string" ? readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0") : command;
+      const retained = standaloneManagerInstall(pid, argv);
+      if (retained) return retained === entry ? "local" : "foreign";
+    } catch { /* Continue with the existing attribution checks. */ }
+  }
   let other = false;
   for (const word of typeof command === "string" ? command.trim().split(/\s+/) : command) {
     if (!isAbsolute(word)) continue;
