@@ -16,10 +16,15 @@ const boot = () => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(
 const native = (tool: string, args: string[], env = daemonUserServiceEnv(), timeout = 8000) => execFileSync(tool, ["--user", tool === "busctl" ? "--no-pager" : "--no-ask-password", ...args], {
   env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout, killSignal: "SIGKILL", maxBuffer: 64 * 1024,
 }).trim();
-function hasRuntimeLimit(r: Receipt): boolean {
+function serviceTime(r: Receipt, property: "RuntimeMaxUSec" | "TimeoutStopUSec"): bigint | undefined {
   const path = `/org/freedesktop/systemd1/unit/${unit(r).replace(/[-.]/g, c => `_${c.charCodeAt(0).toString(16)}`)}`;
-  const value = /^t ([1-9]\d*)$/.exec(native("busctl", ["get-property", "org.freedesktop.systemd1", path, "org.freedesktop.systemd1.Service", "RuntimeMaxUSec"]));
-  return value !== null && BigInt(value[1]!) <= BigInt(r.limitMs) * 1000n;
+  const value = /^t ([1-9]\d*)$/.exec(native("busctl", ["get-property", "org.freedesktop.systemd1", path, "org.freedesktop.systemd1.Service", property]));
+  return value ? BigInt(value[1]!) : undefined;
+}
+
+function hasRuntimeLimit(r: Receipt): boolean {
+  const limit = serviceTime(r, "RuntimeMaxUSec");
+  return limit !== undefined && limit <= BigInt(r.limitMs) * 1000n;
 }
 
 interface Receipt { id: string; boot: string; slice: string; version: string; failures: number; limitMs: number; restoreOnly: boolean; deadline?: number; }
@@ -39,7 +44,7 @@ function receipt(): Receipt | undefined {
 }
 
 function unitState(r: Receipt, timeout?: number): Map<string, string> | undefined {
-  const fields = "Id,LoadState,Description,Transient,ActiveState,SubState,ControlGroup,Result,MainPID,KillMode,KillSignal,Delegate,Restart";
+  const fields = "Id,LoadState,Description,Transient,ActiveState,SubState,ControlGroup,Result,MainPID,KillMode,KillSignal,Delegate,Restart,Job";
   let show: string;
   try { show = native("systemctl", ["show", `--property=${fields}`, unit(r)], undefined, timeout); }
   catch (error) {
@@ -76,18 +81,30 @@ function drainExitedUnit(r: Receipt, state: Map<string, string> | undefined): bo
 
 /** A stop acknowledgement can race with unit garbage collection. Require terminal kernel evidence. */
 function stopExitedUnit(r: Receipt): boolean {
-  const end = performance.now() + 3000;
+  let stopTime: bigint | undefined;
+  try { stopTime = serviceTime(r, "TimeoutStopUSec"); } catch { /* The unit may have disappeared. */ }
+  const start = performance.now();
+  // Current units request five seconds. Cap unknown, altered, or legacy settings at the standard budget.
+  const stopBudget = Number(stopTime !== undefined && stopTime <= 90_000_000n ? stopTime / 1000n : 90_000n);
+  const finalDeadline = start + stopBudget + 3000;
+  let quietDeadline = start + 3000, previous = "";
   try { native("systemctl", ["stop", "--no-block", unit(r)], undefined, 3000); }
   catch { /* The job may have been accepted or the unit may already have disappeared. */ }
   const wait = new Int32Array(new SharedArrayBuffer(4));
   for (;;) {
-    const remaining = Math.ceil(end - performance.now());
+    const remaining = Math.min(8000, Math.ceil(finalDeadline - performance.now()));
     if (remaining <= 0) return false;
     const observed = unitState(r, remaining);
     if ((!observed || identifiesUnit(r, observed) && observed.get("MainPID") === "0" &&
         ["inactive", "failed"].includes(observed.get("ActiveState") ?? "")) && groupEmpty(r)) return true;
     if (observed && !identifiesUnit(r, observed)) return false;
-    Atomics.wait(wait, 0, 0, Math.min(50, Math.max(0, end - performance.now())));
+    const job = observed?.get("Job") ?? "";
+    const status = `${observed?.get("ActiveState")}/${observed?.get("SubState")}/${job}`;
+    const now = performance.now();
+    if (status !== previous || observed?.get("ActiveState") === "deactivating" || /^[1-9]\d*\b/.test(job)) quietDeadline = now + 3000;
+    else if (now >= quietDeadline) return false;
+    previous = status;
+    Atomics.wait(wait, 0, 0, Math.min(50, Math.max(0, finalDeadline - now)));
   }
 }
 
@@ -130,7 +147,7 @@ function launchLinuxUpdate(r: Receipt, node: string, entry: string): void {
   writeSecretFileCreateOnly(linuxUpdateReceipt(), `${JSON.stringify(r)}\n`);
   const env = { ...daemonUserServiceEnv(), COTAL_AUTO_UPDATE: "1", COTAL_NO_UPDATE_CHECK: "1", COTAL_UPDATE_LINUX_UNIT: r.id, COTAL_UPDATE_LINUX_RESTORE_ONLY: r.restoreOnly ? "1" : "0", COTAL_DAEMON_NATIVE_SERVICE: "0" };
   native("systemd-run", ["--quiet", `--unit=${unit(r)}`, `--description=${description(r)}`, "--slice=app.slice", "--remain-after-exit", "--service-type=exec",
-    "-p", `RuntimeMaxSec=${r.limitMs}ms`, "-p", "TimeoutStartSec=8s", "-p", "KillMode=control-group", "-p", "KillSignal=SIGKILL",
+    "-p", `RuntimeMaxSec=${r.limitMs}ms`, "-p", "TimeoutStartSec=8s", "-p", "TimeoutStopSec=5s", "-p", "KillMode=control-group", "-p", "KillSignal=SIGKILL",
     "-p", `StandardOutput=file:${log.replaceAll("%", "%%")}`, "-p", "StandardError=inherit", "-p", "UMask=0077",
     ...Object.entries(env).filter(([key, value]) => value !== undefined && /^(HOME|PATH|LANG|LC_\w+|TMPDIR|XDG_\w+|DBUS_SESSION_BUS_ADDRESS|COTAL_\w+|npm_config_\w+|DO_NOT_TRACK|NO_COLOR|\w*_PROXY|NODE_EXTRA_CA_CERTS)$/.test(key)).map(([key, value]) => `--setenv=${key}=${value}`),
     "--", ...[node, entry].map(value => value.replaceAll("$", "$$$$").replaceAll("%", "%%")), "update", "--self"], env);
