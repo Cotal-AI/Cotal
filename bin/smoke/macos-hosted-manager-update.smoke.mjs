@@ -23,6 +23,8 @@ assert(!offlineOperation || mode === 'retained' && ['stop', 'remove', 'sign-out'
 const slowSignIn = mode === 'slow-sign-in';
 const signInDelaySeconds = Number(process.env.SIGN_IN_DELAY_SECONDS || 0);
 assert(Number.isInteger(signInDelaySeconds) && signInDelaySeconds >= 0 && signInDelaySeconds <= 600, 'SIGN_IN_DELAY_SECONDS must be whole seconds from 0 to 600');
+const recovering = process.env.RECOVER_AFTER_SETUP === 'true';
+const signInDelay = { seconds: signInDelaySeconds };
 const versionUnderTest = process.env.VERSION_UNDER_TEST;
 const fromTree = slowSignIn && versionUnderTest === 'tree';
 assert(!slowSignIn || fromTree || /^\d+\.\d+\.\d+$/.test(versionUnderTest ?? ''), 'slow-sign-in needs VERSION_UNDER_TEST: a published x.y.z, or tree for the checked-out build');
@@ -448,7 +450,7 @@ async function observeAfterSetup(record, space, setupEndedAt) {
     const row = await cli('daemon', 'status', '--json');
     const service = row.code === 0 ? JSON.parse(row.stdout).result : undefined;
     const manager = service?.managers?.find(item => item.space === space);
-    const sample = { afterSetupMs: Date.now() - setupEndedAt, statusCode: row.code, service: serviceKey() ?? null, managerState: manager?.state ?? null };
+    const sample = { afterSetupMs: Date.now() - setupEndedAt, statusCode: row.code, service: serviceKey() ?? null, managerState: manager?.state ?? null, reason: manager?.reason ?? null, next: manager?.next ?? null, restarts: manager?.restarts ?? null };
     timeline.samples.push(sample);
     if (sample.managerState === 'answering') { timeline.answeredByItselfAfterMs = sample.afterSetupMs; break; }
   }
@@ -474,6 +476,25 @@ function judgeSlowSignIn(record, ready, final, space) {
   };
 }
 
+async function finishRecovery(record, exit, setupEndedAt, space) {
+  signInDelay.seconds = 0;
+  record.switchedToFastAfterSetupMs = Date.now() - setupEndedAt;
+  await observeAfterSetup(record, space, setupEndedAt);
+  const keys = new Set([...record.identities.map(row => row.key), ...record.afterSetup.samples.map(row => row.service).filter(Boolean)]);
+  const runs = await launchdRuns();
+  const answered = record.afterSetup.answeredByItselfAfterMs;
+  record.verdicts = {
+    recovered: { pass: answered !== undefined, answeredByItselfAfterMs: answered ?? null, setupCode: exit.code },
+    noRestart: { pass: keys.size === 1 && (runs === undefined || runs === 1), startCount: keys.size, launchdRuns: runs ?? 'unparsed' },
+    setupPartial: { pass: exit.code === 4 && /OPERATION_PARTIAL/.test(exit.stdout), code: exit.code },
+  };
+  console.log('SLOW SIGN-IN RECOVERY VERDICTS', JSON.stringify(record.verdicts));
+  const failed = Object.entries(record.verdicts).filter(([, row]) => !row.pass).map(([name]) => name);
+  report.verdict = failed.length ? `sign-in recovery failed: ${failed.join(', ')}` : `the Manager answered by itself ${answered}ms after setup ended, with no second command`;
+  assert.equal(failed.length, 0, report.verdict);
+  console.log('GREEN', report.verdict);
+}
+
 async function slowSignInCase(space) {
   writeFileSync(join(cotalHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: true }), { mode: 0o600 });
   const lines = [], identities = new Map();
@@ -494,6 +515,7 @@ async function slowSignInCase(space) {
   record.setupExit = { code: exit.code, stdout: redactDiagnostic(exit.stdout) };
   const ready = exit.code === 0 ? JSON.parse(exit.stdout).result.manager : undefined;
   console.log('SLOW SIGN-IN SETUP ENDED', JSON.stringify({ code: exit.code, timeToReadyMs: record.timeToReadyMs, delay: signInDelaySeconds }));
+  if (recovering) return finishRecovery(record, exit, setupEndedAt, space);
   for (const end = Date.now() + OBSERVE_AFTER_READY_MS; Date.now() < end; await delay(500)) sample(Date.now() - setup.startedAt);
   const final = await status().catch(() => undefined);
   record.launchdRuns = await launchdRuns();
@@ -519,7 +541,7 @@ try {
     ...(fromRegistry ? ['--registry=https://registry.npmjs.org/'] : [])]));
   assert.equal(result(await cli('telemetry', 'off', '--json')).source, 'file');
   ok(await cli('ext', 'seed'));
-  closeParticipant = await prepareUpdateParticipant({ env, project, cotalHome, report, signInDelaySeconds,
+  closeParticipant = await prepareUpdateParticipant({ env, project, cotalHome, report, signInDelay,
     ...(slowSignIn ? {} : { observeHostedManager: (leaseReader, messagingPeer, watch) => {
       reader = leaseReader;
       peer = messagingPeer;
