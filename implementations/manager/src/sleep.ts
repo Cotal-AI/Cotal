@@ -1,6 +1,7 @@
+import type { ExecutionConnector } from "./execution-connector.js";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { DEV_OWNER, parsePrincipalKey, rejectionText, type Connector, type ControlReply, type EpCaller } from "@cotal-ai/core";
+import { DEV_OWNER, parsePrincipalKey, rejectionText, type ControlReply, type EpCaller } from "@cotal-ai/core";
 import { bootToken, processStatFields } from "@cotal-ai/seat";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -326,7 +327,7 @@ export class ManagerSleep {
     if (a.handedOff || a.delegated) {
       return { ok: false, code: "UNSUPPORTED", error: `${name} runs under delegated execution and cannot sleep`, outcome: "not-executed" };
     }
-    let connector: Connector;
+    let connector: ExecutionConnector;
     try {
       connector = await this.m["resolveConnector"](a.agent);
     } catch (error) {

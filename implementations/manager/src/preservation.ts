@@ -615,7 +615,7 @@ export class Preservation {
     if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind) return;
     let handle: AgentHandle;
     try {
-      handle = runtime.adopt(reference);
+      handle = await runtime.adopt(reference);
     } catch (e) {
       try {
         await requireRuntimeReap(runtime, reference);

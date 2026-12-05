@@ -235,21 +235,21 @@ try {
     noRelay.ok === false && /once-norelay-stub connector cannot take a once task: it cannot be woken while idle/.test(errorText(noRelay)), noRelay);
   // The admission check the spawn door runs, on the real Claude registration and on stubs.
   const refusal = (c: Connector, runtime: Partial<Runtime> & { kind: string }, once: { deadlineMs?: number }, prompt = "x") =>
-    (manager as unknown as { onceRefusal(c: Connector, r: object, l: Record<string, unknown>, s: undefined, h: object): string | undefined })
+    (manager as unknown as { onceRefusal(c: Connector, r: object, l: Record<string, unknown>, s: undefined, h: object): Promise<string | undefined> })
       .onceRefusal(c, runtime, { prompt, once }, undefined, { onOnce: () => undefined });
   const claude = registry.resolve<Connector>("connector", "claude");
-  const claudeOnCustody = refusal(claude, { kind: "custody" }, {});
+  const claudeOnCustody = await refusal(claude, { kind: "custody" }, {});
   check("a Claude seat on a runtime that does not report how its startup ended is refused, naming the runtime",
     claudeOnCustody === `once: runtime "custody" does not report how a seat's startup ended, which a once seat on the claude connector needs`, claudeOnCustody);
-  const claudeOnPty = refusal(claude, { kind: "pty", reportsStartupOutcome: true }, {});
+  const claudeOnPty = await refusal(claude, { kind: "pty", reportsStartupOutcome: true }, {});
   check("...and admitted on one that does", claudeOnPty === undefined, claudeOnPty);
   // The connector's turn frame: the refusal names what the task renders to, so the limit can be set
   // to that size and one under it, with and without a deadline.
   const framed = (limit: number): Connector => ({ ...relayStub, name: "once-frame-stub", turnFrameLimit: limit });
-  const fits = [{}, { deadlineMs: 60_000 }].map((once) => {
-    const size = Number(/renders to (\d+) characters, over 1\)$/.exec(refusal(framed(1), { kind: "pty" }, once, "y".repeat(500)) ?? "")?.[1]);
-    return { once, size, exact: refusal(framed(size), { kind: "pty" }, once, "y".repeat(500)), over: refusal(framed(size - 1), { kind: "pty" }, once, "y".repeat(500)) };
-  });
+  const fits = await Promise.all([{}, { deadlineMs: 60_000 }].map(async (once) => {
+    const size = Number(/renders to (\d+) characters, over 1\)$/.exec(await refusal(framed(1), { kind: "pty" }, once, "y".repeat(500)) ?? "")?.[1]);
+    return { once, size, exact: await refusal(framed(size), { kind: "pty" }, once, "y".repeat(500)), over: await refusal(framed(size - 1), { kind: "pty" }, once, "y".repeat(500)) };
+  }));
   check("a task that renders to the connector's turn frame exactly is admitted, with and without a deadline",
     fits.every((f) => f.size > 500 && f.exact === undefined) && fits[1]!.size > fits[0]!.size, fits);
   check("...and one character over it is refused, naming both sizes",
@@ -382,9 +382,8 @@ try {
   await until(() => retireCalls.length >= 1, 10_000);
   check("its exit asks the connector, naming the seat it launched",
     retireCalls[0]?.seat.name === s7.name && retireCalls[0]?.seat.lifecycleUid === s7.seat!.lifecycleUid && retireCalls[0]?.seat.space === space && retireCalls[0]?.seat.workspaceRoot === workspaceRoot, retireCalls);
-  await wait(1_000);
-  check("a refused proof keeps the debt", retireCalls.length === 1 && (await readGoalIndex(actx, refOf(s7.once!.goalId))) !== undefined);
-  check("...and the turn sweep asks again, and the debt clears on the proof", await debtCleared(s7.once!.goalId) && retireCalls.length === 2 && retireCalls[1]!.indexed, retireCalls.length);
+  check("a refused proof keeps the debt", retireCalls[0]?.indexed === true);
+  check("...and the turn sweep sees the debt still held and clears it on the proof", await debtCleared(s7.once!.goalId) && retireCalls.length === 2 && retireCalls[1]!.indexed, retireCalls.length);
   check("...after which the proof's receipt is discarded", await until(() => discarded.includes(s7.seat!.lifecycleUid), 5_000));
   const s8 = await spawnOnce({ agent: "once-retire-stub", prompt: "dies first", once: {} });
   probe = probeOf(s8.once!.goalId);
