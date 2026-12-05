@@ -51,14 +51,16 @@ export function resolveHarness(
   requires: readonly string[],
   recorded?: Readonly<Record<string, string>>,
   env: NodeJS.ProcessEnv = process.env,
-): { binaries: Record<string, string>; reason?: string } {
+): { binaries: Record<string, string>; reason?: string; selectedCodex?: true } {
   const binaries: Record<string, string> = {};
   const missing: string[] = [];
   const unpinned: string[] = [];
   const moved: string[] = [];
+  let selectedCodex = false;
   for (const bin of requires) {
     const codex = name === "codex" && bin === "codex" ? preferredWindowsCodex(env) : undefined;
     if (codex) {
+      selectedCodex = true;
       const selected = resolveOnPath(codex, env);
       if (selected) binaries[bin] = selected;
       else missing.push(codex);
@@ -85,7 +87,7 @@ export function resolveHarness(
     ...(unpinned.length ? [`${name} harness needs pinned ${unpinned.join(", ")} on PATH - not found (no fallback to another copy on PATH)`] : []),
     ...(missing.length ? [`${name} harness needs ${missing.join(", ")} on PATH - not found`] : []),
   ];
-  return reasons.length ? { binaries: {}, reason: reasons.join("; ") } : { binaries };
+  return reasons.length ? { binaries: {}, reason: reasons.join("; ") } : { binaries, ...(selectedCodex ? { selectedCodex: true } : {}) };
 }
 
 /** What {@link HarnessResolution} reads from the Manager. Every entry is read at use, so a field the Manager
