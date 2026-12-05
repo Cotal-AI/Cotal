@@ -457,6 +457,9 @@ function judgeSlowSignIn(record, ready, final, space) {
   const restarted = record.launchdRuns !== undefined && record.launchdRuns !== 1;
   const half = signInDelaySeconds * 500;
   const seen = record.lines.filter(row => record.timeToReadyMs - row.atMs >= half);
+  const marks = [0, ...record.lines.map(row => row.atMs), record.timeToReadyMs];
+  const silences = marks.slice(1).map((mark, index) => ({ fromMs: marks[index], toMs: mark, silentMs: mark - marks[index] }));
+  record.longestSilence = silences.reduce((longest, row) => row.silentMs > longest.silentMs ? row : longest);
   record.progress = { seen: seen.length > 0, line: seen.at(-1)?.text, atMs: seen.at(-1)?.atMs, lineCount: record.lines.length };
   return {
     noRestart: { pass: keys.length === 1 && !restarted && String(final?.pid) === keys[0].split('@')[0], startCount: keys.length, launchdRuns: record.launchdRuns ?? 'unparsed', identities: keys },
