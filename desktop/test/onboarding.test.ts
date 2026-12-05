@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import type { AppUpdate, AppUpdateReceipt } from "../src/app-update";
 import type { UpdateStatus } from "../src/updates";
-import { COMMAND_LINE_UNAVAILABLE_NOTE } from "../src/command-line";
 import { COTAL_CLOUD_IDP, refusalView, type Frame, type Request } from "../src/model.ts";
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
@@ -55,7 +54,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       // The one-shot record setup's move writes; absent for the launch offer's move or a hand-typed --relocated.
       if (cmd === "take_relocated_setup") return options.relocated ?? null;
       if (cmd === "first_paint") return;
-      if (cmd === "prepare_command_line") return options.commandLineUnavailable ?? false;
+      if (cmd === "prepare_command_line") return options.commandLineUnavailable ? "tcsh" : null;
       if (cmd === "take_command_line_note") return options.takeCommandLineNote?.() ?? false;
       if (cmd === "set_connection_state") return;
       nativeCalls.push(cmd);
@@ -695,7 +694,7 @@ test("the terminal command note waits for Home after updating and appears on onl
   try {
     const note = first.node("command-line-note");
     assert.equal(note.hidden, false);
-    assert.equal(note.textContent, COMMAND_LINE_UNAVAILABLE_NOTE);
+    assert.equal(note.textContent, "The cotal terminal command isn't set up for your shell (tcsh). Everything in Cotal works without it.");
     assert.equal(note.getAttribute("role"), "status");
     assert.equal(first.node("notice").classList.contains("error"), false);
     await first.click("view-settings");

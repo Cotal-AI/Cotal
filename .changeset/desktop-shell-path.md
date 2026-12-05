@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-Cotal adds its terminal command for supported Nushell installations and shows a one-time note if it can’t add the command for your shell.
+Cotal now adds its terminal command for Nushell, and shows a one-time note instead of an error when it can't add the command for your shell. It also respects ZDOTDIR and XDG_CONFIG_HOME.
