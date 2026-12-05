@@ -186,6 +186,26 @@ export function recordedUpdateManagers(
   return [...result.values()];
 }
 
+function addProcessTableSupervisors(pids: Set<number>): void {
+  // `ps` is missing from slim images and narrow PATHs; /proc is always there.
+  let entries: string[];
+  try { entries = readdirSync("/proc"); }
+  catch { blocked("the process table could not be listed"); }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    let command: string;
+    try { command = readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0").filter(Boolean).join(" "); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ESRCH") continue;
+      try { if (supervisorProcessUid(Number(entry)) !== process.getuid?.()) continue; }
+      catch { blocked(`cannot read process owner for pid ${entry}, user unavailable`); }
+      blocked(`cannot read the command of pid ${entry}`);
+    }
+    if (commandIsCotalSupervisor(command) || /(?:^|\s)__machine-manager(?:\s|$)/.test(command)) pids.add(Number(entry));
+  }
+}
+
 /** Install-wide candidates, independent of the selected mesh. Records supply roots, not liveness. */
 export function localUpdateManagers(
   flags: { space?: unknown; server?: unknown; on?: unknown } = {},
@@ -232,25 +252,7 @@ export function localUpdateManagers(
     }
   }
   const pids = new Set(known.keys());
-  {
-    // `ps` is missing from slim images and narrow PATHs; /proc is always there.
-    let entries: string[];
-    try { entries = readdirSync("/proc"); }
-    catch { blocked("the process table could not be listed"); }
-    for (const entry of entries) {
-      if (!/^\d+$/.test(entry)) continue;
-      let command: string;
-      try { command = readFileSync(`/proc/${entry}/cmdline`, "utf8").split("\0").filter(Boolean).join(" "); }
-      catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ESRCH") continue;
-        try { if (supervisorProcessUid(Number(entry)) !== process.getuid?.()) continue; }
-        catch { blocked(`cannot read process owner for pid ${entry}, user unavailable`); }
-        blocked(`cannot read the command of pid ${entry}`);
-      }
-      if (commandIsCotalSupervisor(command) || /(?:^|\s)__machine-manager(?:\s|$)/.test(command)) pids.add(Number(entry));
-    }
-  }
+  addProcessTableSupervisors(pids);
   const ownEntry = realpathSync(installedEntry);
   const result = new Map<string, UpdateManager>();
   for (const pid of pids) {

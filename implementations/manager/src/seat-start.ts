@@ -40,6 +40,25 @@ async function startupFailureDetail(a: ManagedAgent, outcome: "failed" | "exited
   return `${a.name}: ${failure}. See the manager log.`;
 }
 
+function clearStagedForkSource(launchOpts: LaunchOpts, hostFields: Pick<LaunchOpts, "resumeSource">, opts: StartAgentOpts): void {
+  if (launchOpts.resumeSource?.snapshot !== undefined) {
+    // The connector has staged its one-shot launch artifact. Recovery reopens the new native
+    // session using the destination checkpoint; it must never replay or retain the source.
+    delete launchOpts.resumeSource;
+    delete launchOpts.resumeFromHandle;
+    delete launchOpts.resume;
+    delete hostFields.resumeSource;
+    delete opts.resume;
+  }
+}
+
+// Reject an unsupported resume before the reserve/mint, so it cannot provision creds + durables
+// and then throw at buildLaunch. The launch builder remains the backstop.
+function resumeRefusal(connector: Connector, agent: string, resume: string | undefined): ControlReply | undefined {
+  if (resume && !connector.supportsResume && !(connector.supportsSnapshotFork && isSessionHandle(resume)))
+    return { ok: false, error: `${agent} connector does not support resuming an existing session (resume)` };
+}
+
 /** Why a runtime that starts seats outside this host (`delegatedBy`) cannot take `opts`: a choice
  *  only this host can honour. Undefined when there is none. */
 function hostOnlyChoice(opts: StartAgentOpts, delegatedBy: string): string | undefined {
@@ -259,11 +278,8 @@ export class SeatStart {
     // binary is named here rather than discovered at process spawn. There is no fallback.
     const harness = this.parts.harnessResolution.launchHarness(connector);
     if ("refusal" in harness) return { ok: false, error: this.harnessUnavailableError(harness.refusal, opts.route) };
-    // Resume is a connector capability: reject an unsupported resume HERE, before the reserve/mint, so
-    // it can never provision creds + durables and then throw at buildLaunch (mint-then-orphan). Same
-    // reject-before-side-effects window as the harness preflight above; buildLaunch stays the backstop.
-    if (opts.resume && !connector.supportsResume && !(connector.supportsSnapshotFork && isSessionHandle(opts.resume)))
-      return { ok: false, error: `${agent} connector does not support resuming an existing session (resume)` };
+    const refusedResume = resumeRefusal(connector, agent, opts.resume);
+    if (refusedResume) return refusedResume;
     // A carried resume (#1499) is checked here too, before anything is minted. The claim is only
     // looked at: the connector may still refuse the launch, and a refused launch leaves it unspent.
     let carried: TranscriptClaim | undefined;
@@ -980,15 +996,7 @@ export class SeatStart {
           launchOpts.carried = { home: seatHome, transcript: carried.path, cwd };
         }
         spec = connector.buildLaunch(launchOpts);
-        if (launchOpts.resumeSource?.snapshot !== undefined) {
-          // The connector has staged its one-shot launch artifact. Recovery reopens the new native
-          // session using the destination checkpoint; it must never replay or retain the source.
-          delete launchOpts.resumeSource;
-          delete launchOpts.resumeFromHandle;
-          delete launchOpts.resume;
-          delete hostFields.resumeSource;
-          delete opts.resume;
-        }
+        clearStagedForkSource(launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role) };
         handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, !this.userMode && !this.remoteAuthority);

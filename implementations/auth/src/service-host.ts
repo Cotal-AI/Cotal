@@ -518,6 +518,37 @@ interface AuthContextOptions extends AuthServiceRuntimeOptions {
   log?: (line: string) => void;
 }
 
+// Withdraw from the queue group and answer the connects already admitted, keeping the reply
+// transport and the authority plane live for them. A fence or the broker's auth budget ends the
+// wait. Never rejects: closing continues either way.
+async function flushDrainingCallout(
+  calloutService: Pick<ReturnType<typeof serveCallout>, "drain">, callNc: NatsConnection,
+  fenced: Promise<unknown>, o: AuthContextOptions, log: (line: string) => void, space: string,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const flushed = await Promise.race([
+      calloutService.drain().then(() => callNc.flush()).then(() => true),
+      fenced.then(() => false),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), o.calloutLimits?.authTimeoutMs ?? 2000); }),
+    ]);
+    if (!flushed) log(`auth callout for ${space} stopped before its replies finished draining`);
+  } catch {
+    log(`auth callout for ${space} could not drain before close`);
+  } finally { clearTimeout(timer); }
+}
+
+function drainingCallout(
+  unavailable: () => boolean, flushing: () => Promise<void>,
+): () => Promise<void> {
+  let calloutDrained = false;
+  return async () => {
+    if (calloutDrained || unavailable()) return;
+    calloutDrained = true;
+    return flushing();
+  };
+}
+
 async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<AuthServiceHandle, "readiness">; status(): AuthContextStatus; ended: Promise<AuthContextEnd>; abandon(): Promise<void> }> {
   const { space, server, dir, secrets, port } = o;
   const log = o.log ?? ((l: string) => console.error(l));
@@ -733,25 +764,8 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     let closePromise: Promise<void> | undefined;
     let closeAdmission: Promise<void> | undefined;
     let closeStarted = false;
-    let calloutDrained = false;
-    // Withdraw from the queue group and answer the connects already admitted, keeping the reply
-    // transport and the authority plane live for them. A fence or the broker's auth budget ends the
-    // wait. Never rejects: closing continues either way.
-    const drainCallout = async (): Promise<void> => {
-      if (calloutDrained || state === "unavailable" || callNc.isClosed()) return;
-      calloutDrained = true;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const flushed = await Promise.race([
-          calloutService.drain().then(() => callNc.flush()).then(() => true),
-          plane.fenced.then(() => false),
-          new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), o.calloutLimits?.authTimeoutMs ?? 2000); }),
-        ]);
-        if (!flushed) log(`auth callout for ${space} stopped before its replies finished draining`);
-      } catch {
-        log(`auth callout for ${space} could not drain before close`);
-      } finally { clearTimeout(timer); }
-    };
+    const drainCallout = drainingCallout(() => state === "unavailable" || callNc.isClosed(),
+      () => flushDrainingCallout(calloutService, callNc, plane.fenced, o, log, space));
     // The readiness reader: one standing connection pinned to the assigned instance, replaced when
     // the assignment names another instance.
     let reader: { instanceId: string; caller: EpCaller; client: Promise<AuthorityClient> } | undefined;
