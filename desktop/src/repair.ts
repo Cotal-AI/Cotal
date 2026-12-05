@@ -62,7 +62,7 @@ export function updateNeeded(plan: RepairPlanView): boolean {
 
 /** What a row left after Repair offers: its one button. */
 export type RepairRowAction = "repair" | "finish-removal" | "sign-in" | "update" | "reinstall" | "move";
-export interface RepairResultRow { key: string; text: string; outcome: string; action?: RepairRowAction }
+export interface RepairResultRow { key: string; text: string; outcome: string; action?: RepairRowAction; provider?: string }
 /** The screen after applying: one line for what was fixed, then only what still needs the person. */
 export interface RepairResultScreen { line: string; rows: RepairResultRow[] }
 
@@ -119,7 +119,7 @@ export function resultScreen(result: RepairResultView): RepairResultScreen {
   const add = (step: RepairStepView) => {
     if (step.outcome === "ok" || step.outcome === "unchecked" || rows.has(stepKey(step))) return;
     const action = rowAction(step);
-    rows.set(stepKey(step), { key: stepKey(step), text: step.found, outcome: step.outcome, ...(action ? { action } : {}) });
+    rows.set(stepKey(step), { key: stepKey(step), text: step.found, outcome: step.outcome, ...(action ? { action } : {}), ...(action === "sign-in" && step.space ? { provider: step.space } : {}) });
   };
   if (failed) rows.set(stepKey(failed), { key: stepKey(failed), text: failed.step === "stale-registration" ? removalFailure(failed) : failed.step === "service-registration" ? `Repair couldn't finish. ${failed.failed}` : failed.failed!, outcome: "failed", ...(failed.failureReason === "unfinished" && failed.disconnected ? { action: "finish-removal" } : {}) });
   if (remaining) remaining.forEach(add);
@@ -141,7 +141,11 @@ export function failedDetail(step: RepairStepView): string {
 
 /** A sign-in only the person can give: Repair cannot fix it, so its one button is Sign in. */
 export function signInNeeded(plan: RepairPlanView): boolean {
-  return plan.steps.some(step => step.step === "account" && step.outcome === "needs-you");
+  return signInStep(plan) !== undefined;
+}
+
+export function signInStep(plan: RepairPlanView): RepairStepView | undefined {
+  return plan.steps.find(step => step.step === "account" && step.outcome === "needs-you");
 }
 
 /** Consents the person gives by choosing the apply button. */
@@ -174,7 +178,7 @@ export function renderRepair(root: HTMLElement, plan: RepairPlanView, retried = 
 }
 
 /** The finished screen: the result, the remaining actions, and a way home. */
-export function renderRepairResult(root: HTMLElement, screen: RepairResultScreen, act: (action: RepairRowAction) => void): void {
+export function renderRepairResult(root: HTMLElement, screen: RepairResultScreen, act: (action: RepairRowAction, provider?: string) => void): void {
   root.querySelector("#repair-title")!.textContent = screen.line;
   root.querySelector<HTMLOListElement>("#repair-steps")!.replaceChildren(...screen.rows.map((row, index) => {
     const li = document.createElement("li");
@@ -186,7 +190,7 @@ export function renderRepairResult(root: HTMLElement, screen: RepairResultScreen
       button.type = "button"; button.className = "button"; button.textContent = ROW_BUTTON[action];
       // Two rows can carry the same label: the row's own sentence tells them apart for a screen reader.
       button.setAttribute("aria-describedby", text.id);
-      button.addEventListener("click", () => act(action));
+      button.addEventListener("click", () => act(action, row.provider));
       li.append(button);
     }
     return li;

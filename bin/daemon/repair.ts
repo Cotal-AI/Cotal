@@ -15,7 +15,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { CommandFailure, recordEnvironmentOptOut } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon, registerViaDaemon } from "./client.js";
@@ -31,11 +31,12 @@ import type { AgentAppResult } from "./desktop-agent-apps.js";
 import type { DaemonStatus, HostedManager } from "./protocol.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { StaleCleanupRefusal, type StaleCleanupOutcome, type StaleCleanupReason } from "./manager-stale-cleanup.js";
+import { finishLogoutCleanup, pendingLogoutCleanups } from "./logout-cleanup.js";
 
 /** Which Cotal copy runs the background service. Only its kind is public, never its path. */
 export type ServiceOwner = ReturnType<typeof installationOwner>;
 
-export type RepairStepName = "service-owner" | "service-running" | "agent-apps" | "connectors" | "spaces" | "stale-registration" | "service-registration" | "account";
+export type RepairStepName = "service-owner" | "service-running" | "agent-apps" | "connectors" | "spaces" | "stale-registration" | "service-registration" | "sign-out-cleanup" | "account";
 export const REPAIR_CONSENTS = ["takeover", "start-stopped", "remove-old-registration", "replace-service-registration"] as const;
 export type RepairConsent = (typeof REPAIR_CONSENTS)[number];
 export type RepairOutcome = "ok" | "fix" | "needs-you" | "cannot" | "unchecked";
@@ -384,7 +385,7 @@ export interface RepairScope { readonly spaces: ReadonlySet<string>; readonly id
 export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
   const failed = connectorFailures.get(plan);
   const steps = plan.steps.flatMap((step): RepairStep[] => {
-    if (step.step === "service-registration") return [];
+    if (step.step === "service-registration" || step.step === "sign-out-cleanup") return [];
     if (step.step === "spaces" && step.spaces) {
       const own = step.spaces.filter(space => scope.spaces.has(space));
       return [own.length ? { ...step, spaces: own, found: `${own.length === 1 ? "1 space has" : `${own.length} spaces have`} stopped on this computer.` } : { step: "spaces", outcome: "ok", found: "Every space on this computer is running." }];
@@ -424,13 +425,22 @@ export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
 
 function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
   const plan = planFrom(probe, opts.version, opts.onlyHostedRegistrations);
-  if (opts.repairSpace === undefined) return plan;
+  if (opts.repairSpace === undefined) {
+    const cleanup = pendingLogoutCleanups(opts.daemonHome ?? homeCotalDir()).map((space): RepairStep => ({
+      step: "sign-out-cleanup", outcome: "fix", space,
+      found: "Some of your spaces still need cleaning up after you signed out.", change: "Finish cleaning up after sign-out.",
+    }));
+    if (!cleanup.length) return plan;
+    const steps = [...plan.steps, ...cleanup];
+    return recordConnectorFailures({ steps, digest: digestOf(steps, plan.digest) }, probe.status);
+  }
   const steps = plan.steps.filter(step => (step.step === "stale-registration" || step.step === "service-registration") && step.space === opts.repairSpace);
   return { steps, digest: digestOf(steps, opts.repairSpace) };
 }
 
 /** Why a step did not finish, in words the window can show, and what the person can do next. */
 export function failedCopy(error: unknown, step?: RepairStepName): string {
+  if (step === "sign-out-cleanup") return "Repair couldn't finish. Cotal couldn't clean up after some of your spaces.";
   const code = (error as { native?: { code?: unknown } } | undefined)?.native?.code;
   if (code === "MOVE_ROLLED_BACK") return "This app's service didn't start, so the other copy of Cotal runs the background service again. The agents it ran stopped and don't start again by themselves. Keep using the other copy for now, and update this app before trying again.";
   if (code === "MOVE_RESTORE_FAILED") return "This app's service didn't start, and the other copy's service didn't start again either, so no background service runs on this computer. Choose Repair to set up this app's service.";
@@ -541,6 +551,10 @@ export function pickupOutcome(result: AgentAppResult): string {
 }
 
 async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["service"], scope?: RepairScope): Promise<string> {
+  if (step.step === "sign-out-cleanup") {
+    finishLogoutCleanup(opts.daemonHome ?? homeCotalDir(), step.space!);
+    return "Cotal finished cleaning up after you signed out.";
+  }
   if (step.step === "service-owner" && service.kind === "lifetime") {
     await repairLinuxLifetime(opts.paths, service.digest, () => readLifetimeRepairReceipt(opts));
     return "The running background service's record was restored.";
