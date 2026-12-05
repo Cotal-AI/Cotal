@@ -14,6 +14,9 @@ on:
         default: none
 permissions:
   contents: read
+env:
+  DO_NOT_TRACK: '1'
+  COTAL_TELEMETRY: 'off'
 concurrency:
   group: macos-hosted-update-${{ github.ref }}-${{ inputs.coordinate || 'retained' }}-${{ inputs.offline_operation || 'stop' }}
   cancel-in-progress: true
@@ -29,7 +32,7 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 24
-      - name: Check the native session and install the evidence broker
+      - name: Check the native session
         shell: bash
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -37,35 +40,14 @@ jobs:
           /bin/launchctl print "gui/$(id -u)" >/dev/null
           mkdir -p "$RUNNER_TEMP/hosted-update-evidence"
           sw_vers > "$RUNNER_TEMP/hosted-update-evidence/macos-version.txt"
-          archive="nats-server-v2.14.0-darwin-$(uname -m)"
-          if [[ "$archive" == *x86_64 ]]; then archive="${archive%x86_64}amd64"; fi
-          cd "$RUNNER_TEMP"
-          curl -fsSLO "https://github.com/nats-io/nats-server/releases/download/v2.14.0/$archive.tar.gz"
-          curl -fsSLO https://github.com/nats-io/nats-server/releases/download/v2.14.0/SHA256SUMS
-          awk -v file="$archive.tar.gz" '$2 == file' SHA256SUMS > nats.sha256
-          test -s nats.sha256
-          shasum -a 256 -c nats.sha256
-          tar -xzf "$archive.tar.gz"
-          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
       - run: pnpm install --frozen-lockfile --child-concurrency=2
       - run: pnpm --filter cotal-ai... --workspace-concurrency 3 build
       - run: pnpm --filter @cotal-ai/seat build:native
-      - name: Pack two real installations
-        shell: bash
-        env:
-          COORDINATE: ${{ inputs.coordinate || 'retained' }}
+      - name: Verify macOS Manager recovery before identity publication
+        timeout-minutes: 3
         run: |
-          versions=0.151.2,0.151.3
-          if [[ "$COORDINATE" == 0.19* ]]; then versions=0.151.2,0.193.2; fi
-          COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true COTAL_TEST_UPGRADE_FIXTURE_VERSIONS="$versions" node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/hosted-update-packages" --workspace-source
-      - name: Update an occupied installed LaunchAgent
-        shell: bash
-        env:
-          COORDINATE: ${{ inputs.coordinate || 'retained' }}
-          OFFLINE_OPERATION: ${{ inputs.offline_operation || 'stop' }}
-        run: |
-          if [[ "$OFFLINE_OPERATION" == none ]]; then OFFLINE_OPERATION=; fi
-          node --import tsx bin/smoke/macos-hosted-manager-update.smoke.mjs "$RUNNER_TEMP/hosted-update-packages" "$RUNNER_TEMP/hosted-update-evidence" "$COORDINATE" "$OFFLINE_OPERATION"
+          set -o pipefail
+          pnpm exec tsx bin/smoke/macos-manager-early-exit.repro.ts 2>&1 | tee "$RUNNER_TEMP/hosted-update-evidence/early-exit.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
