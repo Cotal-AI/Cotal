@@ -48,7 +48,7 @@ import { isDaemonSpaceName, SPACE_PATTERN } from "./protocol.js";
 import { nativeDaemonLog } from "./native-log.js";
 import { readReceipt, unitReceiptFile } from "./install-receipt.js";
 import type { DaemonPeerLifetime } from "./lifetime.js";
-import { isWaitingRestore, isWorkflowUpdateWait, liveUpdateClosureOwner, readUpdateRecovery } from "@cotal-ai/workspace";
+import { isWaitingRestore, isWorkflowUpdateWait, linuxUpdateActivationFenced, liveUpdateClosureOwner, readUpdateRecovery } from "@cotal-ai/workspace";
 import type { ConnectCheckResult, DaemonStatus, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import { HostedWorkflowsActive } from "./manager-children.js";
 
@@ -726,6 +726,7 @@ async function prepareDaemonStartup(args: ParsedArgs) {
   }
   const { finishNativeStartupRollback, recordNativeStartupRollback, withNativeStartupRecoveryReconcile } = await import("./startup-recovery.js");
   const deferredRecovery = readUpdateRecovery();
+  automaticCustodyPaused ||= linuxUpdateActivationFenced(deferredRecovery);
   const observedLiveUpdater = !automaticCustodyPaused && deferredRecovery !== undefined && liveUpdateClosureOwner(deferredRecovery);
   const recoveryRuntime = { ...updateRuntime, recoverExecution: recoverExecutionUpdate };
   const daemonHomeRaw = (args.values as { "daemon-home"?: string })["daemon-home"];
@@ -863,6 +864,7 @@ async function serve(args: ParsedArgs): Promise<void> {
         if (closed || recoveryBusy) return;
         const record = readUpdateRecovery();
         if (!record) { clearInterval(recoveryTimer); return; }
+        if (linuxUpdateActivationFenced(record)) { clearInterval(recoveryTimer); return; }
         if (liveUpdateClosureOwner(record)) return;
         if (isWaitingRestore(record)) { clearInterval(recoveryTimer); return; }
         recoveryBusy = true;

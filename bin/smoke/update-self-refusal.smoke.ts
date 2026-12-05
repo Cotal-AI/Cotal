@@ -363,7 +363,7 @@ syncBuiltinESMExports();\n`);
     Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, COTAL_HOME: cotal, DO_NOT_TRACK: "1", NO_COLOR: "1", NODE_OPTIONS: env.NODE_OPTIONS });
     const { automaticUpdates } = await import(pathToFileURL(join(installed, "dist/daemon/auto-update.js")).href) as typeof import("../daemon/auto-update.js");
     const reports: string[] = [];
-    const daemon = automaticUpdates({ version: "0.0.1", eligible: () => true, prepare: async () => {}, abort: async () => {}, report: line => reports.push(line) });
+    const daemon = automaticUpdates({ version: "0.0.1", testDetachedUpdater: true, eligible: () => true, prepare: async () => {}, abort: async () => {}, report: line => reports.push(line) });
     try {
       const deadline = Date.now() + 60_000;
       while (!reports.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 500));
