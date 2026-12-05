@@ -138,7 +138,13 @@ const wait = setInterval(() => { if (fs.existsSync(${JSON.stringify(exitPermit)}
   const mainExitGroup = group(JSON.parse(readFileSync(marker, "utf8"))[0]);
   writeFileSync(exitPermit, "");
   await until(() => ctl("show", "-p", "SubState", "--value", ownedUnit!) === "exited" ? true : undefined);
-  assert.equal(cleanLinuxUpdate(), "settled");
+  try { assert.equal(cleanLinuxUpdate(), "settled"); }
+  catch (error) {
+    const state = spawnSync("systemctl", ["--user", "show", "-p", "LoadState,ActiveState,SubState,MainPID,ControlGroup,Result,Job", ownedUnit], { encoding: "utf8", timeout: 8000 });
+    const events = `/sys/fs/cgroup${mainExitGroup.slice(3)}/cgroup.events`;
+    console.error("Updater observation after failed settlement:", { unit: ownedUnit, state: state.stdout.trim(), stderr: state.stderr.trim(), cgroup: existsSync(events) ? readFileSync(events, "utf8") : "absent" });
+    throw error;
+  }
   assert.ok(!existsSync(`/sys/fs/cgroup${mainExitGroup.slice(3)}/cgroup.events`), "main exit drains detached descendants without ExitType=cgroup");
   assert.equal(capture(sentinel.pid!), birth);
   console.log(JSON.stringify({ outcome, interrupted, pids, updaterGroup, sentinel: sentinel.pid, journalPreserved: true, unavailableBusStayedFenced: true, mainExitDrained: true }));
