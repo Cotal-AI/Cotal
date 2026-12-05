@@ -185,7 +185,7 @@ export const linuxManagerHost: ManagerHost = {
   },
   async reap(where) { reapUnixManagerSocket(where.socket); await retireStoppedEnvironment(join(dirname(where.file), "unit-environment"), where.unit).catch(() => {}); },
   verify: (where, id) => nativeInvocation(where.unit, id, "hosted Manager"),
-  async signal(where, signal) { await native("systemctl", ["kill", "--kill-whom=main", `--signal=${signal}`, where.unit]); },
+  async signal(where, signal) { await native("systemctl", ["kill", "--kill-who=main", `--signal=${signal}`, where.unit]); },
   async stop(where) { await native("systemctl", ["stop", where.unit], undefined, 90_000); await retireStoppedEnvironment(join(dirname(where.file), "unit-environment"), where.unit).catch(() => {}); },
   connect(where, id) { return connectUnixManager(where.socket, id.pid, () => alive(id)); },
   listen(where, receive) { return listenUnixManager(where.socket, receive); },
