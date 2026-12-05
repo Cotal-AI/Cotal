@@ -9,7 +9,7 @@ import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { mkSecretDir, writeSecretFileCreateOnly } from "@cotal-ai/core";
-import { OFFICIAL_CONNECTORS, resolveOnPath } from "@cotal-ai/workspace";
+import { homeCotalDir, OFFICIAL_CONNECTORS, resolveOnPath } from "@cotal-ai/workspace";
 import { desktopAppBinary } from "../daemon/desktop-agent-apps.js";
 import { resolveHarness } from "../../implementations/manager/src/harness-resolution.js";
 import { windowsApplicationPath } from "../daemon/desktop-path.js";
@@ -200,7 +200,7 @@ try {
 
 /** Run the Manager's resolver in a separate process launched by the Windows Manager custodian. */
 async function verifyHostedManagerSelection(path: string, executable: string) {
-  const home = dirname(record);
+  const home = homeCotalDir();
   const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
   const nonce = randomBytes(16).toString("hex");
   const space = "codex-selection-smoke";
@@ -233,7 +233,7 @@ async function verifyHostedManagerSelection(path: string, executable: string) {
     const log = `${where.file}.startup.log`;
     assert.ok(existsSync(receipt), existsSync(log) ? readFileSync(log, "utf8") : "the Manager task did not start");
     const observed = JSON.parse(readFileSync(receipt, "utf8"));
-    assert.equal(observed.home, home);
+    assert.equal(observed.home, dirname(record));
     assert.match(observed.onPath, /\\npm\\codex\.cmd$/i);
     assert.equal(observed.selected, executable, "the hosted Manager reads the desktop bridge's profile record");
     console.log(`[Codex smoke] Hosted Manager read the desktop selection from ${home}`);
