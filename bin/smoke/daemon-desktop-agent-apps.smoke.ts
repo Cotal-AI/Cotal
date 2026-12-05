@@ -511,7 +511,7 @@ async function standardCells() {
     check(end.ok === true && (end.result!.app as App).state === "signed-in", `claude signs in: ${JSON.stringify(end)}`);
     const lines = progressOf(frames, "claude");
     check(lines.includes("Opening browser to sign in…"), lines.join(" | "));
-    check(lines.includes("https://claude.ai/oauth/authorize?x=<redacted>"), `a token-shaped value is redacted from progress: ${lines.join(" | ")}`);
+    check(!lines.some(line => line.includes("https://") || line.includes("eyJsecret")), `an unverified URL is not sent as sign-in progress: ${lines.join(" | ")}`);
     const listed = appsOf(await request(target, { op: "agent-apps" })).find(app => app.name === "claude")!;
     check(listed.state === "signed-in" && listed.version === "9.8.7", "the list reads the new state");
   }

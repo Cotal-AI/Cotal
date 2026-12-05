@@ -13,7 +13,7 @@ import { linuxDaemonWorkerHost } from "./manager-host-linux.js";
 import { safeDiagnostic } from "./manager-unit-log.js";
 import { relayManagerControl } from "./manager-unit.js";
 import { workerChannel, workerCalls } from "./worker-channel.js";
-import { DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
+import { AGENT_APP_SIGN_IN_TIMEOUT_MS, DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
 import type { DaemonStatus } from "./protocol.js";
 import type { DaemonRequestWorker, ServeOptions } from "./server.js";
 import type { ServiceConnections } from "./service.js";
@@ -260,9 +260,11 @@ function routeRequests({ active, fenced, ready, retiring, services, status }: {
     let owner: string | undefined;
     if (request.op === "managers-prepare-restart" || request.op === "managers-abort-restart") { try { owner = connection.restartOwner(); } catch {} }
     const login = request.op === "login-start";
+    const timeout = login ? 20 * 60_000 : request.op === "agent-app-sign-in"
+      ? AGENT_APP_SIGN_IN_TIMEOUT_MS + DAEMON_WORKER_CALL_TIMEOUT_MS : DAEMON_WORKER_CALL_TIMEOUT_MS;
     const settled = new Promise<void>(resolve => peer.pending.set(id, { requestId: request.id, connection, resolve,
       ...(request.op === "status" ? { statusOnDisconnect: status } : {}),
-      timer: setTimeout(() => finish(peer, id, "the daemon worker did not confirm the request before its deadline"), login ? 20 * 60_000 : DAEMON_WORKER_CALL_TIMEOUT_MS) }));
+      timer: setTimeout(() => finish(peer, id, "the daemon worker did not confirm the request before its deadline"), timeout) }));
     if (!login) connection.replyTask(settled);
     if (!peer.channel.send({ kind: "request", version: peer.version, id, request, restartOwner: owner })) finish(peer, id, "the daemon worker channel closed");
   };

@@ -204,7 +204,8 @@ export class AgentApps {
         this.host.announce(codexUpdateStatus(line).replace(/…$/, "."));
       }
       const url = kind === "signing-in" ? signInUrl(line) : undefined;
-      this.activity.set(name, { kind, line, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
+      const displayed = line.length > 200 && url ? `${line.slice(0, 199)}…` : line;
+      this.activity.set(name, { kind, line: displayed, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
       this.host.changed();
     };
   }
@@ -292,7 +293,7 @@ export class AgentApps {
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       if (result.app?.state === "signed-out") this.activity.set(name, { kind: "failed", action: "sign-in", message: "the sign-in finished, but the app still reports it is signed out" });
-      else { this.message = installedMessage(title, installed, true); this.host.announce(this.message); }
+      else if (result.app?.state === "signed-in") { this.message = installedMessage(title, installed, true); this.host.announce(this.message); }
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
       this.activity.set(name, { kind: "failed", action: "sign-in", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
@@ -319,6 +320,7 @@ export class AgentApps {
 
   private act(app: AgentApp, kind: NonNullable<RowView["action"]>["kind"]): void {
     if (kind === "open-page") { const activity = this.activity.get(app.name); if (activity && "url" in activity && activity.url) this.host.openUrl(activity.url); return; }
+    if (kind === "check-again") { void this.load(true); return; }
     if (kind === "open-codex-folder") {
       void this.openRecovery(app.name);
     } else if (kind === "retry-update") void this.install(app.name, true);
@@ -343,7 +345,7 @@ export class AgentApps {
       if (!row) { row = document.createElement("li"); row.dataset.app = app.name; }
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
       const view = rowView(app, this.activity.get(app.name), this.host.platform());
-      if (this.readOnly && view.action?.kind !== "open-page") delete view.action;
+      if (this.readOnly && view.action?.kind !== "open-page" && view.action?.kind !== "check-again") delete view.action;
       renderRow(row, app, view, kind => this.act(app, kind));
       row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => { button.disabled = this.busy || this.checkingAgain; });
     });

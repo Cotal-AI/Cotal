@@ -1,7 +1,7 @@
 /** What the Agent apps screen shows for each application, as plain data. No window or asset needed. */
 import { DaemonRefusal } from "./model";
 
-export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
+export type AgentAppState = "signed-in" | "installed" | "signed-out" | "auth-unknown" | "missing";
 export interface AgentApp {
   name: string; title: string; maker?: string; state: AgentAppState; version?: string;
   selectedByUpdate?: true;
@@ -33,8 +33,8 @@ export function parseApps(result: Record<string, unknown>): AgentApp[] {
   if (!Array.isArray(result.apps)) throw new Error("The agent app list is unsupported.");
   return result.apps.map(raw => {
     const app = raw as AgentApp;
-    if (!app || typeof app.name !== "string" || typeof app.title !== "string" || !["signed-in", "installed", "signed-out", "missing"].includes(app.state)) throw new Error("The agent app list is unsupported.");
-    return app;
+    if (!app || typeof app.name !== "string" || typeof app.title !== "string" || !["signed-in", "installed", "signed-out", "auth-unknown", "missing"].includes(app.state)) throw new Error("The agent app list is unsupported.");
+    return app.state === "installed" && app.signIn === true ? { ...app, state: "auth-unknown" } : app;
   });
 }
 
@@ -44,7 +44,7 @@ export interface RowView {
   tone: "ready" | "warn" | "missing" | "busy" | "failed" | "off";
   status: string;
   line?: string;
-  action?: { kind: "install" | "update" | "retry-update" | "sign-in" | "open-page" | "open-codex-folder"; label: string; primary?: boolean };
+  action?: { kind: "install" | "update" | "retry-update" | "sign-in" | "check-again" | "open-page" | "open-codex-folder"; label: string; primary?: boolean };
   detail?: string;
 }
 
@@ -69,6 +69,7 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
   };
   if (app.state === "signed-in") return { tone: "ready", status: `Signed in${version}`, ...selection };
   if (app.state === "installed") return { tone: "ready", status: `Installed${version}`, ...selection };
+  if (app.state === "auth-unknown") return { tone: "warn", status: "Cotal couldn't check whether you're signed in.", ...selection, action: { kind: "check-again", label: "Check again" } };
   if (app.state === "signed-out") return { tone: "warn", status: `Installed${version}, not signed in`, ...selection, action: { kind: "sign-in", label: "Sign in", primary: true } };
   if (!app.install) return { tone: "off", status: SYSTEM_NAMES[platform] && app.maker ? `No installer for ${SYSTEM_NAMES[platform]}` : "Not installed" };
   if (app.install.needs?.length) return { tone: "off", status: `Needs ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} installed first` };
