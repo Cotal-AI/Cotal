@@ -270,6 +270,12 @@ async function disconnectAccountSpace(services: ServiceConnections, managers: Ma
 }
 
 /** Reconcile through the same checked service and Manager operations as local setup. */
+async function askForApprovalAgain(services: ServiceConnections, space: string, refusals: Map<string, string>, retryAt: Map<string, number>) {
+  const result = await services.register(space, undefined, true);
+  if (result.outcome === "approval-required" || result.outcome === "pending") { refusals.delete(space); retryAt.delete(space); }
+  return result;
+}
+
 export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers, observe?: ObserveWrite, notify = () => {}) {
   const file = join(home, "daemon", "account-spaces.json"), saved = readSavedSpaces(file);
   const persist = () => saveAccountSpaces(file, saved, observe);
@@ -398,6 +404,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       ...(progress ? { removal: progress } : {}), ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
   };
   return { apply, localRemoval, localAddition, serial, repairRemoval,
+    askAgain: (space: string) => serial(() => askForApprovalAgain(services, space, refusals, retryAt)),
     attemptedRemoval: (space: string) => saved.spaces[space]?.removalAttempt !== undefined,
     accountHealth(owner: string, answering: boolean) { health.set(owner, answering ? 0 : (health.get(owner) ?? 0) + 1); },
     transfer: (space: string, account: AuthSpaceCatalogAccount, expectedHolder: string, signal: AbortSignal) => serial(async () => {

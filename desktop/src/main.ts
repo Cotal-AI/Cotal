@@ -7,7 +7,7 @@ import { updateNotice, updatePolicy, updateSummary, releaseUpdateRow, newerVersi
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
-import { forTerminal, setupDetailLine, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, localOnlyLogoutNotice, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
+import { forTerminal, setupDetailLine, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, localOnlyLogoutNotice, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, spaceConnectionRefused, closedApproval, approvalFailure, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
@@ -148,7 +148,7 @@ function readSurface(anyConnected: boolean): SurfaceState {
   const frame = serviceStatus as (SurfaceFrame & { account?: ComputerAccount & { accounts?: ComputerAccount[] } }) | undefined;
   const account = computerAccount ?? (frame?.account?.accounts ? undefined : frame?.account);
   const rows = frame?.account?.accounts?.flatMap(computerSpaces) ?? (account ? computerSpaces(account) : []);
-  const refused = new Set(rows.filter(row => row.lastRefusal).map(row => row.space));
+  const refused = new Set(rows.filter(spaceConnectionRefused).map(row => row.space));
   const managers = Array.isArray(serviceStatus?.managers) ? serviceStatus.managers : [];
   const readySpaces = new Set<string>(frame?.account?.accounts
     ? managers.filter(manager => typeof manager?.space === "string" && launchReady(manager) && !refused.has(manager.space)).map(manager => manager.space)
@@ -800,7 +800,7 @@ function setupProgress(frame: Frame): void {
 function showStage(next: Stage, focus = false): void {
   stage = next;
   renderSettings();
-  const anyConnected = [...connections].some(([space, value]) => value === "launch-ready" && !computerRows.get(space)?.lastRefusal);
+  const anyConnected = [...connections].some(([space, value]) => value === "launch-ready" && !spaceConnectionRefused(computerRows.get(space)));
   const signedOutAccount = isSignedOutComputerAccount(computerAccount);
   const surface = readSurface(!upgradeNeeded && anyConnected);
   renderSurface(surface);
@@ -942,6 +942,9 @@ function placeRefreshAction(): void {
     if (refresh.parentElement !== actions) el("connect").after(refresh);
   } else if (refresh.previousElementSibling !== details) details.after(refresh);
 }
+const REMOVE_SPACE_LABEL = "Remove";
+const approvalFailures = new Map<string, string>();
+const REQUESTING_APPROVAL = "Requesting approval for";
 function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
   const row = document.createElement("li"); row.dataset.testid = testId; row.dataset.space = space;
   const copy = document.createElement("span");
@@ -951,26 +954,28 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
   const accountRow: ComputerSpace | undefined = incompleteRemovalRows.has(space) ? { space, desired: false, observed: "local-state-error" } : computerRows.get(space);
   const detail = document.createElement("small"); detail.className = "space-state";
   const dot = document.createElement("span"); dot.setAttribute("aria-hidden", "true");
-  dot.className = `dot ${accountRow?.lastRefusal ? "error" : state === "launch-ready" ? "connected" : ""}`;
+  dot.className = `dot ${spaceConnectionRefused(accountRow) ? "error" : state === "launch-ready" ? "connected" : ""}`;
   // A lost connection's reason is plain words; a Manager refusal's reason stays off the row (rule 0).
   const reason = accountRow && (accountRow.observed === "offline" || accountRow.observed === "unreachable") ? managerReasons.get(space) : undefined;
-  const status = accountRow ? computerSpaceState(accountRow, state === "launch-ready") : state === "approval-pending" ? "Waiting for owner approval" : "Connected";
+  const failedApproval = accountRow && !accountRow.removal && !accountRow.removalNeedsRepair && !accountRow.hostingNeedsRepair && !accountRow.serviceIdentityNeedsRepair && closedApproval(accountRow) && approvalFailures.has(space) ? approvalFailure(accountRow, approvalFailures.get(space)!) : undefined;
+  const status = failedApproval?.text ?? (accountRow ? computerSpaceState(accountRow, state === "launch-ready") : state === "approval-pending" ? "Waiting for owner approval" : "Connected");
   if (accountRow?.removal?.state === "running") detail.setAttribute("role", "status"); else if (state === "approval-pending") detail.dataset.testid = "approval-pending";
   detail.append(dot, `${status}${reason ? `: ${reason}` : ""}`);
   const restore = accountRow?.observed === "removed on this computer";
   const recovery = accountRow?.custodyRecovery;
-  const fix = accountRow && (accountRow.lastRefusal || accountRow.removalNeedsRepair || accountRow.hostingNeedsRepair || accountRow.serviceIdentityNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined;
-  const label = fix?.label ?? (restore ? "Add" : "Remove");
+  const fix = failedApproval ?? (accountRow && (accountRow.lastRefusal || accountRow.removalNeedsRepair || accountRow.hostingNeedsRepair || accountRow.serviceIdentityNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined);
+  const label = fix?.label ?? (restore ? "Add" : REMOVE_SPACE_LABEL);
   const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
   button.addEventListener("click", () => {
     if (fix?.action === "recover" && recovery) { if (window.confirm(`Move ${name.textContent} to the account you're signed in with?`)) void rowAction(space, false, recovery); }
-    else if (fix?.action === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
+    else if (fix?.action === "sign-in") { beginSignIn(space); el<HTMLFormElement>("login-form").requestSubmit(); }
     else if (fix?.action === "apps") openApps();
     else if (fix?.action === "repair") void action(() => openRepair(space, accountRow?.serviceIdentityNeedsRepair === "unconfirmed"));
     else if (fix?.action === "repair-removal") void rowAction(space, false);
     else if (fix?.action === "retry-manager") void action(async () => { await request({ op: "manager-start", space }); await refresh(); });
     else if (fix?.action === "restart-service") { openSettings(); restartServiceFromSpace(); }
     else if (fix?.action === "check") void action(refresh);
+    else if (fix?.action === "ask-again") void rowAction(space, false, undefined, true);
     else if (fix?.action === "remove") { if (window.confirm(`Remove ${name.textContent} from this computer? Agents from this space stop running here.`)) void rowAction(space, false); }
     else void rowAction(space, restore);
   });
@@ -979,7 +984,13 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
     const waiting = document.createElement("small"); waiting.setAttribute("role", "status"); waiting.textContent = `${rowOperation.label}… Waiting for the background service.`; copy.append(waiting);
   }
   row.append(copy, detail);
-  if (accountRow?.removal?.state !== "running" && (fix || !accountRow?.desired || !["starting", "restarting", "connecting", "not-requested", "connected"].includes(state))) row.append(button);
+  if (accountRow?.removal?.state === "running") return row;
+  const actions = document.createElement("div"); actions.className = "space-actions"; actions.append(button);
+  if (label !== REMOVE_SPACE_LABEL) {
+    const remove = document.createElement("button"); remove.type = "button"; remove.className = "text-button"; remove.textContent = REMOVE_SPACE_LABEL; remove.disabled = button.disabled; remove.setAttribute("aria-label", `${REMOVE_SPACE_LABEL} ${name.textContent}`);
+    remove.addEventListener("click", () => { if (window.confirm(`Remove ${name.textContent} from this computer? Agents from this space stop running here.`)) void rowAction(space, false); }); actions.append(remove);
+  }
+  row.append(actions);
   return row;
 }
 function listedConnections(): { using: [string, string][]; removed: [string, string][] } {
@@ -999,21 +1010,27 @@ function renderConnections(): void {
   const list = el("connected-spaces");
   text("spaces-heading", `Spaces using this computer (${using.length})`);
   text("other-spaces-summary", `Other spaces in your account (${removed.length})`);
-  const signature = JSON.stringify([...using, ...removed].map(([space, state]) => [space, state, incompleteRemovalRows.has(space), accountSpaces.get(space), computerRows.get(space), managerReasons.get(space), busy, rowOperation]));
+  const signature = JSON.stringify([...using, ...removed].map(([space, state]) => [space, state, incompleteRemovalRows.has(space), accountSpaces.get(space), computerRows.get(space), managerReasons.get(space), approvalFailures.get(space), busy, rowOperation]));
   if (list.dataset.rows === signature) return;
   list.dataset.rows = signature;
   list.replaceChildren(...using.map(([space, state]) => spaceRow(space, state, "connected-space-row")));
   el("other-spaces-list").replaceChildren(...removed.map(([space, state]) => spaceRow(space, state, "other-space-row")));
 }
-async function rowAction(space: string, restore: boolean, recovery?: { candidate: string; holder: string }): Promise<void> {
+async function rowAction(space: string, restore: boolean, recovery?: { candidate: string; holder: string }, askAgain = false): Promise<void> {
   if (busy || rowOperation) return;
-  const operation = { space, label: `${recovery ? "Moving" : restore ? "Adding" : "Removing"} ${shownSpaceLabel(accountSpaces.get(space)?.label, space)}` };
+  const operation = { space, label: `${askAgain ? REQUESTING_APPROVAL : recovery ? "Moving" : restore ? "Adding" : "Removing"} ${shownSpaceLabel(accountSpaces.get(space)?.label, space)}` };
   rowOperation = operation; refreshGeneration++; renderConnections();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
       (async () => {
-        if (recovery || restore) {
+        if (askAgain) {
+          const result = await request({ op: "register-again", space });
+          if (rowOperation !== operation) return;
+          if (!["approval-required", "pending", "registered"].includes(String(result.outcome))) { approvalFailures.set(space, String(result.reason ?? result.outcome)); return; }
+          approvalFailures.delete(space);
+          if (rowOperation === operation) await refresh();
+        } else if (recovery || restore) {
           await request(recovery ? { op: "space-recover", space, ...recovery } : { op: "space-intent", space, enabled: true });
           if (rowOperation !== operation) return;
           await refresh();
@@ -1021,7 +1038,10 @@ async function rowAction(space: string, restore: boolean, recovery?: { candidate
       })(),
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${operation.label} did not finish within 15 seconds. The background service may still complete the request. Check this space’s status before trying again.`)), 15_000); }),
     ]);
-  } catch (error) { refusal(error); }
+  } catch (error) {
+    if (askAgain) approvalFailures.set(space, "unconfirmed");
+    else refusal(error);
+  }
   finally {
     if (timer) clearTimeout(timer);
     rowOperation = undefined; refreshGeneration++; renderConnections(); buttons();
@@ -1371,7 +1391,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   if (typeof status.computer === "string") renderComputerName(status.computer);
   const space = selectedSpace();
   const frameAccount = activeComputerAccount(status.account as ComputerAccount & { accounts?: ComputerAccount[] } | undefined, signedInProvider ?? providers.get(space));
-  const refusedSpaces = new Set((frameAccount ? computerSpaces(frameAccount) : []).filter(row => row.lastRefusal).map(row => row.space));
+  const refusedSpaces = new Set((frameAccount ? computerSpaces(frameAccount) : []).filter(spaceConnectionRefused).map(row => row.space));
   const recovered = ready && !upgradeNeeded && !setupActive && !loginActive && !refusedSpaces.has(space) && applicationRefusals.has(space) ? await checkConnectorRecovery(space, current) : undefined;
   if (!current()) return;
   observedReadySpaces = Array.isArray(status.managers) ? status.managers.filter(launchReady).map(item => String(item.space)).filter(name => !applicationRefusals.has(name)) : [];
@@ -1383,6 +1403,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   computerAccount = frameAccount;
   if (computerAccount?.hostSupport === "supported" || isSignedOutComputerAccount(computerAccount)) {
     computerRows.clear(); connections.clear();
+    for (const [space] of approvalFailures) if (!computerAccount.spaces.some(row => row.space === space && closedApproval(row))) approvalFailures.delete(space);
     const managers = Array.isArray(status.managers) ? status.managers : [];
     const serviceIdentityRepair = new Map((Array.isArray(status.serviceIdentityRepair) ? status.serviceIdentityRepair : []).map(row => [row.space, row.unconfirmed ? "unconfirmed" as const : row.damaged ? "damaged" as const : "lost" as const]));
     const stale = new Map(managers.filter(manager => manager.startupFailure === "manager-cleanup-repair-required" || manager.lastRefusal === "Manager cleanup identity differs from its recorded instance").map(manager => [manager.space, manager]));
@@ -1396,7 +1417,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
     });
     for (const row of computerSpaces({ spaces })) {
       computerRows.set(row.space, row);
-      connections.set(row.space, !row.lastRefusal && row.observed === "connected" && observedReadySpaces.includes(row.space) ? "launch-ready" : row.observed);
+      connections.set(row.space, !spaceConnectionRefused(row) && row.observed === "connected" && observedReadySpaces.includes(row.space) ? "launch-ready" : row.observed);
     }
     const manager = Array.isArray(status.managers) ? status.managers.find(item => item.space === space) : undefined;
     if (recovered && observedReadySpaces.includes(space)) { instances.set(space, recovered); }
@@ -1492,6 +1513,7 @@ function markServiceRemoved(): void {
   serviceAvailability = "not-set-up";
   connections.clear();
   computerRows.clear();
+  approvalFailures.clear();
   renderConnections();
   showStage(stage);
 }
@@ -1678,6 +1700,7 @@ el("login-form").addEventListener("submit", (event) => {
       problem = undefined;
       if (result.outcome !== "signed-in") throw new DaemonRefusal(String(result.reason ?? "refused").toUpperCase().replaceAll("-", "_"), String(result.message ?? "Sign-in was not completed."));
       signedInProvider = provider;
+      for (const space of approvalFailures.keys()) if (sameProvider(providers.get(space) ?? computerAccount?.idpUrl, provider)) approvalFailures.delete(space);
       for (const item of signedOutProviders) if (sameProvider(item, provider)) signedOutProviders.delete(item);
       notice(""); await spaces(true); await refresh();
       if (visit !== homeVisit) return;
@@ -1782,10 +1805,10 @@ async function startService(): Promise<void> {
   finally { progress = progressNames.map(() => "waiting"); renderProgress(); }
 }
 el("open-approval").addEventListener("click", () => void openApprovalPage(true));
-function beginSignIn(): void {
+function beginSignIn(space = selectedSpace()): void {
   if (busy) return;
   editing = true;
-  const provider = providers.get(selectedSpace()) ?? (!customHost && !linked ? computerAccount?.idpUrl ?? COTAL_CLOUD_IDP : undefined);
+  const provider = providers.get(space) ?? (!customHost && !linked ? computerAccount?.idpUrl ?? COTAL_CLOUD_IDP : undefined);
   if (provider) el<HTMLInputElement>("provider").value = provider;
   customHost = !isCotalCloudIdp(el<HTMLInputElement>("provider").value);
   notice(""); clearDetails(); progress = progressNames.map(() => "waiting"); showStage("sign-in", true);
@@ -1817,7 +1840,7 @@ el("another-space").addEventListener("click", () => void action(async () => {
   progress = progressNames.map(() => "waiting");
   await refreshAddSpacePicker();
 }));
-el("retry-login").addEventListener("click", beginSignIn);
+el("retry-login").addEventListener("click", () => beginSignIn());
 el("sign-in-again").addEventListener("click", () => {
   if (busy) return;
   const recoverSignIn = !el("sign-in-again").hidden;
@@ -1890,7 +1913,7 @@ el("space").addEventListener("change", () => {
   if (selectionPending) void refresh();
 });
 function openDashboard(fromTray = false): void {
-  const verified = (space: string) => !upgradeNeeded && connections.get(space) === "launch-ready" && !!instances.get(space) && !computerRows.get(space)?.lastRefusal;
+  const verified = (space: string) => !upgradeNeeded && connections.get(space) === "launch-ready" && !!instances.get(space) && !spaceConnectionRefused(computerRows.get(space));
   const selected = selectedSpace();
   const space = fromTray && !verified(selected) ? [...connections.keys()].find(name => verified(name) && providers.has(name) && catalogIds.has(name)) ?? selected : selected;
   const provider = providers.get(space) ?? (space === selected ? computerAccount?.idpUrl ?? el<HTMLInputElement>("provider").value.trim() : undefined);

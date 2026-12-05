@@ -88,7 +88,7 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
 }
 
 type IdentityRequest = Extract<WorkerRequest, { op: "login-start" | "login-cancel" | "logout" }>;
-type ServiceRequest = Extract<WorkerRequest, { op: "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status" }>;
+type ServiceRequest = Extract<WorkerRequest, { op: "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" }>;
 type RunManagerResult = (run: () => ManagerResult | Promise<ManagerResult>) => void;
 
 type WorkerRequestDependencies = {
@@ -171,13 +171,14 @@ function serviceRequests({ machineHome, services, diskFull, counters, notifyStat
         }));
       return;
     }
-    if (req.op === "register") {
+    if (req.op === "register" || req.op === "register-again") {
       const register = () => withIdpSessionDir(machineHome, () => {
+        if (req.op === "register-again") return reconciler.askAgain(req.space);
         if (req.repair && reconciler.view().some(row => row.space === req.space && (row.observed === "removed on this computer" || (!row.desired && account.status().mode === "account"))))
           return Promise.resolve<RegisterResult>({ outcome: "refused", space: req.space, message: "This space stays disconnected from this computer." });
         return services.register(req.space, req.repair);
       });
-      replyTask((req.repair ? reconciler.serial(register) : register()).catch((error: unknown): RegisterResult => {
+      replyTask((req.op === "register" && req.repair ? reconciler.serial(register) : register()).catch((error: unknown): RegisterResult => {
           observeRequest(error, req.space);
           return { outcome: "refused", space: req.space, message: isDiskFull(error) ? diskFullRefusal(req.op).message : "the daemon could not complete the registration request; nothing is connected" };
         })
@@ -295,7 +296,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
         : (req.op === "agent-stop" ? managers.stopAgent(req.space, req.lifecycleUid) : account.intent(req.space, req.enabled)).then(() => status()));
       return;
     }
-    if (req.op === "connect-check" || req.op === "register" || req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-status") {
+    if (req.op === "connect-check" || req.op === "register" || req.op === "register-again" || req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-status") {
       handleService(req, write, replyTask, managerResult);
       return;
     }

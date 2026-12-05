@@ -7,9 +7,10 @@
  * unchanged, so a space without service endpoints gets 0 POST and no identity.
  *
  * Request identity follows the stock rule (docs/embedding.mdx, "Service authority contracts"): one
- * requestId per instance and body. It is persisted with the body digest before the first send, through
+ * requestId per instance and body for automatic registration. It is persisted with the body digest before the first send, through
  * stock `claimIdentityRecord`, and replayed unchanged on every later call, restarts included. The host
- * bounds an instance to 64 distinct requests, so a fresh key is never minted for the same instance. A
+ * bounds an instance to 64 distinct requests. Explicit re-approval after a closed proposal may mint
+ * a new key; the existing body and instance remain fixed. A
  * different body for the same instance is refused locally.
  *
  * The request goes through the registered auth provider's `serviceEndpointAuthority` with no proof
@@ -19,9 +20,9 @@
  */
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { lstatSync, readdirSync } from "node:fs";
+import { lstatSync, readdirSync, unlinkSync } from "node:fs";
 import { decodeJwt } from "jose";
-import { contractDigest, parseServiceRegistrationWitness, resolveAuthProvider, serviceWitnessDigest, ServiceAuthorityTransportError, singleDocumentClosure, VOID_SCHEMA_DIGEST, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceRegistrationWitness } from "@cotal-ai/core";
+import { contractDigest, parseServiceRegistrationWitness, resolveAuthProvider, serviceWitnessDigest, ServiceAuthorityTransportError, singleDocumentClosure, VOID_SCHEMA_DIGEST, writeSecretFileAtomic, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceRegistrationWitness } from "@cotal-ai/core";
 import { claimIdentityRecord, codeSpan, findMesh, FsSecretStore, homeCotalDir, isDiskFull, readLocalRecordSource, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { ACCOUNT_MISMATCH_MESSAGE, connectCheck, readDaemonServiceIdentity } from "./connect.js";
 import type { RegisterResult } from "./protocol.js";
@@ -121,8 +122,8 @@ export async function closeLostServiceRegistration(space: string, home: string, 
   if (!readLocalRecordSource(file, 4096, true)?.equals(saved)) throw new Error("The saved registration changed while Repair was running.");
 }
 
-export async function registerDaemon(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observe?: ObserveWrite): Promise<RegisterResult> {
-  const sent = await sendRegister(space, home, signal, observe);
+export async function registerDaemon(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observe?: ObserveWrite, again = false): Promise<RegisterResult> {
+  const sent = await sendRegister(space, home, signal, observe, again);
   return "outcome" in sent ? sent : registerAnswer(sent.result, sent.ids);
 }
 
@@ -195,7 +196,7 @@ export async function daemonWitness(space: string, home: string = homeCotalDir()
   return registerAnswer(sent.result, sent.ids);
 }
 
-async function sendRegister(space: string, home: string, signal?: AbortSignal, observe?: ObserveWrite): Promise<RegisterResult | { result: ServiceAuthorityResult; ids: Ids }> {
+async function sendRegister(space: string, home: string, signal?: AbortSignal, observe?: ObserveWrite, again = false): Promise<RegisterResult | { result: ServiceAuthorityResult; ids: Ids }> {
   const ready = await connectCheck(space, home, signal, undefined, observe);
   signal?.throwIfAborted();
   if (ready.outcome !== "ready-to-register") return ready;
@@ -216,6 +217,18 @@ async function sendRegister(space: string, home: string, signal?: AbortSignal, o
   if (record.instanceId !== ready.instanceId || record.bodyDigest !== bodyDigest)
     return { outcome: "conflict", space, requestId: record.requestId,
       message: "this daemon already sent a different registration for this space; nothing was sent. Confirm the change before removing its register request file by hand" };
+  let pendingFile: string | undefined;
+  if (again) {
+    const prior = record;
+    pendingFile = `${daemonRegisterFile(space, home)}.again-${prior.requestId}`;
+    try {
+      record = claimIdentityRecord(pendingFile, "pending registration request", parseRecord(space), () => ({ ...prior, requestId: randomBytes(16).toString("hex") }));
+      if (record.instanceId !== prior.instanceId || record.bodyDigest !== prior.bodyDigest || record.requestId === prior.requestId) throw new Error("invalid pending request");
+    } catch (error) {
+      observe?.(error, join(daemonRegisterFile(space, home), ".."));
+      return { outcome: "local-state-error", space, message: "the daemon could not save the pending registration request" };
+    }
+  }
   const request = { ...base, requestId: record.requestId } as ServiceAuthorityRequest;
   const ids = { space, requestId: record.requestId, endpoint: ready.endpoint, instanceId: ready.instanceId };
 
@@ -238,6 +251,14 @@ async function sendRegister(space: string, home: string, signal?: AbortSignal, o
         remedy: `run ${codeSpan(daemonCommandCopy("login", home, [["--idp", entry.userAuth!.idp.url]]))}` };
     return { outcome: "refused", space, message: NOT_SENT };
   }
+  if (again && result.state === "approval-required" && PROPOSAL_ID.test(result.proposalId)) {
+    try { writeSecretFileAtomic(daemonRegisterFile(space, home), JSON.stringify(record, null, 2)); }
+    catch (error) {
+      observe?.(error, join(daemonRegisterFile(space, home), ".."));
+      return { outcome: "local-state-error", space, message: "the daemon could not save the new registration request" };
+    }
+  }
+  if (pendingFile) { try { unlinkSync(pendingFile); } catch { /* accepted or definitively answered; the active record remains authoritative */ } }
   return { result, ids };
 }
 
