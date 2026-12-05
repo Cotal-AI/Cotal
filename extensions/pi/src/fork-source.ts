@@ -32,7 +32,7 @@ function readSessionFile(path: string, directory: string): Buffer {
  *  of the session file it would give; with one, it answers the bytes only when they still have that
  *  revision. It reads only while Pi and the driver are idle, and the check and the read run in one
  *  turn of the event loop, so no turn can write the file in between. It refuses with `{ ok: false }`
- *  and nothing else. The directory is checked, never used to find a file. */
+ *  and nothing else. The directory is only checked; it does not locate a file. */
 export function piForkSource(deps: {
   /** The directory the Manager launched this seat in. */
   directory: string;

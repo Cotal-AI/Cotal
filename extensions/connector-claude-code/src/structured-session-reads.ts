@@ -109,7 +109,7 @@ export async function bindStructuredSessionReads(cwd: string, childEnv: NodeJS.P
     // A title the session already has would read back as applied whether or not this rename landed.
     if (await titled(title)) throw new NativeRefused("the session already has this title", "failed-precondition");
     try {
-      // Claude refuses a session_id that is no longer its current session, so the rename cannot land
+      // Claude refuses a session_id that is not its current session, so the rename cannot land
       // on a session this seat has left.
       await send({ subtype: "rename_session", title, session_id: currentId, source: "host" });
     } catch (error) {
