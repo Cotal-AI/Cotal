@@ -416,7 +416,7 @@ export async function relaunchSleepingSeat(
           if (!retried.ok && retried.outcome === "not-executed") {
             return {
               ok: false, code: "OPERATION_FAILED",
-              error: `${wakeFailureDetails.get(reply)!}; its process has exited; a second launch was then tried and did not start: ${wakeFailureDetails.get(retried)!}; it stays asleep`,
+              error: `${wakeFailureDetails.get(reply)!}; its process has exited; a second attempt did not start: ${wakeFailureDetails.get(retried)!}; it stays asleep`,
             };
           }
           return retried;
