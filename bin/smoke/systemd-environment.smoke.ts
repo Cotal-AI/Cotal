@@ -46,7 +46,7 @@ const originalPath = process.env.PATH;
 try {
   mkdirSync(tools);
   writeFileSync(join(tools, "systemd-run"), `#!${process.execPath}\nconst fs = require('node:fs');\nfs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)), { mode: 0o600 });\nconst result = require('node:child_process').spawnSync('/usr/bin/systemd-run', process.argv.slice(2), { encoding: 'utf8' });\nfs.writeFileSync(${JSON.stringify(stderrFile)}, result.stderr ?? '', { mode: 0o600 });\nprocess.stderr.write(result.stderr ?? '');\nprocess.stdout.write(result.stdout ?? '');\nprocess.exit(result.status ?? 1);\n`, { mode: 0o700 });
-  writeFileSync(child, `const fs = require('node:fs');\nprocess.once('SIGTERM', () => fs.writeFileSync(${JSON.stringify(signalFile)}, 'SIGTERM'));\nfs.writeFileSync(${JSON.stringify(seenFile)}, JSON.stringify(Object.fromEntries(${JSON.stringify(Object.keys(variables))}.map(key => [key, process.env[key]]))), { mode: 0o600 });\nsetInterval(() => {}, 1000);\n`);
+  writeFileSync(child, `const fs = require('node:fs');\nif (process.argv.includes('--supervised-linux-manager')) process.once('SIGTERM', () => fs.writeFileSync(${JSON.stringify(signalFile)}, 'SIGTERM'));\nfs.writeFileSync(${JSON.stringify(seenFile)}, JSON.stringify(Object.fromEntries(${JSON.stringify(Object.keys(variables))}.map(key => [key, process.env[key]]))), { mode: 0o600 });\nsetInterval(() => {}, 1000);\n`);
   execFileSync("/usr/bin/systemd-run", ["--user", "--quiet", "--collect", `--unit=${owner}`, "--", "/usr/bin/sleep", "300"]);
   process.env.PATH = `${tools}:${originalPath}`;
   const stale = `cotal-daemon-worker-${randomBytes(6).toString("hex")}-${randomBytes(8).toString("hex")}.service`;
