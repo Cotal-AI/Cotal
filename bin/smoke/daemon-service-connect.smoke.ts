@@ -1214,6 +1214,41 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       const registration = await ask(paths.socket, { op: "register", space: ON });
       if (process.argv.includes("--service-identity-recovery")) {
         assert.equal(resultOf(registration).outcome, "approval-required");
+        if (process.argv.includes("--service-registration-progress")) {
+          seedUnitReceipt();
+          const dir = join(home, "daemon", spaceSegment(ON));
+          const identity = join(dir, "service-identity.json"), request = join(dir, "register-request.json");
+          const oldId = JSON.parse(readFileSync(identity, "utf8")).instanceId;
+          for (const name of ["service-identity.json", "register-request.json"]) {
+            const file = join(dir, name), original = readFileSync(file);
+            writeFileSync(file, "{damaged");
+            try {
+              const progress: unknown[] = [];
+              let failure: unknown;
+              try {
+                await runSetup({ paths, daemonHome: undefined, noManager: true, space: ON, idp: idpUrl, peerUid, peerPid, waitSeconds: 0,
+                  report: (line, event) => progress.push({ line, event }), onPrompt: () => { throw new Error("unexpected sign-in"); } });
+              } catch (error) { failure = error; }
+              const refusal = failure as { message?: string; native?: { code?: string }; detail?: { native?: { code?: string } } } | undefined;
+              check("Setup distinguishes saved registration failures without exposing a filename", !!refusal
+                && (refusal.native?.code ?? refusal.detail?.native?.code) === (name === "service-identity.json" ? "SAVED_SERVICE_IDENTITY" : "SAVED_SERVICE_REQUEST")
+                && !JSON.stringify([refusal.message, progress]).includes(name)
+                && progress.length > 0, { refusal, progress });
+            } finally { writeFileSync(file, original); }
+          }
+          writeFileSync(identity, "{damaged");
+          const plan = await desktop({ op: "repair-plan", space: ON });
+          assert.equal(plan.result?.steps[0]?.step, "service-registration");
+          const repaired = await desktop({ op: "repair-apply", space: ON, digest: plan.result.digest, consent: ["replace-service-registration"] });
+          check("One scoped Repair replaces the damaged identity after closing its request", repaired.result?.repaired === true
+            && JSON.parse(readFileSync(identity, "utf8")).instanceId !== oldId, repaired.result);
+          const requests = hits.filter(hit => hit.space === ON && hit.operation === "register").length;
+          writeFileSync(request, "{damaged");
+          const blocked = await desktop({ op: "repair-plan", space: ON });
+          check("An unidentifiable request is kept without sending a replacement", blocked.result?.steps.length === 0
+            && readFileSync(request, "utf8") === "{damaged" && hits.filter(hit => hit.space === ON && hit.operation === "register").length === requests, blocked.result);
+          return;
+        }
         const active = process.argv.includes("--service-identity-active");
         if (active) {
           await approve(host, ON, fixture.owner);
