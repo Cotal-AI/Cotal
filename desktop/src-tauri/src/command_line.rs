@@ -238,6 +238,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn zsh_uses_zdotdir() {
         let home = Path::new("/Users/ada");
         let config = home.join("zsh config");
@@ -252,6 +253,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn fish_uses_xdg_config_home() {
         let home = Path::new("/Users/ada");
         let config = home.join("xdg config");
@@ -259,6 +261,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn nix_darwin_nushell_has_an_app_owned_path_file() {
         let home = Path::new("/Users/ada");
         let shell = "/run/current-system/sw/bin/nu";
@@ -269,6 +272,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn nushell_uses_the_reported_vendor_path_when_xdg_data_home_is_a_symlink() {
         let home = Path::new("/Users/ada");
         let xdg_data = home.join(".local/share");
