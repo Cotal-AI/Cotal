@@ -88,7 +88,7 @@
  * Manual empty-legacy admission: --hosting-only --update-repro --manual-admission-race-repro.
  * Add --manual-admission-empty-repro instead for empty admission fencing and failure release.
  * Uses private same-source upgrade archives and holds then fails npm before replacement.
- * Occupied service handoff: daemon-generation-live.smoke.ts --retain-hosted-repro.
+ * Occupied service handoff: daemon-generation-live.smoke.ts --retain-hosted-repro, with a real systemd user manager.
  * Add --retained-service-connection for the machine endpoint, client sockets and push watches;
  * add --retained-service-requests to hold device login and a finite authority check at activation.
  * Credential expiry regression only: add --credential-expiry-only (C1, C2, C7, C10, C15 and C18).
@@ -2931,7 +2931,7 @@ process.stdin.once('data', () => {
        const recoveryBin = join(root, "application-bin");
        mkdirSync(recoveryBin, { mode: 0o700 });
        env.PATH = `${recoveryBin}:${env.PATH}`;
-       if (retainHostedRepro) env.INVOCATION_ID = "00000000000000000000000000000001";
+        if (retainHostedRepro && !realManagerUnits) env.INVOCATION_ID = "00000000000000000000000000000001";
        if (realManagerUnits) env.DBUS_SESSION_BUS_ADDRESS = realUserBus;
        if (realManagerUnits && retainedAutoUpdate) env.npm_config_prefix = globalPrefix;
        if (retainedReadOnlyInstall) chmodSync(join(globalPrefix, "lib/node_modules"), 0o555);
@@ -6707,7 +6707,9 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             const recovered = await readyAfter("0.151.3", after.pid);
             assert.equal(recovered.version, "0.151.3");
             assert.notEqual(recovered.pid, after.pid);
-            assert.equal(recovered.managers?.find((row: any) => row.space === ON)?.pid, manager.pid);
+            const adopted = recovered.managers?.find((row: any) => row.space === ON);
+            assert.equal(adopted?.pid, manager.pid);
+            assert.equal(adopted?.instanceId, manager.instanceId);
             assert.equal(processBirth(manager.pid), managerBirth);
             assert.deepEqual(await seat(), previous);
             assert.deepEqual(await lease(), leaseBefore);
