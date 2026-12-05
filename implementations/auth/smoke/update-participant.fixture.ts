@@ -26,6 +26,8 @@ export interface UpdateParticipantContext {
   signInDelaySeconds?: number;
   /** Read before every token request, so a caller can make the provider fast again while a sign-in waits. Wins over signInDelaySeconds. */
   signInDelay?: { seconds: number };
+  /** Read before every token request. While `expired` is true the provider answers a token whose own expiry has passed, and `reads` counts every token it answers. */
+  tokenCredential?: { expired: boolean; reads: number };
   participantRoute?: (broker: string) => Promise<{ url: string; close: () => Promise<void> }>;
   prepareRecords?: (context: { server: string; space: string; auth: Parameters<typeof mintCreds>[0]; owner: string }) => Promise<void>;
   observeHostedManager?: (reader: CotalEndpoint, peer: CotalEndpoint, watchLease: WatchLease) => void;
@@ -101,9 +103,11 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
       if (request.headers.authorization !== `Bearer ${session}`) { response.writeHead(401); response.end("{}"); return; }
       try {
         tokenReads++;
+        if (context.tokenCredential) context.tokenCredential.reads++;
         const now = Math.floor(Date.now() / 1000);
+        const expiresAt = context.tokenCredential?.expired ? now - 60 : now + 3600;
         const token = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid })
-          .setIssuer(origin).setAudience(origin).setSubject("human").setIssuedAt(now).setExpirationTime(now + 3600).sign(key.privateKey);
+          .setIssuer(origin).setAudience(origin).setSubject("human").setIssuedAt(now).setExpirationTime(expiresAt).sign(key.privateKey);
         response.end(JSON.stringify({ token }));
       } catch { response.writeHead(500); response.end("{}"); }
     });

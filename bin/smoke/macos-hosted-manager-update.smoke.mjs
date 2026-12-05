@@ -24,6 +24,8 @@ const slowSignIn = mode === 'slow-sign-in';
 const signInDelaySeconds = Number(process.env.SIGN_IN_DELAY_SECONDS || 0);
 assert(Number.isInteger(signInDelaySeconds) && signInDelaySeconds >= 0 && signInDelaySeconds <= 600, 'SIGN_IN_DELAY_SECONDS must be whole seconds from 0 to 600');
 const recovering = process.env.RECOVER_AFTER_SETUP === 'true';
+const expiring = process.env.RECOVER_AFTER_SETUP === 'expired';
+const tokenCredential = { expired: expiring, reads: 0 };
 const signInDelay = { seconds: signInDelaySeconds };
 const versionUnderTest = process.env.VERSION_UNDER_TEST;
 const fromTree = slowSignIn && versionUnderTest === 'tree';
@@ -405,6 +407,7 @@ async function rejectStalePid(space, snapshot, other) {
 const SERVICE_LABEL = 'ai.cotal.daemon';
 const OBSERVE_AFTER_READY_MS = 45_000;
 const AFTER_SETUP_OBSERVE_MS = 240_000;
+const TERMINAL_OBSERVE_MS = 90_000;
 // Setup reports every 10 s while it waits. The rest is the cell's own timing: stderr arrives in chunks and a line is stamped when this process reads it.
 const LONGEST_SILENCE_MS = 12_000;
 
@@ -444,9 +447,9 @@ function startSetup(space, lines) {
   return { startedAt, exited };
 }
 
-async function observeAfterSetup(record, space, setupEndedAt) {
-  const timeline = record.afterSetup = { windowMs: AFTER_SETUP_OBSERVE_MS, samples: [] };
-  for (const end = Date.now() + AFTER_SETUP_OBSERVE_MS; Date.now() < end; await delay(10_000)) {
+async function observeAfterSetup(record, space, setupEndedAt, windowMs = AFTER_SETUP_OBSERVE_MS) {
+  const timeline = record.afterSetup = { windowMs, samples: [] };
+  for (const end = Date.now() + windowMs; Date.now() < end; await delay(10_000)) {
     const row = await cli('daemon', 'status', '--json');
     const service = row.code === 0 ? JSON.parse(row.stdout).result : undefined;
     const manager = service?.managers?.find(item => item.space === space);
@@ -474,6 +477,26 @@ function judgeSlowSignIn(record, ready, final, space) {
     progressLine: { pass: record.progress.seen, ...record.progress },
     silence: { pass: record.longestSilence.silentMs <= LONGEST_SILENCE_MS, limitMs: LONGEST_SILENCE_MS, ...record.longestSilence },
   };
+}
+
+async function finishExpired(record, exit, setupEndedAt, space) {
+  const readsAtEnd = tokenCredential.reads;
+  await observeAfterSetup(record, space, setupEndedAt, TERMINAL_OBSERVE_MS);
+  const intentFile = join(cotalHome, 'daemon', `space.${Buffer.from(space).toString('hex')}`, 'manager-host.json');
+  const states = [...new Set(record.afterSetup.samples.map(row => row.managerState))];
+  let doc;
+  try { doc = JSON.parse(exit.stdout); } catch { doc = undefined; }
+  record.tokenReads = { atSetupEnd: readsAtEnd, afterWindow: tokenCredential.reads };
+  record.verdicts = {
+    stopped: { pass: exit.code === 2 && doc?.outcome === 'refused' && doc.error?.code === 'LIFECYCLE_BLOCKED' && doc.error.cause?.code === 'CREDENTIAL_EXPIRED', code: exit.code, error: doc?.error?.code, cause: doc?.error?.cause?.code },
+    says: { pass: /expired/.test(doc?.error?.message ?? ''), message: doc?.error?.message ?? null },
+    noRetry: { pass: !existsSync(intentFile) && states.every(state => state === null || state === 'stopped'), intentFile: existsSync(intentFile), managerStates: states, tokenReads: record.tokenReads },
+  };
+  console.log('SLOW SIGN-IN EXPIRED VERDICTS', JSON.stringify(record.verdicts));
+  const failed = Object.entries(record.verdicts).filter(([, row]) => !row.pass).map(([name]) => name);
+  report.verdict = failed.length ? `expired credential handling failed: ${failed.join(', ')}` : 'an expired credential stopped setup with its reason and nothing kept retrying';
+  assert.equal(failed.length, 0, report.verdict);
+  console.log('GREEN', report.verdict);
 }
 
 async function finishRecovery(record, exit, setupEndedAt, space) {
@@ -516,6 +539,7 @@ async function slowSignInCase(space) {
   const ready = exit.code === 0 ? JSON.parse(exit.stdout).result.manager : undefined;
   console.log('SLOW SIGN-IN SETUP ENDED', JSON.stringify({ code: exit.code, timeToReadyMs: record.timeToReadyMs, delay: signInDelaySeconds }));
   if (recovering) return finishRecovery(record, exit, setupEndedAt, space);
+  if (expiring) return finishExpired(record, exit, setupEndedAt, space);
   for (const end = Date.now() + OBSERVE_AFTER_READY_MS; Date.now() < end; await delay(500)) sample(Date.now() - setup.startedAt);
   const final = await status().catch(() => undefined);
   record.launchdRuns = await launchdRuns();
@@ -541,7 +565,7 @@ try {
     ...(fromRegistry ? ['--registry=https://registry.npmjs.org/'] : [])]));
   assert.equal(result(await cli('telemetry', 'off', '--json')).source, 'file');
   ok(await cli('ext', 'seed'));
-  closeParticipant = await prepareUpdateParticipant({ env, project, cotalHome, report, signInDelay,
+  closeParticipant = await prepareUpdateParticipant({ env, project, cotalHome, report, signInDelay, tokenCredential,
     ...(slowSignIn ? {} : { observeHostedManager: (leaseReader, messagingPeer, watch) => {
       reader = leaseReader;
       peer = messagingPeer;
