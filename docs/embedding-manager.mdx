@@ -74,10 +74,13 @@ minutes available. On a local user-auth mesh, the auth service reads the expiry 
 lifecycle registry. On restart, the Manager restores sleeping seats without launching them. A failed
 wake can return a seat to sleep when the Manager proves no process started or proves that the
 process it started has exited. If the record is `waking`, no process started, and writing it back to
-`asleep` fails, the Manager keeps custody and replies `OPERATION_UNKNOWN`. After a proved launch
-refusal, the Manager tries to restore the presence keeper. If wake is refused at the presence-keeper
-fence, the seat stays asleep without a presence keeper until a later wake or stop fences the remaining
-credentials. This gap is tracked in [#12195](https://github.com/Cotal-AI/Cotal/issues/12195). When the
+`asleep` fails, the Manager keeps custody and replies `OPERATION_UNKNOWN`. When a wake fails after
+passing the presence-keeper fence step and the seat stays asleep or returns to sleep, the Manager
+tries to start a new presence keeper. When wake is refused at the fence step itself, the Manager
+starts none and the seat stays asleep without a presence keeper. A later wake or stop that reaches
+this step tries the fence again; when the same Manager recovers the seat on restart, it must fence
+any listed credentials before trying to start a new keeper. Closing this gap is tracked in
+[#12195](https://github.com/Cotal-AI/Cotal/issues/12195). When the
 first process has exited and a second attempt does not start, the reply reports both failures if the
 seat returns to sleep. When the pre-launch check cannot establish authority, the presence-keeper
 fence refuses wake, or a proved launch refusal leaves the seat `asleep` without starting a process,
