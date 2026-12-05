@@ -1,5 +1,5 @@
-import { lstatSync, realpathSync, statSync, unlinkSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { lstatSync, readlinkSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { acquireLock, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
 import { readLocalRecordSource } from "./local-record-source.js";
@@ -21,15 +21,42 @@ function standaloneFolder(env: NodeJS.ProcessEnv) {
   return base && isAbsolute(base) ? join(base, "Programs", "OpenAI", "Codex", "bin") : undefined;
 }
 
-/** Record the exact executable after the Windows replacement bridge verifies it. */
-export function saveCodexSelection(folder: string, version: string): void {
-  if (process.platform !== "win32" || standaloneFolder(process.env)?.toLowerCase() !== folder.toLowerCase()) throw new Error("Unexpected standalone Codex folder");
-  const selection = currentSelection(folder);
-  if (!selection) throw new Error("The standalone Codex replacement could not be verified");
+/** Identify OpenAI's current standalone release through the installer-owned visible link. */
+export function codexReplacementIdentity(folder: string) {
+  if (process.platform !== "win32" || standaloneFolder(process.env)?.toLowerCase() !== folder.toLowerCase()) return;
+  const profile = process.env.USERPROFILE;
+  const codexHome = process.env.CODEX_HOME?.trim() || (profile && join(profile, ".codex"));
+  if (!codexHome || !isAbsolute(codexHome)) return;
+  try {
+    const root = realpathSync.native(join(codexHome, "packages", "standalone"));
+    const current = join(root, "current");
+    const link = resolve(dirname(folder), readlinkSync(folder));
+    const linkParent = dirname(link);
+    const normalized = basename(link).toLowerCase() === "bin"
+      ? join(realpathSync.native(dirname(linkParent)).toLowerCase(), basename(linkParent).toLowerCase(), "bin")
+      : join(realpathSync.native(linkParent).toLowerCase(), basename(link).toLowerCase());
+    const bin = join(current, "bin");
+    if (normalized !== current.toLowerCase() && normalized !== bin.toLowerCase()) return;
+    if (!lstatSync(current).isSymbolicLink() || !lstatSync(join(folder, "codex.exe")).isFile()) return;
+    const selection = currentSelection(folder);
+    if (!selection) return;
+    const releasePath = relative(realpathSync.native(join(root, "releases")).toLowerCase(), selection.target);
+    const [release, ...parts] = releasePath.split(sep);
+    if (!/^\d+\.\d+\.\d+[-.\w]*-(?:x86_64|aarch64)-pc-windows-msvc$/.test(release ?? "")) return;
+    if (parts.join(sep) === (normalized === bin.toLowerCase() ? join("bin", "codex.exe") : "codex.exe")) return selection;
+  } catch { /* Missing or unreadable installer links cannot be resumed. */ }
+}
+
+/** Record the same executable the Windows replacement bridge just verified. */
+export function saveCodexSelection(folder: string, version: string, verified: NonNullable<ReturnType<typeof codexReplacementIdentity>>): void {
   const file = recordPath();
   mkSecretDir(dirname(file));
   const lock = acquireLock(selectionLock(), { label: "Codex selection", waitMs: 2000 });
-  try { writeSecretFileAtomic(file, `${JSON.stringify({ ...selection, executable: join(folder, "codex.exe"), version, verifiedAt: new Date().toISOString() })}\n`); }
+  try {
+    const selection = codexReplacementIdentity(folder);
+    if (selection?.target !== verified.target || selection.identity !== verified.identity) throw new Error("The standalone Codex executable changed during verification");
+    writeSecretFileAtomic(file, `${JSON.stringify({ ...selection, executable: join(folder, "codex.exe"), version, verifiedAt: new Date().toISOString() })}\n`);
+  }
   finally { lock.release(); }
 }
 

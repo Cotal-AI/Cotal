@@ -107,7 +107,7 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
   if (/being used by another process|sharing violation/i.test(detail)) throw codexReplacementFailure("Close any running Codex processes before updating the older installation.", detail);
   if (detail.includes(codexReplaceBlocked)) throw codexReplacementFailure("OpenAI’s installer did not accept the replacement confirmation.", detail);
   // Stopping the optional launch offer can exit nonzero after the success line. Still require
-  // a confirmed stop above, the replacement junction below, and the caller's PATH verification.
+  // a confirmed stop above, the replacement junction below, and the caller's executable verification.
   if (result.code !== 0 && !result.installed) throw codexReplacementFailure("OpenAI’s installer stopped before completing the Codex update.", detail);
   let replaced = false;
   try { replaced = result.confirmed && lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true; }

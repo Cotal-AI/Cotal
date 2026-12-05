@@ -7,7 +7,7 @@ import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
-import { checkedHarnessInstall, cmdSpawnSpec, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, resolveOnPath, saveCodexSelection, windowsCodexSelection } from "@cotal-ai/workspace";
+import { checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, resolveOnPath, saveCodexSelection, windowsCodexSelection } from "@cotal-ai/workspace";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex } from "./desktop-codex-replace.js";
 
@@ -131,10 +131,10 @@ function runFound(command: string, args: readonly string[], path: string, timeou
   return run(spec.file, spec.args, { env, timeoutMs, verbatim: spec.windowsVerbatimArguments, ...(emit ? { emit } : {}), ...(approval ? { approval } : {}) });
 }
 
-async function versionOf(command: string, path: string): Promise<string | undefined> {
+async function versionOf(command: string, path: string, timeoutMs = 10_000): Promise<string | undefined> {
   try {
-    const ran = await runFound(command, ["--version"], path, 10_000);
-    return ran.code === 0 ? /\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?/.exec(ran.tail.join(" "))?.[0] : undefined;
+    const ran = await runFound(command, ["--version"], path, timeoutMs);
+    return !ran.timedOut && ran.code === 0 ? /\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?/.exec(ran.tail.join(" "))?.[0] : undefined;
   } catch { return undefined; }
 }
 
@@ -149,7 +149,7 @@ async function signedIn(app: Declared, path: string): Promise<boolean | undefine
   } catch { return undefined; }
 }
 
-async function row(app: Declared, path: string): Promise<AgentApp> {
+async function row(app: Declared, path: string, verifiedCodexVersion?: string): Promise<AgentApp> {
   const env = { ...process.env, PATH: path };
   const selected = codexSelection(app, app.requires[0]!);
   const missing = app.requires.filter(command => !resolveOnPath(desktopAppBinary(app, command), env));
@@ -163,7 +163,10 @@ async function row(app: Declared, path: string): Promise<AgentApp> {
     ...(Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg ? {} : { package: app.pkg }),
   };
   if (missing.length) return { ...base, state: "missing", missing };
-  const [version, signed] = await Promise.all([versionOf(desktopAppBinary(app, app.requires[0]!), path), signedIn(app, path)]);
+  const [version, signed] = await Promise.all([
+    selected?.updated && verifiedCodexVersion ? verifiedCodexVersion : versionOf(desktopAppBinary(app, app.requires[0]!), path),
+    signedIn(app, path),
+  ]);
   return { ...base, ...(version ? { version } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : "installed" };
 }
 
@@ -353,6 +356,11 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
   const canReplace = system === "win32" && name === "codex" && app.pkg === OFFICIAL_CONNECTORS.codex
     && installer.script === codexWindowsInstaller && installer.binDir === "%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin";
   if (replace && !canReplace) throw codexReplacementFailure("This installation of Cotal cannot replace the older Codex.");
+  if (replace) {
+    const dir = folder(installer.binDir);
+    const resumed = codexReplacementIdentity(dir);
+    if (resumed) return await finishCodexReplacement(app, dir, "", download, resumed);
+  }
   const before = await accountPath();
   const missingNeeds = installer.needs?.filter(command => !resolveOnPath(command, { ...process.env, PATH: before })) ?? [];
   if (missingNeeds.length) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the ${app.install.title} installer needs ${missingNeeds.join(" and ")} on PATH`, { native: { code: "INSTALLER_NEEDS", detail: missingNeeds.join(",") } });
@@ -369,8 +377,8 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
     throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code, detail: ran.tail.join("\n") } });
   }
   if (replace) {
-    download("Verifying the updated Codex executable…");
-    return await finishCodexReplacement(app, folder(installer.binDir), ran.tail.join("\n"));
+    const dir = folder(installer.binDir);
+    return await finishCodexReplacement(app, dir, ran.tail.join("\n"), download, codexReplacementIdentity(dir));
   }
   let path = await accountPath();
   let pathAdded: string | undefined;
@@ -387,14 +395,16 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
   return { app: await row(app, path), ...(pathAdded ? { pathAdded } : {}) };
 }
 
-async function finishCodexReplacement(app: Declared, dir: string, detail: string) {
+async function finishCodexReplacement(app: Declared, dir: string, detail: string, progress: Emit, identity: ReturnType<typeof codexReplacementIdentity>) {
   try {
+    if (!identity) throw new Error("OpenAI’s standalone Codex executable was not found at the expected location");
+    progress("Verifying the updated Codex executable…");
     const executable = win32.join(dir, "codex.exe");
     const path = await accountPath();
-    const version = await versionOf(executable, path);
+    const version = await versionOf(executable, path, 60_000);
     if (!version) throw new Error("The new Codex did not report its version");
-    saveCodexSelection(dir, version);
-    return { app: await row(app, path) };
+    saveCodexSelection(dir, version, identity);
+    return { app: await row(app, path, version) };
   } catch (error) {
     throw codexReplacementFailure("Codex was replaced, but Cotal couldn’t verify that Windows can find it.", `${detail}\n${shownLine(String(error))}`);
   }

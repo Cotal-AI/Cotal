@@ -2,15 +2,20 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { mkSecretDir } from "@cotal-ai/core";
+import { mkSecretDir, writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { OFFICIAL_CONNECTORS, resolveOnPath } from "@cotal-ai/workspace";
 import { desktopAppBinary } from "../daemon/desktop-agent-apps.js";
 import { resolveHarness } from "../../implementations/manager/src/harness-resolution.js";
 import { windowsApplicationPath } from "../daemon/desktop-path.js";
+import { daemonPaths } from "../daemon/endpoint.js";
+import { windowsManagerHost } from "../daemon/manager-host-win32.js";
+import type { ManagerTicket } from "../daemon/manager-host.js";
 import { watchCodexProcesses } from "./codex-windows-process-census.js";
 
 assert.equal(process.platform, "win32");
@@ -28,6 +33,7 @@ Object.assign(env, {
 });
 const bin = join(env.LOCALAPPDATA!, "Programs", "OpenAI", "Codex", "bin");
 const extra = join(bin, "unrelated.txt");
+const record = join(env.LOCALAPPDATA!, "Cotal", "codex-selection.json");
 const powershell = join(env.SystemRoot ?? env.SYSTEMROOT!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 
 interface Frame {
@@ -45,16 +51,17 @@ const bridgeDiagnostics = `data:text/javascript,${encodeURIComponent(`
   setInterval(() => console.error('[Codex smoke preload] active resources', resources()), 15_000).unref();
 `)}`;
 
-async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, label: string, replace?: true, inventory = false): Promise<Frame[]> {
+async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, label: string, options: { replace?: true; inventory?: true; resume?: true; fault?: string } = {}): Promise<Frame[]> {
+  const { replace, inventory, resume, fault } = options;
   console.log(`[Codex smoke] ${label}: starting bridge`);
   // Service planning validates process.execArgv for the scheduled task. Keep the smoke preload out of it.
   const startedAt = Date.now();
   const child = spawn(process.execPath, [cli, "daemon", "desktop", "--daemon-home", daemonHome], {
-    env: { ...env, NODE_OPTIONS: `--import=${bridgeDiagnostics}` }, windowsHide: true, timeout: 180_000,
+    env: { ...env, NODE_OPTIONS: `--import=${bridgeDiagnostics}${fault ? ` --import=${fault}` : ""}` }, windowsHide: true, timeout: 180_000,
   });
   const exited = once(child, "exit");
   assert.ok(child.pid, "The Codex installer bridge did not start");
-  const checked = census.inspect(label, child.pid, startedAt, exited, replace === true);
+  const checked = census.inspect(label, child.pid, startedAt, exited, resume || fault ? "absent" : replace ? "required" : undefined);
   const drained = once(child.stderr, "end");
   child.stdin.end(JSON.stringify(inventory ? { op: "agent-apps" } : { op: "agent-app-install", name: "codex", ...(replace ? { replace } : {}) }) + "\n");
   child.stderr.pipe(process.stderr, { end: false });
@@ -67,7 +74,8 @@ async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, 
   assert.equal(code, 0, `The Codex installer bridge did not exit successfully (${signal ?? code}):\n${output}`);
   const frames = output.trim().split("\n").map(line => JSON.parse(line) as Frame);
   assert.equal(frames.at(-1)?.event, "result", `The Codex installer request did not return a result within three minutes:\n${output}`);
-  if (!inventory) assert.match(frames[0]?.line ?? "", /^Downloading the Codex installer from chatgpt\.com$/);
+  if (resume) assert.equal(frames[0]?.line, "Verifying the updated Codex executable…");
+  else if (!inventory) assert.match(frames[0]?.line ?? "", /^Downloading the Codex installer from chatgpt\.com$/);
   const failure = frames.at(-1)?.error;
   assert.ok(!output.includes("download OpenAI’s Codex installer"), `Could not download OpenAI’s Codex installer from https://chatgpt.com/codex/install.ps1: ${failure?.message ?? ""}\n${output}`);
   return frames;
@@ -120,7 +128,7 @@ try {
   assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "old Codex fixture");
 
   writeFileSync(extra, "keep this file");
-  const refused = (await request(census, "2: unrelated file", true)).at(-1)!;
+  const refused = (await request(census, "2: unrelated file", { replace: true })).at(-1)!;
   assert.equal(refused.ok, false);
   assert.equal(refused.error?.native?.code, "CODEX_REPLACE_FAILED", JSON.stringify(refused));
   assert.equal(refused.error?.native?.detail?.recovery, "folder");
@@ -129,7 +137,8 @@ try {
   rmSync(extra);
 
   const npm = await seedNpmConflict();
-  const frames = await request(census, "3: replacement", true);
+  delete env.COTAL_HOME;
+  const frames = await request(census, "3: replacement", { replace: true });
   const done = frames.at(-1)!;
   assert.equal(done.ok, true, JSON.stringify(done));
   assert.ok(frames.some(frame => frame.line === "Replacing the older Codex installation…"));
@@ -138,11 +147,13 @@ try {
   assert.equal(done.result?.app?.name, "codex");
   assert.match(done.result?.app?.version ?? "", /^\d+\.\d+\.\d+/);
   assert.ok(lstatSync(bin).isSymbolicLink(), "OpenAI's installer replaced the original folder with its junction");
+  assert.ok(existsSync(record), "the desktop bridge wrote the record in the default Windows profile");
   npm.verify();
   console.log("[Codex smoke] 3: replacement verified");
   assert.notEqual(done.result?.app?.version, "0.173.0", "the fixture's npm and standalone versions must differ");
   npm.putFirst();
-  Object.assign(process.env, { COTAL_HOME: env.COTAL_HOME, LOCALAPPDATA: env.LOCALAPPDATA });
+  delete process.env.COTAL_HOME;
+  Object.assign(process.env, { LOCALAPPDATA: env.LOCALAPPDATA });
   delete process.env.COTAL_CODEX_BIN;
   const path = await windowsApplicationPath();
   const lookup = { ...process.env, PATH: path };
@@ -176,13 +187,128 @@ try {
     cwd: fileURLToPath(new URL("../", import.meta.url)), env: { ...env, PATH: path, CODEX_SMOKE_EXPECTED_EXE: codex },
     stdio: "inherit", timeout: 60_000, windowsHide: true,
   });
-  const apps = (await request(census, "4: npm first on Path, standalone selected", undefined, true)).at(-1)?.result?.apps;
+  const apps = (await request(census, "4: npm first on Path, standalone selected", { inventory: true })).at(-1)?.result?.apps;
   assert.equal(apps?.find(app => app.name === "codex")?.version, done.result?.app?.version, "inventory reports the standalone Codex version");
   console.log("[Codex smoke] 4: inventory, sign-in resolution and Manager use standalone Codex with npm first on Path");
   verifyUpdateRefresh(path, codex);
+  await verifyHostedManagerSelection(path, codex);
+  await verifyInterruptedReplacements(census, done.result?.app?.version);
 } finally {
   await census?.close();
   rmSync(root, { force: true, recursive: true });
+}
+
+/** Run the Manager's resolver in a separate process launched by the Windows Manager custodian. */
+async function verifyHostedManagerSelection(path: string, executable: string) {
+  const home = dirname(record);
+  const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
+  const nonce = randomBytes(16).toString("hex");
+  const space = "codex-selection-smoke";
+  const host = windowsManagerHost;
+  const ticket: ManagerTicket = { v: 1, nonce, version };
+  const where = host.location(home, space, daemonPaths(env, home), ticket);
+  mkSecretDir(join(home, "daemon"));
+  mkSecretDir(dirname(where.file));
+  const entry = join(dirname(cli), `codex-selection-${nonce}.js`);
+  const receipt = join(root, "manager-codex-selection.json");
+  const resolver = new URL("../../implementations/manager/dist/harness-resolution.js", import.meta.url).href;
+  writeFileSync(entry, `
+    import { writeFileSync, renameSync } from 'node:fs';
+    import { homeCotalDir, resolveOnPath } from '@cotal-ai/workspace';
+    import { resolveHarness } from ${JSON.stringify(resolver)};
+    const receipt = ${JSON.stringify(receipt)};
+    writeFileSync(receipt + '.tmp', JSON.stringify({ home: homeCotalDir(), onPath: resolveOnPath('codex'), selected: resolveHarness('codex', ['codex']).binaries.codex }));
+    renameSync(receipt + '.tmp', receipt);
+  `, { flag: "wx" });
+  try {
+    const managerEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key.toUpperCase() !== "PATH"));
+    const launch = { node: process.execPath, args: [entry, "--space", space, "--session-directory", home], root, env: { ...managerEnv, PATH: path } };
+    ticket.native = await host.prepareLaunch(where, launch);
+    writeSecretFileCreateOnly(where.file, JSON.stringify(ticket));
+    await host.launch(where, launch, ticket);
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline && (!existsSync(receipt) && !existsSync(`${where.file}.failure`) || !await host.inactive(where, ticket))) await delay(250);
+    assert.ok(await host.inactive(where, ticket), "the Manager selection probe did not exit");
+    const log = `${where.file}.startup.log`;
+    assert.ok(existsSync(receipt), existsSync(log) ? readFileSync(log, "utf8") : "the Manager task did not start");
+    const observed = JSON.parse(readFileSync(receipt, "utf8"));
+    assert.equal(observed.home, home);
+    assert.match(observed.onPath, /\\npm\\codex\.cmd$/i);
+    assert.equal(observed.selected, executable, "the hosted Manager reads the desktop bridge's profile record");
+    console.log(`[Codex smoke] Hosted Manager read the desktop selection from ${home}`);
+  } finally {
+    try { if (ticket.native) await host.reap(where, ticket); }
+    finally { rmSync(entry); }
+  }
+}
+
+/** Use the real installed release, with a controllable console at the three interruption points. */
+async function verifyInterruptedReplacements(census: Awaited<ReturnType<typeof watchCodexProcesses>>, version: string | undefined) {
+  const link = readlinkSync(bin);
+  for (const [fault, reason] of [
+    ["version", /couldn’t verify/],
+    ["stop", /couldn’t confirm that OpenAI’s installer stopped/],
+    ["question", /asked a question it could not approve/],
+  ] as const) {
+    rmSync(record);
+    rmSync(bin);
+    mkdirSync(bin);
+    writeFileSync(join(bin, "codex.exe"), "old Codex fixture");
+    writeFileSync(join(bin, "rg.exe"), "old ripgrep fixture");
+    const interrupted = (await request(census, `interrupted after swap: ${fault}`, { replace: true, fault: interruptionPreload(fault, link) })).at(-1);
+    assert.equal(interrupted?.error?.native?.code, "CODEX_REPLACE_FAILED");
+    assert.match(interrupted?.error?.message ?? "", reason);
+    assert.ok(lstatSync(bin).isSymbolicLink(), "the interruption happened after the swap");
+    assert.ok(!existsSync(record), "a failed update did not publish the record");
+    const retry = await request(census, `finish without reinstalling: ${fault}`, { replace: true, resume: true });
+    assert.equal(retry.at(-1)?.ok, true, JSON.stringify(retry.at(-1)));
+    assert.equal(retry.at(-1)?.result?.app?.version, version);
+    assert.equal(JSON.parse(readFileSync(record, "utf8")).executable, join(bin, "codex.exe"));
+    assert.equal(readlinkSync(bin), link);
+  }
+}
+
+function interruptionPreload(fault: string, link: string): string {
+  // Keep the bridge, prompt parser, timeout and record writer real. Control only its child processes.
+  return `data:text/javascript,${encodeURIComponent(`
+    import child from 'node:child_process';
+    import { createRequire, syncBuiltinESMExports } from 'node:module';
+    import { rmSync, symlinkSync } from 'node:fs';
+    const dir = ${JSON.stringify(bin)};
+    const fault = ${JSON.stringify(fault)};
+    const pty = createRequire(${JSON.stringify(cli)})('@lydell/node-pty');
+    let data, exit;
+    pty.spawn = () => ({
+      pid: 123,
+      _agent: { inSocket: { destroy() {} }, _conoutSocketWorker: { dispose() {} } },
+      kill() {},
+      onData(callback) { data = callback; },
+      onExit(callback) {
+        exit = () => callback({ exitCode: 0 });
+        setImmediate(() => data('==> We found an older Codex install at ' + dir + '\\r\\nReplace it with the current Codex setup now? [y/N]: '));
+        return { dispose() {} };
+      },
+      write(answer) {
+        if (answer !== 'y\\r') throw new Error('Unexpected console answer');
+        rmSync(dir, { recursive: true });
+        symlinkSync(${JSON.stringify(link)}, dir, 'junction');
+        setImmediate(() => {
+          if (fault === 'version') exit();
+          else if (fault === 'stop') data('y\\r\\nCodex CLI 0.174.0 installed successfully.\\r\\nStart Codex now? [y/N]: ');
+          else data('y\\r\\nContinue with a different Codex installation? ');
+        });
+      },
+    });
+    const execFile = child.execFile;
+    child.execFile = (file, args, opts, callback) => {
+      if (!file.toLowerCase().endsWith('taskkill.exe')) return execFile(file, args, opts, callback);
+      setImmediate(() => { callback(null); if (fault !== 'stop') exit(); });
+    };
+    const spawn = child.spawn;
+    child.spawn = (file, args, opts) => fault === 'version' && file.toLowerCase().endsWith('codex.exe') && args[0] === '--version'
+      ? spawn(process.execPath, ['-e', 'process.exitCode = 1'], opts) : spawn(file, args, opts);
+    syncBuiltinESMExports();
+  `)}`;
 }
 
 /** Run the CLI's update entry point while keeping package reconciliation out of the smoke. */

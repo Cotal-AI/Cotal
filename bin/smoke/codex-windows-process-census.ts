@@ -48,7 +48,7 @@ export async function watchCodexProcesses(powershell: string) {
   };
   try {
     const baseline = new Set((await next()).processes.map(identity));
-    const inspect = async (label: string, pid: number, startedAt: number, exited: Promise<unknown[]>, requireHost: boolean) => {
+    const inspect = async (label: string, pid: number, startedAt: number, exited: Promise<unknown[]>, expectedHost?: "required" | "absent") => {
       const observed = new Map<number, ProcessEntry[]>();
       let bridgeExitedAt: number | undefined;
       void exited.then(() => { bridgeExitedAt = Date.now(); }, () => { bridgeExitedAt = Date.now(); });
@@ -82,7 +82,8 @@ export async function watchCodexProcesses(powershell: string) {
         console.log(`[Codex smoke] ${label}: new OpenConsole and rundll32 processes: ${JSON.stringify(helpers)}`);
         assert.deepEqual(survivors, [], `${label} left processes running after the bridge exited`);
         assert.deepEqual(helpers, [], `${label} left a new OpenConsole or rundll32 process`);
-        if (requireHost) assert.ok(hosts.some(bundledHost), `${label} did not observe the bundled OpenConsole host while the installer ran`);
+        if (expectedHost === "required") assert.ok(hosts.some(bundledHost), `${label} did not observe the bundled OpenConsole host while the installer ran`);
+        if (expectedHost === "absent") assert.ok(!hosts.some(bundledHost), `${label} unexpectedly started the bundled OpenConsole host`);
         return;
       }
     };
