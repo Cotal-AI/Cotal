@@ -746,7 +746,7 @@ async function prepareDaemonStartup(args: ParsedArgs) {
   const restoredAtStartup = !automaticCustodyPaused && await recoverInterruptedUpdate(startupRecoveryRuntime, true);
   if (daemonHomeRaw === undefined) finishNativeStartupRollback();
   if (restoredAtStartup && !(isWaitingRestore(deferredRecovery) && restoredAtStartup.version === binVersion())) throw new Error("interrupted update restored the previous installation; restart the daemon with the restored CLI");
-  if (!updateRuntime.checkout() && logicalExecutionEntry()) cleanupExecutionStore(executionInstallRoot());
+  if (!automaticCustodyPaused && !updateRuntime.checkout() && logicalExecutionEntry()) cleanupExecutionStore(executionInstallRoot());
   return { observedLiveUpdater, recoveryRuntime, recoverInterruptedUpdate };
 }
 

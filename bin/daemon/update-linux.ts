@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, ftruncateSync, lstatSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
+import { openPrivateAppend, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { acquireLock, homeCotalDir, readLocalRecordSource, readUpdateRecovery, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
 import { daemonUserServiceEnv } from "./endpoint.js";
 
@@ -83,7 +83,8 @@ function launchLinuxUpdate(r: Receipt, node: string, entry: string): void {
   const systemd = native("systemctl", ["--version"]);
   if (Number(/^systemd (\d+)/.exec(systemd)?.[1] ?? 0) < 250) throw new Error("the updater time limit requires systemd 250 or newer (ExitType=cgroup)");
   const log = join(homeCotalDir(), "update-attempt.log");
-  writeSecretFileAtomic(log, "");
+  const fd = openPrivateAppend(log);
+  try { ftruncateSync(fd, 0); } finally { closeSync(fd); }
   writeSecretFileCreateOnly(linuxUpdateReceipt(), `${JSON.stringify(r)}\n`);
   const env = { ...daemonUserServiceEnv(), COTAL_AUTO_UPDATE: "1", COTAL_NO_UPDATE_CHECK: "1", COTAL_UPDATE_LINUX_UNIT: r.id, COTAL_UPDATE_LINUX_RESTORE_ONLY: r.restoreOnly ? "1" : "0", COTAL_DAEMON_NATIVE_SERVICE: "0" };
   native("systemd-run", ["--quiet", `--unit=${unit(r)}`, `--description=${description(r)}`, "--slice=app.slice", "--remain-after-exit", "--service-type=exec",
@@ -105,13 +106,14 @@ function settleLinuxUpdate(): "absent" | "pending" | "settled" {
   if (!r) return "absent";
   const sameBoot = r.boot === boot();
   const state = sameBoot ? unitState(r) : undefined;
-  const terminal = !state || ["exited", "failed", "dead"].includes(state.get("SubState") ?? "");
+  const terminal = !state || state.get("MainPID") === "0" && ["exited", "failed", "dead"].includes(state.get("SubState") ?? "");
   if (!terminal && state?.get("Result") !== "timeout") return "pending";
   const attempt = JSON.parse(readFileSync(attemptPath(), "utf8")) as Attempt;
   const result = state?.get("Result");
   const drained = terminal && (!sameBoot || groupEmpty(r));
   if (result === "timeout" || !sameBoot || result !== "success" && (!drained || !attempt.deferred && attempt.next !== Number.MAX_SAFE_INTEGER)) {
-    const reason = result === "timeout" ? `${linuxUpdateTimeout}${drained ? "; updater stopped" : ""}` : "Automatic updater ended before completing";
+    const reason = result === "timeout" || attempt.result.startsWith(linuxUpdateTimeout)
+      ? `${linuxUpdateTimeout}${drained ? "; updater stopped" : ""}` : "Automatic updater ended before completing";
     recordInterruption(r, reason, attempt);
   }
   if (!drained) throw new Error(linuxUpdateUnresolved);
