@@ -157,7 +157,7 @@ export class AgentApps {
     if (refresh) {
       this.checkingAgain = true;
       for (const [name, activity] of this.activity) {
-        if (activity.kind === "updated" || activity.kind === "update-failed" || activity.kind === "replace-required" || (activity.kind === "failed" && activity.action === "install")) this.activity.delete(name);
+        if (activity.kind === "updated" || activity.kind === "update-failed" || activity.kind === "replace-required" || activity.kind === "failed") this.activity.delete(name);
       }
     }
     const check = (async () => {
@@ -223,9 +223,9 @@ export class AgentApps {
 
   async install(name: string, replace?: true): Promise<void> {
     if (this.busy || this.checkingAgain || this.readOnly) return;
-    if (replace && (name !== "codex" || this.activity.get(name)?.kind !== "replace-required")) return;
     const active = this.activity.get(name);
-    const folder = active?.kind === "replace-required" ? active.folder : undefined;
+    if (replace && (name !== "codex" || (active?.kind !== "replace-required" && (active?.kind !== "update-failed" || active.recovery)))) return;
+    const folder = active?.kind === "replace-required" || active?.kind === "update-failed" ? active.folder : undefined;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
     const kind = replace ? "updating" : "installing";
     this.activity.set(name, { kind }); this.message = ""; this.host.changed();
@@ -308,7 +308,7 @@ export class AgentApps {
     if (kind === "open-page") { const activity = this.activity.get(app.name); if (activity && "url" in activity && activity.url) this.host.openUrl(activity.url); return; }
     if (kind === "open-codex-folder") {
       void this.openRecovery(app.name);
-    } else if (kind === "retry-update") void this.install(app.name);
+    } else if (kind === "retry-update") void this.install(app.name, true);
     else if (kind === "update") void this.install(app.name, true);
     else void (kind === "install" ? this.install(app.name) : this.signIn(app.name));
   }

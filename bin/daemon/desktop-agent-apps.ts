@@ -369,7 +369,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
     throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code, detail: ran.tail.join("\n") } });
   }
   if (replace) {
-    download("Checking that Windows can find Codex…");
+    download("Verifying the updated Codex executable…");
     return await finishCodexReplacement(app, folder(installer.binDir), ran.tail.join("\n"));
   }
   let path = await accountPath();
@@ -455,8 +455,9 @@ export function daemonAppApproval(name: string, line: string): string | undefine
 
 function serviceAppDirs(app: Declared, path: string): string[] {
   return app.requires.flatMap(command => {
-    if (resolveOnPath(command)) return [];
-    const executable = resolveOnPath(command, { ...process.env, PATH: path });
+    const binary = desktopAppBinary(app, command);
+    if (resolveOnPath(binary)) return [];
+    const executable = resolveOnPath(binary, { ...process.env, PATH: path });
     return executable ? [dirname(executable)] : [];
   });
 }

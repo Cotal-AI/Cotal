@@ -132,6 +132,7 @@ export function nativeStub(scenario) {
         }
         for (const line of installing ? state.installLines ?? ["Downloading the installer from its maker", "Installing native build latest…"] : ["Opening browser to sign in…", "If the browser didn't open, visit:", "https://claude.ai/oauth/authorize?code=true"]) send({ v: 1, event: "agent-app-progress", name: request.name, line });
         if (installing ? state.appInstallHold : state.signInHold) await new Promise(() => {});
+        if (!installing && state.signInFails) return fail("OPERATION_FAILED", "The sign-in did not finish.");
         if (installing && state.appInstallUnknown) return fail("OPERATION_UNKNOWN", "The service disconnected before returning the install result.");
         if (installing && state.appInstallFails) return { v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "the installer stopped with exit code 1", native: { code: "INSTALLER_FAILED", detail: "curl: (56) Recv failure: Connection reset by peer\nerror: the download did not finish" } } };
         const apps = state.agentApps ?? defaultApps;
@@ -564,8 +565,17 @@ const appsScenarios = [
     },
     expect: async page => {
       if (outcome === "stale") return;
-      await page.locator("#apps-panel").getByRole("button", { name: "Check again" }).click();
       const row = page.locator('[data-app="codex"]');
+      if (outcome === "refused") {
+        await row.getByRole("button", { name: "Try again: Codex" }).click();
+        await row.getByText("Starting OpenAI’s installer…", { exact: true }).waitFor();
+        assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests.at(-1)), { op: "agent-app-install", name: "codex", replace: true });
+        await page.evaluate(() => window.__codexProgress());
+        await row.getByText("Replacing the older Codex installation…", { exact: true }).waitFor();
+        await page.evaluate(() => window.__codexFinish());
+        await row.getByRole("button", { name: "Open folder: Codex" }).waitFor();
+      }
+      await page.locator("#apps-panel").getByRole("button", { name: "Check again" }).click();
       await row.getByText(outcome === "done" ? /Installed.*not signed in/ : /Not installed/).waitFor();
       assert.equal(await row.locator('details').count(), 0);
     },
@@ -584,6 +594,14 @@ const appsScenarios = [
     await viewTab(page, "Connection").click();
     assert.equal(await page.locator("#connection-title").textContent(), title);
     await openAppsDuringSetup(page);
+  } },
+  { name: "agent-apps-sign-in-failed", state: { ...connectedApps, agentApps: [appState("codex", "signed-out")], signInFails: true }, act: async page => {
+    await openApps(page);
+    await appButton(page, "Sign in: Codex").click();
+    await appButton(page, "Try again: Codex").waitFor();
+  }, expect: async page => {
+    await page.locator("#apps-refresh").click();
+    await appButton(page, "Sign in: Codex").waitFor();
   } },
   { name: "agent-apps-during-sign-in", state: { installed: true, waiting: true, trackAppNavigation: true, agentApps: noApps, appManagement: "service" }, act: async page => {
     await page.click("#login");
