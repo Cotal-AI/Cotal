@@ -1,7 +1,8 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
+import { promisify } from "node:util";
 import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli";
 import { darwinLaunchdJob } from "@cotal-ai/seat";
 import { checkDir } from "./endpoint.js";
@@ -51,25 +52,50 @@ export function managerLaunchdReceipt(value: unknown, file: string, label: strin
   return row;
 }
 
+function launchctlFailure(operation: string | undefined, status: string | number | null, code?: number | null) {
+  return Object.assign(new Error(`launchctl ${operation} did not confirm the hosted Manager job (${status})`), { code });
+}
+
 export async function managerLaunchctl(args: string[], timeout = 8000): Promise<void> {
   const child = spawn("/bin/launchctl", args, { timeout, killSignal: "SIGKILL", stdio: "ignore" });
   await new Promise<void>((resolve, reject) => {
     child.once("error", reject);
     child.once("close", (code, signal) => {
       if (code === 0) resolve();
-      else reject(Object.assign(new Error(`launchctl ${args[0]} did not confirm the hosted Manager job (${code ?? signal})`), { code }));
+      else reject(launchctlFailure(args[0], code ?? signal, code));
     });
   });
 }
 
-/** Use print only for domain membership; the dictionary authenticates the loaded definition. */
-export async function observeManagerLaunchAgent(file: string, { label, argv, sha256 }: ManagerLaunchdReceipt) {
+const readLaunchctl = promisify(execFile);
+
+/** Require a completed run as well as an idle state: a job with no PID may still be starting. */
+function didExit(print: string): boolean {
+  // launchctl print is diagnostic output: an unrecognized format must leave the job in place.
+  return /^\tstate = not running\r?$/m.test(print)
+    && /^\truns = [1-9]\d*\r?$/m.test(print)
+    && !/^\tpid = /m.test(print)
+    && (/^\tlast exit code = -?\d+\r?$/m.test(print) || /^\tlast terminating signal = (?:[^\r\n]+: )?[1-9]\d*\r?$/m.test(print));
+}
+
+/** The dictionary and protected source authenticate the job before its print output is used. */
+export async function observeManagerLaunchAgent(file: string, { label, argv, sha256 }: ManagerLaunchdReceipt, checkExit = false) {
   const source = managerLaunchdSource(file, label);
   const target = `${managerLaunchdDomain()}/${label}`;
+  let print = "";
   let loaded = true;
-  try { await managerLaunchctl(["print", target]); }
-  catch (error) {
-    if ((error as { code?: unknown }).code !== 113) throw error;
+  try {
+    if (checkExit) {
+      ({ stdout: print } = await readLaunchctl("/bin/launchctl", ["print", target], {
+        timeout: 8000, killSignal: "SIGKILL", maxBuffer: 512 * 1024, encoding: "utf8",
+      }));
+    } else await managerLaunchctl(["print", target]);
+  } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    if (code !== 113) {
+      if (!checkExit) throw error;
+      throw launchctlFailure("print", typeof code === "number" || typeof code === "string" ? code : "unavailable");
+    }
     loaded = false;
   }
   const result = darwinLaunchdJob(label);
@@ -83,7 +109,7 @@ export async function observeManagerLaunchAgent(file: string, { label, argv, sha
     throw new Error("launchd did not confirm the hosted Manager's recorded job definition");
   }
   assertSystemdSource(source, sha256, true);
-  return result.job;
+  return { ...result.job, exited: result.job.pid === undefined && print.startsWith(`${target} = {`) && didExit(print) };
 }
 
 export async function assertManagerLaunchAgentAvailable(): Promise<void> {
@@ -100,13 +126,13 @@ export async function assertManagerLaunchAgentProcess(file: string, receipt: Man
   }
 }
 
-export async function bootoutManagerLaunchAgent(file: string, receipt: ManagerLaunchdReceipt, expected?: { pid: number; birth: string }): Promise<void> {
-  const job = await observeManagerLaunchAgent(file, receipt);
+export async function bootoutManagerLaunchAgent(file: string, receipt: ManagerLaunchdReceipt, expected?: { pid: number; birth: string }, requireExit = false): Promise<void> {
+  const job = await observeManagerLaunchAgent(file, receipt, requireExit);
   if (!job) {
     if (expected && processBirth(expected.pid) === expected.birth) throw new Error("The hosted Manager is still alive after its LaunchAgent went away");
     return;
   }
-  if (expected ? (job.pid !== expected.pid || processBirth(expected.pid) !== expected.birth) : job.pid !== undefined) {
+  if (expected ? (job.pid !== expected.pid || processBirth(expected.pid) !== expected.birth) : job.pid !== undefined || (requireExit && !job.exited)) {
     throw new Error("The hosted Manager LaunchAgent changed before removal");
   }
   await managerLaunchctl(["bootout", `${managerLaunchdDomain()}/${receipt.label}`], 95_000);
@@ -118,8 +144,8 @@ export async function bootoutManagerLaunchAgent(file: string, receipt: ManagerLa
   throw new Error("launchd did not confirm hosted Manager removal");
 }
 
-export async function reapManagerLaunchAgent(file: string, receipt: ManagerLaunchdReceipt): Promise<void> {
-  await bootoutManagerLaunchAgent(file, receipt);
+export async function reapManagerLaunchAgent(file: string, receipt: ManagerLaunchdReceipt, requireExit = false): Promise<void> {
+  await bootoutManagerLaunchAgent(file, receipt, undefined, requireExit);
   const source = managerLaunchdSource(file, receipt.label);
   if (lstatSync(source, { throwIfNoEntry: false })) {
     assertSystemdSource(source, receipt.sha256, true);

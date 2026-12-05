@@ -41,12 +41,13 @@ export const darwinManagerHost: ManagerHost = {
   },
   alive(id) { return processBirth(id.pid) === id.birth; },
   async inactive(where, ticket) {
-    const job = await observeManagerLaunchAgent(where.file, managerLaunchdReceipt(ticket.native, where.file, where.unit));
-    // A bootstrapped job may not have acquired its PID yet. An existing identity proves it ran.
-    return !job || job.pid === undefined && !!lstatSync(where.identity, { throwIfNoEntry: false });
+    const hasIdentity = !!lstatSync(where.identity, { throwIfNoEntry: false });
+    const job = await observeManagerLaunchAgent(where.file, managerLaunchdReceipt(ticket.native, where.file, where.unit), !hasIdentity);
+    return !job || job.pid === undefined && (hasIdentity || job.exited);
   },
   async reap(where, ticket) {
-    await reapManagerLaunchAgent(where.file, managerLaunchdReceipt(ticket.native, where.file, where.unit));
+    const requireExit = !lstatSync(where.identity, { throwIfNoEntry: false });
+    await reapManagerLaunchAgent(where.file, managerLaunchdReceipt(ticket.native, where.file, where.unit), requireExit);
     reapUnixManagerSocket(where.socket);
   },
   async verify(where, id, ticket) {
