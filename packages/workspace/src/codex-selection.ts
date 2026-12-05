@@ -1,4 +1,4 @@
-import { lstatSync, readlinkSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { acquireLock, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
@@ -31,11 +31,20 @@ export function writeCodexReplacementJournal(folder: string, runId: string): voi
   finally { lock.release(); }
 }
 
+export function discardCodexReplacementJournal(runId: string): void {
+  const lock = acquireLock(selectionLock(), { label: "Codex selection", waitMs: 2000 });
+  try {
+    const file = replacementJournal();
+    const saved = read(file);
+    if (saved && JSON.parse(saved)?.runId === runId) unlinkSync(file);
+  } finally { lock.release(); }
+}
+
 function currentSelection(folder: string) {
   if (!lstatSync(folder).isSymbolicLink()) return;
   const executable = join(folder, "codex.exe");
   const target = realpathSync.native(executable);
-  const file = statSync(target, { bigint: true });
+  const file = lstatSync(executable, { bigint: true });
   if (file.isFile()) return { target: target.toLowerCase(), identity: `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}` };
 }
 
@@ -52,31 +61,40 @@ export function codexReplacementIdentity(folder: string, env = process.env, plat
   const codexHome = configured && isAbsolute(configured) ? configured : profile && join(profile, ".codex");
   if (!codexHome || !isAbsolute(codexHome)) return;
   try {
-    const root = realpathSync.native(join(codexHome, "packages", "standalone"));
-    const current = join(root, "current");
-    const link = resolve(dirname(folder), readlinkSync(folder));
-    const linkParent = dirname(link);
-    const normalized = basename(link).toLowerCase() === "bin"
-      ? join(realpathSync.native(dirname(linkParent)).toLowerCase(), basename(linkParent).toLowerCase(), "bin")
-      : join(realpathSync.native(linkParent).toLowerCase(), basename(link).toLowerCase());
-    const bin = join(current, "bin");
-    if (normalized !== current.toLowerCase() && normalized !== bin.toLowerCase()) return;
-    if (!lstatSync(current).isSymbolicLink() || !lstatSync(join(folder, "codex.exe")).isFile()) return;
-    const selection = currentSelection(folder);
-    if (!selection) return;
-    const releasePath = relative(realpathSync.native(join(root, "releases")).toLowerCase(), selection.target);
-    const [release, ...parts] = releasePath.split(sep);
-    const version = /^(\d+\.\d+\.\d+(?:-[0-9a-z.-]+)?)-(?:x86_64|aarch64)-pc-windows-msvc$/.exec(release ?? "")?.[1];
-    if (version && parts.join(sep) === (normalized === bin.toLowerCase() ? join("bin", "codex.exe") : "codex.exe")) return { ...selection, version };
+    const identity = managedCodexIdentity(folder, realpathSync.native(join(codexHome, "packages", "standalone")));
+    return identity === "unrelated" ? undefined : identity;
   } catch { /* Missing or unreadable installer links cannot be resumed. */ }
 }
 
-function verifyNewCodexRelease(folder: string, executable: string, saved: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform) {
-  const { target, identity, version, verifiedAt, executable: previous } = JSON.parse(saved);
+function managedCodexIdentity(folder: string, root: string) {
+  if (!lstatSync(folder).isSymbolicLink()) return "unrelated" as const;
+  const current = join(root, "current");
+  const link = resolve(dirname(folder), readlinkSync(folder));
+  const linkParent = dirname(link);
+  const normalized = basename(link).toLowerCase() === "bin"
+    ? join(realpathSync.native(dirname(linkParent)).toLowerCase(), basename(linkParent).toLowerCase(), "bin")
+    : join(realpathSync.native(linkParent).toLowerCase(), basename(link).toLowerCase());
+  const bin = join(current, "bin");
+  if (normalized !== current.toLowerCase() && normalized !== bin.toLowerCase()) return "unrelated" as const;
+  if (!lstatSync(current).isSymbolicLink()) return;
+  const resolvedCurrent = realpathSync.native(current).toLowerCase();
+  const fromRoot = relative(root.toLowerCase(), resolvedCurrent);
+  if (isAbsolute(fromRoot) || fromRoot.split(sep)[0] === "..") return "unrelated" as const;
+  const selection = currentSelection(folder);
+  if (!selection) return;
+  const releasePath = relative(join(root, "releases").toLowerCase(), selection.target);
+  const [release, ...parts] = releasePath.split(sep);
+  const version = /^(\d+\.\d+\.\d+(?:-[0-9a-z.-]+)?)-(?:x86_64|aarch64)-pc-windows-msvc$/.exec(release ?? "")?.[1];
+  if (version && parts.join(sep) === (normalized === bin.toLowerCase() ? join("bin", "codex.exe") : "codex.exe")) return { ...selection, version, root };
+}
+
+function verifyNewCodexRelease(folder: string, executable: string, saved: string) {
+  const { root, target, identity, version, verifiedAt, executable: previous } = JSON.parse(saved);
   if (typeof target !== "string" || typeof identity !== "string" || typeof version !== "string" || typeof verifiedAt !== "string" || !Number.isFinite(Date.parse(verifiedAt))
       || typeof previous !== "string" || previous.toLowerCase() !== executable.toLowerCase()) return;
-  const next = codexReplacementIdentity(folder, env, platform);
-  if (!next) return;
+  if (typeof root !== "string" || !isAbsolute(root)) return;
+  const next = managedCodexIdentity(folder, root);
+  if (!next || next === "unrelated") return next;
   return { ...next, executable, verifiedAt: new Date().toISOString() };
 }
 
@@ -86,13 +104,25 @@ export function saveCodexSelection(folder: string, version: string, verified: No
   mkSecretDir(dirname(file));
   const lock = acquireLock(selectionLock(), { label: "Codex selection", waitMs: 2000 });
   try {
-    const selection = codexReplacementIdentity(folder);
-    if (selection?.target !== verified.target || selection.identity !== verified.identity) throw new Error("The standalone Codex executable changed during verification");
+    const selection = managedCodexIdentity(folder, verified.root);
+    if (!selection || selection === "unrelated" || selection.target !== verified.target || selection.identity !== verified.identity) throw new Error("The standalone Codex executable changed during verification");
     writeSecretFileAtomic(file, `${JSON.stringify({ ...selection, executable: join(folder, "codex.exe"), version, verifiedAt: new Date().toISOString() })}\n`);
     try { unlinkSync(replacementJournal()); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
   finally { lock.release(); }
+}
+
+/** Recover a completed desktop update only while its recorded executable still matches. */
+export function verifiedCodexReplacementVersion(folder: string): string | undefined {
+  try {
+    const saved = read(recordPath());
+    if (!saved) return;
+    const current = verifyNewCodexRelease(folder, join(folder, "codex.exe"), saved);
+    if (!current || current === "unrelated") return;
+    const record = JSON.parse(saved);
+    if (record.identity === current.identity && record.target === current.target && record.version === current.version) return record.version;
+  } catch { /* An unreadable selection cannot confirm the update. */ }
 }
 
 /** Resolve the Windows operator pin or verified replacement before the caller's ordinary PATH lookup. */
@@ -107,10 +137,11 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
   const inspect = (saved: string | undefined) => {
     if (!saved) return;
     try {
-      const { target, identity, executable, version, verifiedAt } = JSON.parse(saved);
+      const { root, target, identity, executable, version, verifiedAt } = JSON.parse(saved);
       if (typeof executable === "string" && executable.toLowerCase() !== expected.toLowerCase()) return "other-folder" as const;
-      const current = currentSelection(folder);
-      if (current && current.target === target && current.identity === identity && typeof executable === "string" && executable.toLowerCase() === expected.toLowerCase()
+      const managed = typeof root === "string" && isAbsolute(root);
+      const current = managed ? managedCodexIdentity(folder, root) : currentSelection(folder);
+      if (current && current !== "unrelated" && current.target === target && current.identity === identity && typeof executable === "string" && executable.toLowerCase() === expected.toLowerCase()
           && typeof version === "string" && /^\d+\.\d+/.test(version) && typeof verifiedAt === "string" && Number.isFinite(Date.parse(verifiedAt))) {
         return { executable: expected, updated: true as const };
       }
@@ -126,7 +157,10 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
   try { lock = acquireLock(selectionLock(), { waitMs: 0, onTimeout: () => contended }); }
   catch (error) {
     if (error !== contended) throw error;
-    try { if (verifyNewCodexRelease(folder, expected, saved, env, platform)) return { executable: expected, updated: true }; }
+    try {
+      const current = verifyNewCodexRelease(folder, expected, saved);
+      if (current && current !== "unrelated") return { executable: expected, updated: true };
+    }
     catch { /* An unreadable record cannot authorize a new selection. */ }
     return;
   }
@@ -137,14 +171,16 @@ export function windowsCodexSelection(env: NodeJS.ProcessEnv = process.env, plat
     if (replacement) return replacement;
     if (latest !== undefined) {
       let refreshed;
-      try { refreshed = verifyNewCodexRelease(folder, expected, latest, env, platform); }
+      try { refreshed = verifyNewCodexRelease(folder, expected, latest); }
       catch { /* An unreadable record or executable cannot authorize a new selection. */ }
-      if (refreshed) {
+      if (refreshed && refreshed !== "unrelated") {
         writeSecretFileAtomic(file, `${JSON.stringify(refreshed)}\n`);
         return { executable: expected, updated: true };
       }
-      unlinkSync(file);
-      process.stderr.write("Cotal dropped its Codex selection because the verified executable is missing or changed. Using Path again.\n");
+      if (refreshed === "unrelated") {
+        unlinkSync(file);
+        process.stderr.write("Cotal dropped its Codex selection because the verified executable is missing or changed. Using Path again.\n");
+      }
     }
   } finally { lock.release(); }
   return;

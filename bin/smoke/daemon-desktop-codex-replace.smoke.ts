@@ -52,8 +52,8 @@ const bridgeDiagnostics = `data:text/javascript,${encodeURIComponent(`
   setInterval(() => console.error('[Codex smoke preload] active resources', resources()), 15_000).unref();
 `)}`;
 
-async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, label: string, options: { replace?: true; inventory?: true; resume?: true; fault?: string; skipInstaller?: true } = {}): Promise<Frame[]> {
-  const { replace, inventory, resume, fault, skipInstaller } = options;
+async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, label: string, options: { replace?: true; inventory?: true; resume?: true; fault?: string; skipInstaller?: true; completed?: true } = {}): Promise<Frame[]> {
+  const { replace, inventory, resume, fault, skipInstaller, completed } = options;
   console.log(`[Codex smoke] ${label}: starting bridge`);
   // Service planning validates process.execArgv for the scheduled task. Keep the smoke preload out of it.
   const startedAt = Date.now();
@@ -75,7 +75,8 @@ async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, 
   assert.equal(code, 0, `The Codex installer bridge did not exit successfully (${signal ?? code}):\n${output}`);
   const frames = output.trim().split("\n").map(line => JSON.parse(line) as Frame);
   assert.equal(frames.at(-1)?.event, "result", `The Codex installer request did not return a result within three minutes:\n${output}`);
-  if (resume) assert.equal(frames[0]?.line, "Verifying the updated Codex executable…");
+  if (completed) assert.equal(frames.length, 1, "a completed replay only reports the result");
+  else if (resume) assert.equal(frames[0]?.line, "Verifying the updated Codex executable…");
   else if (skipInstaller) assert.equal(frames.length, 1, "refusal must precede installer progress");
   else if (!inventory) assert.match(frames[0]?.line ?? "", /^Downloading the Codex installer from chatgpt\.com$/);
   const failure = frames.at(-1)?.error;
@@ -128,7 +129,20 @@ try {
   assert.equal(blocked.error?.native?.code, "CODEX_REPLACE_REQUIRED", JSON.stringify(blocked));
   assert.equal(blocked.error?.native?.detail?.folder, bin);
   assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "old Codex fixture");
-  assert.ok(!existsSync(journal), "a request without replacement approval never writes a journal");
+  assert.ok(!existsSync(join(env.COTAL_HOME!, "codex-replacement.json")), "a request without replacement approval never writes a journal");
+  const unexpectedLine = `Cannot replace older standalone install without confirmation: ${join(root, "somewhere-else")}`;
+  const unexpectedFolder = `data:text/javascript,${encodeURIComponent(`
+    import child from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    const spawn = child.spawn;
+    child.spawn = (file, args, opts) => args.some(arg => arg.includes('irm') && arg.includes('chatgpt.com/codex/install.ps1'))
+      ? spawn(process.execPath, ['-e', 'console.error(process.argv[1]); process.exitCode = 1;', ${JSON.stringify(unexpectedLine)}], opts)
+      : spawn(file, args, opts);
+    syncBuiltinESMExports();
+  `)}`;
+  const mismatch = (await request(census, "installer reports a different folder", { fault: unexpectedFolder })).at(-1);
+  assert.equal(mismatch?.error?.native?.code, "CODEX_REPLACE_FAILED");
+  assert.equal(mismatch?.error?.native?.detail?.recovery, "check-again");
 
   writeFileSync(extra, "keep this file");
   const refused = (await request(census, "2: unrelated file", { replace: true })).at(-1)!;
@@ -137,6 +151,7 @@ try {
   assert.equal(refused.error?.native?.detail?.recovery, "folder");
   assert.match(refused.error?.native?.detail?.output ?? "", /Refusing to replace non-empty directory/);
   assert.equal(readFileSync(extra, "utf8"), "keep this file");
+  assert.ok(!existsSync(join(env.COTAL_HOME!, "codex-replacement.json")), "a refusal before the swap removes its journal");
   rmSync(extra);
 
   const npm = await seedNpmConflict();
@@ -154,6 +169,8 @@ try {
   assert.ok(!existsSync(journal), "the verified replacement consumed the approval journal");
   npm.verify();
   console.log("[Codex smoke] 3: replacement verified");
+  const replay = await request(census, "repeat completed update", { replace: true, resume: true, completed: true });
+  assert.equal(replay.at(-1)?.result?.app?.version, done.result?.app?.version);
   assert.notEqual(done.result?.app?.version, "0.173.0", "the fixture's npm and standalone versions must differ");
   npm.putFirst();
   delete process.env.COTAL_HOME;

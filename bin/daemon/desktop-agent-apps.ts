@@ -6,8 +6,9 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, statSyn
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
 import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
-import { checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, readCodexReplacementJournal, resolveOnPath, saveCodexSelection, windowsCodexSelection } from "@cotal-ai/workspace";
+import { checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, readCodexReplacementJournal, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
 
@@ -80,7 +81,7 @@ export function shownLine(raw: string): string {
   return line.length > 200 ? `${line.slice(0, 199)}…` : line;
 }
 
-interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly tail: readonly string[] }
+interface Ran { readonly code: number | null; readonly timedOut: boolean; readonly tail: readonly string[]; readonly blockedFolder?: string }
 
 /** Run a child with no terminal and report each output line. On POSIX it leads its own session, so
  *  a script that looks for /dev/tty finds none, and the whole group ends at the time limit. */
@@ -90,6 +91,7 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
     const child = spawn(file, args, { env: opts.env, stdio: [opts.input ? "pipe" : "ignore", "pipe", "pipe"], detached: posixGroup, windowsHide: true, windowsVerbatimArguments: opts.verbatim === true });
     const tail: string[] = [];
     let timedOut = false, partial = "";
+    let blockedFolder: string | undefined;
     const take = (chunk: Buffer) => {
       const parts = (partial + chunk.toString("utf8")).split(/\r\n|\r|\n/);
       partial = parts.pop() ?? "";
@@ -97,6 +99,8 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
       for (const part of parts) {
         const line = shownLine(part);
         if (!line) continue;
+        const plain = stripVTControlCharacters(part).trim();
+        blockedFolder = plain.length <= 4096 && plain.startsWith(codexReplaceBlocked) ? plain.slice(codexReplaceBlocked.length).trim() : undefined;
         tail.push(line); if (tail.length > 40) tail.shift();
         if (opts.approval) {
           const url = opts.approval(part);
@@ -120,7 +124,7 @@ function run(file: string, args: readonly string[], opts: { env: NodeJS.ProcessE
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") kill(); } }, 2_000);
     const settle = () => { clearTimeout(timer); clearInterval(watch); };
     child.once("error", error => { settle(); reject(error); });
-    child.once("close", code => { settle(); if (partial.trim()) take(Buffer.from("\n")); resolve({ code, timedOut, tail }); });
+    child.once("close", code => { settle(); if (partial.trim()) take(Buffer.from("\n")); resolve({ code, timedOut, tail, blockedFolder }); });
   });
 }
 
@@ -363,6 +367,8 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
   if (replace && !canReplace) throw codexReplacementFailure("This installation of Cotal cannot replace the older Codex.");
   if (replace) {
     const dir = folder(installer.binDir);
+    const savedVersion = verifiedCodexReplacementVersion(dir);
+    if (savedVersion) return { app: await row(app, await accountPath(), savedVersion) };
     const resumed = codexReplacementIdentity(dir);
     if (resumed && readCodexReplacementJournal(dir)) return await finishCodexReplacement(app, dir, "", download, resumed);
     requireOlderCodexFolder(dir);
@@ -378,9 +384,14 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
   // On Windows the last line is the reason the script gave; elsewhere the output is in Details.
   const reason = process.platform === "win32" && ran.tail.length ? `: ${ran.tail.at(-1)}` : "";
   if (ran.code !== 0) {
-    const code = canReplace && ran.tail.at(-1)?.startsWith(codexReplaceBlocked) ? "CODEX_REPLACE_REQUIRED" : "INSTALLER_FAILED";
-    if (code === "CODEX_REPLACE_REQUIRED") throw new CommandFailure("failed", "OPERATION_FAILED", "An older standalone Codex installation blocks setup.", { native: { code, detail: { folder: folder(installer.binDir) } } });
-    throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code, detail: ran.tail.join("\n") } });
+    if (canReplace && ran.blockedFolder !== undefined) {
+      const reported = ran.blockedFolder;
+      if (reported.toLowerCase() !== folder(installer.binDir).toLowerCase()) {
+        throw codexReplacementFailure("OpenAI’s installer found older Codex in a different folder. Choose Check again.", ran.tail.at(-1), "check-again");
+      }
+      throw new CommandFailure("failed", "OPERATION_FAILED", "An older standalone Codex installation blocks setup.", { native: { code: "CODEX_REPLACE_REQUIRED", detail: { folder: reported } } });
+    }
+    throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });
   }
   if (replace) {
     const dir = folder(installer.binDir);

@@ -42,8 +42,8 @@ try {
   process.stderr.write = (message) => { log += String(message); return true; };
   try { assert.equal(preferredWindowsCodex(env, "win32") ?? resolveOnPath("codex", env), other); }
   finally { process.stderr.write = stderr; }
-  assert.equal(existsSync(record), false);
-  assert.match(log, /dropped its Codex selection.*missing or changed/);
+  assert.equal(existsSync(record), true, "a changed legacy record is kept without inferring its root");
+  assert.equal(log, "");
   if (process.platform !== "win32") {
     const current = join(root, "packages", "standalone", "current");
     const previousRelease = join(dirname(current), "releases", "0.174.0-x86_64-pc-windows-msvc");
@@ -57,12 +57,14 @@ try {
     symlinkSync(previousRelease, current, "junction");
     symlinkSync(current, folder, "junction");
     const previousStat = statSync(previousExecutable, { bigint: true });
-    writeFileSync(record, JSON.stringify({ target: realpathSync.native(previousExecutable).toLowerCase(), identity: `${previousStat.dev}:${previousStat.ino}:${previousStat.size}:${previousStat.mtimeNs}`, executable, version: "0.174.0", verifiedAt: new Date().toISOString() }), { mode: 0o600 });
+    writeFileSync(record, JSON.stringify({ root: realpathSync.native(dirname(current)), target: realpathSync.native(previousExecutable).toLowerCase(), identity: `${previousStat.dev}:${previousStat.ino}:${previousStat.size}:${previousStat.mtimeNs}`, executable, version: "0.174.0", verifiedAt: new Date().toISOString() }), { mode: 0o600 });
     assert.equal(preferredWindowsCodex(env, "win32"), executable);
     rmSync(current);
-    symlinkSync(next, current, "junction");
-    const managedEnv = { ...env, CODEX_HOME: root };
+    const managedEnv = { ...env, CODEX_HOME: join(root, "agent-home") };
     const before = readFileSync(record, "utf8");
+    assert.equal(preferredWindowsCodex(managedEnv, "win32"), undefined, "current is briefly missing");
+    assert.equal(readFileSync(record, "utf8"), before, "a transient swap does not discard the record");
+    symlinkSync(next, current, "junction");
     const held = acquireLock(`${record}.lock`);
     try {
       assert.equal(preferredWindowsCodex(managedEnv, "win32"), executable, "a contended read retains the managed selection");

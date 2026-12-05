@@ -4,7 +4,7 @@ import { lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { win32 } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { CommandFailure, writeCodexReplacementJournal } from "@cotal-ai/workspace";
+import { CommandFailure, discardCodexReplacementJournal, writeCodexReplacementJournal } from "@cotal-ai/workspace";
 
 export const codexWindowsInstaller = "https://chatgpt.com/codex/install.ps1";
 export const codexReplaceBlocked = "Cannot replace older standalone install without confirmation:";
@@ -99,10 +99,20 @@ export function requireOlderCodexFolder(dir: string): void {
 
 export async function replaceStandaloneCodex(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string) {
   requireOlderCodexFolder(dir);
-  const result = await runReplacementConsole(powershell, taskkill, command, dir, env, timeoutMs, progress, clean).catch(error => {
+  const runId = randomUUID();
+  const result = await runReplacementConsole(powershell, taskkill, command, dir, env, timeoutMs, progress, clean, runId).catch(error => {
     if (error instanceof CommandFailure) throw error;
     throw codexReplacementFailure("Cotal couldn’t start OpenAI’s Codex installer.", clean(String(error)));
   });
+  if (result.confirmed) {
+    let beforeSwap = false;
+    try { beforeSwap = lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() !== true; }
+    catch { /* An unreadable folder cannot establish that the swap did not happen. */ }
+    if (beforeSwap) {
+      try { discardCodexReplacementJournal(runId); }
+      catch { throw codexReplacementFailure("Cotal couldn’t clear the interrupted Codex update. Choose Check again.", "", "check-again"); }
+    }
+  }
   const detail = result.tail.join("\n");
   if (result.stopFailure) throw codexReplacementFailure(result.stopFailure, detail);
   if (result.unexpectedPrompt) throw codexReplacementFailure("Cotal stopped because OpenAI’s installer asked a question it could not approve.", `${result.unexpectedPrompt}\n${detail}`);
@@ -121,9 +131,10 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
   return { code: 0, timedOut: false, tail: result.tail };
 }
 
-async function runReplacementConsole(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string) {
+async function runReplacementConsole(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string, runId: string) {
   const { spawn } = await import("@lydell/node-pty");
   const args = ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(command, "utf16le").toString("base64")];
+  progress("Starting OpenAI’s installer…");
   const proc = spawn(powershell, args, { cwd: homedir(), env, cols: 512, rows: 24, useConptyDll: true });
   // The pinned node-pty only disposes this worker on data received after kill().
   // A PowerShell refusal can close the output pipe before kill() is called.
@@ -149,7 +160,6 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     }
   };
   let journalFailed = false;
-  const runId = randomUUID();
   const prompts = codexReplacementConsole(dir, input => {
     if (journalFailed) return;
     if (input === "y\r") {
