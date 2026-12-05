@@ -397,6 +397,9 @@ export function startExecutionProgram(): void {
         value: Object.freeze({ logicalEntry, launchEntry, loadedEntry }),
         configurable: false, writable: false,
       });
+      Object.defineProperty(globalThis, Symbol.for("cotal.execution.loaded.version"), {
+        value: JSON.parse(readFileSync(join(selected.root, "package.json"), "utf8")).version,
+      });
     }
     if (selected.retained || !direct) process.argv[1] = join(selected.root, "dist", "cotal.js");
     void import(pathToFileURL(selected.entry).href);
