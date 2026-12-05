@@ -49,9 +49,9 @@ function settledAttempt(before: Attempt, recorded: Attempt, ended: { code: numbe
 }
 interface UpdateHost {
   version: string;
-  node?: string;
   /** Keeps the child-process fixtures independent of the host's user manager. */
   testDetachedUpdater?: boolean;
+  rollingWorker?: boolean;
   eligible(): boolean | "pending";
   prepare(): Promise<void>;
   workflowWait?(): Promise<string | undefined>;
@@ -112,7 +112,7 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
 function linuxHandoff(host: UpdateHost, state: Attempt, latest: string, restore: boolean, observe?: ObserveWrite) {
   const entry = logicalExecutionEntry() ?? fileURLToPath(new URL("../cotal.js", import.meta.url));
   try {
-    observeWrite(observe, homeCotalDir(), () => startLinuxUpdate(host.node ?? process.execPath, entry, latest, state.failures, restore));
+    observeWrite(observe, homeCotalDir(), () => startLinuxUpdate(process.execPath, entry, latest, state.failures, restore));
     return { pending: true };
   } catch (error) {
     const pending = existsSync(linuxUpdateReceipt());
@@ -123,7 +123,7 @@ function linuxHandoff(host: UpdateHost, state: Attempt, latest: string, restore:
   }
 }
 
-function spawnDetachedFixtureUpdater(host: UpdateHost, observe: ObserveWrite | undefined, home: string, onSpawn: (child: ChildProcess) => void) {
+function spawnDetachedFixtureUpdater(observe: ObserveWrite | undefined, home: string, onSpawn: (child: ChildProcess) => void) {
   return new Promise<{ code: number | null; output: string }>(resolve => {
     const logPath = join(home, "update-attempt.log");
     const outputFd = observeWrite(observe, home, () => openPrivateAppend(logPath));
@@ -131,7 +131,7 @@ function spawnDetachedFixtureUpdater(host: UpdateHost, observe: ObserveWrite | u
     try {
       observeWrite(observe, home, () => ftruncateSync(outputFd, 0));
       const entry = logicalExecutionEntry() ?? fileURLToPath(new URL("../cotal.js", import.meta.url));
-      child = spawn(host.node ?? process.execPath, [entry, "update", "--self"], { env: { ...process.env, COTAL_NO_UPDATE_CHECK: "1", COTAL_AUTO_UPDATE: "1" }, stdio: ["ignore", outputFd, outputFd], detached: true, windowsHide: true });
+      child = spawn(process.execPath, [entry, "update", "--self"], { env: { ...process.env, COTAL_NO_UPDATE_CHECK: "1", COTAL_AUTO_UPDATE: "1" }, stdio: ["ignore", outputFd, outputFd], detached: true, windowsHide: true });
     } finally { closeSync(outputFd); }
     onSpawn(child);
     const readOutput = () => { try { return readFileSync(logPath, "utf8").slice(-4000); } catch { return "update log unavailable"; } };
@@ -270,9 +270,9 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         return;
       }
       if (!host.testDetachedUpdater) return;
-      const ended = await spawnDetachedFixtureUpdater(host, observe, home, started => { child = started; });
+      const ended = await spawnDetachedFixtureUpdater(observe, home, started => { child = started; });
       child = undefined;
-      if (closed && host.node) return;
+      if (closed && host.rollingWorker) return;
       const recorded = JSON.parse(readFileSync(join(homeCotalDir(), "update-attempt.json"), "utf8")) as Attempt;
       state = settledAttempt(state, recorded, ended, latest);
       persist(); host.report(state.result);

@@ -56,8 +56,11 @@ function generationWaitOwnership(journaled: boolean) {
 
 function reconcileGenerationWait(version: string, journaled: boolean, restartPrepared: boolean): Promise<void> {
   const { currentParent, parentConfirmsBroker } = generationWaitOwnership(journaled);
+  const retainedAutomatic = process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1"
+    && readUpdateRecovery()?.admission?.disposition === "retain-hosted";
   return waitForInstalledDaemonGeneration(version, {
-    lifecycle: (paths, remaining, onStartupProgress) => process.platform === "win32" ? windowsGenerationLifecycle(paths, remaining, currentParent) : posixGenerationLifecycle(paths, currentParent, onStartupProgress),
+    ...(retainedAutomatic ? { installed: () => true } : {}),
+    lifecycle: retainedAutomatic ? undefined : (paths, remaining, onStartupProgress) => process.platform === "win32" ? windowsGenerationLifecycle(paths, remaining, currentParent) : posixGenerationLifecycle(paths, currentParent, onStartupProgress),
     quiet: currentParent,
     reportConnection: !parentConfirmsBroker,
     parentConfirmsBroker,

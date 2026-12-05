@@ -9,6 +9,7 @@ import { executionCopyModesEnv, executionDescriptorPath, executionInventory, exe
 import { daemonServeArgv } from "./install.js";
 import { observeUpdateDaemon, sameUpdateDaemon, assertUpdateDaemon } from "./update-lifetime.js";
 import { targetExecutionPreinstall, type ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
+import { automaticWorkerServiceArgv } from "./update-scope.js";
 
 export function executionInstallRoot(): string {
   const entry = logicalExecutionEntry();
@@ -68,8 +69,8 @@ export async function prepareExecutionUpdate(version: string, globalRoot: string
     get journal() { return getJournal(); },
     async preflight(flags) {
       const installedEntry = logicalExecutionEntry()!;
-      const daemonArgv = daemonServeArgv(undefined);
       const before = await observeUpdateDaemon();
+      const daemonArgv = await automaticWorkerServiceArgv() ?? daemonServeArgv(undefined);
       const receipt = await targetExecutionPreinstall(generation.root, installedEntry, daemonArgv, flags);
       if (!sameUpdateDaemon(before, receipt.daemon) || !sameUpdateDaemon(before, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target pre-install checks");
       if (executionSha256(JSON.stringify(executionInventory(generation.root))) !== generation.inventorySha256) throw new Error("target changed during pre-install checks");
