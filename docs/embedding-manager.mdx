@@ -81,18 +81,18 @@ starts none and the seat stays asleep without a presence keeper. A later wake or
 this step tries the fence again; when the same Manager recovers the seat on restart, it must fence
 any listed credentials before trying to start a new keeper. Restoring the keeper after a refusal at
 the fence step is tracked in [#12195](https://github.com/Cotal-AI/Cotal/issues/12195). When the
-first process has exited and a second attempt does not start, the reply reports both failures if the
-seat returns to sleep. When the pre-launch check cannot establish authority for a reason other than
-a changed user grant, the presence-keeper fence refuses wake, or a proved launch refusal leaves
-the seat `asleep` without starting a process, the reply is `DEPENDENCY_UNAVAILABLE` with outcome
-`not-executed`: “`<name>`'s wake did not start; `<name>` is still asleep: `<cause>`”. A user seat whose
-grant changed while it slept is refused with `PERMISSION_DENIED` instead.
-The reply can also report a failed custody reservation clear.
-When the broker refuses the clear, an unused reservation can stay on the seat's slot until a later
-wake replaces it; no shipped runtime reserves custody on a wake. If a wake leaves the seat `waking`
-with no tracked process or recorded process identity, later wake and stop refuse with `OPERATION_UNKNOWN`
-and the reply says custody was kept. The Manager does not start a presence keeper while that state
-persists. Recovery from that state is tracked in [#12194](https://github.com/Cotal-AI/Cotal/issues/12194).
+first process has exited and a second attempt does not start, the `OPERATION_FAILED` reply reports
+both failures if the seat returns to sleep. When the pre-launch check cannot establish authority for
+a reason other than a changed user grant, the presence-keeper fence refuses wake, or a proved launch
+refusal leaves the seat `asleep` without starting a process, the reply is `DEPENDENCY_UNAVAILABLE`
+with outcome `not-executed`: “`<name>`'s wake did not start; `<name>` is still asleep: `<cause>`”. A
+user seat whose grant changed while it slept is refused with `PERMISSION_DENIED` instead. The
+did-not-start reply can also report a failed custody reservation clear. When the broker refuses the
+clear, an unused reservation can stay on the seat's slot until a later wake replaces it; no shipped
+runtime reserves custody on a wake. If a wake leaves the seat `waking` with no tracked process or
+recorded process identity, later wake and stop refuse with `OPERATION_UNKNOWN` and report that
+custody was kept. The Manager does not start a presence keeper while that state persists. Recovery
+from that state is tracked in [#12194](https://github.com/Cotal-AI/Cotal/issues/12194).
 
 
 ### Signer custody
