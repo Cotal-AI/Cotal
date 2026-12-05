@@ -10,7 +10,7 @@ import { startHostedAuthFixture } from "../../../implementations/auth/smoke/_hos
 import { bootDeliveryDaemon } from "../../../implementations/manager/smoke/_boot-delivery.js";
 
 /** A loopback participant space with the stock auth service and an in-memory test identity. */
-export async function withInstalledServiceSpace(label: string, home: string, root: string, scope: string[], run: (space: string) => Promise<void>): Promise<void> {
+export async function withInstalledServiceSpace(label: string, home: string, root: string, scope: string[], run: (space: string) => Promise<void>, seatCliHome?: string): Promise<void> {
   const keys = await generateKeyPair("EdDSA");
   const jwk = { ...await exportJWK(keys.publicKey), alg: "EdDSA", kid: "fixture", use: "sig" };
   const session = randomUUID(), subject = "fixture-owner";
@@ -36,7 +36,9 @@ export async function withInstalledServiceSpace(label: string, home: string, roo
     try {
       const { space, auth, store, stateDir, accountPublicKey } = broker.accounts[0]!;
       await setupSpaceStreams({ space, servers: broker.servers, creds: await mintCreds(auth, newIdentity(), "provisioner") });
-      grantActor(stateDir, { owner: deriveOwnerForIdpSubject((await loadOwnerSecret(store, space))!, origin, subject), actor: "cli", scope, allowSubscribe: [], allowPublish: [] });
+      const channels = seatCliHome ? [">"] : [];
+      const actorScope = seatCliHome ? [...scope, "run", "role:default"] : scope;
+      grantActor(stateDir, { owner: deriveOwnerForIdpSubject((await loadOwnerSecret(store, space))!, origin, subject), actor: "cli", scope: actorScope, allowSubscribe: channels, allowPublish: channels });
       const service = await startAuthService({ context: { accountPublicKey, lifecycleUid: mintLifecycleUid() }, space,
         servers: broker.servers, store, storeIdentity: store.identity, stateDir, publicFace: { port: 0, trustedProxy: false } });
       try {
@@ -55,7 +57,9 @@ export async function withInstalledServiceSpace(label: string, home: string, roo
             // The stock export advertises production TLS; the fixture broker is loopback plaintext.
             policyCheckedAt: new Date(Date.now() + 3600_000).toISOString(),
             userAuth: { ...bundle.userAuth, remote: true, sentinelCredsPath }, ts });
-          saveIdpSession(home, idpUrl, { token: session, sub: subject, expiresAt: Math.floor(Date.now() / 1000) + 3600 });
+          const signIn = { token: session, sub: subject, expiresAt: Math.floor(Date.now() / 1000) + 3600 };
+          saveIdpSession(home, idpUrl, signIn);
+          if (seatCliHome && seatCliHome !== home) saveIdpSession(seatCliHome, idpUrl, signIn);
           await run(space);
         } finally { await delivery.stop(); }
       } finally { await service.close(); }

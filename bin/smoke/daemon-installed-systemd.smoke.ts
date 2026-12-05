@@ -2,9 +2,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -16,6 +16,7 @@ import { daemonManagerRoot } from "../daemon/manager-root.js";
 import { recordedSystemdArgv } from "../daemon/install-identity.js";
 import { recordedManagerInvocation } from "../daemon/manager-unit.js";
 import type { DaemonStatus } from "../daemon/protocol.js";
+import { installFixtureSeat } from "./_fixture-seat.mjs";
 import { withInstalledServiceSpace } from "./fixtures/installed-service-manager.js";
 import { installedServiceRegistry, packInstalledServiceBuilds } from "./fixtures/installed-service-packages.js";
 
@@ -60,8 +61,42 @@ function cellEnvironment(home: string, bin: string, registry: string): NodeJS.Pr
     npm_config_audit: "false", npm_config_fund: "false" };
 }
 
-async function runCell(manager: "npm" | "pnpm", registry: string, superviseOnly = false) {
-  const label = superviseOnly ? `${manager}-supervise-only` : manager;
+const npmPackage = (prefix: string) => join(prefix, "lib", "node_modules", "cotal-ai");
+
+function assertDirectNpmEntry(prefix: string) {
+  const runtime = npmPackage(prefix);
+  const { bin } = JSON.parse(readFileSync(join(runtime, "package.json"), "utf8")) as { bin: { cotal: string } };
+  const link = join(prefix, "bin", "cotal");
+  assert.equal(resolve(runtime, bin.cotal), join(runtime, "dist", "cotal.js"));
+  assert.equal(resolve(dirname(link), readlinkSync(link)), resolve(runtime, bin.cotal));
+  assert.ok(!existsSync(join(runtime, "dist", "cotal-npm")), "npm did not write the optional launcher");
+}
+
+async function scriptBlockedUpgrade(registry: string) {
+  const home = join(scratch, "npm-scripts-blocked-update"), prefix = join(home, "prefix");
+  const bin = join(prefix, "bin"), cli = join(bin, "cotal");
+  mkdirSync(bin, { recursive: true, mode: 0o700 });
+  const env = cellEnvironment(home, bin, registry);
+  env.XDG_RUNTIME_DIR = join(home, "run");
+  delete env.DBUS_SESSION_BUS_ADDRESS;
+  mkdirSync(env.XDG_RUNTIME_DIR, { mode: 0o700 });
+  const options = { cwd: home, env, timeout: 300_000, maxBuffer: 8 * 1024 * 1024 };
+  await exec("npm", ["install", "--global", "--prefix", prefix, "--ignore-scripts", "--registry=https://registry.npmjs.org/", "cotal-ai@0.195.0"], options);
+  assertDirectNpmEntry(prefix);
+  assert.equal((await exec(cli, ["--version"], options)).stdout.split(/\r?\n/, 1)[0], "cotal-ai 0.195.0");
+  const target = versions[1];
+  const update = await exec(cli, ["update", "--self"], options);
+  assert.ok(update.stdout.includes(`cotal-ai@${target} in use and reconciled`), `script-blocked update did not reconcile: ${update.stdout}`);
+  assert.equal((await exec(cli, ["--version"], options)).stdout.split(/\r?\n/, 1)[0], `cotal-ai ${target}`);
+  assertDirectNpmEntry(prefix);
+  console.log(`PASS script-blocked npm update: cotal-ai@${target} in use and reconciled, direct JS entry retained`);
+}
+
+type Cell = "npm" | "pnpm" | "pnpm-supervise-only" | "npm-scripts-blocked";
+
+async function runCell(label: Cell, registry: string) {
+  const manager = label.startsWith("npm") ? "npm" : "pnpm";
+  const superviseOnly = label === "pnpm-supervise-only", scriptsBlocked = label === "npm-scripts-blocked";
   const root = join(scratch, label), home = join(root, "home"), daemonHome = join(root, "daemon");
   const prefix = join(root, "prefix"), bin = join(prefix, "bin");
   for (const dir of [home, daemonHome, bin]) mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -94,7 +129,7 @@ async function runCell(manager: "npm" | "pnpm", registry: string, superviseOnly 
     const flags = manager === "npm" ? ["install", "--global", "--prefix", prefix]
       : ["add", "--global", "--allow-build=cotal-ai", `--config.global-bin-dir=${bin}`, `--config.registry=${registry}`];
     console.log(`${manager} global: installing ${version}`);
-    await exec(manager === "pnpm" ? pnpmExecutable : manager, [...flags, `cotal-ai@${version}`], { cwd: root, env, timeout: 300_000, maxBuffer: 8 * 1024 * 1024 });
+    await exec(manager === "pnpm" ? pnpmExecutable : manager, [...flags, ...(scriptsBlocked ? ["--ignore-scripts"] : []), `cotal-ai@${version}`], { cwd: root, env, timeout: 300_000, maxBuffer: 8 * 1024 * 1024 });
     const installed = await exec(cli, ["--version"], { cwd: root, env, timeout: 30_000 });
     assert.equal(installed.stdout.split(/\r?\n/, 1)[0], `cotal-ai ${version}`);
   }
@@ -114,6 +149,7 @@ async function runCell(manager: "npm" | "pnpm", registry: string, superviseOnly 
   assert.equal(await nativeState(), "not-found", "fixture service name is unused");
   assert.ok(!existsSync(source) && !existsSync(override), "fixture service source is unused");
   await install(versions[0]);
+  if (scriptsBlocked) assertDirectNpmEntry(prefix);
   mkdirSync(unitDir, { recursive: true, mode: 0o700 });
   mkdirSync(override, { mode: 0o700 });
   // Scope HOME to this one unit. The user manager may also supervise unrelated services.
@@ -147,7 +183,7 @@ async function runCell(manager: "npm" | "pnpm", registry: string, superviseOnly 
         assert.equal(await systemctl(["is-active", invocation.unit]), "active");
         assert.ok(current.pid && current.pid > 0);
         assert.equal(await systemctl(["show", invocation.unit, "--property=MainPID", "--value"]), String(current.pid));
-        return current.pid;
+        return current;
       };
       const workerPids = async () => {
         const rows = await systemctl(["list-units", "--state=active", "--no-legend", "--plain", `cotal-daemon-worker-${workerTag}-*.service`]);
@@ -155,7 +191,20 @@ async function runCell(manager: "npm" | "pnpm", registry: string, superviseOnly 
         assert.equal(units.length, 1, `${manager} active rolling workers`);
         return Promise.all(units.map(async worker => Number(await systemctl(["show", worker, "--property=MainPID", "--value"]))));
       };
-      const before = { owner: ownerBefore, manager: await start(), workers: await workerPids() };
+      if (scriptsBlocked) {
+        const seat = await installFixtureSeat({ root, runtime: npmPackage(prefix), node: process.execPath, env, cwd: root, space: name });
+        const hosted = await start();
+        assert.ok(hosted.instanceId);
+        try {
+          const agent = await seat.spawn(hosted.instanceId);
+          assert.ok(agent.pid > 0);
+          assertDirectNpmEntry(prefix);
+          console.log(`PASS ${label}: CLI ${versions[0]}, native service active, hosted Manager answering, agent joined`);
+          await seat.stop(hosted.instanceId);
+        } finally { await managerViaDaemon({ paths }, { op: "managers-stop" }); }
+        return;
+      }
+      const before = { owner: ownerBefore, manager: (await start()).pid, workers: await workerPids() };
       console.log(`${manager} ${versions[0]} PIDs: ${JSON.stringify(before)}`);
       await install(versions[1]);
       if (manager === "pnpm") {
@@ -166,13 +215,13 @@ async function runCell(manager: "npm" | "pnpm", registry: string, superviseOnly 
       } else {
         await systemctl(["restart", unit]);
       }
-      const after = { owner: await status(versions[1]), manager: await start(), workers: await workerPids() };
+      const after = { owner: await status(versions[1]), manager: (await start()).pid, workers: await workerPids() };
       console.log(`${manager} ${versions[1]} PIDs: ${JSON.stringify(after)}`);
       assert.notEqual(before.owner, after.owner, `${manager} daemon owner was replaced`);
       assert.notEqual(before.manager, after.manager, `${manager} Manager was replaced`);
       assert.notEqual(before.workers[0], after.workers[0], `${manager} worker was replaced`);
       await managerViaDaemon({ paths }, { op: "managers-stop" });
-    });
+    }, scriptsBlocked ? env.COTAL_HOME : undefined);
   } catch (error) {
     const journal = await exec("/usr/bin/journalctl", ["--user", "--unit", unit, "--lines", "30", "--no-pager", "--output", "cat"], { env: systemEnv, timeout: 5000 })
       .then(result => result.stdout, () => "");
@@ -213,7 +262,7 @@ async function runCell(manager: "npm" | "pnpm", registry: string, superviseOnly 
     if (paths.dir) rmSync(paths.dir, { recursive: true, force: true });
     cleanupConfirmed = true;
   }
-  console.log(superviseOnly ? `PASS ${label}: readiness refusal names the missing scope`
+  if (!scriptsBlocked) console.log(superviseOnly ? `PASS ${label}: readiness refusal names the missing scope`
     : `PASS ${manager} global: systemd active, expected runtime, Manager answering, ${versions.join(" → ")}`);
 }
 
@@ -232,8 +281,12 @@ try {
   const registry = await installedServiceRegistry(packs);
   try {
     const failures: unknown[] = [];
-    for (const [manager, superviseOnly] of [["npm", false], ["pnpm", false], ["pnpm", true]] as const) {
-      try { await runCell(manager, registry.url, superviseOnly); }
+    const cells: Cell[] = process.argv.includes("--script-blocked-only") ? ["npm-scripts-blocked"] : ["npm", "pnpm", "pnpm-supervise-only", "npm-scripts-blocked"];
+    for (const label of cells) {
+      try {
+        await runCell(label, registry.url);
+        if (label === "npm-scripts-blocked") await scriptBlockedUpgrade(registry.url);
+      }
       catch (error) {
         failures.push(error);
         if (!cleanupConfirmed) break;
