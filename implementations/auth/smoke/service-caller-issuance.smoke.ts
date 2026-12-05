@@ -14,8 +14,8 @@ import { authorizeServeGrant, compileContract, contractArtifactCanonicalBytes, c
   invokeCommand, mintCreds, newIdentity, publishContractArtifact, recordSpecKey, RECORD_KINDS, resolveService, serveEndpoint,
   setupSpaceStreams, singleDocumentClosure, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServicePrincipal, type ServiceRegistrationWitness } from "@cotal-ai/core";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { callerParentRefs } from "../src/service-caller-ancestry.js";
-import { parseNativeServiceCallerPolicy, servicePolicyKey } from "../src/service-caller-policy.js";
+import { checkCallerAncestryRefusals } from "./_service-caller-ancestry-refusals.js";
+import { servicePolicyKey } from "../src/service-caller-policy.js";
 import { mintServiceCallerPayloadObserverCreds } from "../src/service-caller-payload-bootstrap.js";
 import { SERVICE_CALLER_PAYLOAD_FLOOR } from "../src/service-caller-payload.js";
 import { createHash } from "node:crypto";
@@ -29,6 +29,7 @@ import { openAuthorityClient } from "../src/authority-client.js";
 import { checks } from "./_service-custody-fixture.js";
 
 const baseline = process.argv.includes("--baseline"), second = process.argv.includes("--second"), cli = process.argv.includes("--cli"), c = checks(), rid = () => randomBytes(16).toString("hex");
+const ancestryRefusals = process.argv.length === 2 || process.argv.includes("--ancestry-refusals");
 const siblings = process.argv.length === 2 || process.argv.includes("--managed-siblings");
 const enc = new TextEncoder();
 const fx = await startHostedAuthFixture("callerissue", 1, baseline ? {} : { maxPayload: SERVICE_CALLER_PAYLOAD_FLOOR }), a = fx.accounts[0]!;
@@ -81,7 +82,7 @@ try {
   };
   let host = service.serviceEndpointHost!;
   const endpoint = second ? "org.example.calculator" : "org.example.generic-caller", instanceId = rid(), command = second ? "square" : "ping";
-  const commands = siblings ? [command, "x", "y", "w"] : [command];
+  const commands = siblings || ancestryRefusals ? [command, "x", "y", "w"] : [command];
   const schemaRoot = second ? { type: "object", additionalProperties: false, properties: { n: { type: "number" } }, required: ["n"] }
     : { type: "object", additionalProperties: false };
   const schema = singleDocumentClosure(schemaRoot), compiled = compileContract({ root: schemaRoot });
@@ -291,7 +292,7 @@ try {
     c.check("same-alias successor lifecycle does not inherit predecessor policy", refused && runs === expectedRuns);
     }
   }
-  if (siblings) {
+  if (siblings || ancestryRefusals) {
     const selector = { endpoint, instanceId, approvalDigest: witness.approvalDigest };
     const managedChild = (actor: string, parent: ServicePrincipal): ServicePrincipal => {
       const actorToken = rid(), lifecycleUid = rid();
@@ -307,9 +308,9 @@ try {
     });
     const reaches = async (grantee: ServicePrincipal, command: string) => {
       try { return (await invoke(grantee.actor, grantee.lifecycleUid, command)).reply.ok; }
-      catch (error) { console.log(`${grantee.actor}:${command} invoke: ${error instanceof Error ? error.message : String(error)}`); return false; }
+      catch { return false; }
     };
-    for (const [label, initial, added] of [["xy", ["x"], "y"], ["yx", ["y"], "x"], ["later", ["x", "y"], "w"]] as const) {
+    if (siblings) for (const [label, initial, added] of [["xy", ["x"], "y"], ["yx", ["y"], "x"], ["later", ["x", "y"], "w"]] as const) {
       const actor = `${label}_cli`;
       const root = { owner, actor, lifecycleUid: grantActor(stateDir, { owner, actor, scope: [], allowSubscribe: [], allowPublish: [] }).lifecycleUid! };
       const parent = managedChild(`${label}_parent`, root);
@@ -322,8 +323,9 @@ try {
       const firstGrant = await grantCommands(first, [initial[0]]);
       assert.equal(firstGrant.state, "granted", JSON.stringify(firstGrant));
       c.check(`${label}: first child invokes ${initial[0]} before the new grant`, await reaches(first, initial[0]));
+      let sibling: ServicePrincipal | undefined;
       if (initial.length === 2) {
-        const sibling = managedChild(`${label}_${initial[1]}`, parent);
+        sibling = managedChild(`${label}_${initial[1]}`, parent);
         const siblingGrant = await grantCommands(sibling, [initial[1]]);
         assert.equal(siblingGrant.state, "granted", JSON.stringify(siblingGrant));
         c.check(`${label}: child invokes ${initial[1]} using pre-granted ancestor coverage`, await reaches(sibling, initial[1]));
@@ -334,23 +336,15 @@ try {
         assert.equal(answer.state, "granted", JSON.stringify(answer));
       }
       const result = await grantCommands(last, [added]);
-      let ancestry: string | undefined;
-      if (result.state === "denied") {
-        // The host returns a reason code only; read the same live policy rows for the check's diagnostic.
-        try {
-          await callerParentRefs({ space: a.space, ledgerDir: stateDir, grantee: last, capabilities: [capabilityFor(added)], service: selector,
-            readPolicy: async principal => {
-              const entry = await authKv.get(servicePolicyKey(principal.lifecycleUid));
-              return entry ? parseNativeServiceCallerPolicy(JSON.parse(new TextDecoder().decode(entry.value))) : undefined;
-            } });
-        } catch (error) { ancestry = error instanceof Error ? error.message : String(error); }
-      }
-      c.check(`${label}: owner grants ${last.actor} command ${added}`, result.state === "granted", { result, ancestry });
+      c.check(`${label}: owner grants ${last.actor} command ${added}`, result.state === "granted", result);
       c.check(`${label}: first child still invokes ${initial[0]}`, await reaches(first, initial[0]));
+      if (sibling && initial.length === 2) c.check(`${label}: second pre-granted child still invokes ${initial[1]}`, await reaches(sibling, initial[1]));
       const before = runs;
       const reached = await reaches(last, added);
       c.check(`${label}: new child invocation agrees with the grant result`, result.state === "granted" ? reached && runs === before + 1 : !reached && runs === before);
     }
+    if (ancestryRefusals) await checkCallerAncestryRefusals({ owner, stateDir, space: a.space, authKv, host, selector,
+      capabilityFor, check: c.check, reaches, managedTokens });
   }
 } finally {
   await serve?.stop().catch(() => {});
