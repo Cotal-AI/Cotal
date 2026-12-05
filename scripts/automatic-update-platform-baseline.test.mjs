@@ -73,8 +73,11 @@ test('earlier extension inventory checks the original manifest and recorded pack
 
 test('driver reobserves roots at update and manual npm boundaries and requires earlier-prefix safety for refusals', () => {
   const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
-  for (const label of ['extension root before update', 'extension root after update', 'bare manual npm extension root', 'offline manual npm extension root', 'reconciled manual npm extension root', 'scheduled manual npm extension root observation', 'scheduled manual npm final extension root']) {
+  for (const label of ['extension root before update', 'extension root after update', 'bare manual npm extension root', 'offline manual npm extension root', 'native manual npm extension root before install', 'native manual npm extension root at daemon readiness', 'scheduled manual npm extension root observation', 'scheduled manual npm final extension root']) {
     assert(driver.includes(`await observeExtensions('${label}')`), label);
+  }
+  for (const label of ['isolated manual npm stale extension root', 'reconciled manual npm extension root']) {
+    assert(driver.includes(`await observe('${label}')`), label);
   }
   assert(driver.includes("check('earlier extension prefix unchanged'"));
   assert(driver.includes('extensionSourceInventory(extensionsBefore.root, report.extensionsBefore)'));

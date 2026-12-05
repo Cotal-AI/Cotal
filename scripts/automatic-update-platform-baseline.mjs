@@ -17,7 +17,7 @@ import { archiveHostedDiagnostics, writeHostedSeatRecorder } from './hosted-cons
 import { captureDaemonDiagnostics, inspectInstalledUpdateRoute } from './daemon-cell-diagnostics.mjs';
 import { evaluateManualDaemonState } from './daemon-manual-acceptance.mjs';
 import { compareVersions } from './upgrade-matrix-plan.mjs';
-import { candidateSourceIdentity, hostedManagerRestored, hostedManagerRetryAfter, intermediateWholeMachine, manualNpmOfflineLaunchPassed } from './candidate-next-evidence.mjs';
+import { candidateSourceIdentity, hostedManagerRestored, hostedManagerRetryAfter, intermediateWholeMachine, manualNpmOfflineLaunchPassed, manualNpmStaleTmuxPassed, manualNpmCurrentPayloads, manualNpmWorkerReconciled } from './candidate-next-evidence.mjs';
 export { hostedManagerRetryAfter } from './candidate-next-evidence.mjs';
 import { matchSource16410Refusal } from './source-16410-refusal.mjs';
 import { matchKnownRefusal } from './upgrade-matrix-refusals.mjs';
@@ -353,16 +353,56 @@ async function manualNpmOfflineLaunch(cotal, observeExtensions, env, home, space
   try {
     const command = await cotal('bare manual npm launch gate when registry unreachable', ['space', 'forget', space]);
     const runtimes = await cotal('bare manual npm runtimes while registry unreachable', ['runtimes', '--json']);
-    const { root, extensions } = await observeExtensions('offline manual npm extension root');
-    const installedExtensions = extensions.map(({ pkg }) => {
-      const path = join(root, 'node_modules', pkg, 'package.json');
-      return { pkg, version: existsSync(path) ? json(path).version : undefined };
-    });
-    return { command, runtimes, extensions, installedExtensions };
+    return { command, runtimes, ...manualNpmPayloads(await observeExtensions('offline manual npm extension root')) };
   } finally {
     restore();
     env.npm_config_registry = previous;
   }
+}
+
+function manualNpmPayloads({ root, extensions }) {
+  return { extensions, installedExtensions: extensions.map(({ pkg }) => {
+    const path = join(root, 'node_modules', pkg, 'package.json');
+    return { pkg, version: existsSync(path) ? json(path).version : undefined };
+  }) };
+}
+
+export async function manualNpmWithoutDaemon({ root, env, call, npm, npmPrefix, previous, target }) {
+  const home = join(root, 'npm-proof'), prefix = join(home, 'prefix'), project = join(home, 'project');
+  const daemonHome = join(home, 'daemon'), config = join(home, 'config');
+  const probeEnv = { ...env, HOME: home, USERPROFILE: home, COTAL_HOME: join(home, '.cotal'),
+    XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: join(home, 'run'), XDG_CACHE_HOME: join(home, 'cache'),
+    XDG_DATA_HOME: join(home, 'data'), XDG_STATE_HOME: join(home, 'state'),
+    npm_config_prefix: prefix, npm_config_cache: join(home, 'npm-cache'), npm_config_userconfig: join(home, '.npmrc'),
+    PATH: [join(prefix, 'bin'), env.PATH].join(delimiter) };
+  delete probeEnv.DBUS_SESSION_BUS_ADDRESS;
+  for (const dir of [home, prefix, project, daemonHome, probeEnv.XDG_RUNTIME_DIR]) mkdirSync(dir, { mode: 0o700 });
+  const scope = { env: probeEnv, cwd: project };
+  const cli = join(prefix, 'lib/node_modules/cotal-ai/dist/cotal.js');
+  const cotal = (label, argv) => call(label, process.execPath, [cli, ...argv], undefined, scope);
+  const install = (label, version) => call(label, npm, [...npmPrefix, 'install', '-g', '--prefix', prefix, `cotal-ai@${version}`, '--no-audit', '--no-fund'], undefined, scope);
+  const observe = label => observedExtensions({ config: join(config, 'cotal'), run: argv => cotal(label, argv) });
+  configureCandidateRegistry(home, env.npm_config_registry);
+  assert.equal((await install('isolated manual npm install source', previous)).exit, 0);
+  assert.equal((await cotal('isolated manual npm install old tmux', ['ext', 'add', `@cotal-ai/tmux@${previous}`])).exit, 0);
+  for (const space of ['manual-npm-gate-offline', 'manual-npm-gate-online']) {
+    assert.equal((await cotal(`prepare ${space}`, ['space', 'create', space, '--root', join(home, space)])).exit, 0);
+  }
+  assert.equal((await install('isolated manual npm install target', target)).exit, 0);
+  const statusArgs = ['daemon', 'status', '--daemon-home', daemonHome, '--json'];
+  const daemonBefore = await cotal('isolated manual npm daemon absent before probes', statusArgs);
+  const version = await cotal('isolated manual npm CLI version', ['--version']);
+  const stale = { version, ...manualNpmPayloads(await observe('isolated manual npm stale extension root')),
+    runtimes: await cotal('isolated manual npm stale runtimes', ['runtimes', '--json']) };
+  const offline = await manualNpmOfflineLaunch(cotal, observe, probeEnv, home, 'manual-npm-gate-offline');
+  const online = {
+    command: await cotal('bare manual npm launch gate reconciles official extensions', ['space', 'forget', 'manual-npm-gate-online']),
+    version: await cotal('bare manual npm version after launch gate', ['--version']),
+    runtimes: await cotal('bare manual npm runtimes after launch gate', ['runtimes', '--json']),
+    ...manualNpmPayloads(await observe('reconciled manual npm extension root')),
+  };
+  const daemonAfter = await cotal('isolated manual npm daemon absent after probes', statusArgs);
+  return { home, daemonBefore, stale, offline, online, daemonAfter };
 }
 
 export async function policyRegistry(version) {
@@ -1059,47 +1099,55 @@ export async function matrixCell(options) {
           if (followOnAction === 'self') {
             update = await cotal('candidate follow-on self update under test', ['update', '--self']);
           } else if (followOnAction === 'npm') {
-            for (const space of ['manual-npm-gate-offline', 'manual-npm-gate-online']) {
-              ok(await cotal(`prepare ${space}`, ['space', 'create', space, '--root', join(root, space)]), 'prepare launch gate probe');
+            const previous = report.candidateNext.targetVersion;
+            const isolated = await manualNpmWithoutDaemon({ root, env, call, npm, npmPrefix, previous, target: report.target });
+            const serviceBefore = manualNpmPayloads(await observeExtensions('native manual npm extension root before install'));
+            if (process.platform === 'darwin') {
+              ok(await cotal('prepare native manual npm launch', ['space', 'create', 'manual-npm-native-online', '--root', join(root, 'manual-npm-native-online')]), 'prepare native launch');
             }
-            npmInstall = ok(await npmCall('manual npm install follow-on target', ['install', '-g', '--prefix', prefix, `cotal-ai@${report.target}`, '--no-audit', '--no-fund']), 'manual npm follow-on install');
-            const bareVersion = await cotal('bare manual npm CLI version observation', ['--version']);
-            const bareRoute = inspectInstalledUpdateRoute(pkg, process.platform);
-            const bareObservation = await observeExtensions('bare manual npm extension root');
-            const bareExtensions = bareObservation.extensions;
-            const bareInstalledExtensions = bareExtensions.map(entry => {
-              const path = join(bareObservation.root, 'node_modules', entry.pkg);
-              const metadata = existsSync(join(path, 'package.json')) ? json(join(path, 'package.json')) : undefined;
-              return { pkg: entry.pkg, version: metadata?.version };
-            });
-            const bareRecovery = existsSync(join(cotalHome, 'update-recovery.json')) ? json(join(cotalHome, 'update-recovery.json')) : null;
-            let bareDaemonStatus = await daemon('bare manual npm daemon status', ['daemon', 'status', '--json']);
-            for (let i = 0; i < 60; i++) {
-              if (bareDaemonStatus.exit === 0 && nativeGenerationReady(JSON.parse(bareDaemonStatus.stdout).result, report.target)) break;
-              await delay(1000);
-              bareDaemonStatus = await daemon('wait for bare manual npm daemon generation', ['daemon', 'status', '--json']);
+            let bareVersion, bareRoute, barePayloads, bareRecovery, bareDaemonStatus, blocked, request;
+            // Hold the service's tmux fetch long enough to ask which worker is public. The
+            // CLI probes above use a separate installation and do not depend on this hold.
+            const hold = process.platform === 'linux' ? overlay.holdMetadata('@cotal-ai/tmux') : undefined;
+            try {
+              npmInstall = ok(await npmCall('manual npm install follow-on target', ['install', '-g', '--prefix', prefix, `cotal-ai@${report.target}`, '--no-audit', '--no-fund']), 'manual npm follow-on install');
+              bareVersion = await cotal('bare manual npm CLI version observation', ['--version']);
+              bareRoute = inspectInstalledUpdateRoute(pkg, process.platform);
+              barePayloads = manualNpmPayloads(await observeExtensions('bare manual npm extension root'));
+              bareRecovery = existsSync(join(cotalHome, 'update-recovery.json')) ? json(join(cotalHome, 'update-recovery.json')) : null;
+              for (let i = 0; i <= 60; i++) {
+                const heldRequest = !blocked && hold?.request();
+                const label = heldRequest ? 'native manual npm status during held tmux request'
+                  : i === 0 ? 'bare manual npm daemon status' : 'wait for bare manual npm daemon generation';
+                bareDaemonStatus = await daemon(label, ['daemon', 'status', '--json']);
+                if (heldRequest) {
+                  request = heldRequest;
+                  blocked = bareDaemonStatus;
+                  hold.release();
+                }
+                if (bareDaemonStatus.exit === 0 && nativeGenerationReady(JSON.parse(bareDaemonStatus.stdout).result, report.target)) break;
+                if (i < 60) await delay(1000);
+              }
+            } finally {
+              hold?.release();
             }
+            const { extensions: bareExtensions, installedExtensions: bareInstalledExtensions } = barePayloads;
             const bareDaemon = bareDaemonStatus.exit === 0 ? JSON.parse(bareDaemonStatus.stdout).result : undefined;
-            const bareRuntimes = await cotal('bare manual npm runtimes observation', ['runtimes', '--json']);
-            const bareTmuxRow = [0, 4].includes(bareRuntimes.exit) ? JSON.parse(bareRuntimes.stdout).result?.items?.find(row => row.name === 'tmux') : undefined;
+            const service = { before: serviceBefore, blocked, request,
+              version: await cotal('native manual npm version at daemon readiness', ['--version']),
+              runtimes: await cotal('native manual npm runtimes at daemon readiness', ['runtimes', '--json']),
+              ...manualNpmPayloads(await observeExtensions('native manual npm extension root at daemon readiness')) };
+            const workerReconciled = process.platform === 'linux' && manualNpmWorkerReconciled({ service, before: status, ready: bareDaemonStatus,
+              blockedCall: report.calls.find(row => row.label === 'native manual npm status during held tmux request'), previous, target: report.target });
+            if (process.platform === 'linux') check('native worker reconciles online before publishing the npm generation', workerReconciled, service);
+            // launchd replaces the daemon process; on that path the CLI launch gate owns connector reconciliation.
+            if (process.platform === 'darwin') ok(await cotal('native manual npm launch gate after daemon restart', ['space', 'forget', 'manual-npm-native-online']), 'reconcile native macOS home');
             const remedyPresent = /Reconciliation pending: Run `cotal update` to reconcile this home's extensions\./.test(bareVersion.stdout);
             const bareExtensionsAccounted = bareExtensions.length >= 8 && bareExtensions.every(entry => {
               const installed = bareInstalledExtensions.find(row => row.pkg === entry.pkg);
               if (!installed || installed.version !== entry.version) return false;
               if (entry.version === report.target) return true;
               return entry.version === report.candidateNext.targetVersion && remedyPresent;
-            });
-            const launchGateOffline = await manualNpmOfflineLaunch(cotal, observeExtensions, env, home, 'manual-npm-gate-offline');
-            const launchGateReconcile = await cotal('bare manual npm launch gate reconciles official extensions', ['space', 'forget', 'manual-npm-gate-online']);
-            const launchGateVersion = await cotal('bare manual npm version after launch gate', ['--version']);
-            const launchGateRuntimes = await cotal('bare manual npm runtimes after launch gate', ['runtimes', '--json']);
-            const launchGateTmuxRow = launchGateRuntimes.exit === 0 ? JSON.parse(launchGateRuntimes.stdout).result?.items?.find(row => row.name === 'tmux') : undefined;
-            const launchGateObservation = await observeExtensions('reconciled manual npm extension root');
-            const launchGateExtensions = launchGateObservation.extensions;
-            const launchGateInstalledExtensions = launchGateExtensions.map(entry => {
-              const path = join(launchGateObservation.root, 'node_modules', entry.pkg);
-              const metadata = existsSync(join(path, 'package.json')) ? json(join(path, 'package.json')) : undefined;
-              return { pkg: entry.pkg, version: metadata?.version };
             });
             const priorSkipSeed = env.COTAL_SKIP_CONNECTOR_SEED;
             env.COTAL_SKIP_CONNECTOR_SEED = '1';
@@ -1153,27 +1201,26 @@ export async function matrixCell(options) {
               daemonAtTarget: bareDaemonStatus.exit === 0 && nativeGenerationReady(bareDaemon, report.target),
               noRecoveryRecord: bareRecovery === null,
               extensionsAtTargetOrNamedWithRemedy: bareExtensionsAccounted,
-              staleTmuxRefusedWithRemedyBeforeReconcile: [0, 4].includes(bareRuntimes.exit) && typeof bareTmuxRow?.error === 'string' && bareTmuxRow.error.includes(`@cotal-ai/tmux is ${report.candidateNext.targetVersion} and this cotal is ${report.target} - run \`cotal update --self\` to reconcile this installation`),
-              launchGateContinuesWhenUnreachableWithRemedy: manualNpmOfflineLaunchPassed(launchGateOffline, report.candidateNext.targetVersion, report.target),
-              launchGateReconcilesOfficialExtensionsAndLoadsTmux: launchGateReconcile.exit === 0 && launchGateVersion.exit === 0 && cliReportsVersion(launchGateVersion.stdout, report.target) && !/Reconciliation pending/.test(launchGateVersion.stdout) && launchGateTmuxRow?.state === 'installed' && launchGateTmuxRow?.package === '@cotal-ai/tmux' && launchGateTmuxRow?.error === null && launchGateExtensions.length >= 8 && launchGateExtensions.every(entry => entry.version === report.target && launchGateInstalledExtensions.find(row => row.pkg === entry.pkg)?.version === report.target),
+              staleTmuxRefusedWithRemedyBeforeReconcile: manualNpmStaleTmuxPassed(isolated, previous, report.target),
+              launchGateContinuesWhenUnreachableWithRemedy: manualNpmOfflineLaunchPassed(isolated.offline, previous, report.target),
+              launchGateReconcilesOfficialExtensionsAndLoadsTmux: isolated.online.command.exit === 0 && manualNpmCurrentPayloads(isolated.online, report.target),
               scheduledCheckReconcilesPendingExtensionsAndLoadsTmux: /Reconciliation pending: Run `cotal update` to reconcile this home's extensions\./.test(pendingBeforeScheduled.stdout) && scheduledAttempt?.version === report.target && scheduledAttempt?.result === `updated to ${report.target}` && scheduledVersion.exit === 0 && cliReportsVersion(scheduledVersion.stdout, report.target) && !/Reconciliation pending/.test(scheduledVersion.stdout) && scheduledTmuxRow?.state === 'installed' && scheduledTmuxRow?.package === '@cotal-ai/tmux' && scheduledTmuxRow?.error === null && scheduledExtensions.length >= 8 && scheduledExtensions.every(entry => entry.version === report.target && scheduledInstalledExtensions.find(row => row.pkg === entry.pkg)?.version === report.target),
             };
             const bareBytes = Buffer.from(JSON.stringify({
               version: bareVersion,
               daemonStatus: bareDaemonStatus,
-              runtimes: bareRuntimes,
               route: bareRoute,
               recovery: bareRecovery,
               extensions: bareExtensions,
               installedExtensions: bareInstalledExtensions,
-              launchGateOffline,
-              launchGateReconcile: { command: launchGateReconcile, version: launchGateVersion, runtimes: launchGateRuntimes, extensions: launchGateExtensions, installedExtensions: launchGateInstalledExtensions },
+              isolated,
+              service,
               scheduledReconcile: { pendingBefore: pendingBeforeScheduled, attempt: scheduledAttempt, version: scheduledVersion, runtimes: scheduledRuntimes, daemonStatus: scheduledDaemonStatus, extensions: scheduledExtensions, installedExtensions: scheduledInstalledExtensions },
               checks: bareChecks,
             }));
             const bareCommands = { artifact: `${id}-bare-manual-npm.txt`, bytes: bareBytes.length, sha256: digest(bareBytes) };
             writeFileSync(join(output, bareCommands.artifact), bareBytes, { flag: 'wx', mode: 0o600 });
-            bareNpmObservation = { passed: Object.values(bareChecks).every(Boolean), selectedCliVersion: bareRoute.selectedCliVersion, packageManagerRecordVersion: bareRoute.packageManagerRecordVersion, updateRoute: bareRoute.updateRoute, daemonVersion: bareDaemon?.version, recovery: bareRecovery, extensions: bareExtensions, installedExtensions: bareInstalledExtensions, remedyPresent, versionCommand: bareVersion, daemonStatusCommand: bareDaemonStatus, runtimesCommand: bareRuntimes, launchGateOffline, launchGateReconcile: { command: launchGateReconcile, version: launchGateVersion, runtimes: launchGateRuntimes, extensions: launchGateExtensions, installedExtensions: launchGateInstalledExtensions }, scheduledReconcile: { pendingBefore: pendingBeforeScheduled, attempt: scheduledAttempt, version: scheduledVersion, runtimes: scheduledRuntimes, daemonStatus: scheduledDaemonStatus, extensions: scheduledExtensions, installedExtensions: scheduledInstalledExtensions }, checks: bareChecks, commands: bareCommands };
+            bareNpmObservation = { passed: Object.values(bareChecks).every(Boolean) && (process.platform !== 'linux' || workerReconciled), checks: bareChecks, commands: bareCommands };
             check('bare manual npm install reaches target in-place and names any pending extension reconciliation', bareNpmObservation.passed, bareNpmObservation);
             update = await cotal('reconcile manual npm follow-on target', ['update', '--self']);
           } else {

@@ -37,6 +37,7 @@ export async function candidatePairRegistry(sourceDirectory, targetDirectory, up
   if (followOn) assert.equal(followOn.version, `${major}.${minor}.${patch + 2000}`, 'follow-on must be deterministic source patch+2000');
   let a, b, c, server, latest = source.version, closing;
   const requests = [], cache = new Map();
+  let heldMetadata;
   try {
     a = await candidateRegistry(sourceDirectory, 'A', upstream);
     b = await candidateRegistry(targetDirectory, 'B', upstream);
@@ -46,7 +47,12 @@ export async function candidatePairRegistry(sourceDirectory, targetDirectory, up
       try {
         if (request.method !== 'GET') { response.writeHead(405).end('read-only candidate pair registry'); return; }
         const path = decodeURIComponent(new URL(request.url, 'http://localhost').pathname).slice(1);
-        requests.push({ at: new Date().toISOString(), path });
+        const receipt = { at: new Date().toISOString(), path };
+        requests.push(receipt);
+        if (heldMetadata?.name === path) {
+          heldMetadata.request ??= receipt;
+          await heldMetadata.response;
+        }
         const name = path.startsWith('@') ? path.split('/').slice(0, 2).join('/') : path.split('/')[0];
         const selector = path.slice(name.length + 1);
         if (!expected.includes(name) || path.includes('/-/')) {
@@ -98,10 +104,18 @@ export async function candidatePairRegistry(sourceDirectory, targetDirectory, up
           followOnPackages: structuredClone(followOn.manifest.packages),
         } : {}) },
       requests,
+      holdMetadata(name) {
+        assert(!heldMetadata && expected.includes(name));
+        const { promise: response, resolve } = Promise.withResolvers();
+        const hold = { name, response, release() { if (heldMetadata === hold) heldMetadata = undefined; resolve(); } };
+        heldMetadata = hold;
+        return { request: () => hold.request, release: hold.release };
+      },
       activateTarget() { assert(!closing, 'registry is closing'); latest = target.version; },
       activateFollowOn() { assert(!closing, 'registry is closing'); assert(followOn, 'follow-on closure not configured'); latest = followOn.version; },
       close() {
         closing ??= (async () => {
+          heldMetadata?.release();
           await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
           await Promise.all(registries.map(registry => registry.close()));
           return requests;

@@ -11,6 +11,7 @@ import {captureDaemonDiagnostics} from './daemon-cell-diagnostics.mjs';
 import {evaluateManualDaemonState} from './daemon-manual-acceptance.mjs';
 import {matchSource16410Refusal, source16410Refusals} from './source-16410-refusal.mjs';
 import {candidateSourceIdentity, hostedManagerRestored, intermediateWholeMachine, manualNpmOfflineLaunchPassed, verifyCandidateNextEvidence} from './candidate-next-evidence.mjs';
+import {manualNpmProbeFixture} from './candidate-manual-npm-test-fixture.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const write = (path, value) => writeFileSync(path, JSON.stringify(value), {mode: 0o600});
@@ -266,7 +267,7 @@ async function capture(t, {recovery, stage = 'between-hops'} = {}) {
     execFile(process.execPath, ['-e', `process.stdout.write(${JSON.stringify(stdout)})`], {cwd: home, env: {PATH: '/usr/bin:/bin', HOME: home, COTAL_HOME: dirs.cotalHome, XDG_CONFIG_HOME: dirs.config, TMPDIR: dirs.tmp}, timeout: bounds.timeoutMs, maxBuffer: bounds.maxBuffer, encoding: 'utf8'}, (error, stdout, stderr) => resolve({exit: error ? error.code : 0, stdout, stderr}));
   });
   const diagnostics = await captureDaemonDiagnostics({...dirs, home, platform: 'linux', id: 'candidate', stage, startedAt: new Date().toISOString(), plan: {globalRoot: dirs.globalRoot, unit: 'cotal-daemon.service'}, run: (_file, _args, bounds) => run(`LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\nMainPID=${process.pid}\n`, bounds), daemonStatus: bounds => run(JSON.stringify({result: {state: 'ready', pid: process.pid, version: '1.2.3'}}), bounds)});
-  return {diagnostics, output: dirs.output, target: '1.2.3', platform: 'linux', status: {exit: 0, stdout: JSON.stringify({result: {state: 'ready', version: '1.2.3', update: {lastResult: 'completed', restartEvidence: {prepared: false}}}})}, updateCheck: {exit: 0, timeout: false, signal: null}};
+  return {diagnostics, output: dirs.output, target: '1.2.3', platform: 'linux', status: {exit: 0, timeout: false, signal: null, stdout: JSON.stringify({result: {state: 'ready', version: '1.2.3', pid: process.pid, startedAt: diagnostics.capturedAt, update: {lastResult: 'completed', restartEvidence: {prepared: false}}}})}, updateCheck: {exit: 0, timeout: false, signal: null}};
 }
 test('intermediate capture requires ready A, no pause, clear fence and successful public update check', async t => {
   const f = await capture(t);
@@ -493,56 +494,23 @@ test('candidate evidence binds captured artifacts, public command receipts and d
     if (followOnAction === 'self') {
       follow.calls.push({label: 'candidate follow-on self update under test', argv: source.argv, ...okCall, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt});
     } else if (followOnAction === 'npm') {
-      const bareVersion = {exit: 0, signal: null, timeout: false, stdout: 'cotal-ai 1.2.3\n  Reconciliation pending: Run `cotal update` to reconcile this home\'s extensions.\n', stderr: ''};
-      const reconciledVersion = {exit: 0, signal: null, timeout: false, stdout: 'cotal-ai 1.2.3\n', stderr: ''};
-      const bareRuntimes = {exit: 0, signal: null, timeout: false, stdout: JSON.stringify({result: {items: [{name: 'tmux', state: 'installed', package: '@cotal-ai/tmux', reachable: null, error: `@cotal-ai/tmux is ${follow.candidateNext.targetVersion} and this cotal is 1.2.3 - run \`cotal update --self\` to reconcile this installation`}]}}), stderr: ''};
-      const reconciledRuntimes = {exit: 0, signal: null, timeout: false, stdout: JSON.stringify({result: {items: [{name: 'tmux', state: 'installed', package: '@cotal-ai/tmux', reachable: true, error: null}]}}), stderr: ''};
-      const bareDaemonStatus = {exit: 0, signal: null, timeout: false, stdout: JSON.stringify({result: {state: 'ready', version: '1.2.3', pid: process.pid}}), stderr: ''};
+      const bareDaemonStatus = {exit: 0, signal: null, timeout: false, stdout: JSON.stringify({result: {state: 'ready', version: '1.2.3', pid: process.pid, startedAt: f.diagnostics.capturedAt}}), stderr: ''};
       const bareRoute = {name: 'cotal-ai', version: '1.2.3', selectedCliVersion: '1.2.3', packageManagerRecordVersion: '1.2.3', updateRoute: 'in-place'};
-      const builtinPkgs = ['connector-claude-code', 'connector-opencode', 'connector-codex', 'connector-hermes', 'connector-jcode', 'pi', 'web'];
-      const cExtensions = [{pkg: '@cotal-ai/tmux', version: '1.2.3'}, ...builtinPkgs.map(name => ({pkg: `@cotal-ai/${name}`, version: '1.2.3'}))];
-      const bExtensions = cExtensions.map(row => ({...row, version: follow.candidateNext.targetVersion}));
-      const offlineLaunch = {...okCall, stderr: `! Could not reconcile @cotal-ai/tmux@${follow.candidateNext.targetVersion} to 1.2.3 after npm's registry attempts. Run \`cotal update\` when the registry is reachable.\n`};
-      const offlineRuntimes = {...bareRuntimes, exit: 4};
-      const offlineExtensions = [bExtensions[0], ...cExtensions.slice(1)];
+      const probes = manualNpmProbeFixture({previous: follow.candidateNext.targetVersion, target: '1.2.3', cli: source.cli, ready: bareDaemonStatus,
+        before: f.status, calls: follow.calls, at: f.diagnostics.capturedAt, ok: okCall});
+      follow.registryRequests = [probes.service.request];
       const bareBytes = Buffer.from(JSON.stringify({
-        version: bareVersion,
+        ...probes,
         daemonStatus: bareDaemonStatus,
-        runtimes: bareRuntimes,
         route: bareRoute,
         recovery: null,
-        extensions: bExtensions,
-        installedExtensions: bExtensions,
-        launchGateOffline: {
-          command: offlineLaunch, runtimes: offlineRuntimes,
-          extensions: offlineExtensions, installedExtensions: offlineExtensions,
-        },
-        launchGateReconcile: {
-          command: okCall,
-          version: reconciledVersion,
-          runtimes: reconciledRuntimes,
-          extensions: cExtensions,
-          installedExtensions: cExtensions,
-        },
-        scheduledReconcile: {
-          pendingBefore: bareVersion,
-          attempt: {version: '1.2.3', failures: 0, result: 'updated to 1.2.3', next: Date.now() + 86400000},
-          version: reconciledVersion,
-          runtimes: reconciledRuntimes,
-          daemonStatus: bareDaemonStatus,
-          extensions: cExtensions,
-          installedExtensions: cExtensions,
-        },
       }));
       writeFileSync(join(f.output, 'bare-manual-npm.txt'), bareBytes, {mode: 0o600});
       follow.nextHop.followOn.bareNpmObservation = {passed: true, commands: {artifact: 'bare-manual-npm.txt', bytes: bareBytes.length, sha256: hash(bareBytes)}};
       follow.calls.push(
         {label: 'manual npm install follow-on target', argv: ['install', '-g', '--prefix', '/prefix', 'cotal-ai@1.2.3'], ...okCall, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
-        {label: 'bare manual npm CLI version observation', argv: [source.cli, '--version'], ...bareVersion, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
+        {label: 'bare manual npm CLI version observation', argv: [source.cli, '--version'], ...probes.version, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
         {label: 'bare manual npm daemon status', argv: [source.cli, 'daemon', 'status', '--json'], ...bareDaemonStatus, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
-        {label: 'bare manual npm launch gate when registry unreachable', argv: [source.cli, 'space', 'forget', 'manual-npm-gate-offline'], ...offlineLaunch, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
-        {label: 'bare manual npm runtimes while registry unreachable', argv: [source.cli, 'runtimes', '--json'], ...offlineRuntimes, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
-        {label: 'bare manual npm launch gate reconciles official extensions', argv: [source.cli, 'space', 'forget', 'manual-npm-gate-online'], ...okCall, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
         {label: 'reconcile manual npm follow-on target', argv: source.argv, ...okCall, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
       );
     } else {
@@ -556,10 +524,29 @@ test('candidate evidence binds captured artifacts, public command receipts and d
     missingCall.calls.pop();
     assert.throws(() => verifyCandidateNextEvidence({...followArgs, report: missingCall}));
     if (followOnAction === 'npm') {
+      for (const label of [
+        'isolated manual npm daemon absent before probes', 'isolated manual npm stale runtimes',
+        'bare manual npm launch gate when registry unreachable', 'bare manual npm runtimes while registry unreachable',
+        'bare manual npm runtimes after launch gate', 'native manual npm status during held tmux request',
+        'native manual npm runtimes at daemon readiness', 'manual npm runtimes after scheduled reconciliation',
+      ]) {
+        const unbound = structuredClone(follow);
+        unbound.calls = unbound.calls.filter(call => call.label !== label);
+        assert.equal(verifyCandidateNextEvidence({...followArgs, report: unbound}).bareManualNpm, false, label);
+      }
+      for (const edit of [
+        report => { report.registryRequests = []; },
+        report => { report.calls.find(call => call.label === 'isolated manual npm stale runtimes').home = '/native'; },
+        report => { report.calls.find(call => call.label === 'native manual npm runtimes at daemon readiness').startedAt = '2000-01-01T00:00:00.000Z'; },
+      ]) {
+        const unbound = structuredClone(follow);
+        edit(unbound);
+        assert.equal(verifyCandidateNextEvidence({...followArgs, report: unbound}).bareManualNpm, false);
+      }
       const silentStale = structuredClone(follow);
       const staleVersion = {exit: 0, signal: null, timeout: false, stdout: 'cotal-ai 1.2.3\n', stderr: ''};
       const staleExtensions = Array.from({length: 8}, (_, i) => ({pkg: `@cotal-ai/ext-${i}`, version: '1.2.2'}));
-      const staleDaemonStatus = {exit: 0, signal: null, timeout: false, stdout: JSON.stringify({result: {state: 'ready', version: '1.2.3', pid: process.pid}}), stderr: ''};
+      const staleDaemonStatus = silentStale.calls.find(row => row.label === 'bare manual npm daemon status');
       const staleRoute = {name: 'cotal-ai', version: '1.2.3', selectedCliVersion: '1.2.3', packageManagerRecordVersion: '1.2.3', updateRoute: 'in-place'};
       const staleBytes = Buffer.from(JSON.stringify({version: staleVersion, daemonStatus: staleDaemonStatus, route: staleRoute, recovery: null, extensions: staleExtensions, installedExtensions: staleExtensions}));
       writeFileSync(join(f.output, 'stale-manual-npm.txt'), staleBytes, {mode: 0o600});

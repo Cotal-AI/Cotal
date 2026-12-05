@@ -242,7 +242,10 @@ test("both phases retain 53 required cells with permanently pinned chains, stopp
       assert.equal(cell.finalTargetVersion, "0.164.2012");
       assert.equal(cell.sourceKind, phase === "published" ? "npm-exact-A" : "packed-candidate-A");
       assert.equal(cell.targetSource, "packed-follow-on-C");
-      for (const assertion of ["intermediate-whole-machine", "follow-on-target", "follow-on-success", "independent-final-state", ...(cell.followOnAction === "npm" ? ["bare-manual-npm-observation"] : []), ...(cell.channel === "installer" ? ["installer-source-receipt"] : [])]) {
+      const manualNpm = cell.followOnAction === "npm";
+      assert.equal(cell.requiredAssertions.includes("bare-manual-npm-observation"), manualNpm);
+      if (manualNpm) assert.ok(["linux", "darwin"].includes(cell.platform));
+      for (const assertion of ["intermediate-whole-machine", "follow-on-target", "follow-on-success", "independent-final-state", ...(manualNpm ? ["bare-manual-npm-observation"] : []), ...(cell.channel === "installer" ? ["installer-source-receipt"] : [])]) {
         assert.ok(cell.requiredAssertions.includes(assertion));
         const results = goodResults(plan.cells);
         delete results.find(r => r.id === cell.id).assertions[assertion];
