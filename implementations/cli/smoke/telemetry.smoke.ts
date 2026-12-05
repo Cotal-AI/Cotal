@@ -998,6 +998,15 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     event?.outcome === "error" && event.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" &&
     event.errorMessage === "the mesh registry could not be read" && event.errorStack === null && !JSON.stringify(registry.sent).includes(space),
     { exit: registry.status, code: event?.errorCode, message: event?.errorMessage, registryWarning: registry.stdout.includes("MESH_REGISTRY_UNREADABLE") });
+  for (const level of ["regular", "minimal"] as const) {
+    const r = await s.run(["status", "--components", "--space", space], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(body => body.event === "command"), [component] = events;
+    check(`component status reports an unreadable registry at ${level} without sending the record`,
+      r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes(file) && events.length === 1 &&
+      component?.outcome === "refused" && component.exitCode === 3 && !JSON.stringify(r.sent).includes(space) &&
+      (level === "minimal" ? sameKeys(component, MINIMAL) : component.errorCode === "SCHEMA_INVALID" &&
+        component.errorMessage === "the mesh registry could not be read" && component.errorStack === null));
+  }
   const journalFixture = sandbox("project private-status-journal");
   const paths = maintenancePaths(journalFixture.project);
   mkdirSync(paths.versionDir, { recursive: true, mode: 0o700 });
