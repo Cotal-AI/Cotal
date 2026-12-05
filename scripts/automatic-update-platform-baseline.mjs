@@ -23,7 +23,7 @@ export { hostedManagerRetryAfter } from './candidate-next-evidence.mjs';
 import { matchSource16410Refusal } from './source-16410-refusal.mjs';
 import { matchKnownRefusal } from './upgrade-matrix-refusals.mjs';
 import { prepareProjectTrustMigration } from './project-trust-upgrade.mjs';
-import { foreignRootApplicability, prefixLeftovers, skipReason, startMappingSampler, windowsRollbackResult } from './windows-rollback-cell.mjs';
+import { foreignRootApplicability, prefixLeftovers, recoveryRecord, skipReason, startMappingSampler, windowsRollbackResult } from './windows-rollback-cell.mjs';
 
 export function candidateNextOptions(options, disposable = hosted) {
   if (options['candidate-next'] === undefined) {
@@ -1066,7 +1066,7 @@ export async function matrixCell(options) {
     if (options['first-install'] === 'true') update = sourceInstall;
     else if (aged) update = await compositionCleanup.automaticUpdate();
     else if (method === 'self') {
-      if (windowsRollback) rollbackSampler = startMappingSampler(prefix);
+      if (windowsRollback) rollbackSampler = startMappingSampler(prefix, undefined, () => recoveryRecord(cotalHome)?.phase);
       update = await cotal('upgrade under test', ['update', '--self', ...(options['stop-agents'] === 'true' ? ['--stop-agents'] : [])]);
       if (windowsRollback) report.windowsRollback.mapping = await rollbackSampler.stop();
       if (nextHopMode === 'source-0.164.10') {

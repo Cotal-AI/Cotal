@@ -8,7 +8,7 @@ import { foreignRootApplicability, nativeFilesIn, packageVersionIn, prefixLeftov
 const owner = { drive: 'D:\\', owner: 'S-1-5-20', applicable: true };
 const good = () => ({
   update: { exit: 1, stdout: '', stderr: 'connector retention path is not private: D:\\ is owned by another account\nUpdate failed; cotal-ai@0.182.1 was restored and reconciled.' },
-  source: '0.182.1', owner, selected: '0.182.1', status: { exit: 0 }, recovery: null,
+  source: '0.182.1', owner, selected: '0.182.1', status: { exit: 0 }, recovery: null, leftovers: [],
   extensionsBefore: [{ pkg: '@cotal-ai/web', version: '0.182.1' }], extensionsAfter: [{ pkg: '@cotal-ai/web', version: '0.182.1' }],
 });
 const failed = rows => rows.filter(row => !row.passed).map(row => row.name);
@@ -38,6 +38,7 @@ test('the cell passes only for the refusal, the restore and a working source ins
     [{ status: { exit: 1 } }, 'cotal status exits zero after rollback'],
     [{ recovery: { v: 1, phase: 'paused' } }, 'no paused recovery record after rollback'],
     [{ recovery: 'unreadable' }, 'no paused recovery record after rollback'],
+    [{ leftovers: [{ folder: 'node_modules/.cotal-ai-AbCd1234', package: 'unreadable', natives: [] }] }, 'no temporary package folder left in the prefix'],
   ];
   for (const [change, name] of cases) assert.ok(failed(rollbackAssertions({ ...good(), ...change })).includes(name), name);
 });
@@ -119,5 +120,25 @@ test('prefix leftovers list each temporary folder below the prefix with its pack
     assert.deepEqual(row.package, { name: 'cotal-ai', version: '0.182.1' });
     assert.deepEqual(row.natives.map(file => file.replaceAll('\\', '/')), ['node_modules/.cotal-ai-AbCd1234/node_modules/@cotal-ai/workspace/build/Release/win32-x64/creation.node']);
     assert.ok(!row.folder.startsWith(prefix), 'paths are relative to the prefix, so no runner path is recorded');
+  } finally { rmSync(prefix, { recursive: true, force: true }); }
+});
+
+test('the sampler splits what it saw into the restore window taken from the recovery record', async () => {
+  const prefix = mkdtempSync(join(tmpdir(), 'rollback-window-'));
+  try {
+    const row = module => ({ pid: 5, ppid: 1, name: 'node.exe', image: 'C:\\node.exe', module, ancestry: ['5:node.exe'] });
+    const phases = [undefined, 'replacing', 'replacing', 'restoring', 'restoring', undefined, undefined];
+    let tick = -1;
+    // phase() is read once at the start of each tick, then read() maps a file named for that same tick.
+    const sampler = startMappingSampler(prefix, async () => { await new Promise(done => setTimeout(done, 5)); return [row(`D:\\p\\tick-${tick}.node`)]; },
+      () => phases[Math.min(++tick, phases.length - 1)]);
+    await new Promise(done => setTimeout(done, 120));
+    const { restoreWindow, mappings } = await sampler.stop();
+    assert.ok(restoreWindow.from && restoreWindow.to && restoreWindow.from <= restoreWindow.to, JSON.stringify(restoreWindow));
+    assert.ok(restoreWindow.mapped.length > 0 && restoreWindow.mapped.length < mappings.length, 'only what was mapped while restoring is in the window');
+    assert.ok(restoreWindow.mapped.every(entry => /tick-[34]\.node$/.test(entry.module)), JSON.stringify(restoreWindow.mapped));
+    const quiet = startMappingSampler(prefix, async () => { await new Promise(done => setTimeout(done, 5)); return []; }, () => undefined);
+    await new Promise(done => setTimeout(done, 30));
+    assert.deepEqual((await quiet.stop()).restoreWindow, { from: undefined, to: undefined, mapped: [] });
   } finally { rmSync(prefix, { recursive: true, force: true }); }
 });

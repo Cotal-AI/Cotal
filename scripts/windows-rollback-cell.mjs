@@ -105,19 +105,24 @@ export function readMappedNatives(text) {
 }
 
 /** Sample until stopped: what each process maps under the prefix, and when the leftover folders change. */
-export function startMappingSampler(prefix, read = async () => readMappedNatives((await run(...powershell(mappedScript, prefix))).stdout)) {
+export function startMappingSampler(prefix, read = async () => readMappedNatives((await run(...powershell(mappedScript, prefix))).stdout), phase = () => undefined) {
   const mappings = new Map();
   const folderChanges = [];
   const failures = [];
+  const restore = {};
   let stopped = false, samples = 0, last;
   const loop = (async () => {
     while (!stopped) {
       const at = new Date().toISOString();
+      const restoring = phase() === 'restoring';
+      if (restoring && restore.from === undefined) restore.from = at;
+      if (!restoring && restore.from !== undefined && restore.to === undefined) restore.to = at;
       try {
         for (const row of await read()) {
           const key = `${row.pid}\0${row.module}`;
           const seen = mappings.get(key);
           if (seen) { seen.lastSeen = at; seen.samples += 1; } else mappings.set(key, { ...row, firstSeen: at, lastSeen: at, samples: 1 });
+          if (restoring) (restore.mapped ??= {})[key] = { pid: row.pid, name: row.name, module: row.module };
         }
         samples += 1;
       } catch (error) { failures.push(String(error.message).slice(0, 200)); }
@@ -125,7 +130,7 @@ export function startMappingSampler(prefix, read = async () => readMappedNatives
       if (JSON.stringify(folders) !== JSON.stringify(last)) { folderChanges.push({ at, folders }); last = folders; }
     }
   })();
-  return { async stop() { stopped = true; await loop; return { samples, mappings: [...mappings.values()], folderChanges, failures: failures.slice(0, 10) }; } };
+  return { async stop() { stopped = true; await loop; return { samples, mappings: [...mappings.values()], restoreWindow: { from: restore.from, to: restore.to, mapped: Object.values(restore.mapped ?? {}) }, folderChanges, failures: failures.slice(0, 10) }; } };
 }
 
 /** The update recovery record, or null when there is none. A finished update clears it by writing the
@@ -143,7 +148,7 @@ export async function windowsRollbackResult({ report, update, extensionsAfter, p
   const rows = rollbackAssertions({
     update, source: report.source, owner: report.windowsRollback.owner, selected: inspectInstalledUpdateRoute(pkg).selectedCliVersion,
     extensionsBefore: report.extensionsBefore, extensionsAfter: extensionsAfter.extensions, status,
-    recovery: recoveryRecord(cotalHome),
+    recovery: recoveryRecord(cotalHome), leftovers: observations.leftoverTempFolders,
   });
   for (const row of rows) check(row.name, row.passed, row.observed);
   report.windowsRollback.observations = observations;
@@ -155,7 +160,7 @@ export async function windowsRollbackResult({ report, update, extensionsAfter, p
 }
 
 /** The graded result of a refused and rolled-back update. The mapped-file and leftover readings are not graded. */
-export function rollbackAssertions({ update, source, owner, selected, extensionsBefore, extensionsAfter, status, recovery }) {
+export function rollbackAssertions({ update, source, owner, selected, extensionsBefore, extensionsAfter, status, recovery, leftovers }) {
   const text = `${update.stdout}${update.stderr}`;
   const refusal = new RegExp(`connector retention path is not private: ${escapeRegExp(owner.drive)} is owned by another account`, 'i').exec(text)?.[0];
   return [
@@ -166,5 +171,6 @@ export function rollbackAssertions({ update, source, owner, selected, extensions
     { name: 'every extension is at the source version', passed: extensionsAfter.length > 0 && extensionsAfter.length === extensionsBefore.length && extensionsAfter.every(entry => entry.version === source), observed: extensionsAfter.map(({ pkg, version }) => ({ pkg, version })) },
     { name: 'cotal status exits zero after rollback', passed: status.exit === 0, observed: status.exit },
     { name: 'no paused recovery record after rollback', passed: recovery === null, observed: recovery },
+    { name: 'no temporary package folder left in the prefix', passed: leftovers.length === 0, observed: leftovers.map(row => row.folder) },
   ];
 }

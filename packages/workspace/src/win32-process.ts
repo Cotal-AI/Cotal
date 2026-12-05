@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { copyVerifiedBinding } from "./win32-binding-copy.js";
 
 /** What one job launch starts: an absolute executable, its full command line (see
  *  {@link windowsCommandLine}), its directory, its environment block (see
@@ -59,10 +60,24 @@ export function win32ProcessBinding(): Win32ProcessBinding {
       const path = creationBindingUrl();
       loaded = require(fileURLToPath(path));
     } catch (cause) { throw new Error("could not load the shipped Windows creation identity binding; reinstall this version", { cause }); }
-    if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processTree", "userSid", "securityInfo", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
-      throw new Error("the shipped Windows creation identity binding is missing a reader");
-    binding = loaded as Win32ProcessBinding;
+    binding = checkedBinding(loaded);
   }
+  return binding;
+}
+
+function checkedBinding(loaded: unknown): Win32ProcessBinding {
+  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processTree", "userSid", "securityInfo", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
+    throw new Error("the shipped Windows creation identity binding is missing a reader");
+  return loaded as Win32ProcessBinding;
+}
+
+/** Load the binding from a verified private copy in `parent`, for a process that must leave the installed
+ *  tree free while npm replaces it. It never loads the installed file instead, and it refuses once the
+ *  installed file is already loaded. Windows will not delete the copy while this process maps it, so
+ *  whoever owns `parent` removes it after this process exits. */
+export function win32ProcessBindingFromCopy(parent: string): Win32ProcessBinding {
+  if (binding !== undefined) throw new Error("the Windows identity binding is already loaded from the installed tree");
+  binding = checkedBinding(require(copyVerifiedBinding(fileURLToPath(creationBindingUrl()), parent)));
   return binding;
 }
 
