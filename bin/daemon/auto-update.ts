@@ -134,6 +134,12 @@ function spawnDetachedFixtureUpdater(host: UpdateHost, observe: ObserveWrite | u
   });
 }
 
+function readAttempt(file: string): Attempt {
+  const value = JSON.parse(readFileSync(file, "utf8"));
+  if (!value || !Number.isInteger(value.failures) || value.failures < 0 || typeof value.result !== "string" || !Number.isFinite(value.next)) throw new Error("invalid automatic update attempt record");
+  return value;
+}
+
 /** Schedule only the existing updater. Manager preparation holds its native empty-seat admission fence. */
 export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { status(): DaemonUpdateStatus; check(): Promise<DaemonUpdateStatus>; updating(): boolean; close(): Promise<void> } {
   const desktop = existsSync(fileURLToPath(new URL("../../desktop-runtime.json", import.meta.url)));
@@ -141,11 +147,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
   const file = join(home, "update-attempt.json");
   const check = () => observeAsyncWrite(observe, home, () => checkInstalledRegistry(error => observe?.(error, home)));
   let state: Attempt = { failures: 0, result: "not checked", next: Date.now() + Math.random() * UPDATE_HOUR_MS };
-  try {
-    const value = JSON.parse(readFileSync(file, "utf8"));
-    if (!value || !Number.isInteger(value.failures) || value.failures < 0 || typeof value.result !== "string" || !Number.isFinite(value.next)) throw new Error("invalid automatic update attempt record");
-    state = value;
-  } catch (error) {
+  try { state = readAttempt(file); } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") state = { ...state, result: "automatic updates paused: unreadable attempt record", next: Number.MAX_SAFE_INTEGER };
   }
   let windowsPending = process.platform === "win32" && existsSync(join(homeCotalDir(), "update-windows.json"));
@@ -155,12 +157,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
   const persist = () => observeWrite(observe, home, () => writeSecretFileAtomic(file, `${JSON.stringify(state)}\n`));
   try { if (!linuxPending) persist(); } catch (error) { host.report(`automatic updates paused: ${String(error)}`); state.next = Number.MAX_SAFE_INTEGER; }
   const status = (): DaemonUpdateStatus => {
-    if (!busy || linuxUnresolved) {
-      try {
-        const recorded = JSON.parse(readFileSync(file, "utf8"));
-        if (recorded && Number.isInteger(recorded.failures) && typeof recorded.result === "string" && Number.isFinite(recorded.next)) state = recorded;
-      } catch { /* The last validated state remains visible if a read fails. */ }
-    }
+    if (!busy || linuxUnresolved) try { state = readAttempt(file); } catch { /* Keep the last validated state. */ }
     return automaticUpdateStatus(host, state, desktop, linuxUnresolved);
   };
   const settleHandoffs = (): boolean => {
@@ -213,10 +210,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
   const tick = async (): Promise<void> => {
     if (closed || !settleHandoffs()) return;
     const settings = readUpdateSettings();
-    try {
-      const recorded = JSON.parse(readFileSync(file, "utf8"));
-      if (recorded && Number.isInteger(recorded.failures) && recorded.failures >= 0 && typeof recorded.result === "string" && Number.isFinite(recorded.next)) state = recorded;
-    } catch { /* Keep the last validated attempt state when unreadable. */ }
+    try { state = readAttempt(file); } catch { /* Keep the last validated attempt state when unreadable. */ }
     const refreshed = await refreshWorkflowAttempt(state, file, host.workflowWait);
     if (refreshed !== state) { state = refreshed; persist(); }
     const recovery = readUpdateRecovery();
