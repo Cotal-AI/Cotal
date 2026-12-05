@@ -217,12 +217,13 @@ async function verifyHostedManagerSelection(path: string, executable: string) {
     import { homeCotalDir, resolveOnPath } from '@cotal-ai/workspace';
     import { resolveHarness } from ${JSON.stringify(resolver)};
     const receipt = ${JSON.stringify(receipt)};
-    writeFileSync(receipt + '.tmp', JSON.stringify({ home: homeCotalDir(), onPath: resolveOnPath('codex'), selected: resolveHarness('codex', ['codex']).binaries.codex }));
+    const lookup = { ...process.env, PATH: ${JSON.stringify(path)} };
+    writeFileSync(receipt + '.tmp', JSON.stringify({ home: homeCotalDir(), onPath: resolveOnPath('codex', lookup), selected: resolveHarness('codex', ['codex'], undefined, lookup).binaries.codex }));
     renameSync(receipt + '.tmp', receipt);
   `, { flag: "wx" });
   try {
     const managerEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key.toUpperCase() !== "PATH"));
-    const launch = { node: process.execPath, args: [entry, "--space", space, "--session-directory", home], root, env: { ...managerEnv, PATH: path } };
+    const launch = { node: process.execPath, args: [entry, "--space", space, "--session-directory", home], root, env: managerEnv };
     ticket.native = await host.prepareLaunch(where, launch);
     writeSecretFileCreateOnly(where.file, JSON.stringify(ticket));
     await host.launch(where, launch, ticket);
@@ -260,12 +261,31 @@ async function verifyInterruptedReplacements(census: Awaited<ReturnType<typeof w
     assert.match(interrupted?.error?.message ?? "", reason);
     assert.ok(lstatSync(bin).isSymbolicLink(), "the interruption happened after the swap");
     assert.ok(!existsSync(record), "a failed update did not publish the record");
-    const retry = await request(census, `finish without reinstalling: ${fault}`, { replace: true, resume: true });
+    const retry = await request(census, `finish without reinstalling: ${fault}`, {
+      replace: true, resume: true, ...(fault === "version" ? { fault: delayedVersionPreload() } : {}),
+    });
     assert.equal(retry.at(-1)?.ok, true, JSON.stringify(retry.at(-1)));
     assert.equal(retry.at(-1)?.result?.app?.version, version);
     assert.equal(JSON.parse(readFileSync(record, "utf8")).executable, join(bin, "codex.exe"));
     assert.equal(readlinkSync(bin), link);
   }
+}
+
+function delayedVersionPreload(): string {
+  return `data:text/javascript,${encodeURIComponent(`
+  import child from 'node:child_process';
+  import { syncBuiltinESMExports } from 'node:module';
+  const spawn = child.spawn;
+  const delayed = ${JSON.stringify(`
+    setTimeout(() => {
+      const { status } = require('node:child_process').spawnSync(process.argv[1], ['--version'], { stdio: 'inherit', windowsHide: true });
+      process.exitCode = status ?? 1;
+    }, 11_000);
+  `)};
+  child.spawn = (file, args, opts) => file.toLowerCase().endsWith('codex.exe') && args[0] === '--version'
+    ? spawn(process.execPath, ['-e', delayed, file], opts) : spawn(file, args, opts);
+  syncBuiltinESMExports();
+  `)}`;
 }
 
 function interruptionPreload(fault: string, link: string): string {
