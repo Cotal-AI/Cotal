@@ -51,7 +51,7 @@ If `stop` or `attach` refuses multiple agent names, keep just one name in your o
 If `stop`, `attach`, `input` or named `status` refuses an empty pin or a roster principal ID, look up
 the manager in the space and on the broker you selected. The refusal identifies that roster.
 A suggested retry keeps the broker address but omits URL user information, query strings and fragments.
-When `stop` or `input` cannot find a named agent, its suggested roster command names the space it checked, even if you did not pass `--space`. You can run it from another project. It keeps your broker and output format. If the lookup checked all managers, the retry checks them all again; if you supplied a manager pin, it keeps that pin.
+When `stop` or `input` cannot find a named agent, its suggested roster command names the space it checked, even if you did not pass `--space`. You can run it from another project. It keeps your broker and output format. If the lookup checked all managers, the retry works without a global CLI and checks them all again; if you supplied a manager pin, it keeps that pin.
 
 Without an agent name or an interactive terminal, `attach` refuses and suggests a roster command
 and an attach command with a name. Both keep the explicit `--space` and `--server`, and the attach

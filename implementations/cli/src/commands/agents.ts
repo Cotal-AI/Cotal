@@ -377,7 +377,7 @@ async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest:
   if (loc.kind === "absent" && verb === "cotal status" && loc.instances.includes(agent))
     throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the answering managers report no agent with that name or identity", { target: { space: loc.space ?? null, name: agent }, remedy: managerItselfRemedy(agent, options.openMesh === true, v, loc.space) });
   if (loc.kind === "absent")
-    throw localDiagnostic(new CommandFailure("refused", "TARGET_NOT_FOUND", message, { target: { space: loc.space ?? null, agent, managerInstanceIds: loc.instances }, remedy: `run ${codeSpan(rosterCommand({ ...v, space: loc.space ?? v.space }))} to see the agents each manager runs` }));
+    throw localDiagnostic(new CommandFailure("refused", "TARGET_NOT_FOUND", message, { target: { space: loc.space ?? null, agent, managerInstanceIds: loc.instances }, remedy: `run ${codeSpan(rosterCommand({ ...v, space: loc.space ?? v.space }, [], displayCmd({ fromAnyFolder: true })))} to see the agents each manager runs` }));
   const shown = oneLine(agent);
   if (loc.kind === "several")
     throw new AgentManagerUnsettled(`"${shown}" is held on each of these ${loc.instances.length} managers. Which one should run this?`, managersByInstance(loc.instances, loc.managers), "TARGET_AMBIGUOUS", message, { space: loc.space ?? null, agent, managerInstanceIds: loc.instances });
@@ -713,9 +713,9 @@ function psLaunchNext(scope: { space?: string; server?: string }, command?: stri
   }
 }
 
-function rosterCommand(v: FlagValues<typeof psFlags>, words: readonly string[] = []): string {
+function rosterCommand(v: FlagValues<typeof psFlags>, words: readonly string[] = [], launcher = "cotal"): string {
   const server = v.server !== undefined && brokerAddressForDisplay(v.server) !== v.server ? "<original-server>" : v.server;
-  return onRerun("cotal ps", { space: v.space, server }, [...words, ...(v.json ? ["--json"] : v.plain ? ["--plain"] : [])]);
+  return onRerun(`${launcher} ps`, { space: v.space, server }, [...words, ...(v.json ? ["--json"] : v.plain ? ["--plain"] : [])]);
 }
 
 function psCommand(v: FlagValues<typeof psFlags>, slots = false): string | undefined {
