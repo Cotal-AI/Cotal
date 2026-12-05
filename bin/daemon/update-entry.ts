@@ -434,6 +434,81 @@ function finishDeferredUpdate(reason: string, explicitConsent: unknown, systemdU
   console.log(process.platform === "linux" && reason === waitForLegacySeats ? legacyStopConsentHint : `machine daemon activation deferred: ${reason}; software update finished`);
 }
 
+function repairAmbiguousUpdate(repairService: DaemonPaths | undefined, markStopped: () => void): void {
+  const ancestors = new Set<number>();
+  const unavailable = () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The interrupted update cannot be recovered until the systemd user manager answers on the user bus. Run `cotal update --self` again when it is available.", {
+    native: { outcome: "not-executed" },
+  });
+  let native: string;
+  try {
+    native = execFileSync("busctl", ["--user", "--no-pager", "--timeout=5s", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s", "org.freedesktop.systemd1"], { env: daemonUserServiceEnv(), encoding: "utf8", timeout: 6000, stdio: ["ignore", "pipe", "pipe"] }).trim();
+  } catch { throw unavailable(); }
+  const manager = /^u ([1-9]\d*)$/.exec(native);
+  if (!manager) throw unavailable();
+  const managerPid = Number(manager[1]);
+  const managerStart = processBirth(managerPid);
+  if (!managerStart) throw unavailable();
+  if (repairService) {
+    const plan = planUninstall(repairService, undefined);
+    if (!installedDaemonIdentity(repairService).same || plan.mechanism !== "systemd-user") throw new Error("daemon installation changed before repair");
+    submitSystemdUnitControl("stop", plan.unit, daemonUserServiceEnv());
+    markStopped();
+  }
+  for (let pid = process.pid; pid > 1 && !ancestors.has(pid);) {
+    ancestors.add(pid);
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    pid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+  }
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry) || ancestors.has(Number(entry))) continue;
+    const pid = Number(entry);
+    try {
+      if (statSync(`/proc/${pid}`).uid !== process.getuid!()) continue;
+      if (pid === managerPid && processBirth(pid) === managerStart) continue;
+      if (readFileSync(`/proc/${pid}/comm`, "utf8").trim() === "(sd-pam)") {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        const parent = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+        if (parent === managerPid && processBirth(parent) === managerStart) continue;
+      }
+      const executable = readlinkSync(`/proc/${pid}/exe`);
+      if (executable !== "/usr/bin/dbus-daemon")
+        throw new Error(`ambiguous update repair is waiting for process ${pid} to exit; no marker was cleared`);
+    } catch (error) {
+      if (["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "") && !existsSync(`/proc/${pid}`)) continue;
+      throw error;
+    }
+  }
+  console.log("Retaining the interrupted update marker after confirming this account has no other application process.");
+}
+
+async function legacyAgentBlock(space: string, instanceId: string, agentCount: number | undefined): Promise<{ space: string; describe: string; stop(): Promise<void> }> {
+  const inventory = await withIdpSessionDir(homeCotalDir(), async () => {
+    const target = await resolveControlTarget({ space }, "control-caller-privileged", instanceId, { onRefusal: "throw", readOnly: true });
+    const rows = await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, space, target.server, "ps", undefined, target.auth, "owner", 3000, { instanceId });
+    if (!rows.ok || !Array.isArray(rows.data)) throw new Error(rows.error ?? "hosted Manager agent inventory did not answer");
+    return rows.data as { name: string; id: string; lifecycleUid: string; activeAt?: number }[];
+  });
+  if (inventory.some(agent => !agent || typeof agent.name !== "string" || !agent.name || typeof agent.id !== "string" || !agent.id || typeof agent.lifecycleUid !== "string" || !agent.lifecycleUid)) throw new Error("hosted Manager returned an unfenced agent inventory; no stop authorized");
+  if (inventory.length !== agentCount) throw new Error("hosted Manager agent inventory changed during update preflight; retry the update");
+  const describe = inventory.map(agent => `${agent.name} (idle ${typeof agent.activeAt === "number" ? `${Math.max(0, Math.floor((Date.now() - agent.activeAt) / 60_000))} min` : "time unavailable"})`).join(", ");
+  return { space, describe, async stop() {
+    await withIdpSessionDir(homeCotalDir(), async () => {
+      const target = await resolveControlTarget({ space }, "control-caller-privileged", instanceId, { onRefusal: "throw", readOnly: true });
+      const client = { versionSkew: (text: string) => text, roster: async () => [] };
+      const fresh = await askManager(client, space, target.server, "ps", undefined, target.auth, "owner", 3000, { instanceId });
+      if (!fresh.ok || !Array.isArray(fresh.data)) throw new Error(fresh.error ?? "agent inventory did not answer before stop");
+      const current = fresh.data as typeof inventory;
+      if (current.length !== inventory.length || inventory.some(agent => !current.some(row => row.id === agent.id && row.lifecycleUid === agent.lifecycleUid && row.name === agent.name))) throw new Error("agent inventory changed after consent; no further stops authorized; retry the update");
+      for (const agent of inventory) {
+        const stopped = await askManager(client, space, target.server, "stop", { name: agent.name }, target.auth, "owner", 20_000, { instanceId, expectedTarget: { id: agent.id, lifecycleUid: agent.lifecycleUid } });
+        if (!stopped.ok) throw new Error(stopped.error ?? `could not stop ${agent.name}`);
+      }
+      const empty = await askManager(client, space, target.server, "managerStatus", undefined, target.auth, "owner", 3000, { instanceId });
+      if (!empty.ok || (empty.data as { agentCount?: number })?.agentCount !== 0) throw new Error("hosted Manager still has running agents; update deferred");
+    });
+  } };
+}
+
 const composed: Command = { ...command, async run(args) {
   const bounded = boundedLinuxUpdater(process.env.COTAL_UPDATE_PARENT ? process.ppid : process.pid);
   if (process.platform === "linux" && !bounded && args.values.check !== true && !args.values.auto && !args.values.notify) recheckLinuxUpdate();
@@ -562,52 +637,7 @@ const composed: Command = { ...command, async run(args) {
       if (usesHostedGenerationWatcher() && entry) releaseWatcherActivation(entry, version);
     },
     async collectCompletedConnectorSets(version: string) { connectorSetsCollected = true; await collectConnectorSets(args.values, version); },
-    claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => {
-      const ancestors = new Set<number>();
-      const unavailable = () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The interrupted update cannot be recovered until the systemd user manager answers on the user bus. Run `cotal update --self` again when it is available.", {
-        native: { outcome: "not-executed" },
-      });
-      let native: string;
-      try {
-        native = execFileSync("busctl", ["--user", "--no-pager", "--timeout=5s", "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID", "s", "org.freedesktop.systemd1"], { env: daemonUserServiceEnv(), encoding: "utf8", timeout: 6000, stdio: ["ignore", "pipe", "pipe"] }).trim();
-      } catch { throw unavailable(); }
-      const manager = /^u ([1-9]\d*)$/.exec(native);
-      if (!manager) throw unavailable();
-      const managerPid = Number(manager[1]);
-      const managerStart = processBirth(managerPid);
-      if (!managerStart) throw unavailable();
-      if (repairService) {
-        const plan = planUninstall(repairService, undefined);
-        if (!installedDaemonIdentity(repairService).same || plan.mechanism !== "systemd-user") throw new Error("daemon installation changed before repair");
-        submitSystemdUnitControl("stop", plan.unit, daemonUserServiceEnv());
-        repairServiceStopped = true;
-      }
-      for (let pid = process.pid; pid > 1 && !ancestors.has(pid);) {
-        ancestors.add(pid);
-        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-        pid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-      }
-      for (const entry of readdirSync("/proc")) {
-        if (!/^\d+$/.test(entry) || ancestors.has(Number(entry))) continue;
-        const pid = Number(entry);
-        try {
-          if (statSync(`/proc/${pid}`).uid !== process.getuid!()) continue;
-          if (pid === managerPid && processBirth(pid) === managerStart) continue;
-          if (readFileSync(`/proc/${pid}/comm`, "utf8").trim() === "(sd-pam)") {
-            const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-            const parent = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-            if (parent === managerPid && processBirth(parent) === managerStart) continue;
-          }
-          const executable = readlinkSync(`/proc/${pid}/exe`);
-          if (executable !== "/usr/bin/dbus-daemon")
-            throw new Error(`ambiguous update repair is waiting for process ${pid} to exit; no marker was cleared`);
-        } catch (error) {
-          if (["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "") && !existsSync(`/proc/${pid}`)) continue;
-          throw error;
-        }
-      }
-      console.log("Retaining the interrupted update marker after confirming this account has no other application process.");
-    } } : {}) }),
+    claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => repairAmbiguousUpdate(repairService, () => { repairServiceStopped = true; }) } : {}) }),
     ...(staged ? {
       preflightExecution: preflightExecutionWithCleanup,
       repairInstallModes: (root: string, onError?: (error: NodeJS.ErrnoException) => void) => repairExecutionInstallModes(executionInstallRoot(), () => repairInstallModes(root, onError)),
@@ -896,32 +926,7 @@ const composed: Command = { ...command, async run(args) {
       if (!status) continue;
       if (packageCheck === "offline" && !staged && olderHostedManagerSharesPrefix(manager, status.version, updateRuntime.version())) return "legacy";
       if (status.custody === "legacy" && status.agentCount !== 0) {
-        const instanceId = manager.instanceId;
-        const inventory = await withIdpSessionDir(homeCotalDir(), async () => {
-          const target = await resolveControlTarget({ space: manager.space }, "control-caller-privileged", instanceId, { onRefusal: "throw", readOnly: true });
-          const rows = await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, manager.space, target.server, "ps", undefined, target.auth, "owner", 3000, { instanceId });
-          if (!rows.ok || !Array.isArray(rows.data)) throw new Error(rows.error ?? "hosted Manager agent inventory did not answer");
-          return rows.data as { name: string; id: string; lifecycleUid: string; activeAt?: number }[];
-        });
-        if (inventory.some(agent => !agent || typeof agent.name !== "string" || !agent.name || typeof agent.id !== "string" || !agent.id || typeof agent.lifecycleUid !== "string" || !agent.lifecycleUid)) throw new Error("hosted Manager returned an unfenced agent inventory; no stop authorized");
-        if (inventory.length !== status.agentCount) throw new Error("hosted Manager agent inventory changed during update preflight; retry the update");
-        const describe = inventory.map(agent => `${agent.name} (idle ${typeof agent.activeAt === "number" ? `${Math.max(0, Math.floor((Date.now() - agent.activeAt) / 60_000))} min` : "time unavailable"})`).join(", ");
-        blockedAgents.push({ space: manager.space, describe, async stop() {
-          await withIdpSessionDir(homeCotalDir(), async () => {
-            const target = await resolveControlTarget({ space: manager.space }, "control-caller-privileged", instanceId, { onRefusal: "throw", readOnly: true });
-            const client = { versionSkew: (text: string) => text, roster: async () => [] };
-            const fresh = await askManager(client, manager.space, target.server, "ps", undefined, target.auth, "owner", 3000, { instanceId });
-            if (!fresh.ok || !Array.isArray(fresh.data)) throw new Error(fresh.error ?? "agent inventory did not answer before stop");
-            const current = fresh.data as typeof inventory;
-            if (current.length !== inventory.length || inventory.some(agent => !current.some(row => row.id === agent.id && row.lifecycleUid === agent.lifecycleUid && row.name === agent.name))) throw new Error("agent inventory changed after consent; no further stops authorized; retry the update");
-            for (const agent of inventory) {
-              const stopped = await askManager(client, manager.space, target.server, "stop", { name: agent.name }, target.auth, "owner", 20_000, { instanceId, expectedTarget: { id: agent.id, lifecycleUid: agent.lifecycleUid } });
-              if (!stopped.ok) throw new Error(stopped.error ?? `could not stop ${agent.name}`);
-            }
-            const empty = await askManager(client, manager.space, target.server, "managerStatus", undefined, target.auth, "owner", 3000, { instanceId });
-            if (!empty.ok || (empty.data as { agentCount?: number })?.agentCount !== 0) throw new Error("hosted Manager still has running agents; update deferred");
-          });
-        } });
+        blockedAgents.push(await legacyAgentBlock(manager.space, manager.instanceId, status.agentCount));
       }
       console.log(`hosted Manager ${manager.space}: instance ${manager.instanceId} answered; ${status.agentCount ?? "unknown"} seat(s)`);
       if (standaloneReconcile && daemon.version !== updateRuntime.version() && manager.instanceId) reportedPredecessors.set(manager.space, manager.instanceId);
