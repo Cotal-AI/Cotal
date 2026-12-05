@@ -214,6 +214,9 @@ It must complete the update. Its test-only launcher retains the child's full std
 exit result, plus the Manager's launch request and owned log, before cleanup. Missing or unreadable
 diagnostics are recorded explicitly. Console bearer tokens and JWTs are redacted in uploaded logs.
 Launch failure remains a failed cell, not a consent result.
+For Linux sources that support hosted Manager retention, stop consent does not stop the owned seat.
+The cell checks that the same principal and lifecycle remain running on an answering Manager after
+the update. The pinned 0.164.10 consent chain continues to require the earlier seat to have ended.
 
 Every cell that installs a native daemon collects evidence before updating and again before any
 cleanup, including when the update fails or times out. It retains the service's own log, and on
