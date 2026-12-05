@@ -71,6 +71,7 @@ permissions:
   contents: read
 env:
   DO_NOT_TRACK: '1'
+  COTAL_TELEMETRY: 'off'
 concurrency:
   group: desktop-${{ github.ref }}
   cancel-in-progress: true
@@ -546,6 +547,18 @@ jobs:
           # The presence check above installed and opened the same app; this check starts from none.
           rm -rf /Applications/Cotal.app
           bash desktop/scripts/check-command-line-macos.sh "$(find desktop/src-tauri/target/release/bundle/dmg -name '*.dmg' -print -quit)"
+      - name: Verify the disk-image move offer when Cotal is installed
+        if: runner.os == 'macOS' && runner.arch == 'ARM64' && github.event_name == 'workflow_dispatch'
+        timeout-minutes: 5
+        run: bash desktop/scripts/check-move-existing-macos.sh
+      - name: Upload disk-image move evidence
+        if: always() && runner.os == 'macOS' && runner.arch == 'ARM64' && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-move-existing-app
+          path: ${{ runner.temp }}/cotal-move-existing.*/
+          if-no-files-found: ignore
+          retention-days: 7
       # Not on a version tag: this reproduction reads macOS behaviour Apple doesn't document, and a change
       # there must never hold up release staging, which comes after it in this job.
       - name: Reproduce a temporary copy and a quarantined reopen on this Mac
