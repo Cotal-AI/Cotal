@@ -21,6 +21,7 @@ const driver = fileURLToPath(new URL('win-updater-driver.ps1', import.meta.url))
 const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const installDir = join(process.env.LOCALAPPDATA, 'Cotal');
 const setupHome = join(process.env.LOCALAPPDATA, 'CotalSetup');
+const managerTrace = join(setupHome, 'manager-task-timing');
 const appExe = join(installDir, 'cotal-desktop.exe');
 const node = join(installDir, 'node.exe');
 const runtime = join(installDir, 'runtime');
@@ -196,7 +197,18 @@ try {
       process.stdout.write(await pending);
     } finally { socket.destroy(); }
   `;
+  mkdirSync(managerTrace, { recursive: true });
+  const readManagerTaskScript = `
+    import { pathToFileURL } from 'node:url';
+    import { randomUUID } from 'node:crypto';
+    const { managerTask } = await import(pathToFileURL(${JSON.stringify(join(runtime, 'dist/daemon/manager-host-win32-task.js'))}).href);
+    await managerTask({ name: 'cotal-timing-' + randomUUID(), argv: [process.execPath], cwd: process.cwd() }, 'inspect');
+  `;
+  try { await run(node, ['--input-type=module', '-e', readManagerTaskScript]); }
+  catch (error) { record('runner-shell task read failed', error.message); }
+  record('fixture Manager start requested', {});
   const managerReply = JSON.parse(await run(node, ['--input-type=module', '-e', startManagerScript]));
+  record('fixture Manager start returned', { state: managerReply.result?.state, reason: managerReply.result?.reason });
   assert.ok(managerReply.ok && managerReply.result?.state === 'answering', JSON.stringify(managerReply));
   manager = managerReply.result;
   await until('fixture Manager ready on service N', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.8' && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')));
@@ -544,6 +556,13 @@ try {
   writeFileSync(join(out, 'failure.json'), JSON.stringify(failure, null, 2));
   throw error;
 } finally {
+  if (existsSync(managerTrace)) {
+    for (const file of readdirSync(managerTrace).filter(name => name.endsWith('.ndjson'))) {
+      const trace = readFileSync(join(managerTrace, file), 'utf8');
+      writeFileSync(join(out, `manager-task-${file}`), trace);
+      console.log(`Manager task trace ${file}:\n${trace}`);
+    }
+  }
   for (const file of ['helper.log', 'service-update.json', 'result.json', 'message.txt']) {
     const path = join(setupHome, file);
     if (existsSync(path)) writeFileSync(join(out, `setup-${file}`), readFileSync(path));
