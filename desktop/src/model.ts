@@ -386,15 +386,11 @@ export function catalogRefreshNotice(result: Record<string, unknown>, provider?:
   return notices.join(" ");
 }
 
-/** The notice for a sign-in that replaced an account but could not delete some of that account's
- *  discovered-space credential files. The daemon has already switched, so the sign-in stands and the
- *  notice names each kept file, why it stayed, and the cleanup. Empty when every file was deleted. */
+/** Report files left after a successful account switch without exposing local file details. */
 export function keptCredentialsNotice(result: Record<string, unknown>): string {
-  const kept = (Array.isArray(result.credentialsKept) ? result.credentialsKept : []).filter((item): item is { space: string; path: string; reason: string } =>
+  const kept = Array.isArray(result.credentialsKept) && result.credentialsKept.some(item =>
     typeof item === "object" && item !== null && typeof item.space === "string" && typeof item.path === "string" && typeof item.reason === "string");
-  if (!kept.length) return "";
-  const files = kept.map(item => `${item.path} (${item.space}: ${item.reason})`).join(", ");
-  return `Signed in, but ${kept.length === 1 ? "a credential file" : `${kept.length} credential files`} of the previous account's spaces could not be deleted: ${files}. Delete each file named. The previous account's spaces are already removed.`;
+  return kept ? "Cotal left a few files from your previous account in place, because it couldn't confirm they were its own." : "";
 }
 
 export interface AccountSpace { space: string; label: string; catalogId?: string; kind?: string; role?: string }
