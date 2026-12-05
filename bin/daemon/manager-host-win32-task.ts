@@ -1,8 +1,8 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync } from "node:fs";
-import { join, win32 } from "node:path";
+import { join } from "node:path";
 import { windowsUserSid } from "@cotal-ai/seat";
 import { system32, windowsArgument } from "./install-win32.js";
 
@@ -71,51 +71,56 @@ ConvertTo-Json -Compress -InputObject $instances
     });
     const child = pending.child;
     child.once("spawn", () => trace("child-spawn", { label, pid: child.pid, elapsedMs: Date.now() - started }));
-    child.stdout?.on("data", (bytes: Buffer) => trace("child-stdout", { label, elapsedMs: Date.now() - started, bytes: bytes.length, marker: bytes.toString().includes("COTAL_PROOF_SCRIPT_ENTRY") }));
+    child.stdout?.on("data", (bytes: Buffer) => trace("child-stdout", { label, elapsedMs: Date.now() - started, bytes: bytes.length, ...(label === "profile" ? { observation: bytes.toString() } : {}) }));
     child.stderr?.on("data", (bytes: Buffer) => trace("child-stderr", { label, elapsedMs: Date.now() - started, bytes: bytes.length, phases: bytes.toString().match(/COTAL_PROOF_[A-Z_]+/g) ?? [] }));
     return pending.then(result => { trace("parent-exit", { label, ok: true, elapsedMs: Date.now() - started }); return result; }, error => {
       trace("parent-exit", { label, ok: false, elapsedMs: Date.now() - started, code: error.code, signal: error.signal, killed: error.killed }); throw error;
     });
   };
-  const trivial = `
-$ErrorActionPreference='Stop'
-[Console]::Error.WriteLine('COTAL_PROOF_BEFORE_JSON')
-$json=@{probe=1}|ConvertTo-Json -Compress
-[Console]::Error.WriteLine('COTAL_PROOF_AFTER_JSON')
-[Console]::Error.WriteLine('COTAL_PROOF_BEFORE_APPEND')
-[IO.File]::AppendAllText($env:COTAL_TASK_TRACE+'.append',$json)
-[Console]::Error.WriteLine('COTAL_PROOF_AFTER_APPEND')
-`;
   const measure = async (source: string, label: string, probeEnv = helperEnv) => {
     try { await runProbe(source, label, probeEnv); } catch { /* Measurement only. */ }
   };
-  const phases = script.replace("$s=New-Object", "[Console]::Error.WriteLine('COTAL_PROOF_BEFORE_COM')\n$s=New-Object")
-    .replace("$s.Connect()", "[Console]::Error.WriteLine('COTAL_PROOF_COM_CREATED')\n$s.Connect()\n[Console]::Error.WriteLine('COTAL_PROOF_CONNECTED')")
-    .replace("$tasks=@(", "[Console]::Error.WriteLine('COTAL_PROOF_BEFORE_ENUMERATION')\n$tasks=@(")
-    .replace("if($tasks.Count -eq 0)", "[Console]::Error.WriteLine('COTAL_PROOF_FILTERED')\nif($tasks.Count -eq 0)")
-    .replace("$t=$tasks[0];$d=$t.Definition", "$t=$tasks[0];$d=$t.Definition\n[Console]::Error.WriteLine('COTAL_PROOF_DEFINITION_READ')")
-    .replace("ConvertTo-Json -Compress -InputObject $instances", "[Console]::Error.WriteLine('COTAL_PROOF_BEFORE_RESULT')\nConvertTo-Json -Compress -InputObject $instances");
+  const direct = `
+$ErrorActionPreference='Stop'
+[Console]::Error.WriteLine('COTAL_PROOF_BEFORE_TYPE')
+$type=[Type]::GetTypeFromProgID('Schedule.Service')
+[Console]::Error.WriteLine('COTAL_PROOF_BEFORE_ACTIVATE')
+$s=[Activator]::CreateInstance($type)
+[Console]::Error.WriteLine('COTAL_PROOF_AFTER_ACTIVATE')
+$s.Connect()
+[Console]::Error.WriteLine('COTAL_PROOF_CONNECTED')
+`;
+  const profile = `
+$id=[Security.Principal.WindowsIdentity]::GetCurrent()
+[Console]::WriteLine('user='+$id.Name+' session='+[Diagnostics.Process]::GetCurrentProcess().SessionId)
+$whoami=[IO.Path]::Combine($env:SystemRoot,'System32','whoami.exe')
+$info=& $whoami /all
+foreach($line in $info){if($line -match 'Mandatory Label|INTERACTIVE|BATCH|SERVICE|NETWORK|REMOTE INTERACTIVE'){[Console]::WriteLine(($line -replace 'S-1-[0-9-]+','').Trim())}}
+foreach($dir in @($env:USERPROFILE,$env:LOCALAPPDATA)){
+  $exists=[IO.Directory]::Exists($dir);$writable=$false
+  if($exists){$file=[IO.Path]::Combine($dir,'cotal-proof-'+[Guid]::NewGuid().ToString('N'));try{[IO.File]::WriteAllText($file,'proof');$writable=$true}catch{}finally{if([IO.File]::Exists($file)){[IO.File]::Delete($file)}}}
+  [Console]::WriteLine('directory exists='+$exists+' writable='+$writable)
+}
+`;
+  const explicit = `
+$ErrorActionPreference='Stop'
+$PSModuleAutoLoadingPreference='None'
+[Console]::Error.WriteLine('COTAL_PROOF_BEFORE_IMPORT_UTILITY')
+Import-Module ([IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Utility','Microsoft.PowerShell.Utility.psd1'))
+[Console]::Error.WriteLine('COTAL_PROOF_AFTER_IMPORT_UTILITY')
+Import-Module ([IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Management','Microsoft.PowerShell.Management.psd1'))
+[Console]::Error.WriteLine('COTAL_PROOF_AFTER_IMPORT_MANAGEMENT')
+` + script;
   let stdout: string;
   try { stdout = await runManagerTaskHelper(operation, () => runProbe(script, "task-original")); }
   catch (error) {
     if (traceFile && operation === "inspect") {
-      // Read the machine's registered standard directories, not the Actions shell environment.
-      const registry = (key: string, name: string) => {
-        const raw = execFileSync(system32("reg.exe"), ["query", key, "/v", name, "/reg:64"], { encoding: "utf8", windowsHide: true, timeout: 5_000 });
-        const value = /REG_(?:EXPAND_)?SZ\s+([^\r\n]+)/i.exec(raw)?.[1]?.trim();
-        if (!value) throw new Error("Windows standard directory is missing");
-        return value.replace(/%SystemDrive%/gi, win32.parse(process.env.SystemRoot!).root.slice(0, 2));
-      };
-      try {
-        const currentVersion = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion";
-        const standardEnv = { ...helperEnv, ProgramFiles: registry(currentVersion, "ProgramFilesDir"),
-          "ProgramFiles(x86)": registry(currentVersion, "ProgramFilesDir (x86)"),
-          ProgramData: registry("HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList", "ProgramData"),
-          SystemDrive: win32.parse(process.env.SystemRoot!).root.slice(0, 2), windir: process.env.SystemRoot! };
-        await measure(script, "task-standard-env", standardEnv);
-      } catch (diagnostic) { trace("standard-env-unavailable", { reason: diagnostic instanceof Error ? diagnostic.message : String(diagnostic) }); }
-      await measure(phases, "task-stderr-phases");
-      await measure(trivial, "json-and-append");
+      await measure(direct, "direct-com");
+      const builtinEnv = { ...helperEnv, PSModulePath: system32("WindowsPowerShell", "v1.0", "Modules"),
+        PSModuleAnalysisCachePath: join(traceDir, "proof-module-cache") };
+      await measure(script, "task-builtin-modules", builtinEnv);
+      await measure(explicit, "task-explicit-imports", builtinEnv);
+      await measure(profile, "profile");
     }
     throw error;
   }
