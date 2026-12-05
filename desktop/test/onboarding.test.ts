@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import type { AppUpdate, AppUpdateReceipt } from "../src/app-update";
 import type { UpdateStatus } from "../src/updates";
+import { COMMAND_LINE_UNAVAILABLE_NOTE } from "../src/command-line";
 import { COTAL_CLOUD_IDP, refusalView, type Frame, type Request } from "../src/model.ts";
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
@@ -17,7 +18,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
+async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -54,6 +55,8 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
       // The one-shot record setup's move writes; absent for the launch offer's move or a hand-typed --relocated.
       if (cmd === "take_relocated_setup") return options.relocated ?? null;
       if (cmd === "first_paint") return;
+      if (cmd === "prepare_command_line") return options.commandLineUnavailable ?? false;
+      if (cmd === "take_command_line_note") return options.takeCommandLineNote?.() ?? false;
       if (cmd === "set_connection_state") return;
       nativeCalls.push(cmd);
       if (cmd === "app_update_check") {
@@ -675,6 +678,36 @@ test("a window opened during a running setup says the update is in progress, not
     assert.equal(a.node("machine-details").textContent, "Computer information is unavailable while setup is incomplete.");
     assert.equal(a.calls.some(call => call.op === "install" || call.op === "status"), false);
   } finally { a.dom.window.close(); }
+});
+
+test("the terminal command note waits for Home after updating and appears on only one launch", async () => {
+  let claims = 0;
+  const options = { commandLineUnavailable: true, takeCommandLineNote: () => ++claims === 1 };
+  const updating = await app({ ...options, appVersion: "0.197.1", appReceipt: { schema: 1, from: "0.197.0", target: "0.197.1", phase: "installed", reopen: true } });
+  try {
+    assert.equal(updating.node("connection-title").textContent, "Cotal is being updated");
+    assert.equal(updating.node("connection-description").textContent, "Restarting the background service…");
+    assert.equal(updating.node("command-line-note").hidden, true);
+    assert.equal(claims, 0);
+  } finally { updating.dom.window.close(); }
+
+  const first = await app(options);
+  try {
+    const note = first.node("command-line-note");
+    assert.equal(note.hidden, false);
+    assert.equal(note.textContent, COMMAND_LINE_UNAVAILABLE_NOTE);
+    assert.equal(note.getAttribute("role"), "status");
+    assert.equal(first.node("notice").classList.contains("error"), false);
+    await first.click("view-settings");
+    assert.equal(note.hidden, true);
+    await first.click("view-connection");
+    assert.equal(note.hidden, false);
+    assert.equal(claims, 1);
+  } finally { first.dom.window.close(); }
+
+  const later = await app(options);
+  try { assert.equal(later.node("command-line-note").hidden, true); }
+  finally { later.dom.window.close(); }
 });
 
 test("computer name edits save, cancel and reject invalid input before request", async () => {
