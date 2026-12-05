@@ -6679,6 +6679,8 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
               }
               const code = await new Promise<number | null>((resolve, reject) => { updater.once("error", reject); updater.once("close", resolve); });
                console.log("RH self-update", JSON.stringify({ code, output }));
+               assert.doesNotMatch(output, new RegExp(`Managers outside the machine daemon were not all read[^\\n]*Manager pid ${manager.pid}(?:\\D|$)`));
+               assert.doesNotMatch(output, new RegExp(`kill -TERM ${manager.pid}(?:\\D|$)`));
                if (retainedIncompatibleWorker) {
                  assert.notEqual(code, 0, "an incompatible worker must fail the update");
                  assert.match(output, /owner supports \[1\]; worker requires one of \[2\]/);

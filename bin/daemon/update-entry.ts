@@ -589,13 +589,18 @@ const composed: Command = { ...command, async run(args) {
     if (typeof flags.creds === "string") return;
     try {
       const hosted = new Set<string | undefined>();
+      let daemonOwnsHostedManagers = false;
       if (targetReceipt?.daemon) {
-        const daemon = await queryDaemon({ paths: daemonPaths() });
+        const paths = daemonPaths();
+        const daemon = await queryDaemon({ paths });
         if (!daemon.ok) throw new Error(`machine daemon custody is unreadable: ${daemon.error.message}`);
+        if (daemon.result.pid !== targetReceipt.daemon.pid) throw new Error("machine daemon lifetime changed during Manager observation");
+        assertUpdateDaemon(targetReceipt.daemon, paths);
+        daemonOwnsHostedManagers = Array.isArray(daemon.result.managers);
         if (legacyMachineConnectionVersion(daemon.result.version)) legacyOwner = daemon.result.pid;
         for (const manager of daemon.result.managers ?? []) hosted.add(manager.instanceId);
       }
-      for (const manager of localUpdateManagers(flags, logicalExecutionEntry())) {
+      for (const manager of localUpdateManagers(flags, logicalExecutionEntry(), undefined, daemonOwnsHostedManagers)) {
         if (manager.ownership !== "foreign" && hosted.has(manager.instanceId)) continue;
         await readUpdateManagerContinuity(manager, flags, retainedReads, { retainGraph: true });
       }
