@@ -117,6 +117,23 @@ function linuxHandoff(host: UpdateHost, state: Attempt, latest: string, restore:
   }
 }
 
+function spawnDetachedFixtureUpdater(host: UpdateHost, observe: ObserveWrite | undefined, home: string, onSpawn: (child: ChildProcess) => void) {
+  return new Promise<{ code: number | null; output: string }>(resolve => {
+    const logPath = join(home, "update-attempt.log");
+    const outputFd = observeWrite(observe, home, () => openPrivateAppend(logPath));
+    let child: ChildProcess;
+    try {
+      observeWrite(observe, home, () => ftruncateSync(outputFd, 0));
+      const entry = logicalExecutionEntry() ?? fileURLToPath(new URL("../cotal.js", import.meta.url));
+      child = spawn(host.node ?? process.execPath, [entry, "update", "--self"], { env: { ...process.env, COTAL_NO_UPDATE_CHECK: "1", COTAL_AUTO_UPDATE: "1" }, stdio: ["ignore", outputFd, outputFd], detached: true, windowsHide: true });
+    } finally { closeSync(outputFd); }
+    onSpawn(child);
+    const readOutput = () => { try { return readFileSync(logPath, "utf8").slice(-4000); } catch { return "update log unavailable"; } };
+    child.once("error", error => resolve({ code: null, output: error.message }));
+    child.once("close", code => resolve({ code, output: readOutput() }));
+  });
+}
+
 /** Schedule only the existing updater. Manager preparation holds its native empty-seat admission fence. */
 export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { status(): DaemonUpdateStatus; check(): Promise<DaemonUpdateStatus>; updating(): boolean; close(): Promise<void> } {
   const desktop = existsSync(fileURLToPath(new URL("../../desktop-runtime.json", import.meta.url)));
@@ -252,18 +269,8 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         if (handoff.state) { state = handoff.state; persist(); }
         return;
       }
-      const ended = await new Promise<{ code: number | null; output: string }>(resolve => {
-        const logPath = join(homeCotalDir(), "update-attempt.log");
-        const outputFd = observeWrite(observe, home, () => openPrivateAppend(logPath));
-        observeWrite(observe, home, () => ftruncateSync(outputFd, 0));
-        // A daemon loaded from a retained generation starts the updater at the installed entry: the
-        // generation's own bootstrap is not an installation, and its updater refuses to stage from it.
-        child = spawn(host.node ?? process.execPath, [logicalExecutionEntry() ?? fileURLToPath(new URL("../cotal.js", import.meta.url)), "update", "--self"], { env: { ...process.env, COTAL_NO_UPDATE_CHECK: "1", COTAL_AUTO_UPDATE: "1" }, stdio: ["ignore", outputFd, outputFd], detached: true, windowsHide: true });
-        closeSync(outputFd);
-        const readOutput = () => { try { return readFileSync(logPath, "utf8").slice(-4000); } catch { return "update log unavailable"; } };
-        child.once("error", error => resolve({ code: null, output: error.message }));
-        child.once("close", code => resolve({ code, output: readOutput() }));
-      });
+      if (!host.testDetachedUpdater) return;
+      const ended = await spawnDetachedFixtureUpdater(host, observe, home, started => { child = started; });
       child = undefined;
       if (closed && host.node) return;
       const recorded = JSON.parse(readFileSync(join(homeCotalDir(), "update-attempt.json"), "utf8")) as Attempt;

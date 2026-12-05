@@ -141,21 +141,21 @@ function settleLinuxUpdate(): "absent" | "pending" | "settled" {
   const sameBoot = r.boot === boot();
   const state = sameBoot ? unitState(r) : undefined;
   const stateName = state ? `${state.get("ActiveState")}/${state.get("SubState")}` : "not loaded";
-  if (state) {
-    let matches: boolean;
-    try { matches = matchesReceipt(r, state); }
-    catch { throw custodyFailure(r, `${stateName}; runtime properties could not be verified`, identifiesUnit(r, state)); }
-    if (!matches) throw custodyFailure(r, `${stateName}; properties differ from the receipt`, identifiesUnit(r, state));
-  }
   const terminal = !state || state.get("MainPID") === "0" && ["exited", "failed", "dead"].includes(state.get("SubState") ?? "");
+  let trustedResult = false;
+  if (state) {
+    try { trustedResult = matchesReceipt(r, state); }
+    catch { throw custodyFailure(r, `${stateName}; runtime properties could not be verified`, identifiesUnit(r, state)); }
+    if (!trustedResult && !stoppedChangedUnit(r, state, terminal)) throw custodyFailure(r, `${stateName}; properties differ from the receipt`, identifiesUnit(r, state));
+  }
   if (!terminal && state?.get("Result") !== "timeout" && (r.deadline === undefined || Date.now() <= r.deadline)) return "pending";
   const attempt = JSON.parse(readFileSync(attemptPath(), "utf8")) as Attempt;
-  const result = state?.get("Result");
+  const result = trustedResult ? state?.get("Result") : undefined;
   if (!terminal && result !== "timeout") throw custodyFailure(r, `${stateName}; the updater is still present past its runtime limit`, true);
   let drained: boolean;
   try { drained = terminal && (!sameBoot || drainExitedUnit(r, state)); }
   catch { throw custodyFailure(r, `${stateName}; updater cgroup could not be inspected`, !!state); }
-  if (result === "timeout" || !state || result !== "success" && (!drained || !attempt.deferred && attempt.next !== Number.MAX_SAFE_INTEGER)) {
+  if (result === "timeout" || !trustedResult || result !== "success" && (!drained || !attempt.deferred && attempt.next !== Number.MAX_SAFE_INTEGER)) {
     const reason = result === "timeout" || attempt.result.startsWith(linuxUpdateTimeout)
       ? `${linuxUpdateTimeout}${drained ? "; updater stopped" : ""}` : "Automatic updater ended before completing";
     recordInterruption(r, reason, attempt);
@@ -169,6 +169,12 @@ function settleLinuxUpdate(): "absent" | "pending" | "settled" {
   if (state) try { native("systemctl", [state.get("ActiveState") === "failed" ? "reset-failed" : "stop", unit(r)]); }
   catch { /* An empty transient unit can also disappear when its user manager exits. */ }
   return "settled";
+}
+
+/** A stopped owned unit can have changed runtime policy, but it can no longer run update work. */
+function stoppedChangedUnit(r: Receipt, state: Map<string, string>, terminal: boolean): boolean {
+  return terminal && identifiesUnit(r, state) && ["inactive", "failed"].includes(state.get("ActiveState") ?? "") &&
+    ["", group(r)].includes(state.get("ControlGroup") ?? "unknown") && groupEmpty(r);
 }
 
 function recordInterruption(r: Receipt, reason: string, attempt = JSON.parse(readFileSync(attemptPath(), "utf8")) as Attempt): void {
