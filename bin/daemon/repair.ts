@@ -97,7 +97,7 @@ export interface RepairOptions {
   readonly peerPid?: PeerPid;
   readonly report?: (line: string) => void;
   readonly onlyHostedRegistrations?: boolean;
-  readonly removalSpace?: string;
+  readonly repairSpace?: string;
 }
 
 const APPLICATIONS: Record<string, string> = { claude: "Claude Code", codex: "Codex", hermes: "Hermes", jcode: "Jcode", opencode: "OpenCode", pi: "pi" };
@@ -321,7 +321,8 @@ function spacesStep(status: DaemonStatus | undefined): RepairStep {
 }
 
 /** Disconnect's refusal when the cleanup record names an older instance than the current one. */
-const staleCleanup = (manager: HostedManager): boolean => /Manager cleanup identity differs from its recorded instance/.test(`${manager.reason ?? ""} ${manager.lastRefusal ?? ""}`);
+const staleCleanup = (manager: HostedManager): boolean => manager.startupFailure === "manager-cleanup-repair-required"
+  || /Manager cleanup identity differs from its recorded instance/.test(`${manager.reason ?? ""} ${manager.lastRefusal ?? ""}`);
 
 /** One step per space with an old registration of this computer's agent host left in it. */
 function staleCleanupSteps(status: DaemonStatus | undefined, onlyHosted: boolean): RepairStep[] {
@@ -413,9 +414,9 @@ export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
 
 function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
   const plan = planFrom(probe, opts.version, opts.onlyHostedRegistrations);
-  if (opts.removalSpace === undefined) return plan;
-  const steps = plan.steps.filter(step => step.step === "stale-registration" && step.disconnected === true && step.space === opts.removalSpace);
-  return { steps, digest: digestOf(steps, opts.removalSpace) };
+  if (opts.repairSpace === undefined) return plan;
+  const steps = plan.steps.filter(step => step.step === "stale-registration" && step.space === opts.repairSpace);
+  return { steps, digest: digestOf(steps, opts.repairSpace) };
 }
 
 /** Why a step did not finish, in words the window can show, and what the person can do next. */
@@ -493,7 +494,7 @@ export async function startSpaces(step: RepairStep, read: () => Promise<DaemonSt
 export async function applyRepair(opts: RepairOptions & { readonly digest: string; readonly consent: readonly RepairConsent[]; readonly throwOnFailure?: boolean; readonly onFailure?: (error: unknown) => void; readonly scope?: RepairScope }): Promise<RepairResult> {
   const scoped = (plan: RepairPlan) => opts.scope ? scopePlan(plan, opts.scope) : plan;
   let probe = await probeRepair(opts);
-  const pending = probe.status?.account?.spaces.find(row => row.removal?.state === "running" && (!opts.removalSpace || row.space === opts.removalSpace)
+  const pending = probe.status?.account?.spaces.find(row => row.removal?.state === "running" && (!opts.repairSpace || row.space === opts.repairSpace)
     && (!opts.scope || opts.scope.spaces.has(row.space)));
   if (pending) {
     await managerViaDaemon(opts, { op: "manager-status", space: pending.space, afterRemoval: true });

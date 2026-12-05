@@ -17,7 +17,7 @@ async function run(answer: Answer | undefined, read: StaleCleanup | null = stale
     intended: () => { order.push("intent"); return intended; },
     read: () => read ?? undefined, verifyAuthority: authority,
     deregister: async request => { order.push("deregister"); sent.push(request); return answer!(request); },
-    rebind: current => { rebound.push(current); }, start: async () => { starts++; },
+    rebind: current => { assert.ok(current); rebound.push(current); }, start: async () => { starts++; },
     finishDisconnect: async () => { disconnects++; },
   });
   return { outcome, sent, rebound, starts, disconnects, order };

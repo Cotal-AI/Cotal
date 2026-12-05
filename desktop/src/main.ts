@@ -959,7 +959,7 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
   detail.append(dot, `${status}${reason ? `: ${reason}` : ""}`);
   const restore = accountRow?.observed === "removed on this computer";
   const recovery = accountRow?.custodyRecovery;
-  const fix = accountRow && (accountRow.lastRefusal || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined;
+  const fix = accountRow && (accountRow.lastRefusal || accountRow.hostingNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined;
   const label = fix?.label ?? (restore ? "Add" : "Remove");
   const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
   button.addEventListener("click", () => {
@@ -1384,7 +1384,8 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
     computerRows.clear(); connections.clear();
     const stale = new Set((Array.isArray(status.managers) ? status.managers : []).filter(manager => manager.hostingIntent === false && manager.lastRefusal === "Manager cleanup identity differs from its recorded instance").map(manager => manager.space));
     const spaces = computerAccount.spaces.map(row => row.desired === false && row.lastRefusal === "disconnect refused; inspect daemon status before retrying" && stale.has(row.space)
-      ? { ...row, removalNeedsRepair: true as const } : row);
+      ? { ...row, removalNeedsRepair: true as const } : row.desired && Array.isArray(status.managers) && status.managers.some(manager => manager.space === row.space && manager.startupFailure === "manager-cleanup-repair-required")
+        ? { ...row, hostingNeedsRepair: true as const } : row);
     for (const row of computerSpaces({ spaces })) {
       computerRows.set(row.space, row);
       connections.set(row.space, !row.lastRefusal && row.observed === "connected" && observedReadySpaces.includes(row.space) ? "launch-ready" : row.observed);
