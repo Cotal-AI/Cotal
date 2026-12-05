@@ -35,6 +35,7 @@ import { serveDaemon } from "./server.js";
 import { waitForLockHolder } from "./lock-wait.js";
 import { loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, daemonConnectionLost, isDaemonConnectBusy, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
+import { confirmStart, watchStartExit } from "./start-confirmation.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, daemonServeArgv, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, recordedUnit, repairMissingInstalledProgram, startInstalled, stopInstalled } from "./install.js";
 import { verifyStartingLinuxServiceNode } from "./install-service-node.js";
 import { isDarwinNativeDaemon } from "./install-darwin.js";
@@ -155,7 +156,7 @@ function statusView(s: DaemonStatus): Report {
     ...(s.runtimeNotice ? [{ title: "Service runtime", blocks: [{ kind: "lines" as const, lines: [s.runtimeNotice] }] }] : []),
     ...(s.vitals ? [{ title: "Computer vitals", blocks: [{ kind: "fields" as const, rows: [["Sampled", s.vitals.sampledAt], ["CPU", `${s.vitals.cpu.logicalCount} logical, ${s.vitals.cpu.utilisationPercent.toFixed(1)}% over ${s.vitals.cpu.intervalMs}ms`], ...(s.vitals.cpu.load1 !== undefined ? [["Load (1/5/15m)", `${s.vitals.cpu.load1} / ${s.vitals.cpu.load5} / ${s.vitals.cpu.load15}`]] : []), ["Memory", capacityText(s.vitals.memory.totalBytes, s.vitals.memory.availableBytes)], ["System uptime", uptimeText(s.vitals.uptimeSeconds)], ...s.vitals.filesystems.map(fs => [fs.mount, capacityText(fs.totalBytes, fs.freeBytes)])] as [string, string][] }] }] : []),
     ...(s.vitalsError ? [{ title: "Computer vitals error", blocks: [{ kind: "lines" as const, lines: [s.vitalsError] }] }] : []),
-    ...(s.update ? [{ title: "Updates", blocks: [{ kind: "fields" as const, rows: [["Current", s.update.current], ["Latest seen", s.update.latest ?? "unknown"], ["Last check", s.update.lastCheck ?? "not checked"], ["Automatic updates", s.update.automatic ? "on" : "off"], ["Last result", s.update.lastResult], ["Failures", String(s.update.failures)], ["Next attempt", s.update.nextAttempt ?? "none"]] as [string, string][] }] }] : []),
+    ...(s.update ? [{ title: "Updates", blocks: [{ kind: "fields" as const, rows: [["Current", s.update.current], ["Latest seen", s.update.latest ?? "unknown"], ["Last check", s.update.lastCheck ?? "not checked"], ["Automatic updates", s.update.automatic ? "on" : "off"], ["Last result", s.update.lastResult], ["Failures", String(s.update.failures)], ...(s.update.fallback ? [["Release that did not start", `${s.update.fallback.version}: ${s.update.fallback.reason}. Its error text is in the service log (journalctl --user -u cotal-daemon on Linux, daemon.log in the daemon folder on macOS)`]] as [string, string][] : []), ["Next attempt", s.update.nextAttempt ?? "none"]] as [string, string][] }] }] : []),
     ...(s.account ? (s.account.accounts?.length ? s.account.accounts : [s.account]).map(account => ({ title: `Account computer${account.machineId ? `: ${account.machineId}` : ""}`, blocks: [{ kind: "fields" as const, rows: [["Computer", account.machineId ?? "not registered"], ["Mode", account.mode], ["Host support", account.hostSupport], ["Last registration", account.lastRegistration ?? "none"], ["Desired revision", String(account.desiredRevision ?? "unknown")], ...(account.message ? [["Next", account.message]] : []), ...(account.spaces.some(space => space.lastRefusal === "no available application") ? [["Next", `Install an agent application, then run \`cotal daemon setup${(s.account?.accounts?.length ?? 0) > 1 && account.idpUrl ? ` --idp ${account.idpUrl}` : ""}\` again in a terminal that finds it.`]] : []), ...account.spaces.map((space) => [space.space, `${space.desired ? "desired" : "connected here, not in the account's list"}: ${space.observed}${space.lastRefusal ? ` (${space.lastRefusal})` : ""}${space.custodyRecovery ? "; open the app and choose Move to this account to confirm moving this connection" : ""}${space.machineService === "approval-pending" ? "; machine status service waits for the space owner's approval" : space.machineService ? `; machine status service ${space.machineService}` : ""}`])] as [string, string][] }] })) : []),
     ...(s.agents ?? []).map(inventory => ({ title: `Agents: ${inventory.space}`, blocks: inventory.state === "unreadable"
       ? [{ kind: "lines" as const, lines: [inventory.message] }]
@@ -740,6 +741,7 @@ async function prepareInstalledActivation(running: Awaited<ReturnType<typeof ser
 }
 
 async function prepareDaemonStartup(args: ParsedArgs) {
+  watchStartExit();
   const { recoverInterruptedUpdate, updateRuntime } = await import("@cotal-ai/cli/update");
   const { recoverExecutionUpdate, executionInstallRoot } = await import("./execution-update.js");
   const { cleanupExecutionStore } = await import("../execution-store.js");
@@ -809,6 +811,7 @@ async function serveWorkerOwner(running: Awaited<ReturnType<typeof serveDaemon>>
   recordWorkerStartup(paths);
   if (!notifySystemd("--ready", "--status=Daemon worker is ready")) { await running.close(true); throw new Error("could not notify systemd that the daemon owner is ready"); }
   process.stdout.write(`daemon ready at ${running.paths.socket}\n`);
+  await confirmStart(running.paths);
   void observe();
   const stop = () => { abort(); void running.close(); };
   process.once("SIGTERM", stop);
@@ -891,6 +894,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     throw new Error("could not notify systemd that the daemon is ready");
   }
   process.stdout.write(`daemon ready at ${running.paths.socket}\n`);
+  await confirmStart(running.paths);
   const ownership = observe();
   await new Promise<void>((resolve, reject) => {
     let closed = false;

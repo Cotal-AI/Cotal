@@ -42,6 +42,7 @@ import {
   observeUnownedRecovery,
   UnreadableConnectorSelection,
 } from "@cotal-ai/workspace";
+import { reportEarlierFallback } from "./update-fallback-notice.js";
 import { resumePublishedUpdate, retainUnusableRecovery } from "../lib/update-recovery-state.js";
 import { keepRestorePending } from "../lib/update-restore-pending.js";
 export { RestoreAdmissionPending } from "../lib/update-restore-pending.js";
@@ -669,6 +670,7 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
     }
     if (upgrading) {
       reportConnectorAccessRestored(rt, permissionsRestored);
+      reportEarlierFallback(latest.version, rt);
       const code = await withPosixGateScratch(undefined, () => upgradeAndReconcile(latest.version, current, rt, target, preflightChanged, !permissionsRestored));
       if (code === 0 && rt.env.COTAL_AUTO_UPDATE !== "1") rt.generationWaited = true;
       return code;

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { executionBinding, executionLaunchBinding, executionDescriptorPath, executionLocation, executionRecord, executionSha256, executionShared, executionStore, protectedExecutionEntry, selectExecutionProgram, type ExecutionBinding, type ExecutionDescriptor } from "./cotal.js";
+import { executionBinding, executionLaunchBinding, executionDescriptorPath, executionLocation, executionRecord, executionSha256, executionShared, executionStore, leftGeneration, protectedExecutionEntry, replacedGeneration, selectExecutionProgram, type ExecutionBinding, type ExecutionDescriptor } from "./cotal.js";
 import { assertWritableExecutionDirectory, retainExecutionGeneration, type RetainedExecutionGeneration, writableExecutionStore, writeExecutionDescriptor } from "./execution-store.js";
 
 interface ExecutionTransaction {
@@ -78,8 +78,10 @@ export function publishExecutionTransaction(installed: string, path: string, res
   const meta = JSON.parse(manifest) as { name?: unknown; version?: unknown };
   if (meta.name !== "cotal-ai" || typeof meta.version !== "string") throw new Error("invalid execution publication manifest");
   const finalBinding: ExecutionBinding = { name: "cotal-ai", version: meta.version, bootstrapSha256: executionSha256(bootstrap) };
+  const replaced = replacedGeneration(installed, record.previous.descriptor);
   const descriptor: ExecutionDescriptor | null = restore ? record.previous.descriptor : {
     v: 1, binding: finalBinding, ...(record.launchEntry ? { launch: executionLaunchBinding(installed, record.launchEntry) } : {}), generation: { id: record.target.id, version: record.target.version, inventorySha256: record.target.inventorySha256 },
+    ...(replaced ? { previous: { id: replaced.id, version: replaced.version, inventorySha256: replaced.inventorySha256 } } : {}),
   };
   if (descriptor) {
     const transitional: ExecutionDescriptor = { ...descriptor, binding: current, bindings: [
@@ -143,6 +145,10 @@ export function retireSupersededExecutionDescriptor(installed: string): boolean 
   }
   const selected = selectExecutionProgram(installed);
   if (selected.retained) return false;
+  // A generation the start guard left also selects the installed tree. Its descriptor stays: a published
+  // bootstrap with no descriptor is refused, and the descriptor is what names the generation to ignore.
+  const descriptor = executionRecord(descriptorPath) as ExecutionDescriptor;
+  if (leftGeneration(installed, descriptor.generation.id)) return false;
   rmSync(descriptorPath, { force: true });
   return true;
 }

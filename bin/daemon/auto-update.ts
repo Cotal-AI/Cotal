@@ -3,7 +3,7 @@ import { readFileSync, existsSync, closeSync, ftruncateSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { openPrivateAppend, writeSecretFileAtomic } from "@cotal-ai/core";
-import { homeCotalDir, isDiskFull, isWaitingRestore, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS, waitingRestore } from "@cotal-ai/workspace";
+import { homeCotalDir, isDiskFull, readUpdateFallback, type UpdateFallback, isWaitingRestore, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS, waitingRestore } from "@cotal-ai/workspace";
 import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
@@ -22,7 +22,7 @@ function reconciliationPending(version: string): boolean {
   }
 }
 
-interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; linuxInterrupted?: boolean; }
+interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; linuxInterrupted?: boolean; fallback?: UpdateFallback; }
 function idleAttempt(state: Attempt, error: unknown): Attempt {
   const reason = error instanceof Error ? error.message : String(error);
   return { ...state, result: isWorkflowUpdateWait(reason) ? reason : `waiting for idle Managers: ${reason}`, next: Date.now() + 60_000 };
@@ -36,6 +36,11 @@ async function refreshWorkflowAttempt(state: Attempt, file: string, read?: () =>
     if (recorded.version === state.version && recorded.result === state.result && recorded.next === state.next) return { ...state, result: reason ?? "Hosted workflow finished. Waiting for the next update attempt." };
   } catch { /* Leave an unreadable or removed attempt untouched. */ }
   return state;
+}
+/** The fallback fact applies while the release that did not start is still the newest one seen. */
+function fallbackFor(state: Attempt, latest: string | undefined): UpdateFallback | undefined {
+  const fallback = readUpdateFallback(state.fallback);
+  return fallback && latest !== undefined && fallback.version === latest ? fallback : undefined;
 }
 const failureLimit = (version: string) => `version ${version} failed twice; waiting for a newer version or manual update`;
 
@@ -89,7 +94,7 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
       if (!retiring || state.failures === 0) reason = waiting ? decision.instruction : `automatic updates ${retiring ? "can resume" : "paused"}: installed ${recovery.installed}; ${recovery.reason}; ${decision.instruction}`;
     }
     capped = automatic && state.version !== undefined && state.failures >= 2 && (!cached?.latest || cached.latest === state.version) && (!decision || decision.action === "retire");
-    if (capped && state.version && !state.result.startsWith(linuxUpdateTimeout)) reason = failureLimit(state.version);
+    if (capped && state.version && !state.result.startsWith(linuxUpdateTimeout) && fallbackFor(state, state.version) === undefined) reason = failureLimit(state.version);
     if (linuxUnresolved) { automatic = false; reason = state.result.startsWith(linuxUpdateTimeout) ? `${state.result}. ${linuxUnresolved}` : linuxUnresolved; }
     if (process.platform === "win32" && readWindowsUpdatePause()) { automatic = false; reason = WINDOWS_INTERRUPTED_UPDATE; }
   } catch (error) { automatic = false; reason = `automatic updates paused: ${String(error)}`; }
@@ -106,7 +111,7 @@ function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolea
   }
   if (!["linux", "darwin", "win32"].includes(process.platform)) reason = `${reason}. Automatic installation is unavailable on ${process.platform === "win32" ? "Windows" : process.platform} in this release. Run \`cotal update --self\` here`;
   if (desktop) reason = "update the desktop app with its signed platform installer";
-  return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(!capped && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
+  return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(fallbackFor(state, cached?.latest ?? state.version) ? { fallback: fallbackFor(state, cached?.latest ?? state.version) } : {}), ...(!capped && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
 }
 
 function linuxHandoff(host: UpdateHost, state: Attempt, latest: string, restore: boolean, observe?: ObserveWrite) {
@@ -237,8 +242,8 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     if (!latest || !restoring && cached?.error) { state = { ...state, result: cached?.error ?? "registry check unavailable", next: Date.now() + UPDATE_HOUR_MS }; persist(); return; }
     if (!restoring) {
       const reconciling = !retiring && !newerUpdate(latest, host.version) && reconciliationPending(host.version);
-      if (state.version !== latest) state = { version: latest, failures: 0, result: "new release observed", next: 0 };
-      if (state.failures >= 2) { state = { ...state, result: state.result.startsWith(linuxUpdateTimeout) ? state.result : failureLimit(latest), next: Date.now() + UPDATE_DAY_MS }; persist(); return; }
+      if (state.version !== latest) state = { version: latest, failures: 0, result: "new release observed", next: 0, ...(state.fallback ? { fallback: state.fallback } : {}) };
+      if (state.failures >= 2) { state = { ...state, result: state.result.startsWith(linuxUpdateTimeout) || fallbackFor(state, latest) ? state.result : failureLimit(latest), next: Date.now() + UPDATE_DAY_MS }; persist(); return; }
       if (!retiring && !reconciling && !newerUpdate(latest, host.version)) { state = { ...state, result: "up to date", next: Date.now() + UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS }; persist(); return; }
       if (!retiring && !reconciling && Date.now() - (cached?.firstSeenAt ?? Date.now()) < UPDATE_HOUR_MS) { state = { ...state, result: "waiting for release hold", next: (cached?.firstSeenAt ?? Date.now()) + UPDATE_HOUR_MS }; persist(); return; }
     }

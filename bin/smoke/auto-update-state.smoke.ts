@@ -16,6 +16,17 @@ const updater = automaticUpdates({ version: "1.0.0", eligible: () => eligible, p
 try {
  assert.equal(updater.status().failures, 2);
  const { recordUpdateCompletion, writeUpdateRecovery, clearUpdateRecovery } = await import("@cotal-ai/workspace");
+ const fallback = { version: "2.0.0", to: "1.0.0", reason: "3 starts in a row ended with an error before the daemon answered", at: "2026-12-05T04:00:00.000Z" };
+ const sentence = "Cotal 2.0.0 did not start, so Cotal went back to 1.0.0. It will not install 2.0.0 again by itself; a newer version will be taken when there is one.";
+ writeFileSync(path, JSON.stringify({ version: "2.0.0", failures: 2, result: sentence, next: Date.now() + 86_400_000, fallback }));
+ {
+  const { writeFileSync: write } = await import("node:fs");
+  write(join(home, "update-check.json"), JSON.stringify({ v: 1, latest: "2.0.0", checkedAt: Date.now(), attemptedAt: Date.now(), firstSeenAt: Date.now() - 7_200_000 }));
+ }
+ assert.equal(updater.status().lastResult, sentence, "the cap text does not replace the fallback sentence while the failed release is the newest");
+ assert.deepEqual(updater.status().fallback, fallback);
+ writeFileSync(path, JSON.stringify({ version: "2.0.0", failures: 2, result: "failed twice", next: Date.now() + 3600_000 }));
+ assert.equal(updater.status().fallback, undefined, "an old record without the field shows what it showed before");
  recordUpdateCompletion("2.0.0", "updated to 2.0.0", true);
  assert.equal(updater.status().failures, 0);
  assert.ok(updater.status().lastResult.startsWith("updated to 2.0.0"));
