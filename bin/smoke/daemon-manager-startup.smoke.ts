@@ -28,6 +28,8 @@ const payload = `import { readFileSync } from 'node:fs';
 if (process.argv.includes('__machine-manager')) {
   const mode = () => readFileSync(${JSON.stringify(control)}, 'utf8');
   if (mode() === 'outage') process.send({ kind: 'manager-start-failure', code: 'space-unavailable' }, () => process.exit(1));
+  else if (mode() === 'sign-in') process.send({ kind: 'manager-refusal', reason: 'idp request to the sign-in host timed out', terminal: false, code: 'space-unavailable', cause: 'sign-in-unreachable' }, () => process.exit(1));
+  else if (mode() === 'authority') process.send({ kind: 'manager-refusal', reason: 'the space authority did not answer', terminal: false, code: 'space-unavailable' }, () => process.exit(1));
   else {
     process.stderr.write('Error: Cannot find module node-pty (synthetic crash)\\n');
     const timer = setInterval(() => { if (mode() === 'crash') { clearInterval(timer); process.exit(3); } }, 50);
@@ -74,10 +76,35 @@ try {
   } finally { writeFileSync(control, "crash"); }
   const crashed = await restart;
   assert.equal(crashed.state, "restarting");
+  assert.equal(crashed.startupCause, undefined, "a crash is not a sign-in outage");
   assert.match(crashed.lastExit ?? "", /^Manager exited \(code 3\)/);
   assert.equal(crashed.startupFailure, "start-failed", "a restarting Manager carries its typed start failure, which the app reads instead of the reason text");
   assert.equal(crashed.connection, undefined, "a non-network crash does not restore the previous outage");
   console.log("PASS hosted outage is cleared on relaunch and a later crash cannot restore it");
+
+  const { createAccountReconciler } = await import("../daemon/account-reconcile.js");
+  const account = { idpUrl: idp, issuer: idp, sub: "fixture", ownerKey: "owner-key", catalogUrl: `${idp}/spaces` };
+  mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, "daemon", "account-spaces.json"), JSON.stringify({ v: 1, spaces: { "startup-proof": { owner: account.ownerKey, id: "startup-proof", revision: 1 } } }), { mode: 0o600 });
+  const reported = () => createAccountReconciler(home, { status: () => ({ state: "not-requested" }) } as never, managers as never)
+    .managerStartFailures(account as never, [{ id: "startup-proof", slug: "startup-proof" }]);
+  writeFileSync(control, "authority");
+  const authority = await managers.start("startup-proof");
+  assert.equal(authority.state, "restarting");
+  assert.equal(authority.startupFailure, "space-unavailable");
+  assert.equal(authority.startupCause, undefined, "an authority outage is not the sign-in provider's");
+  const withoutCause = JSON.stringify(reported());
+  writeFileSync(control, "sign-in");
+  const signIn = await managers.start("startup-proof");
+  assert.equal(signIn.state, "restarting");
+  assert.equal(signIn.startupFailure, "space-unavailable");
+  assert.equal(signIn.startupCause, "sign-in-unreachable", "the child's own mark reaches the Manager row");
+  assert.equal(JSON.stringify(reported()), withoutCause, "the account report is byte-identical with and without the sign-in cause");
+  assert.deepEqual(JSON.parse(withoutCause), [{ spaceId: "startup-proof", code: "space-unavailable", message: "Cotal cannot use this space from this computer right now.", action: "none" }]);
+  writeFileSync(control, "crash");
+  const after = await managers.start("startup-proof");
+  assert.equal(after.startupCause, undefined, "the next start that fails otherwise clears it");
+  console.log("PASS the sign-in cause stays on the Manager row and out of the account report");
 
   if (process.platform === "linux" || process.platform === "darwin") {
     process.execArgv.splice(0, process.execArgv.length, ...oldExec);

@@ -9,11 +9,9 @@ export function isCotalCloudIdp(provider: string | undefined): boolean {
 }
 /** What a space shows while its agent host cannot start because the sign-in service does not answer. */
 export const SIGN_IN_UNREACHABLE = "Can't reach the sign-in service. Cotal keeps trying by itself.";
-/** A Manager the service is restarting because the sign-in service did not answer. It reads the service's typed start failure and never its reason text. A lost connection to the space's broker is reported apart, as `connection`. */
+/** A Manager the service is restarting because the sign-in service did not answer. It reads the service's own `startupCause`, which only that case sets, and never a reason text or the shared start failure code. */
 export function signInUnreachable(manager: unknown): boolean {
-  if (!manager || typeof manager !== "object") return false;
-  const m = manager as Record<string, unknown>;
-  return m.state === "restarting" && m.startupFailure === "space-unavailable" && m.connection === undefined;
+  return !!manager && typeof manager === "object" && (manager as Record<string, unknown>).startupCause === "sign-in-unreachable";
 }
 export interface SetupProgress { step: "install" | "sign-in" | "discover" | "manager" | "applications" | "register" | "connect"; outcome: string; detail: string; applications?: readonly string[] }
 export interface Frame { v: 1; event: "result" | "login-prompt" | "setup-progress" | "repair-progress" | "status"; watchMode?: string; progress?: SetupProgress; line?: string; ok?: boolean; result?: Record<string, unknown>; prompt?: Record<string, unknown>; error?: { code: string; message?: string; remedy?: string; agents?: readonly { space: string; name: string; application: string }[]; native?: { code: string; detail?: Record<string, unknown> }; detail?: Record<string, unknown> }; code?: string; message?: string }

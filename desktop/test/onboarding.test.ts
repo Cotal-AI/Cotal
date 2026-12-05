@@ -867,7 +867,7 @@ const SIGN_IN_WAIT = "Can't reach the sign-in service. Cotal keeps trying by its
 const UNREACHABLE_REASON = "idp request to the sign-in host/token timed out after 30000ms - the IdP is unreachable or not responding";
 
 test("a Manager restarting because the sign-in service does not answer shows one row, never the stopped screen", async () => {
-  const a = await app({ installed: true, managerRestarting: { reason: UNREACHABLE_REASON, startupFailure: "space-unavailable" } });
+  const a = await app({ installed: true, managerRestarting: { reason: UNREACHABLE_REASON, startupFailure: "space-unavailable", startupCause: "sign-in-unreachable" } });
   try {
     await a.click("login"); await a.login();
     await a.tick();
@@ -881,7 +881,7 @@ test("a Manager restarting because the sign-in service does not answer shows one
 });
 
 test("the sign-in wait leaves by itself when the next status no longer reports it", async () => {
-  const a = await app({ installed: true, managerRestarting: { reason: UNREACHABLE_REASON, startupFailure: "space-unavailable" } });
+  const a = await app({ installed: true, managerRestarting: { reason: UNREACHABLE_REASON, startupFailure: "space-unavailable", startupCause: "sign-in-unreachable" } });
   try {
     await a.click("login"); await a.login();
     await a.tick();
@@ -893,7 +893,7 @@ test("the sign-in wait leaves by itself when the next status no longer reports i
 });
 
 test("every other restarting Manager keeps the stopped screen", async () => {
-  for (const extra of [{ reason: "Manager exited (code 3)" }, { reason: UNREACHABLE_REASON, startupFailure: "start-failed" }, { reason: UNREACHABLE_REASON, startupFailure: "space-unavailable", connection: { state: "unreachable", reason: "127.0.0.1 is not answering" } }]) {
+  for (const extra of [{ reason: "Manager exited (code 3)" }, { reason: UNREACHABLE_REASON, startupFailure: "start-failed" }, { reason: UNREACHABLE_REASON, startupFailure: "space-unavailable" }, { reason: UNREACHABLE_REASON, startupFailure: "space-unavailable", connection: { state: "unreachable", reason: "127.0.0.1 is not answering" } }]) {
     const a = await app({ installed: true, managerRestarting: extra });
     try {
       await a.click("login"); await a.login();
@@ -904,11 +904,11 @@ test("every other restarting Manager keeps the stopped screen", async () => {
 });
 
 test("a reason that only reads like the sign-in wait does not change the screen", async () => {
-  const a = await app({ installed: true, managerRestarting: { reason: "the sign-in provider could not be reached", startupFailure: "start-failed" } });
+  const a = await app({ installed: true, managerRestarting: { reason: "the sign-in provider could not be reached", startupFailure: "space-unavailable" } });
   try {
     await a.click("login"); await a.login();
     await a.tick();
-    assert.notEqual(a.node("notice").textContent, SIGN_IN_WAIT, "the typed failure decides, not the words");
+    assert.notEqual(a.node("notice").textContent, SIGN_IN_WAIT, "the service's own cause decides, not the words or the shared code");
   } finally { a.dom.window.close(); }
 });
 
