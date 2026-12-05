@@ -883,6 +883,11 @@ or `systemctl` on PATH, `status` names `cotal daemon serve` as a foreground opti
 service does not start, inspect it with the `systemctl --user status` command shown in Next.
 A service receipt does not prove its unit file exists.
 
+If the Linux background service could not start its worker, `cotal daemon status` gives the
+reason and a `journalctl` command for the service. The JSON output includes the same reason
+and command. The service retries on its own. If the worker starts on a later attempt,
+status reports that recovery alongside the running service.
+
 On Linux, `daemon install` and `daemon uninstall` can recover after the daemon's local home was deleted when the surviving service source matches this installation. They verify the protected unit file and the user manager's loaded fragment, and refuse modified sources or drop-ins. A missing explicit `--daemon-home` leaf can also recover when its parent resolves and the surviving service verifies that same home; other daemon commands still require the directory. Installation restarts that verified service to rebuild its local state.
 For a first install with `--daemon-home`, create the directory with mode 0700 first. If the directory is absent and no unit survives for it, `daemon install` points to the missing directory.
 
