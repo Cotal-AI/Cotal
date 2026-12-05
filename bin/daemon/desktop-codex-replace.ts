@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { win32 } from "node:path";
-import { format, stripVTControlCharacters } from "node:util";
+import { stripVTControlCharacters } from "node:util";
 import { CommandFailure } from "@cotal-ai/workspace";
 
 export const codexWindowsInstaller = "https://chatgpt.com/codex/install.ps1";
@@ -15,11 +15,6 @@ const olderInstallLine = /^==> We found an older Codex install at (.+)$/;
 const questionLine = /\?\s*(?:\[[^\]]+\])?\s*:?$|\?[^\r\n]*:\s*$|\[(?:y(?:es)?\s*[/|]\s*n(?:o)?|n(?:o)?\s*[/|]\s*y(?:es)?)\]\s*:?$/i;
 const stopTimeoutMs = 10_000;
 const promptQuietMs = 750;
-function trace(message: string, ...args: unknown[]): void {
-  if (process.env.COTAL_SMOKE_CODEX_CONSOLE === "1" && process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted") {
-    process.stderr.write(`[Codex console] ${format(message, ...args)}\n`);
-  }
-}
 
 type Emit = (line: string) => void;
 
@@ -41,7 +36,6 @@ export function codexReplacementConsole(dir: string, write: Emit, progress: Emit
     } else if (line === npmPrompt && confirmed && !declinedNpm && replaced()) {
       declinedNpm = answered = true;
       write("n\r");
-      trace("declined npm removal after verifying the replacement");
     } else if (quiet || (questionLine.test(line) && (complete || ![replacePrompt, npmPrompt, launchPrompt].some(prompt => prompt !== line && prompt.startsWith(line))))) {
       return { question: line, installed: confirmed && completed && line === launchPrompt };
     }
@@ -134,7 +128,6 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     finally {
       agent.inSocket.destroy();
       agent._conoutSocketWorker.dispose();
-      trace("closed ConPTY input and scheduled output worker disposal (pid %d)", proc.pid);
     }
   };
   const prompts = codexReplacementConsole(dir, input => proc.write(input), progress, () => {
@@ -151,7 +144,6 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
       clearTimeout(timer);
       clearTimeout(promptTimer);
       clearInterval(watch);
-      trace("console settled: exit=%d, stop unconfirmed=%s", code, !!stopFailure);
       resolve({ code, stopFailure, timedOut, confirmed: prompts.confirmed, installed, unexpectedPrompt, tail: stripVTControlCharacters(output).split(/[\r\n]+/).map(clean).filter(line => line && !/^==> (?:Current PowerShell session:|Future PowerShell windows:)/i.test(line)).slice(-40) });
     };
     const stop = () => {
@@ -181,7 +173,6 @@ async function runReplacementConsole(powershell: string, taskkill: string, comma
     const watch = setInterval(() => { try { process.kill(caller, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") stop(); } }, 2_000);
     const exit = proc.onExit(({ exitCode }) => {
       exit.dispose();
-      trace("ConPTY output closed: pid=%d, exit=%d", proc.pid, exitCode);
       try { closeConsole(); } catch { /* The native console may already be gone. */ }
       recordExit(exitCode);
       if (!stopping) finish(exitCode);
