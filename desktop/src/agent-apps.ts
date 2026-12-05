@@ -224,9 +224,11 @@ export class AgentApps {
   async install(name: string, replace?: true): Promise<void> {
     if (this.busy || this.checkingAgain || this.readOnly) return;
     const active = this.activity.get(name);
-    if (replace && (name !== "codex" || (active?.kind !== "replace-required" && (active?.kind !== "update-failed" || active.recovery)))) return;
-    const folder = active?.kind === "replace-required" || active?.kind === "update-failed" ? active.folder : undefined;
-    const title = this.apps?.find(app => app.name === name)?.title ?? name;
+    const app = this.apps?.find(app => app.name === name);
+    const pending = typeof app?.pendingCodexUpdate === "string" && app.pendingCodexUpdate;
+    if (replace && (name !== "codex" || !(active?.kind === "replace-required" || active?.kind === "update-failed" && !active.recovery || !active && pending))) return;
+    const folder = active?.kind === "replace-required" || active?.kind === "update-failed" ? active.folder : pending || undefined;
+    const title = app?.title ?? name;
     const kind = replace ? "updating" : "installing";
     this.activity.set(name, { kind }); this.message = ""; this.host.changed();
     this.lastIdlePickup = -Infinity;
@@ -256,12 +258,14 @@ export class AgentApps {
       if (replace) {
         const failure = error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_FAILED" ? error : undefined;
         const recovery = failure?.detail?.recovery;
+        const output = failure?.detail?.output;
         const message = refusalMessage(error);
-        this.activity.set(name, { kind: "update-failed", message, folder, ...(recovery === "folder" || recovery === "check-again" ? { recovery } : {}) });
+        this.activity.set(name, { kind: "update-failed", message, folder, detail: typeof output === "string" ? output : detail, ...(recovery === "folder" || recovery === "check-again" ? { recovery } : {}) });
         this.host.announce(message);
       } else if (name === "codex" && error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_FAILED" && error.detail?.recovery === "check-again") {
         const message = refusalMessage(error);
-        this.activity.set(name, { kind: "update-failed", message, recovery: "check-again" });
+        const output = error.detail.output;
+        this.activity.set(name, { kind: "update-failed", message, recovery: "check-again", ...(typeof output === "string" ? { detail: output } : {}) });
         this.host.announce(message);
       } else if (name === "codex" && this.host.platform() === "win32" && error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_REQUIRED") {
         const folder = error.detail?.folder ?? /^Cannot replace older standalone install without confirmation: ([^\r\n]+)$/m.exec(detail ?? "")?.[1];

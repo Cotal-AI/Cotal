@@ -22,6 +22,7 @@ export interface AgentApp {
   readonly state: AgentAppState;
   readonly version?: string;
   readonly selectedByUpdate?: true;
+  readonly pendingCodexUpdate?: string;
   /** Required executables this account's PATH does not find. */
   readonly missing?: readonly string[];
   /** The maker's installer for this system: where it downloads from, and the executables it needs
@@ -158,10 +159,13 @@ async function row(app: Declared, path: string, verifiedCodexVersion?: string): 
   const selected = codexSelection(app, app.requires[0]!);
   const missing = app.requires.filter(command => !resolveOnPath(desktopAppBinary(app, command), env));
   const installer = system ? app.install?.installers[system] : undefined;
+  const pending = !selected?.updated && canReplaceCodex(app, installer) && win32.isAbsolute(process.env.LOCALAPPDATA ?? "")
+    ? pendingCodexReplacement(folder(installer.binDir)) : undefined;
   const needs = installer?.needs?.filter(command => !resolveOnPath(command, env));
   const base = {
     name: app.name, title: app.install?.title ?? app.name, ...(app.install ? { maker: app.install.maker } : {}),
     ...(selected?.updated ? { selectedByUpdate: true as const } : {}),
+    ...(pending ? { pendingCodexUpdate: pending.folder } : {}),
     ...(installer ? { install: { source: new URL(installer.script).host, ...(needs?.length ? { needs } : {}) } } : {}),
     ...(app.install?.signIn ? { signIn: true as const } : {}),
     ...(Object.hasOwn(OFFICIAL_CONNECTORS, app.name) && OFFICIAL_CONNECTORS[app.name] === app.pkg ? {} : { package: app.pkg }),
@@ -172,6 +176,16 @@ async function row(app: Declared, path: string, verifiedCodexVersion?: string): 
     signedIn(app, path),
   ]);
   return { ...base, ...(version ? { version } : {}), state: signed === true ? "signed-in" : signed === false ? "signed-out" : "installed" };
+}
+
+function canReplaceCodex(app: Declared, installer: HarnessInstaller | undefined): installer is HarnessInstaller {
+  return system === "win32" && app.name === "codex" && app.pkg === OFFICIAL_CONNECTORS.codex
+    && installer?.script === codexWindowsInstaller && installer.binDir === "%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin";
+}
+
+function pendingCodexReplacement(folder: string) {
+  const identity = codexReplacementIdentity(folder);
+  if (identity && readCodexReplacementJournal(folder)) return { folder, identity };
 }
 
 /** Every agent application and where it stands on this account. */
@@ -361,16 +375,15 @@ async function addToAccountPath(dir: string): Promise<string> {
 async function installAgentApp(app: Declared, download: Emit, emit?: Emit, replace?: true) {
   const { name } = app;
   const installer = system ? app.install?.installers[system] : undefined;
+  const canReplace = canReplaceCodex(app, installer);
+  if (replace && !canReplace) throw codexReplacementFailure("This installation of Cotal cannot replace the older Codex. Choose Check again.", "", "check-again");
   if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no installer for this operating system`);
-  const canReplace = system === "win32" && name === "codex" && app.pkg === OFFICIAL_CONNECTORS.codex
-    && installer.script === codexWindowsInstaller && installer.binDir === "%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin";
-  if (replace && !canReplace) throw codexReplacementFailure("This installation of Cotal cannot replace the older Codex.");
   if (replace) {
     const dir = folder(installer.binDir);
     const savedVersion = verifiedCodexReplacementVersion(dir);
     if (savedVersion) return { app: await row(app, await accountPath(), savedVersion) };
-    const resumed = codexReplacementIdentity(dir);
-    if (resumed && readCodexReplacementJournal(dir)) return await finishCodexReplacement(app, dir, "", download, resumed);
+    const resumed = pendingCodexReplacement(dir);
+    if (resumed) return await finishCodexReplacement(app, dir, "", download, resumed.identity);
     requireOlderCodexFolder(dir);
   }
   const before = await accountPath();
@@ -389,6 +402,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
       if (reported.toLowerCase() !== folder(installer.binDir).toLowerCase()) {
         throw codexReplacementFailure("OpenAI’s installer found older Codex in a different folder. Choose Check again.", shownLine(`${codexReplaceBlocked} ${reported}`), "check-again");
       }
+      requireOlderCodexFolder(reported);
       throw new CommandFailure("failed", "OPERATION_FAILED", "An older standalone Codex installation blocks setup.", { native: { code: "CODEX_REPLACE_REQUIRED", detail: { folder: reported } } });
     }
     throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code: "INSTALLER_FAILED", detail: ran.tail.join("\n") } });

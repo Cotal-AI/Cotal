@@ -72,6 +72,8 @@ On Windows, if OpenAI's installer reports an older standalone Codex blocking ins
 
 Cotal keeps the selection when OpenAI switches the verified standalone installation to a newer release in the same managed location, even when the caller uses its own `CODEX_HOME`. If the executable is temporarily unavailable, Cotal uses Windows Path for that check and keeps the saved selection. It clears the selection if the link points outside the managed installation.
 
+After reopening Agent apps, an interrupted replacement still offers **Try again** when the new copy is ready to verify. Failed updates show available installer output under **Details**.
+
 ## Design
 
 The cotal.ai site design system is the visual source: cream paper, navy ink, hard offset shadows and the three-ring mark. The app uses one paper theme in either OS appearance. Bricolage Grotesque, Geist and Geist Mono are bundled as latin WOFF2 files with their SIL Open Font License texts in `dist/licenses/`. No font host is contacted. The existing same-origin CSP covers fonts through `default-src 'self'`.

@@ -44,7 +44,7 @@ interface Frame {
   result?: { app?: App; apps?: App[] };
   error?: { message?: string; native?: { code: string; detail?: { folder?: string; recovery?: string; output?: string } } };
 }
-interface App { name: string; state: string; version?: string }
+interface App { name: string; state: string; version?: string; pendingCodexUpdate?: string }
 
 const bridgeDiagnostics = `data:text/javascript,${encodeURIComponent(`
   const resources = () => JSON.stringify(process.getActiveResourcesInfo());
@@ -145,12 +145,14 @@ try {
   assert.equal(mismatch?.error?.native?.detail?.recovery, "check-again");
 
   writeFileSync(extra, "keep this file");
-  const refused = (await request(census, "2: unrelated file", { replace: true })).at(-1)!;
+  const refusalFrames = await request(census, "2: unrelated file", { replace: true });
+  const refused = refusalFrames.at(-1)!;
   assert.equal(refused.ok, false);
   assert.equal(refused.error?.native?.code, "CODEX_REPLACE_FAILED", JSON.stringify(refused));
   assert.equal(refused.error?.native?.detail?.recovery, "folder");
   assert.match(refused.error?.native?.detail?.output ?? "", /Refusing to replace non-empty directory/);
   assert.equal(readFileSync(extra, "utf8"), "keep this file");
+  assert.ok(refusalFrames.some(frame => frame.line === "Replacing the older Codex installation…"), "the installer was approved before the pre-swap refusal");
   assert.ok(!existsSync(join(env.COTAL_HOME!, "codex-replacement.json")), "a refusal before the swap removes its journal");
   rmSync(extra);
 
@@ -316,6 +318,8 @@ async function verifyInterruptedReplacements(census: Awaited<ReturnType<typeof w
     assert.equal(approval.folder, bin);
     assert.ok(Number.isFinite(Date.parse(approval.time)));
     assert.match(approval.runId, /^[0-9a-f-]{36}$/);
+    const reopened = (await request(census, `inventory after interruption: ${fault}`, { inventory: true })).at(-1)?.result?.apps;
+    assert.equal(reopened?.find(app => app.name === "codex")?.pendingCodexUpdate, bin);
     const retry = await request(census, `finish without reinstalling: ${fault}`, {
       replace: true, resume: true, ...(fault === "version" ? { fault: delayedVersionPreload() } : {}),
     });
