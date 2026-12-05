@@ -59,6 +59,7 @@ import {
   epcredFamilyPrefix,
   issuedUserCaller,
   invokeCommand,
+  isWellFormedUnicode,
   mintCreds,
   mintLifecycleUid,
   newIdentity,
@@ -1251,10 +1252,12 @@ async function checkWakeCause(manager: Manager, name: string): Promise<void> {
   const buildLaunch = connector.buildLaunch;
   const prefix = "first second third fourth ";
   try {
-    for (const [label, cause, expected] of [
+    for (const [label, cause, expected, requireWellFormedUnicode] of [
       ["32a", `\x1b[31mfirst\x1b[0m\r\nsecond\x07third\u200bfourth\u2028${"x".repeat(350)}`, `${prefix}${"x".repeat(300 - prefix.length)}…`],
       ["32b", "\t\n\x07", "no cause was reported"],
-    ]) {
+      ["32d", `${"x".repeat(299)}\u{1F600}${"y".repeat(50)}`, `${"x".repeat(299)}…`, true],
+      ["32e", `${"x".repeat(298)}\u{1F600}${"y".repeat(50)}`, `${"x".repeat(298)}\u{1F600}…`, true],
+    ] as const) {
       connector.buildLaunch = function (opts) {
         if (opts.name === name && !opts.validateOnly) throw new Error(cause);
         return buildLaunch.call(this, opts);
@@ -1262,6 +1265,7 @@ async function checkWakeCause(manager: Manager, name: string): Promise<void> {
       const reply = await manager.wake(name);
       check(`Cell ${label}: a proved refusal reports one bounded cause or the empty-cause fallback`,
         !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
+        (!requireWellFormedUnicode || (typeof reply.error === "string" && isWellFormedUnicode(reply.error))) &&
         reply.error === wakeRefusalSays(name, expected), reply);
     }
   } finally {
@@ -2825,11 +2829,11 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 
 // 55 baseline + 10 refusals/ambiguity (22) + 12 launch refusals (23–26) + 8 clear-failure checks (27)
 // + 4 handle faults (28) + 8 wake faults (29) + 4 mixed artifact checks (30–31)
-// + 12 refusal diagnostics, preparation and keeper-fence checks (32–37) + 1 shutdown.
+// + 14 refusal diagnostics, preparation and keeper-fence checks (32–37) + 1 shutdown.
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 114;
+const EXPECTED_CHECKS = 116;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

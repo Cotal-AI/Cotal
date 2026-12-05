@@ -58,7 +58,9 @@ const wakeFailureDetails = new WeakMap<WakeRelaunchFailure, string>();
 function wakeFailureCause(cause: unknown): string {
   const text = stripVTControlCharacters(rejectionText(cause))
     .replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim();
-  return text.length > 300 ? `${text.slice(0, 300)}…` : text || "no cause was reported";
+  if (text.length <= 300) return text || "no cause was reported";
+  const splitsPair = /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(299, 301));
+  return `${text.slice(0, splitsPair ? 299 : 300)}…`;
 }
 
 /** Use only where the launch has not reached spawn or the runtime has refused before handoff. */
