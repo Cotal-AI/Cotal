@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statfsSync, unlinkSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
@@ -477,7 +477,11 @@ export async function matrixCell(options) {
     assert(output !== root && !output.startsWith(`${root}/`), 'aged-state evidence must be outside the disposable installation');
     mkdirSync(output, { recursive: true, mode: 0o700 });
   }
-  const home = hosted && (state === 'daemon' || daemonHostedManager) ? homedir() : join(root, 'home');
+  // A Windows cell that does not use the runner profile gets its own folder under that profile,
+  // so its config and retention path resolve where a user's do. The runner temp root stays the evidence dir.
+  const windowsCell = process.platform === 'win32' && !aged && !(hosted && (state === 'daemon' || daemonHostedManager))
+    ? join(process.env.USERPROFILE || homedir(), '.cotal-cells', basename(root)) : undefined;
+  const home = hosted && (state === 'daemon' || daemonHostedManager) ? homedir() : windowsCell ?? join(root, 'home');
   const prefix = layout === 'installer' ? (launchdProof ? join(root, 'installer') : join(home, '.local/share/cotal')) : join(root, 'prefix');
   const project = join(root, 'project');
   for (const dir of [home, project, prefix]) mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -485,7 +489,7 @@ export async function matrixCell(options) {
   const env = { ...cleanEnvironment(), HOME: home, USERPROFILE: home, npm_config_prefix: prefix, npm_config_cache: join(root, 'cache') };
   env.TMPDIR = join(root, 'tmp');
   mkdirSync(env.TMPDIR, { mode: 0o700 });
-  if (!(hosted && (state === 'daemon' || daemonHostedManager))) Object.assign(env, { COTAL_HOME: join(home, '.cotal'), XDG_CONFIG_HOME: join(home, 'config'), XDG_DATA_HOME: join(home, '.local/share'), XDG_CACHE_HOME: join(home, '.cache'), XDG_STATE_HOME: join(home, '.state'), XDG_RUNTIME_DIR: join(home, 'runtime'), LOCALAPPDATA: join(home, 'AppData/Local'), APPDATA: join(home, 'AppData/Roaming') });
+  if (!(hosted && (state === 'daemon' || daemonHostedManager))) Object.assign(env, { COTAL_HOME: join(home, '.cotal'), ...(windowsCell ? {} : { XDG_CONFIG_HOME: join(home, 'config') }), XDG_DATA_HOME: join(home, '.local/share'), XDG_CACHE_HOME: join(home, '.cache'), XDG_STATE_HOME: join(home, '.state'), XDG_RUNTIME_DIR: join(home, 'runtime'), LOCALAPPDATA: join(home, 'AppData/Local'), APPDATA: join(home, 'AppData/Roaming') });
   if (options.configHome !== undefined) {
     assert(hosted && process.platform === 'win32' && state === 'fresh' && isAbsolute(options.configHome), 'custom config home requires a disposable Windows fresh cell');
     env.XDG_CONFIG_HOME = options.configHome;
@@ -498,7 +502,7 @@ export async function matrixCell(options) {
     env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${env.XDG_RUNTIME_DIR}/bus`;
     env.XDG_CONFIG_HOME = join(home, '.config');
   }
-  report.environment = { hostedDisposable: hosted, privateHome: home.startsWith(root), seedSkipped: env.COTAL_SKIP_CONNECTOR_SEED === '1', registryOverridden: Boolean(options.candidate), nativeServiceRequested: state === 'daemon' || daemonHostedManager || aged, managerHostMode: daemonHostedManager || aged ? 'daemon-hosted' : state === 'agent' ? 'standalone' : 'none' };
+  report.environment = { hostedDisposable: hosted, privateHome: home.startsWith(root), ...(windowsCell ? { profileRoot: dirname(dirname(windowsCell)) } : {}), seedSkipped: env.COTAL_SKIP_CONNECTOR_SEED === '1', registryOverridden: Boolean(options.candidate), nativeServiceRequested: state === 'daemon' || daemonHostedManager || aged, managerHostMode: daemonHostedManager || aged ? 'daemon-hosted' : state === 'agent' ? 'standalone' : 'none' };
   for (const key of ['XDG_RUNTIME_DIR', 'XDG_CACHE_HOME', 'XDG_STATE_HOME']) if (env[key] && env[key].startsWith(root)) mkdirSync(env[key], { recursive: true, mode: 0o700 });
   const cotalHome = env.COTAL_HOME ?? (process.platform === 'win32' ? join(env.LOCALAPPDATA, 'Cotal') : join(home, '.cotal'));
   const config = env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, 'cotal') : process.platform === 'win32' ? join(env.APPDATA, 'Cotal') : join(home, '.config/cotal');
@@ -1643,6 +1647,10 @@ export async function matrixCell(options) {
     console.log(JSON.stringify({ tier: report.tier, cell: id, target: report.target, result: report.result, expectedRefusal: report.expectedRefusal, refusal: report.refusal, managerHostMode: report.environment.managerHostMode, cleanupSafety: report.cleanupSafety, evidence: join(output, `${id}.json`) }));
     if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, `| Cell | Target | Result | Exact refusal |\n|---|---|---|---|\n| ${id} | ${report.target ?? 'unresolved'} | ${report.result} | ${(report.refusal ?? '').replaceAll('|', '\\|').replaceAll('\n', '<br>')} |\n`, { flag: 'a' });
     if (aged && report.cleanupSafety.passed) rmSync(root, { recursive: true });
+    // The cell folder sits outside the runner temp root, so the job removes that folder and nothing above it.
+    if (windowsCell && basename(dirname(windowsCell)) === '.cotal-cells' && windowsCell !== dirname(dirname(windowsCell))) {
+      try { rmSync(windowsCell, { recursive: true, force: true }); } catch { /* the runner image is discarded with the job */ }
+    }
   }
   return report;
 }
