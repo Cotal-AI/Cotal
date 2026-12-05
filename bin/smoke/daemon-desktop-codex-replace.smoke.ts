@@ -134,7 +134,7 @@ try {
   assert.equal(done.ok, true, JSON.stringify(done));
   assert.ok(frames.some(frame => frame.line === "Replacing the older Codex installation…"));
   assert.ok(frames.some(frame => frame.line === "Keeping your npm-managed Codex installation…"), "The installer asked about npm and Cotal declined removal");
-  assert.ok(frames.some(frame => frame.line === "Checking that Windows can find Codex…"));
+  assert.ok(frames.some(frame => frame.line === "Verifying the updated Codex executable…"));
   assert.equal(done.result?.app?.name, "codex");
   assert.match(done.result?.app?.version ?? "", /^\d+\.\d+\.\d+/);
   assert.ok(lstatSync(bin).isSymbolicLink(), "OpenAI's installer replaced the original folder with its junction");
@@ -179,7 +179,43 @@ try {
   const apps = (await request(census, "4: npm first on Path, standalone selected", undefined, true)).at(-1)?.result?.apps;
   assert.equal(apps?.find(app => app.name === "codex")?.version, done.result?.app?.version, "inventory reports the standalone Codex version");
   console.log("[Codex smoke] 4: inventory, sign-in resolution and Manager use standalone Codex with npm first on Path");
+  verifyUpdateRefresh(path, codex);
 } finally {
   await census?.close();
   rmSync(root, { force: true, recursive: true });
+}
+
+/** Run the CLI's update entry point while keeping package reconciliation out of the smoke. */
+function verifyUpdateRefresh(path: string, executable: string): void {
+  mkdirSync(join(env.CODEX_HOME!, "plugins", "cache", "cotal-mesh", "cotal", "fixture"), { recursive: true });
+  const updateModule = new URL("../../implementations/cli/dist/commands/update.js", import.meta.url).href;
+  const connector = new URL("../../extensions/connector-codex/dist/index.js", import.meta.url).href;
+  const fixture = `
+    import assert from 'node:assert/strict';
+    import childProcess from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    process.argv[1] = ${JSON.stringify(cli)};
+    const calls = [];
+    const spawnSync = childProcess.spawnSync;
+    childProcess.spawnSync = (file, args, options) => {
+      if (args?.[0] === 'plugin') calls.push(file);
+      return spawnSync(file, args, options);
+    };
+    syncBuiltinESMExports();
+    await import(${JSON.stringify(connector)});
+    const { update, updateRuntime } = await import(${JSON.stringify(updateModule)});
+    const runtime = {
+      ...updateRuntime, isCurrent: () => false, reconcile: async () => {}, extensions: () => [],
+      preflightReplacement: async () => {}, reportRunningManager: async () => undefined,
+      refreshClients: async () => [], npm: () => ({ status: 0, stdout: JSON.stringify(updateRuntime.version()), stderr: '' }),
+    };
+    await update({ raw: [], positionals: [], values: {} }, runtime);
+    assert.ok(calls.length > 0, 'cotal update did not run Codex plugin refresh');
+    assert.ok(calls.every(file => file === process.env.CODEX_SMOKE_EXPECTED_EXE), JSON.stringify(calls));
+    console.log('[Codex smoke] cotal update refreshed the plugin with ' + calls[0]);
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "--eval", fixture], {
+    cwd: root, env: { ...env, PATH: path, CODEX_SMOKE_EXPECTED_EXE: executable },
+    stdio: "inherit", timeout: 90_000, windowsHide: true,
+  });
 }

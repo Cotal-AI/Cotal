@@ -1296,7 +1296,7 @@ export async function refreshConnectorInstalls(report?: (line: string) => void, 
     // distinguish an absent integration from one it cannot update; availability must not hide it.
     const refresh = (await connectorSetupProvider(connector))?.refresh;
     if (!refresh) continue;
-    const input = { cotal: connectorArgv(), skills: connectorSkillsInput() };
+    const input = { cotal: connectorArgv(), skills: connectorSkillsInput(), ...(connector.name === "codex" ? resolvedWindowsCodex() : {}) };
     const started = Date.now();
     console.error(refresh.title);
     let detail: string;
