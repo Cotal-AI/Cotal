@@ -1745,7 +1745,11 @@ el("login-form").addEventListener("submit", (event) => {
       if (!ready) { await startService(); await refresh(); if (!ready) throw new Error("The background service is not ready."); }
       const result = await request({ op: "login", idp: provider });
       problem = undefined;
-      if (result.outcome !== "signed-in") throw new DaemonRefusal(String(result.reason ?? "refused").toUpperCase().replaceAll("-", "_"), String(result.message ?? "Sign-in was not completed."));
+      if (result.outcome !== "signed-in") {
+        const reason = String(result.reason ?? "refused");
+        const code = reason === "unreachable" ? "SIGN_IN_UNREACHABLE" : reason.toUpperCase().replaceAll("-", "_");
+        throw new DaemonRefusal(code, String(result.message ?? "Sign-in was not completed."));
+      }
       signedInProvider = provider;
       for (const space of approvalFailures.keys()) if (sameProvider(providers.get(space) ?? computerAccount?.idpUrl, provider)) approvalFailures.delete(space);
       for (const item of signedOutProviders) if (sameProvider(item, provider)) signedOutProviders.delete(item);
@@ -1778,9 +1782,10 @@ el("recover").addEventListener("click", () => {
   const keepNotAnswering = problem === "NOT_ANSWERING" && recovery === "refresh";
   // Setup stays interrupted until the reinstall replaces this app, so its card stays and shows the progress.
   const keepInterrupted = problem === "SETUP_INTERRUPTED" && recovery === "reinstall";
+  const retryProvider = problem === "SIGN_IN_UNREACHABLE" ? el<HTMLInputElement>("provider").value : undefined;
   if (!keepNotAnswering && !keepInterrupted) problem = undefined;
   notice("");
-  if (recovery === "login") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
+  if (recovery === "login") { beginSignIn(); if (retryProvider) el<HTMLInputElement>("provider").value = retryProvider; el<HTMLFormElement>("login-form").requestSubmit(); }
   else if (recovery === "repair") void action(() => openRepair(problem === "SAVED_SERVICE_IDENTITY" ? selectedSpace() : undefined));
   else if (recovery === "installer") void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal);
   // Setup stopped partway: check for an update if none is held, then apply the verified version offered.
@@ -2032,6 +2037,7 @@ function openSettings(): void {
 }
 const viewTabs = ["view-connection", "view-apps", "view-settings"] as const;
 function goHome(): void {
+  if (loginActive) { selectView("view-connection"); showStage("sign-in", true); return; }
   homeVisit++;
   retrySignIn = false;
   repairWaitStarted = undefined;

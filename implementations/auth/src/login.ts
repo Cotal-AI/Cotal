@@ -316,6 +316,10 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ client_id: opts.clientId }),
   }, opts.signal);
+  if (res.status >= 500) {
+    await res.body?.cancel().catch(() => {});
+    throw new IdpUnreachableError(`idp login: ${base}/device/code failed (HTTP ${res.status})`);
+  }
   if (!res.ok) {
     const e = await oauthError(res, opts.signal);
     throw new IdpDeviceAuthorizationRefusedError(
