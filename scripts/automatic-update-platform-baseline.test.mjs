@@ -4,6 +4,24 @@ import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import * as baseline from './automatic-update-platform-baseline.mjs';
 import { ServerResponse } from 'node:http';
+import { hostedConsentSeatRetained, retainsHostedConsentSeat } from './hosted-consent-seat.mjs';
+
+test('hosted stop consent preserves the lifecycle for retaining Linux releases', () => {
+  assert.equal(retainsHostedConsentSeat('0.164.10'), false);
+  assert.equal(retainsHostedConsentSeat('0.193.1'), false);
+  assert.equal(retainsHostedConsentSeat('0.194.0'), true);
+  assert.equal(retainsHostedConsentSeat('0.197.1'), true);
+  const seat = {name: 'upgrade_proof_worker', id: 'owner.worker', lifecycleUid: 'original', status: 'running'};
+  const inventory = (instanceId, current) => JSON.stringify({result: {kind: 'seats', items: [current], managers: [{instanceId, state: 'answered'}]}});
+  const report = {agentBefore: inventory('previous', seat), managerHost: {space: 'space', after: {exit: 0, stdout: inventory('successor', seat)}, statusAfter: {exit: 0, stdout: JSON.stringify({result: {managers: [{space: 'space', state: 'answering', instanceId: 'successor'}]}})}}};
+  assert(hostedConsentSeatRetained(report));
+  for (const current of [{...seat, lifecycleUid: 'different'}, {...seat, id: 'other.worker'}, {...seat, status: 'exited'}]) {
+    report.managerHost.after.stdout = inventory('successor', current);
+    assert.equal(hostedConsentSeatRetained(report), false);
+  }
+  report.managerHost.after.stdout = inventory('wrong-manager', seat);
+  assert.equal(hostedConsentSeatRetained(report), false);
+});
 
 test('historical source bootstrap cutoff is isolated from the upgrade environment', () => {
   const env = { PATH: '/node', npm_config_before: 'old', NPM_CONFIG_BEFORE: 'other' };

@@ -17,6 +17,7 @@ import { archiveHostedDiagnostics, writeHostedSeatRecorder } from './hosted-cons
 import { captureDaemonDiagnostics, inspectInstalledUpdateRoute } from './daemon-cell-diagnostics.mjs';
 import { evaluateManualDaemonState } from './daemon-manual-acceptance.mjs';
 import { compareVersions } from './upgrade-matrix-plan.mjs';
+import { endedSeatAssertion, hostedConsentSeatRetained, retainedSeatAssertion, retainsHostedConsentSeat } from './hosted-consent-seat.mjs';
 import { candidateSourceIdentity, hostedManagerRestored, hostedManagerRetryAfter, intermediateWholeMachine, manualNpmOfflineLaunchPassed, manualNpmStaleTmuxPassed, manualNpmCurrentPayloads, manualNpmWorkerReconciled } from './candidate-next-evidence.mjs';
 export { hostedManagerRetryAfter } from './candidate-next-evidence.mjs';
 import { matchSource16410Refusal } from './source-16410-refusal.mjs';
@@ -1479,13 +1480,14 @@ export async function matrixCell(options) {
       assert(current?.state === 'answering' && current.instanceId, `current daemon-hosted Manager must answer after update: ${JSON.stringify(observed)}`);
       check('replacement hosted Manager resolved the seeded Claude connector', current.connectors?.find(row => row.agent === 'claude')?.state === 'available', current.connectors);
       report.managerHost.instanceAfter = current.instanceId;
-      const seats = await cotal('confirm consent stopped daemon-hosted seats', ['ps', '--on', current.instanceId, '--space', report.managerHost.space, '--json']);
+      const retained = retainsHostedConsentSeat(report.source);
+      const seats = await cotal(retained ? 'confirm consent retained daemon-hosted seat' : 'confirm consent stopped daemon-hosted seats', ['ps', '--on', current.instanceId, '--space', report.managerHost.space, '--json']);
       report.managerHost.after = seats;
       if (nextHopMode && daemonHostedManager) {
         report.nextHop.secondHop.hostedManager = await captureHostedManager('after update', report.candidateNext.targetVersion);
         check('hosted Manager restored after both update hops', true, {intermediate: report.nextHop.intermediate.hostedManager, final: report.nextHop.secondHop.hostedManager});
       }
-      check('daemon-hosted consent ends owned seat', seats.exit === 0 && !seats.stdout.includes('upgrade_proof_worker'), seats);
+      check(retained ? retainedSeatAssertion : endedSeatAssertion, retained ? hostedConsentSeatRetained(report) : seats.exit === 0 && !seats.stdout.includes('upgrade_proof_worker'), seats);
     }
     if (installedService) {
       if (desktopRuntime && options['stopped-daemon-before-update'] === 'true') {
