@@ -53,7 +53,9 @@ import {
 export interface DaemonServedEndpoint {
   endpoint: string;
   cluster: { document: ClusterDocument; rootDigest: string; manifest: ContractClosureManifest; closureDigest: string };
-  stage?: () => Promise<StagedStores>;
+  /** `stillOurs` throws once this bind's lease or incarnation ended. A stage that writes calls it
+   *  before each write. */
+  stage?: (stillOurs: (step: string) => void) => Promise<StagedStores>;
   defs: (scope: ServeScope) => EpCommandDef[];
   /** The connections the handlers hold, labelled for the native inventory. */
   nativeConnections?: () => { label: string; binding: NativeConnectionBinding }[];
@@ -292,7 +294,7 @@ export class DaemonEndpointBinder {
     stillOurs("while the grant was derived");
     // Stage the store candidates and prove them before anything dials the serve candidate. Nothing that
     // serves now is touched until the whole set is confirmed.
-    const staged = await this.opts.endpoint.stage?.();
+    const staged = await this.opts.endpoint.stage?.(stillOurs);
     let nc: NatsConnection | undefined;
     let handle: EpServeHandle | undefined;
     // The generation exists, and is live, before the candidate can take a request: a quiesce from here

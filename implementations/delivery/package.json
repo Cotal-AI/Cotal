@@ -38,6 +38,8 @@
     "access": "public"
   },
   "devDependencies": {
+    "@aws-sdk/client-s3": "3.1183.0",
+    "@cotal-ai/artifact-store-s3": "workspace:*",
     "@cotal-ai/smoke-kit": "workspace:*"
   }
 }

@@ -34,11 +34,14 @@ import {
 import { ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, daemonEndpointKey } from "@cotal-ai/workspace";
 import { attachmentKeyDigest, channelAttachmentsFilter, concreteChannel } from "./artifact-keys.js";
 import { ArtifactIndex } from "./artifact-index.js";
+import { DirectObjects } from "./artifact-direct-objects.js";
+import { directMaterialReader } from "@cotal-ai/workspace";
 import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals } from "./artifact-verbs.js";
 import { readChatEntryForConfirm } from "./artifact-chat-read.js";
 import { startSweeps, UNCONFIRMED_COMMIT_EVENT } from "./artifact-sweep.js";
 import type { DaemonServedEndpoint, ServeScope, StagedStores } from "./endpoint-bind.js";
 import type { ServedEndpointContext } from "./served-endpoints.js";
+import { attachDirect, directDepsOf, directInstalled, directSweepFor, type DirectState } from "./artifact-direct-wire.js";
 
 /** How often the lease holder sweeps. The lifetimes it enforces are hours and days long. */
 const ARTIFACT_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -101,6 +104,8 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
   /** The installed set: what the handlers read and write now. Replaced only by a committed stage. */
   let installed: StoreSet | undefined;
   const locks = new DigestLocks();
+  /** The direct path's endpoint-wide state: its charges outlive every serving generation. */
+  const direct: DirectState = { charges: undefined, proofFailedFor: undefined, restored: false };
   const verbs = new ArtifactVerbs({
     space: ctx.space,
     stores: () => installed,
@@ -108,6 +113,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     mayReadChannel: (caller, channel, command) => assertMayReadChannel(ctx.delivery, caller, channel, command),
     readChatEntry: (seq) => readChatEntryForConfirm(ctx.deliveryJsm(), ctx.space, seq),
     locks,
+    direct: () => directDepsOf(installed, direct),
   });
   /** The scope of the bound generation the installed set was installed with: the sweep writes under
    *  its fence, so a quiesce or a lost lease ends every sweep write until the next bind. Set only by
@@ -122,6 +128,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
         space: ctx.space, objects: set.objects, kv: set.sweepKv, locks,
         fence: (what: string) => scope.fence.check(scope.generation, what),
         emit: (event) => ctx.log(`${UNCONFIRMED_COMMIT_EVENT} ${JSON.stringify(event)}`),
+        ...directSweepFor(set, direct, locks, (what: string) => scope.fence.check(scope.generation, what), ctx.log),
       };
     },
   });
@@ -142,7 +149,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
    *  then the three index buckets on `artifact-sweeper`. A missing stream or an under-granted
    *  credential refuses here, before the serve candidate dials. A credential that has not changed
    *  reuses its live connection. */
-  const stage = async (): Promise<StagedStores> => {
+  const stage = async (stillOurs: (step: string) => void = () => {}): Promise<StagedStores> => {
     const opened: NatsConnection[] = [];
     const reuseOrOpen = async (slot: "data" | "sweeper", label: "artifact-data" | "artifact-sweeper", kind: string): Promise<StoreConn> => {
       const current = installed?.[slot];
@@ -155,9 +162,9 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     try {
       const data = await reuseOrOpen("data", "artifact-data", ARTIFACT_DATA_CREDS_KIND);
       const sweeper = await reuseOrOpen("sweeper", "artifact-sweeper", ARTIFACT_SWEEPER_CREDS_KIND);
-      const objects = openStore(store, ctx.space, data.nc, sweeper.nc);
+      const objects = openStore(store, ctx.space, data.nc, sweeper.nc, directMaterialReader(ctx.store, ctx.space));
       await proveStreams(data.nc, artifactIndexStreamNames(ctx.space), "artifact-data");
-      await objects.prove();
+      await objects.prove((what) => stillOurs(`before ${what} of the store's bind proof`));
       await proveStreams(sweeper.nc, artifactIndexStreamNames(ctx.space), "artifact-sweeper");
       const kvmData = new Kvm(data.nc);
       const set: StoreSet = {
@@ -175,10 +182,12 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
         }),
         objects,
       };
+      await attachDirect(set, kvmData, ctx.space, direct);
       return {
         install: (scope) => {
           const previous = installed;
           installed = set;
+          directInstalled(set, direct);
           sweepScope = scope;
           // Retire only connections the new set does not reuse, after the transition.
           const retiring = [previous?.data, previous?.sweeper].filter((c): c is StoreConn => c !== undefined && c !== set.data && c !== set.sweeper);
@@ -289,11 +298,16 @@ interface StoreSet {
   sweepKv: { attach: KV; possess: KV; reserve: KV };
   index: ArtifactIndex;
   objects: ArtifactStoreSpace;
+  /** Present when the store takes bytes directly: the direct rows on the data connection. */
+  directIndex?: import("./artifact-direct-index.js").DirectIndex;
 }
 
 /** Open `store` for `space` over the two store connections, and refuse a space whose block size is
  *  not the one the store declared and the daemon checked when it resolved it. */
-function openStore(store: ArtifactStore, space: string, data: NatsConnection, sweeper: NatsConnection): ArtifactStoreSpace {
+function openStore(store: ArtifactStore, space: string, data: NatsConnection, sweeper: NatsConnection, material: (kind: string) => Promise<string | undefined>): ArtifactStoreSpace {
+  // A store that takes bytes directly gets its material reader alone, never a broker connection; every
+  // other store keeps its existing handles.
+  if (store.direct === true) return new DirectObjects(store.open(space, { material }), store);
   const objects = store.open(space, { data, sweeper });
   if (objects.blockBytes !== store.blockBytes)
     throw new Error(`artifact store "${store.name}" opened with block size ${objects.blockBytes}, not the ${store.blockBytes} it declares`);
