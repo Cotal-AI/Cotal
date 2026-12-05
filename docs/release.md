@@ -196,6 +196,10 @@ without a record, then the two steps, and merges nothing. A registry that does n
 read as a missing package. The command retries once and then refuses, saying that the record could
 not be read.
 
+A pull request that adds a public package to the fixed group in
+[`.changeset/config.json`](../.changeset/config.json), or makes a private package public, fails its
+Docs check with the same message. A pull request that adds no such package reads nothing.
+
 A package whose record exists but holds no version counts as having no record.
 
 ## Staged mode
