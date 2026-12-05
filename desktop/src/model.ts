@@ -93,7 +93,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
 }
 export function computerSpaceState(row: ComputerSpace, ready = false): string {
   if (row.removal?.state === "running") return REMOVAL_COPY.running;
-  if (row.lastRefusal || row.hostingNeedsRepair || row.removal?.state === "failed" || row.windowsActivationDeferred === true || (row.observed === "local-state-error" && !row.desired)) return spaceRowRefusal(row).text;
+  if (row.lastRefusal || row.removalNeedsRepair || row.hostingNeedsRepair || row.removal?.state === "failed" || row.windowsActivationDeferred === true || (row.observed === "local-state-error" && !row.desired)) return spaceRowRefusal(row).text;
   if (row.observed === "connected") return ready ? "Connected" : "Starting";
   if (row.observed === "approval-pending") return "Waiting for owner approval";
   if (row.observed === "removed on this computer") return "Removed on this computer";

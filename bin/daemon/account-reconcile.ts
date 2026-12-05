@@ -365,7 +365,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   });
   const repairRemoval = (space: string, withdrawnOnly: boolean) => serial(async () => {
     const state = saved.spaces[space];
-    const withdrawn = !wanted(space) && managers.status(space).hostingIntent === false;
+    const withdrawn = (!wanted(space) || state?.removedAt !== undefined) && managers.status(space).hostingIntent === false;
     if (withdrawnOnly && !withdrawn) throw new Error("This computer is set to host the space again.");
     if (state?.removalAttempt && withdrawn && finishableRemoval(home, space, state.removalAttempt)) {
       await disconnect(space);
