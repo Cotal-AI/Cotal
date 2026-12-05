@@ -34,7 +34,7 @@ export function jcodeForkRecordPath(seatHome: string): string {
   return join(seatHome, MARKER);
 }
 
-interface JcodeForkSource {
+export interface JcodeForkSource {
   sessionId: string;
   title?: string;
   /** sha256 over the source snapshot bytes followed by its journal bytes, as read. */
@@ -45,6 +45,11 @@ interface JcodeForkSource {
   compaction?: unknown;
   systemPrompt?: unknown;
   model?: unknown;
+  /** The session's metadata as of the last save folded in, for the saved-session listing. */
+  workingDir?: string;
+  isDebug: boolean;
+  status?: unknown;
+  lastPid?: number;
 }
 
 function code(error: unknown): string {
@@ -214,6 +219,7 @@ function parseJcodeSource(
   };
   const snapshotAt = checkFields(snapshotPath, session);
   let updatedAt = session.updated_at as string;
+  let meta: Record<string, unknown> = session;
   const messages = [...(session.messages as unknown[])];
   checkMessages(snapshotPath, messages);
   const seen = new Set(messages.map((message) => (message as { id: string }).id));
@@ -241,6 +247,7 @@ function parseJcodeSource(
     for (const key of ["title", "system_prompt", "compaction", "model"]) session[key] = entry.meta[key] ?? null;
     messages.push(...(appended as unknown[]));
     updatedAt = entry.meta.updated_at as string;
+    meta = entry.meta;
   }
   // The manager records the title with the fork's provenance, so a title it cannot keep is refused
   // here, before launch, rather than dropping the provenance after the seat has forked.
@@ -257,6 +264,10 @@ function parseJcodeSource(
     compaction: session.compaction ?? undefined,
     systemPrompt: session.system_prompt ?? undefined,
     model: session.model ?? undefined,
+    ...(typeof meta.working_dir === "string" ? { workingDir: meta.working_dir } : {}),
+    isDebug: meta.is_debug === true,
+    status: meta.status,
+    ...(typeof meta.last_pid === "number" && Number.isSafeInteger(meta.last_pid) ? { lastPid: meta.last_pid } : {}),
   };
 }
 
@@ -269,7 +280,12 @@ const LIVE_FORMAT = "cotal-jcode-live-session/1";
  * directory. The same session read twice gives the same bytes, so their digest is the fork's revision.
  */
 export function jcodeLiveSnapshot(home: string, sessionId: string, cwd: string): string {
-  const source = readJcodeForkSource(home, sessionId);
+  return jcodeExport(readJcodeForkSource(home, sessionId), cwd);
+}
+
+/** One read session as a single save with `cwd` as its directory: the bytes a fork carries. */
+export function jcodeExport(source: JcodeForkSource, cwd: string): string {
+  const sessionId = source.sessionId;
   return JSON.stringify({
     cotal_export: LIVE_FORMAT,
     id: sessionId,
