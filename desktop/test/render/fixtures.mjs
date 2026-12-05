@@ -193,7 +193,7 @@ export function nativeStub(scenario) {
       const statusPayload = () => ({ state: "ready", version: state.version ?? "0.156.0", managers: state.managers ?? (state.accountAction || state.readyAccountSpaces ? state.account.spaces.filter(row => row.desired).map(row => ({ ...manager(), space: row.space })) : state.connected ? [manager()] : []), ...(state.omitAgents ? {} : { agents: state.agents ?? [] }), ...(state.agentTerminal ? { agentTerminal: true } : {}), ...(state.update ? { update: state.update } : {}), ...(state.account && !state.signedOut ? { account: state.account } : {}), ...(state.signedOut ? { account: { mode: "signed-out", hostSupport: "unknown", spaces: [] } } : {}), ...(state.diskFull ? { diskFull: true } : {}), ...(state.generation ? { generation: state.generation } : {}), ...(state.recovery ? { recovery: state.recovery } : {}), ...state.statusFields, ...(!state.recovery && state.serviceOwner && state.appManagement === "other-copy" ? { recovery: { reason: "another-installation", owner: { kind: state.serviceOwner.kind } } } : {}) });
       if ((request.op === "status" || request.op === "status-watch") && state.offline) return fail(state.offlineCode ?? "UNREACHABLE", "The background service did not answer. Check the host connection before retrying.");
       if ((request.op === "status" || request.op === "status-watch") && state.statusRefusal) return fail(state.statusRefusal.code, state.statusRefusal.message);
-      if (request.op === "status") { state.statusRequests = (state.statusRequests ?? 0) + 1; if (state.missingAfterSignIn && state.signedIn && state.statusRequests > 1) state.installed = false; return ok(statusPayload()); }
+      if (request.op === "status") { state.statusRequests = (state.statusRequests ?? 0) + 1; if (state.holdSelectionStatus) await new Promise(resolve => { window.__releaseSelectionStatus = resolve; }); if (state.missingAfterSignIn && state.signedIn && state.statusRequests > 1) state.installed = false; return ok(statusPayload()); }
       if (request.op === "status-watch") {
         state.statusWatchRequests = (state.statusWatchRequests ?? 0) + 1;
         if (state.version && state.version !== "0.156.0") {
@@ -465,7 +465,7 @@ const viewTab = (page, name) => page.getByRole("tab", { name, exact: true });
 async function openAppsDuringSetup(page) {
   const tab = viewTab(page, "Agent apps");
   assert.equal(await tab.isVisible(), true, "Agent apps is reachable without completing connection setup");
-  await viewTab(page, "Connection").focus();
+  await viewTab(page, "Home").focus();
   await page.keyboard.press("ArrowDown");
   assert.equal(await tab.getAttribute("aria-selected"), "true");
   await page.locator("#apps-panel:not([hidden]) .app-row").first().waitFor();
@@ -501,14 +501,13 @@ const appsScenarios = [
     assert.deepEqual(await page.evaluate(() => window.__renderState.connectionActions ?? []), [], "installing an app never starts Cotal setup");
     await viewTab(page, "Settings").click();
     assert.equal(await page.locator("#settings-panel").isVisible(), true);
-    await viewTab(page, "Connection").click();
+    await viewTab(page, "Home").click();
     assert.equal(await page.locator("#connection-title").textContent(), title);
     await openAppsDuringSetup(page);
   } },
   { name: "agent-apps-during-sign-in", state: { installed: true, waiting: true, trackAppNavigation: true, agentApps: noApps, appManagement: "service" }, act: async page => {
     await page.click("#login");
     await page.waitForFunction(() => window.__renderState.connectionActions?.includes("login"));
-    const title = await page.locator("#connection-title").textContent();
     await openAppsDuringSetup(page);
     await page.click("#apps-refresh");
     await page.waitForFunction(() => window.__renderState.appsRequests?.includes(true));
@@ -517,15 +516,15 @@ const appsScenarios = [
     assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:jcode"]);
     assert.equal(await viewTab(page, "Agent apps").getAttribute("aria-selected"), "true");
     assert.deepEqual(await page.evaluate(() => window.__renderState.connectionActions), ["login"]);
-    await viewTab(page, "Connection").click();
-    assert.equal(await page.locator("#connection-title").textContent(), title);
+    await viewTab(page, "Home").click();
+    assert.equal(await page.locator("#connection-title").textContent(), "Welcome to Cotal");
     await openAppsDuringSetup(page);
   } },
   { name: "agent-apps-other-copy", state: { appManagement: "other-copy", agentApps: noApps }, act: openAppsDuringSetup, expect: async page => {
     assert.match(await page.locator("#apps-owner").textContent(), /^Another copy of Cotal runs the background service/);
     assert.equal(await page.locator("#app-list button").count(), 0);
     await page.getByRole("button", { name: "Fix in Connection" }).click();
-    assert.equal(await viewTab(page, "Connection").getAttribute("aria-selected"), "true");
+    assert.equal(await viewTab(page, "Home").getAttribute("aria-selected"), "true");
   } },
   ...appOwnerRefusals.map(([management, sentence, label = "Fix in Connection"]) => ({
     name: `agent-apps-${management}`,
@@ -536,7 +535,7 @@ const appsScenarios = [
       assert.equal(await page.locator("#app-list button:enabled").count(), 0, "ownership refusal blocks app changes");
       if (label === "Fix in Connection") {
         await recovery.click();
-        assert.equal(await viewTab(page, "Connection").getAttribute("aria-selected"), "true");
+        assert.equal(await viewTab(page, "Home").getAttribute("aria-selected"), "true");
       }
     },
   })),
@@ -1581,6 +1580,22 @@ export const scenarios = [
   { name: "account-manager-starting", state: { installed: true, signedIn: true, connected: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "research", desired: true, observed: "connected" }] } }, expect: async page => {
     assert.equal(await page.locator('[data-space="research"] .space-state').textContent(), "Starting", "a space without a ready Manager must not claim Connected");
   } },
+  ...[false, true].map(failed => ({ name: `home-mixed-spaces${failed ? "-failed" : ""}`, state: {
+    installed: true, signedIn: true, connected: true,
+    account: { mode: "account", hostSupport: "supported", spaces: [
+      { space: "acme-team", desired: true, observed: "connected" },
+      { space: "cotal_cloud", desired: true, observed: failed ? "refused" : "starting", ...(failed ? { lastRefusal: "Manager is not answering" } : {}) },
+    ] },
+  }, act: async page => {
+    await page.evaluate(() => window.__emitTauri("desktop-open-repair", null));
+    await page.locator("#repair-panel:visible").waitFor();
+    await page.getByRole("tab", { name: "Home" }).click();
+  }, expect: async page => {
+    assert.equal(await page.locator("#repair-panel").isVisible(), false);
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), failed ? "Can't connect" : "Starting");
+    assert.notEqual(await page.locator("#connection-title").textContent(), "This computer is connected");
+    assert.deepEqual(await page.locator('[data-space="cotal_cloud"] button').allTextContents(), failed ? ["Check again"] : []);
+  } })),
   ...[
     ["offline", "No internet connection", "Cotal reconnects by itself when this computer is back online.", "Offline", "this computer cannot look up cotal.cloud (ENOTFOUND)", "No internet connection"],
     ["unreachable", "Can't reach your space", "Cotal reconnects by itself when the space answers again.", "Can't connect", "cotal.cloud is not answering", "Can't reach this space"],
@@ -1622,7 +1637,7 @@ export const scenarios = [
   })),
   ...["connected-label", "settings-label", "add-space", "approval-copy"].map(mode => ({
     name: `audit-account-${mode}`,
-    state: mode === "approval-copy" ? { installed: true, signedIn: true, serviceState: "approval-pending" } : { installed: true, signedIn: true, connected: true, multiple: true, account: { mode: "account", hostSupport: "supported", label: "david@cotal.ai", spaces: [{ space: "acme-team", desired: true, observed: "connected" }, { space: "research", desired: true, observed: "starting" }] } },
+    state: mode === "approval-copy" ? { installed: true, signedIn: true, serviceState: "approval-pending" } : { installed: true, signedIn: true, connected: true, multiple: true, account: { mode: "account", hostSupport: "supported", label: "david@cotal.ai", spaces: [{ space: "acme-team", desired: true, observed: "connected" }, ...(mode === "add-space" ? [] : [{ space: "research", desired: true, observed: "starting" }])] } },
     act: async page => {
       if (mode === "settings-label") await page.click("#view-settings");
       if (mode === "add-space") await page.click("#another-space");
@@ -2833,6 +2848,16 @@ export const scenarios = [
   { name: "spaces", state: { multiple: true }, act: signIn },
   { name: "personal", state: { multiple: true, personal: true }, act: signIn },
   { name: "add-space", state: { installed: true, signedIn: true, connected: true, multiple: true }, act: async page => { await page.click('#another-space'); await page.selectOption('#space', 'research'); } },
+  { name: "add-space-held-status", state: { installed: true, signedIn: true, connected: true, multiple: true }, act: async page => {
+    await page.click("#another-space");
+    await page.locator('#space option[value="research"]').waitFor({ state: "attached" });
+    await page.evaluate(() => { window.__renderState.holdSelectionStatus = true; });
+    await page.selectOption("#space", "research");
+  }, expect: async page => {
+    assert.match(await page.locator("#connect").textContent(), /^Add to /);
+    assert.equal(await page.locator("#connect").isEnabled(), true, "known addable space must not wait for global status");
+    await page.evaluate(() => { window.__renderState.holdSelectionStatus = false; window.__releaseSelectionStatus?.(); });
+  } },
   { name: "connecting", state: { connecting: true }, act: connect },
   { name: "other-installation", state: { otherInstallation: true }, act: connect, expect: async page => {
     assert.equal(await page.locator("#connection-title").textContent(), "Another copy of Cotal runs the background service");
