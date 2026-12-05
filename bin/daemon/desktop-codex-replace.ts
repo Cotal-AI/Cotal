@@ -66,7 +66,7 @@ export function codexReplacementFailure(reason: string, detail = "", recovery?: 
 
 /** Wait for the console to exit even if taskkill races a natural exit. */
 export function stopCodexConsole(taskkill: string, pid: number, exited: Promise<number>, exitCode: () => number | undefined, close: () => void,
-  kill: (file: string, args: string[], options: { windowsHide: true; timeout: number }, callback: (error: Error | null) => void) => void = execFile) {
+  kill: (file: string, args: string[], options: { cwd: string; windowsHide: true; timeout: number }, callback: (error: Error | null) => void) => void = execFile) {
   const alreadyExited = exitCode();
   if (alreadyExited !== undefined) return Promise.resolve<{ code: number; stopFailure?: string }>({ code: alreadyExited });
   return new Promise<{ code: number; stopFailure?: string }>(resolve => {
@@ -75,7 +75,7 @@ export function stopCodexConsole(taskkill: string, pid: number, exited: Promise<
       resolve({ code: -1, stopFailure: "Cotal couldn’t confirm that OpenAI’s installer stopped; wait for it to close before trying again." });
     }, stopTimeoutMs);
     if (!Number.isSafeInteger(pid) || pid <= 0) return;
-    kill(taskkill, ["/T", "/F", "/PID", String(pid)], { windowsHide: true, timeout: stopTimeoutMs }, () => {
+    kill(taskkill, ["/T", "/F", "/PID", String(pid)], { cwd: win32.dirname(taskkill), windowsHide: true, timeout: stopTimeoutMs }, () => {
       void exited.then(code => {
         clearTimeout(timer);
         resolve({ code });
