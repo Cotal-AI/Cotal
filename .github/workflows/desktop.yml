@@ -5,6 +5,10 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      macos_move_only:
+        description: 'Build on macos-15 and run only the disk-image move check'
+        type: boolean
+        default: false
       real_service:
         description: 'Install and remove an isolated per-user daemon service on disposable Linux/macOS/Windows runners'
         type: boolean
@@ -77,6 +81,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   render:
+    if: '!inputs.macos_move_only'
     runs-on: ubuntu-24.04
     # The render suite takes 10 to 25 minutes on a hosted runner, depending on the runner, and grows with
     # every case. At 25 the job was cancelled with every case so far passing.
@@ -111,16 +116,7 @@ jobs:
   native-build:
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            bundles: deb,rpm
-          - os: macos-15
-            bundles: app,dmg
-          - os: macos-15-intel
-            bundles: app,dmg
-          - os: windows-2022
-            bundles: nsis,msi
+      matrix: ${{ fromJSON(inputs.macos_move_only && '{"include":[{"os":"macos-15","bundles":"app,dmg"}]}' || '{"include":[{"os":"ubuntu-24.04","bundles":"deb,rpm"},{"os":"macos-15","bundles":"app,dmg"},{"os":"macos-15-intel","bundles":"app,dmg"},{"os":"windows-2022","bundles":"nsis,msi"}]}') }}
     runs-on: ${{ matrix.os }}
     # A tag's macOS build waits for Apple's notary service inside the build step, which can take well over an hour.
     timeout-minutes: ${{ startsWith(matrix.os, 'macos') && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 180 || 60 }}
@@ -183,6 +179,7 @@ jobs:
           node packages/seat/scripts/build-native.mjs --host
           if errorlevel 1 exit /b 1
       - run: pnpm smoke:daemon-transport
+        if: '!inputs.macos_move_only'
       - name: Replace an older Codex installation through the desktop bridge
         if: runner.os == 'Windows'
         timeout-minutes: 12
@@ -191,15 +188,18 @@ jobs:
         if: runner.os == 'Windows'
         run: pnpm exec tsx packages/workspace/smoke/codex-selection.smoke.ts
       - run: pnpm --dir desktop test
+        if: '!inputs.macos_move_only'
       - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
+        if: '!inputs.macos_move_only'
       - run: pnpm smoke:daemon-install-native
+        if: '!inputs.macos_move_only'
       - name: Verify Linux Manager runtime retention
         if: runner.os == 'Linux'
         run: |
           pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --runtime-copy-only
           pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --runtime-owner-only
       - name: Verify macOS hosted Manager connector selection
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && !inputs.macos_move_only
         run: pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --retained-app-connectors-only
       - name: Verify retention from a pnpm global installation
         if: runner.os == 'Linux'
@@ -242,12 +242,12 @@ jobs:
         if: runner.os == 'Linux'
         run: pnpm exec tsx bin/smoke/daemon-systemd-start-observer.smoke.ts
       - name: Verify the real per-user daemon service
-        if: inputs.real_service
+        if: inputs.real_service && !inputs.macos_move_only
         env:
           COTAL_TEST_REAL_SERVICE: '1'
         run: node bin/smoke/daemon-install-real.smoke.mjs
       - name: Upload the real service result
-        if: always() && inputs.real_service
+        if: always() && inputs.real_service && !inputs.macos_move_only
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: daemon-service-${{ runner.os }}-${{ runner.arch }}
@@ -256,7 +256,7 @@ jobs:
           retention-days: 7
       - run: pnpm --filter cotal-ai seeded-connectors
       - name: Agent apps through the desktop bridge
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && !inputs.macos_move_only
         run: pnpm smoke:daemon-desktop-agent-apps
       # Notarization refuses unsigned nested code, and Tauri does not sign Mach-O files under Resources, so a
       # release build signs the runtime's own before prepare:runtime hashes them. This keychain exists only for
@@ -291,20 +291,21 @@ jobs:
         run: |
           if [ -n "${COTAL_RUNTIME_SIGNING_KEYCHAIN:-}" ] && [ -e "$COTAL_RUNTIME_SIGNING_KEYCHAIN" ]; then security delete-keychain "$COTAL_RUNTIME_SIGNING_KEYCHAIN"; fi
       - run: pnpm --dir desktop check:runtime
+        if: '!inputs.macos_move_only'
       # The macOS updater branch (`cfg(cotal_updater)`) holds the update location rule. A type check with a
       # throwaway public key compiles it on every macOS leg, so a change there can't go uncompiled.
       - name: Type-check the macOS updater branch
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && !inputs.macos_move_only
         shell: bash
         env:
           COTAL_UPDATER_PUBLIC_KEY: type-check-only-not-a-real-key
         run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml --lib
       - name: Compile configured and no-key updater branches
-        if: inputs.updater_compile && runner.os != 'Linux'
+        if: inputs.updater_compile && runner.os != 'Linux' && !inputs.macos_move_only
         shell: pwsh
         run: ./desktop/scripts/check-updater-native.ps1
       - name: Upload updater native compiler evidence
-        if: always() && inputs.updater_compile && runner.os != 'Linux'
+        if: always() && inputs.updater_compile && runner.os != 'Linux' && !inputs.macos_move_only
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-updater-native-${{ runner.os }}-${{ runner.arch }}
@@ -312,6 +313,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Check notarization credential selection
+        if: '!inputs.macos_move_only'
         shell: pwsh
         run: ./desktop/scripts/check-notarization.ps1
       - name: Prepare release signing
@@ -495,7 +497,7 @@ jobs:
           mv "${archives[0]}.sig" "$bundle/macos/$name.sig"
           echo "Update bundle: $name"
       - name: Verify the macOS bundle signature seals the whole app
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && !inputs.macos_move_only
         run: |
           set -euo pipefail
           app=$(find desktop/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit)
@@ -510,7 +512,7 @@ jobs:
           xattr -w com.apple.quarantine "0081;$(printf '%x' "$(date +%s)");Browser;" "$copy"
           codesign --verify --deep --strict "$copy"
       - name: Run the bundled Node under the signature the app ships with
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && !inputs.macos_move_only
         run: |
           set -euo pipefail
           app=$(find desktop/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit)
@@ -531,6 +533,7 @@ jobs:
           if ($env:WINDOWS_SIGNING_CONFIG -and (Test-Path -LiteralPath $env:WINDOWS_SIGNING_CONFIG)) { Remove-Item -LiteralPath $env:WINDOWS_SIGNING_CONFIG }
           if ($env:WINDOWS_SIGNING_THUMBPRINT) { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$env:WINDOWS_SIGNING_THUMBPRINT" }
       - name: Upload built desktop packages
+        if: '!inputs.macos_move_only'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-validation-${{ runner.os }}-${{ runner.arch }}
@@ -538,21 +541,21 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Verify macOS window-scoped Dock presence, focus and reopen
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && !inputs.macos_move_only
         run: bash desktop/scripts/check-presence-macos.sh
       - name: Verify the cotal command from the macOS disk image
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && !inputs.macos_move_only
         run: |
           set -euo pipefail
           # The presence check above installed and opened the same app; this check starts from none.
           rm -rf /Applications/Cotal.app
           bash desktop/scripts/check-command-line-macos.sh "$(find desktop/src-tauri/target/release/bundle/dmg -name '*.dmg' -print -quit)"
       - name: Verify the disk-image move offer when Cotal is installed
-        if: runner.os == 'macOS' && runner.arch == 'ARM64' && github.event_name == 'workflow_dispatch'
+        if: inputs.macos_move_only
         timeout-minutes: 5
         run: bash desktop/scripts/check-move-existing-macos.sh
       - name: Upload disk-image move evidence
-        if: always() && runner.os == 'macOS' && runner.arch == 'ARM64' && github.event_name == 'workflow_dispatch'
+        if: always() && inputs.macos_move_only
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-move-existing-app
@@ -562,7 +565,7 @@ jobs:
       # Not on a version tag: this reproduction reads macOS behaviour Apple doesn't document, and a change
       # there must never hold up release staging, which comes after it in this job.
       - name: Reproduce a temporary copy and a quarantined reopen on this Mac
-        if: runner.os == 'macOS' && !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+        if: runner.os == 'macOS' && !inputs.macos_move_only && !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
         timeout-minutes: 15
         env:
           GH_TOKEN: ${{ github.token }}
@@ -574,7 +577,7 @@ jobs:
           rm -rf /Applications/Cotal.app
           bash desktop/scripts/check-temporary-copy-macos.sh "$(find desktop/src-tauri/target/release/bundle/dmg -name '*.dmg' -print -quit)"
       - name: Upload the temporary copy reproduction evidence
-        if: always() && runner.os == 'macOS' && !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+        if: always() && runner.os == 'macOS' && !inputs.macos_move_only && !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-temporary-copy-${{ runner.os }}-${{ runner.arch }}
@@ -628,7 +631,7 @@ jobs:
           docker run --rm -v "$PWD/desktop/scripts:/scripts:ro" -v "$(dirname "$rpm"):/pkg:ro" fedora:41 \
             bash /scripts/check-command-line-linux.sh "/pkg/$(basename "$rpm")" | tee "$RUNNER_TEMP/desktop-command-line/rpm.txt"
       - name: Upload native presence evidence
-        if: always()
+        if: always() && !inputs.macos_move_only
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: desktop-presence-${{ runner.os }}-${{ runner.arch }}
@@ -654,14 +657,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   updater-arm:
-    if: inputs.updater_apply
+    if: inputs.updater_apply && !inputs.macos_move_only
     uses: ./.github/workflows/desktop-mac-updater.yml
     with:
       runner: macos-15
       mode: explicit
       fixture_head: ${{ inputs.updater_fixture_head }}
   updater-followup:
-    if: inputs.updater_apply
+    if: inputs.updater_apply && !inputs.macos_move_only
     needs: updater-arm
     strategy:
       fail-fast: false
@@ -678,7 +681,7 @@ jobs:
       mode: ${{ matrix.mode }}
       fixture_head: ${{ inputs.updater_fixture_head }}
   updater-windows:
-    if: inputs.updater_apply
+    if: inputs.updater_apply && !inputs.macos_move_only
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
