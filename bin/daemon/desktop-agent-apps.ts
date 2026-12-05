@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
 import { checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, resolveOnPath, saveCodexSelection, windowsCodexSelection } from "@cotal-ai/workspace";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
-import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex } from "./desktop-codex-replace.js";
+import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
 
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
 
@@ -360,6 +360,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
     const dir = folder(installer.binDir);
     const resumed = codexReplacementIdentity(dir);
     if (resumed) return await finishCodexReplacement(app, dir, "", download, resumed);
+    requireOlderCodexFolder(dir);
   }
   const before = await accountPath();
   const missingNeeds = installer.needs?.filter(command => !resolveOnPath(command, { ...process.env, PATH: before })) ?? [];

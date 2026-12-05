@@ -75,6 +75,7 @@ async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, 
   const frames = output.trim().split("\n").map(line => JSON.parse(line) as Frame);
   assert.equal(frames.at(-1)?.event, "result", `The Codex installer request did not return a result within three minutes:\n${output}`);
   if (resume) assert.equal(frames[0]?.line, "Verifying the updated Codex executable…");
+  else if (skipInstaller) assert.equal(frames.length, 1, "refusal must precede installer progress");
   else if (!inventory) assert.match(frames[0]?.line ?? "", /^Downloading the Codex installer from chatgpt\.com$/);
   const failure = frames.at(-1)?.error;
   assert.ok(!output.includes("download OpenAI’s Codex installer"), `Could not download OpenAI’s Codex installer from https://chatgpt.com/codex/install.ps1: ${failure?.message ?? ""}\n${output}`);
@@ -200,15 +201,25 @@ try {
 }
 
 async function verifyReplacementRefusals(census: Awaited<ReturnType<typeof watchCodexProcesses>>) {
+  const fault = `data:text/javascript,${encodeURIComponent(`
+    import child from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    const spawn = child.spawn;
+    child.spawn = (file, args, opts) => {
+      if (args.some(arg => arg.includes("GetEnvironmentVariable('Path','Machine')"))) throw new Error('Unexpected account PATH read');
+      return spawn(file, args, opts);
+    };
+    syncBuiltinESMExports();
+  `)}`;
   rmSync(record);
   rmSync(bin);
-  const missing = (await request(census, "missing location", { replace: true, skipInstaller: true })).at(-1);
+  const missing = (await request(census, "missing location", { replace: true, skipInstaller: true, fault })).at(-1);
   assert.equal(missing?.error?.native?.detail?.recovery, "check-again");
   const other = join(root, "unrelated");
   mkdirSync(other);
   writeFileSync(join(other, "codex.exe"), "not the standalone release");
   symlinkSync(other, bin, "junction");
-  const unrelated = (await request(census, "unrelated junction", { replace: true, skipInstaller: true })).at(-1);
+  const unrelated = (await request(census, "unrelated junction", { replace: true, skipInstaller: true, fault })).at(-1);
   assert.equal(unrelated?.error?.native?.detail?.recovery, "check-again");
   assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "not the standalone release");
   assert.ok(!existsSync(record));

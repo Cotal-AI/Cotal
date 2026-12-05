@@ -84,7 +84,7 @@ export function stopCodexConsole(taskkill: string, pid: number, exited: Promise<
   });
 }
 
-export async function replaceStandaloneCodex(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string) {
+export function requireOlderCodexFolder(dir: string): void {
   try {
     const folder = lstatSync(dir, { throwIfNoEntry: false });
     if (!folder?.isDirectory() || folder.isSymbolicLink() || !["codex.exe", "rg.exe"].every(name => lstatSync(win32.join(dir, name), { throwIfNoEntry: false })?.isFile())) {
@@ -94,6 +94,10 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
     if (error instanceof CommandFailure) throw error;
     throw codexReplacementFailure("Check that your Windows account can access the older Codex installation, then try again.");
   }
+}
+
+export async function replaceStandaloneCodex(powershell: string, taskkill: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string) {
+  requireOlderCodexFolder(dir);
   const result = await runReplacementConsole(powershell, taskkill, command, dir, env, timeoutMs, progress, clean).catch(error => {
     if (error instanceof CommandFailure) throw error;
     throw codexReplacementFailure("Cotal couldn’t start OpenAI’s Codex installer.", clean(String(error)));
