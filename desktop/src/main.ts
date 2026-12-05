@@ -1684,9 +1684,8 @@ el("login-form").addEventListener("submit", (event) => {
       if (computerAccount?.hostSupport === "supported" && computerAccount.mode === "account") {
         editing = false; completedSetup = true; listOpened = true; showStage("finished");
       } else nextAfterSignIn();
-      // The account switch stands; credential files of the previous account it could not delete are named.
       const kept = keptCredentialsNotice(result);
-      if (kept) notice([el("notice-wrap").classList.contains("expanded") ? el("notice").textContent : "", kept].filter(Boolean).join(" "), true);
+      if (kept) notice([el("notice-wrap").classList.contains("expanded") ? el("notice").textContent : "", kept].filter(Boolean).join(" "));
     } finally {
       loginActive = false; approval = undefined;
       if (countdown) clearInterval(countdown);

@@ -1218,18 +1218,15 @@ test("an account switch signs in without a notice when every previous credential
   } finally { a.dom.window.close(); }
 });
 
-test("an account switch that kept credential files stays signed in and names each file and the cleanup", async () => {
+test("an account switch that kept credential files stays signed in and shows an informational notice", async () => {
   const kept = [{ space: "old-team", path: "/Users/me/.cotal/catalog/abc/old-team/.cotal/auth/space.6f6c64/sentinel.creds", reason: "EACCES" }];
   const a = await app({ installed: true, credentialsKept: kept });
   try {
     await a.click("login"); await a.login();
     assert.notEqual(a.node("connection-title").textContent, "That didn't finish", "the switched account is kept");
     assert.equal(a.calls.filter(r => r.op === "spaces").length > 0, true, "it continues to the new account's spaces");
-    const shown = a.node("notice").textContent ?? "";
-    assert.match(shown, /could not be deleted/);
-    assert.ok(shown.includes(kept[0]!.path) && shown.includes("old-team") && shown.includes("EACCES"), shown);
-    assert.match(shown, /Delete each file named/);
-    assert.equal(a.node("notice").classList.contains("error"), true);
+    assert.equal(a.node("notice").textContent, "Cotal left a few files from your previous account in place, because it couldn't confirm they were its own.");
+    assert.equal(a.node("notice").classList.contains("error"), false);
   } finally { a.dom.window.close(); }
 });
 
