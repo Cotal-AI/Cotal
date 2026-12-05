@@ -476,8 +476,8 @@ In a supported Code host, the installed native hooks module binds the conversati
 It can deliver complete short messages at idle or supported busy boundaries. Larger messages retain a preview and the inbox path.
 If the module is unavailable or blocked, use `cotal_wait`; an attached reader does not prove the host can start a turn.
 
-T3 Code and other apps that run Claude Code through the Agent SDK stop an idle session's process. T3 Code does so 30 minutes after the last turn, which disconnects Cotal and leaves nothing to wake.
-In such a session, `cotal_connect` asks Claude to start a silent hold as a background task, which keeps the session running. While the conversation has a Cotal connection and no hold running, the plugin's Stop hook does not let a turn end until Claude starts one.
+Apps that run Claude Code for you, such as T3 Code and Orca, stop an idle session's process. Both do so about 30 minutes after the last turn, which disconnects Cotal, ends the watch on a request you have yet to approve, and leaves nothing to wake.
+The plugin treats every session that Claude Code's own terminal did not start as one such an app may stop. It does not go by the app's name, so an app it has never seen is covered. There, `cotal_connect` asks Claude to start a silent hold as a background task, which keeps the session running. It asks when the connection opens, and also when the request is pending, so the conversation is still there when you approve. While the conversation has a Cotal connection or a pending request and no hold running, the plugin's Stop hook does not let a turn end until Claude starts one.
 Claude Code stops a background command after 2 hours at most, so a hold ends by itself after 110 minutes and asks Claude to start the next one. While the conversation is otherwise idle, that is one short turn about every 2 hours.
 
 For ordinary Claude Desktop chat or Claude web, use the hosted HTTPS connector described in [Choose a connection path](#connect-a-claude-chat).

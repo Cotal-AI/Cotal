@@ -13,6 +13,7 @@ import type { Readable, Writable } from "node:stream";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
+  ApprovalRequired,
   configFromEnv,
   envFlag,
   eventPlaneArmed,
@@ -47,7 +48,7 @@ import type { ModDelta } from "./command-frames.js";
 import { claudeCommands, commandTurns } from "./commands.js";
 import { TURN_IMAGES_ENV } from "./turn-images.js";
 import { endHost, recordHost } from "./once-exit.js";
-import { holdAdvice, holdCommand, markNeeded, sdkHosted } from "./sdk-hold.js";
+import { holdAdvice, holdCommand, hosted, markNeeded } from "./sdk-hold.js";
 import { claudeForkSource, type ClaudeTurnState } from "./fork-source.js";
 import { claudeLocalStore } from "./saved-session-record.js";
 import { processRuntime } from "@cotal-ai/core";
@@ -91,6 +92,11 @@ async function serveLocal(desktop: boolean): Promise<void> {
   // children of the same host process, which names their private feed.
   const feed = desktop ? undefined : await openWakeFeed(process.ppid);
   const commands = desktop ? undefined : await openCommandFeed(process.ppid, { warn: (msg) => void process.stderr.write(`[cotal-connector] ${msg}\n`) });
+  // A host that runs Claude Code for the person may stop an idle session, so each session this
+  // server follows a pending request or holds a connection for is marked for the Stop hook until
+  // the request ends and the connection closes (`sdk-hold.ts`).
+  const holds = !desktop && hosted(process.env);
+  const holdFor = (session: string) => holdAdvice(holdCommand(process.execPath, process.argv[1] ?? "", session));
   const host = createAppHost({
     cotal: () => readCliRecord(dirname(process.argv[1] ?? "")),
     // Claude Desktop's working directory is not the person's project, so the mesh is found from a
@@ -102,24 +108,29 @@ async function serveLocal(desktop: boolean): Promise<void> {
     ...(feed ? { turn: (session, id, text) => feed.sendTurn(session, id, text) } : {}),
     participate: (connection) => connection.agent.participateInTurns(),
     ...(commands ? { commands } : {}),
+    ...(holds ? { following: (session: string, on: boolean) => markNeeded(session, "request", on) } : {}),
   });
   feed?.onNative((event) => host.nativeEvent(event));
   let rearm: (connection?: GatewayConnection, fireNow?: boolean) => void = () => {};
-  // An Agent SDK host stops an idle session, so each session this server holds a connection for is
-  // marked for the Stop hook until that connection closes (`sdk-hold.ts`).
-  const holds = !desktop && sdkHosted(process.env);
   const gateway: typeof host = holds ? {
     ...host,
     async open(...args) {
-      const connection = await host.open(...args);
+      let connection: GatewayConnection;
+      try { connection = await host.open(...args); }
+      catch (e) {
+        // The person may take hours to decide, and only this process hears the decision.
+        const session = e instanceof ApprovalRequired ? host.awaiting(e.pending.approval.id) : undefined;
+        if (!(e instanceof ApprovalRequired) || !session) throw e;
+        throw new ApprovalRequired(e.pending, e.space, [e.reason, holdFor(session)].filter(Boolean).join("\n"));
+      }
       const session = host.sessionFor(connection.id);
-      if (session) markNeeded(session, true);
+      if (session) markNeeded(session, "connection", true);
       return connection;
     },
     async close(account, id) {
       const session = host.sessionFor(id);
       try { return await host.close(account, id); }
-      finally { if (session) markNeeded(session, false); }
+      finally { if (session) markNeeded(session, "connection", false); }
     },
   } : host;
   const served = await serveGatewayStdio(gateway, {
@@ -166,7 +177,7 @@ async function serveLocal(desktop: boolean): Promise<void> {
               const reader = feed.supportsInline(session)
                 ? "The Cotal incoming-message reader is connected with complete short-message delivery. New messages can start a turn, subject to Claude's Stop and organization policies."
                 : "The Cotal incoming-message reader is connected in notification-only mode. Read messages with cotal_inbox; reload the Cotal plugin to enable complete short-message delivery.";
-              return holds ? `${reader}\n${holdAdvice(holdCommand(process.execPath, process.argv[1] ?? "", session))}` : reader;
+              return holds ? `${reader}\n${holdFor(session)}` : reader;
             },
           },
         }

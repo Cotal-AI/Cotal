@@ -55,6 +55,35 @@ process.exitCode = 1;
   assert.equal(host.sessionFor("not-a-connection"), undefined);
   await host.closeAll();
   console.log("  ✓ pending native approval survives CLI exit1 without a connection, transcript read, event source or retirement");
+  // A host that may stop an idle session marks a session while its request is followed
+  // (`sdk-hold.ts`), so the adapter says when that starts and ends, and whose request it is.
+  const decided = join(root, "decided");
+  const followCli = join(root, "follow-fixture.cjs");
+  writeFileSync(followCli, `
+const fs = require('node:fs');
+console.log(JSON.stringify(fs.existsSync(${JSON.stringify(decided)})
+  ? {ok:false,refused:"denied",error:"the person denied this connection"}
+  : {ok:false,pending:true,...${JSON.stringify(pending)}}));
+process.exitCode = 1;
+`);
+  const followed: [string, boolean][] = [];
+  const told: string[] = [];
+  const following = createAppHost({ cotal: () => [process.execPath, followCli], cwd: root, env: {}, watch: { pollMs: 50, graceMs: 0 },
+    following: (s, on) => void followed.push([s, on]), notify: (_s, notice) => { told.push(notice.status); return true; } });
+  try {
+    const waiting = "native-following-session";
+    await following.nativeEvent({ session_id: waiting, hook_event_name: "SessionStart", transcript_path: join(root, `${waiting}.jsonl`) });
+    for (let n = 0; n < 2; n++) await assert.rejects(following.open("local", "follow_probe", waiting), (error: unknown) => error instanceof ApprovalRequired);
+    assert.deepEqual(followed, [[waiting, true]], "a pending request is followed once, however often the conversation asks");
+    assert.equal(following.awaiting(pending.approval.id), waiting);
+    assert.equal(following.awaiting("c".repeat(26)), undefined);
+    writeFileSync(decided, "");
+    for (const end = Date.now() + 10_000; told.length === 0 && Date.now() < end;) await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(told, ["denied"]);
+    assert.deepEqual(followed, [[waiting, true], [waiting, false]], "a decided request is no longer followed");
+    assert.equal(following.awaiting(pending.approval.id), undefined);
+    console.log("  ✓ a bound session's pending request is reported as followed once, by its approval, until the person's decision ends it");
+  } finally { await following.closeAll(); }
   const oldCli = join(root, "old-identity-fixture.cjs");
   writeFileSync(oldCli, `process.stderr.write("Unknown option '--require-approval'\\n"); process.exitCode = 1;`);
   const oldHost = createAppHost({ cotal: () => [process.execPath, oldCli], cwd: root, env: {} });
