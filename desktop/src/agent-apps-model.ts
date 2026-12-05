@@ -50,7 +50,7 @@ export interface RowView {
 /** What one row says and offers. Pure, so every state is tested without a window. */
 export function rowView(app: AgentApp, activity: Activity | undefined, platform: string): RowView {
   if (activity?.kind === "installing") return { tone: "busy", status: `Installing from ${app.install?.source ?? "its maker"}…`, ...(activity.line ? { line: activity.line } : {}) };
-  if (activity?.kind === "updating") return { tone: "busy", status: "Updating Codex…", line: activity.line ?? "Starting OpenAI’s installer…" };
+  if (activity?.kind === "updating") return { tone: "busy", status: "Updating Codex…", line: activity.line ?? "Checking the Codex folder…" };
   if (activity?.kind === "signing-in") return { tone: "busy", status: "Finish signing in in your browser", ...(activity.line ? { line: activity.line } : {}), ...(activity.url ? { action: { kind: "open-page", label: "Open sign-in page" } } : {}) };
   if (activity?.kind === "replace-required") return { tone: "warn", status: "Update Codex lets OpenAI’s installer replace your older standalone Codex installation.", line: activity.folder, action: { kind: "update", label: "Update Codex" } };
   if (activity?.kind === "opening-recovery") return { tone: "busy", status: "Opening Windows…", line: activity.folder };

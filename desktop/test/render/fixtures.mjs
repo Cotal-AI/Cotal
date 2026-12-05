@@ -121,7 +121,9 @@ export function nativeStub(scenario) {
         if (installing && request.name === "codex" && state.codexReplace) {
           (state.codexRequests ??= []).push(request);
           const failure = (code, message, detail) => ({ v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message, native: { code, detail } } });
+          if (state.codexReplace === "other-folder") return failure("CODEX_REPLACE_FAILED", "OpenAI’s installer found older Codex in a different folder. Choose Check again.", { recovery: "check-again" });
           if (request.replace !== true) return failure("CODEX_REPLACE_REQUIRED", "The Codex installer stopped with exit code 1", "Cannot replace older standalone install without confirmation: C:\\Users\\Test\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin");
+          if (state.codexReplace === "locked") return fail("LIFECYCLE_BLOCKED", "Wait for the current change to finish, then try again.");
           if (state.codexReplace === "job-refused") return failure("CODEX_REPLACE_FAILED", "Cotal couldn’t start a Windows process group for the Codex installer.");
           if (state.codexReplace === "folder-missing") return failure("CODEX_REPLACE_FAILED", "The older Codex installation is no longer at the expected location. Choose Check again.", { recovery: "check-again" });
           await new Promise(resolve => { window.__codexProgress = resolve; });
@@ -546,7 +548,7 @@ const appsScenarios = [
       assert.equal(await row.locator(".app-line").textContent(), "C:\\Users\\Test\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin");
       assert.equal(await row.locator(".app-bar").count(), 0);
       await update.evaluate(button => { button.click(); button.click(); });
-      await row.getByText("Starting OpenAI’s installer…", { exact: true }).waitFor();
+      await row.getByText("Checking the Codex folder…", { exact: true }).waitFor();
       assert.equal(await row.locator(".app-bar").count(), 1);
       assert.equal(await row.getByRole("button").count(), 0);
       await page.evaluate(() => window.__codexProgress());
@@ -571,7 +573,7 @@ const appsScenarios = [
       const row = page.locator('[data-app="codex"]');
       if (outcome === "refused") {
         await row.getByRole("button", { name: "Try again: Codex" }).evaluate(button => { button.click(); button.click(); });
-        await row.getByText("Starting OpenAI’s installer…", { exact: true }).waitFor();
+        await row.getByText("Checking the Codex folder…", { exact: true }).waitFor();
         assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests.slice(1)), [
           { op: "agent-app-install", name: "codex", replace: true }, { op: "agent-app-install", name: "codex", replace: true },
         ]);
@@ -605,6 +607,24 @@ const appsScenarios = [
     assert.deepEqual(await page.evaluate(n => window.__renderState.appsRequests.slice(n), reads), [true]);
     assert.equal(await appButton(page, "Update Codex").count(), 0);
   } },
+  ...["locked", "other-folder"].map(mode => ({
+    name: `agent-apps-codex-update-${mode}`,
+    state: { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: mode },
+    act: async page => {
+      await openApps(page);
+      const row = page.locator('[data-app="codex"]');
+      await appButton(page, "Install: Codex").click();
+      if (mode === "locked") {
+        await appButton(page, "Update Codex").click();
+        await row.getByText("Wait for the current change to finish, then try again.", { exact: true }).waitFor();
+        await appButton(page, "Try again: Codex").waitFor();
+      } else {
+        await row.getByText("OpenAI’s installer found older Codex in a different folder. Choose Check again.", { exact: true }).waitFor();
+        assert.equal(await row.getByRole("button").count(), 0);
+        assert.equal(await page.locator("#apps-refresh").isEnabled(), true);
+      }
+    },
+  })),
   { name: "agent-apps-before-setup", state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local" }, act: async page => {
     await page.locator("#sign-in-panel:not([hidden])").waitFor();
     const title = await page.locator("#connection-title").textContent();

@@ -256,8 +256,12 @@ export class AgentApps {
       if (replace) {
         const failure = error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_FAILED" ? error : undefined;
         const recovery = failure?.detail?.recovery;
-        const message = failure ? refusalMessage(failure) : "Cotal couldn’t confirm whether the Codex update finished.";
+        const message = refusalMessage(error);
         this.activity.set(name, { kind: "update-failed", message, folder, ...(recovery === "folder" || recovery === "check-again" ? { recovery } : {}) });
+        this.host.announce(message);
+      } else if (name === "codex" && error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_FAILED" && error.detail?.recovery === "check-again") {
+        const message = refusalMessage(error);
+        this.activity.set(name, { kind: "update-failed", message, recovery: "check-again" });
         this.host.announce(message);
       } else if (name === "codex" && this.host.platform() === "win32" && error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_REQUIRED") {
         const folder = error.detail?.folder ?? /^Cannot replace older standalone install without confirmation: ([^\r\n]+)$/m.exec(detail ?? "")?.[1];

@@ -385,10 +385,10 @@ async function codexConsoleCells() {
   const npm = "Uninstall the existing npm-managed Codex now? [y/N]:";
   let replaced = false;
   const consoleFor = () => codexReplacementConsole(dir, value => replies.push(value), value => stages.push(value), () => replaced);
-  const diagnostic = consoleFor().push(`Diagnostic: ${prompt} \r\n`);
+  const folderLine = `==> We found an older Codex install at ${dir}\r\n`;
+  const diagnostic = consoleFor().push(`${folderLine}Diagnostic: ${prompt} \r\n`);
   check(diagnostic?.question === `Diagnostic: ${prompt}` && !replies.length, "a diagnostic containing the prompt is refused without replying");
   const replacement = consoleFor();
-  const folderLine = `==> We found an older Codex install at ${dir}\r\n`;
   replacement.push(folderLine);
   replacement.push("Replace it with the current Codex");
   check(!replacement.confirmed && !replies.length, "replacement waits for the full prompt");
@@ -409,7 +409,8 @@ async function codexConsoleCells() {
   assert.deepEqual(stages, [replacing, replacing, "Keeping your npm-managed Codex installation…", replacing]); checks++;
   const guarded = codexReplacementConsole(dir, () => assert.fail("unexpected confirmation"), () => {}, () => false);
   check(guarded.push("Continue with another installation?")?.question === "Continue with another installation?", "an unexpected question stops without a yes/no hint");
-  check(guarded.push("\r\n==> We found an older Codex install at C:\\Other\\Codex\\bin\r\nReplace it with the current Codex setup now? [y/N]: ")?.installed === false, "a replacement question for a different directory is refused");
+  const otherFolder = codexReplacementConsole(dir, () => assert.fail("approved a different folder"), () => {}, () => false);
+  check(otherFolder.push(`==> We found an older Codex install at C:\\Other\\Codex\\bin\r\n${prompt} `)?.question === prompt, "a replacement question for a different directory is refused");
   const quiet = consoleFor();
   check(quiet.push("Enter your choice") === undefined && quiet.quiet()?.question === "Enter your choice", "an unterminated line left waiting is refused without prompt punctuation");
 
