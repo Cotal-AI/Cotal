@@ -22,7 +22,7 @@ export { hostedManagerRetryAfter } from './candidate-next-evidence.mjs';
 import { matchSource16410Refusal } from './source-16410-refusal.mjs';
 import { matchKnownRefusal } from './upgrade-matrix-refusals.mjs';
 import { prepareProjectTrustMigration } from './project-trust-upgrade.mjs';
-import { foreignRootApplicability, skipReason, startMappingSampler, windowsRollbackResult } from './windows-rollback-cell.mjs';
+import { foreignRootApplicability, prefixLeftovers, skipReason, startMappingSampler, windowsRollbackResult } from './windows-rollback-cell.mjs';
 
 export function candidateNextOptions(options, disposable = hosted) {
   if (options['candidate-next'] === undefined) {
@@ -1343,6 +1343,11 @@ export async function matrixCell(options) {
       await compositionCleanup.afterUpdate(update);
     }
     const extensionsAfter = await observeExtensions('extension root after update');
+    if (process.platform === 'win32' && layout === 'npm') {
+      try { report.windowsPrefixLeftovers = prefixLeftovers(prefix); }
+      catch (error) { report.windowsPrefixLeftovers = { unreadable: error.message }; }
+      console.log(JSON.stringify({ cell: id, windowsPrefixLeftovers: report.windowsPrefixLeftovers }));
+    }
     report.sourceInventoryAfterAction = sourceInventory(extensionsAfter.root);
     if (process.platform !== 'win32' && layout !== 'checkout') {
       const retained = report.versionChanging && extensionsBefore.root !== extensionsAfter.root;

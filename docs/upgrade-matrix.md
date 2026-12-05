@@ -109,6 +109,10 @@ run. It reports a skip with the drive and owner as its reason. The summary count
 it in its first lines, a skip does not fail the summary, and it never counts as a full upgrade
 acceptance. Only this cell may report a skip, and only the cell itself sets it.
 
+Every Windows npm cell that runs an update also records the temporary package folders npm left in the
+prefix after its last update call, with the version each declares and the native files inside. The
+record is in the cell's report and log, is not graded, and cannot fail a cell.
+
 The killed-updater cells use the installed target's public updater and native service. They hold the
 snapshot owner alive with `SIGSTOP`, verify that custody remains held, then kill that owner.
 The public `ps` command must recover and the hosted Manager must answer without a repair command.

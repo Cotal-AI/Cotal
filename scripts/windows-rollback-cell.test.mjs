@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { foreignRootApplicability, nativeFilesIn, packageVersionIn, readMappedNatives, recoveryRecord, rollbackAssertions, skipReason, startMappingSampler, tempPackageFolders } from './windows-rollback-cell.mjs';
+import { foreignRootApplicability, nativeFilesIn, packageVersionIn, prefixLeftovers, readMappedNatives, recoveryRecord, rollbackAssertions, skipReason, startMappingSampler, tempPackageFolders } from './windows-rollback-cell.mjs';
 
 const owner = { drive: 'D:\\', owner: 'S-1-5-20', applicable: true };
 const good = () => ({
@@ -101,4 +101,23 @@ test('a cleared recovery record is the literal null, which is no record, while a
     writeFileSync(join(home, 'update-recovery.json'), '{not json');
     assert.equal(recoveryRecord(home), 'unreadable');
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('prefix leftovers list each temporary folder below the prefix with its package version and native files', () => {
+  const prefix = mkdtempSync(join(tmpdir(), 'rollback-leftovers-'));
+  try {
+    assert.deepEqual(prefixLeftovers(prefix), []);
+    const modules = join(prefix, 'node_modules');
+    const leftover = join(modules, '.cotal-ai-AbCd1234', 'node_modules', '@cotal-ai', 'workspace', 'build', 'Release', 'win32-x64');
+    mkdirSync(leftover, { recursive: true });
+    writeFileSync(join(leftover, 'creation.node'), 'x');
+    mkdirSync(join(modules, '@cotal-ai', 'seat'), { recursive: true });
+    writeFileSync(join(modules, '.cotal-ai-AbCd1234', 'package.json'), '{"name":"cotal-ai","version":"0.182.1"}');
+    const [row, ...rest] = prefixLeftovers(prefix);
+    assert.equal(rest.length, 0);
+    assert.equal(row.folder.replaceAll('\\', '/'), 'node_modules/.cotal-ai-AbCd1234');
+    assert.deepEqual(row.package, { name: 'cotal-ai', version: '0.182.1' });
+    assert.deepEqual(row.natives.map(file => file.replaceAll('\\', '/')), ['node_modules/.cotal-ai-AbCd1234/node_modules/@cotal-ai/workspace/build/Release/win32-x64/creation.node']);
+    assert.ok(!row.folder.startsWith(prefix), 'paths are relative to the prefix, so no runner path is recorded');
+  } finally { rmSync(prefix, { recursive: true, force: true }); }
 });
