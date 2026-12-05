@@ -60,7 +60,7 @@ export function codexReplacementConsole(dir: string, write: Emit, progress: Emit
   };
 }
 
-export function codexReplacementFailure(reason: string, detail = "", recovery?: "folder"): CommandFailure {
+export function codexReplacementFailure(reason: string, detail = "", recovery?: "folder" | "check-again"): CommandFailure {
   return new CommandFailure("failed", "OPERATION_FAILED", reason, { native: { code: "CODEX_REPLACE_FAILED", detail: recovery ? { recovery, output: detail } : detail } });
 }
 
@@ -88,7 +88,7 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
   try {
     const folder = lstatSync(dir, { throwIfNoEntry: false });
     if (!folder?.isDirectory() || folder.isSymbolicLink() || !["codex.exe", "rg.exe"].every(name => lstatSync(win32.join(dir, name), { throwIfNoEntry: false })?.isFile())) {
-      throw codexReplacementFailure("The older Codex installation is no longer at the expected location.");
+      throw codexReplacementFailure("The older Codex installation is no longer at the expected location. Choose Check again.", "", "check-again");
     }
   } catch (error) {
     if (error instanceof CommandFailure) throw error;

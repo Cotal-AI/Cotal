@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -51,8 +51,8 @@ const bridgeDiagnostics = `data:text/javascript,${encodeURIComponent(`
   setInterval(() => console.error('[Codex smoke preload] active resources', resources()), 15_000).unref();
 `)}`;
 
-async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, label: string, options: { replace?: true; inventory?: true; resume?: true; fault?: string } = {}): Promise<Frame[]> {
-  const { replace, inventory, resume, fault } = options;
+async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, label: string, options: { replace?: true; inventory?: true; resume?: true; fault?: string; skipInstaller?: true } = {}): Promise<Frame[]> {
+  const { replace, inventory, resume, fault, skipInstaller } = options;
   console.log(`[Codex smoke] ${label}: starting bridge`);
   // Service planning validates process.execArgv for the scheduled task. Keep the smoke preload out of it.
   const startedAt = Date.now();
@@ -61,7 +61,7 @@ async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, 
   });
   const exited = once(child, "exit");
   assert.ok(child.pid, "The Codex installer bridge did not start");
-  const checked = census.inspect(label, child.pid, startedAt, exited, resume || fault ? "absent" : replace ? "required" : undefined);
+  const checked = census.inspect(label, child.pid, startedAt, exited, resume || fault || skipInstaller ? "absent" : replace ? "required" : undefined);
   const drained = once(child.stderr, "end");
   child.stdin.end(JSON.stringify(inventory ? { op: "agent-apps" } : { op: "agent-app-install", name: "codex", ...(replace ? { replace } : {}) }) + "\n");
   child.stderr.pipe(process.stderr, { end: false });
@@ -193,9 +193,25 @@ try {
   verifyUpdateRefresh(path, codex);
   await verifyHostedManagerSelection(path, codex);
   await verifyInterruptedReplacements(census, done.result?.app?.version);
+  await verifyReplacementRefusals(census);
 } finally {
   await census?.close();
   rmSync(root, { force: true, recursive: true });
+}
+
+async function verifyReplacementRefusals(census: Awaited<ReturnType<typeof watchCodexProcesses>>) {
+  rmSync(record);
+  rmSync(bin);
+  const missing = (await request(census, "missing location", { replace: true, skipInstaller: true })).at(-1);
+  assert.equal(missing?.error?.native?.detail?.recovery, "check-again");
+  const other = join(root, "unrelated");
+  mkdirSync(other);
+  writeFileSync(join(other, "codex.exe"), "not the standalone release");
+  symlinkSync(other, bin, "junction");
+  const unrelated = (await request(census, "unrelated junction", { replace: true, skipInstaller: true })).at(-1);
+  assert.equal(unrelated?.error?.native?.detail?.recovery, "check-again");
+  assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "not the standalone release");
+  assert.ok(!existsSync(record));
 }
 
 /** Run the Manager's resolver in a separate process launched by the Windows Manager custodian. */

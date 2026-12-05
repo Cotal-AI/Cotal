@@ -123,6 +123,7 @@ export function nativeStub(scenario) {
           const failure = (code, message, detail) => ({ v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message, native: { code, detail } } });
           if (request.replace !== true) return failure("CODEX_REPLACE_REQUIRED", "The Codex installer stopped with exit code 1", "Cannot replace older standalone install without confirmation: C:\\Users\\Test\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin");
           if (state.codexReplace === "job-refused") return failure("CODEX_REPLACE_FAILED", "Cotal couldn’t start a Windows process group for the Codex installer.");
+          if (state.codexReplace === "folder-missing") return failure("CODEX_REPLACE_FAILED", "The older Codex installation is no longer at the expected location. Choose Check again.", { recovery: "check-again" });
           await new Promise(resolve => { window.__codexProgress = resolve; });
           send({ v: 1, event: "agent-app-progress", name: "codex", line: "Replacing the older Codex installation…" });
           await new Promise(resolve => { window.__codexFinish = resolve; });
@@ -590,6 +591,19 @@ const appsScenarios = [
     await appButton(page, "Update Codex").click();
     await page.locator('[data-app="codex"]').getByText("Cotal couldn’t start a Windows process group for the Codex installer.", { exact: true }).waitFor();
     await appButton(page, "Try again: Codex").waitFor();
+  } },
+  { name: "agent-apps-codex-update-folder-missing", state: { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: "folder-missing" }, act: async page => {
+    await openApps(page);
+    const row = page.locator('[data-app="codex"]');
+    await appButton(page, "Install: Codex").click();
+    await appButton(page, "Update Codex").click();
+    await row.getByText("The older Codex installation is no longer at the expected location. Choose Check again.", { exact: true }).waitFor();
+    assert.equal(await row.getByRole("button").count(), 0, "Check again is the only recovery action");
+    const reads = await page.evaluate(() => window.__renderState.appsRequests.length);
+    await page.locator("#apps-refresh").click();
+    await appButton(page, "Install: Codex").waitFor();
+    assert.deepEqual(await page.evaluate(n => window.__renderState.appsRequests.slice(n), reads), [true]);
+    assert.equal(await appButton(page, "Update Codex").count(), 0);
   } },
   { name: "agent-apps-before-setup", state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local" }, act: async page => {
     await page.locator("#sign-in-panel:not([hidden])").waitFor();
