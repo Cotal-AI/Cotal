@@ -560,7 +560,6 @@ export class ManagerSleep {
         return { ok: false as const, cause: rejectionText(error) };
       });
     if (!fenced.ok) {
-      await this.restartKeeperAfterFailedWake(entry);
       return wakeDidNotStart(name, "cause" in fenced ? fenced.cause : `could not fence the presence keeper (${fenced.error})`);
     }
 
@@ -625,7 +624,7 @@ export class ManagerSleep {
     } catch (error) {
       const cause = rejectionText(error);
       throw new Error(fenced.ok
-        ? `the presence keeper was fenced but the seat record could not be updated (${cause})`
+        ? `the presence-keeper fence completed but the seat record could not be updated (${cause})`
         : `could not fence the presence keeper and could not update the seat record (fence: ${fenced.error}; record: ${cause})`, { cause: error });
     }
     return fenced;

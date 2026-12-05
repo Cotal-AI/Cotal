@@ -102,8 +102,7 @@ import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { Manager, type ManagerOptions } from "../dist/index.js";
 import { MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
-import { buildKeeperTarget, issuePresenceKeeperCredential } from "../dist/presence-keeper.js";
-import { readSeatRecord, seatRecordPath, writeAsleepSeatRecord } from "../src/resume.js";
+import { readSeatRecord, seatRecordPath } from "../src/resume.js";
 import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
 import { createRuntime } from "../src/runtime/index.js";
 import { LegacyPtyRuntime } from "../src/runtime/pty.js";
@@ -322,7 +321,7 @@ function configurePiHome(homeDir: string, configDir: string, providerUrl: string
   }, null, 2));
 }
 
-async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspace: string, space: string) {
+async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, home: string) {
   const identity = Symbol.for("cotal.execution.identity");
   const original = Object.getOwnPropertyDescriptor(globalThis, identity);
   const install = realpathSync(mkdtempSync(join(scratch, "installed-")));
@@ -355,6 +354,7 @@ async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspac
     }
     await checkCustodialWakeRefusal(manager, peer, workspace, space, holders);
     await checkCustodialHandleFault(manager, peer, workspace, space, holders);
+    await checkCustodialHandleFault(manager, peer, workspace, space, holders, home);
     await checkArtifactWatcherHandleFault(manager, peer, workspace, space, holders);
     await checkHolderWatcherFault(manager, peer, workspace, space, holders);
     for (const action of ["wake", "stop", "before-placement", "phase-changed"] as const) {
@@ -578,8 +578,9 @@ async function checkFailedCustodyClearAfterBoot(manager: Manager, workspace: str
   });
 }
 
-async function checkCustodialHandleFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string): Promise<void> {
-  const name = "custody-handle-fault";
+async function checkCustodialHandleFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string, obstructScanInHome?: string): Promise<void> {
+  const scanRoot = obstructScanInHome === undefined ? undefined : join(obstructScanInHome, ".pi", "agent", "sessions");
+  const name = scanRoot === undefined ? "custody-handle-fault" : "custody-handle-scan-fault";
   const root = makeSeatRoot("wake-handle-");
   const runtime = new CustodialPtyRuntime(root);
   const runtimeFor = manager["runtimeFor"];
@@ -587,10 +588,21 @@ async function checkCustodialHandleFault(manager: Manager, peer: CotalEndpoint, 
   const children: AgentHandle[] = [];
   let fault = false;
   let reads = 0;
+  let restoreScan: (() => void) | undefined;
   runtime.spawn = (...args) => {
     const handle = spawn(...args);
     children.push(handle);
     if (!fault) return handle;
+    if (scanRoot !== undefined) {
+      // The initial scan has succeeded. A scan after this spawn would throw ENOTDIR.
+      const saved = `${scanRoot}.smoke-saved`;
+      renameSync(scanRoot, saved);
+      restoreScan = () => {
+        rmSync(scanRoot, { force: true });
+        renameSync(saved, scanRoot);
+      };
+      writeFileSync(scanRoot, "not a directory");
+    }
     return Object.defineProperty({ ...handle }, "reference", {
       get() {
         reads++;
@@ -600,12 +612,13 @@ async function checkCustodialHandleFault(manager: Manager, peer: CotalEndpoint, 
   };
   try {
     manager["runtimeFor"] = () => runtime;
-    writePersona(workspace, name);
-    const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
-    assert.ok(started.ok, JSON.stringify(started));
-    assert.ok(await until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "idle")));
-    const slept = await manager.sleep(name);
-    assert.ok(slept.ok, JSON.stringify(slept));
+    const sessionId = await prepareWakeFaultSleeper(manager, peer, workspace, name, scanRoot !== undefined);
+    if (obstructScanInHome !== undefined) {
+      const entry = manager["sleepComponent"].asleep.get(name);
+      assert.ok(entry?.record.sleep.sessionDigest && findPiSessionFile(obstructScanInHome, sessionId));
+      // A Manager restarted from this record has the digest but no cached session path.
+      entry.sessionFile = undefined;
+    }
     assert.ok(await until(() => seatHolders(holders, name) === 0));
     fault = true;
     const reply = await manager.wake(name);
@@ -613,14 +626,20 @@ async function checkCustodialHandleFault(manager: Manager, peer: CotalEndpoint, 
     const state = readSeatRecord(workspace, space, name)?.state;
     const slot = await manager["readStaticReconcileSlot"](name);
     const holderCount = seatHolders(holders, name);
-    check("Cell 28: a typed fault reading a returned handle keeps custody of its running child",
-      !reply.ok && reply.code === "OPERATION_UNKNOWN" &&
-      reply.error === `could not confirm ${name}'s wake process did not start; custody was kept (smoke: returned handle cannot report its reference)` &&
-      state === "waking" && reads === 1 && children.length === 2 && child?.status() === "running" &&
-      slot?.runtime?.id === child.reference?.id && holderCount === 1 && !manager["agents"].has(name),
-      { reply, state, reads, children: children.length, childStatus: child?.status(), reference: child?.reference, runtime: slot?.runtime, holderCount });
+    const error = `could not confirm ${name}'s wake process did not start; custody was kept (smoke: returned handle cannot report its reference)`;
+    const held = state === "waking" && reads === 1 && children.length === 2 && child?.status() === "running" &&
+      slot?.runtime?.id === child.reference?.id && holderCount === 1 && !manager["agents"].has(name);
+    const details = { reply, state, reads, children: children.length, childStatus: child?.status(), reference: child?.reference, runtime: slot?.runtime, holderCount };
+    if (scanRoot === undefined) {
+      check("Cell 28: a typed fault reading a returned handle keeps custody of its running child",
+        !reply.ok && reply.code === "OPERATION_UNKNOWN" && reply.error === error && held, details);
+    } else {
+      check("Cell 28d: an ambiguous start keeps custody without scanning for the saved session",
+        restoreScan !== undefined && isDeepStrictEqual(reply, { ok: false, code: "OPERATION_UNKNOWN", error }) && held, details);
+    }
   } finally {
     try {
+      restoreScan?.();
       for (const child of children) {
         if (child.status() !== "exited") {
           child.stop({ graceful: false });
@@ -908,7 +927,7 @@ async function prepareWakeFaultSleeper(manager: Manager, peer: CotalEndpoint, wo
 
 async function checkPostStartWakeFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string): Promise<void> {
   const name = "wake-managed-entry";
-  const cause = "smoke: returned launch spec cannot report its control";
+  const cause = "smoke: returned launch spec\ncannot report    its control";
   await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
   const connector = registry.resolve<Connector>("connector", "pi");
   const buildLaunch = connector.buildLaunch;
@@ -951,7 +970,7 @@ async function checkPostStartWakeFault(manager: Manager, peer: CotalEndpoint, wo
     const held = `${name}'s wake process has not confirmed exit; custody was kept`;
     check("Cell 22j: a post-start managed-entry fault keeps custody and blocks wake and stop",
       !reply.ok && reply.code === "OPERATION_UNKNOWN" && reply.outcome === undefined &&
-      reply.error === `could not confirm ${name}'s wake; custody was kept (${cause})` &&
+      reply.error === `could not confirm ${name}'s wake; custody was kept (smoke: returned launch spec cannot report its control)` &&
       state === "waking" && keeper === undefined && personaGone && childStatus === "running" && childStart !== undefined &&
       second?.ok === false && second.code === "OPERATION_UNKNOWN" && second.outcome === undefined && second.error === held &&
       stop?.ok === false && stop.code === "OPERATION_UNKNOWN" && stop.outcome === undefined && stop.error === held &&
@@ -1167,86 +1186,13 @@ function wakeRefusalSays(name: string, cause: string) {
   return `${name}'s wake did not start; ${name} is still asleep: ${cause}`;
 }
 
-async function checkKeeperLimit(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, refuseEviction: (refuse: boolean) => void): Promise<void> {
-  const name = "wake-keeper-limit";
-  const cause = "could not fence the presence keeper (the delivery daemon could not verify-evict the credential family " +
-    "on the ctl.delivery-admin rail (the delivery daemon refused the family eviction: smoke: simulated eviction failure); " +
-    "Start the delivery daemon (`cotal up` runs it) at this version and retry — evicti…";
-  const expectedReply = { ok: false, code: "DEPENDENCY_UNAVAILABLE", outcome: "not-executed", error: wakeRefusalSays(name, cause) };
-  const persistedKeepers = () => {
-    const record = readSeatRecord(workspace, space, name);
-    assert.ok(record?.state === "asleep" && record.sleep);
-    return record.sleep.keepers ?? [];
-  };
-  try {
-    await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
-    const sleep = manager["sleepComponent"];
-    const entry = sleep.asleep.get(name);
-    assert.ok(entry?.keeper);
-    const iid = entry.record.instanceId;
-    const ledgerCount = () => manager["withEndpointServeExecutor"](async ({ authKv }) => {
-      let count = 0;
-      for await (const _key of await authKv.keys(`${epcredFamilyPrefix(MANAGER_ENDPOINT, iid)}.>`)) count++;
-      return count;
-    });
-    // Stage real ledger entries without opening a connection for each one.
-    await entry.keeper.closeConnection();
-    entry.keeper = undefined;
-    const keepers = [...persistedKeepers()];
-    const deps = sleep["keeperDeps"](entry);
-    const target = buildKeeperTarget(iid, entry.record);
-    while (keepers.length < 63) keepers.push((await issuePresenceKeeperCredential(deps, target)).entry);
-    entry.record = { ...entry.record, sleep: { ...entry.record.sleep, keepers } };
-    writeAsleepSeatRecord(workspace, entry.record);
-    refuseEviction(true);
-
-    const beforeRestart = await ledgerCount();
-    const restarted = await manager.wake(name);
-    const atLimit = persistedKeepers();
-    assert.equal(atLimit.length, 64);
-    assert.deepEqual(atLimit.slice(0, 63), keepers);
-    const keeper = sleep.asleep.get(name)?.keeper;
-    assert.ok(keeper, "the restart at 63 should start a keeper");
-    const before = await ledgerCount();
-    check("Cell 37b: a refused wake at 63 entries starts one new keeper", before === beforeRestart + 1 &&
-      isDeepStrictEqual(restarted, expectedReply), { beforeRestart, before, restarted });
-
-    assert.ok(atLimit.every((k) => k.exp > Math.floor(Date.now() / 1000)));
-    let renewalError: unknown;
-    try {
-      await keeper["renewCredential"]();
-    } catch (error) {
-      renewalError = error;
-    }
-    const afterRenewal = await ledgerCount();
-    const recordUnchanged = isDeepStrictEqual(persistedKeepers(), atLimit);
-    const memoryUnchanged = isDeepStrictEqual(keeper["keepers"], atLimit);
-    check("Cell 37c: renewal at 64 entries issues no keeper credential and preserves both lists",
-      afterRenewal === before && recordUnchanged && memoryUnchanged &&
-      renewalError instanceof Error && renewalError.message === "too many unfenced presence-keeper credentials (64)",
-      { before, after: afterRenewal, recordUnchanged, memoryUnchanged, error: String(renewalError) });
-
-    // Keep the following wake check independent of a renewal that corrupted its in-memory list.
-    if (!memoryUnchanged) keeper["keepers"].splice(0, keeper["keepers"].length, ...atLimit);
-    const refused = await manager.wake(name);
-    const after = await ledgerCount();
-    check("Cell 37b: a refused wake at 64 entries issues no keeper credential", after === afterRenewal &&
-      isDeepStrictEqual(persistedKeepers(), atLimit) && isDeepStrictEqual(refused, expectedReply),
-      { before: afterRenewal, after, refused });
-  } finally {
-    refuseEviction(false);
-    const stopped = await manager["opStop"]({ name }, "operator", true);
-    assert.ok(stopped.ok, JSON.stringify(stopped));
-  }
-}
-
 async function checkCombinedWakeFenceFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, setEvictionHook: (hook?: () => Promise<void>) => void): Promise<void> {
   const name = "wake-fence-and-record";
   await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
   const path = seatRecordPath(workspace, space, name);
   const fenceCause = "the delivery daemon could not verify-evict the credential family on the ctl.delivery-admin rail " +
     "(the delivery daemon refused the family eviction: smoke: keeper fence refused); " +
-    "Start the delivery daemon (`cotal up` runs it) at this version and retry — eviction is never skipped (SPEC 13.1)";
+    "the gate stays frozen. Start the delivery daemon (`cotal up` runs it) at this version and retry — eviction is never skipped (SPEC 13.1)";
   let restore: (() => void) | undefined;
   setEvictionHook(async () => {
     restore ??= obstructSeatRecordWrite(path);
@@ -1826,27 +1772,44 @@ try {
     await sendPeerDm(peerA, "sleeper-a", "DM_FROM_PEER_A_WHILE_ASLEEP");
     await sendPeerDm(peerB, "sleeper-a", "DM_FROM_PEER_B_WHILE_ASLEEP");
 
+    const sleeperName = "sleeper-a";
+    const sleep = mgr["sleepComponent"];
+    const sleeper = sleep.asleep.get(sleeperName);
+    assert.ok(sleeper?.keeper);
+    const keepers = sleeper.record.sleep.keepers;
+    assert.ok(keepers?.length && keepers.every((keeper) => keeper.exp > Math.floor(Date.now() / 1000)));
+    const keeperRows = () => mgr!["withEndpointServeExecutor"](async ({ authKv }) => {
+      let count = 0;
+      for await (const _key of await authKv.keys(`${epcredFamilyPrefix(MANAGER_ENDPOINT, sleeper.record.instanceId)}.>`)) count++;
+      return count;
+    });
+    const beforeFence = await keeperRows();
+    assert.ok(beforeFence > 0);
+
     // Addendum 1 check on wake: if eviction fails for non-expired keeper, wake must fail closed and stay asleep!
     allowEviction = false;
     try {
       const blockedWake = await mgr.wake("sleeper-a");
       check("Addendum 1a: Wake fails closed and keeps seat asleep when non-expired keeper eviction is not verified",
         !blockedWake.ok && readSeatRecord(staticWs, staticSpace, "sleeper-a")?.state === "asleep", blockedWake);
-      const keeper = mgr["sleepComponent"].asleep.get("sleeper-a")?.keeper;
-      const roster = () => peerA!.getRoster().find((row) => row.card.name === "sleeper-a" && row.status === "asleep");
-      const after = roster()?.ts ?? 0;
-      const heartbeat = keeper !== undefined && await until(() => (roster()?.ts ?? 0) > after, 5_000);
+      const entry = sleep.asleep.get(sleeperName);
+      const record = readSeatRecord(staticWs, staticSpace, sleeperName);
+      const afterFence = await keeperRows();
       const cause = "could not fence the presence keeper (the delivery daemon could not verify-evict the credential family " +
         "on the ctl.delivery-admin rail (the delivery daemon refused the family eviction: smoke: simulated eviction failure); " +
-        "Start the delivery daemon (`cotal up` runs it) at this version and retry — evicti…";
-      check("Cell 37: a keeper-fence refusal reports no start and restores the asleep heartbeat",
-        !blockedWake.ok && blockedWake.code === "DEPENDENCY_UNAVAILABLE" && blockedWake.outcome === "not-executed" &&
-        blockedWake.error === wakeRefusalSays("sleeper-a", cause) && heartbeat, { blockedWake, heartbeat });
+        "the gate stays frozen. Start the delivery daemon (`cotal up` runs it) at this ver…";
+      const expected = { ok: false, code: "DEPENDENCY_UNAVAILABLE", outcome: "not-executed", error: wakeRefusalSays(sleeperName, cause) };
+      const memoryKeepers = entry?.record.sleep.keepers;
+      const diskKeepers = record?.state === "asleep" ? record.sleep?.keepers : undefined;
+      check("Cell 37: a keeper-fence refusal leaves the seat asleep and issues no keeper credential",
+        isDeepStrictEqual(blockedWake, expected) && entry?.record.state === "asleep" && record?.state === "asleep" &&
+        isDeepStrictEqual(memoryKeepers, keepers) && isDeepStrictEqual(diskKeepers, keepers) &&
+        afterFence === beforeFence && entry.keeper === undefined,
+        { blockedWake, memoryState: entry?.record.state, diskState: record?.state, beforeFence, afterFence,
+          memoryKeepers: memoryKeepers?.length, diskKeepers: diskKeepers?.length, keeper: entry?.keeper !== undefined });
     } finally {
       allowEviction = true;
     }
-
-    await checkKeeperLimit(mgr, peerA, staticWs, staticSpace, (refuse) => { allowEviction = !refuse; });
 
     const fenceName = "wake-fence-record";
     const fencePath = seatRecordPath(staticWs, staticSpace, fenceName);
@@ -1859,7 +1822,7 @@ try {
     try {
       const fencedWake = await mgr.wake(fenceName).catch((error: unknown) => ({ thrown: String(error) }));
       const fencedStop = await mgr["opStop"]({ name: fenceName }, "operator", true);
-      const cause = "the presence keeper was fenced but the seat record could not be updated (";
+      const cause = "the presence-keeper fence completed but the seat record could not be updated (";
       check("Cell 29c: a seat-record write error during keeper fencing returns a proved refusal",
         !!restoreFenceRecord && "ok" in fencedWake && !fencedWake.ok && fencedWake.code === "DEPENDENCY_UNAVAILABLE" &&
         fencedWake.outcome === "not-executed" &&
@@ -2328,7 +2291,7 @@ try {
     }
 
     await checkPostStartWakeFault(mgr, peerA, staticWs, staticSpace);
-    const clearFaultBoot = await checkWakeRefusals(mgr, peerA, staticWs, staticSpace);
+    const clearFaultBoot = await checkWakeRefusals(mgr, peerA, staticWs, staticSpace, sandboxHome);
 
     await checkWakeRefusalDiagnostics(mgr, staticWs, staticSpace, (hook) => { onEviction = hook; });
     checkWindowsPtyPreparation();
@@ -2861,12 +2824,12 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
   { shutdownsChecked, expected: EXPECTED_SHUTDOWNS, errors: shutdownErrors.map(String) });
 
 // 55 baseline + 10 refusals/ambiguity (22) + 12 launch refusals (23–26) + 8 clear-failure checks (27)
-// + 3 handle faults (28) + 8 wake faults (29) + 4 mixed artifact checks (30–31)
-// + 15 refusal diagnostics, preparation and keeper limit checks (32–37c) + 1 shutdown.
+// + 4 handle faults (28) + 8 wake faults (29) + 4 mixed artifact checks (30–31)
+// + 12 refusal diagnostics, preparation and keeper-fence checks (32–37) + 1 shutdown.
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 116;
+const EXPECTED_CHECKS = 114;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

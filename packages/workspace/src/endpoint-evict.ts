@@ -187,11 +187,7 @@ export function makeManagerEndpointEvictionEvidence(opts: {
  *  {@link EVICT_PRINCIPALS_MAX} holders. Answers `verifiedGone` per holder in input order. A daemon
  *  that does not serve the batch verb, or any unreachable or unusable reply, throws naming the cure:
  *  nothing is reported verified. */
-export function makeManagerEndpointHolderEvictor(
-  opts: Parameters<typeof makeManagerEndpointEvictionEvidence>[0],
-  /** Consequence of failed verification; omit the gate claim for a caller that freezes no gate. */
-  consequence = "the gate stays frozen. ",
-): (holderPrincipals: readonly string[]) => Promise<boolean[]> {
+export function makeManagerEndpointHolderEvictor(opts: Parameters<typeof makeManagerEndpointEvictionEvidence>[0]): (holderPrincipals: readonly string[]) => Promise<boolean[]> {
   return async (principals) => {
     try {
       const verified: boolean[] = [];
@@ -218,7 +214,7 @@ export function makeManagerEndpointHolderEvictor(
     } catch (e) {
       throw new Error(
         `the delivery daemon could not verify-evict the credential family on the ctl.delivery-admin rail (${e instanceof Error ? e.message : String(e)}); ` +
-        `${consequence}Start the delivery daemon (\`cotal up\` runs it) at this version and retry — eviction is never skipped (SPEC 13.1)`,
+        `the gate stays frozen. Start the delivery daemon (\`cotal up\` runs it) at this version and retry — eviction is never skipped (SPEC 13.1)`,
       );
     }
   };
