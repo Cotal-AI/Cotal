@@ -63,7 +63,7 @@ export function nativeStub(scenario) {
       if (command === "set_update_notice") { state.trayUpdate = args.version; return null; }
       if (command === "set_connection_state") { state.nativeConnection = args; return null; }
       if (command === "open_codex_recovery") {
-        (state.codexRecovery ??= []).push(args.target);
+        state.codexRecovery = (state.codexRecovery ?? 0) + 1;
         await new Promise(resolve => { window.__finishCodexRecovery = resolve; });
         return null;
       }
@@ -126,7 +126,6 @@ export function nativeStub(scenario) {
           send({ v: 1, event: "agent-app-progress", name: "codex", line: "Replacing the older Codex installation…" });
           await new Promise(resolve => { window.__codexFinish = resolve; });
           if (state.codexReplace === "refused") return failure("CODEX_REPLACE_FAILED", "Move any unrelated files out of the older Codex folder before updating it.", { recovery: "folder", output: "Refusing to replace non-empty directory" });
-          if (state.codexReplace === "path") return failure("CODEX_REPLACE_FAILED", "Codex was replaced. In Windows’ Path settings, move the other copy below the updated one or remove its folder from Path.", { recovery: "path" });
           const app = { ...state.agentApps.find(item => item.name === "codex"), state: "signed-out", version: "0.174.0" };
           state.agentApps = state.agentApps.map(item => item.name === "codex" ? app : item);
           return ok({ app });
@@ -512,7 +511,7 @@ const appOwnerRefusals = [
   ["no-user-services", "Cotal can't reach this Linux session's user services. Open Cotal from a desktop session, then choose Check again.", "Check again"],
 ];
 const appsScenarios = [
-  ...["done", "refused", "path", "stale"].map(outcome => ({
+  ...["done", "refused", "stale"].map(outcome => ({
     name: `agent-apps-codex-update-${outcome}`,
     state: { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: outcome },
     act: async page => {
@@ -549,18 +548,17 @@ const appsScenarios = [
       await page.evaluate(() => window.__codexProgress());
       await row.getByText("Replacing the older Codex installation…", { exact: true }).waitFor();
       await page.evaluate(() => window.__codexFinish());
-      await row.getByText({ done: "Codex is installed", refused: "Move any unrelated files out of the older Codex folder before updating it.", path: "Codex was replaced. In Windows’ Path settings, move the other copy below the updated one or remove its folder from Path." }[outcome], { exact: true }).waitFor();
+      await row.getByText({ done: "Codex is installed", refused: "Move any unrelated files out of the older Codex folder before updating it." }[outcome], { exact: true }).waitFor();
       assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests), [{ op: "agent-app-install", name: "codex" }, { op: "agent-app-install", name: "codex", replace: true }]);
-      assert.deepEqual(await row.getByRole("button").allTextContents(), [{ done: "Sign in", refused: "Open folder", path: "Open Path settings" }[outcome]]);
+      assert.deepEqual(await row.getByRole("button").allTextContents(), [{ done: "Sign in", refused: "Open folder" }[outcome]]);
       assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:codex", "agent-app-install:codex"]);
       if (outcome !== "done") {
-        const target = outcome === "refused" ? "folder" : "path";
         assert.match(await row.locator(".app-line").textContent(), /OpenAI\\Codex\\bin$/);
         await row.getByRole("button").evaluate(button => { button.click(); button.click(); });
         await row.getByText("Opening Windows…", { exact: true }).waitFor();
-        assert.deepEqual(await page.evaluate(() => window.__renderState.codexRecovery), [target]);
+        assert.equal(await page.evaluate(() => window.__renderState.codexRecovery), 1);
         await page.evaluate(() => window.__finishCodexRecovery());
-        await row.getByRole("button", { name: outcome === "refused" ? "Try again: Codex" : "Open Path settings: Codex" }).waitFor();
+        await row.getByRole("button", { name: "Try again: Codex" }).waitFor();
       }
     },
     expect: async page => {

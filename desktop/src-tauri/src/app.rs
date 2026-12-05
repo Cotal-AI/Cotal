@@ -320,33 +320,24 @@ fn open_browser(app: AppHandle, url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_codex_recovery(target: String) -> Result<(), String> {
-    #[cfg(windows)]
-    {
+#[cfg(windows)]
+fn open_codex_recovery() -> Result<(), String> {
     let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
         .filter(|path| path.is_absolute())
         .ok_or("Windows recovery tools could not be found.")?;
-    let system32 = system.join("System32");
-    match target.as_str() {
-        "folder" => {
-            let folder = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .ok_or("The Codex folder could not be found.")?
-                .join(r"Programs\OpenAI\Codex\bin");
-            if !folder.is_dir() { return Err("The Codex folder could not be found.".into()); }
-            return std::process::Command::new(system.join("explorer.exe"))
-                .arg(folder).current_dir(&system32).spawn().map(|_| ())
-                .map_err(|_| "The Codex folder could not be opened.".into());
-        }
-        "path" => {
-            return std::process::Command::new(system32.join("rundll32.exe"))
-                .arg(format!("{},EditEnvironmentVariables", system32.join("sysdm.cpl").display())).current_dir(&system32)
-                .spawn().map(|_| ()).map_err(|_| "Windows Path settings could not be opened.".into());
-        }
-        _ => {}
-    }
-    }
-    let _ = target;
+    let folder = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or("The Codex folder could not be found.")?
+        .join(r"Programs\OpenAI\Codex\bin");
+    if !folder.is_dir() { return Err("The Codex folder could not be found.".into()); }
+    std::process::Command::new(system.join("explorer.exe"))
+        .arg(folder).current_dir(system.join("System32")).spawn().map(|_| ())
+        .map_err(|_| "The Codex folder could not be opened.".into())
+}
+
+#[tauri::command]
+#[cfg(not(windows))]
+fn open_codex_recovery() -> Result<(), String> {
     Err("This Codex recovery action is unavailable.".into())
 }
 

@@ -14,7 +14,7 @@ export type Activity =
   | { kind: "updating"; line?: string }
   | { kind: "replace-required"; folder?: string }
   | { kind: "updated" }
-  | { kind: "update-failed"; message: string; folder?: string; recovery?: "folder" | "path" }
+  | { kind: "update-failed"; message: string; folder?: string; recovery?: "folder" }
   | { kind: "opening-recovery"; folder?: string }
   | { kind: "failed"; action: "install" | "sign-in"; message: string; detail?: string };
 
@@ -42,7 +42,7 @@ export interface RowView {
   tone: "ready" | "warn" | "missing" | "busy" | "failed" | "off";
   status: string;
   line?: string;
-  action?: { kind: "install" | "update" | "retry-update" | "sign-in" | "open-page" | "open-codex-folder" | "open-path-settings"; label: string; primary?: boolean };
+  action?: { kind: "install" | "update" | "retry-update" | "sign-in" | "open-page" | "open-codex-folder"; label: string; primary?: boolean };
   detail?: string;
 }
 
@@ -54,8 +54,7 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
   if (activity?.kind === "replace-required") return { tone: "warn", status: "Update Codex lets OpenAI’s installer replace your older standalone Codex installation.", line: activity.folder, action: { kind: "update", label: "Update Codex" } };
   if (activity?.kind === "opening-recovery") return { tone: "busy", status: "Opening Windows…", line: activity.folder };
   if (activity?.kind === "update-failed") return { tone: "failed", status: activity.message, line: activity.folder, action: activity.recovery === "folder"
-    ? { kind: "open-codex-folder", label: "Open folder" } : activity.recovery === "path"
-      ? { kind: "open-path-settings", label: "Open Path settings" } : { kind: "retry-update", label: "Try again" } };
+    ? { kind: "open-codex-folder", label: "Open folder" } : { kind: "retry-update", label: "Try again" } };
   const version = app.version ? ` · version ${app.version}` : "";
   if (activity?.kind === "updated") return { tone: isReady(app) ? "ready" : "warn", status: "Codex is installed", ...(app.state === "signed-out" ? { action: { kind: "sign-in", label: "Sign in" } } : {}) };
   if (activity?.kind === "failed") return { tone: "failed", status: `${activity.action === "install" ? "Couldn’t install" : "Couldn’t sign in"}: ${activity.message}`, action: { kind: activity.action, label: "Try again" }, ...(activity.detail ? { detail: activity.detail } : {}) };

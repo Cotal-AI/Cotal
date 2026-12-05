@@ -60,7 +60,7 @@ export function codexReplacementConsole(dir: string, write: Emit, progress: Emit
   };
 }
 
-export function codexReplacementFailure(reason: string, detail = "", recovery?: "folder" | "path"): CommandFailure {
+export function codexReplacementFailure(reason: string, detail = "", recovery?: "folder"): CommandFailure {
   return new CommandFailure("failed", "OPERATION_FAILED", reason, { native: { code: "CODEX_REPLACE_FAILED", detail: recovery ? { recovery, output: detail } : detail } });
 }
 
