@@ -3407,6 +3407,10 @@ process.stdin.once('data', () => {
                 writeFileSync(process.env.PARTIAL_REMOVAL_FIXTURE, JSON.stringify({ space: ON, disconnected, repaired: resultOf(retried) }), { mode: 0o600 });
                 return;
               }
+              if (process.env.SETTINGS_DISCONNECT_FIXTURE) {
+                const store = join(home, "daemon", spaceSegment(ON), "service-store");
+                assert.ok(readdirSync(store, { recursive: true }).some(name => String(name).includes("service-renewal")), "the connected service has saved renewal records");
+              }
               const instanceId = connected.doc.result.manager.instanceId as string;
               const seatName = `direct_withdrawal_${mode ?? "supported"}`;
               const seat = spawn(process.execPath, [cliEntry, "spawn", "--on", instanceId, "--space", ON, "--harness", "daemon-smoke", "--name", seatName, "--no-events", "--detach", "--json"], { cwd: participant, env, stdio: ["ignore", "pipe", "pipe"] });
@@ -3415,6 +3419,23 @@ process.stdin.once('data', () => {
               seat.stderr.on("data", chunk => { seatError += String(chunk); });
               const seatCode = await new Promise<number | null>(resolve => seat.once("exit", resolve));
               assert.ok(seatCode === 0 && JSON.parse(seatOutput).result?.readiness === "joined", JSON.stringify({ seatCode, seatOutput, seatError }));
+              if (process.env.SETTINGS_DISCONNECT_FIXTURE) {
+                const request = (op: "service-disconnect" | "service-status" | "service-connect" | "register") => exchangeDesktopRequest({ paths }, { op, space: ON });
+                const disconnected = await request("service-disconnect"), status = await request("service-status");
+                assert.ok(disconnected.ok && status.ok);
+                assert.equal(resultOf(disconnected).state, "disconnected");
+                assert.equal(resultOf(status).state, "not-requested");
+                assert.equal(existsSync(join(home, "daemon", spaceSegment(ON), "service-store")), false);
+                const observer = await connectNats({ servers, ...standaloneConnectOpts({ creds: await mintCreds(ctx[0]!.auth, newIdentity(), "provisioner"), tls: false }) });
+                try { assert.equal((await readLifecycleHeadForOperation(await openLifecycleRegistry(observer, ON), fixture.owner, seatName))?.mapping.state, "retired"); }
+                finally { await observer.close(); }
+                const registered = await request("register"), reconnect = await request("service-connect");
+                console.log("SETTINGS_RECONNECT", JSON.stringify({ registered: resultOf(registered), reconnect: resultOf(reconnect) }));
+                assert.equal(resultOf(reconnect).state, "approval-pending");
+                writeFileSync(process.env.SETTINGS_DISCONNECT_FIXTURE, JSON.stringify({ space: ON, disconnected: resultOf(disconnected), status: resultOf(status) }), { mode: 0o600 });
+                check("Settings disconnect retires the running agent and reconnect needs approval", true);
+                return;
+              }
               if (process.argv.includes("--direct-disconnect-intent-repro")) {
                 const intent = intentFile(ON), saved = `${intent}.before-removal-error`;
                 renameSync(intent, saved);
