@@ -14,7 +14,7 @@ const victim=join(home,"owned-target");writeFileSync(victim,"preserve-me");
 symlinkSync(victim,join(home,"update-attempt.log"));
 writeFileSync(join(home,"update-attempt.json"),JSON.stringify({version:"99.0.0",failures:0,result:"due",next:0}));
 writeFileSync(join(home,"update-check.json"),JSON.stringify({v:1,latest:"99.0.0",attemptedAt:Date.now(),checkedAt:Date.now(),firstSeenAt:Date.now()-3601000}));
-const updater=automaticUpdates({version:"1.0.0",eligible:()=>true,prepare:async()=>{},abort:async()=>{},report:()=>{}});
+const updater=automaticUpdates({version:"1.0.0",testDetachedUpdater:true,eligible:()=>true,prepare:async()=>{},abort:async()=>{},report:()=>{}});
 try {
  await new Promise(resolve=>setTimeout(resolve,31000));
  assert.equal(readFileSync(victim,"utf8"),"preserve-me","updater must refuse a symlink log without overwriting its target");
@@ -38,7 +38,7 @@ rmSync(join(home, "update-attempt.log"));
 writeFileSync(join(home,"update-attempt.json"),JSON.stringify({version:"99.0.0",failures:0,result:"due",next:0}));
 let eligibility: true | "pending" = "pending";
 let preparations = 0;
-const staged = automaticUpdates({version:"1.0.0",eligible:()=>eligibility,prepare:async()=>{ preparations++; },abort:async()=>{},report:()=>{}});
+const staged = automaticUpdates({version:"1.0.0",testDetachedUpdater:true,eligible:()=>eligibility,prepare:async()=>{ preparations++; },abort:async()=>{},report:()=>{}});
 try {
  assert.equal(staged.status().automatic, true, "a due update is reported as enabled while verification runs");
  await new Promise(resolve=>setTimeout(resolve,31000));

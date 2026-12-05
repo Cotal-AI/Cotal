@@ -41,6 +41,8 @@ import {
   dialerFor,
   dmStream,
   idFromCreds,
+  HISTORY_READERS,
+  historyReaderConsumer,
   isReachable,
   mintCreds,
   mintLifecycleUid,
@@ -664,6 +666,25 @@ try {
 
   const all = await run(["history", "--json"]);
   check("history with no channel reads every channel, newest last", JSON.stringify(texts(all)) === JSON.stringify(["deploy started", "looks good", "paging ops", "deploy finished"]) && all.envelope?.result?.items[2]?.channel === "ops", texts(all));
+
+  for (const names of [["general"], ["general", "ops"]]) {
+    const id = newIdentity(), file = join(home, `named-${names.length}.creds`);
+    const { pub, sub } = credsClaims(await mintCreds(auth, id, "observer")).nats!;
+    const create = `$JS.API.CONSUMER.CREATE.${chatStream(space)}`;
+    const allow = (pub?.allow ?? []).filter(route => route !== create && !route.startsWith(`${create}.`));
+    for (let slot = 0; slot < HISTORY_READERS; slot++) for (const ch of names)
+      allow.push(`${create}.${historyReaderConsumer(id.id, slot)}.${chatSubject(space, "*", "*", ch)}`);
+    const signer = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
+    try {
+      const jwt = await encodeUser("observer", fromPublic(id.id), fromPublic(auth.account.pub), { pub: { ...pub, allow }, sub }, { signer, exp: Math.floor(Date.now() / 1000) + 60 });
+      writeFileSync(file, credsFromJwt(jwt, id), { mode: 0o600 });
+    } finally { signer.clear(); }
+    const read = await run(["history", "--creds", file, "--space", space, "--server", servers, "--json"]);
+    const partial = names.length === 1;
+    check(`an all-channel read uses ${names.length} named history grants and keeps stream order`,
+      read.status === (partial ? 4 : 0) && read.envelope?.warnings.some(w => w.code === "CHANNELS_DENIED") === partial &&
+      JSON.stringify(read.envelope?.result?.items) === JSON.stringify((partial ? general : all).envelope?.result?.items), shown(read));
+  }
 
   const two = await run(["history", "general", "--limit", "2", "--json"]);
   check("--limit 2 keeps the two newest and says older ones are retained", JSON.stringify(texts(two)) === JSON.stringify(["looks good", "deploy finished"]) && two.envelope?.result?.window.olderRetained === true, two.envelope?.result);

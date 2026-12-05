@@ -5,6 +5,7 @@ export * from "./auth-paths.js";
 export * from "./agent-secrets.js";
 export * from "./agent-health.js";
 export * from "./bin-path.js";
+export * from "./codex-selection.js";
 export * from "./cloud-login.js";
 export * from "./colors.js";
 export * from "./connect.js";
@@ -42,7 +43,7 @@ export * from "./update-recovery.js";
 export * from "./execution-identity.js";
 export {
   claimLocalLaunchClosure, claimUpdateClosureAccess, deferredUpdateActivation, installationWriter,
-  liveUpdateClosureOwner, recordUpdateActivation, updateActivationBlocked, updateClosureChildEnv,
+  linuxUpdateActivationFenced, liveUpdateClosureOwner, recordUpdateActivation, updateActivationBlocked, updateClosureChildEnv,
   updateClosureOwner, waitForLocalLaunchClosure, waitForUpdateClosure,
 } from "./update-closure.js";
 export * from "./update-check.js";
@@ -65,6 +66,7 @@ export * from "./broker-display.js";
 export * from "./broker-url.js";
 export * from "./mesh-target.js";
 export * from "./messaging.js";
+export * from "./history-read-grants.js";
 export * from "./preflight.js";
 export * from "./render.js";
 export * from "./renewal.js";

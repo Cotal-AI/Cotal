@@ -730,7 +730,9 @@ points you to `cotal spawn`.
 
 `cotal app-identity` is plumbing for an app conversation. The local connector runs
 `cotal app-identity provision --name <name>` when a conversation connects. It picks the mesh as
-`cotal spawn` does (`--space` selects one) and prints one JSON line. If CLI startup fails before
+`cotal spawn` does (`--space` selects one) and prints one JSON line. When the named space isn't registered locally,
+provision checks the signed-in account catalogs before reporting it missing. A failed catalog check is reported
+separately. Discovering a space does not approve the connection. If CLI startup fails before
 that reply, `cotal_connect` shows the CLI's final diagnostic without terminal controls, up to 500
 UTF-16 code units. An older CLI that does not recognize the command or its options gets an update
 instruction instead of a line from the help. A new identity opens only after a

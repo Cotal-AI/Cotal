@@ -139,6 +139,12 @@ changed since the listing, list it again. The seat's record keeps an opaque refe
 source path. Other Pi versions do not offer the picker. The explicit `cotal spawn --resume` option
 still uses Pi's native lookup and fork behavior.
 
+On Linux, the picker can also fork a running managed Pi agent's current session into a new agent.
+The source must run an installed Pi 0.84.3 or 1.7.0 package and be idle: no turn, Cotal batch or
+owner command in flight. It gives the Manager its current session file, 2 MiB at most, and only for
+the directory it was launched in. The new agent forks a private copy of those bytes with
+`pi --fork`, as it does for a saved session. The source session is not changed and keeps running.
+
 ## Agent commands [#agent-commands]
 
 On a per-user mesh, Pi 0.84.2 or later runs [agent commands](connector-runtime-reference.mdx#agent-commands)

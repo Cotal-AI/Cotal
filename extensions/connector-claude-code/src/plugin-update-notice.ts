@@ -4,12 +4,15 @@ import { tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { processStartToken } from "@cotal-ai/core/advisory-lock";
 import { mkSecretDir } from "@cotal-ai/core/secret-fs";
+import { win32CreationAsset } from "./win32-creation-asset.js";
 
 const RELEASE = /^(\d{1,9}\.\d{1,9}\.\d{1,9})$/;
 
 function installedRelease(root: string): string | undefined {
   const { version } = JSON.parse(readFileSync(join(root, ".claude-plugin", "plugin.json"), "utf8")) as { version?: unknown };
-  return typeof version === "string" && /^(\d{1,9}\.\d{1,9}\.\d{1,9})\+[0-9a-f]{12}$/.exec(version)?.[1] || undefined;
+  // The Git marketplace stamps the release alone. Setup appends an asset digest.
+  const release = typeof version === "string" ? /^(\d{1,9}\.\d{1,9}\.\d{1,9})(?:\+[0-9a-f]{12})?$/.exec(version)?.[1] : undefined;
+  return release === "0.0.0" ? undefined : release;
 }
 
 /** Use Claude's PID, not the command hook's PID or its launching shell. Never guess an identity. */
@@ -18,11 +21,17 @@ function processKey(root: string): string | undefined {
   if (!raw || !/^\d{1,10}$/.test(raw)) return undefined;
   const pid = Number(raw);
   if (pid <= 1 || pid > 0x7fffffff) return undefined;
-  const start = processStartToken(pid);
+  const start = process.platform === "win32" ? windowsStartToken(pid) : processStartToken(pid);
   if (!start) return undefined;
   // Linux start ticks are relative to boot. A temp directory can survive a reboot.
   const boot = process.platform === "linux" ? readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() : "";
   return createHash("sha256").update(JSON.stringify([root, pid, start, boot])).digest("hex");
+}
+
+function windowsStartToken(pid: number): string | undefined {
+  // Resolve beside the shipped hook: Claude runs the plugin without the connector's npm dependencies.
+  const binding: { creationToken(pid: number): string | undefined } = require(join(__dirname, "..", win32CreationAsset));
+  return binding.creationToken(pid);
 }
 
 /** A new Claude process gets a fresh baseline even if it resumes the same conversation ID. */
@@ -56,7 +65,8 @@ export function pluginUpdateNotice(event: unknown, reply: string): string {
         lstatSync(file, { throwIfNoEntry: false })) return reply;
     const release = installedRelease(root);
     if (release) {
-      if (!state) mkSecretDir(dir);
+      // Recheck the ACL on Windows in case an earlier directory creation stopped before hardening.
+      if (!state || process.platform === "win32") mkSecretDir(dir);
       writeFileSync(file, release, { flag: "wx", mode: 0o600 });
     }
     return reply;

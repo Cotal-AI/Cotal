@@ -356,13 +356,13 @@ export function installPersonalCodex(
   });
 }
 
-function statusRow({ version }: ConnectorStatusInput): ConnectorStatusRow {
+function statusRow({ version, resolvedBinaries }: ConnectorStatusInput): ConnectorStatusRow {
   const row = (state: ConnectorStatusRow["state"], text: string): ConnectorStatusRow => ({ label: "Codex plugin", state, text });
   let installed: ReturnType<typeof installedPlugin>;
   try {
     const blocked = protectedMarketplaceCause("cotal update");
     if (blocked?.nonDirectory && hasCachedPlugin()) return row("warn", `stale · ${blocked.cause}. ${blocked.remedy}`);
-    const codex = runCodex.bind(undefined, resolveSetupCodex().path);
+    const codex = runCodex.bind(undefined, resolveSetupCodex(resolvedBinaries?.codex).path);
     installed = installedPlugin(codex(...COTAL_PLUGIN_LIST));
     if (installed && marketplaceRegistrationStale(configuredMarketplace(codex))) {
       const config = join(codexHome(), "config.toml");
@@ -410,7 +410,7 @@ export const codexSetupProvider: ConnectorSetupProvider = {
     explain: "Installs Cotal for your own Codex conversations: one asks to connect with cotal_connect, and you approve its permissions in Cotal. Start a new Codex conversation after setup.",
     context: [DOCS_URL],
     async run(input: ConnectorSetupInput) {
-      const target = resolveSetupCodex();
+      const target = resolveSetupCodex(input.resolvedBinaries?.codex);
       const version = await installPersonalCodex(input, target);
       const { path, source } = target;
       return `${PLUGIN}@${MARKETPLACE} ${version} using Codex from ${source}${path === "codex" ? "" : ` (${path})`}`;
@@ -421,10 +421,10 @@ export const codexSetupProvider: ConnectorSetupProvider = {
     title: "Refresh the Codex plugin",
     explain: "Rewrites the Cotal plugin that Codex conversations load for this release.",
     context: [DOCS_URL],
-    run({ cotal }: ConnectorSetupInput) {
+    run({ cotal, resolvedBinaries }: ConnectorSetupInput) {
       if (!hasCachedPlugin()) return "not installed";
       let codex: Codex;
-      try { codex = runCodex.bind(undefined, resolveSetupCodex().path); }
+      try { codex = runCodex.bind(undefined, resolveSetupCodex(resolvedBinaries?.codex).path); }
       catch (error) {
         if (error instanceof SetupCodexMissing) return "Codex not installed; cached plugin left unchanged";
         throw error;

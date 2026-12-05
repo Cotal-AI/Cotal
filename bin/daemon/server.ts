@@ -95,6 +95,7 @@ export interface ServeOptions {
   /** Native startup admission, checked under the lifetime lock before publishing an endpoint. */
   readonly admit?: () => void;
   readonly independentManagerUnits?: boolean;
+  readonly runtimeNotice?: string;
   readonly worker?: (opts: ServeOptions, home: string, services: ServiceConnections, notify: () => void) => Promise<DaemonRequestWorker>;
 }
 
@@ -192,7 +193,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       version: s.version,
       pid: s.pid,
       startedAt: s.startedAt,
-      managers: s.managers?.map(({ observedAt: _o, ...m }) => m),
+      managers: s.managers?.map(({ observedAt: _o, startup, ...m }) => ({ ...m, startup: startup && { progress: startup.progress, lastLine: startup.lastLine } })),
       account: normAccount(s.account),
       agents: s.agents?.map(({ observedAt: _o, ...a }) => a),
       update: s.update,
@@ -458,7 +459,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   // Read current account intent before resuming saved hosting. A successful reconciliation
   // removes withdrawn intents; an unavailable account leaves them intact for offline recovery.
   // The endpoint is already published, so account or space latency never delays local readiness.
-  worker.start(() => closed !== undefined, () => withIdpSessionDir(machineHome, () => services.resume()).then((spaces) => {
+  worker.start(() => closed !== undefined, progress => withIdpSessionDir(machineHome, () => services.resume(progress)).then((spaces) => {
     counters.connectionsResumed = spaces.length;
     if (spaces.length) log(`daemon: resumed ${spaces.length} recorded service connection(s)`);
   }, () => {}));

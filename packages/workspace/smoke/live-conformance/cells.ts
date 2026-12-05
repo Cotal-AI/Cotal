@@ -807,7 +807,7 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
     !JSON.stringify([settingsView, p.mesh.presence(p.seat), p.frames()]).includes("private-claude-settings-fixture"));
   const write = server && mcpView && await call(p, "native-action", { runtimeId, revision: mcpView.revision, key: steerKey(), action: "mcp-disable", resourceId: server.id, args: {} });
   const readOnly = Boolean(write && !write.ok && write.code === "unimplemented" && items.some(entry => entry.kind === "tasks" && entry.writable) &&
-    items.every(entry => entry.writable === (entry.kind === "tasks")));
+    items.every(entry => entry.writable === (entry.kind === "tasks" || entry.kind === "sessions")));
   const second = await ctx.connectOwner();
   let sameServer = false;
   try {
@@ -908,12 +908,43 @@ async function structuredSavedReadProof(p: SeatProbe, ctx: RunCtx, runtimeId: st
     if (row.role === "assistant") replies.push(row.text);
     cursor = page.data.nextCursor;
     if (cursor) continue;
+    const renamed = await structuredRenameProof(p, runtimeId);
     const quiet = p.providerSaw?.(started).length === 0;
     const ordered = replies.length === tokens.length && replies.every((reply, at) => reply.includes(tokens[at]!));
-    return { ok: quiet && refused && ordered && ids.size === 4 && i === 3 && pointsOk,
-      detail: `history rows ${i + 1}, ordered replies ${ordered}, unknown resource refused ${refused}, two private conversation points ${pointsOk}, quiet ${quiet}` };
+    return { ok: quiet && refused && ordered && ids.size === 4 && i === 3 && pointsOk && renamed.ok,
+      detail: `history rows ${i + 1}, ordered replies ${ordered}, unknown resource refused ${refused}, two private conversation points ${pointsOk}, quiet ${quiet}; ${renamed.detail}` };
   }
   return { ok: false, detail: "history did not end within the fixture bound" };
+}
+
+/** Rename is offered on the seat's own session only, refuses a command-shaped title, lands through
+ *  Claude's guarded `rename_session`, refuses the title the session already has, and never puts the
+ *  title in the view. */
+async function structuredRenameProof(p: SeatProbe, runtimeId: string): Promise<{ ok: boolean; detail: string }> {
+  type Sessions = Extract<NativeControlsOutput, { kind: "sessions" }>;
+  const sessions = async (): Promise<Sessions | undefined> => {
+    const read = await call<NativeControlsOutput>(p, "native-controls", { runtimeId, kind: "sessions", limit: 32 });
+    return read.ok && read.data.kind === "sessions" ? read.data : undefined;
+  };
+  const rename = (view: Sessions, resourceId: string, title: string) => call<NativeActionOutput>(p, "native-action",
+    { runtimeId, revision: view.revision, key: steerKey(), action: "session-rename", resourceId, args: { title } });
+  const refusedWith = (answer: Awaited<ReturnType<typeof rename>>, code: string): boolean =>
+    answer.ok ? answer.data.state.status === "refused" && "code" in answer.data.state && answer.data.state.code === code : answer.code === code;
+  const view = await sessions();
+  const own = view?.items.find((row) => row.current);
+  if (!view || !own) return { ok: false, detail: "rename: no current session row" };
+  const offered = own.actions.some((offer) => offer.action === "session-rename" && offer.availability === "enabled") &&
+    view.items.every((row) => row.current || row.actions.length === 0);
+  const command = refusedWith(await rename(view, own.id, "/clear"), "bad-request");
+  const title = token("Conformance name");
+  const applied = await rename(view, own.id, title);
+  const after = await sessions();
+  const again = after?.items.find((row) => row.current);
+  const repeat = after && again ? refusedWith(await rename(after, again.id, title), "failed-precondition") : false;
+  const withheld = Boolean(after) && again?.title === own.title && !JSON.stringify(after).includes(title);
+  const landed = applied.ok && applied.data.state.status === "applied";
+  return { ok: offered && command && landed && repeat && withheld,
+    detail: `rename offered on the current row only ${offered}, command title refused ${command}, applied ${applied.ok ? applied.data.state.status : applied.code}, same title refused ${repeat}, title withheld ${withheld}` };
 }
 
 async function structuredLaunchProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {

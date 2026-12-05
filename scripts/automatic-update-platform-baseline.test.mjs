@@ -73,8 +73,11 @@ test('earlier extension inventory checks the original manifest and recorded pack
 
 test('driver reobserves roots at update and manual npm boundaries and requires earlier-prefix safety for refusals', () => {
   const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
-  for (const label of ['extension root before update', 'extension root after update', 'bare manual npm extension root', 'offline manual npm extension root', 'reconciled manual npm extension root', 'scheduled manual npm extension root observation', 'scheduled manual npm final extension root']) {
+  for (const label of ['extension root before update', 'extension root after update', 'bare manual npm extension root', 'offline manual npm extension root', 'native manual npm extension root before install', 'native manual npm extension root at daemon readiness', 'scheduled manual npm extension root observation', 'scheduled manual npm final extension root']) {
     assert(driver.includes(`await observeExtensions('${label}')`), label);
+  }
+  for (const label of ['isolated manual npm stale extension root', 'reconciled manual npm extension root']) {
+    assert(driver.includes(`await observe('${label}')`), label);
   }
   assert(driver.includes("check('earlier extension prefix unchanged'"));
   assert(driver.includes('extensionSourceInventory(extensionsBefore.root, report.extensionsBefore)'));
@@ -278,7 +281,7 @@ test('documented hosted Manager command and container cleanup are extracted with
   assert(source.includes("['daemon', 'status', '--space', report.managerHost.space, '--json']"));
   assert(source.includes("['ps', '--on', current.instanceId, '--space', report.managerHost.space, '--json']"));
   assert(source.includes("const home = hosted && (state === 'daemon' || daemonHostedManager) ? homedir()"));
-  assert(source.includes("if (!(hosted && (state === 'daemon' || daemonHostedManager))) Object.assign"));
+  assert(source.includes("if (!(hosted && (state === 'daemon' || daemonHostedManager))) Object.assign(env, { COTAL_HOME: join(home, '.cotal'), ...(windowsCell ? {} : { XDG_CONFIG_HOME: join(home, 'config') }), XDG_DATA_HOME: join(home, '.local/share'), XDG_CACHE_HOME: join(home, '.cache'), XDG_STATE_HOME: join(home, '.state'), XDG_RUNTIME_DIR: join(home, 'runtime'), LOCALAPPDATA: join(home, 'AppData/Local'), APPDATA: join(home, 'AppData/Roaming') })"));
   assert(source.includes("if (daemonHostedManager || options['dead-updater'] === 'true' || options['other-home-auth'] === 'true') Object.assign(env, { COTAL_HOME: join(home, '.cotal'), XDG_CONFIG_HOME: join(home, '.config') })"));
   assert(source.includes('const deadline = Date.now() + 60000;'));
   assert(source.includes('JSON.stringify(observed)'));
@@ -560,7 +563,7 @@ test('workflow bounds diagnostics and cancels only the replaced head of a pull r
     if (done.has(name)) return;
     const job = workflow.jobs[name];
     assert(job, `unknown dependency ${name}`);
-    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 53 : 6), `${name} exceeds its matrix bound`);
+    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 55 : 6), `${name} exceeds its matrix bound`);
     if (!['priority', 'scheduler-proof', 'installer-proof', 'transition-native', 'mac-controls-proof', 'windows-baseline', 'next-release-macos', 'windows-job-facts', 'select'].includes(name)) assert(job.needs, `${name} bypasses priority ordering`);
     visiting.add(name);
     for (const dependency of [job.needs ?? []].flat()) visit(dependency);
@@ -977,4 +980,32 @@ test('composition cleanup is the callback returning, not the sentence a cell rep
   }
   assert.equal(baseline.compositionCleanupConfirmed({ compositionCleanup: undefined, returned: false }), true);
   assert.equal(baseline.compositionCleanupConfirmed({ compositionCleanup: true, returned: false, sentence: outcomes[0] }), false);
+});
+
+test('a skipped cell exits zero only with a reason, is named first in the rendered summary, and is not an unexpected failure', async () => {
+  const { summarize, cellExitCode } = await import('./automatic-update-platform-baseline.mjs');
+  const reason = 'drive root D:\\ owned by S-1-5-32-544; refusal case not applicable';
+  assert.equal(cellExitCode({ result: 'skipped', skipReason: reason, cleanupSafety: { passed: true } }), 0);
+  for (const skipReason of [undefined, '', '  ']) assert.equal(cellExitCode({ result: 'skipped', skipReason, cleanupSafety: { passed: true } }), 1);
+  assert.equal(cellExitCode({ result: 'skipped', skipReason: reason, cleanupSafety: { passed: false } }), 1);
+  const root = mkdtempSync(join(tmpdir(), 'skip-summary-'));
+  writeFileSync(join(root, 'ran.json'), JSON.stringify({ id: 'ran', tier: 'published', result: 'passed', target: '0.197.0' }));
+  writeFileSync(join(root, 'skipped.json'), JSON.stringify({ id: 'win32-skipped', tier: 'published', result: 'skipped', skipReason: reason, target: '0.197.0', cleanupSafety: { passed: true } }));
+  const summary = summarize(root);
+  assert.deepEqual(summary.counts, { passed: 1, skipped: 1 });
+  assert.equal(summary.unexpectedFailures, 0);
+  const lines = readFileSync(join(root, 'summary.md'), 'utf8').split('\n');
+  assert.equal(lines[0], '1 of 2 cells skipped:');
+  assert.equal(lines[1], 'SKIPPED win32-skipped: ' + reason);
+  assert.ok(lines.some(line => line.includes('win32-skipped') && line.includes(reason)));
+});
+
+test('every Windows npm cell records the prefix leftovers after its update without grading them', () => {
+  const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const start = driver.indexOf("if (process.platform === 'win32' && layout === 'npm') {");
+  const block = driver.slice(start, driver.indexOf('report.sourceInventoryAfterAction', start));
+  assert.ok(start > driver.indexOf("await observeExtensions('extension root after update')"), 'read after the update');
+  assert.match(block, /report\.windowsPrefixLeftovers = prefixLeftovers\(prefix\)/);
+  assert.match(block, /catch \(error\) \{ report\.windowsPrefixLeftovers = \{ unreadable: error\.message \}/);
+  assert.ok(!block.includes('check('), 'an observation, never an assertion');
 });

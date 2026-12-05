@@ -462,7 +462,7 @@ async function resolveWakeLaunchSpec(
   if (!connector.supportsSleep || !connector.supportsSessionReopen || !connector.supportsSessionContinuation) {
     return { ok: false as const, error: `${connector.name} cannot continue the sleeping conversation` };
   }
-  const unavailable = connector.launchUnavailable?.({ cwd: wakeEntry.launch.cwd });
+  const unavailable = await connector.launchUnavailable?.({ cwd: wakeEntry.launch.cwd });
   if (unavailable) return { ok: false as const, error: unavailable };
   await deps.m["loadSeatRuntime"](wakeEntry.launch.runtime);
   await deps.parts.connectorInventory.refreshConnectors(connector.name, true);
@@ -487,7 +487,7 @@ async function resolveWakeLaunchSpec(
   const runtime = deps.m["runtimeFor"](wakeEntry.launch.runtime);
   if (runtime.sleepPolicy !== "stop") return { ok: false as const, error: `runtime ${runtime.kind} does not support waking stopped seats` };
   const modeRefusal = deps.m["capabilityRefusal"](connector, { ...wakeEntry.launch, exact })
-    ?? seatModeRefusal(connector, runtime, launchOptions, harness.binaries)
+    ?? await seatModeRefusal(connector, runtime, launchOptions, harness.binaries)
     ?? deps.m["eventsRefusal"](connector, wakeEntry.launch.events);
   if (modeRefusal) return { ok: false as const, error: modeRefusal };
   const authority = await deps.m["validateRetainedAuthority"](record.agent);
@@ -523,7 +523,7 @@ async function resolveWakeLaunchSpec(
     ...launchFixedOptions(wakeEntry.launch),
     cwd: wakeEntry.launch.cwd,
   };
-  const spec = connector.buildLaunch(launchOpts);
+  const spec = await connector.buildLaunch(launchOpts);
   return { ok: true as const, connector, runtime, launchOpts, spec, retainedSession, config };
 }
 
@@ -553,7 +553,7 @@ async function prepareWakeStart(
       if (stored) adoptedSeed = identityFromCreds(stored).seed;
     }
     const readinessTimeoutMs = built.connector.readinessTimeoutMs ?? deps.config.readinessTimeoutMs;
-    custody = deps.m["reserveCustody"](built.runtime);
+    custody = await deps.m["reserveCustody"](built.runtime);
     if (custody) await deps.m["recordSlotCustody"](seat, custody);
     deps.recordPlacement();
     return { ...built, joinedAfter, adoptedSeed, readinessTimeoutMs, seat, custody };

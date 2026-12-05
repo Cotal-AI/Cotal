@@ -143,8 +143,8 @@ class FixtureManager extends Manager {
     if (this.tracked.has(runtime)) return runtime;
     this.tracked.add(runtime);
     const spawn = runtime.spawn.bind(runtime);
-    runtime.spawn = (...args) => {
-      const handle = spawn(...args);
+    runtime.spawn = async (...args) => {
+      const handle = await spawn(...args);
       // Some cells replace stop/wait or remove the seat from the Manager. Keep the originals.
       const stop = handle.stop.bind(handle);
       const waitForExit = handle.waitForExit?.bind(handle);
@@ -718,8 +718,8 @@ async function checkHolderWatcherFault(manager: Manager, peer: CotalEndpoint, wo
   let artifacts: readonly string[] | undefined;
   let faulted = 0;
   let reserved = false;
-  runtime.spawn = function (alias, spec, cwd, ref) {
-    const handle = spawn.call(this, alias, spec, cwd, ref);
+  runtime.spawn = async function (alias, spec, cwd, ref) {
+    const handle = await spawn.call(this, alias, spec, cwd, ref);
     if (alias !== name) return handle;
     children.push(handle);
     artifacts = spec.artifacts;
@@ -952,8 +952,8 @@ async function checkPostStartWakeFault(manager: Manager, peer: CotalEndpoint, wo
       },
     });
   };
-  runtime.spawn = function (alias, spec, cwd, ref) {
-    const handle = spawn.call(this, alias, spec, cwd, ref);
+  runtime.spawn = async function (alias, spec, cwd, ref) {
+    const handle = await spawn.call(this, alias, spec, cwd, ref);
     if (alias === name) children.push(handle);
     return handle;
   };
@@ -991,10 +991,10 @@ async function checkWakeRelaunchFault(
   const spawn = runtime.spawn;
   let attempts = 0;
   let children = 0;
-  runtime.spawn = function (alias, spec, cwd, ref) {
+  runtime.spawn = async function (alias, spec, cwd, ref) {
     if (alias !== name) return spawn.call(this, alias, spec, cwd, ref);
     const launch = ++attempts === 1 ? inject(spec) : injectRetry?.(spec) ?? spec;
-    const handle = spawn.call(this, alias, launch, cwd, ref);
+    const handle = await spawn.call(this, alias, launch, cwd, ref);
     children++;
     return handle;
   };

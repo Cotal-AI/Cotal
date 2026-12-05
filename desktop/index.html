@@ -11,9 +11,9 @@
         <p class="muted sr-only" id="machine-details">Reading computer information…</p><span id="machine-icon" hidden></span>
       </div>
       <div id="desktop-views" role="tablist" aria-label="Cotal views" aria-orientation="vertical">
-        <button id="view-connection" type="button" role="tab" aria-selected="true" aria-controls="connection-view" aria-label="Connection" title="Connection">
+        <button id="view-connection" type="button" role="tab" aria-selected="true" aria-controls="connection-view" aria-label="Home" title="Home">
           <svg class="view-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 9.5l3-3M6 11l-1 1a2.1 2.1 0 0 1-3-3l2.5-2.5a2.1 2.1 0 0 1 3 0m1 3a2.1 2.1 0 0 0 3 0L14 7a2.1 2.1 0 0 0-3-3l-1 1"/></svg>
-          <span class="view-label">Connection</span>
+          <span class="view-label">Home</span>
         </button>
         <button id="view-apps" type="button" role="tab" aria-selected="false" aria-controls="apps-panel" tabindex="-1" aria-label="Agent apps" title="Agent apps">
           <svg class="view-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="2" width="4" height="4" rx=".75"/><rect x="10" y="2" width="4" height="4" rx=".75"/><rect x="2" y="10" width="4" height="4" rx=".75"/><rect x="10" y="10" width="4" height="4" rx=".75"/></svg>
@@ -94,6 +94,7 @@
         <h1 id="loading-title" class="pane-title" data-testid="loading-title"><span id="loading-icon" aria-hidden="true"></span>Checking this computer…</h1>
         <h1 id="connection-title" class="pane-title" tabindex="-1">Welcome to Cotal</h1>
         <p id="connection-description" class="pane-description">Connect this computer to launch agent applications from your space's dashboard. People authorized in the space can launch them as your operating-system user, with those applications' own sign-in and file permissions.</p>
+        <p id="connection-wait-time" class="muted" hidden></p>
         <ol id="journey" aria-label="Connection steps">
           <li data-stage="welcome"><span class="step-marker">1</span><span>Welcome</span></li>
           <li data-stage="sign-in"><span class="step-marker">2</span><span>Sign in</span></li>
@@ -152,7 +153,7 @@
         </div>
         <div id="recovery-panel" data-testid="recovery-panel" class="actions" hidden><button id="recover" data-testid="recover" class="button primary" type="button">Try again</button><a id="setup-installer" class="text-button" href="https://github.com/Cotal-AI/Cotal/releases/latest" hidden>Download installer</a></div>
         <div id="service-start-result" hidden><p role="status">Cotal couldn't confirm that the background service started.</p></div>
-        <section id="repair-panel" data-testid="repair-panel" class="repair-panel" aria-labelledby="repair-title" hidden><h2 id="repair-title" tabindex="-1">Repair this computer</h2><ol id="repair-steps" data-testid="repair-steps"></ol><p id="repair-consent" class="context" hidden></p><ul id="repair-agents" data-testid="repair-agents" aria-label="Agents that stop" hidden></ul><div class="actions"><button id="repair-apply" data-testid="repair-apply" class="button primary" type="button">Repair</button><button id="repair-cancel" class="text-button" type="button">Cancel</button></div></section>
+        <section id="repair-panel" data-testid="repair-panel" class="repair-panel" aria-labelledby="repair-title" hidden><h2 id="repair-title" tabindex="-1">Repair this computer</h2><p id="repair-progress" class="waiting-line" role="status" hidden></p><ol id="repair-steps" data-testid="repair-steps"></ol><p id="repair-consent" class="context" hidden></p><ul id="repair-agents" data-testid="repair-agents" aria-label="Agents that stop" hidden></ul><div class="actions"><button id="repair-apply" data-testid="repair-apply" class="button primary" type="button">Repair</button><button id="repair-cancel" class="text-button" type="button">Cancel</button></div></section>
         <details id="details" hidden><summary>Details</summary><div class="details-content"><div><pre id="refusal-detail"></pre><ol id="setup-lines"></ol></div></div></details>
         <button id="refresh" class="text-button" type="button" hidden>Refresh status</button>
       </section>

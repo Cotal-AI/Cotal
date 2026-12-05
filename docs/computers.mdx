@@ -39,6 +39,14 @@ Desktop bundles the Cotal CLI, Node.js, and npm. You don't need to install them 
 2. In **Add computer**, open **Choose which spaces can use it**, check the spaces for this computer, and confirm with **Use in 1 space** (the button counts how many you checked). If the dialog is closed, choose **Open dashboard** in Desktop. In **Computers**, select the computer and turn on the spaces under **Spaces**.
 3. Check **Spaces using this computer** in Desktop once the connection is up. A row says **Connected** when that space can launch agents. In a team space, the owner must approve the connection before you can launch.
 
+Choose **Home** in the sidebar to return to the computer overview during sign-in, connection or
+Repair. Work already started can finish in the background. The computer overview shows when a
+space it is set up to use is still starting or can't connect.
+During a connection attempt, Desktop shows which step is in progress. Repair shows what it's checking
+or changing while it works. While an update, connection attempt or Repair is waiting, Desktop shows
+how long it has been waiting.
+Desktop Repair leaves unused registrations alone unless you asked to remove the space. If an old registration blocks removal, choose **Repair** on that space's row to finish removing it.
+
 <ScreenshotPlaceholder title="Spaces using this computer" description="Cotal Desktop showing a connected space and the Remove action beside it." screen="Cotal Desktop" />
 
 *Check the space's row, not just whether the computer is signed in.*
@@ -55,6 +63,13 @@ In Cloud, **Computers** reports status for the space you selected. A computer on
 | **Offline** | Desktop | The computer couldn't look up the space's host. Cloud uses **Not answering** when it can't reach an existing connection in that space. |
 
 Open a computer in Cloud to see **Vitals**: CPU, memory, disk, and uptime when reported. Check the sample time before relying on the numbers. **Agent apps** shows which applications the computer reports as installed. In Desktop, use **Agent apps** to set up an app or finish its sign-in where offered.
+
+On Windows, if an older standalone Codex blocks installation, choose **Update Codex** in the Codex row to let OpenAI's installer replace it.
+The row shows the folder before you choose **Update Codex** and keeps it visible if the update fails. If the installer finds an npm- or Bun-managed copy on your current Windows Path, the progress text says Cotal is keeping it. The row also says when Cotal is using the standalone location chosen by **Update Codex**, even if another copy comes first in terminals. If unrelated files block the update, choose **Open folder** to move them, then choose **Try again**. If the installer already replaced Codex, **Try again** verifies the new copy without running the installer again. Verification can take up to a minute while Windows starts the new executable. If the folder is missing, choose **Check again** to see whether Codex needs a fresh install. **Check again** clears the last install or sign-in result and reads the current status.
+
+If OpenAI switches that standalone installation to a newer release, Cotal keeps using it while the executable stays in the same managed installation, even if it cannot refresh the saved record. If the executable is temporarily unavailable, Cotal uses Windows Path for that check and keeps the saved selection for the next check.
+
+If the installer asks an unexpected question, Cotal stops it and offers **Check again**. If the installer already replaced Codex, the fresh check offers **Try again** to finish verification using the installation recorded when the update began. Open **Details** on a failed update to see the installer’s output.
 
 <ScreenshotPlaceholder title="Computer details in Cotal Cloud" description="A computer detail page with Vitals, Agent apps, and its space controls." screen="cotal.cloud/computers" />
 

@@ -33,7 +33,10 @@ export function matchSource16410Refusal({platform, layout, sourceVersion, target
     const completed = `✓ cotal-ai@${targetVersion} installed globally and reconciled\n`;
     assert.equal(stdout.split(completed).length, 2, 'target reconciliation completion must occur once');
     assert(stdout.includes('this 0.164.10 process remains loaded until the verified global copy takes over'), 'original loaded source identity missing');
-    assert(stdout.includes(`machine daemon: waiting up to 120s for Cotal ${targetVersion} and its hosted Managers before the continuity check`), 'measured reconciliation stage missing');
+    // Releases through 0.196.0 print a fixed bound; later ones renew it on progress. A target prints one of the two.
+    const waits = [`waiting up to 120s for Cotal ${targetVersion} and its hosted Managers before the continuity check`,
+      `waiting for Cotal ${targetVersion} and its hosted Managers before the continuity check (120s without progress)`];
+    assert.equal(waits.filter(wait => stdout.includes(`machine daemon: ${wait}`)).length, 1, 'measured reconciliation stage missing');
     assert(!/Request refused|Outcome unconfirmed/.test(stdout), 'unexpected terminal failure in stdout');
     if (contract.trailer) {
       const at = stderr.indexOf(contract.trailer);

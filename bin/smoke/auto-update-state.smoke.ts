@@ -11,7 +11,8 @@ const home = mkdtempSync(join(tmpdir(), "autoupd-state-"));
 process.env.COTAL_HOME = home;
 const path = join(home, "update-attempt.json");
 writeFileSync(path, JSON.stringify({ version: "2.0.0", failures: 2, result: "failed twice", next: Date.now() + 3600_000 }));
-const updater = automaticUpdates({ version: "1.0.0", eligible: () => true, prepare: async () => {}, abort: async () => {}, report: () => {} });
+let eligible = true;
+const updater = automaticUpdates({ version: "1.0.0", eligible: () => eligible, prepare: async () => {}, abort: async () => {}, report: () => {} });
 try {
  assert.equal(updater.status().failures, 2);
  const { recordUpdateCompletion, writeUpdateRecovery, clearUpdateRecovery } = await import("@cotal-ai/workspace");
@@ -22,6 +23,17 @@ try {
  assert.equal(updater.status().automatic, false);
  assert.match(updater.status().lastResult, /installed 2.0.0.*repair failed/);
  clearUpdateRecovery();
+ if (process.platform === "linux" && process.env.COTAL_NO_UPDATE_CHECK !== "1") {
+   eligible = false;
+   assert.equal(updater.status().automatic, false);
+   assert.match(updater.status().lastResult, /Automatic updates require (?:the installed background service|a running systemd user manager).*`cotal update --self`/);
+   const savedPath = process.env.PATH;
+   try {
+     process.env.PATH = home;
+     assert.equal(updater.status().lastResult, "Automatic updates require a running systemd user manager. Run `cotal update --self` manually.");
+   } finally { if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath; }
+   eligible = true;
+ }
  assert.equal(updater.status().automatic, ["linux", "darwin", "win32"].includes(process.platform) && process.env.COTAL_NO_UPDATE_CHECK !== "1");
  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
  try {

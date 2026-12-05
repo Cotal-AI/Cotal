@@ -3,6 +3,8 @@
 import assert from "node:assert/strict";
 import { dirname, join, sep } from "node:path";
 import { homedir } from "node:os";
+import { parseDesktopRequest } from "../daemon/desktop.js";
+import { repairStaleCleanup } from "../daemon/manager-stale-cleanup.js";
 import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpaces, type RepairProbe, type RepairStep } from "../daemon/repair.js";
 import { parseDarwinMounts, readMounts, temporaryCopy } from "../daemon/temporary-copy.js";
 import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
@@ -129,7 +131,38 @@ await cell("W2: an old registration in a disconnected space says the space stays
   assert.equal(step(true).change, "Remove the old registration and start the agent host again.");
   assert.equal(step(false).change, "Remove the old registration. This space stays disconnected from this computer.");
   assert.equal(step(false).disconnected, true, "the window's consent reads the same fact");
+  const desktop = planFrom({ status: status({ managers: [stale(true), { ...stale(false), space: "demo" }] }), statusUnknown: false, service: { kind: "this" } }, VERSION, true);
+  assert.deepEqual(desktop.steps.filter(item => item.step === "stale-registration").map(item => item.space), ["team"]);
   assert.notEqual(planFrom({ status: status({ managers: [stale(true)] }), statusUnknown: false, service: { kind: "this" } }, VERSION).digest, planFrom({ status: status({ managers: [stale(false)] }), statusUnknown: false, service: { kind: "this" } }, VERSION).digest);
+});
+
+await cell("desktop Repair offers guarded cleanup for a requested removal and leaves a dormant registration alone", async () => {
+  const request = parseDesktopRequest({ op: "repair-plan" });
+  assert.equal(request.op, "repair-plan");
+  const probe: RepairProbe = { statusUnknown: false, service: { kind: "this" }, status: status({
+    managers: [refused("left", STALE, false), refused("dormant", STALE, false)],
+    account: { mode: "account", hostSupport: "supported", spaces: [
+      { space: "left", desired: false, observed: "not-requested", lastRefusal: "disconnect refused; inspect daemon status before retrying" },
+      { space: "dormant", desired: false, observed: "not-requested" },
+    ] },
+  }) };
+  const steps = planFrom(probe, VERSION, true).steps.filter(item => item.outcome === "fix");
+  assert.deepEqual(steps.map(item => [item.step, item.space, item.consent, item.disconnected]), [["stale-registration", "left", "remove-old-registration", true]]);
+  const trace: string[] = [];
+  const done = await runSteps(steps, async ({ space }) => {
+    const outcome = await repairStaleCleanup({
+      intended: () => false,
+      read: () => ({ space: space!, recorded: "older", current: "current" }),
+      verifyAuthority: () => { trace.push("authority"); },
+      deregister: async row => { trace.push(`${row.space}:${row.instanceId}`); return { ...row, state: "removed", removedSpecRevision: 4, removedStatusRevision: null }; },
+      rebind: instance => { trace.push(instance); },
+      start: async () => { assert.fail("a removed space must not start"); },
+      finishDisconnect: async () => { trace.push("disconnect"); },
+    });
+    return outcome.message;
+  });
+  assert.deepEqual(trace, ["authority", "left:older", "current", "disconnect"]);
+  assert.equal(done[0]?.changed, "The old registration in left was removed and the space stays disconnected from this computer.");
 });
 
 await cell("W3: a service record Repair cannot verify is a cannot step, never Repair again", () => {

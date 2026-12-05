@@ -29,7 +29,7 @@ import { piCommandCatalog } from "./command-catalog.js";
 import { PI_THINKING_LEVELS } from "./model-switch.js";
 import { askLaunchRefusal, PI_FIXED_OPTIONS } from "./options.js";
 import { askPi, type PiAsk, type PiRpcResponse } from "./rpc-once.js";
-import { approvedPiSource, checkPiResumeSource, listPiSavedSessions } from "./saved-sessions.js";
+import { approvedPiSnapshot, approvedPiSource, checkPiResumeSource, listPiSavedSessions } from "./saved-sessions.js";
 
 const DIST = new URL(import.meta.url.includes("/dist/") ? "./" : "../dist/", import.meta.url);
 const SPAWN_ENTRY = fileURLToPath(new URL("spawn-entry.js", DIST));
@@ -125,6 +125,8 @@ export const piConnector: Connector = {
   },
   supportsResume: true,
   sessions: { list: listPiSavedSessions },
+  // A live seat can be forked into a new one through the Manager (fork-source.ts).
+  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
   supportsSessionContinuation: true,
   supportsSleep: true,
   supportsSessionReopen: true,
@@ -224,7 +226,9 @@ export const piConnector: Connector = {
     // directory is an artifact, so a failed persona write below removes it too. The control endpoint
     // is minted here, after every refusal, because minting makes its socket directory.
     if (opts.validateOnly) return { command: "", args: [] };
-    const approved = opts.resumeFromHandle ? approvedPiSource(opts.resume!, opts.resumeSource!.revision) : undefined;
+    const source = opts.resumeFromHandle ? opts.resumeSource! : undefined;
+    const approved = source === undefined ? undefined
+      : source.snapshot ? approvedPiSnapshot(source.snapshot, source.revision, opts.cwd!) : approvedPiSource(opts.resume!, source.revision);
     preloadDiscovery(env);
     if (stateRoot) mkSecretDir(stateRoot);
     if (sessionStatePath) rmSync(sessionStatePath, { force: true });

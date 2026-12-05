@@ -93,6 +93,8 @@ export interface RepairOptions {
   readonly peerUid?: PeerUid;
   readonly peerPid?: PeerPid;
   readonly report?: (line: string) => void;
+  readonly onlyHostedRegistrations?: boolean;
+  readonly removalSpace?: string;
 }
 
 const APPLICATIONS: Record<string, string> = { claude: "Claude Code", codex: "Codex", hermes: "Hermes", jcode: "Jcode", opencode: "OpenCode", pi: "pi" };
@@ -273,7 +275,7 @@ function appsStep(status: DaemonStatus | undefined): RepairStep {
  *  service classifies it (`connector-setup-failed`, the code the account report carries too). The
  *  wording is never read: a replaced installation is `update-pending`, which the service-running step owns. */
 export const connectorSetupFailed = (manager: HostedManager): boolean =>
-  manager.state === "refused" && manager.startupFailure === "connector-setup-failed";
+  manager.state === "refused" && (manager.startupFailure === "connector-setup-failed" || manager.startupFailure === "connector-generation-mismatch");
 
 /** The connectors step: set up the agent app connectors again when a space this computer still hosts
  *  stopped on them. The spaces step after it starts those spaces again. It stops nothing, so it asks nothing.
@@ -299,7 +301,7 @@ function recordConnectorFailures(plan: RepairPlan, status: DaemonStatus | undefi
 function restartable(manager: HostedManager, account: DaemonStatus["account"]): boolean {
   if (manager.state !== "refused" || manager.registrationCleanup !== undefined || staleCleanup(manager)) return false;
   if (manager.hostingIntent === true) return true;
-  if (manager.startupFailure !== "connector-setup-failed" && manager.startupFailure !== "start-failed") return false;
+  if (!connectorSetupFailed(manager) && manager.startupFailure !== "start-failed") return false;
   return account?.spaces.some(row => row.space === manager.space && row.desired && row.observed !== "removed on this computer") === true;
 }
 
@@ -314,8 +316,11 @@ function spacesStep(status: DaemonStatus | undefined): RepairStep {
 const staleCleanup = (manager: HostedManager): boolean => /Manager cleanup identity differs from its recorded instance/.test(`${manager.reason ?? ""} ${manager.lastRefusal ?? ""}`);
 
 /** One step per space with an old registration of this computer's agent host left in it. */
-function staleCleanupSteps(status: DaemonStatus | undefined): RepairStep[] {
-  return (status?.managers ?? []).filter(staleCleanup).map(manager => ({
+function staleCleanupSteps(status: DaemonStatus | undefined, onlyHosted: boolean): RepairStep[] {
+  const pendingRemovals = new Set((status?.account?.spaces ?? [])
+    .filter(row => row.desired === false && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")
+    .map(row => row.space));
+  return (status?.managers ?? []).filter(manager => staleCleanup(manager) && (!onlyHosted || manager.hostingIntent === true || pendingRemovals.has(manager.space))).map(manager => ({
     step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: manager.space,
     found: `An old copy of this computer's agent host is still registered in ${manager.space}.`,
     ...(manager.hostingIntent === true
@@ -373,18 +378,25 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
 }
 
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
-export function planFrom(probe: RepairProbe, version: string): RepairPlan {
+export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistrations = false): RepairPlan {
   const { status } = probe;
   const owner = ownerStep(probe, version);
   if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
   if (probe.service.kind === "lifetime-unverified") return { digest: digestOf([owner]), steps: [owner] };
-  const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status), ...accountSteps(status)];
+  const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...accountSteps(status)];
   return recordConnectorFailures({ digest: digestOf(steps), steps }, status);
 }
 
 /** Read this computer and say what Repair would do. Changes nothing. */
 export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
-  return planFrom(await probeRepair(opts), opts.version);
+  return repairPlanFor(opts, await probeRepair(opts));
+}
+
+function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
+  const plan = planFrom(probe, opts.version, opts.onlyHostedRegistrations);
+  if (opts.removalSpace === undefined) return plan;
+  const steps = plan.steps.filter(step => step.step === "stale-registration" && step.disconnected === true && step.space === opts.removalSpace);
+  return { steps, digest: digestOf(steps, opts.removalSpace) };
 }
 
 /** Why a step did not finish, in words the window can show, and what the person can do next. */
@@ -461,7 +473,7 @@ export async function startSpaces(step: RepairStep, read: () => Promise<DaemonSt
 export async function applyRepair(opts: RepairOptions & { readonly digest: string; readonly consent: readonly RepairConsent[]; readonly throwOnFailure?: boolean; readonly onFailure?: (error: unknown) => void; readonly scope?: RepairScope }): Promise<RepairResult> {
   const scoped = (plan: RepairPlan) => opts.scope ? scopePlan(plan, opts.scope) : plan;
   const probe = await probeRepair(opts);
-  const plan = scoped(planFrom(probe, opts.version));
+  const plan = scoped(repairPlanFor(opts, probe));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
   if (missing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Repair needs your approval for this step; nothing was changed", { native: { code: "CONSENT_REQUIRED", detail: { step: missing.step } } });

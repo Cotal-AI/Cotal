@@ -8,8 +8,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const root = mkdtempSync(join(tmpdir(), "cotal-native-binding-live-"));
-const original = process.env.TMPDIR;
-process.env.TMPDIR = root;
+const tempNames = process.platform === "win32" ? ["TMPDIR", "TEMP", "TMP"] : ["TMPDIR"];
+const original = tempNames.map((name) => [name, process.env[name]] as const);
+for (const name of tempNames) process.env[name] = root;
 const { openWakeFeed } = await import("../src/wake-feed.js");
 const { bindPersonalSession, readPersonalBinding } = await import("../src/native-binding.js");
 const feed = await openWakeFeed(process.pid);
@@ -56,6 +57,7 @@ async function checkUpdateNotice() {
   install("0.190.0+abcdef123456");
   assert.equal(await prompt(before), "");
   install("0.192.0+abcdef123456");
+  assert.equal(await prompt(before, 0x7fffffff), "");
 
   const updates = join(root, `cotal-claude-updates-${process.getuid?.() ?? "local"}`);
   const stale = readdirSync(updates);
@@ -85,6 +87,13 @@ async function checkUpdateNotice() {
   await end(before, "prompt_input_exit");
   assert.equal(readdirSync(updates).length, 1);
   console.log("  ✓ the installed command hook preserves its baseline in one host and starts fresh in a different host");
+
+  install("0.193.0");
+  assert.equal(await start(before, "startup"), "");
+  install("0.194.0");
+  assert.equal(JSON.parse(await prompt(before)).systemMessage,
+    "This conversation is running Cotal plugin 0.193.0. Restart this conversation to load the installed version 0.194.0.");
+  console.log("  ✓ the command hook recognizes version stamps from the Git marketplace");
 }
 
 /** Use a separate live host PID without sending SessionEnd on teardown. */
@@ -106,7 +115,7 @@ try {
   const state = join(root, `cotal-claude-native-${process.getuid?.() ?? "local"}`);
   assert.equal(readPersonalBinding(a).session_id, a);
   assert.equal(readPersonalBinding(b).session_id, b);
-  assert.equal(lstatSync(join(state, `${a}.json`)).mode & 0o077, 0);
+  if (process.platform !== "win32") assert.equal(lstatSync(join(state, `${a}.json`)).mode & 0o077, 0);
   assert(!readFileSync(join(state, `${a}.json`), "utf8").includes("PRIVATE_"));
   console.log("  ✓ real command hooks capture separate private session metadata without prompt/tool content");
   await bindPersonalSession(readPersonalBinding(a), process.pid);
@@ -131,10 +140,12 @@ try {
   assert.equal(readPersonalBinding(b).session_id, b);
   console.log("  ✓ native session end clears only its metadata after confirmed lifecycle handoff");
 
-  if (process.platform !== "win32") await checkUpdateNotice();
+  await checkUpdateNotice();
 } finally {
   feed.close();
-  if (original === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = original;
+  for (const [name, value] of original) {
+    if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  }
   rmSync(root, { recursive: true, force: true });
 }
 console.log("NATIVE BINDING LIVE TESTS PASSED");

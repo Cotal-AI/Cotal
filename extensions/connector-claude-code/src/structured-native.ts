@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { AGENT_NATIVE_COUNT_MAX, type NativeKind, type NativeMcpConnection, type NativeMcpTransport, type NativeRow } from "@cotal-ai/core";
+import { AGENT_NATIVE_COUNT_MAX, type NativeActionName, type NativeKind, type NativeMcpConnection, type NativeMcpTransport, type NativeRow } from "@cotal-ai/core";
 import { NativeRefused, type NativeDispatcher, type NativeReadPage, type NativeReadQuery } from "@cotal-ai/connector-core";
 import type { AskClaude } from "./claude-initialize.js";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
@@ -91,7 +91,8 @@ function nativePage(query: NativeReadQuery, items: readonly NativeRow[]): Native
     ...(end < items.length ? { next: String(end) } : {}) };
 }
 
-/** Read effective state from the running binary and stop a confirmed live background command. */
+/** Read effective state from the running binary, stop a confirmed live background command, and
+ *  rename the seat's own session. */
 export function structuredNative(ask: AskClaude, permissionMode: () => unknown, sessions?: StructuredSessionReads,
   extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>): NativeDispatcher & { changed(): void } {
   const salt = randomBytes(32);
@@ -99,11 +100,15 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
   const kinds = new Set(READ_KINDS);
   if (sessions) { kinds.add("sessions"); kinds.add("history"); kinds.add("checkpoints"); }
   if (tasks) kinds.add("tasks");
-  const writes: Pick<NativeDispatcher, "actions" | "act"> = tasks ? {
-    actions: new Set(["task-stop"]),
+  const actions = new Set<NativeActionName>([...(tasks ? ["task-stop" as const] : []), ...(sessions ? ["session-rename" as const] : [])]);
+  const writes: Pick<NativeDispatcher, "actions" | "act"> = actions.size ? {
+    actions,
     async act(request, settle) {
-      if (request.action !== "task-stop") throw new NativeRefused("This action is not supported.", "unimplemented");
-      return tasks.stop(request.resourceId, (taskId) => ask({ subtype: "stop_task", task_id: taskId }), settle);
+      if (request.action === "task-stop" && tasks) return tasks.stop(request.resourceId, (taskId) => ask({ subtype: "stop_task", task_id: taskId }), settle);
+      if (request.action === "session-rename" && sessions) {
+        return sessions.rename(request.resourceId, typeof request.args.title === "string" ? request.args.title : "", ask, settle);
+      }
+      throw new NativeRefused("This action is not supported.", "unimplemented");
     },
   } : {};
   return { ...writes, get kinds() { return extensions?.items ? new Set<NativeKind>([...kinds, "extensions"]) : kinds; },

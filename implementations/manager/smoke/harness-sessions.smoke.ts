@@ -70,6 +70,7 @@ const claudeFork = "claude_fork", claudeFresh = "claude_fresh";
 const hermesFork = "hermes_saved_fork";
 const piFork = "pi_saved_fork";
 writeFileSync(join(root, ".cotal", "agents", "forker.md"), "---\nname: forker\nagent: sessions-probe\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
+writeFileSync(join(root, ".cotal", "agents", "capturer.md"), "---\nname: capturer\nagent: sessions-approved\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 writeFileSync(join(root, ".cotal", "agents", "plainer.md"), "---\nname: plainer\nagent: sessions-plain\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 
 // ---- the fixture harness: a store of saved sessions, and a launch that records what it was given --
@@ -127,7 +128,26 @@ const probe: import("@cotal-ai/core").Connector = {
 // A connector without saved sessions or a seat-mode selector, whose launch records a plain resume.
 const plain: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-plain", requires: ["node"], supportsResume: true,
   buildLaunch: (o) => { launches.push({ resume: o.resume, resumeFromHandle: o.resumeFromHandle, resumeSource: o.resumeSource, launchOptions: o.launchOptions }); return childLaunch(o); } };
-registry.register(probe); registry.register(plain);
+// Saved sessions behind a connector that refuses raw ids: one that takes approved sources, and one
+// that takes none.
+const savedListing = (dir: string) => ({ supported: true as const, store: storeId, sessions: saved.filter((s) => s.cwd === dir).map(({ id, title, updatedAt, revision }) => ({ id, title, updatedAt, revision, state: "saved" as const })) });
+// It cannot read its store at launch, so the Manager hands it the captured bytes.
+let captureFailure = false;
+const captures: { id: string; store: string; revision: string; cwd: string }[] = [];
+const approvedLaunches: { resume?: string; snapshot?: string; store?: string }[] = [];
+const approvedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-approved", requires: ["node"], supportsSnapshotFork: true,
+  sessions: { list: async ({ cwd: dir }) => savedListing(dir), capture: async ({ id, store, revision, cwd: dir }) => {
+    captures.push({ id, store, revision, cwd: dir });
+    if (captureFailure) throw new Error("fixture capture refusal");
+    return new TextEncoder().encode(`snapshot of ${id} at ${revision}`);
+  } },
+  buildLaunch: (o) => {
+    approvedLaunches.push({ resume: o.resume, store: o.resumeSource?.store, snapshot: o.resumeSource?.snapshot && new TextDecoder().decode(o.resumeSource.snapshot) });
+    return childLaunch(o);
+  } };
+const closedOnly: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-closed", requires: ["node"],
+  sessions: { list: async ({ cwd: dir }) => savedListing(dir) }, buildLaunch: (o) => childLaunch(o) };
+registry.register(probe); registry.register(plain); registry.register(approvedOnly); registry.register(closedOnly);
 // A runtime that runs seats on this host but not as the pty runtime's local child.
 let paneSpawns = 0;
 registry.register({ kind: "runtime", name: "pane-sim", available: () => true,
@@ -265,6 +285,13 @@ try {
   const unsupported = await call(launcher, "harness-sessions", { agent: "sessions-plain", cwd: project });
   cell("owner read: a connector without saved sessions answers supported: false and no modes",
     unsupported.kind === "answered" && unsupported.data.sessions.supported === false && unsupported.data.modes === undefined, unsupported);
+  const approvedRead = await call(launcher, "harness-sessions", { agent: "sessions-approved", cwd: project });
+  cell("owner read: a connector that takes only approved sources lists its saved sessions under handles",
+    approvedRead.kind === "answered" && approvedRead.data.sessions.supported === true && approvedRead.data.sessions.items.length > 0 &&
+    approvedRead.data.sessions.items.every((i: any) => /^ncs1_/.test(i.handle)), approvedRead);
+  const closedRead = await call(launcher, "harness-sessions", { agent: "sessions-closed", cwd: project });
+  cell("owner read: a connector that forks from neither a raw id nor an approved source lists no saved sessions",
+    closedRead.kind === "answered" && closedRead.data.sessions.supported === false, closedRead);
 
   const wrongCwd = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: join(fx.dir, "no-such-dir") });
   cell("wrong cwd: a directory that does not resolve on this host is refused", wrongCwd.kind === "manager-refused" && wrongCwd.code === "failed-precondition", wrongCwd);
@@ -368,6 +395,28 @@ try {
     return r.kind === "answered" && r.data.sessions.supported ? r.data.sessions.items : [];
   };
   const missing = "ncs1_missing-listing-row-000000000";
+
+  // ---- a fork whose bytes the Manager captures --------------------------------------------------------
+  const capturedRows = async (): Promise<any[]> => {
+    const r = await call(launcher, "harness-sessions", { agent: "sessions-approved", cwd: project });
+    return r.kind === "answered" && r.data.sessions.supported ? r.data.sessions.items : [];
+  };
+  const capturedFork = await call(launcher, "spawn", { name: "capturer", cwd: project, events: false, resume: (await capturedRows())[0]?.handle ?? missing }, 60000);
+  const capturedLaunch = approvedLaunches.at(-1);
+  cell("capture: redeeming a handle captures the listed row at its store and revision and hands the bytes to the launch",
+    capturedFork.kind === "answered" && JSON.stringify(captures.at(-1)) === JSON.stringify({ id: "native-session-alpha", store: storeId, revision: "rev-1", cwd }) &&
+    capturedLaunch?.resume === "native-session-alpha" && capturedLaunch.store === storeId && capturedLaunch.snapshot === "snapshot of native-session-alpha at rev-1",
+    { capturedFork, captures: captures.at(-1), capturedLaunch });
+  const capturedSeat = await call(launcher, "inspect", { name: "capturer" });
+  cell("capture: the seat's record keeps no source id", capturedSeat.kind === "answered" && capturedSeat.data.resume === undefined &&
+    !JSON.stringify(capturedSeat.data).includes("native-session-alpha"), capturedSeat);
+  await despawnSeat("capturer");
+  captureFailure = true;
+  const launchesBeforeFailure = approvedLaunches.length;
+  await refusedSpawn("capture: a capture the connector refuses refuses the launch before provisioning", launcher,
+    { name: "capturer", identity: "capturer_two", resume: (await capturedRows())[0]?.handle ?? missing }, /changed or is gone since it was listed/);
+  captureFailure = false;
+  cell("capture: no child was built for the refused capture", approvedLaunches.length === launchesBeforeFailure);
 
   // ---- one handle, two spawns at once ----------------------------------------------------------------
   // The Manager's second listing is held until both requests could have reached it.

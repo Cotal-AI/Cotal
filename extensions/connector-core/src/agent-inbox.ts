@@ -72,6 +72,7 @@ export class AgentInbox {
    *  got wrong (it acked at receive time, before handling). Two rotating windows bound memory. */
   private handledIds = new Set<string>();
   private handledIdsPrev = new Set<string>();
+  private failedAckIds = new Set<string>();
   /** Receive-time classes for the most recently evicted ambient channel IDs. */
   private evictedClassifications = new Map<string, boolean>();
   /** Surfaced to the host but not yet committed or abandoned, counted per holding frame because
@@ -919,7 +920,8 @@ export class AgentInbox {
     const taken = new Set(selected);
     this.inbox = this.inbox.filter((p) => !taken.has(p));
     const automatic = selected.some((p) => !p.pullOnly);
-    const items = this.commitPending(selected);
+    this.commitPending(selected);
+    const items = selected.map((p) => p.item);
     if (items.length) this._lastInboxDrainedAt = Date.now();
     // Automatic progress is recorded from the SELECTED entries' own classification, not from the
     // returned items: `commitPending` returns `InboxItem`s, which do not carry `pullOnly`, and
@@ -933,8 +935,8 @@ export class AgentInbox {
    *  for id-less ones, and selects by them, so a host that surfaced one empty-id item drains THAT
    *  delivery, never its neighbors: the sweep the raw id produced (every pending empty-id item
    *  acked and marked handled in one call) is closed by construction, not by filtering. Every
-   *  requested key whose item is present is acked and (for a real id) marked handled, including an
-   *  item overflow-evicted during the turn. */
+   *  present item is marked handled only after its ack succeeds. Missing keys can still record
+   *  a confirmed handoff of an item overflow-evicted during the turn. */
   drainInboxDeliveries(keys: readonly string[]): ExactDrainResult {
     const requested = [...new Set(keys)];
     const wanted = new Set(requested);
@@ -954,7 +956,8 @@ export class AgentInbox {
     }
     this.inbox = this.inbox.filter((p) => !present.has(p.item.recvKey));
     const automatic = selected.some((p) => !p.pullOnly);
-    const items = this.commitPending(selected);
+    const failedAckKeys = this.commitPending(selected);
+    const items = selected.map((p) => p.item);
     if (items.length) this._lastInboxDrainedAt = Date.now();
     if (items.length && automatic) this._lastAutomaticDrainedAt = Date.now();
     for (const id of requested) {
@@ -962,31 +965,49 @@ export class AgentInbox {
       // markHandled already refuses, so skipping it here is the same at-least-once stance rather
       // than a new one. Recording the minted key itself would pollute handledIds with a string a
       // future REAL id could legitimately equal, arming the exact suppression this change removes.
-      if (!present.has(id) && !unshown.has(id) && !id.startsWith(`${this.recvKeySecret}.`)) {
+      if (present.has(id) || unshown.has(id)) continue;
+      if (this.failedAckIds.has(id)) {
+        failedAckKeys.push(id);
+      } else if (!id.startsWith(`${this.recvKeySecret}.`)) {
         this.markHandled(id, pullOnly.get(id) ?? false);
         this.evictedClassifications.delete(id);
       }
     }
-    return { items, missingKeys: requested.filter((key) => !present.has(key) && !unshown.has(key)) };
+    return {
+      items,
+      missingKeys: requested.filter((key) => !present.has(key) && !unshown.has(key) && !this.failedAckIds.has(key)),
+      ...(failedAckKeys.length ? { failedAckKeys } : {}),
+    };
   }
 
-  private commitPending(taken: Pending[]): InboxItem[] {
+  private commitPending(taken: Pending[]): string[] {
+    const failedAckKeys: string[] = [];
     for (const p of taken) {
-      this.safeAck(p.ack);
+      if (!this.safeAck(p.ack)) {
+        failedAckKeys.push(p.item.recvKey);
+        // Another frame may commit the same key after this drain removed it. Keep that missing
+        // completion from marking the message handled while JetStream still owns its next delivery.
+        if (p.item.id !== "") {
+          this.failedAckIds.add(p.item.id);
+          if (this.failedAckIds.size > PROTECTED_DISPOSITION_CAP)
+            this.failedAckIds.delete(this.failedAckIds.values().next().value!);
+        }
+        continue;
+      }
+      this.failedAckIds.delete(p.item.id);
       this.markHandled(p.item.id, p.pullOnly);
       this.evictedClassifications.delete(p.item.id);
     }
-    return taken.map((p) => p.item);
+    return failedAckKeys;
   }
 
-  /** Ack a delivery handle whose underlying connection may already have been closed by a reconnect;
-   *  once recorded in `handledIds`, its redelivered durable copy on the live connection is acked in
-   *  `ingest`. */
-  private safeAck(ack: () => void): void {
+  /** A handle whose connection has closed can throw before the ack reaches JetStream. */
+  private safeAck(ack: () => void): boolean {
     try {
       ack();
+      return true;
     } catch {
-      /* connection closed across reconnect; ingest acks the redelivered copy */
+      return false;
     }
   }
 

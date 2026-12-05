@@ -96,7 +96,7 @@ On Linux, use a glibc distribution to start the built-in PTY manager. The defaul
 uses that manager. Alpine and other musl distributions cannot start it.
 
 If you already have Node.js 22.10 or newer, install as your own user, without sudo.
-On older Node.js versions, the npm postinstall check stops the installation and reports the running and required versions.
+With install scripts enabled, the npm postinstall check stops installation on older Node.js versions and reports the running and required versions.
 Install a supported Node.js and retry, or use the [shell installer](#use-the-shell-installer) on macOS or Linux.
 The npm global prefix must be writable by your user, and its executable directory must be on PATH.
 On macOS or Linux with distribution Node, the default prefix may be root-owned.
@@ -118,6 +118,8 @@ On macOS or Linux, if your existing npm prefix is already user-writable and its 
 ```bash
 npm install -g cotal-ai
 ```
+
+By default, npm 12 skips Cotal's install scripts. Cotal still installs and uses the Node.js on PATH. On Linux and macOS, `npm install -g cotal-ai --allow-scripts=cotal-ai` enables Cotal's scripts and adds a launcher that keeps the Node.js used for installation as a fallback.
 
 On Linux and macOS, a global npm install with lifecycle scripts enabled records the Node executable used to install Cotal.
 The `bin/cotal` link in the npm prefix points to a shell launcher. It prefers a supported Node on PATH.

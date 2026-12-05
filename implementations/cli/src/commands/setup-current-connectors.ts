@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ConnectorSetupProvider } from "@cotal-ai/core";
-import { homeCotalDir } from "@cotal-ai/workspace";
+import { homeCotalDir, resolvedWindowsCodex } from "@cotal-ai/workspace";
 import { extensionNames, materializeExtension } from "../ext-loader.js";
 import { connectorArgv } from "../lib/self-exec.js";
 import { setupProviderAvailable } from "./setup-harness-readiness.js";
@@ -34,10 +34,11 @@ async function reportCurrentConnectorState(version: string, rt: {
     try {
       if (extensionNames("connector-setup").includes("codex")) {
         const provider = await materializeExtension<ConnectorSetupProvider>({ kind: "connector-setup", name: "codex" });
-        const missing = setupProviderAvailable(provider) && provider.status?.({ version, skillsRemedy: "run `cotal update`" }).some((row) =>
+        const selected = provider.name === "codex" ? resolvedWindowsCodex() : {};
+        const missing = setupProviderAvailable(provider) && provider.status?.({ version, skillsRemedy: "run `cotal update`", ...selected }).some((row) =>
           row.state === "error" && /^- `cotal-mesh` at .+: marketplace root does not contain a supported manifest$/m.test(row.text));
         if (missing && provider.refresh) {
-          const detail = await provider.refresh.run({ cotal: connectorArgv() });
+          const detail = await provider.refresh.run({ cotal: connectorArgv(), ...selected });
           rt.out(current);
           rt.out(`${provider.refresh.title}: ${detail}`);
           return;

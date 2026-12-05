@@ -831,9 +831,8 @@ export class MeshAgent extends EventEmitter {
    *  Takes RECEIVE keys ({@link InboxItem.recvKey}): the wire id for real messages, a minted key
    *  for id-less ones, and selects by them, so a host that surfaced one empty-id item drains THAT
    *  delivery, never its neighbors: the sweep the raw id produced (every pending empty-id item
-   *  acked and marked handled in one call) is closed by construction, not by filtering. Every
-   *  requested key whose item is present is acked and (for a real id) marked handled, including an
-   *  item overflow-evicted during the turn. */
+   *  acked and marked handled in one call) is closed by construction, not by filtering. Ack failures
+   *  are reported by receive key and left for the broker to redeliver. */
   drainInboxDeliveries(keys: readonly string[]): ExactDrainResult {
     if (this.quiesced) return { items: [], missingKeys: [...new Set(keys)] };
     return this.inboxState.drainInboxDeliveries(keys);

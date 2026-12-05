@@ -201,6 +201,8 @@ export type InboxScope = "all" | "automatic" | "pull-only";
 export interface ExactDrainResult {
   items: InboxItem[];
   missingKeys: string[];
+  /** Receive keys whose acknowledgments failed and are awaiting broker redelivery. */
+  failedAckKeys?: string[];
 }
 
 /** What a delivery daemon's notice is about. */

@@ -73,6 +73,9 @@ const COMPLETE_MS = 2000;
 
 const described = new Map();
 let turnId;
+// How many main turns have started in this session, so a reader can tell that one ran between two
+// of its reads even when both find the session idle.
+let turns = 0;
 // Message count where the uninterrupted main-turn chain began, so a later prompt in the chain
 // does not move the slice past tools an abort already moved to the background.
 let since;
@@ -223,6 +226,12 @@ async function switchModel($, { model, effort }) {
   return { op: 'model', ...wanted };
 }
 
+// Whether a main turn is running now, how many have started, and the session they belong to. A live
+// fork reads the session's transcript only between two answers that agree it is idle.
+async function state($) {
+  return { op: 'state', running: turnId !== undefined, turns, session: await $.session.id() };
+}
+
 async function answerFor($, request) {
   try {
     if (request.op === 'list') return await list($);
@@ -231,6 +240,7 @@ async function answerFor($, request) {
     if (request.op === 'prompt') return await prompt($, request);
     if (request.op === 'usage') return await usage($);
     if (request.op === 'model') return await switchModel($, request);
+    if (request.op === 'state') return await state($);
     return { op: 'error', reason: `unknown request op ${JSON.stringify(request.op)}` };
   } catch (error) {
     return { op: 'error', reason: messageOf(error) };
@@ -284,6 +294,7 @@ export function register(on) {
   on('turn.start', { turnId: /./ }, async ($, e, next) => {
     if (e.agentId === undefined) {
       turnId = e.turnId;
+      turns += 1;
       running = wanted;
       since ??= await $.session.messages().then((m) => m.length, () => undefined);
     }

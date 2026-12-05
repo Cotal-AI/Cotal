@@ -245,8 +245,9 @@ or stops sending data for 30 seconds, choose **Retry download**. Once Cotal veri
 choose **Restart to update**. These buttons also work with **Install updates automatically** off.
 Automatic updates still run with all windows hidden. Sign-in, setup and connection operations hold
 that work back. If you opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
-The app relaunches after replacement, then waits for the target background service and ready
-inventories before reporting success. Linux deb/rpm builds still use the [package installer](computers.mdx).
+The app relaunches after replacement. It shows **Restarting the background service**, then names
+the spaces that are starting. The update continues on its own. If a space fails to start, choose
+**Repair** to check what failed. Linux deb/rpm builds still use the [package installer](computers.mdx).
 There is no automatic rollback.
 The app does not change a separately installed command line.
 
@@ -312,10 +313,11 @@ and asks for `cotal update --self`; unattended updates remain paused until manua
 A daemon that starts while an update is paused keeps running. `cotal daemon status` names the pause
 and the repair command, and the daemon loads no new version until the repair succeeds.
 
-From 0.167.1 on Linux, an automatic updater and its reconcile child move into an authenticated
-sibling systemd scope. After reconciliation, the updater restarts the owned service and waits
-for the target daemon. A failed activation restores and verifies the previous generation before
-recording the failed attempt. macOS and Windows retain their separate activation behavior.
+On Linux, automatic update work starts in a separate systemd user unit with a 30-minute limit.
+If the attempt times out, the daemon keeps serving and retains the update journal and snapshot.
+`cotal daemon status` reports the timeout and counts it once. When systemd confirms no updater
+processes remain, the next scheduled attempt restores the interrupted update and can retry.
+If custody is unresolved, run `cotal update --self` to recheck it. Activation waits for custody to clear.
 On Linux, rerun `cotal update --self` after an interruption. The update resumes when it can prove
 the previous updater died before its child was allowed to start, or that the recorded child and
 its process group are gone. A live writer or unreadable evidence leaves the record intact.
@@ -395,9 +397,10 @@ the install, it can find that same Node as `node` without changes to the caller'
 Removing an unrelated working folder before or during update does not block it or its npm and
 reconciliation children. A relative `--creds` path keeps its meaning from the original folder.
 
-After `update --self` replaces the installation, its verified replacement waits up to 120 seconds
+After `update --self` replaces the installation, its verified replacement waits
 for the recorded same-installation daemon to load the new version and its intended hosted Managers
-to answer. It prints this wait before the continuity check. The daemon owns its automatic restart;
+to answer. New startup progress renews the 120-second wait. A definitive refusal ends the wait
+immediately and reports its reason. It prints this wait before the continuity check. The daemon owns its automatic restart;
 the updater does not start a competing native job. On Linux, after a manual update verifies and
 reconciles the replacement, it asks the prepared daemon to exit so systemd can start the new version.
 Hosted Managers can prepare the installed Claude Code connector during startup without waiting for
@@ -503,7 +506,7 @@ within one shared 120-second budget. The command reports the host and the remain
 HTTP 4xx responses, including credential denials and rate limits, fail without retry. If the host
 does not recover before the deadline, restore its connection and run `cotal update` again.
 Reconciliation still requires a fresh status answer from each pinned Manager.
-After reconciliation, update waits up to 120 seconds
+After reconciliation, update uses the same progress-based wait
 for the matching daemon version and the previously active hosted spaces to report answering
 Managers. On services without retention, update prepares every hosted child through the local
 preservation guard before restarting the recorded native service. A refused preparation leaves
@@ -515,6 +518,10 @@ run in separate systemd user services on Linux, LaunchAgents on macOS, and per-u
 tasks on Windows. They keep their agents and mesh connections when the background service updates
 or recovers from a crash. Status marks these Managers as retained
 and reports the version they started with. Managers launched after activation use the new version.
+On Linux, Cotal copies the running Node executable into private storage when it retains the
+background service or a hosted Manager. Setup from an installed CLI works when another account
+owns its Node executable or when the executable is writable by other users. Installations with
+dependencies outside the CLI package start hosted Managers from the installed CLI.
 For a first upgrade from Linux Cotal 0.192.0, the installed service switches automatically after
 its agents finish. The updated app can use the controls the running service supports during that
 time. Updates initiated by older releases have not been qualified for this behavior.
@@ -694,6 +701,18 @@ without the installer's external launcher. The vendored Node runtime's own npm p
 used. A missing or redirected global bin link, a conflicting `npm_config_prefix`, or an npm
 root that disagrees with that prefix refuses before installation. Local/npx copies and source
 checkouts still install a separate global copy; Windows keeps npm's configured global root.
+
+On Windows, your account must own the connector retention directory. Other ordinary accounts
+must be unable to write it, delete its contents, or replace its parent directories. The path
+check refuses a drive root owned by Network Service. If connector reconciliation refuses, the
+npm updater attempts to restore the previous version.
+The CLI checks Windows extension staging and rollback scratch paths under the global config
+folder with the same drive-root ownership and access rules. The separate `COTAL_HOME` write
+check applies POSIX permissions only.
+
+If connector retention refuses because another account can delete a folder's contents, the npm
+self-update reports that folder in the CLI. Cotal Desktop's Updates settings run the desktop
+installer and cannot retry the npm update.
 
 From 0.167.1, self-update restores owner write permission on user-owned package, `dist`,
 `node_modules` and `lib` directories before checking release archives. It leaves file modes and
