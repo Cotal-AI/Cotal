@@ -36,6 +36,7 @@ import { prepareRestoreFence } from "./update-restore-fence.js";
 import { windowsActivationDeferred } from "./update-windows-result.js";
 import type { DaemonStatus } from "./protocol.js";
 import { daemonManagerIntentFile } from "./manager-withdrawal.js";
+import { migrateLinuxServiceNode, serviceNodeRollback } from "./service-node-migration.js";
 
 function reconcileManagerRestart(manager: Exclude<ReturnType<typeof localUpdateManagers>[number], { ownership: "foreign" }>): string {
   const { root, service, space } = manager;
@@ -269,7 +270,13 @@ async function reconcileHostedUpdateStatus(daemon: DaemonStatus, intended: reado
   return daemon;
 }
 
-function reconcileInstalledLinuxPolicy(): void {
+async function finishLinuxServiceUpdate(recovery?: ReturnType<typeof readUpdateRecovery>): Promise<void> {
+  if (recovery?.phase !== "restoring" && (recovery?.admission?.disposition === "retain-hosted" || recovery?.admission?.disposition === "deferred") &&
+      recovery.owner?.pid === process.ppid && process.env.COTAL_UPDATE_PARENT === String(process.ppid) && process.env.COTAL_UPDATE_TARGET_VERSION === updateRuntime.version()) {
+    try { const release = claimUpdateClosureAccess(); release(); }
+    catch { return; }
+    await migrateLinuxServiceNode(updateRuntime.version(), recovery.admission.disposition === "retain-hosted", line => console.log(line));
+  }
   if (process.platform !== "linux" || process.env.COTAL_UPDATE_PARENT || process.env.COTAL_UPDATE_CLOSURE_TRANSACTION || readUpdateRecovery()) return;
   try { reconcileInstalledSystemdOomPolicy({ state: join(homeCotalDir(), "daemon") }, undefined, line => console.log(line)); }
   catch { /* Unreachable or modified units retain their existing policy without failing update. */ }
@@ -357,7 +364,11 @@ async function repairUpdateDaemonProgram(): Promise<void> {
     if (process.platform !== "linux" || !(error instanceof EndpointRefusal) || error.code !== "NO_RUNTIME_DIR") throw error;
     if (linuxMissingProgram({ state: join(homeCotalDir(), "daemon") })) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the recorded daemon program is missing and this session cannot reach the user service", { remedy: "run `cotal daemon install` from a logged-in session using the working Cotal installation" });
   }
-  if (paths && await repairMissingInstalledProgram(paths, undefined, line => console.log(line))) console.log("The recorded service's missing program was replaced with this Cotal installation. An operator-disabled service remains stopped.");
+  if (paths) {
+    const rollback = serviceNodeRollback(paths);
+    if (rollback && serviceNodeRollback(paths, undefined, rollback)) console.log("Cotal restored the background service’s previous Node for its next start.");
+    if (await repairMissingInstalledProgram(paths, undefined, line => console.log(line))) console.log("The recorded service's missing program was replaced with this Cotal installation. An operator-disabled service remains stopped.");
+  }
 }
 
 async function preflightUpdateReplacement(): Promise<void> {
@@ -999,7 +1010,7 @@ const composed: Command = { ...command, async run(args) {
   }
   if (finishRollback && finishNativeStartupRollback()) return;
   if (args.values.check === true || args.values.auto || args.values.notify || process.exitCode || packageCheck === "offline") return;
-  reconcileInstalledLinuxPolicy();
+  await finishLinuxServiceUpdate(recoveryAdmission);
   if (packageCheck !== "current" && !connectorSetsCollected && !parentOwnsConnectorSnapshot(recoveryAdmission)) await collectConnectorSets(args.values);
   if (admission && recoveryAdmission?.execution && recoveryAdmission.phase !== "restoring" && process.env.COTAL_UPDATE_PARENT === String(process.ppid)) refreshPinnedLauncher();
   // The daemon started this update and restarts itself once this process has exited. A restart

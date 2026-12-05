@@ -29,6 +29,7 @@ import { desktopAppRequest } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
 import type { DaemonStatus, HostedManager } from "./protocol.js";
 import { withAppMutation } from "./agent-app-admission.js";
+import { serviceNodeRollback } from "./service-node-migration.js";
 
 /** Which Cotal copy runs the background service. Only its kind is public, never its path. */
 export type ServiceOwner = ReturnType<typeof installationOwner>;
@@ -111,6 +112,7 @@ export interface RepairProbe {
     | { readonly kind: "socket-in-use"; readonly foreignOwner?: true }
     | { readonly kind: "record"; readonly digest: string }
     | { readonly kind: "source-edit"; readonly digest: string }
+    | { readonly kind: "node-rollback"; readonly digest: string }
     /** `temporary`: the other copy is under App Translocation or on a read-only volume (`temporaryCopy`). */
     | { readonly kind: "other"; readonly installed: string; readonly entry: string; readonly version?: string; readonly missing?: boolean; readonly temporary?: boolean }
     /** The service record could not be verified, so nothing about it can be changed safely. */
@@ -165,6 +167,8 @@ async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
   if (socketUse) return { status, statusUnknown: unknown, service: { kind: "socket-in-use", ...(socketUse === "foreign-owner" ? { foreignOwner: true } : {}) } };
   const edit = pendingServiceSourceEdit(opts.paths);
   if (edit) return { status, statusUnknown: unknown, service: { kind: "source-edit", digest: edit }, ...here };
+  const rollback = serviceNodeRollback(opts.paths, opts.daemonHome);
+  if (rollback) return { status, statusUnknown: unknown, service: { kind: "node-rollback", digest: rollback }, ...here };
   try {
     if (!preflightInstalledDaemon(opts.paths, opts.daemonHome)) return { status, statusUnknown: unknown, service: { kind: "none" }, ...here };
   } catch (error) {
@@ -226,6 +230,7 @@ function ownerStep(probe: RepairProbe, version: string): RepairStep {
   if (service.kind === "lifetime") return { step: "service-owner", outcome: "fix", found: "The running background service lost its local record.", change: "Restore the record without stopping the background service or its agents." };
   if (service.kind === "socket-in-use") return { step: "service-owner", outcome: "cannot", found: service.foreignOwner ? "Another user account owns the background service's place on this computer. Repair leaves it in place." : "A program answers where the background service should run, but Repair cannot verify it. Repair leaves it running." };
   if (service.kind === "source-edit") return { step: "service-owner", outcome: "fix", found: "A change to the background service did not finish.", change: "Finish the change without stopping the background service." };
+  if (service.kind === "node-rollback") return { step: "service-owner", outcome: "fix", found: "The background service’s private Node could not be verified.", change: "Restore the previous Node without starting the background service." };
   if (service.kind === "record") return { step: "service-owner", outcome: "fix", found: "Cotal couldn't read its background service record.", change: "Restore the record without stopping the background service." };
   if (service.kind === "unverified") return { step: "service-owner", outcome: "cannot", action: "reinstall", found: "Cotal can't confirm the background service on this computer is the one it set up, so Repair won't change it. Download Cotal and install it again to replace the service." };
   if (service.kind === "none") {
@@ -394,7 +399,7 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
 export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistrations = false): RepairPlan {
   const { status } = probe;
   const owner = ownerStep(probe, version);
-  if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
+  if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime" || probe.service.kind === "node-rollback") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
   if (probe.service.kind === "socket-in-use") return { digest: digestOf([owner]), steps: [owner] };
   const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...accountSteps(status)];
   return recordConnectorFailures({ digest: digestOf(steps), steps }, status);
@@ -529,6 +534,10 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
   if (step.step === "service-owner" && service.kind === "source-edit") {
     await resumeSourceEdit(opts.paths, opts.daemonHome, service.digest);
     return "The background service record was checked after the interrupted change.";
+  }
+  if (step.step === "service-owner" && service.kind === "node-rollback") {
+    if (!serviceNodeRollback(opts.paths, opts.daemonHome, service.digest)) throw new CommandFailure("refused", "CONFLICT", "The background service’s Node changed since Repair checked it. Nothing was changed.");
+    return "The background service will use its previous Node the next time it starts.";
   }
   if (step.step === "service-owner" && service.kind === "record") {
     const application = process.platform === "linux" ? await discoverDesktopApplicationPath() : undefined;
