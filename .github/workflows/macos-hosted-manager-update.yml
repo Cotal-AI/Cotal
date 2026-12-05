@@ -5,7 +5,7 @@ on:
       coordinate:
         description: Installed source and expected custody
         type: choice
-        options: [baseline, retained, '0.192.0', '0.193.1']
+        options: [baseline, retained, '0.192.0', '0.193.1', installer-readonly-app]
         default: baseline
       offline_operation:
         description: Operation to verify after a retained update and crash
@@ -19,6 +19,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   installed-service:
+    if: inputs.coordinate != 'installer-readonly-app'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -71,4 +72,22 @@ jobs:
         with:
           name: macos-hosted-manager-update
           path: ${{ runner.temp }}/hosted-update-evidence
+          if-no-files-found: error
+  installer-readonly-app:
+    if: inputs.coordinate == 'installer-readonly-app'
+    runs-on: macos-15
+    timeout-minutes: 10
+    env:
+      DO_NOT_TRACK: '1'
+      COTAL_TELEMETRY: 'off'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: bash install/test-macos-readonly-app.sh "$RUNNER_TEMP/installer-readonly-evidence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: installer-readonly-app
+          path: ${{ runner.temp }}/installer-readonly-evidence
           if-no-files-found: error
