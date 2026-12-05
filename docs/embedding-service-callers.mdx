@@ -11,7 +11,9 @@ audience: integrators
 grantee is a current exact owner, actor and lifecycle UID. A managed grantee also needs its actual
 same-owner parent chain, with each current ancestor holding active covering grants for the same
 service approval. The operation records those immutable grant ids and lifecycle UIDs in `parentRefs`
-and rechecks them before append. An admin scope never substitutes for endpoint caller rights. Every
+and rechecks them before append. Managed siblings can receive different commands as their ancestors
+gain coverage. For each grant request, the selected grants on the immediate parent must share the
+same ancestor grant IDs. An admin scope never substitutes for endpoint caller rights. Every
 capability must name that instance with `instanceOnly: true`, carry no journal access and no `any` or
 `ledger` target, and sit within the approval's caller ceiling. The answer is `granted` with the grant
 as stored. Ordinary user-auth agent connects now derive their endpoint rows from this policy through
