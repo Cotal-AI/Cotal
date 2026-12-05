@@ -7979,8 +7979,18 @@ consumes the value and never passes it to the harness as an argument.
 
 **Contract note.** The names in this section are drafts: the endpoint `artifacts`, its eight
 commands, the capability token `artifacts`, the credential profiles `artifact-data` and
-`artifact-sweeper`, the three index buckets, and the audit event `artifact.unconfirmed-commit`. They
-may change before they are declared stable.
+`artifact-sweeper`, the three index buckets, the audit event `artifact.unconfirmed-commit`, and, from
+revision 3, the input `accept`, the value `link`, the reply fields `upload`, `link` and `length`, and
+the refusal messages of the direct path. They may change before they are declared stable.
+
+**Revision 3 (contract note).** Revision 3 adds a direct path for a store that takes bytes itself, so
+that no artifact byte passes through the server or the broker. `put-begin` and `fetch-chunk` gain an
+optional input `accept`, a list that may hold `link`. On a store that takes bytes directly,
+`put-begin` answers with a short-lived upload link and `fetch-chunk` with a short-lived link for one
+byte range, in place of `put-chunk` and inline `data`. On any other store, revision 3 behaves exactly
+as revision 2, whether or not `accept` is sent. No command is added and no capability row changes.
+Revision 2 callers are unchanged on a store without the direct path. On a direct store they are
+refused by name, never served through the server.
 
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
 constant: cluster URN `ai.cotal.artifacts`, revision 2, every input schema closed. Every command is
