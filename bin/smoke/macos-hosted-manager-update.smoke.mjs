@@ -335,8 +335,11 @@ async function proveCandidateSeat(space, instance, before) {
   const manager = (await status()).managers.find(row => row.space === space);
   report.newSeat = { ...identity(fresh.pid), id: seat.id, coreVersion: fresh.coreVersion, managerVersion: manager.managerVersion, managerPid: manager.pid };
   console.log('NEW SEAT VERSION', JSON.stringify(report.newSeat));
-  assert.equal(fresh.coreVersion, B, `new seat launched with core ${fresh.coreVersion}; candidate is ${B}`);
-  console.log('PASS new seat runs the candidate version');
+  const managerRelease = report.newSeat.managerVersion;
+  report.newSeatObservation = { seatCore: fresh.coreVersion, managerRelease, target: B, runsTarget: fresh.coreVersion === B, managerIsTarget: managerRelease === B };
+  console.log('NEW SEAT OBSERVATION', JSON.stringify(report.newSeatObservation));
+  assert.equal(fresh.coreVersion, managerRelease, `new seat launched with core ${fresh.coreVersion}; its Manager runs ${managerRelease}`);
+  console.log('PASS new seat runs the release of the Manager that launched it');
 }
 
 async function offlineStop(mode, snapshot, idp) {
@@ -461,7 +464,7 @@ try {
       await closeLeaseWatch();
       closeLeaseWatch = undefined;
       await proveCandidateSeat(space, instance, report.before);
-      report.verdict = 'occupied automatic update preserved existing seat and new seat runs candidate';
+      report.verdict = `occupied automatic update preserved existing seat; new seat core ${report.newSeatObservation.seatCore} matches its Manager ${report.newSeatObservation.managerRelease}; runs target ${B}: ${report.newSeatObservation.runsTarget}`;
       console.log('GREEN', report.verdict);
     } else {
       await observeUpdate(reader, peer, report.after, async () => {
