@@ -1,12 +1,14 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { spaceSegment } from "@cotal-ai/workspace";
-import { assertSocketPathFits, daemonUserServiceEnv } from "./endpoint.js";
+import { assertSocketPathFits, checkDir, daemonUserServiceEnv } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
 import { WorkerLaunchFailure } from "./worker-startup-report.js";
+import { retireSystemdEnvironment, systemdEnvironmentProperties, systemdEnvironmentUnits } from "./systemd-environment.js";
+import { acquireLockAsync } from "@cotal-ai/core";
 import type { DaemonWorkerHost, ManagerHost, ManagerIdentity, ManagerLaunch } from "./manager-host.js";
 
 import { connectUnixManager, listenUnixManager, readUnixManagerRecord, reapUnixManagerSocket } from "./manager-host-unix.js";
@@ -81,13 +83,33 @@ function alive(id: Pick<ManagerIdentity, "pid" | "birth">): boolean {
   throw new Error("Could not verify hosted Manager process lifetime");
 }
 
-async function launchUserUnit(unit: string, { node, args, root, env }: ManagerLaunch, properties: readonly string[] = [], message: string | typeof workerLaunch = unavailable, extraEnv: readonly string[] = []): Promise<void> {
+async function retireInactiveEnvironment(folder: string, unit: string): Promise<void> {
+  const state = await native("systemctl", ["show", "--property=LoadState,ActiveState,Job", unit]);
+  if (/^LoadState=not-found$/m.test(state) && /^ActiveState=inactive$/m.test(state) && /^Job=(?:0|)$/m.test(state)) retireSystemdEnvironment(folder, unit);
+}
+
+async function retireStoppedEnvironment(folder: string, unit: string): Promise<void> {
+  if (!systemdEnvironmentUnits(folder).includes(unit)) return;
+  const lock = await acquireLockAsync(join(folder, "launch.lock"));
+  try { await retireInactiveEnvironment(folder, unit); } finally { lock.release(); }
+}
+
+async function launchUserUnit(folder: string, unit: string, { node, args, root, env }: ManagerLaunch, properties: readonly string[] = [], message: string | typeof workerLaunch = unavailable, extraEnv: readonly string[] = []): Promise<void> {
   const entries = Object.entries(env).filter(([key, value]) => value !== undefined && (extraEnv.includes(key) || /^(HOME|USER|LOGNAME|PATH|LANG|LC_\w+|TMPDIR|XDG_\w+|COTAL_\w+|DO_NOT_TRACK|NO_COLOR|\w*_PROXY|NODE_EXTRA_CA_CERTS)$/.test(key)));
   const childEnv = { ...daemonUserServiceEnv(), ...Object.fromEntries(entries) };
-  await native("systemd-run", ["--quiet", "--collect", "--service-type=exec", `--unit=${unit}`, `--working-directory=${root}`,
-    ...properties.map(property => `--property=${property}`), ...entries.map(([key]) => `--setenv=${key}`),
-    "--", ...[node, ...args].map(value => value.replaceAll("$", "$$$$"))], message === workerLaunch ? { ...childEnv, SYSTEMD_COLORS: "0", SYSTEMD_URLIFY: "0" } : childEnv,
-  8000, message === workerLaunch ? { workerUnit: unit } : message);
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  checkDir(folder);
+  const lock = await acquireLockAsync(join(folder, "launch.lock"));
+  try {
+    for (const previous of systemdEnvironmentUnits(folder)) {
+      if (previous !== unit) await retireInactiveEnvironment(folder, previous).catch(() => {});
+    }
+    const environment = systemdEnvironmentProperties(folder, unit, Object.fromEntries(entries));
+    await native("systemd-run", ["--quiet", "--collect", "--service-type=exec", `--unit=${unit}`, `--working-directory=${root}`,
+      ...[...properties, ...environment].map(property => `--property=${property}`),
+      "--", ...[node, ...args].map(value => value.replaceAll("$", "$$$$"))], message === workerLaunch ? { ...childEnv, SYSTEMD_COLORS: "0", SYSTEMD_URLIFY: "0" } : childEnv,
+    8000, message === workerLaunch ? { workerUnit: unit } : message);
+  } finally { lock.release(); }
 }
 
 async function nativeInvocation(unit: string, id: Pick<ManagerIdentity, "pid" | "birth">, subject: string): Promise<string> {
@@ -102,20 +124,21 @@ async function nativeInvocation(unit: string, id: Pick<ManagerIdentity, "pid" | 
 }
 
 export const linuxDaemonWorkerHost: DaemonWorkerHost = {
-  async launch(unit, ownerUnit, launch) {
+  async launch(unit, ownerUnit, launch, folder) {
     if (!/^cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service$/.test(unit) || !/^[A-Za-z0-9_.@-]+\.service$/.test(ownerUnit)) throw new Error("Invalid daemon worker unit identity");
-    await launchUserUnit(unit, launch, [`BindsTo=${ownerUnit}`, "Restart=on-failure", "RestartSec=1s"], workerLaunch,
+    await launchUserUnit(folder, unit, launch, [`BindsTo=${ownerUnit}`, "Restart=on-failure", "RestartSec=1s"], workerLaunch,
       ["DBUS_SESSION_BUS_ADDRESS", "npm_config_prefix", "npm_config_registry", "npm_config_cache", "npm_config_userconfig", "npm_config_globalconfig"]);
   },
   async verify(unit, id) {
     if (await nativeInvocation(unit, id, "daemon worker") !== id.invocation) throw new Error("The daemon worker invocation changed before authentication");
   },
-  async stop(unit) {
+  async stop(unit, folder) {
     try { await native("systemctl", ["stop", unit], undefined, 15_000, "Could not stop the daemon worker unit"); }
     catch (error) {
       const state = await native("systemctl", ["show", "--property=LoadState,ActiveState", unit]);
       if (!/^ActiveState=(inactive|failed)$/m.test(state)) throw error;
     }
+    await retireStoppedEnvironment(folder, unit).catch(() => {});
   },
 };
 
@@ -134,17 +157,17 @@ export const linuxManagerHost: ManagerHost = {
     await linuxManagerHost.assertAvailable();
   },
   launch(where, launch) {
-    return launchUserUnit(where.unit, { ...launch, args: [...launch.args, "--supervised-linux-manager", where.unit] });
+    return launchUserUnit(join(dirname(where.file), "unit-environment"), where.unit, { ...launch, args: [...launch.args, "--supervised-linux-manager", where.unit] });
   },
   alive,
   async inactive(where) {
     const state = await native("systemctl", ["show", "--property=LoadState,ActiveState", where.unit]);
     return /^ActiveState=(inactive|failed)$/m.test(state);
   },
-  reap(where) { reapUnixManagerSocket(where.socket); },
+  async reap(where) { reapUnixManagerSocket(where.socket); await retireStoppedEnvironment(join(dirname(where.file), "unit-environment"), where.unit).catch(() => {}); },
   verify: (where, id) => nativeInvocation(where.unit, id, "hosted Manager"),
   async signal(where, signal) { await native("systemctl", ["kill", "--kill-whom=main", `--signal=${signal}`, where.unit]); },
-  async stop(where) { await native("systemctl", ["stop", where.unit], undefined, 90_000); },
+  async stop(where) { await native("systemctl", ["stop", where.unit], undefined, 90_000); await retireStoppedEnvironment(join(dirname(where.file), "unit-environment"), where.unit).catch(() => {}); },
   connect(where, id) { return connectUnixManager(where.socket, id.pid, () => alive(id)); },
   listen(where, receive) { return listenUnixManager(where.socket, receive); },
   ownIdentity: () => ({ invocation: process.env.INVOCATION_ID }),

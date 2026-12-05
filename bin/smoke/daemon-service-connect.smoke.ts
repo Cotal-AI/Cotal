@@ -929,33 +929,23 @@ const match = /^--unit=(cotal-(?:manager${realManagerUnits ? "|daemon-worker" : 
 const work = args.find(arg => arg.startsWith('--working-directory='));
 const sep = args.indexOf('--');
 if (!match || !work || sep < 0 || !args.includes('--user')) process.exit(89);
+const fs = require('node:fs');
+const envFile = args.find(arg => arg.startsWith('--property=EnvironmentFile='));
+if (!envFile) process.exit(89);
+const env = Object.fromEntries([...fs.readFileSync(envFile.slice('--property=EnvironmentFile='.length), 'utf8').matchAll(/^([A-Za-z_][A-Za-z0-9_]*)="((?:\\\\[\\s\\S]|[^"\\\\])*)"$/gm)].map(row => [row[1], row[2].replace(/\\\\(["\\\\])/g, '$1')]));
 if (${realManagerUnits}) {
-  const runtime = args.indexOf('--setenv=XDG_RUNTIME_DIR');
-  if (runtime >= 0) args[runtime] += '=' + process.env.XDG_RUNTIME_DIR;
   const cleanEnv = { ...process.env };
   for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
-  // systemd-run resolves these named --setenv arguments from the daemon's Manager launch env.
-  const env = {
+  const runnerEnv = {
     ...cleanEnv,
     XDG_RUNTIME_DIR: ${JSON.stringify(realUserRuntime)},
     DBUS_SESSION_BUS_ADDRESS: ${JSON.stringify(`unix:path=/run/user/${process.getuid!()}/bus`)},
-    COTAL_DAEMON_WORKER_UNIT: process.env.COTAL_DAEMON_WORKER_UNIT,
-    COTAL_DAEMON_WORKER_NONCE: process.env.COTAL_DAEMON_WORKER_NONCE,
-    COTAL_HOME: process.env.COTAL_HOME,
-    COTAL_SKIP_CONNECTOR_SEED: process.env.COTAL_SKIP_CONNECTOR_SEED,
-    COTAL_TELEMETRY: process.env.COTAL_TELEMETRY,
-    COTAL_UPDATE_CLOSURE_OWNER: process.env.COTAL_UPDATE_CLOSURE_OWNER,
-    COTAL_UPDATE_CLOSURE_NONCE: process.env.COTAL_UPDATE_CLOSURE_NONCE,
-    COTAL_UPDATE_CLOSURE_START: process.env.COTAL_UPDATE_CLOSURE_START,
-    COTAL_UPDATE_CLOSURE_TRANSACTION: process.env.COTAL_UPDATE_CLOSURE_TRANSACTION,
   };
-  const r = require('node:child_process').spawnSync('/usr/bin/systemd-run', args, { stdio: 'inherit', env });
+  const r = require('node:child_process').spawnSync('/usr/bin/systemd-run', args, { stdio: 'inherit', env: runnerEnv });
   process.exit(r.status ?? 89);
 }
-const fs = require('node:fs');
 const [command, ...argv] = args.slice(sep + 1).map(arg => arg.replaceAll('$$', '$'));
 const file = ${JSON.stringify(native)} + '/' + match[1];
-const env = Object.fromEntries(args.filter(arg => arg.startsWith('--setenv=')).map(arg => [arg.slice(9), process.env[arg.slice(9)]]));
 env.INVOCATION_ID = require('node:crypto').createHash('sha256').update(match[1]).digest('hex').slice(0,32);
 const log = fs.openSync(file + '.log', 'a', 0o600);
 const gate = ${JSON.stringify(join(root, "release-manager-identity"))};

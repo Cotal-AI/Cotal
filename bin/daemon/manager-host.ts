@@ -9,9 +9,9 @@ export type ManagerLaunch = { node: string; args: string[]; root: string; env: N
 export type ManagerPeer = { pid: number; birth?: string };
 
 export interface DaemonWorkerHost {
-  launch(unit: string, ownerUnit: string, launch: ManagerLaunch): Promise<void>;
+  launch(unit: string, ownerUnit: string, launch: ManagerLaunch, folder: string): Promise<void>;
   verify(unit: string, identity: { pid: number; birth: string; invocation: string }): Promise<void>;
-  stop(unit: string): Promise<void>;
+  stop(unit: string, folder: string): Promise<void>;
 }
 
 /** Native ownership and local transport for one independently hosted Manager. */
