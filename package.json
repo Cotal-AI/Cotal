@@ -199,6 +199,7 @@
     "smoke:auth-openapi": "tsx implementations/auth/smoke/openapi.smoke.ts",
     "smoke:web-openapi": "node website/scripts/sync-docs.mjs && tsx implementations/web/smoke/openapi.smoke.ts",
     "smoke:windows-writer-gap": "tsx packages/workspace/smoke/windows-writer-gap.smoke.ts",
+    "smoke:windows-created-folder-owner": "tsx packages/workspace/smoke/windows-created-folder-owner.smoke.ts",
     "smoke:web-harness": "tsx implementations/web/smoke/harness.smoke.ts",
     "smoke:web-parts": "tsx implementations/web/smoke/parts-non-silence.smoke.ts",
     "smoke:web-no-input": "tsx implementations/web/smoke/no-input.smoke.ts",

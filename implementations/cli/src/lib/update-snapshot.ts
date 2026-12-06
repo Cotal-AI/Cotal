@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ensureDirNoSymlink, globalConfigDir } from "@cotal-ai/core";
-import { claimExtensionMutationLock, connectorConfigDir, copyConnectorTree, protectedResolvedDirectory, readUpdateRecovery, updateSnapshotConfig, writeUpdateRecovery } from "@cotal-ai/workspace";
+import { claimExtensionMutationLock, connectorConfigDir, copyConnectorTree, ownCreatedFolder, protectedResolvedDirectory, readUpdateRecovery, updateSnapshotConfig, writeUpdateRecovery } from "@cotal-ai/workspace";
 import { claimExtensionMutation } from "./ext-mutation.js";
 import { acquireReconcileLock } from "../seed/lock.js";
 
@@ -40,6 +40,7 @@ export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
     if (existing && (dirname(resolve(existing)) !== resolve(config) || !basename(existing).startsWith(".update-snapshot-") || !lstatSync(existing).isDirectory() || lstatSync(existing).isSymbolicLink())) throw new Error("invalid update snapshot directory");
     release = claimWriter(snapshotRoot);
     path = existing ?? (created = mkdtempSync(join(config, ".update-snapshot-")));
+    if (created) ownCreatedFolder(created);
     chmodSync(path, 0o700);
     for (const name of ["seed", "extensions"]) {
       if (existing) { if (existsSync(join(existing, name))) present.add(name); continue; }

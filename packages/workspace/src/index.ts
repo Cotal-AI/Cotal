@@ -114,6 +114,7 @@ export {
 } from "./protected-records.js";
 export { windowsWriterGap, type WindowsAce, type WindowsSecurity } from "./windows-writer-gap.js";
 export { localWriterGapWin32 } from "./windows-writer-check.js";
+export { ownCreatedFolder } from "./windows-created-folder-owner.js";
 export * from "./agent-grants.js";
 export * from "./signer-export.js";
 export * from "./credential-actions.js";
