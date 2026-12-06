@@ -8,6 +8,7 @@ import { createLoginCoordinator } from "./login.js";
 import { connectCheck } from "./connect.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
 import { serviceIdentityRepairSpaces } from "./service-records.js";
+import { hasCheckableServiceRegistration } from "./register.js";
 import { CommandFailure, isCommandFailure, isConnectRefusal, isDiskFull, isMeshRegistryError, meshesDir, oneLine, shellPath, spaceSegment } from "@cotal-ai/workspace";
 import { desktopSpaces } from "./desktop-state.js";
 import { withIdpSessionDir } from "@cotal-ai/auth";
@@ -334,7 +335,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     diskFull: diskFull.full(), update: opts.updateStatus, version: opts.version, startedAt, generation,
     vitals: account.vitals(), vitalsError: account.vitalsError(), computer: account.name(), computerNameWarning: account.nameWarning(),
     managers: managers.all(), account: account.status(),
-  }), ...serviceReconnectStatus(services), serviceIdentityRepair: serviceIdentityRepairSpaces(machineHome).map(row => ({ ...row,
+  }), ...serviceReconnectStatus(services), serviceIdentityRepair: serviceIdentityRepairSpaces(machineHome).filter(row => hasCheckableServiceRegistration(row.space, machineHome)).map(row => ({ ...row,
     ...(services.status(row.space).registrationRepairUnconfirmed ? { unconfirmed: true as const } : {}),
   })), ...(opts.runtimeNotice ? { runtimeNotice: opts.runtimeNotice } : opts.independentManagerUnits ? { hostedHandoff: true as const } : {}) });
   const snapshotStatus = async (cachedAgents: boolean): Promise<DaemonStatus> => {

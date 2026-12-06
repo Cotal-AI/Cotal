@@ -412,12 +412,12 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
     found: "This space won't reconnect by itself after a restart, because Cotal couldn't save that.", change: "Make this space reconnect after a restart.",
   }));
   const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
-  for (const { space, damaged } of status?.serviceIdentityRepair ?? []) {
+  for (const { space, damaged } of owner.consent === "takeover" ? [] : status?.serviceIdentityRepair ?? []) {
     if (status?.account?.spaces.some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && status.account?.mode === "account")))) continue;
     steps.push({ step: "service-registration", outcome: "fix", consent: "replace-service-registration", space,
       ...(damaged ? { damagedServiceIdentity: true as const } : {}),
       found: damaged ? "This computer's registration in this space is damaged. Repair registers it again." : `This computer needs a new registration in ${space}.`,
-      change: "Close the old request and send a new one for approval." });
+      change: "Close the old request and send a new one. The space owner will be asked to approve this computer again." });
   }
   return recordConnectorFailures({ digest: digestOf(steps), steps }, status);
 }

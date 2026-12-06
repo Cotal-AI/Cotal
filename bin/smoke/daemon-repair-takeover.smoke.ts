@@ -81,7 +81,7 @@ for (const mode of ["uninstall-erases", "declined", "app-change-running", "moved
   for (const path of [home, config, rt, native]) mkdirSync(path, { mode: 0o700 });
   const effects = join(root, "effects");
   const path = [native, ...(process.env.PATH ?? "").split(delimiter).filter(isAbsolute)].join(delimiter);
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: home, XDG_CONFIG_HOME: config, XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rt, PATH: path, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: home, XDG_CONFIG_HOME: config, XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rt, PATH: path, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off" };
   Object.assign(env, { INVOCATION_ID: process.env.INVOCATION_ID || "00000000000000000000000000000001" });
   const paths = daemonPaths(env, home);
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
@@ -203,6 +203,7 @@ process.exit(0)
     const owner = plan.json.result.steps.find((step: { step: string }) => step.step === "service-owner");
     assert.equal(owner.outcome, "fix"); assert.equal(owner.consent, "takeover"); assert.equal(owner.owner.kind, "cli");
     assert.ok(!existsSync(effects), "planning ran no native command");
+    assert.ok(!plan.json.result.steps.some((step: { step: string }) => step.step === "service-registration"), "takeover never replaces a space registration");
     if (mode === "declined") {
       const refused = await run(["daemon", "repair", "--apply", plan.json.result.digest, "--json"]);
       assert.equal(refused.code, 2, refused.output);

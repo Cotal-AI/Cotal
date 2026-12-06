@@ -13,6 +13,17 @@ const VERSION = "2.4.0";
 const base = { state: "ready", protocol: 1, version: VERSION, pid: 1, startedAt: "", uptimeMs: 0 } as const;
 const status = (extra: Partial<DaemonStatus> = {}): DaemonStatus => ({ ...base, ...extra }) as DaemonStatus;
 const other = (version?: string): RepairProbe["service"] => ({ kind: "other", installed: "/opt/cotal", entry: "/opt/cotal/dist/cotal.js", ...(version ? { version } : {}) });
+
+await cell("takeover leaves saved registration recovery for a fresh plan", () => {
+  const observation = status({ serviceIdentityRepair: [{ space: "team" }] });
+  const moving = planFrom({ status: observation, statusUnknown: false, service: other(VERSION) }, VERSION);
+  assert.ok(moving.steps.some(step => step.consent === "takeover"));
+  assert.ok(!moving.steps.some(step => step.step === "service-registration"));
+  const owned = planFrom({ status: observation, statusUnknown: false, service: { kind: "this" } }, VERSION);
+  const repair = owned.steps.find(step => step.step === "service-registration");
+  assert.equal(repair?.consent, "replace-service-registration");
+  assert.match(repair?.change ?? "", /The space owner will be asked to approve this computer again\./);
+});
 const step = (probe: RepairProbe, name: string) => planFrom(probe, VERSION).steps.find(item => item.step === name)!;
 const refused = (space: string, reason = "the manager did not start", hosted = true): HostedManager => ({ space, state: "refused", restarts: 3, reason, lastRefusal: reason, hostingIntent: hosted });
 const STALE = "Manager cleanup identity differs from its recorded instance";
