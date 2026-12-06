@@ -3,8 +3,10 @@ import os
 import platform
 import queue
 import subprocess
+import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -78,12 +80,23 @@ class App:
             if self.find('navigation_blocked', after=after) and kind == 'site':
                 raise RuntimeError('navigation redirected away from the specified public page')
             time.sleep(0.05)
-        raise RuntimeError(f'timed out awaiting {kind}')
+        raise RuntimeError(f'timed out awaiting {kind}; last observation: {self.last(kind)}')
+
+    def last(self, kind):
+        self.drain()
+        return next((event['data'] for event in reversed(self.events) if event['kind'] == kind), None)
+
+    def log_failure(self, error):
+        self.drain()
+        last = {event['kind']: event for event in self.events}
+        print(f'{error}; last probe state: {json.dumps(last, ensure_ascii=True)}', file=sys.stderr, flush=True)
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, _error_type, error, _traceback):
+        if error is not None:
+            self.log_failure(error)
         try:
             self.send('quit')
             self.child.wait(timeout=12)
@@ -157,24 +170,69 @@ def resize(app, result, initial, initial_image):
     mark = app.mark()
     app.send('resize')
     resized = app.wait('geometry', lambda d: d['logicalWidth'] > initial['logicalWidth'] + 30, after=mark)['data']
-    local = app.wait('local', lambda d: abs(d['width'] - resized['logicalWidth']) <= 2, after=mark)['data']
-    site = app.wait('site', lambda d: abs(d['width'] - (resized['logicalWidth'] - 360)) <= 2, after=mark)['data']
-    observed, expected = marker_geometry(capture('resize', result), resized)
+    image = capture('resize', result)
+    local = app.last('local')
+    site = app.last('site')
+    if image is None:
+        return unavailable('resized desktop capture unavailable')
+    observed, expected = marker_geometry(image, resized)
     before, original = marker_geometry(initial_image, initial)
     size_match = all(abs(a - b) <= 8 for pair in [(observed, expected), (before, original)] for a, b in zip(*pair))
-    heights_match = all(abs(pane['height'] - resized['logicalHeight']) <= 2 for pane in [site, local])
-    return outcome(size_match and heights_match, 'visual or DOM viewport does not fit the resized window',
+    dom_match = all(abs(pane['height'] - resized['logicalHeight']) <= 2 for pane in [site, local])
+    dom_match = dom_match and abs(local['width'] - resized['logicalWidth']) <= 2 and abs(site['width'] - expected[2]) <= 2
+    return outcome(size_match and dom_match, 'visual or DOM viewport does not fit the resized window',
                    initial=initial, resized=resized, localViewport=view_size(local), siteViewport=view_size(site),
-                   initialVisualSiteBounds=before, visualSiteBounds=observed)
+                   initialVisualSiteBounds=before, visualSiteBounds=observed, expectedVisualSiteBounds=expected)
+
+
+class X11Input:
+    @staticmethod
+    def command(*args):
+        return subprocess.check_output(['xdotool', *map(str, args)], text=True, timeout=10).strip()
+
+    def size(self):
+        return tuple(map(int, self.command('getdisplaygeometry').split()))
+
+    def position(self):
+        location = self.command('getmouselocation', '--shell').splitlines()
+        return tuple(int(value.split('=')[1]) for value in location[:2])
+
+    def moveTo(self, x, y):
+        self.command('mousemove', x, y)
+
+    def click(self, x, y):
+        self.command('mousemove', x, y, 'click', 1)
+
+    def write(self, text, interval=0):
+        self.command('type', '--delay', round(interval * 1000), text)
+
+    def press(self, name):
+        self.command('key', {'tab': 'Tab', 'backspace': 'BackSpace'}[name])
+
+    def scroll(self, steps):
+        self.command('click', '--repeat', abs(steps), 4 if steps > 0 else 5)
+
+    def dragTo(self, x, y, duration, button):
+        start_x, start_y = self.position()
+        self.command('mousedown', 1)
+        try:
+            for step in range(1, 13):
+                self.moveTo(round(start_x + (x - start_x) * step / 12), round(start_y + (y - start_y) * step / 12))
+                time.sleep(duration / 12)
+        finally:
+            self.command('mouseup', 1)
 
 
 class Desktop:
     def __init__(self, image):
-        import pyautogui
+        if platform.system() == 'Linux':
+            self.input = X11Input()
+        else:
+            import pyautogui
 
-        self.input = pyautogui
-        width, height = pyautogui.size()
-        self.scale = (width / image.width, height / image.height)
+            self.input = pyautogui
+        self.size = tuple(self.input.size())
+        self.scale = (self.size[0] / image.width, self.size[1] / image.height)
 
     def at(self, point):
         return tuple(round(value * scale) for value, scale in zip(point, self.scale))
@@ -208,16 +266,38 @@ def typing(app, desktop, image):
     return outcome(True, None, siteText=site['text'], localText=local['text'])
 
 
-def calibrate_input(app, desktop, image):
+def calibrate_input(app, desktop, image, result):
+    app.send('focus')
+    box = color_box(image, (250, 180, 111))
+    if not box:
+        result['inputCalibration'] = unavailable('local input color is missing') | {'screenshot': 'input.png'}
+        return False
+    point = center(box)
+    screen = desktop.at(point)
+    marker = color_box(image, (0, 70, 255))
+    css = None
+    if marker:
+        scale = (marker[2] - marker[0]) / 10
+        css = [round((value - origin) / scale + 12) for value, origin in zip(point, center(marker))]
     mark = app.mark()
-    desktop.click_color(image, (250, 180, 111))
+    detail = {'screenshot': 'input.png', 'expectedScreen': screen, 'expectedCss': css, 'inputBoundsPixels': box,
+              'screenshotSize': image.size, 'desktopSize': desktop.size}
     try:
+        desktop.input.click(*screen)
+        detail['observedCursorScreen'] = tuple(desktop.input.position())
+        app.wait('local', lambda d: d.get('pointer', {}).get('target') == 'local-input' and
+                 d['pointer']['trusted'], after=mark)
         desktop.input.write('x')
-        app.wait('local', lambda d: d['text'] == 'x', after=mark)
+        state = app.wait('local', lambda d: d['text'] == 'x', after=mark)['data']
         desktop.input.press('backspace')
         app.wait('local', lambda d: d['text'] == '', after=mark)
-    except RuntimeError as error:
-        raise RuntimeError('runner input calibration failed in the local pane') from error
+    except Exception as error:
+        state = app.last('local') or {}
+        result['inputCalibration'] = unavailable(str(error)) | detail | {'observedLocalState': state}
+        app.log_failure(error)
+        return False
+    result['inputCalibration'] = outcome(True, None, **detail, observedLocalState=state)
+    return True
 
 
 def scroll(app, desktop, image):
@@ -272,6 +352,8 @@ def run_check(fn, *args):
     try:
         return fn(*args)
     except Exception as error:
+        args[0].log_failure(error)
+        traceback.print_exc()
         return outcome(False, str(error))
 
 
@@ -289,18 +371,21 @@ def exercise_shape(result):
                 raise RuntimeError('desktop capture unavailable; input coordinates cannot be calibrated')
             if not color_box(initial_image, (250, 180, 111)):
                 raise RuntimeError('local input is not visible; desktop capture/input could not be calibrated')
-            checks['resize'] = run_check(resize, app, result, initial, initial_image)
             image = capture('input', result)
-            if image is None:
-                raise RuntimeError('could not capture resized desktop for input')
-            desktop = Desktop(image)
-            calibrate_input(app, desktop, image)
-            # Test the menu last so an occluded menu cannot interfere with the other input cases.
-            for name in ['focus', 'typing', 'dragAndDrop', 'scroll', 'terminal']:
-                checks[name] = run_check(SHAPE_CHECKS[name], app, desktop, image)
-            checks['overlappingMenu'] = run_check(menu, app, desktop, image, result)
+            if image is not None:
+                desktop = Desktop(image)
+                if calibrate_input(app, desktop, image, result):
+                    # Test the menu last so an occluded menu cannot interfere with the other inputs.
+                    for name in ['focus', 'typing', 'dragAndDrop', 'scroll', 'terminal']:
+                        checks[name] = run_check(SHAPE_CHECKS[name], app, desktop, image)
+                    checks['overlappingMenu'] = run_check(menu, app, desktop, image, result)
+                else:
+                    for name in checks.keys() - {'resize'}:
+                        checks[name] = unavailable('runner input calibration failed; see inputCalibration')
+            checks['resize'] = run_check(resize, app, result, initial, initial_image)
             capture('fixture-end', result)
     except Exception as error:
+        traceback.print_exc()
         creation = app.find('second_view_error') if app else None
         if creation:
             checks['resize'] = outcome(False, f"could not create the second view: {creation['data']}")
@@ -308,11 +393,14 @@ def exercise_shape(result):
             if checks[name]['status'] == 'not_measured':
                 checks[name] = unavailable(str(error))
         capture('fixture-error', result)
-    statuses = [check['status'] for check in checks.values()]
-    result['windowShapeRecommendation'] = (
-        'single-view-navigation' if 'fail' in statuses else
-        'two-views-pass-on-this-runner' if all(status == 'pass' for status in statuses) else 'inconclusive'
-    )
+    missing = [name for name, check in checks.items() if check['status'] == 'not_measured']
+    result['missingShapeChecks'] = missing
+    if missing:
+        result['windowShapeRecommendation'] = 'undetermined'
+    elif any(check['status'] == 'fail' for check in checks.values()):
+        result['windowShapeRecommendation'] = 'single-view-navigation'
+    else:
+        result['windowShapeRecommendation'] = 'two-views-pass-on-this-runner'
 
 
 def ready(state):
@@ -365,6 +453,7 @@ def offline(app, proxy, online):
         state = app.wait('site', worker, after=mark)['data']
         evidence['worker'] = state
     except RuntimeError as error:
+        app.log_failure(error)
         if not proxy.snapshot()['deniedWhileOffline']:
             return unavailable(f'reload did not report and no network attempt was observed: {error}') | evidence
         return outcome(False, str(error), **evidence)
@@ -393,6 +482,7 @@ def exercise_cloud(page, result, dashboard=False):
                     if dashboard:
                         dashboard_sample(app, name, samples, proxy, result)
             except Exception as error:
+                traceback.print_exc()
                 if samples[name]['status'] == 'not_measured':
                     samples[name] = outcome(False, str(error))
                 if dashboard:
@@ -456,6 +546,7 @@ def exercise_browser(result):
                     desktop = Desktop(image)
                     reported[label] = run_check(handoff, app, desktop, image, label, event, color, result)
             except Exception as error:
+                traceback.print_exc()
                     reported[label] = unavailable(str(error))
 
 
@@ -479,6 +570,7 @@ def main():
         'capabilities': unavailable('signed-out dashboard did not report features'),
         'iconStrip': {'appWidthCssPx': 56, 'cloudWidthCssPx': 56, 'cloudStripIsStandIn': True,
                       'capture': 'icon-strip'},
+        'inputCalibration': unavailable('runner did not reach input calibration'),
         'shape': {name: unavailable('window did not reach the probe') for name in SHAPE_CHECKS},
         'startup': {label: unavailable('launch did not reach the probe') for label in ('cold', 'warm')},
         'dashboardStartup': {f'dashboard-{label}': unavailable('launch did not reach the probe') for label in ('cold', 'warm')},
@@ -496,8 +588,10 @@ def main():
         exercise_cloud(landing, result)
         exercise_cloud(signed_out, result, dashboard=True)
         exercise_browser(result)
-    except Exception as error:
-        result['driverError'] = str(error)
+    except (Exception, SystemExit) as error:
+        traceback.print_exc()
+        result['driverError'] = str(error) or type(error).__name__
+        raise
     finally:
         result['paint'] = {
             'landingCold': paint_sample(result['startup']['cold']),

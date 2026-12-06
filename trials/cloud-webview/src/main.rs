@@ -2,7 +2,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::Mutex;
 use tauri::webview::{NewWindowResponse, WebviewBuilder};
 use tauri::window::WindowBuilder;
-use tauri::{LogicalPosition, LogicalSize, Webview, WebviewUrl, Window};
+use tauri::{LogicalPosition, LogicalSize, Rect, Webview, WebviewUrl, Window};
 
 const SPLIT: f64 = 360.0;
 const WIDTH: f64 = 900.0;
@@ -41,8 +41,14 @@ fn attach_resize(window: &Window, local: Webview, site: Webview, split: f64) {
         if let tauri::WindowEvent::Resized(size) = event {
             let result = (|| -> tauri::Result<()> {
                 let size = size.to_logical::<f64>(win.scale_factor()?);
-                local.set_size(size)?;
-                site.set_size(LogicalSize::new((size.width - split).max(1.0), size.height))?;
+                local.set_bounds(Rect {
+                    position: LogicalPosition::new(0.0, 0.0).into(),
+                    size: size.into(),
+                })?;
+                site.set_bounds(Rect {
+                    position: LogicalPosition::new(split, 0.0).into(),
+                    size: LogicalSize::new((size.width - split).max(1.0), size.height).into(),
+                })?;
                 geometry(&win)
             })();
             if let Err(error) = result {
@@ -61,9 +67,8 @@ fn commands(window: Window, site: Webview) {
             let _ = dispatch.run_on_main_thread(move || {
                 let result = match line.as_str() {
                     "geometry" => geometry(&window),
-                    "resize" => window
-                        .set_size(LogicalSize::new(970.0, 590.0))
-                        .and_then(|_| window.center()),
+                    "focus" => window.set_focus(),
+                    "resize" => window.set_size(LogicalSize::new(970.0, 590.0)),
                     "offline" => site.eval("window.__trialOffline?.()"),
                     "quit" => window.close(),
                     _ => return,

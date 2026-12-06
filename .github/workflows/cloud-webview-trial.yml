@@ -32,7 +32,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libxdo-dev xvfb xauth openbox dbus-x11
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libxdo-dev xvfb xauth openbox dbus-x11 python3-tk xdotool
       - name: Prepare trial assets and desktop input driver
         run: |
           mkdir -p .deps icons assets/vendor results
@@ -69,7 +69,7 @@ jobs:
             source .deps/venv/bin/activate
           fi
           if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash -c 'openbox & exec python driver.py'
+            WEBKIT_DISABLE_COMPOSITING_MODE=1 xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash -c 'openbox & exec python driver.py'
           else
             python driver.py
           fi

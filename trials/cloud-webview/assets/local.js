@@ -12,6 +12,8 @@ terminal.write('\x1b[32mTerminal loopback\x1b[0m\r\n> ');
 let selected = 0;
 let terminalInput = '';
 let sequence = 0;
+let pointer;
+let key;
 function report() {
   document.title = `trial:${JSON.stringify({
     sequence: ++sequence,
@@ -23,6 +25,8 @@ function report() {
     selected,
     terminalInput,
     terminalOutput: terminal.buffer.active.getLine(1)?.translateToString(true),
+    pointer,
+    key,
   })}`;
 }
 
@@ -41,6 +45,14 @@ terminal.onData(data => {
   if (!/^[a-z]$/.test(data)) return;
   terminalInput += data;
   terminal.write(data, report);
+});
+window.addEventListener('pointerdown', event => {
+  pointer = { x: event.clientX, y: event.clientY, target: event.target.id, trusted: event.isTrusted };
+  report();
+});
+window.addEventListener('keydown', event => {
+  key = { value: event.key, target: event.target.id, trusted: event.isTrusted };
+  report();
 });
 for (const event of ['resize', 'focus', 'blur', 'focusin', 'input']) {
   window.addEventListener(event, () => setTimeout(report));
