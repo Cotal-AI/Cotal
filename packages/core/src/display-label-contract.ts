@@ -28,7 +28,7 @@ export const displayLabelRows = [...singleRows, {
   name: DISPLAY_LABEL_LIST_MANY, handler: DISPLAY_LABEL_LIST_MANY, capability: TAGS_CAPABILITY, targeted: false,
   input: closed({ channels: { type: "array", items: channel, minItems: 1, maxItems: DISPLAY_LABEL_BATCH_LIMIT, uniqueItems: true } }),
   output: closed({ channels: { type: "array", items: labelList, maxItems: DISPLAY_LABEL_BATCH_LIMIT } }),
-}];
+} as const];
 
 export type DisplayLabelCommand = typeof DISPLAY_LABEL_COMMANDS[keyof typeof DISPLAY_LABEL_COMMANDS] | typeof DISPLAY_LABEL_LIST_MANY;
 
