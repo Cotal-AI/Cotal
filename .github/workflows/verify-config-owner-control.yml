@@ -1,0 +1,20 @@
+name: Verify config folder owner control
+on:
+  push:
+    branches:
+      - 'verify/windows-config-owner-control-*'
+permissions:
+  contents: read
+jobs:
+  control:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Read who owns a first-created config folder
+        shell: pwsh
+        run: ./bin/smoke/windows-config-folder-owner-control.ps1
