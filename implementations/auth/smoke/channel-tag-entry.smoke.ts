@@ -50,9 +50,9 @@ const modules = await Promise.all([import("../src/channel-tag-entry.js"), import
   .catch((error: unknown) => ({ missing: error }));
 let fixtures = 0, invocations = 0;
 
-async function fixture(capacity = 20) {
+async function fixture(capacity = 20, maxValueSize?: number) {
   const bucket = `tag_entry_${++fixtures}`;
-  const rawKv = await new Kvm(writer).create(bucket, { history: 16 });
+  const rawKv = await new Kvm(writer).create(bucket, { history: 16, ...maxValueSize && { maxValueSize } });
   const stream = `KV_${bucket}`;
   const created = (await manager.streams.info(stream)).created;
   const initial: RegistrationHead = {
@@ -64,6 +64,7 @@ async function fixture(capacity = 20) {
   let kv = rawKv;
   const read = async () => {
     const row = await manager.streams.getMessage(stream, { last_by_subj: `$KV.${bucket}.entry.v1` });
+    assert(row, "fixture head must exist in the broker");
     return { revision: row.seq, head: row.json<RegistrationHead>() };
   };
   const edit = async (patch: Partial<RegistrationHead>) => {
@@ -94,7 +95,7 @@ async function fixture(capacity = 20) {
       return visibility.get(`${cut}:${channel}`) ?? "visible";
     },
     relinquish: (attempt) => { abandoned.push(attempt); },
-    atHandoff: async (release) => {
+    atHandoff: async (_requester, release) => {
       const hook = beforeHandoff;
       beforeHandoff = undefined;
       await hook?.();
@@ -123,9 +124,7 @@ async function fixture(capacity = 20) {
       assert.equal(rows.filter((r) => r.attempt === result.attempt).length, 1, "verified coordinate names the durable attempt");
     }
     if (expected !== "registered" && isDeepStrictEqual(before.head, after.head)) assert.equal(after.revision, before.revision, "read-only invocation must not rewrite the same head");
-    const policyRow = await policy.get("state");
-    assert.equal(policyRow?.revision, policyRevision);
-    assert.deepEqual(policyRow?.json(), policyView);
+    await assertPolicy();
     return result;
   };
   return { read, edit, call, authority, entry, store, storage, projections, visibility, abandoned,
@@ -137,8 +136,17 @@ async function fixture(capacity = 20) {
 }
 
 type Fx = Awaited<ReturnType<typeof fixture>>;
-async function cell(name: string, run: (f: Fx) => Promise<void>, capacity?: number) {
-  try { await run(await fixture(capacity)); check(name, true); }
+async function assertPolicy() {
+  const row = await policy.get("state");
+  assert.equal(row?.revision, policyRevision);
+  assert.deepEqual(row?.json(), policyView);
+  const { state } = await manager.streams.info("KV_tag_entry_policy");
+  assert.equal(state.messages, 1, "no new policy records");
+  assert.equal(state.last_seq, policyRevision, "no transient policy writes");
+}
+
+async function cell(name: string, run: (f: Fx) => Promise<void>, capacity?: number, maxValueSize?: number) {
+  try { await run(await fixture(capacity, maxValueSize)); await assertPolicy(); check(name, true); }
   catch (error) { check(name, false, error instanceof Error ? error.stack : String(error)); }
 }
 const observe = (overrides: Record<string, unknown> = {}) => args({ form: "observe", ...overrides });
@@ -270,8 +278,14 @@ async function boundCells() {
     await call(observe(), "U", 1);
     await edit({ registrations: { [coordinate]: { ...reg, input: null } } });
     await call(observe(), "U", 1);
+    await edit({ registrations: { malformed: reg } });
+    await call(observe(), "V", 1);
     assert.deepEqual(projections, []);
   });
+  await cell("BrokerLimit: proved broker rejection leaves no registration or recovery", async ({ call, abandoned }) => {
+    await call(args({ channel: "x".repeat(4096) }), "V", 0);
+    assert.deepEqual(abandoned, []);
+  }, 20, 1024);
 }
 
 async function projectionCells() {
@@ -459,7 +473,7 @@ try {
   await projectionCells();
   await orderingCells();
   await recoveryCells();
-  check("cell count: 30 behavior cells", passed() + failed() === 30, passed() + failed());
+  check("cell count: 31 behavior cells", passed() + failed() === 31, passed() + failed());
 } finally {
   await writer.close();
   await inspector.close();
