@@ -23,6 +23,7 @@ export { hostedManagerRetryAfter } from './candidate-next-evidence.mjs';
 import { matchSource16410Refusal } from './source-16410-refusal.mjs';
 import { matchKnownRefusal } from './upgrade-matrix-refusals.mjs';
 import { prepareProjectTrustMigration } from './project-trust-upgrade.mjs';
+import { makeOwnerCase, observeMachine, readFolderAfter, windowsOwnerRepairResult } from './windows-owner-repair-cell.mjs';
 import { forceUnsafeRetentionFolder, foreignRootApplicability, prefixLeftovers, recoveryRecord, skipReason, startMappingSampler, windowsRollbackResult } from './windows-rollback-cell.mjs';
 
 export function candidateNextOptions(options, disposable = hosted) {
@@ -498,6 +499,9 @@ export async function matrixCell(options) {
   const windowsRollbackAcl = options['windows-rollback'] === 'acl';
   const windowsRollback = options['windows-rollback'] === 'true' || windowsRollbackAcl;
   if (options['windows-rollback'] !== undefined) assert(['true', 'acl'].includes(options['windows-rollback']), 'windows-rollback accepts only true or acl');
+  const windowsOwnerRepair = options['windows-owner-repair'];
+  if (windowsOwnerRepair !== undefined) assert(['repair', 'other-owner', 'write-acl'].includes(windowsOwnerRepair), 'windows-owner-repair accepts only repair, other-owner or write-acl');
+  if (windowsOwnerRepair) assert(hosted && process.platform === 'win32' && layout === 'npm' && state === 'configured' && method === 'self' && options.prepare === undefined && !windowsRollback && !projectTrustMigration && !options.configHome, 'Windows owner repair cell requires hosted Windows configured npm self-update with no composition');
   if (windowsRollback) assert(hosted && process.platform === 'win32' && layout === 'npm' && state === 'configured' && method === 'self' && options.prepare === undefined && !projectTrustMigration && !options.configHome, 'Windows rollback cell requires hosted Windows configured npm self-update with no composition');
   const containerManager = options['container-manager'] === 'true';
   if (containerManager) assert(hosted && process.platform === 'linux' && state === 'configured', 'container Manager cell requires disposable hosted Linux configured state');
@@ -508,7 +512,7 @@ export async function matrixCell(options) {
   if (windowsPolicy) assert(hosted && process.platform === 'win32' && !options.candidate && source === '0.164.6' && layout === 'npm' && state === 'daemon' && method === 'scheduler', 'Windows policy baseline requires hosted published 0.164.6 npm daemon scheduler');
   const output = resolve(options.output ?? join(process.env.RUNNER_TEMP ?? localMatrixRoot(), 'upgrade-evidence'));
   const variant = [options['stale-version'] ? `stale-${options['stale-version']}` : '', options['prior-status'] === 'true' ? 'prior-status' : '', options['desktop-runtime'] ? 'desktop-beside-cli' : '', options['stopped-daemon-before-update'] === 'true' ? 'stopped-daemon' : '', options['disabled-daemon-before-update'] === 'true' ? 'disabled-daemon' : '', options['stop-agents'] === 'true' ? 'stop-agents' : '', daemonHostedManager ? 'daemon-hosted-manager' : '', options['other-home-auth'] === 'true' ? 'other-home-auth' : '', options['first-install'] === 'true' ? 'first-install' : '', options['follow-on-action'] ? `follow-on-${options['follow-on-action']}` : '', launchdProof ?? '', windowsPolicy ? 'windows-policy' : ''].filter(Boolean).join('-');
-  const id = `${nextHopMode ? 'candidate-next-' : options.candidate ? `candidate-${options.direction ?? 'B'}-` : 'published-'}${process.platform}-${source}-${layout}-${state}-${method}${variant ? `-${variant}` : ''}${interruptedSnapshot ? '-interrupted-snapshot-copy' : ''}${projectTrustMigration ? '-project-trust-migration' : ''}${windowsRollback ? `-windows-rollback${windowsRollbackAcl ? '-acl' : ''}` : ''}`;
+  const id = `${nextHopMode ? 'candidate-next-' : options.candidate ? `candidate-${options.direction ?? 'B'}-` : 'published-'}${process.platform}-${source}-${layout}-${state}-${method}${variant ? `-${variant}` : ''}${interruptedSnapshot ? '-interrupted-snapshot-copy' : ''}${projectTrustMigration ? '-project-trust-migration' : ''}${windowsRollback ? `-windows-rollback${windowsRollbackAcl ? '-acl' : ''}` : ''}${windowsOwnerRepair ? `-windows-owner-repair${windowsOwnerRepair === 'repair' ? '' : `-${windowsOwnerRepair}`}` : ''}`;
   const report = { tier: nextHopMode ? 'candidate-next (synthetic registry, real native processes)' : options.candidate ? `candidate-${options.direction ?? 'B'} (synthetic registry, real native processes)` : 'published', id, sourceRequested: source, platform: process.platform, layout, state, method, calls: [], assertions: [], startedAt: new Date().toISOString(), harnessSource: process.env.GITHUB_SHA ?? execFileSync('git', ['rev-parse', 'HEAD'], { cwd: resolve(import.meta.dirname, '..'), encoding: 'utf8' }).trim(), harnessSha256: digest(readFileSync(import.meta.filename)) };
   report.agentHost = state === 'agent' ? daemonHostedManager ? 'daemon' : 'standalone' : undefined;
   const omit = aged ? undefined : exclusion({ layout, method, state });
@@ -1070,9 +1074,16 @@ export async function matrixCell(options) {
     else if (aged) update = await compositionCleanup.automaticUpdate();
     else if (method === 'self') {
       if (windowsRollbackAcl) report.windowsRollback.forced = forceUnsafeRetentionFolder(config);
+      const made = windowsOwnerRepair ? makeOwnerCase(config, windowsOwnerRepair) : undefined;
       if (windowsRollback) rollbackSampler = startMappingSampler(prefix, undefined, () => recoveryRecord(cotalHome)?.phase);
       update = await cotal('upgrade under test', ['update', '--self', ...(options['stop-agents'] === 'true' ? ['--stop-agents'] : [])]);
       if (windowsRollback) report.windowsRollback.mapping = await rollbackSampler.stop();
+      if (windowsOwnerRepair) {
+        const w = report.windowsOwnerRepair = { mode: windowsOwnerRepair, made, update };
+        w.machine = await observeMachine({ cotal, label: 'after the update', pkg, cotalHome });
+        w.folder = readFolderAfter(config);
+        return await windowsOwnerRepairResult({ report, prefix, id, output, check });
+      }
       if (nextHopMode === 'source-0.164.10') {
         const firstCall = report.calls.findLast(row => row.label === 'upgrade under test');
         report.nextHop.firstHop = { update: { ...update, elapsedMs: firstCall.elapsedMs } };
