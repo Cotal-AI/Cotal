@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { keptManagerRuntime } from './other-home-kept-runtime.mjs';
 import { verifyOtherHomeAuthEvidence } from './other-home-auth-evidence.mjs';
 // A connector set links each connector's core to the CLI's copy, outside the set, so a link is recorded as its target.
 function connectorInventory(root) {
@@ -32,7 +33,7 @@ export async function prepareOtherHomeAuth(context) {
   const other = { ...env, HOME: home, USERPROFILE: home, COTAL_HOME: join(home, '.cotal'), XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.data'), XDG_CACHE_HOME: join(home, '.cache'), XDG_STATE_HOME: join(home, '.state'), XDG_RUNTIME_DIR: join(home, 'runtime'), TMPDIR: join(home, 'tmp') };
   delete other.COTAL_SPACE; delete other.COTAL_CREDS; delete other.COTAL_SERVER; delete other.COTAL_SERVERS;
   const scope = { env: other, cwd: project }, updater = { env, cwd: context.project };
-  const e = report.otherHomeAuth = { mode: 'second-private-home-static-auth', home, updaterHome: env.HOME, project, space: 'other-home-proof', sourceVersion: report.source, installedRoot: realpathSync(pkg), nodePath: process.execPath };
+  const e = report.otherHomeAuth = { mode: 'second-private-home-static-auth', home, updaterHome: env.HOME, project, space: 'other-home-proof', sourceVersion: report.source, installedRoot: realpathSync(pkg), nodePath: process.execPath, nodeSha256: createHash('sha256').update(readFileSync(process.execPath)).digest('hex') };
   const run = (label, argv) => call(label, e.nodePath, [cli, ...argv], undefined, scope);
   let started = false, startupAttempted = false;
   const cleanup = async () => {
@@ -46,6 +47,7 @@ export async function prepareOtherHomeAuth(context) {
     context.check('other-home-cleanup', true, e.cleanup);
   };
   const { executionInventory, executionDescriptorPath } = await import(pathToFileURL(join(pkg, 'dist/cotal.js')).href);
+  const { standaloneManagerInstall } = await import(pathToFileURL(join(pkg, 'node_modules/@cotal-ai/cli/dist/lib/update-manager-state-linux.js')).href);
   const graph = root => executionInventory(root).filter(row => row.path !== 'dist/cotal.js');
   const snapshot = async () => {
     const script = `const{localUpdateManagers}=await import(${JSON.stringify(pathToFileURL(join(pkg, 'node_modules/@cotal-ai/cli/dist/commands/update.js')).href)});console.log(JSON.stringify(localUpdateManagers({space:${JSON.stringify(e.space)}},${JSON.stringify(cli)})))`;
@@ -56,13 +58,14 @@ export async function prepareOtherHomeAuth(context) {
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
     assert.notEqual(fields[0], 'Z');
     const argv = readFileSync(`/proc/${m.pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
-    // A daemon runs as `node <node flags> <entry> ...`, so the entry is the first argument that is not a flag.
-    const entry = realpathSync(argv.slice(1).find(arg => !arg.startsWith('-'))), loadedRoot = dirname(dirname(entry));
+    assert.equal(m.retainedRuntime, true, 'the update census does not report the Manager as running its kept runtime');
+    const kept = keptManagerRuntime({ pid: m.pid, argv, installedRoot: e.installedRoot, attribute: standaloneManagerInstall });
+    const { loadedRoot } = kept;
     assert.equal(JSON.parse(readFileSync(join(loadedRoot, 'package.json'))).version, e.sourceVersion);
     const statusScript = `const{control}=await import(${JSON.stringify(pathToFileURL(join(pkg, 'node_modules/@cotal-ai/workspace/dist/control/index.js')).href)});const r=await control({versionSkew:s=>s,roster:async()=>{throw Error('unexpected ambiguous Manager')}},${JSON.stringify({ space: e.space })},'managerStatus');if(!r.ok)throw Error(JSON.stringify(r));console.log(JSON.stringify(r.data));`;
     const status = JSON.parse(ok(await call('other home loaded version', process.execPath, ['--input-type=module', '-e', statusScript], undefined, scope)).stdout);
     assert.equal(status.instanceId, m.instanceId);
-    return { pid: m.pid, birth: fields[19], reportedVersion: status.version, connectorRoot: e.connectorRoot, connectorGraph: connectorInventory(e.connectorRoot), instanceId: m.instanceId, root: m.root, argv, cwd: readlinkSync(`/proc/${m.pid}/cwd`), loadedRoot, loadedVersion: e.sourceVersion, graph: graph(loadedRoot) };
+    return { pid: m.pid, birth: fields[19], reportedVersion: status.version, connectorRoot: e.connectorRoot, connectorGraph: connectorInventory(e.connectorRoot), instanceId: m.instanceId, root: m.root, argv, cwd: readlinkSync(`/proc/${m.pid}/cwd`), launcher: kept.launcher, logicalEntry: kept.logicalEntry, keptNode: kept.node, keptNodeSha256: kept.nodeSha256, loadedRoot, loadedVersion: e.sourceVersion, graph: graph(loadedRoot) };
   };
   return Object.assign(cleanup, {
     async beforeUpdate() {
