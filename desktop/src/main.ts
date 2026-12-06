@@ -1774,6 +1774,8 @@ el("login-form").addEventListener("submit", (event) => {
       if (visit !== homeVisit) return;
       if (computerAccount?.hostSupport === "supported" && computerAccount.mode === "account") {
         editing = false; completedSetup = true; listOpened = true; showStage("finished");
+        const unavailable = unavailableLinkNotice([...accountSpaces.values()], requestedSpace, undefined, false);
+        if (unavailable) notice(unavailable);
       } else nextAfterSignIn();
       const kept = keptCredentialsNotice(result);
       if (kept) notice([el("notice-wrap").classList.contains("expanded") ? el("notice").textContent : "", kept].filter(Boolean).join(" "));
