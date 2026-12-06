@@ -293,7 +293,7 @@ mod configured {
 
     pub async fn download_only(app: &AppHandle, state: &Updates) -> Result<UpdateView, String> {
         let _gate = state.gate.try_lock().map_err(|_| "A desktop update check or download is already running.")?;
-        crate::native_presence::updater_location(app)?;
+        crate::native_presence::updater_location(app, false)?;
         if with_pending(state, |pending| pending.bytes.is_some())? { return publish(app, state); }
         download(app, state).await
     }
@@ -382,7 +382,7 @@ mod configured {
     }
 
     fn unprivileged_replacement(app: &AppHandle) -> Result<bool, String> {
-        let bundle = crate::native_presence::updater_location(app)?;
+        let bundle = crate::native_presence::updater_location(app, false)?;
         #[cfg(unix)]
         let directory = {
             use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -413,7 +413,7 @@ mod configured {
         };
         if !with_pending(state, |pending| pending.update.is_some())? { return with_pending(state, |pending| pending.view.clone()); }
         if !explicit && windows(&app, false).await? { return with_pending(state, |pending| pending.view.clone()); }
-        if let Err(reason) = crate::native_presence::updater_location(&app) { return waiting(&app, state, &reason); }
+        if let Err(reason) = crate::native_presence::updater_location(&app, explicit) { return waiting(&app, state, &reason); }
         if !explicit && !unprivileged_replacement(&app)? {
             return waiting(&app, state, "This app needs administrator permission to update. Update from Settings or use the installer.");
         }
@@ -460,7 +460,7 @@ mod configured {
                     return waiting(&app, state, &reason);
                 }
             }
-            crate::native_presence::updater_location(&app)?;
+            crate::native_presence::updater_location(&app, explicit)?;
             if !explicit && !unprivileged_replacement(&app)? {
                 return waiting(&app, state, "This app needs administrator permission to update. Use Restart to update or the installer.");
             }

@@ -216,6 +216,7 @@ let seatStarted = false;
 let serviceInstalled = false;
 let appInstalled = false;
 let cleanupError;
+let proofError;
 proof: try {
   assert.equal(existsSync(installDir), false, 'Hosted app destination must be absent');
   await run(join(root, 'N-setup.exe'), ['/S']);
@@ -528,6 +529,7 @@ proof: try {
     ],
   }, null, 2));
 } catch (error) {
+  proofError = error;
   const failure = { message: error.message, stack: error.stack, observation: error.observation, setupResult: readSetupResult() };
   try {
     const setupCheck = await run(ps, [
@@ -618,5 +620,5 @@ proof: try {
   await new Promise(resolveClose => server.close(resolveClose));
   writeFileSync(join(out, 'requests.json'), JSON.stringify(requests, null, 2));
   writeFileSync(join(out, 'cleanup.json'), JSON.stringify({ confirmed: !cleanupError, seat: seatCleanup, reason: cleanupError?.message }, null, 2));
-  if (cleanupError) throw cleanupError;
+  if (cleanupError && !proofError) throw cleanupError;
 }
