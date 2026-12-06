@@ -2,12 +2,8 @@ const input = document.querySelector('#local-input');
 const menuButton = document.querySelector('#menu-button');
 const menu = document.querySelector('#menu');
 const menuItem = document.querySelector('#menu-item');
-const terminal = new Terminal({ theme: { background: '#18252e' }, cursorBlink: false });
-const fit = new FitAddon.FitAddon();
-terminal.loadAddon(fit);
-terminal.open(document.querySelector('#terminal'));
-fit.fit();
-terminal.write('\x1b[32mTerminal loopback\x1b[0m\r\n> ');
+const terminalPane = document.querySelector('#terminal');
+let terminal;
 
 let selected = 0;
 let terminalInput = '';
@@ -24,7 +20,7 @@ function report() {
     menu: !menu.hidden,
     selected,
     terminalInput,
-    terminalOutput: terminal.buffer.active.getLine(1)?.translateToString(true),
+    terminalOutput: terminal?.buffer.active.getLine(1)?.translateToString(true),
     pointer,
     key,
   })}`;
@@ -41,11 +37,22 @@ menuItem.onclick = () => {
   menuButton.setAttribute('aria-expanded', 'false');
   report();
 };
-terminal.onData(data => {
-  if (!/^[a-z]$/.test(data)) return;
-  terminalInput += data;
-  terminal.write(data, report);
-});
+terminalPane.onclick = () => {
+  if (!terminal) {
+    terminal = new Terminal({ theme: { background: '#18252e' }, cursorBlink: false });
+    const fit = new FitAddon.FitAddon();
+    terminal.loadAddon(fit);
+    terminal.open(terminalPane);
+    fit.fit();
+    terminal.write('\x1b[32mTerminal loopback\x1b[0m\r\n> ', report);
+    terminal.onData(data => {
+      terminalInput += data;
+      terminal.write(data, report);
+    });
+  }
+  terminal.focus();
+  report();
+};
 window.addEventListener('pointerdown', event => {
   pointer = { x: event.clientX, y: event.clientY, target: event.target.id, trusted: event.isTrusted };
   report();

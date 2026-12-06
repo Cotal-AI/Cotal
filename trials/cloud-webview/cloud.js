@@ -2,11 +2,32 @@
   let sequence = 0;
   let ready = {};
   const workers = navigator.serviceWorker;
+  const observedWorkers = new WeakSet();
+  const observedRegistrations = new WeakSet();
+  const transitions = [];
+  function watchRegistration(registration) {
+    if (!observedRegistrations.has(registration)) {
+      observedRegistrations.add(registration);
+      registration.addEventListener('updatefound', () => {
+        watchRegistration(registration);
+        reportWorker();
+      });
+    }
+    for (const worker of [registration.installing, registration.waiting, registration.active]) {
+      if (!worker || observedWorkers.has(worker)) continue;
+      observedWorkers.add(worker);
+      const record = () => transitions.push({ state: worker.state, ms: Math.round(performance.now()) });
+      record();
+      worker.addEventListener('statechange', () => { record(); reportWorker(); });
+    }
+  }
   const workerState = async () => {
     const state = {
       supported: Boolean(workers),
       secureContext: isSecureContext,
       registration: false,
+      installing: null,
+      waiting: null,
       active: null,
       controller: null,
       cacheCount: null,
@@ -14,9 +35,13 @@
     };
     try {
       const registration = await workers?.getRegistration();
+      if (registration) watchRegistration(registration);
       state.registration = Boolean(registration);
+      state.installing = registration?.installing?.state ?? null;
+      state.waiting = registration?.waiting?.state ?? null;
       state.active = registration?.active?.state ?? null;
       state.controller = workers?.controller?.state ?? null;
+      state.transitions = transitions.slice(-12);
     } catch (error) {
       state.errors.push(`registration: ${error.name}`);
     }
@@ -60,6 +85,7 @@
         return;
       }
       emit('ready', ready);
+      reportWorker();
       setInterval(reportWorker, 1000);
       workers?.addEventListener('controllerchange', reportWorker);
     }));

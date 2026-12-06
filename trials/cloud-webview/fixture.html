@@ -34,11 +34,13 @@
   let drag = false;
   let drop = '';
   let trustedInput = false;
+  let popupClick;
   function report() {
     document.title = `trial:${JSON.stringify({
       sequence: ++sequence, width: innerWidth, height: innerHeight,
+      clientWidth: document.documentElement.clientWidth, clientHeight: document.documentElement.clientHeight,
       active: document.hasFocus() ? document.activeElement.id : '',
-      text: input.value, trustedInput, scroll: scrollY, drag, drop,
+      text: input.value, trustedInput, scroll: scrollY, drag, drop, popupClick,
     })}`;
   }
   document.querySelector('#source').ondragstart = event => {
@@ -54,6 +56,16 @@
     report();
   };
   input.oninput = event => { trustedInput = event.isTrusted; report(); };
+  document.querySelector('#window-open')?.addEventListener('click', event => {
+    popupClick = { trusted: event.isTrusted, userActivation: navigator.userActivation?.isActive ?? null };
+    try {
+      // The native handler denies creation; a null return is therefore expected.
+      popupClick.returnedWindow = Boolean(window.open(event.currentTarget.dataset.url, '_blank'));
+    } catch (error) {
+      popupClick.error = error.name;
+    }
+    report();
+  });
   for (const event of ['resize', 'focus', 'blur', 'focusin', 'scroll']) {
     window.addEventListener(event, () => setTimeout(report));
   }

@@ -56,7 +56,7 @@ def fixture_handler(probe=None):
 def browser_links(probe):
     return (f'<a id="outside" href="{probe}/link">Outside link</a> '
             f'<a id="popup" href="{probe}/new-window" target="_blank" rel="noopener">New window</a> '
-            f'<button id="window-open" onclick="window.open(\'{probe}/new-window\', \'_blank\', \'noopener\')">window.open</button>')
+            f'<button id="window-open" data-url="{probe}/new-window">window.open</button>')
 
 
 class Proxy:

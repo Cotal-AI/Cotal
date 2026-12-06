@@ -107,7 +107,7 @@ fn public_url(url: &tauri::Url) -> serde_json::Value {
     serde_json::json!({"url": sanitized.as_str(), "hadQuery": url.query().is_some(), "hadFragment": url.fragment().is_some()})
 }
 
-fn cloud_builder(url: tauri::Url, proxy: tauri::Url) -> WebviewBuilder<tauri::Wry> {
+fn cloud_builder(url: tauri::Url, proxy: Option<tauri::Url>) -> WebviewBuilder<tauri::Wry> {
     let origin = url.origin();
     let start = Mutex::new(true);
     let public_path = url.path().trim_end_matches('/').to_owned();
@@ -116,8 +116,9 @@ fn cloud_builder(url: tauri::Url, proxy: tauri::Url) -> WebviewBuilder<tauri::Wr
         serde_json::json!(origin.ascii_serialization()),
         include_str!("../cloud.js")
     );
-    WebviewBuilder::new("site", WebviewUrl::External(url))
-        .proxy_url(proxy)
+    let builder = WebviewBuilder::new("site", WebviewUrl::External(url));
+    let builder = if let Some(proxy) = proxy { builder.proxy_url(proxy) } else { builder };
+    builder
         .initialization_script(script)
         .on_navigation(move |target| {
             let allowed = target.origin() == origin && target.path().trim_end_matches('/') == public_path
@@ -169,7 +170,7 @@ fn fixture_builder(url: tauri::Url, probe: Option<tauri::Url>) -> WebviewBuilder
             if Some(target) == popup_policy.as_ref() || target.as_str() == "about:blank" {
                 emit("popup_navigation_policy", public_url(target));
                 // WKWebView can consult navigation policy before calling its UI delegate.
-                return cfg!(target_os = "macos");
+                return true;
             }
             target == &fixture || (target.origin() == fixture.origin() && target.path() == "/worker-probe")
         })
@@ -212,8 +213,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         LogicalSize::new(WIDTH, HEIGHT),
     )?;
     let url = std::env::var("TRIAL_PAGE")?.parse::<tauri::Url>()?;
-    let site = if let Ok(proxy) = std::env::var("TRIAL_PROXY") {
-        cloud_builder(url, proxy.parse()?)
+    let site = if url.scheme() == "https" {
+        let proxy = std::env::var("TRIAL_PROXY").ok().map(|value| value.parse()).transpose()?;
+        cloud_builder(url, proxy)
     } else {
         let probe = std::env::var("TRIAL_BROWSER_PROBE").ok().map(|url| url.parse()).transpose()?;
         fixture_builder(url, probe)

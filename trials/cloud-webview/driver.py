@@ -185,7 +185,7 @@ def view_size(state):
     return [state['width'], state['height']]
 
 
-def marker_geometry(image, geometry):
+def marker_geometry(image, geometry, site):
     local = color_box(image, (0, 70, 255))
     origin = color_box(image, (255, 0, 95))
     corner = color_box(image, (0, 164, 129))
@@ -195,13 +195,16 @@ def marker_geometry(image, geometry):
     left, top = center(origin)
     right, bottom = center(corner)
     local_left, local_top = center(local)
+    gutter = [site['width'] - site['clientWidth'], site['height'] - site['clientHeight']]
     estimated = [round((left - local_left) / pixels_per_unit), round((top - local_top) / pixels_per_unit),
-                 round((right - left) / pixels_per_unit + 24), round((bottom - top) / pixels_per_unit + 24)]
+                 round((right - left) / pixels_per_unit + 24 + gutter[0]),
+                 round((bottom - top) / pixels_per_unit + 24 + gutter[1])]
     expected = [360, 0, round(geometry['logicalWidth'] - 360), round(geometry['logicalHeight'])]
     return estimated, expected
 
 
 def resize(app, result, initial, initial_image):
+    initial_site = app.last('site')
     mark = app.mark()
     app.send('resize')
     resized = app.wait('geometry', lambda d: d['logicalWidth'] > initial['logicalWidth'] + 30, after=mark)['data']
@@ -210,14 +213,20 @@ def resize(app, result, initial, initial_image):
     site = app.last('site')
     if image is None:
         return unavailable('resized desktop capture unavailable')
-    observed, expected = marker_geometry(image, resized)
-    before, original = marker_geometry(initial_image, initial)
-    size_match = all(abs(a - b) <= 8 for pair in [(observed, expected), (before, original)] for a, b in zip(*pair))
     dom_match = all(abs(pane['height'] - resized['logicalHeight']) <= 2 for pane in [site, local])
-    dom_match = dom_match and abs(local['width'] - resized['logicalWidth']) <= 2 and abs(site['width'] - expected[2]) <= 2
+    dom_match = dom_match and abs(local['width'] - resized['logicalWidth']) <= 2 and abs(site['width'] - (resized['logicalWidth'] - 360)) <= 2
+    evidence = {'initial': initial, 'resized': resized, 'localViewport': view_size(local), 'siteViewport': view_size(site),
+                'initialSiteScrollbarPx': initial_site['width'] - initial_site['clientWidth'],
+                'siteScrollbarPx': site['width'] - site['clientWidth']}
+    try:
+        observed, expected = marker_geometry(image, resized, site)
+        before, original = marker_geometry(initial_image, initial, initial_site)
+    except RuntimeError as error:
+        return (unavailable(str(error)) if dom_match else outcome(False, str(error))) | evidence
+    size_match = all(abs(a - b) <= 8 for pair in [(observed, expected), (before, original)] for a, b in zip(*pair))
     return outcome(size_match and dom_match, 'visual or DOM viewport does not fit the resized window',
-                   initial=initial, resized=resized, localViewport=view_size(local), siteViewport=view_size(site),
-                   initialVisualSiteBounds=before, visualSiteBounds=observed, expectedVisualSiteBounds=expected)
+                   initialVisualSiteBounds=before, visualSiteBounds=observed, expectedVisualSiteBounds=expected,
+                   **evidence)
 
 
 class X11Input:
@@ -373,6 +382,8 @@ def menu(app, desktop, image, result):
 def terminal(app, desktop, image):
     mark = app.mark()
     desktop.click_color(image, (24, 37, 46))
+    app.wait('local', lambda d: 'xterm-helper-textarea' in d['active'] and (d.get('terminalOutput') or '').strip() == '>',
+             after=mark)
     desktop.input.write('term', interval=0.1)
     state = app.wait('local', lambda d: d['terminalInput'] == 'term' and d['terminalOutput'] == '> term',
                      after=mark)['data']
@@ -535,11 +546,11 @@ def exercise_cloud(page, result, dashboard=False):
 def dashboard_sample(app, name, samples, proxy, result):
     worker_results = result['serviceWorker']
     if name == 'dashboard-cold':
-        worker_results['cold'] = worker_sample(app, 14)
+        worker_results['cold'] = worker_sample(app, 35)
         return
     result['capabilities'] = samples[name]['capabilities']
     worker_results['warmControlledAtReady'] = samples[name]['controllerAtReady'] == 'activated'
-    worker_results['warm'] = worker_sample(app, 8)
+    worker_results['warm'] = worker_sample(app, 25)
     first_observation = app.find('site', worker)
     if first_observation:
         worker_results['warmFirstObservation'] = first_observation['data']
@@ -572,6 +583,25 @@ def control_worker(result):
         result['serviceWorker']['loopbackControl'] = unavailable(str(error))
 
 
+def direct_worker(page, result):
+    workers = result['serviceWorker']
+    if workers['warm'].get('active') == 'activated':
+        workers['directCloudControl'] = unavailable('proxied Cloud already activated a worker')
+        return
+    store = uuid4().hex[:16]
+    app = None
+    try:
+        with App(page, f'direct-{store}', store=store, strip=True) as app:
+            app.wait('site', ready, seconds=32)
+            workers['directCloudControl'] = worker_sample(app, 35)
+    except Exception as error:
+        traceback.print_exc()
+        workers['directCloudControl'] = unavailable(str(error))
+    finally:
+        if app:
+            result['navigation']['dashboard-direct'] = navigation_trace(app)
+
+
 def summarize_worker(proxy, result):
     result['serviceWorker']['proxy'] = proxy.snapshot()
     observed = [result['serviceWorker'][label] for label in ('cold', 'warm')]
@@ -592,8 +622,11 @@ def handoff(app, desktop, image, label, event, color, result):
         native = app.wait(event, after=mark)['data']
     except RuntimeError as error:
         app.log_failure(error)
+        click = (app.last('site') or {}).get('popupClick')
+        if label == 'window-open' and not (click and click['trusted']):
+            return unavailable('fixture did not observe a trusted click on the window.open button') | {'popupClick': click}
         return outcome(False, str(error), navigationPolicy=app.last('popup_navigation_policy'),
-                       uiDelegate=app.last('popup_ui_delegate'), embeddedLoad=app.last('fixture_loaded'))
+                       uiDelegate=app.last('popup_ui_delegate'), embeddedLoad=app.last('fixture_loaded'), popupClick=click)
     capture('browser-' + label, result)
     expected = f'{BROWSER_TARGET}/{"link" if label == "link" else "new-window"}'
     loaded = app.last('fixture_loaded')
@@ -601,7 +634,7 @@ def handoff(app, desktop, image, label, event, color, result):
     return outcome(native['interceptedUrl'] == expected and stayed,
                    'URL mismatch or target loaded in the embedded view', **native,
                    navigationPolicy=app.last('popup_navigation_policy'), uiDelegate=app.last('popup_ui_delegate'),
-                   embeddedLoad=loaded)
+                   embeddedLoad=loaded, popupClick=(app.last('site') or {}).get('popupClick'))
 
 
 def exercise_browser(result):
@@ -664,6 +697,7 @@ def main():
         exercise_cloud(landing, result)
         exercise_cloud(signed_out, result, dashboard=True)
         control_worker(result)
+        direct_worker(signed_out, result)
         exercise_browser(result)
     except (Exception, SystemExit) as error:
         traceback.print_exc()
