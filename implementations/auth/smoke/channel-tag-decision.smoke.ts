@@ -4,7 +4,7 @@ import { connect } from "@nats-io/transport-node";
 import { DiscardPolicy, RetentionPolicy, StorageType, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import { encodeUser } from "@nats-io/jwt";
-import { fromPublic, fromSeed } from "@nats-io/nkeys";
+import { createAccount, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { credsFromJwt, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -88,15 +88,18 @@ async function fixture(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const kv = await new Kvm(writer.nc).open(bucket);
   const { created } = await seedFixtureHead(manager, kv, account.space, stream, subject, incarnation);
   const ordered = orderedFixtureAuthority();
-  let minimum = 1, history = true, safe: Requester | null = null, releases = 0;
+  const owner = "fixture-owner";
+  let minimum = 1, history = true, safe: Requester | null = null, releases = 0, selectionOwner: string | null = owner;
   const projections: string[] = [], relinquished: string[] = [];
   // STAND-IN: non-rollback witness belongs to this fixture and is shared by separately opened connections.
   const historyProved = ({ revision }: RegistrationSnapshot) => history && revision >= minimum;
-  const openOptions = { account: account.accountPublicKey, space: account.space, created, incarnation, historyProved };
+  const openOptions = { account: account.accountPublicKey, space: account.space, created, incarnation, historyProved,
+    withExclusiveSelection: <T>(run: (owner: string | null) => Promise<T>) => ordered(() => run(selectionOwner)),
+  };
   const pinnedStore = await policyModule?.openChannelTagPolicyStore({ ...openOptions, ...writer });
   const authority: EntryAuthority = {
     store: pinnedStore ?? openChannelTagEntryStore({ manager, kv, bucket, space: account.space, created, historyProved }),
-    owner: "fixture-owner", registrationCeiling: () => "cap-1",
+    owner, registrationCeiling: () => "cap-1",
     project: (channel, ceiling, cut) => { projections.push(`${cut}:${channel}:${ceiling}`); return "visible"; },
     relinquish: ({ attempt }) => { relinquished.push(attempt); },
     atHandoff: async (requester, release) => {
@@ -127,12 +130,12 @@ async function fixture(broker: HostedAuthFixture, account: HostedAuthAccount) {
     return result;
   };
   const close = async () => {
-    await manager.streams.delete(stream);
-    await writer.nc.close();
-    await inspector.nc.close();
+    try { await manager.streams.delete(stream); }
+    finally { await Promise.all([writer.nc.close(), inspector.nc.close()]); }
   };
   return { authority, pinnedStore, openOptions, inspector, manager, stream, subject, read, register, editFixtureHead, call, ordered, close,
     projections, relinquished, releases: () => releases, withholdHistory: () => { history = false; }, routeTo: (requester: Requester | null) => { safe = requester; },
+    loseOwner: () => { selectionOwner = null; },
   };
 }
 
@@ -149,7 +152,7 @@ async function decide(fixture: Fixture, original: Creator, basis: Awaited<Return
     const application = await fixture.ordered(() => continueOriginalChannelTagEntry(fixture.authority, original));
     return { kind: "entry-only", application };
   }
-  return decisionModule.decideChannelTagWrite(original, basis, (run) => fixture.ordered(() => run(fixture.authority.owner)));
+  return decisionModule.decideChannelTagWrite(original, basis);
 }
 
 function assertAfter(before: Awaited<ReturnType<Fixture["read"]>>, after: Awaited<ReturnType<Fixture["read"]>>,
@@ -163,6 +166,7 @@ function assertAfter(before: Awaited<ReturnType<Fixture["read"]>>, after: Awaite
   } } : head.registrations;
   assert.deepEqual(after, { position: position + (control.stop || control.floor !== undefined ? 1 : 0), head: {
     ...head, registrations, fence: head.fence + (control.fenced ? 1 : 0), floor: control.floor ?? head.floor,
+    lastTime: control.stop || control.floor !== undefined ? head.now : head.lastTime,
   } }, "whole head, exact policy bytes, one Reg, terminal count, and no effect records");
 }
 
@@ -182,11 +186,16 @@ async function pinnedStore(broker: HostedAuthFixture, account: HostedAuthAccount
     assert(policyModule && f.pinnedStore);
     const reopened = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
     assert.deepEqual(await policyModule.pinChannelTagSpace(reopened), basis);
+    await assert.rejects(() => policyModule!.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector, account: createAccount().getPublicKey() }), /ChannelTagStoreAccountUnproved/);
     await assert.rejects(() => decide(f, { ...original }, basis), /ChannelTagFirstCreatorUnproved/);
     await assert.rejects(() => decide(f, original, { ...basis }), /ChannelTagBasisUnproved/);
+    const reopenedBasis = await policyModule.pinChannelTagSpace(reopened);
+    await assert.rejects(() => decide(f, original, reopenedBasis), /ChannelTagBasisUnproved/);
     await assert.rejects(() => decide(f, original, basis), /ChannelTagGate1Unavailable/);
     assertAfter(inspected, await f.read(), original, {});
     await pinnedEvidenceGaps(f, original);
+    await f.editFixtureHead((head) => ({ ...head, policyVersion: 0 }));
+    await assert.rejects(() => policyModule!.pinChannelTagSpace(f.pinnedStore!), /ChannelTagStoreUnsupported/);
     await lostOrReplacedStore(f);
   } finally { await f.close(); }
 }
@@ -198,6 +207,12 @@ async function pinnedEvidenceGaps(f: Fixture, original: Creator) {
   assert.deepEqual(rulesUnknown?.policy.assignments, policy.assignments);
   await assert.rejects(() => decide(f, original, rulesUnknown), /ChannelTagGate1Unavailable/);
   assertAfter(before, await f.read(), original, {});
+  await f.editFixtureHead((head) => ({ ...head, policy: { ...policy, revision: "9007199254740994" } }));
+  const moved = await f.read();
+  await assert.rejects(() => decide(f, original, rulesUnknown), /ChannelTagBasisMoved/);
+  assertAfter(moved, await f.read(), original, {});
+  await f.editFixtureHead((head) => ({ ...head, policy: { ...policy, revision: "9007199254740992" } }));
+  await assert.rejects(() => pin(f), /ChannelTagStoreUnavailable.*rolled back/);
   await f.editFixtureHead((head) => ({ ...head, policy: { ...policy, revision: "07" } }));
   const revisionUnknown = await pin(f), second = await f.read();
   assert.equal(revisionUnknown?.revision, null);
@@ -207,6 +222,7 @@ async function pinnedEvidenceGaps(f: Fixture, original: Creator) {
   f.withholdHistory();
   assert.deepEqual(await decide(f, original, revisionUnknown), { kind: "unresolved", application: reply(original.transportId, "U") });
   assert.deepEqual(f.relinquished, [original.attempt]);
+  await assert.rejects(() => decide(f, original, revisionUnknown), /ChannelTagDecisionRelinquished/);
   assertAfter(second, await f.read(), original, {});
 }
 
@@ -223,15 +239,18 @@ async function lostOrReplacedStore(f: Fixture) {
 async function firstCutCase(broker: HostedAuthFixture, account: HostedAuthAccount,
   edit: (head: FixtureHead, position: number, original: Creator) => FixtureHead,
   expected: (original: Creator) => unknown, control: Parameters<typeof assertAfter>[3],
-  options: { requester?: Requester; route?: Requester | null; after?: (f: Fixture, original: Creator) => Promise<void> } = {},
+  options: { requester?: Requester; route?: Requester | null; loseOwner?: true; pinBeforeEdit?: true;
+    after?: (f: Fixture, original: Creator) => Promise<void> } = {},
 ) {
   const f = await fixture(broker, account);
   try {
     const original = await f.register(options.requester);
     if (options.route !== undefined) f.routeTo(options.route);
+    const staged = options.pinBeforeEdit ? await pin(f) : undefined;
     await f.editFixtureHead((head, position) => edit(head, position, original));
+    if (options.loseOwner) f.loseOwner();
     const before = await f.read();
-    assert.deepEqual(await decide(f, original, await pin(f)), expected(original));
+    assert.deepEqual(await decide(f, original, staged ?? await pin(f)), expected(original));
     assertAfter(before, await f.read(), original, control);
     assert.deepEqual(f.projections, [], "the pre-gate cut never projects a target");
     assert.equal(f.releases(), 1, "one controlled handoff");
@@ -262,8 +281,16 @@ async function expiryAndPrior(broker: HostedAuthFixture, account: HostedAuthAcco
   // STAND-IN: ordered synthetic time is a head edit, including when horizon and policy do not move.
   for (const lost of [false, true]) {
     await firstCutCase(broker, account, (head) => ({ ...head, now: 1100, lastTime: 1100, members: lost ? { [memberKey]: null } : head.members }),
-      (original) => ({ kind: "expired", application: lost ? silent : reply(original.transportId, "T") }), { floor: 1001 });
+      (original) => ({ kind: "expired", application: lost ? silent : reply(original.transportId, "T") }), { floor: 1001 }, { pinBeforeEdit: true });
   }
+  await firstCutCase(broker, account, (head) => head,
+    (original) => ({ kind: "unresolved", application: reply(original.transportId, "U") }), {}, {
+      loseOwner: true, after: async (f, original) => {
+        assert.deepEqual(f.relinquished, [original.attempt]);
+        const basis = await pin(f);
+        await assert.rejects(() => decide(f, original, basis), /ChannelTagDecisionRelinquished/);
+      },
+    });
   for (const safe of [true, false]) {
     await firstCutCase(broker, account, (head) => ({ ...head, now: 999 }),
       (original) => ({ kind: "unresolved", application: safe ? reply(original.transportId, "U") : silent }), {}, {

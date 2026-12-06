@@ -137,7 +137,7 @@ function observe(authority: EntryAuthority, snapshot: RegistrationSnapshot, requ
     const projection = projectTargets(authority, current, request, input[1], stored[1], row.ceiling, "handoff");
     if (projection) return projection;
     if (input.some((value, index) => value !== stored[index])) return "C";
-    const refusal = terminalRefusal(outcome, current.revision);
+    const refusal = terminalRefusal(outcome, current);
     return refusal === undefined || refusal === "unknown" ? "U" : refusal;
   });
 }
@@ -168,7 +168,7 @@ async function create(authority: EntryAuthority, request: Scope, writer: Standin
     if (result === "landed") {
       const original: Registered = { kind: "registered", attempt, key: coordinate, writer, requester: request.requester, transportId: request.transportId };
       firstCreators.set(original, { authority, store, row: structuredClone(row), predecessor: snapshot.revision,
-        request: { requester: request.requester, transportId: request.transportId } });
+        request: { requester: structuredClone(request.requester), transportId: request.transportId } });
       return original;
     }
     if (result === "unavailable") return handoff(authority, request, phase, () => "V");
@@ -219,18 +219,24 @@ export async function continueOriginalChannelTagEntry(authority: EntryAuthority,
       && typeof boundInput(row, original.writer, row.operationId) !== "string" ? "F" : "U";
     return handoff(authority, original, phase, () => selected);
   }
+  const creator = cut === "expired" || cut === "prior" ? firstCreatorProof(original) : undefined;
+  const originalInput = creator?.row.input;
+  const originalCeiling = creator?.row.ceiling;
   return handoff(authority, original, phase, (snapshot) => {
     if (!authority.store.historyProved(snapshot)) return "U";
     const row = snapshot.head.registrations[original.key];
     if (!row || row.attempt !== original.attempt) return "U";
     if (!usableStanding(row.writer) || !sameStanding(row.writer, original.writer)) return "U";
-    const refusal = terminalRefusal(row, snapshot.revision);
+    if ((cut === "expired" || cut === "prior") && (!originalInput || !isChannelTagTuple(row.input)
+      || row.ceiling !== originalCeiling || row.input.some((value, index) => value !== originalInput[index]))) return "U";
+    const refusal = terminalRefusal(row, snapshot);
     if (row.decision?.phase === "continuity" && (refusal === "A" || refusal === "K")) return silent;
     if (refusal === "A" || refusal === "P") return refusal;
     if (refusal !== undefined || cut === "prior") return "U";
-    const time = rejectStamp(snapshot.head, operationStamp(row.operationId)!);
+    const stamp = operationStamp(row.operationId)!;
+    const time = rejectStamp(snapshot.head, stamp);
     if (time === "I" || time === "V") return "U";
-    if (time === "T") return "T";
+    if (time === "T") return cut === "expired" && stamp >= snapshot.head.floor ? "U" : "T";
     return cut === "expired" ? "U" : silent;
   });
 }

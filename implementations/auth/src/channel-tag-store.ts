@@ -106,7 +106,7 @@ export function openChannelTagEntryStore(options: {
     unavailable(cause?: unknown): never;
     verifyStream(info: StreamInfo): void;
     verifyHead(raw: unknown): void;
-    verifyPosition(info: StreamInfo, position: number): void;
+    verifyPosition(info: StreamInfo, position: number, head: RegistrationHead): void;
   };
 }): ChannelTagEntryStore {
   const stream = `KV_${options.bucket}`;
@@ -132,7 +132,7 @@ export function openChannelTagEntryStore(options: {
         try { info = await options.manager.streams.info(stream); }
         catch (cause) { return options.pinned.unavailable(cause); }
         options.pinned.verifyStream(info);
-        options.pinned.verifyPosition(info, message.seq);
+        options.pinned.verifyPosition(info, message.seq, head);
       }
       return { head, revision: message.seq, indexProved: provedIndex(head) };
     },
@@ -183,11 +183,12 @@ export async function changeRegistrationHorizon(store: ChannelTagEntryStore, hor
 export type AbandonedAppend = { key: string; attempt: string; basis: number };
 type Recovery = AbandonedAppend | { owner: string };
 
-export function terminalRefusal(row: Registration, position: number): "A" | "F" | "P" | "K" | "unknown" | undefined {
+export function terminalRefusal(row: Registration, snapshot: RegistrationSnapshot): "A" | "F" | "P" | "K" | "unknown" | undefined {
   if (row.decision === undefined && (row.stop === "A" || row.stop === "F" || row.stop === undefined)) return row.stop;
   const proof = row.decision;
-  if (!proof || !integer(proof.at) || proof.at < row.selectedAt || !integer(proof.predecessor)
-    || !proof.predecessor || proof.predecessor >= position) return "unknown";
+  if (!proof || !integer(proof.at) || proof.at < row.selectedAt || !integer(snapshot.head.lastTime)
+    || proof.at > snapshot.head.lastTime || !integer(proof.predecessor)
+    || !proof.predecessor || proof.predecessor >= snapshot.revision) return "unknown";
   if (proof.phase === "continuity" && (row.stop === "A" || row.stop === "K")) return row.stop;
   if (proof.phase === "before-target" && row.stop === "P") return row.stop;
   return "unknown";
@@ -212,7 +213,7 @@ export async function recoverChannelTagEntries(store: ChannelTagEntryStore,
     const fenceAppend = "basis" in abandoned && abandoned.basis === revision;
     const own = recoveryRows(head, abandoned);
     if (!fenceAppend && !own.length) return "reconciled";
-    if (own.some(([, row]) => terminalRefusal(row, revision) === "unknown")) return "owed";
+    if (own.some(([, row]) => terminalRefusal(row, snapshot) === "unknown")) return "owed";
     const stillLive = own.filter(([, row]) => row.stop === undefined && floor !== undefined && operationStamp(row.operationId)! >= floor);
     if (!fenceAppend && floor === undefined) return "owed";
     if (!fenceAppend && !stillLive.length) return "reconciled";

@@ -1,14 +1,14 @@
 import { isDeepStrictEqual } from "node:util";
 import { continueOriginalChannelTagEntry, firstCreatorProof, type EntryResult, type Registered } from "./channel-tag-entry.js";
 import { operationStamp } from "./channel-tag-input.js";
-import { ChannelTagStoreUnavailable, pinnedChannelTagStore, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
-import { isAgentId, isPersonId, liveFloor, nonempty, terminalRefusal,
-  type RegistrationHead, type Standing } from "./channel-tag-store.js";
+import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
+import { isAgentId, isPersonId, liveFloor, nonempty, registrationKey, terminalRefusal,
+  type Registration, type RegistrationHead, type Standing } from "./channel-tag-store.js";
 
 type Cut = { kind: "stopped"; reason: "A" | "K" } | { kind: "prior"; reason: "P" | "A" | "K" }
   | { kind: "expired" } | { kind: "unresolved" };
 
-type ExclusiveDecision = <T>(run: (owner: string | null) => Promise<T>) => Promise<T>;
+type Selection = Exclude<Cut, { kind: "unresolved" }> | { kind: "unresolved"; basis: number };
 
 function continuity(head: RegistrationHead, writer: Standing): "continues" | "lost" | "unknown" {
   const member = writer.kind === "person" ? writer.id : writer.member;
@@ -28,24 +28,23 @@ const relinquished = new WeakSet<Registered>();
 
 /** First decision cut only. The exclusive producer owns all clock/admission writes and the
  * selecting owner through the native CAS. No policy gate can yet authorize a decision. */
-export async function decideChannelTagWrite(original: Registered, pinned: PinnedChannelTagSpace,
-  withExclusiveSelection: ExclusiveDecision,
-): Promise<Cut & { application: EntryResult }> {
+export async function decideChannelTagWrite(original: Registered, pinned: PinnedChannelTagSpace): Promise<Cut & { application: EntryResult }> {
   const proof = firstCreatorProof(original);
-  if (!proof || proof.request.requester !== original.requester || proof.request.transportId !== original.transportId
-    || proof.row.attempt !== original.attempt || !isDeepStrictEqual(proof.row.writer, original.writer)) {
+  if (!proof?.row.writer || !isDeepStrictEqual(proof.request.requester, original.requester) || proof.request.transportId !== original.transportId
+    || proof.row.attempt !== original.attempt || !isDeepStrictEqual(proof.row.writer, original.writer)
+    || original.key !== registrationKey(proof.row.writer, proof.row.operationId)) {
     throw new Error("ChannelTagFirstCreatorUnproved: the coordinate must come from this acknowledged entry");
   }
-  const store = pinnedChannelTagStore(pinned);
-  if (!store || store !== proof.store || store !== proof.authority.store) {
+  const bound = pinnedChannelTagAuthority(pinned);
+  if (!bound || bound.store !== proof.store || bound.store !== proof.authority.store) {
     throw new Error("ChannelTagBasisUnproved: pin and entry must belong to the same broker store binding");
   }
-  return withExclusiveSelection(async (owner) => {
+  return bound.withExclusiveSelection(async (owner) => {
     if (relinquished.has(original)) throw new Error("ChannelTagDecisionRelinquished: recovery owns the original attempt");
     const cut = await selectCut(original, pinned, proof, owner);
     if (cut.kind === "unresolved") {
       relinquished.add(original);
-      proof.authority.relinquish({ key: original.key, attempt: original.attempt, basis: pinned.position });
+      proof.authority.relinquish({ key: original.key, attempt: original.attempt, basis: cut.basis });
     }
     const release = cut.kind === "stopped" || (cut.kind === "prior" && cut.reason === "K") ? "silent" : cut.kind;
     const application = await continueOriginalChannelTagEntry(proof.authority, original, release)
@@ -53,27 +52,27 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
         if (cause instanceof ChannelTagStoreUnavailable) return { kind: "silent" } as const;
         throw cause;
       });
-    return { ...cut, application };
+    return cut.kind === "unresolved" ? { kind: "unresolved", application } : { ...cut, application };
   });
 }
 
 async function selectCut(original: Registered, pinned: PinnedChannelTagSpace,
   proof: NonNullable<ReturnType<typeof firstCreatorProof>>, owner: string | null,
-): Promise<Cut> {
+): Promise<Selection> {
   const { store } = proof;
-  const unresolved = { kind: "unresolved" } as const;
   const snapshot = await store.read().catch((cause: unknown) => {
     if (cause instanceof ChannelTagStoreUnavailable) return undefined;
     throw cause;
   });
   if (!snapshot || !store.historyProved(snapshot) || snapshot.revision < pinned.position
-    || snapshot.revision <= proof.predecessor) return unresolved;
+    || snapshot.revision <= proof.predecessor) return { kind: "unresolved", basis: pinned.position };
   const { head, revision } = snapshot;
+  const unresolved = { kind: "unresolved", basis: revision } as const;
   const row = head.registrations[original.key];
   if (!row) return unresolved;
   const { stop: _stop, decision: _decision, ...registration } = row;
   if (!isDeepStrictEqual(registration, proof.row)) return unresolved;
-  const refusal = terminalRefusal(row, revision);
+  const refusal = terminalRefusal(row, snapshot);
   if (refusal === "A" || refusal === "K" || refusal === "P") return { kind: "prior", reason: refusal };
   if (refusal === "F") throw new Error("ChannelTagFailedProjectionUnavailable: use the E1 failed-projection cut");
   if (refusal === "unknown" || owner !== row.owner) return unresolved;
@@ -81,7 +80,7 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace,
   const floor = liveFloor(head);
   if (floor === undefined || head.now === null || stamp > head.now) return unresolved;
   if (stamp < floor) {
-    if (head.floor !== floor && await store.append(snapshot, { ...head, floor }) !== "landed") return unresolved;
+    if (head.floor !== floor && await store.append(snapshot, { ...head, floor, lastTime: head.now }) !== "landed") return unresolved;
     return { kind: "expired" };
   }
   const admission = continuity(head, original.writer);
@@ -91,7 +90,8 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace,
   }
   if (!Number.isSafeInteger(head.fence + 1)) return unresolved;
   const reason = admission === "lost" ? "A" : "K";
-  const terminal = { ...row, stop: reason, decision: { phase: "continuity" as const, at: head.now, predecessor: revision } };
-  const result = await store.append(snapshot, { ...head, fence: head.fence + 1, registrations: { ...head.registrations, [original.key]: terminal } });
+  const terminal: Registration = { ...row, stop: reason, decision: { phase: "continuity", at: head.now, predecessor: revision } };
+  const result = await store.append(snapshot, { ...head, lastTime: head.now, fence: head.fence + 1,
+    registrations: { ...head.registrations, [original.key]: terminal } });
   return result === "landed" ? { kind: "stopped", reason } : unresolved;
 }

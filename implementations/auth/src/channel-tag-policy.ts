@@ -1,7 +1,7 @@
 import { jetstreamManager, type StreamInfo } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { observeBrokerConnectionIdentity } from "@cotal-ai/core";
+import { isAccountNkey, isUserNkey, observeBrokerConnectionIdentity } from "@cotal-ai/core";
 import { isChannelTagName, isChannelTagValue, isTagPolicyRevision } from "./channel-tag-input.js";
 import { channelTagHeadKey, isAgentId, isPersonId, nonempty, openChannelTagEntryStore,
   type ChannelTagEntryStore, type PersonId, type RegistrationSnapshot } from "./channel-tag-store.js";
@@ -13,10 +13,12 @@ interface SpaceStoreIdentity {
   incarnation: string;
 }
 
+type ExclusiveSelection = <T>(run: (owner: string | null) => Promise<T>) => Promise<T>;
 type PolicyStoreOptions = SpaceStoreIdentity & {
   nc: NatsConnection;
   user: string;
   historyProved(snapshot: RegistrationSnapshot): boolean;
+  withExclusiveSelection: ExclusiveSelection;
 };
 
 export class ChannelTagStoreUnavailable extends Error {
@@ -26,7 +28,7 @@ export class ChannelTagStoreUnavailable extends Error {
   }
 }
 
-const stores = new WeakMap<ChannelTagEntryStore, Readonly<SpaceStoreIdentity>>();
+const stores = new WeakMap<ChannelTagEntryStore, { identity: Readonly<SpaceStoreIdentity>; withExclusiveSelection: ExclusiveSelection }>();
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 
 function verifyStream(info: StreamInfo, identity: SpaceStoreIdentity, stream: string, subject: string) {
@@ -45,22 +47,30 @@ function verifyStream(info: StreamInfo, identity: SpaceStoreIdentity, stream: st
 
 /** Bind on one broker-attributed connection. Provisioning is outside this reader. */
 export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Promise<ChannelTagEntryStore> {
-  const { nc, user, account, space, created, incarnation, historyProved } = options;
+  const { nc, user, account, space, created, incarnation, historyProved, withExclusiveSelection } = options;
   if (!/^[A-Za-z0-9_-]+(?![\s\S])/.test(space) || !nonempty(created) || !nonempty(incarnation)) {
     throw new Error("ChannelTagStoreUnsupported: invalid provisioned identity");
+  }
+  if (!isAccountNkey(account) || !isUserNkey(user) || !nc.info?.server_id) {
+    throw new Error("ChannelTagStoreAccountUnproved: invalid or unavailable broker identity");
   }
   const broker = await observeBrokerConnectionIdentity(nc, { user, account });
   if (broker.state !== "matched") throw new Error("ChannelTagStoreAccountUnproved: cannot bind the broker account");
   const identity = Object.freeze({ account, space, created, incarnation });
+  const server = broker.serverId;
   const bucket = `cotal_tag_operations_${space}`, stream = `KV_${bucket}`;
   const subject = `$KV.${bucket}.${channelTagHeadKey}`;
   const unavailable = (cause?: unknown): never => { throw new ChannelTagStoreUnavailable("cannot read the private head", cause); };
   const manager = await jetstreamManager(nc).catch(unavailable);
   const kv = await new Kvm(nc).open(bucket).catch(unavailable);
   let highest = 0;
+  let latestRevision: string | undefined;
   const store = openChannelTagEntryStore({ manager, kv, bucket, space, created, historyProved, pinned: {
     unavailable,
-    verifyStream: (info) => verifyStream(info, identity, stream, subject),
+    verifyStream(info) {
+      if (nc.info?.server_id !== server || nc.isClosed()) throw new ChannelTagStoreUnavailable("broker connection identity changed");
+      verifyStream(info, identity, stream, subject);
+    },
     verifyHead(raw) {
       if (raw === undefined) unavailable();
       if (!object(raw) || raw.v !== 1 || raw.space !== space || raw.policyVersion !== 1) {
@@ -68,15 +78,21 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
       }
       if (raw.incarnation !== incarnation) throw new Error("ChannelTagStoreReplaced: head incarnation differs");
     },
-    verifyPosition(info, position) {
+    verifyPosition(info, position, head) {
       if (position < highest || position !== info.state.last_seq) {
         throw new ChannelTagStoreUnavailable("leader position does not prove a current, non-rollback head");
       }
+      const current = policyRevision((head as { policy?: unknown }).policy);
+      if (current !== null && latestRevision !== undefined && (current.length < latestRevision.length
+        || (current.length === latestRevision.length && current < latestRevision))) {
+        throw new ChannelTagStoreUnavailable("space revision rolled back within the pinned store");
+      }
+      if (current !== null) latestRevision = current;
       highest = position;
     },
   } });
   await store.read();
-  stores.set(store, identity);
+  stores.set(store, { identity, withExclusiveSelection });
   return store;
 }
 
@@ -121,12 +137,15 @@ function records(raw: unknown): readonly string[] | null {
   return Array.isArray(raw) && raw.every((row: unknown) => rowObject(row)?.v === 1) ? raw : null;
 }
 
+function policyRevision(raw: unknown): string | null {
+  return object(raw) && raw.v === 1 && isTagPolicyRevision(raw.revision) ? raw.revision : null;
+}
+
 function readPolicy(raw: unknown) {
   const policy = object(raw) && raw.v === 1 ? raw : undefined;
-  const revision = policy?.revision;
   return {
     v: 1 as const,
-    revision: isTagPolicyRevision(revision) ? revision : null,
+    revision: policyRevision(raw),
     assignments: section<AssignmentRecord>(policy?.assignments, assignmentKey),
     rules: section<RuleRecord>(policy?.rules, ruleKey),
     directGrants: records(policy?.directGrants), baselineGrants: records(policy?.baselineGrants),
@@ -149,17 +168,18 @@ function freezeJson<T>(value: T): Readonly<T> {
   return Object.freeze(value);
 }
 
-export function pinnedChannelTagStore(pinned: PinnedChannelTagSpace) {
-  return bases.get(pinned);
+export function pinnedChannelTagAuthority(pinned: PinnedChannelTagSpace) {
+  const store = bases.get(pinned);
+  return store && { store, withExclusiveSelection: stores.get(store)!.withExclusiveSelection };
 }
 
 export async function pinChannelTagSpace(store: ChannelTagEntryStore): Promise<PinnedChannelTagSpace> {
-  const identity = stores.get(store);
-  if (!identity) throw new Error("ChannelTagBasisUnproved: store was not opened with its broker pin");
+  const bound = stores.get(store);
+  if (!bound) throw new Error("ChannelTagBasisUnproved: store was not opened with its broker pin");
   const snapshot = await store.read();
   if (!snapshot || !store.historyProved(snapshot)) throw new Error("ChannelTagOrderUnproved: cannot pin the live index and broker history");
   const policy = readPolicy((snapshot.head as { policy?: unknown }).policy);
-  const basis = freezeJson({ ...identity, position: snapshot.revision, revision: policy.revision, policy });
+  const basis = freezeJson({ ...bound.identity, position: snapshot.revision, revision: policy.revision, policy });
   bases.set(basis, store);
   return basis;
 }
