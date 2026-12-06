@@ -107,6 +107,12 @@ async function nativePaths(broker: HostedAuthFixture, account: HostedAuthAccount
   await exercise(broker, account, { ...common, classification, profiles: [profile], profileEffects: [{ ...profile,
     before: [reader], after: [], gained: [], lost: [reader], held: [], affected: true, outsideBefore: [], outsideAfter: [],
     compiledGains: [], compiledLosses: [reader], deferredNative: ["native"] }] });
+  const unknownBlock = { ...profile, acceptedBlock: undefined };
+  await exercise(broker, account, { ...common, classification, profiles: [unknownBlock], guarantee: (cut) => ({
+    position: cut.snapshot.revision, native: [], window: null, service: null,
+  }), assurance: { kind: "assured", native: [], window: null, outsideWindow: null }, profileEffects: [{ ...unknownBlock,
+    before: [reader], after: [], gained: [], lost: [reader], held: [], affected: true, outsideBefore: [], outsideAfter: [],
+    compiledGains: [], compiledLosses: [reader], deferredNative: ["native"] }] });
   await exercise(broker, account, { ...common, profiles: [{ ...profile, paths: [{ ...profile.paths[0], controlled: null }] }], stop: "K" });
   await exercise(broker, account, { ...common, profiles: [{ ...profile, paths: [] }], stop: "K" });
   await exercise(broker, account, { ...common, profiles: [{ ...profile, paths: undefined, acceptedBlock: undefined }], stop: "K" });

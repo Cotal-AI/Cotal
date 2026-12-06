@@ -29,13 +29,15 @@ export function closeTagPaths(profile: TagProfile, classification: TagClassifica
   gained: TagFact[], lost: TagFact[],
 ) {
   const { paths, acceptedBlock } = profile;
-  if (!Array.isArray(paths) || paths.length === 0 || paths.length > 16 || acceptedBlock === undefined) return undefined;
+  if (!Array.isArray(paths) || paths.length === 0 || paths.length > 16) return undefined;
+  const deferredBlock = acceptedBlock === undefined && classification.kind === "withdrawal-only" && lost.length > 0;
+  if (acceptedBlock === undefined && !deferredBlock) return undefined;
   let permissions;
-  if (acceptedBlock !== null) {
+  if (acceptedBlock) {
     if (acceptedBlock.profile !== profile.id || acceptedBlock.lineage !== profile.lineage) return undefined;
     permissions = readConcreteTagPermissions(acceptedBlock.bytes);
     if (!permissions) return undefined;
-  } else if (accepted.size) return undefined;
+  } else if (!deferredBlock && accepted.size) return undefined;
   const placements = new Set<string>(), native = new Set<string>(), deferredNative: string[] = [];
   for (const path of paths) {
     if (!path || !profile.placements.includes(path.placement) || placements.has(path.placement) || !boundedTagReference(path.generation)
@@ -53,11 +55,11 @@ export function closeTagPaths(profile: TagProfile, classification: TagClassifica
         if (permissions && issuedPermitsSubject(permissions.subscribe, row.subject)) coveredAccepted.add(key);
       } else if (accepted.has(key)) coveredAccepted.add(key);
     }
-    if ([...ceiling].some((key) => !covered.has(key)) || coveredAccepted.size !== accepted.size
-      || [...coveredAccepted].some((key) => !accepted.has(key))) return undefined;
+    if ([...ceiling].some((key) => !covered.has(key)) || (!deferredBlock || path.kind !== "native") &&
+      (coveredAccepted.size !== accepted.size || [...coveredAccepted].some((key) => !accepted.has(key)))) return undefined;
     const holdsGain = classification.mixedHold && (gained.length || classification.addedSupport.some((fact) => covered.has(tagFactKey(fact))));
     if ((lost.length || holdsGain) && path.controlled !== true) return undefined;
-    if (path.kind === "native" && (gained.length || lost.length) && path.downstream !== true) {
+    if (path.kind === "native" && (gained.length || lost.length) && (path.downstream !== true || deferredBlock)) {
       if (classification.kind !== "withdrawal-only") return undefined;
       deferredNative.push(path.placement);
     }
