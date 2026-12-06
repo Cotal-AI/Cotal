@@ -57,6 +57,9 @@ export class DirectObjects implements ArtifactStoreSpace {
 
   /** The store's bind proof, run by the stage. */
   prove(guard?: ArtifactStoreGuard): Promise<void> { return this.inner.prove(guard); }
+
+  /** Release what the store's proof opened. */
+  close(): void { this.inner.close?.(); }
 }
 
 /** Whether `objects` is a direct store's adapter. */

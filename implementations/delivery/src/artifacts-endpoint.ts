@@ -155,6 +155,9 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
    *  reuses its live connection. */
   const stage = async (stillOurs: (step: string) => void = () => {}): Promise<StagedStores> => {
     const opened: NatsConnection[] = [];
+    // The candidate's store space: closed with the candidate when it does not install, and with the set
+    // it belongs to when that set is replaced or the endpoint closes.
+    let candidate: ArtifactStoreSpace | undefined;
     const reuseOrOpen = async (slot: "data" | "sweeper", label: "artifact-data" | "artifact-sweeper", kind: string): Promise<StoreConn> => {
       const current = installed?.[slot];
       const stored = await ctx.store.get(daemonEndpointKey(ctx.space, ARTIFACTS_ENDPOINT, kind));
@@ -168,6 +171,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       const sweeper = await reuseOrOpen("sweeper", "artifact-sweeper", ARTIFACT_SWEEPER_CREDS_KIND);
       const { material, bound } = await stageMaterial(store, ctx);
       const objects = openStore(store, ctx.space, data.nc, sweeper.nc, material);
+      candidate = objects;
       await proveStreams(data.nc, artifactIndexStreamNames(ctx.space), "artifact-data");
       const sweepKv = await holderKv(sweeper.nc, ctx.space);
       const change: StoreChangeContext = {
@@ -189,13 +193,21 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
           installed = set;
           directInstalled(set, direct);
           sweepScope = scope;
-          // Retire only connections the new set does not reuse, after the transition.
+          // Retire only connections the new set does not reuse, after the transition, and the replaced
+          // set's store space.
           const retiring = [previous?.data, previous?.sweeper].filter((c): c is StoreConn => c !== undefined && c !== set.data && c !== set.sweeper);
-          return async () => { for (const conn of retiring) await drainAndClose(conn.nc).catch(() => {}); };
+          return async () => {
+            closeObjects(previous?.objects);
+            for (const conn of retiring) await drainAndClose(conn.nc).catch(() => {});
+          };
         },
-        discard: async () => { for (const nc of opened) await drainAndClose(nc).catch(() => {}); },
+        discard: async () => {
+          closeObjects(objects);
+          for (const nc of opened) await drainAndClose(nc).catch(() => {});
+        },
       };
     } catch (e) {
+      closeObjects(candidate);
       for (const nc of opened) await drainAndClose(nc).catch(() => {});
       if (e instanceof StoreChangeRefused) throw new Error(`${ARTIFACTS_ENDPOINT}: ${e.message}`);
       throw new Error(`${ARTIFACTS_ENDPOINT}: the store credentials do not prove: ${(e as Error).message}${store.direct === true ? "; bind the store again if the material is wrong" : ""}`);
@@ -241,6 +253,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       verbs.dropStaged();
       const set = installed;
       installed = undefined;
+      closeObjects(set?.objects);
       if (set) for (const conn of [set.data, set.sweeper]) await drainAndClose(conn.nc).catch(() => {});
     },
   };
@@ -305,6 +318,12 @@ interface StoreSet {
   objects: ArtifactStoreSpace;
   /** Present when the store takes bytes directly: the direct rows on the data connection. */
   directIndex?: import("./artifact-direct-index.js").DirectIndex;
+}
+
+/** Release what a store space opened. A failure to release is not the caller's to handle: nothing is
+ *  served from it any more. */
+function closeObjects(objects: ArtifactStoreSpace | undefined): void {
+  try { objects?.close?.(); } catch { /* already released, or nothing to release */ }
 }
 
 /** Open `store` for `space` over the two store connections, and refuse a space whose block size is

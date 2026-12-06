@@ -168,4 +168,3 @@ export function outsideScope(ix: IndexSnapshot, leaving: { direct: boolean; conf
   if (leaving.direct) return ix.principals.some((p) => !isDirectPrincipal(p));
   return ix.pointers.length + ix.uploads.length + ix.pending.length + ix.principals.filter(isDirectPrincipal).length > 0;
 }
-

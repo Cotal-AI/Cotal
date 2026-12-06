@@ -31,14 +31,14 @@ import {
   artifactStoreMaterialKey, readArtifactStoreResidue, renewDaemonEndpoint, writeArtifactStoreBound, writeArtifactStoreResidue,
 } from "@cotal-ai/workspace";
 import {
-  REFERENCE_DIRECT_STORE, REFERENCE_MATERIAL_KIND, referenceConfigId, referenceDirectStore, referenceServer, stopReferenceServers,
+  REFERENCE_DIRECT_STORE, REFERENCE_MATERIAL_KIND, referenceConfigId, referenceDirectStore, referenceOpenFacets, referenceServer, stopReferenceServers,
 } from "@cotal-ai/reference-direct-store";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { bindReference, referenceBinding } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 23;
+const EXPECTED_CELLS = 24;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -358,6 +358,13 @@ try {
   // ---- no link anywhere ----
   const leaks = (text: string) => /[?&]s=[A-Za-z0-9_-]{20}/.test(text) || text.includes(`127.0.0.1:${A.port}/o/`) || text.includes(`127.0.0.1:${B.port}/o/`);
   const log = daemonLog.join("\n"), entries = snapshot();
+  // Every store space a stage opened is released: a refused or discarded candidate at once, a replaced
+  // set after its successor installs, and the last set when the daemon closes.
+  const whileServing = referenceOpenFacets();
+  await handle?.close().catch(() => {});
+  handle = undefined;
+  check("every direct store space the daemon opened across these stages is closed: one while serving, none once the daemon closes",
+    whileServing === 1 && referenceOpenFacets() === 0, { whileServing, after: referenceOpenFacets() });
   check("no signed link appears in the daemon's log or in any non-credential entry",
     !leaks(log) && !leaks(entries), { inLog: leaks(log), inEntries: leaks(entries), lines: daemonLog.length });
 } catch (e) {

@@ -251,6 +251,11 @@ async function proveReference(d: ReferenceDirect, level: "bind" | "daily", guard
   }
 }
 
+/** How many spaces hold a proven facet that was not closed: a test's check that the daemon releases
+ *  every store space it opened. */
+let openFacets = 0;
+export const referenceOpenFacets = (): number => openFacets;
+
 /** One space on the reference store. Its facet exists once {@link prove} passed. */
 class ReferenceSpace implements ArtifactStoreSpace {
   readonly blockBytes = BLOCK_BYTES;
@@ -270,10 +275,14 @@ class ReferenceSpace implements ArtifactStoreSpace {
     const settings = parseSettings(await this.material(REFERENCE_MATERIAL_KIND));
     const next = new ReferenceDirect(await referenceServer(settings), settings, this.space);
     await next.prove("bind", guard);
+    if (this.facet === undefined) openFacets++;
     this.facet = next;
   }
 
-  close(): void { this.facet = undefined; }
+  close(): void {
+    if (this.facet !== undefined) openFacets--;
+    this.facet = undefined;
+  }
 }
 
 const directOnly = (what: string): never => {
