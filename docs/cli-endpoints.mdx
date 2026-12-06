@@ -5,7 +5,7 @@ kind: Reference
 audience: developers and operators
 ---
 
-Use `cotal service` to run built-in Cotal daemons and your own local programs, and `cotal endpoint` to author contracts and invoke native endpoints.
+Use `cotal service` to run built-in Cotal daemons and your own local programs, `cotal artifacts store` to see where a space's artifacts are stored, and `cotal endpoint` to author contracts and invoke native endpoints.
 
 ## Services
 
@@ -42,6 +42,22 @@ Aliases: `svc`, `services`.
 | `logs <name>` | Read the selected instance's private log file or systemd journal output. |
 | `install <name>` | Install an owned Linux user systemd unit and enable autostart. |
 | `uninstall <name>` | Remove a stopped, unchanged owned Linux user unit and its private store. |
+
+## Artifact store
+
+### `cotal artifacts store`
+
+Show where a space's artifacts are stored: the default `jetstream`, or a direct store that whatever
+provisions the space has bound. Run it from the space's root on the broker host.
+
+```bash
+cotal artifacts store [show] [--json|--plain]
+cotal artifacts store unbind [-y]
+```
+
+`unbind` moves the space back to `jetstream`, and refuses while the store being left still holds live
+artifacts. See the
+[full reference](cli-services.mdx#artifacts-store).
 
 ## Endpoints
 

@@ -160,20 +160,21 @@ const code = (text: string): string => text.replace(/\/\*[\s\S]*?\*\//g, "").rep
 const offenders = sources.map((p) => relative(root, p)).filter((rel) => {
   if (allowed.has(rel)) return false;
   const text = code(readFileSync(join(root, rel), "utf8"));
-  return /`=d\./.test(text) || /"=d\./.test(text) || /'=d\./.test(text);
+  return /[`"']=(?:d|u|p|k|g)\./.test(text);
 });
-check("only artifact-keys.ts spells the attachment digest-index key family in code", offenders.length === 0, offenders);
+check("only artifact-keys.ts spells the index key families in code (=d, and the direct path's =u, =p, =k, =g)", offenders.length === 0, offenders);
 const rawGets = sources.map((p) => relative(root, p)).filter((rel) => {
   if (rel.startsWith("packages/core/src/artifact-")) return false;
   const text = readFileSync(join(root, rel), "utf8");
   return /artifact(Attach|Possess|Reserve)Bucket\(/.test(text) && /\.(get|put|create|update|delete)\(/.test(text) && !allowedReader(rel);
 });
 function allowedReader(rel: string): boolean {
-  // The artifacts endpoint (a filtered scan), the index layer (point reads and writes) and the sweep
-  // (scans, deletes and tombstones) open the index buckets, and each takes every key from
-  // artifact-keys.ts. Any other file that opens an index bucket and reads or writes it by key is a
-  // second key builder.
-  const readers = new Set(["implementations/delivery/src/artifacts-endpoint.ts", "implementations/delivery/src/artifact-index.ts", "implementations/delivery/src/artifact-sweep.ts"]);
+  // The artifacts endpoint (a filtered scan), the index layer (point reads and writes), the sweep
+  // (scans, deletes and tombstones) and the direct path's wiring (it opens the direct rows' handles on
+  // the data connection) open the index buckets, and each takes every key from artifact-keys.ts. Any
+  // other file that opens an index bucket and reads or writes it by key is a second key builder.
+  const readers = new Set(["implementations/delivery/src/artifacts-endpoint.ts", "implementations/delivery/src/artifact-index.ts", "implementations/delivery/src/artifact-sweep.ts",
+    "implementations/delivery/src/artifact-direct-wire.ts"]);
   return readers.has(rel) && readFileSync(join(root, rel), "utf8").includes("./artifact-keys.js");
 }
 check("no source file but the artifacts endpoint and the index layer opens an index bucket and reads or writes it by key", rawGets.length === 0, rawGets);
