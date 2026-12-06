@@ -1,6 +1,7 @@
 /** Settings copy for what the background service is running, and for Restart and Remove.
  *  A failure is one sentence and one button. */
 import { DaemonRefusal, forTerminal, type Request } from "./model";
+import { hasPressedControl, progressCopy, showActionProgress } from "./action-progress";
 
 export interface ServiceLine {
   readonly id: string;
@@ -119,7 +120,7 @@ function shownLines(current: ServicePortrait): ServiceLine[] {
 
 type Deps = {
   request: (body: Request) => Promise<Record<string, unknown>>;
-  action: (fn: () => Promise<void>) => Promise<void>;
+  action: (message: string, fn: () => Promise<void>) => Promise<void>;
   busy: () => boolean;
   start: () => Promise<void>;
   setup: () => Promise<void>;
@@ -239,7 +240,7 @@ async function perform(fix: ServiceFix): Promise<void> {
 async function submit(op: "restart" | "remove-service", lines?: readonly ServiceLine[]): Promise<void> {
   if (!deps) return;
   deps.clearStop();
-  await deps.action(async () => {
+  await deps.action(op === "restart" ? progressCopy.restartService : progressCopy.removeService, async () => {
     const body: Request = lines ? { op, confirm: true, agents: lines.map((line) => line.id) } : { op };
     let result: Record<string, unknown>;
     try { result = await deps!.request(body); }
@@ -279,7 +280,7 @@ export function renderServiceManagement(settingsOpen: boolean): void {
   if (!document.getElementById("service-portrait")) return;
   if (!settingsOpen) { shown = false; review = undefined; return; }
   paint();
-  if (!shown && !loading) void load();
+  if (!shown && !loading) void (hasPressedControl() ? showActionProgress(progressCopy.readService, load) : load());
 }
 
 /** A space row has no agent census of its own. Ask the service to name the current agents. */
@@ -307,10 +308,10 @@ export function bindServiceManagement(next: Deps): void {
   node("service-manage-cancel").addEventListener("click", () => { review = undefined; paint(); node("restart-service").focus(); });
   node("service-manage-action").addEventListener("click", () => {
     const fix = offeredFix();
-    if (fix) void next.action(() => perform(fix));
+    if (fix) void next.action(fix === "check" ? progressCopy.readService : fix === "start" ? progressCopy.startService : fix === "setup" ? progressCopy.installService : progressCopy.planRepair, () => perform(fix));
   });
   document.getElementById("start-service")?.addEventListener("click", () => {
     if (next.busy()) return;
-    void next.action(() => perform("start"));
+    void next.action(progressCopy.startService, () => perform("start"));
   });
 }

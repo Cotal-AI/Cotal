@@ -552,7 +552,7 @@ const appsScenarios = [
           button.click();
           return { before, disabled: button.disabled, text: button.textContent, update: document.querySelector('[data-app="codex"] button')?.textContent };
         });
-        assert.deepEqual(check, { before: check.before, disabled: true, text: "Checking…", update: "Install" });
+        assert.deepEqual(check, { before: check.before, disabled: true, text: "Check again", update: "Install" });
         await page.evaluate(() => window.__finishApps());
         await page.waitForFunction(n => window.__renderState.appsRequests.length > n && !document.querySelector("#apps-refresh").disabled, check.before);
         assert.deepEqual(await page.evaluate(n => window.__renderState.appsRequests.slice(n), check.before), [true]);
@@ -1972,7 +1972,7 @@ export const scenarios = [
     },
     expect: async page => {
       assert.deepEqual(await page.evaluate(() => window.__terminalRequest), { op: 'agent-terminal', space: 'acme-team', lifecycleUid: 'test-0' });
-      assert.equal(await page.getByRole('button', { name: 'Opening terminal… writer-1' }).isDisabled(), true);
+      assert.equal(await page.getByRole('button', { name: 'Open in Terminal writer-1', exact: true }).isDisabled(), true);
       const chip = page.locator('.agent-row .application-chip').first();
       assert.equal(await chip.getAttribute('title'), await chip.textContent(), 'pending terminal chip exposes its full text');
       assert.equal(await page.getByRole('button', { name: 'Open in Terminal writer-2' }).isEnabled(), true);
@@ -2007,7 +2007,7 @@ export const scenarios = [
     expect: async page => {
       assert.equal(await page.evaluate(() => window.__selectedAgent), 'test-0');
       assert.equal(await page.getByRole('button', { name: /Open in Terminal/ }).count(), 0);
-      assert.equal(await page.getByRole('button', { name: 'Stopping… writer-1' }).isDisabled(), true);
+      assert.equal(await page.getByRole('button', { name: 'Stop writer-1', exact: true }).isDisabled(), true);
       assert.equal(await page.getByRole('button', { name: 'Stop writer-2' }).isEnabled(), true);
       assert.equal(await page.locator('#view-settings').isEnabled(), true);
       if (outcome === 'exited') {
@@ -2018,7 +2018,7 @@ export const scenarios = [
           window.__pushStatus();
         });
         await page.getByText('Codex · updated-model').waitFor();
-        assert.equal(await page.getByRole('button', { name: 'Stopping… writer-1' }).isDisabled(), true);
+        assert.equal(await page.getByRole('button', { name: 'Stop writer-1', exact: true }).isDisabled(), true);
       }
       await page.evaluate(() => window.__finishStop());
       if (outcome !== 'success') {

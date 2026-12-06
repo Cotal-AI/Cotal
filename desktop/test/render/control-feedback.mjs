@@ -46,8 +46,9 @@ function observePress(control) {
   const snapshot = () => JSON.stringify([
     activePane()?.id, document.body.innerText.replace(/Waiting for \d+ (?:min \d+ )?s/g, "Waiting"),
     [...document.querySelectorAll('details[open], form:not([hidden]), [aria-selected="true"]')].filter(visible).map(element => element.id),
-    control instanceof HTMLInputElement && control.checked,
   ]);
+  const before = snapshot();
+  const checked = control instanceof HTMLInputElement && control.checked;
   const native = window.__TAURI_INTERNALS__;
   const invoke = native.invoke;
   const hold = name => { calls.push(name); return new Promise(() => {}); };
@@ -61,17 +62,19 @@ function observePress(control) {
   const writeText = navigator.clipboard.writeText;
   navigator.clipboard.writeText = value => pressed ? hold("clipboard") : writeText.call(navigator.clipboard, value);
 
-  let before, label, firstFrame;
+  let firstFrame;
   const capture = () => {
     if (pressed) return;
-    before = snapshot(); label = control.textContent.trim();
+    const label = control.textContent.trim();
     pressed = true;
     firstFrame = new Promise(resolve => requestAnimationFrame(() => {
       const pane = activePane();
-      const status = [...pane?.querySelectorAll('[role="status"][data-action-progress]') ?? []].filter(element => visible(element) && element.textContent.trim());
-      const indicator = visible(control) ? control : status[0];
-      const spinner = indicator && (getComputedStyle(indicator, "::after").animationName === "spin" || [...indicator.querySelectorAll(".icon-spinner")].some(visible));
-      resolve({ changed: before !== snapshot(), pane: pane?.id, label, currentLabel: control.textContent.trim(), busy: control.getAttribute("aria-busy") === "true", controlVisible: visible(control), status: status.length, spinner });
+      const status = Array.from(pane?.querySelectorAll('[role="status"][data-action-progress]') ?? []).filter(element => visible(element) && element.textContent.trim());
+      const current = visible(control) ? control : [...document.querySelectorAll("[data-progress-control]")].find(element => visible(element) && element.getAttribute("aria-label") === control.getAttribute("aria-label") && element.textContent.trim() === label);
+      const indicator = current?.matches("select") ? status[0] : current ?? status[0];
+      const switchMark = indicator?.matches('.switch input') ? indicator.nextElementSibling : null;
+      const spinner = indicator && (getComputedStyle(indicator, "::after").animationName === "spin" || (switchMark && getComputedStyle(switchMark, "::before").animationName === "spin") || [...indicator.querySelectorAll(".icon-spinner")].some(visible));
+      resolve({ changed: before !== snapshot() || control instanceof HTMLInputElement && control.checked !== checked, pane: pane?.id, label, currentLabel: (current ?? control).textContent.trim(), busy: current?.getAttribute("aria-busy") === "true", controlVisible: !!current, status: status.length, spinner });
     }));
   };
   for (const event of ["click", "change"]) control.addEventListener(event, capture, { capture: true, once: true });
