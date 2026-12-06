@@ -51,6 +51,15 @@ const run = async (args, cwd = scratch) => {
   try { return { code: 0, ...await exec(node, [cli, ...args], { ...options, cwd }) }; }
   catch (error) { return { code: error.code ?? null, stdout: error.stdout, stderr: error.stderr }; }
 };
+// A new process reads the installed package, which the running service does not: it shows what a person's next command runs.
+const installedVersion = async () => {
+  const result = await run(['--version']);
+  assert.equal(result.code, 0, `--version: ${result.stdout}\n${result.stderr}`);
+  const first = result.stdout.trim().split(/\r?\n/, 1)[0];
+  const found = /^cotal-ai (\d+\.\d+\.\d+\S*)$/.exec(first);
+  assert.ok(found, `--version printed an unexpected first line: ${first}`);
+  return found[1];
+};
 const daemon = async (verb, ...args) => {
   const result = await run(['daemon', verb, '--json', ...args]);
   assert.equal(result.code, 0, `${verb}: ${result.stdout}\n${result.stderr}`);
@@ -359,11 +368,13 @@ try {
     assert.match(`${update.stdout}\n${update.stderr}`, /cannot preserve running agents|waiting for agents to stop|legacy manager custody/i);
     assert.deepEqual(after.service, before.service);
     assert.equal(JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version, sourceVersion);
+    assert.equal(await installedVersion(), sourceVersion, 'A deferred update must leave the version a new process reports unchanged');
     note('result', 'custody deferral; original service, Manager, agent and lease verified live');
     try { note('automaticDeferral', await waitForAutomaticDeferral(registry.after)); }
     finally { writeSecretFileAtomic(join(machineHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: false })); }
     const afterAutomatic = await observe();
     assert.deepEqual(afterAutomatic, before);
+    assert.equal(await installedVersion(), sourceVersion, 'A deferred automatic update must leave the version a new process reports unchanged');
     note('afterAutomatic', afterAutomatic);
     if (published) {
       // This fixture process completes its own work after the occupied case has been established.
@@ -383,11 +394,13 @@ try {
       const current = await daemon('status');
       assert.equal(current.version, registry.after);
       assert.notEqual(current.pid, before.service.pid);
+      assert.equal(await installedVersion(), registry.after, 'The idle update must move the version a new process reports');
       note('idleActivation', { version: current.version, pid: current.pid, birth: birth(current.pid) });
     }
   } else {
     assert.equal(update.code, 0);
     assert.equal(after.service.version, registry.after);
+    assert.equal(await installedVersion(), registry.after, 'A live update must move the version a new process reports');
     assert.notEqual(after.service.pid, before.service.pid);
     assert.notEqual(after.service.birth, before.service.birth);
     const afterJob = await observeManagerJob(after);
