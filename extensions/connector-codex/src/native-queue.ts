@@ -68,7 +68,7 @@ export function codexParentBinary(ppid: number = process.ppid): string {
   const codex = process.platform === "win32" ? name.toLowerCase() === "codex.exe" : /^codex/.test(name);
   if (!isAbsolute(bin) || !codex) throw new Error("this Cotal server was not started by Codex");
   if (linuxExe && bin.endsWith(" (deleted)") && !namesLinuxImage(bin, linuxExe))
-    throw new Error("the running Codex executable was replaced or removed; restart Codex and reopen this conversation");
+    throw new Error("Codex was updated or moved while this conversation was open. Restart Codex and reopen this conversation.");
   return bin;
 }
 

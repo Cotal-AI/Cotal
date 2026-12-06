@@ -138,7 +138,7 @@ try {
 
   if (process.platform === "linux") {
     assert.deepEqual(ask(codex, true), {
-      error: "the running Codex executable was replaced or removed; restart Codex and reopen this conversation",
+      error: "Codex was updated or moved while this conversation was open. Restart Codex and reopen this conversation.",
     });
     checks++;
     const literal = impostor("codex (deleted)");
