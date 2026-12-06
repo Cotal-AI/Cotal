@@ -174,6 +174,11 @@ export function boundedCells(plan) {
   add("win32", "npm", "windows-rollback-acl-0.182.1", null, {
     sourceVersion: "0.182.1", sourceKind: "npm-exact-source", windowsRollback: true, windowsRollbackAcl: true, requiredAssertions: ["windows-rollback"],
   });
+  // A connector storage folder an elevated shell left with another owner. Repair: the owner is Administrators, so the update
+  // makes it the account's and completes. The other two must refuse as before and change nothing: another account owns it,
+  // or Administrators own it and another account may write to it.
+  for (const [mode, scenario] of [["repair", "windows-owner-repair-0.183.0"], ["other-owner", "windows-owner-repair-other-owner-0.183.0"], ["write-acl", "windows-owner-repair-write-acl-0.183.0"]])
+    add("win32", "npm", scenario, null, { sourceVersion: "0.183.0", sourceKind: "npm-exact-source", windowsOwnerRepair: true, windowsOwnerRepairMode: mode, requiredAssertions: ["windows-owner-repair"] });
   for (const platform of platforms) add(platform, "npm", "daemon-self");
   for (const platform of ["linux", "darwin"]) add(platform, "installer", "daemon-self");
   {
