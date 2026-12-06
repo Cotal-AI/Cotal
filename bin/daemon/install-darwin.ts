@@ -20,12 +20,10 @@ import { lstatSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ensureDirNoSymlink, realDirNoSymlink, writeSecretFileAtomic } from "@cotal-ai/core";
+import { ensureDirNoSymlink, realDirNoSymlink } from "@cotal-ai/core";
 import { darwinLaunchdJob, type DarwinLaunchdLookup } from "@cotal-ai/seat";
 import { CommandFailure, logicalExecutionEntry } from "@cotal-ai/workspace";
 import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli";
-import type { DaemonPaths } from "./endpoint.js";
-import { writeReceipt } from "./install-receipt.js";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
 
 const LAUNCHCTL = "/bin/launchctl";
@@ -45,15 +43,6 @@ export function isDarwinNativeDaemon(daemonHome: string | undefined): boolean {
   const label = launchAgentLabel(daemonHome);
   const result = darwinLaunchdJob(label);
   return result.state === "loaded" && result.job.label === label && result.job.pid === process.pid;
-}
-
-/** Restore the previous plist if committing its matching receipt fails. The caller holds the service repair lock. */
-export function publishLaunchAgentPath(paths: DaemonPaths, receipt: UnitReceipt, previous: string, next: string): void {
-  const unitSha256 = createHash("sha256").update(next).digest("hex");
-  writeSecretFileAtomic(receipt.unitPath, next);
-  try { writeReceipt(paths, { ...receipt, unitSha256 }); }
-  catch (error) { writeSecretFileAtomic(receipt.unitPath, previous); throw error; }
-  assertSystemdSource(receipt.unitPath, unitSha256);
 }
 
 /** Read only an installer-verified plist. An unreadable program is never a missing program. */
@@ -147,6 +136,30 @@ function libraryOf(id: number): string {
   return library;
 }
 
+function readLaunchAgentEnabled(run: NativeRun, id: number, unit: string): boolean {
+  const read = run(LAUNCHCTL, ["print-disabled", `gui/${id}`]);
+  if (read.status !== 0) {
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `launchd's GUI domain gui/${id} did not confirm disabled services for ${unit} (${read.detail}); nothing was started`);
+  }
+  const match = /^\s*disabled services = \{([\s\S]*)\}\s*$/.exec(read.stdout);
+  if (!match) {
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `launchd's GUI domain gui/${id} returned an unparsed print-disabled block for ${unit}; nothing was started`);
+  }
+  const matches: string[] = [];
+  for (const rawLine of match[1]!.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const entry = /^"([^"\r\n]+)" => (true|false|disabled|enabled)$/.exec(line);
+    if (!entry) {
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `launchd's GUI domain gui/${id} returned an unparsed disabled entry (${line}) while checking ${unit}; nothing was started`);
+    }
+    if (entry[1] === unit) matches.push(entry[2]!);
+  }
+  if (matches.length > 1) throw new CommandFailure("refused", "CONFLICT", `launchd returned duplicate disabled entries for ${unit}; nothing was started`);
+  const token = matches[0] ?? "false";
+  return token === "false" || token === "enabled";
+}
+
 export function launchAgentService(run: NativeRun, lookup: (label: string) => DarwinLaunchdLookup = darwinLaunchdJob): NativeService {
   const loaded = (id: number, label: string): boolean => {
     const read = run(LAUNCHCTL, ["print", `gui/${id}/${label}`]);
@@ -224,6 +237,9 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
       step(["enable", `gui/${id}/${plan.unit}`]);
       step(["bootstrap", `gui/${id}`, plan.unitPath]);
     },
+    finishInstall(receipt) {
+      if (!owned(receipt)) this.register(receipt);
+    },
     check(receipt: UnitReceipt) {
       owned(receipt);
     },
@@ -231,27 +247,7 @@ export function launchAgentService(run: NativeRun, lookup: (label: string) => Da
     isEnabled(receipt: UnitReceipt): boolean {
       const id = uid();
       owned(receipt);
-      const read = run(LAUNCHCTL, ["print-disabled", `gui/${id}`]);
-      if (read.status !== 0) {
-        throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `launchd's GUI domain gui/${id} did not confirm disabled services for ${receipt.unit} (${read.detail}); nothing was started`);
-      }
-      const match = /^\s*disabled services = \{([\s\S]*)\}\s*$/.exec(read.stdout);
-      if (!match) {
-        throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `launchd's GUI domain gui/${id} returned an unparsed print-disabled block for ${receipt.unit}; nothing was started`);
-      }
-      const matches: string[] = [];
-      for (const rawLine of match[1]!.split("\n")) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        const entry = /^"([^"\r\n]+)" => (true|false|disabled|enabled)$/.exec(line);
-        if (!entry) {
-          throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `launchd's GUI domain gui/${id} returned an unparsed disabled entry (${line}) while checking ${receipt.unit}; nothing was started`);
-        }
-        if (entry[1] === receipt.unit) matches.push(entry[2]!);
-      }
-      if (matches.length > 1) throw new CommandFailure("refused", "CONFLICT", `launchd returned duplicate disabled entries for ${receipt.unit}; nothing was started`);
-      const token = matches[0] ?? "false";
-      return token === "false" || token === "enabled";
+      return readLaunchAgentEnabled(run, id, receipt.unit);
     },
     start(receipt: UnitReceipt, resume = false) {
       const id = uid();
