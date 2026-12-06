@@ -28,6 +28,11 @@ on:
         type: choice
         options: [manual, automatic, renewal-control]
         default: manual
+      settings_owner:
+        description: Settings owner run. account makes the Cotal settings folders the account's own first, administrators leaves them as the elevated fixture made them. Either one stops before the update.
+        type: choice
+        options: [none, account, administrators]
+        default: none
 
 permissions:
   contents: read
@@ -40,6 +45,7 @@ jobs:
       VERDICT: ${{ inputs.verdict || 'live' }}
       SOURCE: ${{ inputs.source || 'fixture' }}
       METHOD: ${{ inputs.method || 'manual' }}
+      PROOF_SETTINGS_OWNER: ${{ inputs.settings_owner || 'none' }}
       DO_NOT_TRACK: '1'
       COTAL_TELEMETRY: 'off'
     steps:
