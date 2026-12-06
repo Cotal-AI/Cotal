@@ -42,7 +42,6 @@ function reservation(profile: ClosedTagProfile, path: TagPath, proof: NativeProo
     return path.rows.filter(({ fact }) => keys.has(tagFactKey(fact))).map(({ subject }) => subject);
   };
   const required = subjects([...profile.held, ...profile.gained]);
-  const allowed = subjects(profile.after);
   if (profile.acceptedBlock) {
     const accepted = readConcreteTagPermissions(profile.acceptedBlock.bytes);
     if (!accepted || accepted.publish.allow.mode !== "patterns" || !proof.reserve?.fixedSubjects
@@ -57,7 +56,7 @@ function reservation(profile: ClosedTagProfile, path: TagPath, proof: NativeProo
   if (typeof proof.replacement !== "object" || proof.replacement !== null && (!compiledChange || !profile.lineage)
     || proof.replacement === null && compiledChange && profile.state !== "obtainable") return undefined;
   const outsideEligible = subjects(profile.after.filter((fact) => !ownerAfter.has(tagFactKey(fact))));
-  return { profile, path, proof, bound, required, allowed, outsideEligible,
+  return { profile, path, proof, bound, required, outsideEligible,
     priorShare: outsideBytes(subjects(profile.outsideBefore)), heldShare: outsideBytes(subjects(profile.outsideAfter)), compiledChange };
 }
 
@@ -111,8 +110,8 @@ export function checkTagGuarantees(analysis: TagEffectAnalysis, schedules: Chann
   const outsideWindow = memberCheck && outsideBindings.size ? readTagWindow(schedules, cut, input.outsideWindow ?? null, "outside") : null;
   if (window === undefined || outsideWindow === undefined) return stop("K");
 
-  const measured = reserved.map(({ proof, required, allowed, outsideEligible, heldShare, priorShare }) => {
-    const fit = proof.replacement && measureTagCandidate(proof.replacement.candidate, proof.reserve, required, allowed);
+  const measured = reserved.map(({ proof, required, outsideEligible, heldShare, priorShare }) => {
+    const fit = proof.replacement && measureTagCandidate(proof.replacement.candidate, proof.reserve, required);
     if (fit === undefined) return undefined;
     return { profile: proof.profile, placement: proof.placement, fit,
       outside: fit ? outsideBytes(fit.rows.filter((row) => outsideEligible.includes(row))) : heldShare, priorShare };

@@ -326,6 +326,28 @@ async function outsideRate(broker: HostedAuthFixture, account: HostedAuthAccount
   }
 }
 
+async function unprovedOptionalCoverage(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const other = fact(worker, "read", "other");
+  const optionalSubject = "fixture.read.other";
+  const base = native("worker", worker);
+  const profile = { ...base, ceiling: [workerRead, other],
+    paths: [{ ...base.paths![0]!, rows: [...base.paths![0]!.rows, { fact: other, subject: optionalSubject }] }] };
+  const outsideSchedule = JSON.stringify({ v: 1, kind: "outside", revision: "1", anchor: 0, duration: 2, limit: 1 });
+  const exact = await nativeProof(base), optional = await nativeProof(profile);
+  const exactAssurance = nativeAssurance(exact, subject);
+  const cap = exactAssurance.native[0]!.bound.outside;
+  const seed = { ...common, profiles: [profile], workerOwner: bob.id, rules: [rule("01", { author: bob })],
+    grants: [...common.grants, grant("outside-owner", bobRead), grant("optional-read", other)],
+    sourceOwners: { "optional-read": bob.id }, nowBefore: [ownerRead, bobRead, other], nowAfter: [ownerRead, bobRead, workerRead, other],
+    schedules: [memberSchedule(), outsideSchedule], profileEffects: [{ ...gainProfileEffect(profile), before: [other], after: [workerRead, other] }] };
+  for (const [proof, stop] of [[exact, undefined], [optional, "K"]] as const) {
+    await exercise(broker, account, { ...seed, stop, guarantee: (cut) => ({ position: cut.snapshot.revision,
+      native: [{ ...proof, limits: { ...proof.limits, outside: cap } }], window, outsideWindow: window, service: service(2),
+    }), assurance: { ...exactAssurance, native: exactAssurance.native.map((row) => ({ ...row, outside: cap })), outsideUnits: 1,
+      outsideWindow: { ...exactAssurance.window, limit: 1 } } });
+  }
+}
+
 async function heldOnlyBytes(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const profile = { ...native("held", worker), accepted: [workerRead], acceptedBlock: { profile: "held", lineage: "held-lineage", bytes: block(subject) } };
   const grants = [grant("owner", ownerRead), grant("outside-owner", bobRead), grant("retained", workerRead)];
@@ -343,6 +365,7 @@ export const guaranteeCells = [
   ["25 DecisionWindow: fresh revision sees ordered limit edit", limitOnlyRevision],
   ["25 DecisionWindow: preserve active spend once (OWNER CHOICE 3)", durationEditLedger],
   ["25 DecisionWindow: outside rate is separate and carries nothing (OWNER CHOICE 3)", outsideRate],
+  ["R13 share: no unproved optional outside rows in the actual candidate", unprovedOptionalCoverage],
   ["22 FutureGuarantee: deadline prefix, full batch and offline proof", futureGuaranteeVariants],
   ["22 FutureGuarantee: service evidence before known transport excess", serviceBeforeFit],
   ["22 FutureGuarantee: prospective protected bytes before acceptance", prospectiveBound],

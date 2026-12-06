@@ -50,7 +50,7 @@ function transportSizes(candidate: TagCandidate): number[] | undefined {
   return sizes;
 }
 
-export function measureTagCandidate(candidate: TagCandidate, envelope: ReplacementEnvelope, requiredRows: readonly string[], allowedRows: readonly string[]) {
+export function measureTagCandidate(candidate: TagCandidate, envelope: ReplacementEnvelope, requiredRows: readonly string[]) {
   if (!candidate || typeof candidate.signed !== "string" || !byteLimit(candidate.signed.length)
     || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(candidate.signed) || !/^A[A-Z2-7]{55}$/.test(candidate.issuer)
     || !/^U[A-Z2-7]{55}$/.test(candidate.holder) || !requiredRows.length) return undefined;
@@ -64,12 +64,13 @@ export function measureTagCandidate(candidate: TagCandidate, envelope: Replaceme
     const permissions = readConcreteTagPermissions(JSON.stringify({ pub, sub }));
     if (!permissions || permissions.publish.allow.mode !== "patterns" || permissions.subscribe.allow.mode !== "patterns") return undefined;
     const { fixedSubjects } = envelope;
+    // The finite proof has no §15.11 classification for optional rows outside the protected floor.
+    const actualRows = new Set(permissions.subscribe.allow.patterns);
     if (!isDeepStrictEqual(permissions.publish.allow.patterns, fixedSubjects.pub)
       || !isDeepStrictEqual(permissions.publish.deny, fixedSubjects.denyPub)
       || !isDeepStrictEqual(permissions.subscribe.deny, fixedSubjects.denySub)
-      || new Set(permissions.subscribe.allow.patterns).size !== permissions.subscribe.allow.patterns.length
-      || !requiredRows.every((row) => permissions.subscribe.allow.mode === "patterns" && permissions.subscribe.allow.patterns.includes(row))
-      || !permissions.subscribe.allow.patterns.every((row) => allowedRows.includes(row))
+      || actualRows.size !== permissions.subscribe.allow.patterns.length
+      || actualRows.size !== requiredRows.length || !requiredRows.every((row) => actualRows.has(row))
       || permissions.subscribe.deny.some((row) => requiredRows.includes(row))) return undefined;
     const transports = transportSizes(candidate);
     return transports && { signed: Buffer.byteLength(candidate.signed), transports, rows: permissions.subscribe.allow.patterns };
