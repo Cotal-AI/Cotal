@@ -75,7 +75,7 @@ export async function resolveRemoteSpawner(args: {
    *  never observed. */
   takeObserved: (subject: string, enrollment: { actor: string; tokenHash: string }) => Promise<boolean>;
   readAdmission: (runId: string) => Promise<RunAdmission | undefined>;
-}): Promise<{ parent: string; proof?: ParentAdmission; run?: { runId: string; starter: { owner: string; actor: string }; delegation: RunDelegation; ceiling: RunAdmission["ceiling"] } }> {
+}): Promise<{ parent: string; proof?: ParentAdmission; run?: { runId: string; starter: { owner: string; actor: string }; delegation: RunDelegation } }> {
   const r = args.request;
   if (r.spawn === undefined) return { parent: principalKey(args.owner, r.actor).key };
   const parsed = parseEpSubject(r.spawn.served);
@@ -107,7 +107,7 @@ export async function resolveRemoteSpawner(args: {
     parent: principalKey(starter.owner, starter.actor).key,
     ...(proof ? { proof } : {}),
     // An admission written before the snapshot existed hands on nothing.
-    run: { runId, starter, ceiling: admission.ceiling, delegation: admission.delegation ?? { scope: [], allowSubscribe: [], allowPublish: [] } },
+    run: { runId, starter, delegation: admission.delegation ?? { scope: [], allowSubscribe: [], allowPublish: [] } },
   };
 }
 

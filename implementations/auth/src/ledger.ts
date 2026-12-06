@@ -306,16 +306,18 @@ export function findActorUnified(dir: string, owner: string, actor: string): (Ac
   return undefined;
 }
 
-function writeRow(dir: string, kind: ActorKind, row: ActorRow): void {
+function writeRow(dir: string, kind: ActorKind, row: ActorRow, authorityNeutral = false): void {
   const path = rowPath(dir, kind, row.owner, row.actor);
+  const previous = authorityNeutral && row.lifecycleUid ? captureGrantOccurrence(dir, { owner: row.owner, actor: row.actor, uid: row.lifecycleUid }) : undefined;
   mkSecretDir(dir);
   mkSecretDir(spaceDir(dir, kind));
   const tmp = `${path}.${process.pid}.tmp`;
   writeSecretFile(tmp, JSON.stringify({ ...row, ver: LEDGER_VER } satisfies RowFile, null, 2));
-  clearGrantOccurrence(dir, row.owner, row.actor);
+  if (!authorityNeutral) clearGrantOccurrence(dir, row.owner, row.actor);
   renameSync(tmp, path);
-  if (row.lifecycleUid) recordGrantOccurrence(dir, { owner: row.owner, actor: row.actor, lifecycleUid: row.lifecycleUid,
-    grantOccurrence: row.originalDelegation?.grantOccurrence ?? randomBytes(16).toString("hex") });
+  if (previous) recordGrantOccurrence(dir, previous, path);
+  else if (!authorityNeutral && row.lifecycleUid) recordGrantOccurrence(dir, { owner: row.owner, actor: row.actor, lifecycleUid: row.lifecycleUid,
+    grantOccurrence: row.originalDelegation?.grantOccurrence ?? randomBytes(16).toString("hex") }, path);
 }
 
 /** An alias present in the chat-session row space is never written as an interactive or managed
@@ -708,7 +710,7 @@ export function withManagedGrantTransaction<T>(dir: string, body: (tx: ManagedGr
       const row = findIn(dir, "interactive", owner, actor);
       if (!row) return undefined;
       const relabeled: ActorRow = { ...row, label };
-      writeRow(dir, "interactive", relabeled);
+      writeRow(dir, "interactive", relabeled, true);
       return relabeled;
     }),
     revokeInteractive: live((owner: string, actor: string) => revokeIn(dir, "interactive", owner, actor)),

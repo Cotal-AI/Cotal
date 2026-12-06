@@ -1,4 +1,4 @@
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { contractDigest, isLinkOperationId, mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly,
   type EpCaller, type IssuedCaller } from "@cotal-ai/core";
@@ -24,16 +24,29 @@ export function clearGrantOccurrence(dir: string, owner: string, actor: string):
   rmSync(path(dir, "grant", [owner, actor]), { force: true });
 }
 
-export function recordGrantOccurrence(dir: string, row: GrantOccurrence): void {
+function fileIdentity(file: string): string {
+  const stat = statSync(file, { bigint: true });
+  return `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
+}
+
+export function recordGrantOccurrence(dir: string, row: GrantOccurrence, file: string): void {
   try {
     mkSecretDir(join(dir, "parent-evidence"));
-    writeSecretFileAtomic(path(dir, "grant", [row.owner, row.actor]), JSON.stringify(row));
+    writeSecretFileAtomic(path(dir, "grant", [row.owner, row.actor]), JSON.stringify({ ...row, file, fileIdentity: fileIdentity(file) }));
   } catch { /* The grant is already written; without its occurrence it cannot attest an edge. */ }
 }
 
 export function captureGrantOccurrence(dir: string, caller: EpCaller): GrantOccurrence | undefined {
-  const row = readOccurrence(path(dir, "grant", [caller.owner, caller.actor]));
-  return row?.owner === caller.owner && row.actor === caller.actor && row.lifecycleUid === caller.uid ? row : undefined;
+  const row = readOccurrence(path(dir, "grant", [caller.owner, caller.actor])) as
+    (GrantOccurrence & { file?: string; fileIdentity?: string }) | undefined;
+  try {
+    if (row?.owner === caller.owner && row.actor === caller.actor && row.lifecycleUid === caller.uid &&
+        row.file && row.fileIdentity === fileIdentity(row.file)) {
+      const { owner, actor, lifecycleUid, grantOccurrence } = row;
+      return { owner, actor, lifecycleUid, grantOccurrence };
+    }
+  } catch { /* An older writer or restored row cannot inherit the original occurrence. */ }
+  return undefined;
 }
 
 export function generationKey(caller: IssuedCaller): string {

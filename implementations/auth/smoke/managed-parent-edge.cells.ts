@@ -54,7 +54,7 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
       ...(proven ? { spawn: { served: subject } } : { actor: parent.actor }) } as RemoteManagedAgentEnrollmentRequest;
     const spawner = await resolveRemoteSpawner({ request, owner, takeObserved: async key => observed.delete(key), readAdmission: async () => undefined });
     const verified = spawner.proof && await verifyIssuedSpawnDelegation(issued, async source => ledgerActorSourceIsLive(dir)(source),
-      space, spawner.proof.caller, subject, child, false);
+      space, spawner.proof.caller, subject);
     const admission = readParentAdmission(dir, space, "spawn", subject);
     beforeCommit?.();
     return withManagedGrantTransaction(dir, tx => tx.grantManaged(child, false,
@@ -72,7 +72,7 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
   check("alias-only grant carries no new edge", findManagedActor(dir, owner, legacy.actor)?.originalDelegation === undefined);
   const crash = await delegate(root, "crash");
   check("an observed start without a durable association keeps its legacy grant", crash.originalDelegation === undefined);
-  await rejects("an alias-only managed ancestor is not a proved root", () => delegate(legacy, "unproved"));
+  check("an alias-only managed ancestor cannot attest an edge", (await delegate(legacy, "unproved")).originalDelegation === undefined);
   grantActor(dir, { ...root, scope: [] });
   await rejects("a narrowed intermediate ancestor cannot delegate its old ceiling", () => delegate(middle, "narrowed"));
   await rejects("a retained child cannot use a narrowed ancestor's old ceiling", retained);

@@ -1,6 +1,6 @@
 import {
   EpEnvelopeError, assertDerivedOwnerToken, assertGeneration, assertLifecycleToken, assertValidOwnerToken,
-  canonicalJson, grantOverreach, isContractDigest, issuedPermitsSubject, parseActorLedgerSource, principalKey,
+  canonicalJson, isContractDigest, issuedPermitsSubject, parseActorLedgerSource, principalKey,
   type IssuedCaller, type IssuedSourceRef, type IssuedStore,
 } from "@cotal-ai/core";
 import type { ActorRow, assertWithinRunDelegation } from "./ledger.js";
@@ -33,28 +33,20 @@ function ceilingOf(row: Ceiling): Ceiling {
     ...(row.role !== undefined ? { role: row.role } : {}) };
 }
 
-export function assertIssuedDelegation(space: string, caller: IssuedCaller,
-  permissions: Parameters<typeof grantOverreach>[2], child: ChildGrant, enabled: boolean): void {
-  if (grantOverreach(space, caller, permissions, {
-    capabilities: child.scope, allowSubscribe: child.allowSubscribe, allowPublish: child.allowPublish, role: child.role,
-  }, enabled).length) deny("exceeds the initiating credential's ceiling");
-}
-
 export async function verifyIssuedSpawnDelegation(issued: IssuedStore, live: (source: IssuedSourceRef) => Promise<boolean>,
-  space: string, caller: IssuedCaller, subject: string, child: ChildGrant, enabled: boolean): Promise<ParentAdmission> {
+  space: string, caller: IssuedCaller, subject: string): Promise<ParentAdmission> {
   const { evidence } = await issued.resolve({ space, ...caller }, live);
   if (!evidence.sources.some(source => {
     const ref = parseActorLedgerSource(source);
     return source.space === space && ref?.owner === caller.owner && ref.actor === caller.actor && ref.lifecycleUid === caller.uid;
   })) deny("has no issued source for the initiating parent grant");
   if (!issuedPermitsSubject(evidence.permissions.publish, subject)) deny("was not permitted to publish the observed spawn");
-  assertIssuedDelegation(space, caller, evidence.permissions, child, enabled);
   return { caller, occurrence: { kind: "issued-spawn", subject } };
 }
 
 /** Use the existing transaction's read: no alias-only edge, and no new proof from an old row. */
 export function assertManagedParentContinuity(read: Reader, space: string, edge: ManagedParentEdge, enabled: boolean,
-  assertBound: typeof assertWithinRunDelegation, dir: string): void {
+  assertBound: typeof assertWithinRunDelegation, dir: string, allowUnattested = false): boolean {
   const seen = new Set([edge.child.lifecycleUid]);
   let link = edge;
   for (;;) {
@@ -67,22 +59,24 @@ export function assertManagedParentContinuity(read: Reader, space: string, edge:
       return deny("no longer names the original parent grant");
     assertBound(link.grantOccurrence, parent, row, { ...link.child, ...link.ceiling }, enabled);
     // Interactive grants are operator-authored. A parentless managed grant without proof is not a root.
-    if (row.kind === "interactive" && row.parent === undefined) return;
-    if (!row.originalDelegation) return deny("has an unattested ancestor");
+    if (row.kind === "interactive" && row.parent === undefined) return true;
+    if (!row.originalDelegation) {
+      if (allowUnattested) return false;
+      return deny("has an unattested ancestor");
+    }
     link = row.originalDelegation;
   }
 }
 
 export function captureManagedParent(read: Reader, space: string, child: ChildGrant,
   admission: ParentAdmission & { grantOccurrence: string }, enabled: boolean, assertBound: typeof assertWithinRunDelegation,
-  dir: string): ManagedParentEdge {
+  dir: string): ManagedParentEdge | undefined {
   const { caller, occurrence, grantOccurrence } = admission;
   if (!child.lifecycleUid || child.parent !== principalKey(caller.owner, caller.actor).key) return deny("does not match the child grant");
   const edge: ManagedParentEdge = { v: 1, space, child: { owner: child.owner, actor: child.actor, lifecycleUid: child.lifecycleUid },
     grantOccurrence: randomBytes(16).toString("hex"), parent: { owner: caller.owner, actor: caller.actor, lifecycleUid: caller.uid, generation: caller.generation, grantOccurrence },
     occurrence, ceiling: ceilingOf(child) };
-  assertManagedParentContinuity(read, space, edge, enabled, assertBound, dir);
-  return edge;
+  return assertManagedParentContinuity(read, space, edge, enabled, assertBound, dir, true) ? edge : undefined;
 }
 
 export function assertManagedParentEdge(value: unknown, child: ChildGrant): asserts value is ManagedParentEdge {
