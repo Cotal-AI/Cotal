@@ -3,7 +3,7 @@ import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixtur
 import type { DecisionCut } from "../src/channel-tag-gates.js";
 import type { TagProfile } from "../src/channel-tag-profiles.js";
 import { agent, decide, decisionModule, memberKey, operationId, pin, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
-import { alice, child, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
+import { alice, bob, child, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
 import { gainProfileEffect, memberSchedule, native, nativeAssurance, nativeProof } from "./channel-tag-decision-guarantee.js";
 
 const emptyGuarantee = (cut: DecisionCut) => ({ position: cut.snapshot.revision, native: [], service: null, window: null });
@@ -61,7 +61,7 @@ type Trace = readonly [string, Control?, Operation?];
 
 // STAND-IN: the fixture models intent, ownership, application, and retirement, with foreign or
 // unexplained closures distinct from this operation's. It exposes no decision outcome.
-function pathAuthority(trace: Trace[], options: { fail?: string; hidden?: string; changed?: string;
+function pathAuthority(trace: Trace[], options: { fail?: string; hidden?: string; changed?: string; profiles?: readonly TagProfile[];
   beforeRetire?: (fence: number) => Promise<void> } = {}) {
   const installed = new Map<string, Operation>();
   let recorded: { operation: Operation; intents: readonly Control[] } | undefined;
@@ -77,6 +77,10 @@ function pathAuthority(trace: Trace[], options: { fail?: string; hidden?: string
       if (options.fail === intent.placement) return false;
       installed.set(JSON.stringify(intent), operation);
       return true;
+    },
+    pathGeneration: (_cut: DecisionCut, path: { profile: string | null; placement: string }) => {
+      const profile = options.profiles?.find((profile) => profile.id === path.profile);
+      return { generation: profile?.paths?.find(({ placement }) => placement === path.placement)?.generation ?? null, lineage: profile?.lineage };
     },
     inspect: (cut: DecisionCut, intent: Control) => {
       assert.equal(cut.snapshot.head.space.length > 0, true);
@@ -174,6 +178,7 @@ export const stagingCells = [
   ["G6 deciding-slot ledger and fresh ID after W", decidingLedger],
   ["G6 expiry and continuity outrank staged effects", expiryAndContinuity],
   ["G6 relinquishment and recovery keep ownership evidence", recovery],
+  ["G6 held-only support revalidates without dispatch", heldOnly],
 ] as const;
 
 function mixedInventory() {
@@ -197,7 +202,7 @@ async function mixed(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const { owner, reader, gain, retained, profile, rules, grants, controls: mixedControls } = mixedInventory();
   for (const redundancyOnly of [false, true]) {
     const trace: Trace[] = [];
-    const gate6 = pathAuthority(trace);
+    const gate6 = pathAuthority(trace, { profiles: [profile] });
     const { f, withVisibility } = await effectFixture(broker, account, {
       rules, grants: redundancyOnly ? [...grants, grant("backup", reader)] : grants, removable: redundancyOnly ? ["backup"] : [],
       profiles: [profile], childOwner: alice.id, guarantee: emptyGuarantee, extraEvidence: { gate6 },
@@ -265,7 +270,7 @@ async function firstUse(broker: HostedAuthFixture, account: HostedAuthAccount) {
     const trace: Trace[] = [];
     const intents = variant === "form" ? controls.slice(0, 1) : controls;
     let staging = false;
-    const paths = pathAuthority(trace, { changed: variant === "path" ? "mediated" : undefined,
+    const paths = pathAuthority(trace, { profiles: [profile], changed: variant === "path" ? "mediated" : undefined,
       hidden: variant === "path" ? "policy-reader" : undefined });
     const gate6 = { ...paths, register: async (...args: Parameters<typeof paths.register>) => {
       staging = true;
@@ -302,7 +307,7 @@ async function revisionMovement(broker: HostedAuthFixture, account: HostedAuthAc
     const trace: Trace[] = [];
     let active = false;
     let moved: Awaited<ReturnType<Fixture["read"]>> | undefined;
-    const paths = pathAuthority(trace);
+    const paths = pathAuthority(trace, { profiles: [profile] });
     const intents = variant === "form" ? controls.slice(0, 1) : controls;
     const gate6 = { ...paths, acquire: async (...args: Parameters<typeof paths.acquire>) => {
       const installed = await paths.acquire(...args);
@@ -350,7 +355,7 @@ async function decidingLedger(broker: HostedAuthFixture, account: HostedAuthAcco
   const service = { outstanding: [], windows: [{ at: 9, units: 1, spent: 0, reserved: 0 }], offline: [] };
   for (const variant of ["spent", "unknown", "open"] as const) {
     const trace: Trace[] = [];
-    const paths = pathAuthority(trace);
+    const paths = pathAuthority(trace, { profiles: [profile] });
     let ticked = false;
     const gate6 = { ...paths, beforeRevalidate: async () => {
       if (ticked) return;
@@ -496,6 +501,69 @@ async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
       assert.deepEqual(trace, [...selected, ["intents"], ...controls.map((intent) => ["inspect", intent]),
         ...(variant === "ack" ? controls.slice(0, 2) : controls).map((intent) => ["retire", intent, operation])]);
       await assertNoEdit(f, before, 1);
+    } finally { await f.close(); }
+  }
+}
+
+async function heldOnly(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const owner = fact(alice), reader = fact(worker), other = fact(bob);
+  for (const variant of ["exact", "too-large", "service-unknown", "lineage-changed"] as const) {
+    const trace: Trace[] = [];
+    let staging = false;
+    const path = `fixture.${"a".repeat(65)}${variant === "too-large" ? "a" : ""}`;
+    const profile: TagProfile = { ...native("held", worker, "held", path), accepted: [reader],
+      acceptedBlock: { profile: "held", lineage: "held-lineage", bytes: JSON.stringify({ pub: { allow: ["fixture.fixed"] }, sub: { allow: [path] } }) } };
+    const draft = await nativeProof(profile);
+    const proof = { ...draft, replacement: null, limits: { ...draft.limits, outside: 100 } };
+    const paths = pathAuthority(trace);
+    const gate6 = { ...paths, beforeRevalidate: async () => { staging = true; },
+      pathGeneration: (_cut: DecisionCut, placement: { profile: string | null; placement: string }) => {
+        assert(staging);
+        assert.equal(placement.profile, "held");
+        assert.equal(placement.placement, "held");
+        trace.push(["path-generation"]);
+        return { generation: "g1", lineage: variant === "lineage-changed" ? "new-lineage" : profile.lineage };
+      } };
+    const extraEvidence = { gate6 };
+    const { f, withVisibility } = await effectFixture(broker, account, {
+      rules: [rule("01", { author: bob })], workerOwner: bob.id, profiles: [profile], removable: ["retained"],
+      grants: [grant("owner", owner), grant("outside-owner", other), grant("retained", reader)],
+      sourceOwners: { retained: bob.id }, schedules: [memberSchedule(0)], extraEvidence, guarantee: (cut) => ({
+        position: cut.snapshot.revision, native: [proof], window: null,
+        service: staging && variant === "service-unknown" ? null : { outstanding: [], windows: [], offline: [] },
+      }),
+    });
+    try {
+      const original = await f.register(alice, "7");
+      const basis = await pin(f), before = await f.read();
+      const seen = await decide(f, original, basis).catch((error: unknown) => error);
+      const expectedTrace = variant === "too-large" ? [["generations"]] : [["generations"], ["path-generation"], ["generations"]];
+      if (variant !== "exact") {
+        const reason = variant === "lineage-changed" ? "A" : "K";
+        const terminal = { kind: "stop", reason, phase: "projected", ceiling: "cap-2", revision: "7",
+          at: before.head.now, predecessor: before.position };
+        assert.deepEqual(seen, { kind: "stopped", reason, terminal, application: reply(original.transportId, reason) });
+        assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + Number(reason === "A"),
+          registrations: { [original.key]: { ...before.head.registrations[original.key], terminal } },
+        } });
+      } else {
+        assert(seen instanceof Error, JSON.stringify(seen));
+        assert.equal(seen.message, "ChannelTagSaveUnavailable: installed and revalidated registration requires Save");
+        const signed = Math.ceil(4 * (350 + 76 + 16) / 3) + 90;
+        assert.deepEqual(seen.cause, { kind: "may-save", key: original.key, attempt: original.attempt, fence: before.head.fence,
+          at: before.head.now, predecessor: before.position, revision: "7", ceiling: "cap-2", controls: [], application: silent,
+          analysis: { overlay: { before: null, after: { v: 1, object: { kind: "channel", id: "build" }, tag: "team:eng",
+            writerOwner: alice.id, addedBy: alice, addedAt: null } }, before: withVisibility([owner, reader, other]), after: withVisibility([owner, reader, other]),
+            profiles: [{ ...profile, before: [reader], after: [reader], gained: [], lost: [], held: [reader], affected: true,
+              outsideBefore: [reader], outsideAfter: [reader], compiledGains: [], compiledLosses: [], deferredNative: [] }],
+            classification: { kind: "support-addition", gains: [], losses: [], addedSupport: [reader], lostSupport: [], mixedHold: false } },
+          assurance: { kind: "assured", native: [{ profile: "held", placement: "held", fit: null, outside: 100, priorShare: 100,
+            bound: { signed, transport: signed + 128, outside: 100 } }], window: null, outsideWindow: null, principalUnits: 0, outsideUnits: 0 } });
+        assert.deepEqual(await f.read(), before);
+        assert.equal(f.releases(), 0);
+      }
+      assert.deepEqual(trace, expectedTrace);
+      await assertNoEdit(f, before, Number(variant !== "exact"));
     } finally { await f.close(); }
   }
 }

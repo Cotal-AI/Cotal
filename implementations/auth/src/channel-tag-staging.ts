@@ -8,6 +8,7 @@ export type TagPrerequisiteGenerations = { authority: string | null; sources: st
 export type TagControl = { kind: "close" | "hold"; profile: string | null; lineage: string | null;
   placement: string; generation: string; rights: readonly TagFact[] };
 export type TagControlOwner = { space: string; key: string; attempt: string; owner: string; fence: number };
+type TagPathCoordinate = Pick<TagControl, "profile" | "placement">;
 
 /** STAND-IN: attest non-repeating generations and operate only on the exact registered controls. */
 export interface TagGate6Authority {
@@ -16,6 +17,7 @@ export interface TagGate6Authority {
   register(operation: TagControlOwner, intents: readonly TagControl[]): Promise<boolean>;
   acquire(operation: TagControlOwner, intent: TagControl): Promise<boolean>;
   beforeRevalidate?(cut: DecisionCut): Promise<void>;
+  pathGeneration(cut: DecisionCut, path: TagPathCoordinate): { generation: string | null; lineage: string | null | undefined };
   inspect(cut: DecisionCut, intent: TagControl): { generation: string | null; owner: TagControlOwner | "absent" | null };
   intents(space: string, key: string, attempt: string): Promise<{ operation: TagControlOwner; intents: readonly TagControl[] } | "absent" | null>;
   // Retire only this owner; reopen only where current policy and all other controls permit it.
@@ -67,4 +69,24 @@ export function inspectTagControls(authority: TagGate6Authority, operation: TagC
     if (!matchingOwner || !boundedTagReference(generation)) missing = true;
   }
   return { changed, missing, unexplained, owned };
+}
+
+export function revalidateTagPaths(authority: TagGate6Authority, cut: DecisionCut, analysis: TagEffectAnalysis, controls: readonly TagControl[]) {
+  let changed = false, missing = false;
+  const controlled = new Set(controls.map(({ profile, placement }) => JSON.stringify([profile, placement])));
+  // Loss-only closes already prove their controlling generations; native successor evidence is downstream.
+  if (analysis.classification.kind === "withdrawal-only") return { changed, missing };
+  for (const profile of analysis.profiles) {
+    if (!profile.affected) continue;
+    for (const path of profile.paths!) {
+      const { placement } = path;
+      if (controlled.has(JSON.stringify([profile.id, placement]))) continue;
+      const observed = authority.pathGeneration(cut, { profile: profile.id, placement });
+      const generationProved = boundedTagReference(observed.generation);
+      const lineageProved = observed.lineage === null || boundedTagReference(observed.lineage);
+      if (generationProved && observed.generation !== path.generation || lineageProved && observed.lineage !== profile.lineage) changed = true;
+      if (!generationProved || !lineageProved) missing = true;
+    }
+  }
+  return { changed, missing };
 }

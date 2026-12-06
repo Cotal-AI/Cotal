@@ -4,7 +4,7 @@ import { selectTagGates, type ChannelTagDecisionEvidence } from "./channel-tag-g
 import { checkTagGuarantees } from "./channel-tag-guarantee.js";
 import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
 import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, readChannelTagPolicy, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
-import { acquireTagControls, inspectTagControls, tagControls } from "./channel-tag-staging.js";
+import { acquireTagControls, inspectTagControls, revalidateTagPaths, tagControls } from "./channel-tag-staging.js";
 import { isAgentId, isPersonId, liveFloor, nonempty, recoverChannelTagEntries, registrationKey, terminalRefusal,
   type AbandonedAppend, type ChannelTagEntryStore, type RegistrationHead, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
 import { boundedTagReference, verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
@@ -168,6 +168,7 @@ async function stageDecision(original: Registered, cut: GateCut, proof: CreatorP
     if (earlier === "unresolved" || earlier.kind === "prepared") return { kind: "unresolved", basis: final.basis };
     return appendTerminal(store, final, original.key, earlier, release);
   }
+  const paths = revalidateTagPaths(authority, finalCut, ready.analysis, controls);
   const current = authority.generations(finalCut);
   const installedProof = inspectTagControls(authority, operation, controls, finalCut);
   const retireOwned = controls.length ? async (fence: number) => {
@@ -177,10 +178,10 @@ async function stageDecision(original: Registered, cut: GateCut, proof: CreatorP
   const projected = { at: final.at, predecessor: final.basis, revision: ready.revision, phase: "projected", ceiling } as const;
   const checks = (["authority", "sources", "effect"] as const).map((key) => ({ before: generations[key], after: current[key] }));
   if (formGeneration !== undefined) checks.push({ before: formGeneration, after: evidence.formTags(finalCut).generation });
-  if (installedProof.changed || checks.some(({ before, after }) => boundedTagReference(after) && after !== before)) {
+  if (paths.changed || installedProof.changed || checks.some(({ before, after }) => boundedTagReference(after) && after !== before)) {
     return appendTerminal(store, final, original.key, { ...projected, kind: "stop", reason: "A" }, retireOwned);
   }
-  const assurance = !installed || installedProof.missing || checks.some(({ after }) => !boundedTagReference(after))
+  const assurance = !installed || paths.missing || installedProof.missing || checks.some(({ after }) => !boundedTagReference(after))
     ? { kind: "stop", reason: "K" } as const
     : checkTagGuarantees(ready.analysis, final.policy.schedules, finalCut, evidence.tagGuarantee!(finalCut), ownerAfter);
   if (assurance.kind === "stop") return appendTerminal(store, final, original.key, { ...projected, ...assurance }, retireOwned);
