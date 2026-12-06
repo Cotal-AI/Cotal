@@ -181,6 +181,7 @@ if (process.platform !== "win32") {
         assert.deepEqual(result, [exit, null], `${signal} preserves the handled exit status`);
         if (blocked) assert.match(stderr, /other service instances in this space/);
         assert.equal(await portOpen(listener), blocked || signal === "SIGHUP", "a refused stop or hangup leaves the stack listening");
+        await intake.waitForCommand(offset);
         const events = intake.received.slice(offset).filter(event => event.event === "command");
         assert.equal(events.length, 1, "there is one foreground up event");
         const [event] = events;

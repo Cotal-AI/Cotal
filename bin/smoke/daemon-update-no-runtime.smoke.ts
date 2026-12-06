@@ -89,6 +89,7 @@ console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(directory, "config")}`)});\
     let code: number | null;
     try { code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); }); }
     finally { clearTimeout(timer); }
+    await intake.waitForCommand(before);
     const events = intake.received.slice(before).filter(event => event.event === "command");
     if (kind === "runtime") {
       assert.equal(code, 0, output);

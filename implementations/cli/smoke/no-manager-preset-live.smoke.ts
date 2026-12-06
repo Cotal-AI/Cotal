@@ -164,11 +164,13 @@ try {
     const foreground = await measured(["up", "--foreground", "--server", server]);
     check("a blocked foreground start keeps its service stop and retries the original invocation",
       foreground.status === 2 && foreground.stderr.replace(/\s+/g, " ").includes(`${stop}, then repeat your original foreground startup command from the same folder with the same options`));
+    await intake.waitForCommand();
     const events = intake.received.filter(body => body.event === "command");
     check("the startup refusal reports its code without its service diagnostic", events.length === 1 && events[0]?.errorCode === "LIFECYCLE_BLOCKED" && events[0].errorMessage === null && events[0].errorStack === null && !JSON.stringify(events).includes(id));
     const managers = cotal("ps", "--space", space, "--json").env?.result?.managers as { instanceId: string; state: string }[] | undefined;
     const answered = managers?.find(m => m.state === "answered")?.instanceId;
     const absent = "missing-fixture-worker", miss = await measured(["stop", absent, "--space", space, "--plain"]);
+    await intake.waitForCommand(0, body => body.command === "stop");
     const sent = intake.received.filter(body => body.command === "stop");
     check("stopping an absent agent names the answering Manager only locally", !!answered && miss.status === 2 && miss.stderr.includes(answered) && miss.stderr.includes(absent)
       && sent.length === 1 && sent[0]?.errorCode === "TARGET_NOT_FOUND" && sent[0].errorMessage === null && sent[0].errorStack === null && ![answered, absent].some(value => JSON.stringify(sent).includes(value)));
@@ -183,6 +185,7 @@ try {
         pinned.status === 2 && error?.code === code && error.message.includes(name)
         && error.cause?.code === native && error.cause?.detail?.actionSubmitted === false
         && error.remedy?.includes(`ps --on ${answered}`) === true);
+      await intake.waitForCommand(before);
       const diagnostics = intake.received.slice(before).filter(body => body.event === "command" && body.command === "stop");
       const diagnostic = diagnostics[0];
       const privateTextSeen = [absent, marker, answered].some(value => JSON.stringify(diagnostic ?? {}).includes(value));

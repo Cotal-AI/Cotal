@@ -263,7 +263,10 @@ try {
     const socketIno = ino(paths.socket);
     const intake = await openTelemetryIntake();
     const second = await shippedCli({ HOME: root, DO_NOT_TRACK: undefined, CI: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url }, "serve", "--json")
-      .finally(() => intake.server.close());
+      .finally(async () => {
+        await intake.waitForCommand();
+        intake.server.close();
+      });
     check("L1 a second serve refuses CONFLICT / LOCK_HELD, exit 2", second.status === 2 && second.doc.error?.code === "CONFLICT" && second.doc.error?.cause?.code === "LOCK_HELD", { status: second.status, out: second.out.slice(0, 300) });
     check("L1 the refusal names the live holder's pid", String(second.doc.error?.message ?? "").includes(`pid ${first.pid}`), second.doc.error?.message);
     const events = intake.received.filter(event => event.event === "command"), [event] = events;
