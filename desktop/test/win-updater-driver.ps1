@@ -106,7 +106,7 @@ function Read-ElementText($element) {
 function Wait-MainScreen($root) {
   $boundMs = 60000
   $sw = [Diagnostics.Stopwatch]::StartNew()
-  $openCond = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'open-settings')
+  $openCond = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'view-settings')
   $loadCond = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'loading-title')
   $openSettings = @()
   $loadingTitle = @()
@@ -140,9 +140,9 @@ function Wait-MainScreen($root) {
   } catch { [Console]::Error.WriteLine("Main screen diagnostic error: $_") }
   if ($loadingTitle.Count -gt 0) {
     $loadingText = Read-ElementText $loadingTitle[0]
-    throw "App remained on loading screen '$loadingText' (loading-title) after ${boundMs}ms (open-settings count=$($openSettings.Count))."
+    throw "App remained on loading screen '$loadingText' (loading-title) after ${boundMs}ms (view-settings count=$($openSettings.Count))."
   }
-  throw "Main screen did not expose open-settings within ${boundMs}ms (open-settings count=$($openSettings.Count), loading-title count=$($loadingTitle.Count))."
+  throw "Main screen did not expose view-settings within ${boundMs}ms (view-settings count=$($openSettings.Count), loading-title count=$($loadingTitle.Count))."
 }
 
 function Find-ById($root, [string]$id) {
@@ -214,15 +214,15 @@ switch ($Operation) {
     if ($existing.Count -eq 1) {
       @{ operation = 'settings'; pid = $appPid; alreadyOpen = $true; mainScreenWait = $wait } | ConvertTo-Json -Compress
     } else {
-      $btn = Find-ById $root 'open-settings'
-      $pressed = Press-Element $root $btn 'open-settings'
+      $btn = Find-ById $root 'view-settings'
+      $pressed = Press-Element $root $btn 'view-settings'
       $check = @()
       for ($i = 0; $i -lt 30; $i++) {
         $check = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) | Where-Object { !$_.Current.IsOffscreen })
         if ($check.Count -eq 1) { break }
         Start-Sleep -Milliseconds 200
       }
-      if ($check.Count -ne 1) { throw 'Settings heading did not appear after clicking open-settings' }
+      if ($check.Count -ne 1) { throw 'Settings heading did not appear after clicking view-settings' }
       @{ operation = 'settings'; pid = $appPid; button = $pressed; mainScreenWait = $wait } | ConvertTo-Json -Compress
     }
   }
