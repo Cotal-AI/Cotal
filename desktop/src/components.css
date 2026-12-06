@@ -241,14 +241,3 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 @media (prefers-reduced-motion: reduce) {
   [data-progress-control]::after, [data-progress-spinner]::after, .switch:has(input[data-progress-control]) > span::before { animation: none; }
 }
-@media (width < 640px) {
-  .sidebar [data-progress-control] { position: relative; }
-  .sidebar [data-progress-control]::after {
-    position: absolute;
-    inset-block-start: 3px;
-    inset-inline-end: 3px;
-    width: 8px;
-    height: 8px;
-    margin: 0;
-  }
-}

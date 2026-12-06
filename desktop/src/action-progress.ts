@@ -45,6 +45,7 @@ export const progressCopy = {
 
 const controlSelector = 'button, a[href], summary, select, input, [role="button"], [role="tab"]';
 let pressed: HTMLElement | undefined;
+let pressTimer: number | undefined;
 const active = new Map<symbol, { control?: HTMLElement; message: string; anchor?: string; space?: string; label?: string }>();
 let shownControl: HTMLElement | undefined;
 let previousBusy: string | null = null;
@@ -56,9 +57,11 @@ function rememberPress(event: Event): void {
   if (event.type === "keydown" && !(event instanceof KeyboardEvent && ["Enter", " ", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key))) return;
   const control = event instanceof SubmitEvent ? event.submitter ?? (event.target as HTMLFormElement).querySelector('button[type="submit"]') : (event.target as Element | null)?.closest?.(controlSelector);
   if (event.type === "keydown" && control?.matches("input:not([type=checkbox])")) return;
-  if (pressed || !(control instanceof HTMLElement)) return;
+  if (event instanceof SubmitEvent && !event.submitter && pressed) return;
+  if (!(control instanceof HTMLElement) || control === pressed) return;
   pressed = control;
-  window.setTimeout(() => { pressed = undefined; }, 0);
+  window.clearTimeout(pressTimer);
+  pressTimer = window.setTimeout(() => { pressed = undefined; }, 0);
 }
 
 function visible(element: HTMLElement | undefined): element is HTMLElement {
@@ -121,8 +124,9 @@ function render(): void {
 
 export function beginActionProgress(message: string, anchor?: string): (() => void) & { update: (message: string) => void } {
   const token = Symbol();
-  const space = pressed?.closest<HTMLElement>("#connected-spaces [data-space], #other-spaces-list [data-space]")?.dataset.space;
-  const pending = { control: pressed, message, anchor, space, label: pressed?.getAttribute("aria-label") ?? undefined };
+  const control = pressed?.matches('[role="tab"]') ? undefined : pressed;
+  const space = control?.closest<HTMLElement>("#connected-spaces [data-space], #other-spaces-list [data-space]")?.dataset.space;
+  const pending = { control, message, anchor, space, label: control?.getAttribute("aria-label") ?? undefined };
   active.set(token, pending);
   render();
   observer ??= new MutationObserver(render);
