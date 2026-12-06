@@ -128,6 +128,8 @@ function windowRuns(samples) {
 }
 const installed = () => JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version;
 // A failed PowerShell helper reports its whole command line, and the script travels as base64: keep the readable part.
+const WINDOWS_MANAGER_START_FIXED_IN = '0.198.0';
+const compareVersions = (left, right) => { const a = left.split('.').map(Number), b = right.split('.').map(Number); for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i]; return 0; };
 const readable = text => String(text).replace(/-EncodedCommand [A-Za-z0-9+/=]{20,}/g, match => `-EncodedCommand <script of ${match.length - 16} characters>`);
 // The installed service's own reply does not carry the helper's stderr. This runs the same kind of scheduler read from
 // the cell, so the next red has an exit code, a duration and stderr to compare with the service's twenty-second limit.
@@ -156,7 +158,11 @@ async function startFixtureManager() {
   }
   const probe = windows ? await schedulerProbe() : undefined;
   record('scheduler read from the cell', probe);
-  throw new Error(`The fixture Manager did not start on the installed ${previous} service in two attempts: ${JSON.stringify({ attempts, probe })}`);
+  const detail = `The fixture Manager did not start on the installed ${previous} service in two attempts: ${JSON.stringify({ attempts, probe })}`;
+  // The first release that starts a hosted Manager from the Windows service within the helper's time is 0.198.0. Any older
+  // published service on that runner is reported as blocked by that known fault, apart from a product red and from a pass.
+  if (windows && compareVersions(previous, WINDOWS_MANAGER_START_FIXED_IN) < 0) throw Object.assign(new Error(detail), { blocked: true });
+  throw new Error(detail);
 }
 const processBirth = async pid => (await run(node, ['--input-type=module', '-e', `const m = await import(${JSON.stringify(pathToFileURL(join(runtime, 'dist/daemon/lifetime.js')).href)}); process.stdout.write(String(m.processBirth(${Number(pid)}) ?? ''));`])).trim();
 const setupResult = () => {
@@ -348,8 +354,9 @@ try {
   let screen;
   if (appInstalled) { try { screen = await ui('dump'); } catch { /* The app may not be running. */ } }
   const setup = windows && existsSync(join(process.env.LOCALAPPDATA, 'CotalSetup/result.json')) ? readFileSync(join(process.env.LOCALAPPDATA, 'CotalSetup/result.json'), 'utf8') : undefined;
-  writeFileSync(join(out, 'failure.json'), JSON.stringify({ stage, message: error.message, screen, setup }, null, 2));
-  console.error(`${stage === 'product' ? 'PUBLISHED_UPDATE_PRODUCT_RED' : 'PUBLISHED_UPDATE_CELL_RED'}: ${error.message}`);
+  writeFileSync(join(out, 'failure.json'), JSON.stringify({ stage: error.blocked ? 'blocked' : stage, blocked: error.blocked === true ? { previous, fixedIn: WINDOWS_MANAGER_START_FIXED_IN, reason: 'the published service cannot start a hosted Manager on that runner' } : undefined, message: error.message, screen, setup }, null, 2));
+  if (error.blocked) console.error(`PUBLISHED_UPDATE_WINDOWS_BLOCKED: the published ${previous} service cannot start a hosted Manager on this runner (its scheduled-task read has a 20 second PowerShell limit), fixed by #12442 in ${WINDOWS_MANAGER_START_FIXED_IN}. The app update was not reached, so this is neither a product red nor a pass. What this run measured is in failure.json and observations.json.`);
+  console.error(`${error.blocked ? 'PUBLISHED_UPDATE_WINDOWS_BLOCKED_DETAIL' : stage === 'product' ? 'PUBLISHED_UPDATE_PRODUCT_RED' : 'PUBLISHED_UPDATE_CELL_RED'}: ${error.message}`);
   throw error;
 } finally {
   const cleanup = [];

@@ -61,6 +61,9 @@ jobs:
           Published installer and real update feed, with a local fixture space and a model-free joined agent.
           Does not prove a real signed-in account and space, a browser download on macOS, or Windows SmartScreen.
           EOF
+          if [ -f "$RUNNER_TEMP/published-updater-result/failure.json" ] && grep -q '"stage": "blocked"' "$RUNNER_TEMP/published-updater-result/failure.json"; then
+            echo "Windows leg blocked, not a pass and not a product red: the published service cannot start a hosted Manager on that runner (20 second PowerShell limit), fixed by #12442 in 0.198.0." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always() && (runner.os == 'macOS' || inputs.hold_new_service_seconds == '0')
         with:
