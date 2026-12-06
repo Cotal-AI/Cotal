@@ -26,9 +26,11 @@ const occupied = cell === 'occupied' || cell === 'executor-death-occupied';
 const gap = cell === 'gap';
 const failure = cell === 'executor-death-idle' || cell === 'executor-death-occupied';
 const expectExecutor = process.argv.includes('--expect-executor');
-const watchListings = process.argv.includes('--watch-listings');
+const nativeContinuity = process.argv.includes('--native-continuity');
+const watchListings = nativeContinuity || process.argv.includes('--watch-listings');
 assert(occupied || cell === 'idle' || gap || failure);
 assert(!watchListings || cell === 'occupied', '--watch-listings requires the occupied update cell');
+assert(!nativeContinuity || expectExecutor, '--native-continuity requires --expect-executor');
 const A = '0.151.2', B = '0.151.3';
 const home = userInfo().homedir, cotalHome = join(home, '.cotal'), project = join(work, 'project');
 const prefix = join(work, 'prefix'), connector = join(work, 'connector');
@@ -111,6 +113,7 @@ function proveTelemetry(pid) {
 let space, instance, reader, peer, watchLease, closeParticipant, ownsService, ownsEnvironment;
 const report = {};
 const initial = 'hosted_update_worker', fresh = 'hosted_update_new';
+const successorSeat = 'hosted_update_successor';
 const ready = name => join(work, `${name}.json`);
 const spawn = name => cli('spawn', '--agent', 'hosted-proof', '--on', instance, '--name', name, '--detach', '--no-events', '--space', space);
 const seats = async () => (await json('ps', '--on', instance, '--space', space)).items;
@@ -161,6 +164,18 @@ endpoint.on('message',(message,delivery)=>{
   void endpoint.unicast(message.from.id,process.pid+':'+text,{replyTo:message.id}).then(()=>delivery.ack());
 });
 await endpoint.start();
+if (${nativeContinuity}) {
+  process.stdin.setEncoding('utf8');
+  let pending='';
+  process.stdin.on('data', chunk=>{
+    pending+=chunk;
+    for (let end; (end=pending.indexOf('\\n'))>=0;) {
+      const line=pending.slice(0,end).trim();
+      pending=pending.slice(end+1);
+      if(/^terminal-probe:\\d+$/.test(line))process.stdout.write('terminal-reply:'+line.split(':')[1]+'\\n');
+    }
+  });
+}
 const coreVersion=JSON.parse(readFileSync(new URL('../package.json',coreEntry),'utf8')).version;
 writeFileSync(${JSON.stringify(work)}+'/'+e.COTAL_NAME+'.json',JSON.stringify({pid:process.pid,coreVersion,coreEntry}),{mode:0o600});
 const finish=setInterval(()=>{
@@ -180,9 +195,9 @@ async function capture(service) {
   const inventory = await seats();
   assert.equal(inventory.length, occupied ? 1 : 0);
   const live = inventory[0];
-  if (expectExecutor) await proveExecutor(manager, live);
+  const executor = expectExecutor ? await proveExecutor(manager, live) : undefined;
   return {owner: identity(service.pid), workers: (await workerPids()).map(identity), daemonVersion: service.version,
-    manager: {...identity(manager.pid), version: manager.managerVersion, instance, lease: lease.info.holder},
+    manager: {...identity(manager.pid), version: manager.managerVersion, instance, lease: lease.info.holder, leaseSince: lease.info.since, executor},
     ...(live ? {seat: {...identity(live.pid), id: live.id, lifecycleUid: live.lifecycleUid, core: read(ready(initial)).coreVersion}} : {seats: 0})};
 }
 
@@ -300,14 +315,15 @@ async function observeGap(before) {
 
 async function observeUpdate(before) {
   const attempt = join(cotalHome, 'update-attempt.json');
-  write(attempt, {version: B, next: Date.now() + 3_600_000, result: 'fixture held', failures: 0});
-  write(join(cotalHome, 'update-settings.json'), {v: 1, auto: true, notify: true});
-  await until(status, row => row?.update?.automatic === true && !/verifying native service ownership/.test(row.update.lastResult));
+  if (!nativeContinuity) write(attempt, {version: B, next: Date.now() + 3_600_000, result: 'fixture held', failures: 0});
   let exchanges = 0;
   let listingPairs = 0;
   let pending = true;
   if (occupied) await exchange(before.seat, 'before');
   const mesh = watchListings ? await meshListings() : undefined;
+  let terminal;
+  try { terminal = nativeContinuity ? await openTerminal() : undefined; }
+  catch (error) { await mesh?.close(); throw error; }
   const listings = mesh ? (async () => {
     while (pending) {
       await Promise.all([
@@ -315,25 +331,41 @@ async function observeUpdate(before) {
         requireLiveListing('mesh', mesh.list, before.seat),
       ]);
       listingPairs++;
-      await delay(250);
+      await delay(nativeContinuity ? 3000 : 250);
     }
   })() : Promise.resolve();
   void listings.catch(() => {});
   const samples = occupied ? (async () => {
-    while (pending) { await exchange(before.seat, ++exchanges); await delay(750); }
+    while (pending) {
+      await exchange(before.seat, ++exchanges);
+      if (terminal) await terminal.check(exchanges);
+      await delay(nativeContinuity ? 3000 : 750);
+    }
   })() : Promise.resolve();
   void samples.catch(() => {});
   let service;
   try {
-    const now = Date.now();
-    write(join(cotalHome, 'update-check.json'), {v: 1, latest: B, checkedAt: now, attemptedAt: now, firstSeenAt: now - 3_601_000});
-    write(attempt, {version: B, next: 0, result: 'fixture due', failures: 0});
-    const scheduled = await until(() => read(attempt), row => row.result !== 'fixture due');
-    console.log(cell, 'SCHEDULER', JSON.stringify({result:scheduled.result,at:Date.now()}));
-    service = await until(status, row => row?.version === B && row.managers?.some(manager => manager.space === space && manager.state === 'answering'), 660_000, 2_000);
+    write(join(cotalHome, 'update-settings.json'), {v: 1, auto: true, notify: true});
+    await until(status, row => row?.update?.automatic === true && !/verifying native service ownership/.test(row.update.lastResult));
+    if (nativeContinuity) {
+      const check = await until(() => read(join(cotalHome, 'update-check.json')), row => row.latest === B && Number.isFinite(row.firstSeenAt));
+      const held = await until(() => read(attempt), row => row.result === 'waiting for release hold');
+      assert.equal(held.next, check.firstSeenAt + 3_600_000);
+      assert.equal((await status()).version, A);
+      console.log(cell, 'REGISTRY HOLD', JSON.stringify({firstSeenAt: check.firstSeenAt, due: held.next}));
+    } else {
+      const now = Date.now();
+      write(join(cotalHome, 'update-check.json'), {v: 1, latest: B, checkedAt: now, attemptedAt: now, firstSeenAt: now - 3_601_000});
+      write(attempt, {version: B, next: 0, result: 'fixture due', failures: 0});
+      const scheduled = await until(() => read(attempt), row => row.result !== 'fixture due');
+      console.log(cell, 'SCHEDULER', JSON.stringify({result:scheduled.result,at:Date.now()}));
+    }
+    service = await until(status, row => row?.version === B && row.managers?.some(manager => manager.space === space && manager.state === 'answering'), nativeContinuity ? 4_260_000 : 660_000, 2_000);
   } finally {
     pending = false;
-    try { await Promise.all([samples, listings]); } finally { await mesh?.close(); }
+    try { await Promise.all([samples, listings]); } finally {
+      try { await terminal?.check(exchanges + 1); } finally { await Promise.all([terminal?.close(), mesh?.close()]); }
+    }
   }
   if (watchListings) console.log(cell, 'COMPLETE LISTING PAIRS', listingPairs);
   if (occupied) {
@@ -351,6 +383,11 @@ async function observeUpdate(before) {
   assert.notDeepEqual(after.workers, before.workers);
   assert.deepEqual(after.manager, before.manager);
   assert.deepEqual(after.seat, before.seat);
+  if (nativeContinuity) {
+    const observed = await meshListings();
+    try { assert.equal(observed.epoch, mesh.epoch, 'the retained front keeps its public epoch'); }
+    finally { await observed.close(); }
+  }
   await spawn(fresh);
   await until(() => existsSync(ready(fresh)), Boolean);
   const newSeat = read(ready(fresh));
@@ -362,6 +399,53 @@ async function observeUpdate(before) {
   console.log(cell, 'NEW SEAT', JSON.stringify({...newSeat, managerVersion: after.manager.version, managerPid: after.manager.pid}));
   assert.equal(newSeat.coreVersion, A, 'baseline keeps using the old connector core');
   await until(() => read(attempt), row => row.result === `updated to ${B}`, 120_000, 1000);
+  if (nativeContinuity) await proveSuccessor(after.manager);
+}
+
+async function openTerminal() {
+  const {openTerminalSession} = await import('../../packages/workspace/src/attach/attach-seat.ts');
+  const opened = await openTerminalSession({space, name: initial}, {
+    control: {versionSkew: text => text, roster: async () => []}, notice() {},
+  });
+  assert(opened.ok, opened.message);
+  const {transport, close} = opened.session;
+  let ready = false, ended = false, output = '';
+  transport.onReady(() => { ready = true; });
+  transport.onEnd(() => { ended = true; });
+  transport.onData(bytes => { output = (output + bytes.toString()).slice(-8192); });
+  try { await until(() => ready, Boolean, 10_000); } catch (error) { await close(); throw error; }
+  return {close, async check(sequence) {
+    assert(!ended, 'the original attach session ended');
+    output = '';
+    transport.send(Buffer.from(`terminal-probe:${sequence}\n`));
+    await until(() => output, value => value.includes(`terminal-reply:${sequence}\r\n`) || value.includes(`terminal-reply:${sequence}\n`), 5000);
+    assert(!ended, 'the original attach session ended');
+  }};
+}
+
+async function proveSuccessor(manager) {
+  writeFileSync(join(work, 'proof-complete'), '');
+  await until(seats, rows => rows.length === 0);
+  for (const name of [initial, fresh]) {
+    const pid = read(ready(name)).pid;
+    await until(() => processBirth(pid), birth => birth !== observedPids.get(pid));
+  }
+  rmSync(join(work, 'proof-complete'));
+  // Produce an ordinary supervised exit at zero seats. Never signal an occupied Manager.
+  assert.equal(processBirth(manager.pid), manager.start);
+  process.kill(manager.pid, 'SIGTERM');
+  const next = await until(status, row => row.managers.some(mgr => mgr.space === space && mgr.state === 'answering' && mgr.pid !== manager.pid));
+  const replacement = next.managers.find(mgr => mgr.space === space);
+  assert.equal(replacement.instanceId, instance);
+  assert.equal(replacement.managerVersion, B);
+  await proveExecutor(replacement);
+  await spawn(successorSeat);
+  await until(() => existsSync(ready(successorSeat)), Boolean);
+  const seat = (await seats()).find(row => row.name === successorSeat);
+  identity(seat.pid);
+  await exchange(seat, 'successor');
+  assert.equal(read(ready(successorSeat)).coreVersion, B);
+  console.log(cell, 'SUCCESSOR CORE', JSON.stringify(read(ready(successorSeat))));
 }
 
 async function meshListings() {
@@ -371,8 +455,9 @@ async function meshListings() {
   const nc = await dialerFor(target.server)({servers: target.server, ...opts, maxReconnectAttempts: 0});
   try {
     const caller = await issuedUserCaller(nc, space, String(opts.name), target.auth.epCaller);
-    const service = await resolveService(nc, space, 'manager', caller, {instanceId: instance, commands: ['ps']});
+  const service = await resolveService(nc, space, 'manager', caller, {instanceId: instance, commands: ['ps']});
     return {
+      epoch: service.responder.epoch,
       close: () => nc.close(),
       async list() {
         const {reply} = await invokeCommand(nc, space, service, 'ps', undefined, {deadlineMs: 3000});
@@ -396,11 +481,13 @@ try {
   await run('npm', ['install', '-g', '--ignore-scripts', '--no-audit', '--no-fund', join(fixtures, `cotal-ai-${A}.tgz`)]);
   assert.equal((await cli('--version')).split('\n')[0], `cotal-ai ${A}`);
   await cli('ext', 'seed');
-  closeParticipant = await prepareUpdateParticipant({env: {...env, COTAL_HOME: cotalHome, XDG_CONFIG_HOME: config}, project, cotalHome, report, label: `hosted-executor-${cell}`, observeHostedManager: (r, p, w) => {reader = r; peer = p; watchLease = w;}});
+  closeParticipant = await prepareUpdateParticipant({env: {...env, COTAL_HOME: cotalHome, XDG_CONFIG_HOME: config}, project, cotalHome, report,
+    label: `hosted-executor-${cell}`, sessionLifetimeSeconds: nativeContinuity ? 7200 : undefined,
+    observeHostedManager: (r, p, w) => {reader = r; peer = p; watchLease = w;}});
   ({space} = report.participant);
   writeConnector();
   await cli('ext', 'add', connector);
-  write(join(cotalHome, 'update-settings.json'), {v: 1, auto: false, notify: true});
+  write(join(cotalHome, 'update-settings.json'), {v: 1, auto: false, notify: !nativeContinuity});
   const plan = await json('daemon', 'install', '--dry-run');
   assert.equal(plan.unit, unit);
   assert.equal(plan.state, 'would-install');
@@ -439,7 +526,7 @@ try {
   try {
     if (instance) {
       writeFileSync(join(work, 'proof-complete'), '');
-      for (const name of [fresh, initial]) {
+      for (const name of [successorSeat, fresh, initial]) {
         if (existsSync(ready(name))) {
           const pid = read(ready(name)).pid;
           const start = observedPids.get(pid) ?? processBirth(pid);

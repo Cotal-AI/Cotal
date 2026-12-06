@@ -1,0 +1,77 @@
+name: Hosted executor native Linux
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Immutable source commit
+        required: true
+        type: string
+      cell:
+        description: Native fixture cell
+        required: true
+        type: choice
+        options: [continuity, executor-death-idle, executor-death-occupied]
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: '1'
+  COTAL_TELEMETRY: 'off'
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 105
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa4151a30e30af803
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+      - name: Build private fixture releases
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          pnpm install --frozen-lockfile
+          pnpm --filter cotal-ai... --workspace-concurrency 4 build
+          mkdir -m 700 "$RUNNER_TEMP/fixture"
+          COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/fixture/releases" --workspace-source
+          find "$RUNNER_TEMP/fixture/releases" -mindepth 1 -maxdepth 1 -type d \( -name 'hoisted-fix2-*' -o -name 'scoped-*' \) -exec rm -r -- {} +
+      - name: Run cell under real user systemd
+        env:
+          CELL: ${{ inputs.cell }}
+          HOSTED_EXECUTOR_LOCK_OWNER: hosted-executor-native
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          test ! -e "$HOME/.cotal"
+          test ! -e "$HOME/.config/cotal"
+          test ! -e "$HOME/.config/systemd/user/cotal-daemon.service"
+          lock="$HOME/SERVICE.lock"
+          mkdir "$lock"
+          printf '%s %s\n' "$HOSTED_EXECUTOR_LOCK_OWNER" "$(date -u +%FT%TZ)" > "$lock/owner"
+          sudo loginctl enable-linger "$USER"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          unset COTAL_HOME XDG_CONFIG_HOME
+          systemctl --user list-units --all 'cotal*'
+          test "$(systemctl --user show -p LoadState --value cotal-daemon.service)" = not-found
+          curl -fsSL https://github.com/nats-io/nats-server/releases/download/v2.12.12/nats-server-v2.12.12-linux-amd64.tar.gz -o "$RUNNER_TEMP/nats.tar.gz"
+          tar -xzf "$RUNNER_TEMP/nats.tar.gz" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/nats-server-v2.12.12-linux-amd64:$PATH"
+          args=("$CELL" --real-systemd --expect-executor)
+          if [[ "$CELL" == continuity ]]; then args=(occupied --real-systemd --expect-executor --native-continuity); fi
+          result=0
+          node --import tsx bin/smoke/hosted-executor-linux-baseline.mjs "$RUNNER_TEMP/fixture/releases" "$RUNNER_TEMP/native-cell" "${args[@]}" || result=$?
+          test ! -e "$HOME/.cotal"
+          test ! -e "$HOME/.config/cotal"
+          test "$(systemctl --user show -p LoadState --value cotal-daemon.service)" = not-found
+          rm -- "$lock/owner"
+          rmdir -- "$lock"
+          exit "$result"
