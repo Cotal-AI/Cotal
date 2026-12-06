@@ -1,0 +1,174 @@
+import {
+  EpEnvelopeError, assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken,
+  isContractDigest, isLinkOperationId, parseAgentUid,
+} from "@cotal-ai/core";
+
+export interface LinkTarget {
+  space: string;
+  agentUid: string;
+  operationId: string;
+  owner: string;
+  actor: string;
+  lifecycleUid: string;
+}
+
+export type LinkAuthorization = {
+  principalRef: string;
+  requestDigest: string;
+  proofDigest: string;
+} & ({ kind: "owner" } | {
+  kind: "launcher"; permissionId: string; permissionRevision: number; registrationRevision: number;
+});
+
+// Owner question 5: pin the original custody and delegation, including an independent root.
+export interface LinkCustody {
+  incarnation: string;
+  custodianId: string;
+  managerInstance: string;
+  launcherRegistrationId?: string;
+  originalDelegation: { kind: "independent" } | {
+    kind: "delegated";
+    parents: { owner: string; actor: string; lifecycleUid: string }[];
+    scope: string[];
+    allowSubscribe: string[];
+    allowPublish: string[];
+  };
+}
+
+export interface ReleasePins {
+  rootId: string;
+  identityRevision: number;
+  headRevision: number;
+  gateRevision: number;
+  rootRevision: number;
+}
+
+export type LinkPlan = LinkTarget & {
+  authorization: LinkAuthorization;
+  custody: LinkCustody;
+  expectedIdentityRevision: number;
+  linkSeq: number;
+};
+
+export type LinkJournal = LinkPlan & { v: 1 } & (
+  { stage: "reserved" } |
+  { stage: "bound"; bindingRevision: number } |
+  { stage: "release-prepared"; bindingRevision: number; pins: ReleasePins }
+);
+
+export function refuseLink(detail: string): never {
+  throw new EpEnvelopeError("failed-precondition", `Agent link ${detail}.`);
+}
+
+function exact(value: unknown, required: string[], optional: string[] = []): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      !required.every(key => Object.hasOwn(value, key)) ||
+      Object.keys(value).some(key => !required.includes(key) && !optional.includes(key))) {
+    return refuseLink("has an invalid private record");
+  }
+  return value as Record<string, unknown>;
+}
+
+function text(value: unknown): string {
+  if (typeof value !== "string" || !value.length) return refuseLink("has an invalid private record field");
+  return value;
+}
+
+function ref(value: unknown): string {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(text(value))) return refuseLink("has an invalid opaque reference");
+  return value as string;
+}
+
+function revision(value: unknown, minimum = 1): void {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) refuseLink("has an invalid revision");
+}
+
+export function linkTarget(value: LinkTarget, space: string): LinkTarget {
+  if (value.space !== space || !isLinkOperationId(value.operationId)) return refuseLink("has a foreign space or invalid operation");
+  return {
+    space, agentUid: parseAgentUid(value.agentUid), operationId: value.operationId,
+    owner: assertDerivedOwnerToken(text(value.owner)), actor: assertValidOwnerToken(text(value.actor)),
+    lifecycleUid: assertLifecycleToken(text(value.lifecycleUid)),
+  };
+}
+
+function authorization(value: unknown): LinkAuthorization {
+  const launcher = (value as { kind?: unknown } | null)?.kind === "launcher";
+  const fields = ["kind", "principalRef", "requestDigest", "proofDigest"];
+  const row = exact(value, launcher ? [...fields, "permissionId", "permissionRevision", "registrationRevision"] : fields);
+  if ((!launcher && row.kind !== "owner") || !isContractDigest(row.requestDigest) || !isContractDigest(row.proofDigest)) {
+    return refuseLink("has invalid authorization pins");
+  }
+  ref(row.principalRef);
+  if (launcher) {
+    ref(row.permissionId);
+    revision(row.permissionRevision);
+    revision(row.registrationRevision);
+  }
+  return row as unknown as LinkAuthorization;
+}
+
+// Owner question 5: pin the original custody and delegation, including an independent root.
+export function linkCustody(value: unknown): LinkCustody {
+  const row = exact(value, ["incarnation", "custodianId", "managerInstance", "originalDelegation"], ["launcherRegistrationId"]);
+  assertLifecycleToken(text(row.incarnation));
+  ref(row.custodianId);
+  ref(row.managerInstance);
+  if (Object.hasOwn(row, "launcherRegistrationId")) ref(row.launcherRegistrationId);
+  if ((row.originalDelegation as { kind?: unknown } | null)?.kind === "independent") {
+    exact(row.originalDelegation, ["kind"]);
+  } else {
+    const delegation = exact(row.originalDelegation, ["kind", "parents", "scope", "allowSubscribe", "allowPublish"]);
+    if (delegation.kind !== "delegated" || !Array.isArray(delegation.parents) || delegation.parents.length === 0) {
+      return refuseLink("has no original delegation chain");
+    }
+    for (const value of delegation.parents) {
+      const parent = exact(value, ["owner", "actor", "lifecycleUid"]);
+      assertDerivedOwnerToken(text(parent.owner));
+      assertValidOwnerToken(text(parent.actor));
+      assertLifecycleToken(text(parent.lifecycleUid));
+    }
+    for (const field of [delegation.scope, delegation.allowSubscribe, delegation.allowPublish]) {
+      if (!Array.isArray(field) || field.some(entry => typeof entry !== "string" || !entry.length)) {
+        return refuseLink("has an invalid original delegation ceiling");
+      }
+    }
+  }
+  return row as unknown as LinkCustody;
+}
+
+export function releasePins(value: unknown): ReleasePins {
+  const row = exact(value, ["rootId", "identityRevision", "headRevision", "gateRevision", "rootRevision"]);
+  assertLifecycleToken(text(row.rootId));
+  for (const pin of [row.identityRevision, row.headRevision, row.gateRevision, row.rootRevision]) revision(pin);
+  return row as unknown as ReleasePins;
+}
+
+export function linkPlan(value: LinkPlan, space: string): LinkPlan {
+  const auth = authorization(value.authorization);
+  const custody = linkCustody(value.custody);
+  if (auth.kind === "launcher" && auth.principalRef !== custody.launcherRegistrationId) {
+    return refuseLink("has mismatched launcher custody");
+  }
+  revision(value.expectedIdentityRevision, 0);
+  revision(value.linkSeq);
+  return { ...linkTarget(value, space), authorization: auth, custody,
+    expectedIdentityRevision: value.expectedIdentityRevision, linkSeq: value.linkSeq };
+}
+
+// Owner question 2: private rows are closed and versioned from their first write.
+export function parseLinkJournal(value: unknown, target: LinkTarget): LinkJournal {
+  const stage = (value as { stage?: unknown } | null)?.stage;
+  const fields = ["v", "space", "agentUid", "operationId", "owner", "actor", "lifecycleUid",
+    "authorization", "custody", "expectedIdentityRevision", "linkSeq", "stage"];
+  if (stage === "bound" || stage === "release-prepared") fields.push("bindingRevision");
+  if (stage === "release-prepared") fields.push("pins");
+  const row = exact(value, fields) as unknown as LinkJournal;
+  if (row.v !== 1 || row.agentUid !== target.agentUid || row.operationId !== target.operationId ||
+      row.owner !== target.owner || row.actor !== target.actor || row.lifecycleUid !== target.lifecycleUid ||
+      (stage !== "reserved" && stage !== "bound" && stage !== "release-prepared")) return refuseLink("journal does not match the exact target");
+  linkPlan(row, target.space);
+  if (row.stage !== "reserved") revision(row.bindingRevision);
+  if (row.stage === "release-prepared") releasePins(row.pins);
+  return row;
+}
