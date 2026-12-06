@@ -41,7 +41,7 @@ export function executorRuntimes(space: string, version: string, runtime: Runtim
         const state = observe(row.handle);
         const current = JSON.stringify(state);
         if (row.last !== current) { row.last = current; publish({ id, state }); }
-        if (state.status !== "exited" || (row.handle.waitForWorkExit && row.endedAt === undefined)) continue;
+        if (state.status !== "exited" || ((row.handle.waitForExit || row.handle.waitForWorkExit) && row.endedAt === undefined)) continue;
         row.endedAt ??= Date.now();
         if (Date.now() - row.endedAt >= 120_000) { row.unsubscribe?.(); row.exit?.(); seats.delete(id); }
       } catch { /* An unreadable handle remains held. */ }
@@ -95,6 +95,7 @@ export function executorRuntimes(space: string, version: string, runtime: Runtim
         publish({ id, state: observe(handle) });
         return;
       case "seat-wait": return handle.waitForExit!().then(() => {
+        if (!handle.waitForWorkExit) row.endedAt ??= Date.now();
         publish({ id, state: observe(handle) });
       });
       case "seat-wait-work": return handle.waitForWorkExit!().then(() => {
@@ -186,7 +187,7 @@ export function executorRuntimeClient(call: Call, failed: (error: unknown) => vo
       status: () => state.status,
       ...(methods.includes("exitInfo") ? { exitInfo: () => state.exit } : {}),
       ...(methods.includes("startupOutcome") ? { startupOutcome: () => state.startup! } : {}),
-      ...(methods.includes("waitForExit") ? { waitForExit: async () => { await stopping; if (state.status !== "exited") await call("seat-wait", id); } } : {}),
+      ...(methods.includes("waitForExit") ? { waitForExit: async () => { await stopping; await call("seat-wait", id); } } : {}),
       ...(methods.includes("waitForWorkExit") ? { waitForWorkExit: async () => { await call("seat-wait-work", id); } } : {}),
       ...(methods.includes("release") ? { release: () => { send("seat-release", id); events.delete(id); } } : {}),
       ...(methods.includes("write") ? { write: msg => call("seat-write", id, msg) as Promise<number> } : {}),
