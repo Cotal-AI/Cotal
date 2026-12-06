@@ -3350,9 +3350,10 @@ export const scenarios = [
   } },
   ...["signout", "disconnect"].map(action => ({
     name: `${action}-line-visible-in-the-first-frame`,
-    state: { installed: true, signedIn: true, connected: true, multiple: true, accountAction: `${action}-busy` },
+    state: { installed: true, signedIn: true, connected: true, multiple: true, accountAction: `${action}-busy`, account: { idpUrl: "https://cloud.cotal.ai/api/auth", sub: "account-owner", mode: "account", hostSupport: "supported", spaces: ["acme-team", "research"].map(space => ({ space, desired: true, observed: "connected" })) } },
     act: async page => {
       await page.click("#view-settings");
+      await page.waitForFunction(id => !document.querySelector(id).disabled, `#settings-${action}`);
       await page.click(`#settings-${action}`);
       await page.locator("#account-confirmation:not([hidden])").waitFor();
       await page.evaluate(() => {
