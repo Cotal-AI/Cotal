@@ -52,6 +52,11 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.equal(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready), "Cotal 0.164.9 couldn't finish installing.");
 });
 
+test("a legacy occupied receipt describes the cause without instructing an agent stop", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: true, reason: "Setup code 20: 1 agent(s) are running. Stop them and choose Retry." };
+  assert.equal(appliedUpdateSummary(receipt, "0.164.8", undefined), "Cotal 0.164.9 wasn't installed because an agent still uses files it replaces. Nothing changed. Choose Restart to update after that agent finishes.");
+});
+
 test("a program still running from the installation is named as the thing to close, with one Try again", () => {
   const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: false, reason: "Setup code 24: Programs from this installation were still running when setup was ready to replace its files: node.exe (5724). No files were replaced. The previous version is still installed and its background service is running again." };
   assert.equal(updateStillClosing(receipt), true);
