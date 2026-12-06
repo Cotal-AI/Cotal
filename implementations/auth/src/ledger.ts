@@ -772,6 +772,8 @@ export function ledgerAuthorizeConnect(dir: string): (t: ValidatedUserToken) => 
       throw new Error("bearer carries no lifecycle claim - re-exchange for a fresh bearer (lifecycle-bound from v0.4)");
     if (t.act.lifecycleUid !== row.lifecycleUid)
       throw new Error(`bearer lifecycle ${t.act.lifecycleUid} is not the actor's current incarnation - the alias was respawned; re-exchange for a fresh bearer`);
+    if (row.agentUid !== undefined)
+      throw new Error("callout: permanent agent link verification is unavailable");
   };
 }
 
@@ -796,6 +798,8 @@ export function ledgerAclResolver(dir: string): AclResolver {
       throw new Error("bearer carries no lifecycle claim - re-exchange for a fresh bearer (lifecycle-bound from v0.4)");
     if (t.act.lifecycleUid !== row.lifecycleUid)
       throw new Error(`bearer lifecycle ${t.act.lifecycleUid} is not the actor's current incarnation - re-exchange for a fresh bearer`);
+    if (row.agentUid !== undefined)
+      throw new Error("callout: permanent agent link verification is unavailable");
     if (pluginChannelsEnabled) assertWithinSpawnerGrant(dir, row, "exchange", true);
     // Issuance eligibility is separate from envelope containment, which exempts an admin parent.
     // Read the direct parent at this mint, never the bearer's audit link or a cached spawn grant.
