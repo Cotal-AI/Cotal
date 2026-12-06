@@ -60,7 +60,7 @@ type Trace = readonly [string, Control?, Operation?];
 
 // STAND-IN: the fixture models intent, ownership, application, and retirement, with foreign or
 // unexplained closures distinct from this operation's. It exposes no decision outcome.
-function pathAuthority(trace: Trace[], options: { fail?: string } = {}) {
+function pathAuthority(trace: Trace[], options: { fail?: string; hidden?: string; beforeRetire?: (fence: number) => Promise<void> } = {}) {
   const installed = new Map<string, Operation>();
   return {
     generations: () => { trace.push(["generations"]); return { authority: "a1", sources: "s1", effect: "e1" }; },
@@ -77,11 +77,13 @@ function pathAuthority(trace: Trace[], options: { fail?: string } = {}) {
     inspect: (cut: DecisionCut, intent: Control) => {
       assert.equal(cut.snapshot.head.space.length > 0, true);
       trace.push(["inspect", intent]);
-      return { generation: intent.generation, owner: installed.get(JSON.stringify(intent)) ?? "absent" as const };
+      return { generation: intent.generation, owner: options.hidden === intent.placement && intent.kind === "hold" ? null
+        : installed.get(JSON.stringify(intent)) ?? "absent" as const };
     },
     retire: async (operation: Operation, intent: Control, fenced: number) => {
       trace.push(["retire", intent, operation]);
       assert.equal(fenced, operation.fence + 1);
+      await options.beforeRetire?.(fenced);
       assert.deepEqual(installed.get(JSON.stringify(intent)), operation);
       installed.delete(JSON.stringify(intent));
     },
@@ -157,9 +159,10 @@ export const stagingCells = [
   ["G6 neutral reaches the private Save seam", neutral],
   ["G6 withdrawal requires installed closes, not native eviction", withdrawal],
   ["G6 mixed holds all new gains and preserves independent rights", mixed],
+  ["G6 partial installs fence and clean only owned holds", partialInstalls],
 ] as const;
 
-async function mixed(broker: HostedAuthFixture, account: HostedAuthAccount) {
+function mixedInventory() {
   const owner = fact(alice), reader = fact(worker), gain = fact(child), retained = fact(child, "read", "other");
   const profile: TagProfile = { id: "old-ceiling", principal: child, state: "current", lineage: "child-1", placements: ["mediated"],
     ceiling: [gain, retained], accepted: [gain, retained], controlled: true,
@@ -170,6 +173,14 @@ async function mixed(broker: HostedAuthFixture, account: HostedAuthAccount) {
       rows: [{ fact: gain, subject: "fixture.gain" }, { fact: retained, subject: "fixture.retained" }] }] };
   const rules = [rule("01", { tags: [], except: ["team:eng"] }), rule("02", { who: child })];
   const grants = [grant("owner", owner), grant("independent", retained)];
+  const controls: Control[] = [policyClose(reader), { kind: "hold", profile: null, lineage: null,
+    placement: "policy-reader", generation: "policy-reader-1", rights: [gain] }, { kind: "hold", profile: profile.id, lineage: profile.lineage,
+    placement: "mediated", generation: "g1", rights: [gain] }];
+  return { owner, reader, gain, retained, profile, rules, grants, controls };
+}
+
+async function mixed(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { owner, reader, gain, retained, profile, rules, grants, controls: mixedControls } = mixedInventory();
   for (const redundancyOnly of [false, true]) {
     const trace: Trace[] = [];
     const gate6 = pathAuthority(trace);
@@ -177,9 +188,7 @@ async function mixed(broker: HostedAuthFixture, account: HostedAuthAccount) {
       rules, grants: redundancyOnly ? [...grants, grant("backup", reader)] : grants, removable: redundancyOnly ? ["backup"] : [],
       profiles: [profile], childOwner: alice.id, guarantee: emptyGuarantee, extraEvidence: { gate6 },
     });
-    const controls: Control[] = redundancyOnly ? [] : [policyClose(reader), { kind: "hold", profile: null, lineage: null,
-      placement: "policy-reader", generation: "policy-reader-1", rights: [gain] }, { kind: "hold", profile: profile.id, lineage: profile.lineage,
-      placement: "mediated", generation: "g1", rights: [gain] }];
+    const controls = redundancyOnly ? [] : mixedControls;
     try {
       const original = await f.register(alice, "7");
       const basis = await pin(f), before = await f.read();
@@ -202,6 +211,36 @@ async function mixed(broker: HostedAuthFixture, account: HostedAuthAccount) {
       assert.deepEqual(await f.read(), before);
       assert.equal(f.releases(), 0);
       await assertNoEdit(f, before, 0);
+    } finally { await f.close(); }
+  }
+}
+
+async function partialInstalls(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { controls, profile, rules, grants } = mixedInventory();
+  for (const fail of [true, false]) {
+    const trace: Trace[] = [];
+    const gate6 = pathAuthority(trace, { ...(fail ? { fail: "mediated" } : { hidden: "mediated" }), beforeRetire: async (fence) => {
+      const { head } = await f.read();
+      assert.equal(head.fence, fence);
+      assert.equal(Object.values(head.registrations)[0]?.terminal?.kind, "stop");
+    } });
+    const { f } = await effectFixture(broker, account, { profiles: [profile], rules, grants,
+      childOwner: alice.id, guarantee: emptyGuarantee, extraEvidence: { gate6 } });
+    try {
+      const original = await f.register(alice, "7");
+      const basis = await pin(f), before = await f.read();
+      const operation = operationOf(f, original, before);
+      const terminal = { kind: "stop", reason: "K", phase: "projected", ceiling: "cap-2", revision: "7",
+        at: before.head.now, predecessor: before.position };
+      assert.deepEqual(await decide(f, original, basis), { kind: "stopped", reason: "K", terminal, application: reply(original.transportId, "K") });
+      assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1, registrations: {
+        [original.key]: { ...before.head.registrations[original.key], terminal },
+      } } });
+      assert.deepEqual(await f.call(alice, "observe", "retry", undefined, "7"), reply("retry", "K"));
+      assert.deepEqual(trace, [["generations"], ...controls.map((control) => ["register", control, operation]),
+        ...controls.map((control) => ["acquire", control, operation]), ["generations"], ...controls.map((control) => ["inspect", control]),
+        ...controls.slice(0, 2).map((control) => ["retire", control, operation])]);
+      await assertNoEdit(f, before, 1);
     } finally { await f.close(); }
   }
 }
