@@ -61,8 +61,10 @@ export function assertManagedParentContinuity(read: Reader, space: string, edge:
     seen.add(parent.lifecycleUid);
     const row = read(parent.owner, parent.actor);
     const occurrence = captureGrantOccurrence(dir, { owner: parent.owner, actor: parent.actor, uid: parent.lifecycleUid });
-    if (!row || row.lifecycleUid !== parent.lifecycleUid || occurrence?.grantOccurrence !== parent.grantOccurrence)
+    if (!row || row.lifecycleUid !== parent.lifecycleUid || occurrence?.grantOccurrence !== parent.grantOccurrence) {
+      if (allowUnattested && seen.size === 2) return false;
       return deny("no longer names the original parent grant");
+    }
     assertBound(link.grantOccurrence, parent, row, { ...link.child, ...link.ceiling }, enabled);
     // Interactive grants are operator-authored. A parentless managed grant without proof is not a root.
     if (row.kind === "interactive" && row.parent === undefined) return true;

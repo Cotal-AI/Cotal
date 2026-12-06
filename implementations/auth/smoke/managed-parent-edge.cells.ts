@@ -21,6 +21,17 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
   const root = grantActor(dir, { owner, actor: "delegator", ...ceiling });
   const rootCaller = { owner, actor: root.actor, uid: root.lifecycleUid! };
   const rootOccurrence = captureGrantOccurrence(dir, rootCaller)?.grantOccurrence;
+  const malformedCeilings = [
+    { scope: "admin", allowSubscribe: [], allowPublish: [] },
+    { scope: ["admin", 1], allowSubscribe: [], allowPublish: [] },
+    { scope: ["admin"], allowSubscribe: ["a.>.b"], allowPublish: [] },
+    { scope: ["admin"], allowSubscribe: [], allowPublish: [], extra: true },
+  ];
+  for (const [index, raw] of malformedCeilings.entries()) {
+    const key = `malformed-ceiling-${index}`;
+    recordParentAdmission(dir, space, "spawn", key, { ...captureGrantOccurrence(dir, rootCaller)!, ceiling: raw as never });
+    check("malformed persisted delegation ceiling cannot attest", readParentAdmission(dir, space, "spawn", key)?.ceiling === undefined);
+  }
   const handoffs = await kvm.open(epAuthBucket(space));
   let live = true;
   let checked = 0;
@@ -62,8 +73,14 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
       tokenHash: "a".repeat(64), custody: { kind: "remote-manager" as const, instanceId: "a".repeat(26) } };
     nc.publish(subject);
     await nc.flush();
-    const request = { space, instanceId: child.custody.instanceId, target: child,
-      ...(proven ? { spawn: { served: subject } } : { actor: parent.actor }) } as RemoteManagedAgentEnrollmentRequest;
+    const request: RemoteManagedAgentEnrollmentRequest = {
+      v: 1, kind: "manager-managed-agent-enrollment", space, actor: parent.actor,
+      instanceId: child.custody.instanceId, managerLifecycleUid: mintLifecycleUid(), requestId: mintLifecycleUid(),
+      registrationProof: `sha256:${"a".repeat(64)}`, serveEpoch: 1,
+      identities: { supervisor: { id: "fixture-supervisor" }, executor: { id: "fixture-executor" },
+        serve: { id: "fixture-serve" }, goalWriter: { id: "fixture-goals" }, sessionLedger: { id: "fixture-sessions" } },
+      target: { actor, tokenHash: child.tokenHash }, ...(proven ? { spawn: { served: subject } } : {}),
+    };
     const spawner = await resolveRemoteSpawner({ request, owner, takeObserved: async key => observed.delete(key), readAdmission: async () => undefined });
     const verified = spawner.proof && await verifyIssuedSpawnDelegation(issued, async source => ledgerActorSourceIsLive(dir)(source),
       space, spawner.proof.caller, subject);
@@ -92,8 +109,9 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
   await rejects("a reused ancestor alias does not repair the original parent edge", () => delegate(middle, "reused"));
   await rejects("a retained child cannot adopt a successor at its ancestor's alias", retained);
   const current = grantActor(dir, { owner, actor: root.actor, ...ceiling });
-  await rejects("a parent change after observation cannot attest the new grant", () => delegate(current, "raced", true, () => {
+  const raced = await delegate(current, "raced", true, () => {
     grantActor(dir, { owner, actor: current.actor, lifecycleUid: current.lifecycleUid, ...ceiling });
-  }));
+  });
+  check("a parent change after observation cannot attest the new grant", raced.originalDelegation === undefined);
   sub.unsubscribe();
 }
