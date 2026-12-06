@@ -1031,7 +1031,7 @@ async function performLocalOnlyLogoutSteps(opts: {
   } catch {
     const prior = [
       serviceStores.length ? "Cotal cleared shared Manager service sign-ins." : "",
-      removedRegistrations.length ? `Cotal removed catalog spaces: ${removedRegistrations.join(", ")}.` : "",
+      removedRegistrations.length ? `Cotal removed these spaces from this computer: ${removedRegistrations.join(", ")}.` : "",
     ].filter(Boolean).join(" ");
     return localOnlyFailure(`${prior ? `${prior} ` : ""}Cotal couldn't confirm that local sign-out finished.`, disconnectedSpaces, session !== undefined);
   }
