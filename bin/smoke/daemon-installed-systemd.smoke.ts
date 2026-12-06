@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -147,6 +147,14 @@ async function runCell(label: Cell, registry: string) {
       assert.ok(isLinuxServiceNode(daemonHome, node));
       verifyLinuxServiceNode(daemonHome, node);
       assert.equal(createHash("sha256").update(readFileSync(node)).digest("hex"), createHash("sha256").update(readFileSync(process.execPath)).digest("hex"), "the unit's private Node matches the root-owned Node");
+    }
+    // A refused entry is named by path only. Print what the guard saw, so a failure names its cause.
+    const refused = /unprotected execution entry: (\S+)/.exec(status.runtimeNotice ?? "")?.[1];
+    if (refused) {
+      const path = lstatSync(refused, { throwIfNoEntry: false }) ? refused : refused.replace(/[.,;:]$/, "");
+      const info = lstatSync(path, { throwIfNoEntry: false });
+      const kind = !info ? "missing" : info.isSymbolicLink() ? `link to ${readlinkSync(path)}` : info.isDirectory() ? "directory" : "file";
+      console.error(`${manager} refused entry ${path}: ${kind}${info ? `, mode ${(info.mode & 0o7777).toString(8)}, uid ${info.uid}` : ""}; this process uid ${process.getuid?.()}, umask ${process.umask().toString(8)}`);
     }
     assert.equal(status.runtimeNotice, undefined);
     assert.equal(status.hostedHandoff, true, `${manager} uses a rolling worker`);

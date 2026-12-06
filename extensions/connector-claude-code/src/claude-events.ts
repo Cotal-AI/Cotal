@@ -24,6 +24,9 @@ export class ClaudeEventHolder extends AguiEmitterHolder<Merged<ClaudeEntry>, un
 
 export interface ClaudeEventPlane {
   events: ClaudeEventHolder;
+  /** The run this plane has open, on the session it reads, with the id of the prompt that opened it
+   *  (`ClaudeMapper.openTurn`): the run a `steer` may name. */
+  openTurn(): { threadId: string; runId: string; promptId: string } | undefined;
   /** Journal reply text the mod relayed. Dropped until the plane has adopted its transcript. */
   deltas(list: readonly ClaudeTextDelta[]): void;
   stop(): void;
@@ -51,6 +54,7 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
   const workspaceRoot = resolveEventsStateRoot(env);
   let source = initialSource;
   let mapper: ClaudeMapper | undefined;
+  let thread: string | undefined;
   let streamPrimer: ClaudeStreamPrimer | undefined;
   const journal = new StreamJournal({
     path: async (threadId) => (await ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId })).deltaJournalPath,
@@ -73,6 +77,7 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
     };
     // Said once per value: every prompt of that provenance would repeat it.
     const unmeasured = new Set<string>();
+    thread = threadId;
     mapper = createClaudeMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, stream,
       onUnmeasured: (what) => {
         if (unmeasured.has(what)) return;
@@ -98,6 +103,10 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
   events.endStreams = () => journal.endStreams();
   return {
     events,
+    openTurn: () => {
+      const turn = mapper?.openTurn();
+      return turn && thread !== undefined ? { threadId: thread, ...turn } : undefined;
+    },
     deltas: (list) => journal.deltas(list),
     stop: () => stop.abort(),
   };

@@ -717,7 +717,7 @@ const appsScenarios = [
     assert.equal(await viewTab(page, "Agent apps").getAttribute("aria-selected"), "true");
     assert.deepEqual(await page.evaluate(() => window.__renderState.connectionActions), ["login"]);
     await viewTab(page, "Home").click();
-    assert.equal(await page.locator("#connection-title").textContent(), "Welcome to Cotal");
+    assert.equal(await page.locator("#connection-title").textContent(), "Approve sign-in in your browser");
     await openAppsDuringSetup(page);
   } },
   { name: "agent-apps-other-copy", state: { appManagement: "other-copy", agentApps: noApps }, act: openAppsDuringSetup, expect: async page => {
@@ -912,8 +912,8 @@ export const scenarios = [
       ] : []);
     },
   })),
-  // One scenario per row state a saved refusal can produce. Each row shows one plain sentence and one
-  // button that acts, and nothing in the window carries a service sentence, address or command.
+  // Each saved refusal shows a plain sentence and offers Remove alongside any fix.
+  // The window carries no service sentence, address or command.
   ...[
     { state: "held", saved: ["The local space connection is held by https://cloud.cotal.ai/api/auth.", "The local space connection is held by https://cloud.cotal.ai/api/auth."], text: "This space is set up under another sign-in on this computer.", label: "Remove" },
     { state: "no-app", saved: ["no available application"], text: "No agent app is installed.", label: "Set up agent apps" },
@@ -921,7 +921,7 @@ export const scenarios = [
     { state: "starting", saved: ["Manager is not answering"], text: "Starting this space. Cotal keeps trying by itself.", label: "Check again", managerReason: "Manager exited (code 1)" },
     { state: "unreachable", saved: ["unreachable"], text: "Can't reach this space. Cotal keeps trying by itself.", label: "Check again" },
     { state: "removal-failed", saved: ["disconnect refused; inspect daemon status before retrying"], text: "Couldn't remove this space from this computer. Cotal keeps trying by itself.", label: "Check again" },
-    { state: "unknown", saved: ["NEVER_SEEN_REFUSAL: run `cotal daemon setup --space acme-team`"], text: "Can't connect this space.", label: "Check again" },
+    { state: "unknown", saved: ["NEVER_SEEN_REFUSAL: run `cotal daemon setup --space acme-team`"], text: "Can't connect this space.", label: "Repair" },
   ].map(({ state, saved, text, label, managerReason }) => ({
     name: `space-row-${state}`,
     state: { installed: true, signedIn: true, multiple: saved.length > 1, account: { mode: "account", hostSupport: "supported", spaces: saved.map((lastRefusal, index) => ({ space: index ? "research" : "acme-team", desired: true, observed: "not-requested", lastRefusal })) }, ...(managerReason ? { managers: [{ space: "acme-team", state: "starting", restarts: 1, reason: managerReason, next: "read `cotal daemon status --space acme-team`; the daemon will retry" }] } : {}) },
@@ -931,7 +931,7 @@ export const scenarios = [
       assert.equal(await rows.count(), saved.length);
       for (let index = 0; index < saved.length; index++) {
         assert.equal(await rows.nth(index).locator("small").last().textContent(), text);
-        assert.deepEqual(await rows.nth(index).locator("button").allTextContents(), [label]);
+        assert.deepEqual(await rows.nth(index).locator("button").allTextContents(), label === "Remove" ? [label] : [label, "Remove"]);
       }
       assert.doesNotMatch(await page.locator("main").textContent(), /`|\bcotal [a-z]|https?:\/\/|held by|inspect |\bManager\b/);
       const statusReads = await page.evaluate(() => window.__renderState.statusRequests ?? 0);
@@ -943,11 +943,12 @@ export const scenarios = [
         assert.equal(await page.evaluate(() => window.__renderState.accountRequests.filter(row => row.op === "service-disconnect").length), 0, "Cancel removes nothing");
         return;
       }
-      await rows.first().locator("button").click();
+      await rows.first().locator("button", { hasText: label }).click();
       if (label === "Check again") await page.waitForFunction(count => (window.__renderState.statusRequests ?? 0) > count, statusReads);
       if (label === "Sign in") await page.waitForFunction(() => window.__renderState.logins === 1);
       if (label === "Set up agent apps") await page.locator("#apps-panel:not([hidden])").waitFor();
-      if (label !== "Remove") assert.equal(await page.evaluate(() => window.__renderState.accountRequests.filter(row => row.op === "service-disconnect").length), 0, "a fixing button never removes the space");
+      if (label === "Repair") await page.waitForFunction(() => window.__renderState.repairPlans === 1);
+      assert.equal(await page.evaluate(() => window.__renderState.accountRequests.filter(row => row.op === "service-disconnect").length), 0, "a fixing button never removes the space");
     },
   })),
   (() => {
@@ -1026,13 +1027,10 @@ export const scenarios = [
   })(),
   ...[false, true].map(hosted => {
     const fix = { step: "service-running", outcome: "fix", found: "The background service needs to restart.", change: "Restart the background service." };
-    const stale = {
-      step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: hosted ? "cotal_cloud" : "demo",
-      ...(hosted ? {} : { disconnected: true }), found: `An old registration is still in ${hosted ? "cotal_cloud" : "demo"}.`,
-    };
+    const stale = { step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space: "cotal_cloud", found: "An old registration is still in cotal_cloud." };
     return { name: `repair-registration-${hosted ? "used" : "unused"}`, state: {
       installed: true, connected: true, repairPlan: { digest: "e".repeat(64), steps: [fix] },
-      repairApply: { repaired: false, steps: [{ ...fix, changed: "The background service was restarted." }], remaining: [stale] },
+      repairApply: { repaired: !hosted, steps: [{ ...fix, changed: "The background service was restarted." }], remaining: hosted ? [stale] : [] },
     }, act: async page => {
       await page.evaluate(() => window.__emitTauri("desktop-open-repair", null));
       await page.locator("#repair-apply:visible").click();
@@ -1816,7 +1814,7 @@ export const scenarios = [
     assert.equal(await page.locator("#repair-panel").isVisible(), false);
     assert.equal(await page.locator("#sidebar-status-word").textContent(), failed ? "Can't connect" : "Starting");
     assert.notEqual(await page.locator("#connection-title").textContent(), "This computer is connected");
-    assert.deepEqual(await page.locator('[data-space="cotal_cloud"] button').allTextContents(), failed ? ["Check again"] : []);
+    assert.deepEqual(await page.locator('[data-space="cotal_cloud"] button').allTextContents(), failed ? ["Check again", "Remove"] : ["Remove"]);
   } })),
   ...[
     ["offline", "No internet connection", "Cotal reconnects by itself when this computer is back online.", "Offline", "this computer cannot look up cotal.cloud (ENOTFOUND)", "No internet connection"],
@@ -1859,7 +1857,7 @@ export const scenarios = [
   })),
   ...["connected-label", "settings-label", "add-space", "approval-copy"].map(mode => ({
     name: `audit-account-${mode}`,
-    state: mode === "approval-copy" ? { installed: true, signedIn: true, serviceState: "approval-pending" } : { installed: true, signedIn: true, connected: true, multiple: true, account: { mode: "account", hostSupport: "supported", label: "david@cotal.ai", spaces: [{ space: "acme-team", desired: true, observed: "connected" }, ...(mode === "add-space" ? [] : [{ space: "research", desired: true, observed: "starting" }])] } },
+    state: mode === "approval-copy" ? { installed: true, signedIn: true, serviceState: "approval-pending" } : { installed: true, signedIn: true, connected: true, multiple: true, account: { mode: "account", hostSupport: "supported", idpUrl: "https://cloud.cotal.ai/api/auth", label: "david@cotal.ai", spaces: [{ space: "acme-team", desired: true, observed: "connected" }, ...(mode === "add-space" ? [] : [{ space: "research", desired: true, observed: "starting" }])] } },
     act: async page => {
       if (mode === "settings-label") await page.click("#view-settings");
       if (mode === "add-space") await page.click("#another-space");
@@ -2335,7 +2333,7 @@ export const scenarios = [
     const row = page.locator('[data-testid="connected-space-row"]');
     assert.equal(await row.count(), 1);
     assert.equal(await row.locator("strong").textContent(), "Acme team");
-    assert.equal(await row.locator("button").textContent(), "Check again");
+    assert.deepEqual(await row.locator("button").allTextContents(), ["Check again", "Remove"]);
     assert.match(await row.locator(".space-state").textContent(), /Couldn't remove this space from this computer/);
     assert.equal(await page.locator("#other-spaces").isVisible(), false);
     assert.equal(await page.locator("#sidebar-status-word").textContent(), "Can't connect");
@@ -2350,7 +2348,7 @@ export const scenarios = [
     const row = page.locator('[data-testid="connected-space-row"]');
     assert.equal(await row.count(), 1);
     assert.equal(await row.locator("strong").textContent(), "Acme team");
-    assert.equal(await row.locator("button").textContent(), "Move to this account");
+    assert.deepEqual(await row.locator("button").allTextContents(), ["Move to this account", "Remove"]);
     assert.match(await row.locator(".space-state").textContent(), /another sign-in on this computer/);
     assert.equal(await page.locator("#other-spaces").isVisible(), false);
     assert.equal(await page.locator("#sidebar-status-word").textContent(), "Can't connect");
@@ -2359,7 +2357,9 @@ export const scenarios = [
   { name: "removed-refusal-clears", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
     { space: "acme-team", desired: true, observed: "removed on this computer", lastRefusal: "local removal could not stop the space; inspect daemon status" },
   ] } }, expect: async page => {
-    assert.equal(await page.locator('[data-testid="connected-space-row"]').count(), 1);
+    const row = page.locator('[data-testid="connected-space-row"]');
+    assert.equal(await row.count(), 1);
+    assert.deepEqual(await row.locator("button").allTextContents(), ["Check again", "Remove"]);
     assert.equal(await page.locator("#sidebar-status-word").textContent(), "Can't connect");
     await page.evaluate(() => {
       const row = window.__renderState.account.spaces.find(item => item.space === "acme-team");
@@ -2952,7 +2952,8 @@ export const scenarios = [
   ] } }, expect: async page => {
     const row = page.locator('#connected-spaces [data-space="acme-team"]');
     assert.match(await row.textContent(), /The installed release takes effect the next time the background service starts\./);
-    assert.equal(await row.locator("button").count(), 1);
+    assert.equal(await row.locator("button").count(), 2);
+    assert.equal(await row.locator("button", { hasText: /^Remove$/ }).isVisible(), true);
     assert.equal(await row.getByRole("button", { name: /Restart background service/ }).isVisible(), true);
   } },
   { name: "welcome", state: {} },

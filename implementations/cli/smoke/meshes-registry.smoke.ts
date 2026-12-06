@@ -1082,10 +1082,12 @@ try {
     one.env?.outcome === "ok" && (one.exitCode ?? 0) === 0 && one.env.target?.idp === liveIdp && one.env.result.accounts.length === 1, one);
   const allFailed = await synced({ idp: deadIdp });
   check("sync with no account refreshed is refused DEPENDENCY_UNAVAILABLE", allFailed.thrown?.code === "DEPENDENCY_UNAVAILABLE" && allFailed.env === undefined, allFailed);
-  check("the scoped sync retry names only the selected provider", isCommandFailure(allFailed.thrown) && allFailed.thrown.remedy?.includes(`\`cotal sync --idp ${deadIdp}\``) === true, allFailed);
+  const { displayCmd } = await import("../src/lib/self-exec.js");
+  const launcher = displayCmd({ fromAnyFolder: true });
+  check("the scoped sync retry names only the selected provider", isCommandFailure(allFailed.thrown) && allFailed.thrown.remedy?.endsWith(`then run \`${launcher} sync --idp ${deadIdp} --json\` again`) === true, allFailed);
   unscopedResults = [deadResult];
   const unscoped = await synced({});
-  check("an unscoped sync still suggests retrying all accounts", isCommandFailure(unscoped.thrown) && unscoped.thrown.remedy?.includes("`cotal sync`") === true, unscoped);
+  check("an unscoped sync still suggests retrying all accounts", isCommandFailure(unscoped.thrown) && unscoped.thrown.remedy?.endsWith(`then run \`${launcher} sync --json\` again`) === true, unscoped);
   const none = await synced({ idp: "https://none.example/api/auth" });
   check("sync with no signed-in account reports none: ok, an empty list", none.env?.outcome === "ok" && none.env.result.accounts.length === 0, none);
   const human = await capture(() => sync({ positionals: [], values: { idp: liveIdp }, raw: [] }));

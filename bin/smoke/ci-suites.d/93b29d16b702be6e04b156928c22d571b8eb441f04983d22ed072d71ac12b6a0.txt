@@ -1,2 +1,0 @@
-# The Browser Use endpoint on the user-auth path: owner approval, drive grant, watch refusal, session ownership and shutdown stops.
-smoke:browser-use-hosted

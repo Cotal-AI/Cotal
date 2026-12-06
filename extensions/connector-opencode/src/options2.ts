@@ -23,7 +23,7 @@ import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
 export const MODE_AGENTS = { default: "cotal", plan: "cotal-plan" } as const;
 export type OpenCodeMode = keyof typeof MODE_AGENTS;
 
-/** The plan agent's own instruction, which the launch appends to the persona the seat already sends. */
+/** The plan agent's instruction, separate from the Cotal session instructions. */
 export const PLAN_PROMPT =
   "You are in plan mode. Read, search and discuss, and write the plan for the change, but do not edit files or run shell commands. When the plan is agreed, the owner switches you back to default mode to carry it out.";
 

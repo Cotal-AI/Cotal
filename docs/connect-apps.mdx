@@ -56,7 +56,7 @@ For containers, see the [deployment example](https://github.com/Cotal-AI/Cotal/b
 
 | Connector | Inbound delivery and steering | Cotal tool transport | Event plane |
 | --- | --- | --- | --- |
-| Claude Code | Managed hooks drain at turn start and use idle nudges. Personal native sessions also deliver at supported busy boundaries. | stdio MCP | Supported, with streamed text while its mod runs |
+| Claude Code | Managed hooks drain at turn start and use idle nudges. Personal native sessions also deliver at supported busy boundaries. An owner's words join a running turn after its next tool call or at its end. | stdio MCP | Supported, with streamed text while its mod runs |
 | OpenCode | Injects a turn. No mid-turn steering. | In-process plugin tools | Supported, with streamed text |
 | Codex | Wakes a turn and steers connector-started turns. External turns defer automatic delivery. | Loopback MCP with a per-host bearer | Supported |
 | Hermes | Creates a fresh agent for each message. | Private Unix socket or a Windows named pipe restricted to the seat's user | Completed-message events |

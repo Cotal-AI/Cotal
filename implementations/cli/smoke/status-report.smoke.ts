@@ -22,7 +22,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { delimiter, dirname, join, sep } from "node:path";
 import { assertSmokeSandboxDown, createSuite, freePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, beginMaintenanceCut, canonicalLocalProcessPath, findMesh, recordMesh, releaseMaintenanceLock, renderReport, WEB_PIDFILE, writeMaintenanceResumeDocument } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, beginMaintenanceCut, canonicalLocalProcessPath, DELIVERY_PIDFILE, findMesh, MANAGER_PIDFILE, recordMesh, releaseMaintenanceLock, renderReport, WEB_PIDFILE, writeMaintenanceResumeDocument } from "@cotal-ai/workspace";
 import { statusView } from "../src/commands/status.js";
 import { restoreNextStep } from "../src/lib/restore.js";
 import { displayCmd } from "../src/lib/self-exec.js";
@@ -244,6 +244,20 @@ if (!brokerDisplayOnly) {
     unreadable.stdout.includes(`pidfile unreadable · cannot read ${webPid}: EISDIR`), shown(unreadable));
   check("the component row names the unreadable web pidfile",
     component(unreadable, "web").includes(`pidfile unreadable: cannot read ${webPid}: EISDIR`), component(unreadable, "web"));
+}
+if (!brokerDisplayOnly) for (const [component, template] of [["manager", MANAGER_PIDFILE], ["delivery", DELIVERY_PIDFILE]] as const) {
+  const { home, run } = sandbox(), space = "runtime-record";
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  const registered = run(["space", "add", space, "--root", home, "--mode", "open", "--server", server, "--force", "--json"]);
+  const args = ["status", "--space", space];
+  const before = run([...args, "--json"]);
+  check(`${component} scope control: missing record permits a complete inventory`, registered.status === 0 && before.status === 0 && before.envelope?.completeness === "complete", shown(before));
+  const path = canonicalLocalProcessPath(template, { root: home, space });
+  mkdirSync(path);
+  const json = run([...args, "--json"]), report = json.envelope;
+  check(`unreadable ${component} record leaves the folder runtime inventory partial`, json.status === 4 && report?.completeness === "partial" && report.error?.code === "OPERATION_PARTIAL" && report.result?.folder.processes === null && report.warnings.some(w => w.code === "FOLDER_RUNTIME_UNREADABLE" && w.message.includes(path)), shown(json));
+  const health = run([...args, "--components"]);
+  check(`component health still refuses the unreadable ${component} record`, health.status === 3 && new RegExp(`^\\s*${component}\\s+refused`, "m").test(health.stdout) && statSync(path).isDirectory(), shown(health));
 }
 if (!pidfileOnly) {
 let brokerDisplayCases = 0;

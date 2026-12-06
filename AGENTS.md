@@ -169,10 +169,6 @@ The `cotal` binary does not start it yet.
 registered endpoint that agents call with `cotal_describe` and `cotal_invoke`, plus the
 `cotal linear` operator command. A `cotal ext`-installable package that peer-depends on core +
 workspace.
-- `**@cotal-ai/browser-use**` (`implementations/browser-use`): serves hosted Browser Use browser
-sessions as a registered endpoint that granted agents drive while a person watches, plus the
-`cotal browser-use serve` operator command. A `cotal ext`-installable package that peer-depends on
-core + workspace.
 - `**@cotal-ai/manager**` (`implementations/manager`): the agent supervisor: spawns and manages
 nodes via a pluggable Runtime (`pty` built-in; `tmux`, `cmux`, `orca`, and `herdr` via extensions), with `spawn --detach`/`stop`/`ps`/`attach`
 (attach streams over a mesh session) and a credentialed local HTTP console.
