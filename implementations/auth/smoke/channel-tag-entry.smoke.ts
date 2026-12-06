@@ -8,7 +8,7 @@ import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { credsFromJwt, isCasLoss, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
-import type { RegistrationHead } from "../src/channel-tag-store.js";
+import type { Registration, RegistrationHead } from "../src/channel-tag-store.js";
 import type { EntryAuthority, EntryResult, Requester } from "../src/channel-tag-entry.js";
 
 const { check, finish, passed, failed } = createSuite();
@@ -45,12 +45,16 @@ const replies = {
   C: ["conflict", "policy operation ID bound to different input"], A: ["failed-precondition", "policy change did not commit"],
 } as const;
 type Expected = keyof typeof replies | "silent" | "registered";
+function expectedReply(transportId: string, expected: keyof typeof replies) {
+  const [code, message] = replies[expected];
+  return { kind: "reply", reply: { v: 1, id: transportId, ok: false, error: { code, message, outcome: "not-executed" } } };
+}
 const enc = new TextEncoder();
 const modules = await Promise.all([import("../src/channel-tag-entry.js"), import("../src/channel-tag-store.js")])
   .catch((error: unknown) => ({ missing: error }));
 let fixtures = 0, invocations = 0;
 
-async function fixture(capacity = 20, maxValueSize?: number) {
+async function fixture(capacity: number | null = 20, maxValueSize?: number) {
   const bucket = `tag_entry_${++fixtures}`;
   const rawKv = await new Kvm(writer).create(bucket, { history: 16, ...maxValueSize && { maxValueSize } });
   const stream = `KV_${bucket}`;
@@ -67,7 +71,9 @@ async function fixture(capacity = 20, maxValueSize?: number) {
     assert(row, "fixture head must exist in the broker");
     return { revision: row.seq, head: row.json<RegistrationHead>() };
   };
-  const edit = async (patch: Partial<RegistrationHead>) => {
+  const edit = async (patch: Partial<Omit<RegistrationHead, "registrations">> & {
+    registrations?: Record<string, Omit<Registration, "stop"> & { stop?: "A" | "F" }>;
+  }) => {
     const { head, revision } = await read();
     await kv.update("entry.v1", JSON.stringify({ ...head, ...patch }), revision);
   };
@@ -81,6 +87,7 @@ async function fixture(capacity = 20, maxValueSize?: number) {
   let beforeWrite: ((issue: () => Promise<number>) => Promise<number>) | undefined;
   let beforeHandoff: (() => Promise<void>) | undefined;
   let safe = true, history = true, cap = "cap-1";
+  let routeRequester: Requester | undefined;
   const storage = () => store.openChannelTagEntryStore({ manager, bucket, created, space: account.space,
     historyProved: () => history,
     kv: { update: (name, data, revision) => {
@@ -100,11 +107,11 @@ async function fixture(capacity = 20, maxValueSize?: number) {
       abandoned.push(attempt);
       if (recoverOnRelinquish) reconciliation = store.recoverChannelTagEntries(authority.store, attempt);
     },
-    atHandoff: async (_requester, release) => {
+    atHandoff: async (requester, release) => {
       const hook = beforeHandoff;
       beforeHandoff = undefined;
       await hook?.();
-      return release(safe);
+      return release(safe && (routeRequester === undefined || isDeepStrictEqual(requester, routeRequester)));
     },
   };
   const call = async (input: Uint8Array | string | object, expected: Expected, n: number, requester: Requester = person, stops = 0, transportId = `request-${++invocations}`) => {
@@ -114,11 +121,7 @@ async function fixture(capacity = 20, maxValueSize?: number) {
     if (expected === "registered") {
       assert.equal(result.kind, "registered", "fresh submit must produce one private verified Reg, no reply");
     } else {
-      const reply = expected === "silent" ? { kind: "silent" } : {
-        kind: "reply", reply: { v: 1, id: transportId, ok: false, error: {
-          code: replies[expected][0], message: replies[expected][1], outcome: "not-executed",
-        } },
-      };
+      const reply = expected === "silent" ? { kind: "silent" } : expectedReply(transportId, expected);
       assert.deepEqual(result, reply);
     }
     const after = await read();
@@ -137,7 +140,8 @@ async function fixture(capacity = 20, maxValueSize?: number) {
     beforeHandoff: (fn: typeof beforeHandoff) => { beforeHandoff = fn; },
     recoverOnRelinquish: () => { recoverOnRelinquish = true; },
     reconciliation: () => reconciliation,
-    route: (value: boolean) => { safe = value; }, history: (value: boolean) => { history = value; }, ceiling: (value: string) => { cap = value; },
+    route: (value: boolean, requester?: Requester) => { safe = value; routeRequester = requester; },
+    history: (value: boolean) => { history = value; }, ceiling: (value: string) => { cap = value; },
     restart: async () => {
       await writer.close();
       await inspector.close();
@@ -163,7 +167,7 @@ async function assertPolicy() {
   assert.equal(state.last_seq, policyRevision, "no transient policy writes");
 }
 
-async function cell(name: string, run: (f: Fx) => Promise<void>, capacity?: number, maxValueSize?: number) {
+async function cell(name: string, run: (f: Fx) => Promise<void>, capacity?: number | null, maxValueSize?: number) {
   try { await run(await fixture(capacity, maxValueSize)); await assertPolicy(); check(name, true); }
   catch (error) { check(name, false, error instanceof Error ? error.stack : String(error)); }
 }
@@ -484,13 +488,218 @@ async function recoveryCells() {
   });
 }
 
+async function rulingRegistrationCells() {
+  await cell("Ruling1: private registration leaves a continuing owner", async ({ call, entry, authority, read, abandoned, beforeHandoff }) => {
+    beforeHandoff(async () => { assert.fail("verified registration must not release an application reply"); });
+    const original = await call(args(), "registered", 1, person, 0, "private-coordinate");
+    assert.equal(original.kind, "registered");
+    const saved = await read();
+    const [coordinate, row] = Object.entries(saved.head.registrations)[0]!;
+    assert.deepEqual(original, { kind: "registered", key: coordinate, attempt: row.attempt, writer: row.writer,
+      requester: person, transportId: "private-coordinate" });
+    assert.equal(row.owner, authority.owner);
+    assert.equal(saved.head.fence, 0);
+    // The verified registration already completed; ending the non-dispatch fixture does not release its owner.
+    beforeHandoff(undefined);
+    assert.deepEqual(await entry.continueOriginalChannelTagEntry(authority, original), { kind: "silent" });
+    await call(observe(), "U", 1);
+    assert.deepEqual(abandoned, []);
+    assert.deepEqual(await read(), saved);
+  });
+  await cell("Ruling1: proved owner loss is a separate recovery cut", async ({ call, store, authority, read, abandoned }) => {
+    await call(args(), "registered", 1);
+    const saved = await read();
+    const [coordinate, row] = Object.entries(saved.head.registrations)[0]!;
+    assert.deepEqual(abandoned, []);
+    const provedLostOwner = { owner: row.owner };
+    assert.equal(await store.recoverChannelTagEntries(authority.store, provedLostOwner), "reconciled");
+    const recovered = await read();
+    assert.deepEqual(recovered, { revision: saved.revision + 1, head: { ...saved.head, fence: saved.head.fence + 1,
+      registrations: { [coordinate]: { ...row, stop: "A" } } } });
+    await call(observe(), "A", 1, person, 1);
+    assert.equal(await store.recoverChannelTagEntries(authority.store, provedLostOwner), "reconciled");
+    assert.deepEqual(await read(), recovered);
+  });
+  await cell("Ruling2: absent key with unreadable capacity refuses without append", async ({ call, beforeWrite, read, abandoned, projections }) => {
+    const before = await read();
+    assert.equal(before.head.capacity, null);
+    beforeWrite(async () => assert.fail("unproved capacity must not reach append"));
+    await call(args(), "V", 0);
+    assert.deepEqual(await read(), before);
+    assert.deepEqual(abandoned, []);
+    assert.deepEqual(projections, []);
+  }, null);
+}
+
+async function rulingFreshProjectionCells() {
+  await cell("Ruling3: verified Stop(F) selects F for the failed original", async ({ call, entry, authority, edit, read, route, projections }) => {
+    const original = await call(args(), "registered", 1);
+    assert.equal(original.kind, "registered");
+    const row = (await read()).head.registrations[original.key]!;
+    await edit({ registrations: { [original.key]: { ...row, stop: "F" } } });
+    const decided = await read();
+    const continueFailed: (authority: EntryAuthority, coordinate: typeof original, cut: "failed-projection") => Promise<EntryResult> =
+      entry.continueOriginalChannelTagEntry;
+    assert.deepEqual(await continueFailed(authority, original, "failed-projection"), expectedReply(original.transportId, "F"));
+    route(false);
+    assert.deepEqual(await continueFailed(authority, original, "failed-projection"), { kind: "silent" });
+    assert.deepEqual(projections, []);
+    assert.deepEqual(await read(), decided);
+  });
+  await cell("Ruling3: late Stop(F) cannot promote a selected U", async ({ call, entry, authority, store, read, edit, beforeHandoff, history, route, projections }) => {
+    const original = await call(args(), "registered", 1);
+    assert.equal(original.kind, "registered");
+    const row = (await read()).head.registrations[original.key]!;
+    const continueFailed: (authority: EntryAuthority, coordinate: typeof original, cut: "failed-projection") => Promise<EntryResult> =
+      entry.continueOriginalChannelTagEntry;
+    await edit({ registrations: { [original.key]: { ...row, stop: "F" } } });
+    const decided = await read();
+    history(false);
+    beforeHandoff(async () => { history(true); });
+    assert.deepEqual(await continueFailed(authority, original, "failed-projection"), expectedReply(original.transportId, "U"));
+    history(false);
+    route(false);
+    beforeHandoff(async () => { history(true); });
+    assert.deepEqual(await continueFailed(authority, original, "failed-projection"), { kind: "silent" });
+    assert.deepEqual(projections, []);
+    route(true);
+    await call(observe(), "F", 1);
+    assert.deepEqual(projections, ["entry:build:cap-1", "handoff:build:cap-1"]);
+    assert.equal(await store.recoverChannelTagEntries(authority.store, { owner: row.owner }), "reconciled");
+    assert.deepEqual(await read(), decided);
+  });
+}
+
+async function rulingAppendCells() {
+  for (const safe of [true, false]) {
+    await cell(`Ruling4: uncertain loser keeps its ${safe ? "U" : "silence"} across recovery`, async (f) => {
+      f.beforeWrite(async () => { throw ambiguous(); });
+      const empty = await f.read();
+      f.beforeHandoff(async () => {
+        assert.equal(f.abandoned.length, 1, "relinquish before handoff");
+        const winner = await f.entry.enterChannelTagWrite({ ...f.authority, owner: "another-owner" }, {
+          raw: enc.encode(JSON.stringify(args({ tag: "team:ops" }))), requester: person, transportId: "winner",
+        });
+        assert.equal(winner.kind, "registered");
+        const won = await f.read();
+        assert.equal(won.revision, empty.revision + 1);
+        assert.equal(won.head.registrations[winner.key]?.attempt, winner.attempt);
+        assert.notEqual(f.abandoned[0]!.attempt, winner.attempt);
+        assert.equal(await f.store.recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
+        assert.deepEqual(await f.read(), won);
+        f.route(safe);
+      });
+      await f.call(args(), safe ? "U" : "silent", 1);
+      assert.deepEqual(f.projections, []);
+      const won = await f.read();
+      assert.equal(won.head.fence, empty.head.fence);
+      assert.equal(won.revision, empty.revision + 1);
+      f.route(true);
+      await f.call(observe(), "C", 1);
+      assert.deepEqual(await f.read(), won);
+    });
+  }
+  await cell("Ruling4: proved loser can observe before selecting uncertainty", async ({ call, beforeWrite, entry, authority, read, abandoned }) => {
+    let won: Awaited<ReturnType<Fx["read"]>> | undefined;
+    beforeWrite(async (issue) => {
+      const winner = await entry.enterChannelTagWrite({ ...authority, owner: "another-owner" }, {
+        raw: enc.encode(JSON.stringify(args({ tag: "team:ops" }))), requester: person, transportId: "winner",
+      });
+      assert.equal(winner.kind, "registered");
+      won = await read();
+      return issue();
+    });
+    await call(args(), "C", 1);
+    assert.deepEqual(abandoned, []);
+    assert.deepEqual(await read(), won);
+  });
+}
+
+async function rulingProofCells() {
+  await cell("Ruling5: historical exclusion and missing proof beat current sight", async ({ call, authority, read, ceiling, projections }) => {
+    await call(args(), "registered", 1);
+    const saved = await read();
+    ceiling("cap-2");
+    type Visibility = ReturnType<EntryAuthority["project"]>;
+    const current = new Set(["release", "build"]);
+    const historical = new Map<string, Visibility>();
+    authority.project = (target, cap, cut) => {
+      projections.push(`${cut}:${target}:${cap}`);
+      if (!current.has(target)) return "absent";
+      if (cap === "cap-2") return "visible";
+      return cap === "cap-1" ? historical.get(target) ?? "unknown" : "unknown";
+    };
+    for (const [result, reply] of [["absent", "F"], ["unknown", "U"]] as const) {
+      historical.set("release", result);
+      historical.set("build", "visible");
+      await call(observe({ channel: "release" }), reply, 1);
+      assert.deepEqual(projections.splice(0), ["entry:release:cap-1"]);
+      historical.set("release", "visible");
+      historical.set("build", result);
+      await call(observe({ channel: "release" }), reply, 1);
+      assert.deepEqual(projections.splice(0), ["entry:release:cap-1", "entry:build:cap-1"]);
+    }
+    historical.set("build", "visible");
+    await call(observe({ channel: "release" }), "C", 1);
+    assert.deepEqual(projections, ["entry:release:cap-1", "entry:build:cap-1", "handoff:release:cap-1", "handoff:build:cap-1"]);
+    assert.deepEqual(await read(), saved);
+  });
+  await cell("Ruling6: entry D stays fixed on a newly proved safe route", async ({ call, authority, edit, route, beforeHandoff, read, projections }) => {
+    await call(args(), "registered", 1);
+    const store = authority.store;
+    authority.store = {
+      ...store,
+      historyProved: () => assert.fail("entry D must not check registration history"),
+      read: async () => {
+        const snapshot = await store.read();
+        assert(snapshot);
+        const registrations = new Proxy(snapshot.head.registrations, { get: () => assert.fail("entry D must not look up a key") });
+        return { ...snapshot, head: { ...snapshot.head, registrations } };
+      },
+    };
+    for (const safe of [true, false]) {
+      await edit(led({ [key(person)]: null }));
+      const before = await read();
+      beforeHandoff(async () => {
+        await edit(led({ [key(person)]: "interval-1" }));
+        route(true, safe ? person : other);
+      });
+      await call(args(), safe ? "D" : "silent", 1);
+      assert.deepEqual(await read(), { revision: before.revision + 1, head: { ...before.head, members: { [key(person)]: "interval-1" } } });
+    }
+    assert.deepEqual(projections, []);
+  });
+}
+
+async function rulingClockCells() {
+  await cell("Ruling7: clock contradiction cannot send recovery U to a different route", async ({ call, entry, store, authority, read, edit, route, projections }) => {
+    const original = await call(args(), "registered", 1);
+    assert.equal(original.kind, "registered");
+    await edit({ now: 999 });
+    const contradicted = await read();
+    route(true, person);
+    await call(args({ operationId: uuid(1000, 1) }), "V", 1);
+    assert.deepEqual(await entry.continueOriginalChannelTagEntry(authority, original), expectedReply(original.transportId, "U"));
+    route(true, other);
+    assert.deepEqual(await entry.continueOriginalChannelTagEntry(authority, original), { kind: "silent" });
+    assert.equal(await store.recoverChannelTagEntries(authority.store, { owner: authority.owner }), "owed");
+    assert.deepEqual(await read(), contradicted);
+    assert.deepEqual(projections, []);
+  });
+}
+
 try {
   await rawCells();
   await boundCells();
   await projectionCells();
   await orderingCells();
   await recoveryCells();
-  check("cell count: 31 behavior cells", passed() + failed() === 31, passed() + failed());
+  await rulingRegistrationCells();
+  await rulingFreshProjectionCells();
+  await rulingAppendCells();
+  await rulingProofCells();
+  await rulingClockCells();
+  check("cell count: 42 behavior cells", passed() + failed() === 42, passed() + failed());
 } finally {
   await writer.close();
   await inspector.close();
