@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { credsFromJwt, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { jetstreamManager, type JetStreamManager, type MsgRequest } from "@nats-io/jetstream";
 import { encodeUser } from "@nats-io/jwt";
 import { Kvm } from "@nats-io/kv";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
@@ -10,7 +10,7 @@ import {
   initializeTagStore, openTagStore, readObjectTags, writeTag, type TagStore, type TagWrite, type TagWriteResult,
 } from "../src/tag-store.js";
 import {
-  parseTag, parseTagObjectKey, type TagAssignment, type TagAuditEntry,
+  parseTag, parseTagObjectKey, type TagAssignment, type TagAuditEntry, type TagObjectKey,
   type VerifiedRetiredTagWriter, type VerifiedTagObject, type VerifiedTagOwner, type VerifiedTagWriter,
 } from "../src/tag-store-records.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -22,12 +22,14 @@ const headKey = "head.v1";
 const maxMessageSize = 196_608;
 const alice = ["https://idp.example", "alice"] as const as VerifiedTagOwner;
 const bob = ["https://idp.example", "bob"] as const as VerifiedTagOwner;
-const person = (id: VerifiedTagOwner): VerifiedTagWriter => ({ kind: "person", id }) as VerifiedTagWriter;
-const retiredId = "ag_aaaaaaaaaaaaaaaaaaaaaaaaaa" as VerifiedRetiredTagWriter;
-const agent = { kind: "agent", agentUid: retiredId } as VerifiedTagWriter;
+// The fixture supplies the proofs the future authority will establish before invoking the store.
+const person = (id: VerifiedTagOwner): VerifiedTagWriter => ({ kind: "person", id } as TagAssignment["addedBy"]) as VerifiedTagWriter;
+const agentUid = "ag_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+const retiredId = agentUid as VerifiedRetiredTagWriter;
+const agent = { kind: "agent", agentUid } as VerifiedTagWriter;
 const channel = (id: string): VerifiedTagObject => ({ kind: "channel", id }) as VerifiedTagObject;
 const object = channel("Work.release-1");
-const otherObject = { kind: "person", id: bob } as VerifiedTagObject;
+const otherObject = ({ kind: "person", id: bob } as TagObjectKey) as VerifiedTagObject;
 const firstTime = 1000;
 
 type Fixture = { store: TagStore; nc: NatsConnection; jsm: JetStreamManager; bucket: string; subject: string; stream: string };
@@ -85,19 +87,21 @@ async function checkWrite(store: TagStore, input: TagWrite, expected: TagWriteRe
   assert.deepEqual(await writeTag(store, input), expected);
 }
 
-async function latest(f: Fixture) {
-  return f.jsm.streams.getMessage(f.stream, { last_by_subj: f.subject });
+async function stored(f: Fixture, request: MsgRequest = { last_by_subj: f.subject }) {
+  const message = await f.jsm.streams.getMessage(f.stream, request);
+  assert.ok(message, "expected a retained tag head");
+  assert.equal(message.subject, f.subject);
+  return message;
 }
 
 async function checkState(f: Fixture, assignments: TagAssignment[], changes: ExpectedChange[], physicalCopies = 0): Promise<void> {
   const info = await f.jsm.streams.info(f.stream);
   assert.equal(info.state.messages, 1 + changes.length + physicalCopies);
-  const initial = await f.jsm.streams.getMessage(f.stream, { seq: 1 });
+  const initial = await stored(f, { seq: 1 });
   assert.deepEqual(initial.json(), { v: 1, revision: 0, auditSeq: 0, assignments: [], change: null });
   let revision = 0, auditCount = 0;
   for (let seq = 2; seq <= info.state.last_seq; seq++) {
-    const raw = await f.jsm.streams.getMessage(f.stream, { seq });
-    assert.equal(raw.subject, f.subject);
+    const raw = await stored(f, { seq });
     const head = raw.json<{ revision: number; auditSeq: number; change: ExpectedChange }>();
     if (head.revision === revision) continue;
     assert.equal(head.revision, ++revision);
@@ -108,7 +112,7 @@ async function checkState(f: Fixture, assignments: TagAssignment[], changes: Exp
   }
   assert.equal(revision, changes.length);
   assert.equal(auditCount, changes.reduce((count, item) => count + item.entries.length, 0));
-  assert.deepEqual((await latest(f)).json(), {
+  assert.deepEqual((await stored(f)).json(), {
     v: 1, revision, auditSeq: auditCount, assignments, change: changes.at(-1) ?? null,
   });
   const targets = new Map([object, otherObject, ...assignments.map(entry => entry.object as VerifiedTagObject)]
@@ -250,7 +254,7 @@ async function race(f: Scope, reversed: boolean) {
 async function physicalOnly(f: Scope) {
   const input = request("first", 0, "x"), a = assignment(input);
   const lost = await duringPublish(f, input, async () => {
-    const old = await latest(f);
+    const old = await stored(f);
     const kv = await new Kvm(f.peer).open(f.bucket, { allow_direct: false });
     await kv.update(headKey, old.data, old.seq);
   });
@@ -307,10 +311,11 @@ async function retiredWriter(f: Scope) {
 async function lostAck(f: Scope) {
   const add = request("opaque:original\u0000←", 0, "x"), a = assignment(add);
   const reply = await duringPublish(f, add, async () => {}, "lose-ack");
+  assert.equal(reply.status, "unknown");
   assert.deepEqual(reply, { status: "unknown", operationRef: add.operationRef, previousKvRevision: 1 });
   const remove = request("next", 1, "x", { op: "remove" });
   await checkWrite(f.store, remove, result(2, null, [a]));
-  const committed = await f.jsm.streams.getMessage(f.stream, { seq: 2, next_by_subj: f.subject });
+  const committed = await stored(f, { seq: reply.previousKvRevision + 1 });
   assert.deepEqual(committed.json<{ change: unknown }>().change, change(add, audit(add, 1, null, a)));
   await checkState(f, [], [change(add, audit(add, 1, null, a)), change(remove, audit(remove, 2, a, null))]);
 }
@@ -326,14 +331,15 @@ async function capacity(f: Scope) {
     const outcome = await writeTag(f.store, input);
     if (outcome.status === "refused") {
       assert.deepEqual(outcome, { status: "refused", reason: "tag-store-capacity", revision: i });
-      const prior = await latest(f);
+      const prior = await stored(f);
       assert.ok(i >= 2 && prior.data.byteLength < maxMessageSize && candidate > maxMessageSize);
-      console.log(`  capacity: ${i} owners / ${i} tags fit at ${prior.data.byteLength} bytes; next needs ${candidate} bytes before headers (broker max message ${maxMessageSize})`);
+      const readReply = await f.nc.request(`$JS.API.STREAM.MSG.GET.${f.stream}`, JSON.stringify({ last_by_subj: f.subject }));
+      console.log(`  capacity: ${i} owners / ${i} tags fit at ${prior.data.byteLength} body bytes (${readReply.data.byteLength} leader reply bytes); next needs ${candidate} body bytes (max message ${maxMessageSize}, max payload ${f.nc.info?.max_payload})`);
       await checkState(f, assignments, changes);
       return;
     }
     assert.deepEqual(outcome, result(i + 1, a));
-    assert.equal((await latest(f)).data.byteLength, candidate);
+    assert.equal((await stored(f)).data.byteLength, candidate);
     assignments.push(a);
     changes.push(event);
   }
@@ -342,13 +348,13 @@ async function capacity(f: Scope) {
 
 async function malformed(f: Scope) {
   const kv = await new Kvm(f.peer).open(f.bucket, { allow_direct: false });
-  const old = await latest(f);
+  const old = await stored(f);
   const bad = JSON.stringify({ ...old.json<object>(), assignments: [{ v: 1, object, tag: "x", addedBy: person(alice), addedAt: firstTime }] });
   await kv.update(headKey, bad, old.seq);
   await assert.rejects(readObjectTags(f.store, object), /tag-store-invalid-head/);
   await assert.rejects(writeTag(f.store, request("bad-head", 0, "x")), /tag-store-invalid-head/);
   assert.equal((await f.jsm.streams.info(f.stream)).state.messages, 2);
-  assert.equal((await latest(f)).string(), bad);
+  assert.equal((await stored(f)).string(), bad);
   assert.deepEqual(old.json(), { v: 1, revision: 0, auditSeq: 0, assignments: [], change: null });
 }
 
