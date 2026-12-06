@@ -911,7 +911,8 @@ submits it as the user, otherwise as a program's with its text withheld. A promp
 connector does not know opens a run marked `unknown` with its text withheld, and the connector's
 log names the value; it does not stop the plane. A turn that begins when a background task
 finishes opens its run at the agent's first activity, marked `notification`; the notification's
-own text is not published.
+own text is not published. A prompt Claude Code fires on a schedule, such as each round of `/loop`
+or a scheduled wakeup, opens a run marked `auto-continuation` with its text withheld.
 Reasoning is off by default. A launch with `reasoningEvents` publishes it as `REASONING_*` events,
 and sets `showThinkingSummaries: true` in the launch's one `--settings` flag, beside any modes:
 without that setting Claude records each thinking block with empty text, and an empty block
