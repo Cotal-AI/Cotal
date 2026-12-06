@@ -3071,6 +3071,26 @@ export const scenarios = [
   { name: "spaces", state: { multiple: true }, act: signIn },
   { name: "personal", state: { multiple: true, personal: true }, act: signIn },
   { name: "add-space", state: { installed: true, signedIn: true, connected: true, multiple: true }, act: async page => { await page.click('#another-space'); await page.selectOption('#space', 'research'); } },
+  { name: "add-space-with-unreachable-peer", state: { installed: true, signedIn: true, connected: true, multiple: true, connecting: true,
+    account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "unreachable" }] } },
+  act: async page => {
+    await page.click("#another-space");
+    await page.selectOption("#space", "research");
+    const add = page.locator("#connect");
+    assert.equal(await add.isEnabled(), true);
+    await add.click();
+    await page.waitForFunction(() => typeof window.__advanceSetup === "function", null, { timeout: 5000 });
+  } },
+  { name: "add-space-while-offline", state: { installed: true, signedIn: true, connected: true, multiple: true, connecting: true,
+    account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "offline" }] } },
+  act: async page => {
+    await page.click("#another-space");
+    await page.selectOption("#space", "research");
+    const add = page.locator("#connect");
+    assert.equal(await add.isDisabled(), true);
+    await add.evaluate(button => button.click());
+    assert.equal(await page.evaluate(() => typeof window.__advanceSetup), "undefined");
+  } },
   { name: "add-space-held-status", state: { installed: true, signedIn: true, connected: true, multiple: true }, act: async page => {
     await page.click("#another-space");
     await page.locator('#space option[value="research"]').waitFor({ state: "attached" });
