@@ -12,12 +12,14 @@ import { memoryAdapter } from "better-auth/adapters/memory";
 import { toNodeHandler } from "better-auth/node";
 import { bearer, deviceAuthorization, jwt } from "better-auth/plugins";
 import { decodeJwt } from "jose";
+import { jetstreamManager } from "@nats-io/jetstream";
 import { dialerFor, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, resolveService, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
 import { userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
 import { establishIdpSession } from "../src/login.js";
-import { loadAuthServiceInfo, loadCalloutAuth } from "../src/store.js";
+import { openAuthorityClient } from "../src/authority-client.js";
+import { loadAuthServiceInfo, loadCalloutAuth, loadServiceKeys } from "../src/store.js";
 import { approveDevice } from "./_device-approval.js";
 
 const suite = createSuite();
@@ -145,6 +147,32 @@ async function checkManaged(parent: EpCaller) {
   } finally { await cotalAuthProvider.revokeAgent({ dir, owner, actor, lifecycleUid: uid }); }
 }
 
+async function checkHistory(expected: readonly EpCaller[]) {
+  const bucket = `cotal_display_labels_${space}`;
+  const stream = `KV_${bucket}`;
+  const next_by_subj = `$KV.${bucket}.channel.${channel}`;
+  const keys = (await loadServiceKeys(store, space))!;
+  const reader = await openAuthorityClient({ server, space, dataAccount: keys.dataAccount, log: console.error,
+    label: "smoke:label-audit-reader", grants: (id) => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.MSG.GET.${stream}`], subscribe: [`_INBOX_${id}.>`] }) });
+  try {
+    const jsm = await jetstreamManager(reader.nc);
+    let seq = 1;
+    const audit = [];
+    for (const [index, caller] of expected.entries()) {
+      const request = { seq, next_by_subj };
+      const entry = await jsm.streams.getMessage(stream, request);
+      assert.ok(entry);
+      const row = entry.json<{ version: number; audit: { principal: EpCaller & { kind: string; generation: string } } }>();
+      const p = row.audit.principal;
+      audit.push({ version: row.version, identity: p.owner === caller.owner && p.actor === caller.actor && p.uid === caller.uid,
+        kind: p.kind, issued: /^[a-f0-9]{32}$/.test(p.generation) });
+      seq = entry.seq + 1;
+      assert.equal(row.version, index + 1);
+    }
+    suite.check("the CLI and direct edits retain their distinct verified people and issued generations", audit.every(p => p.identity && p.issued && p.kind === "person"), audit);
+  } finally { await reader.close(); }
+}
+
 try {
   const open = await cli("up", "--open", "--no-manager", "--server", server, "--space", space);
   assert.equal(open.code, 0, open.out);
@@ -189,6 +217,7 @@ try {
   const limited = await connectAs(beta, grant(beta, "limited", ["tags"], ["elsewhere"]));
   const noTags = await connectAs(beta, grant(beta, "no_tags", [], [">"]));
   await checkEdits(first, second);
+  await checkHistory([a, a, b, b]);
   await checkPrivateNamespace(first.nc);
   const forged = await first.call("label-add", { channel, tag: "forgery", owner: b.owner }).catch((e: unknown) => e);
   suite.check("label command rejects a body-supplied identity", (forged as { code?: string }).code === "bad-request");
@@ -206,6 +235,16 @@ try {
   suite.check("fresh call is refused after read withdrawal on the same connection", await refused(second.call("label-add", { channel, tag: "refused" })) && !second.nc.isClosed());
   grant(beta, "limited", ["tags"], [">"], limited.issued.uid);
   suite.check("current widening cannot enlarge the original read ceiling", await refused(limited.call("label-list", { channel })));
+  grant(alpha, "cli", ["admin", "tags"], [">"], a.uid);
+  const remove = await cli("channel", "remove", channel, "--yes", "--plain");
+  assert.equal(remove.code, 0, remove.out);
+  const absent = await cli("tags", "list", channel, "--json");
+  suite.check("a saved label record does not surface a removed channel", absent.code === 2 && absent.out.includes("TARGET_NOT_FOUND"), absent);
+  const recreate = await cli("channel", "set", channel, "--desc", "Recreated channel", "--plain");
+  assert.equal(recreate.code, 0, recreate.out);
+  const restored = await cli("tags", "list", channel, "--json");
+  suite.check("plain removal preserves labels and version on name reuse", restored.code === 0 && /"labelVersion":5/.test(restored.out) &&
+    /"labels":\["managed","status:new"\]/.test(restored.out), restored);
 } catch (error) {
   suite.check("display labels live fixture completed", false, error);
 } finally {
