@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { homeCotalDir, spaceFromSegment } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, spaceFromSegment } from "@cotal-ai/workspace";
 import { readHostedAgents } from "./agents.js";
 import type { DaemonPaths } from "./endpoint.js";
 import { findManagerUnit, recordedManagerInvocation } from "./manager-unit.js";
@@ -10,7 +10,7 @@ import { managerCleanupFile } from "./manager-cleanup.js";
 import { removeServiceRecords } from "./service-records.js";
 import { supportsIndependentManagers } from "./manager-host-platform.js";
 
-async function withUnits<T>(paths: DaemonPaths, daemonHome: string | undefined, use: (space: string, unit: NonNullable<Awaited<ReturnType<typeof findManagerUnit>>>) => Promise<T>, reap = false): Promise<T[]> {
+async function withUnits<T>(paths: DaemonPaths, daemonHome: string | undefined, use: (space: string, unit: NonNullable<Awaited<ReturnType<typeof findManagerUnit>>>, invocation: string) => Promise<T>, reap = false): Promise<T[]> {
   if (!supportsIndependentManagers) return [];
   const home = daemonHome ?? homeCotalDir();
   const dir = join(home, "daemon");
@@ -20,7 +20,7 @@ async function withUnits<T>(paths: DaemonPaths, daemonHome: string | undefined, 
     if (!space) return [];
     const unit = await findManagerUnit(home, space, paths, reap);
     if (!unit) return [];
-    try { await unit.verifyNative(); return [await use(space, unit)]; }
+    try { return [await use(space, unit, await unit.verifyNative())]; }
     finally { unit.release(); }
   }));
   return rows.flat();
@@ -28,6 +28,40 @@ async function withUnits<T>(paths: DaemonPaths, daemonHome: string | undefined, 
 
 export function offlineHostedAgents(paths: DaemonPaths, home?: string): Promise<HostedAgents[]> {
   return withUnits(paths, home, async (space, unit) => ({ space, state: "read", observedAt: new Date().toISOString(), agents: await readHostedAgents(unit) }));
+}
+
+/** Read the same independently supervised units that an offline takeover stops. */
+export async function offlineTakeoverInventory(paths: DaemonPaths, home?: string) {
+  try {
+    const hosts = await withUnits(paths, home, async (space, unit, invocation) => {
+      const observedAt = new Date().toISOString();
+      const row: HostedAgents = await readHostedAgents(unit).then(
+        agents => ({ space, state: "read", observedAt, agents }),
+        (error: Error) => ({ space, state: "unreadable", observedAt, message: error.message }));
+      return { row, invocation, stop: () => unit.stopUnit(invocation) };
+    });
+    return hosts.sort((a, b) => a.row.space.localeCompare(b.row.space));
+  } catch { return null; }
+}
+
+export function offlineTakeoverKey(rows: readonly HostedAgents[] | null, invocations?: readonly string[]): string {
+  return JSON.stringify([invocations, rows?.map(row => [row.space, row.state, row.state === "read" ? row.agents
+    .filter(agent => agent.state === "running")
+    .map(agent => JSON.stringify([agent.name, agent.application, agent.lifecycleUid, agent.startedAt])).sort() : null])]);
+}
+
+function takeoverPlanChanged(): CommandFailure {
+  return new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
+}
+
+export async function stopApprovedOfflineManagers(paths: DaemonPaths, home: string | undefined, expected: string | undefined, answering: boolean): Promise<void> {
+  if (answering) { if (expected !== undefined) throw takeoverPlanChanged(); return; }
+  if (expected === undefined) throw takeoverPlanChanged();
+  const hosts = await offlineTakeoverInventory(paths, home);
+  if (!hosts || offlineTakeoverKey(hosts.map(host => host.row), hosts.map(host => host.invocation)) !== expected)
+    throw takeoverPlanChanged();
+  // Lifetime exclusion prevents a new daemon, but cannot fence launches inside these Managers.
+  await Promise.all(hosts.map(host => host.stop()));
 }
 
 export function offlineManagerInventory(paths: DaemonPaths, home: string) {

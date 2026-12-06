@@ -39,7 +39,7 @@ const waitFor = async (check: () => boolean | Promise<boolean>, label: string) =
   while (!await check()) { assert.ok(Date.now() < until, label); await delay(100); }
 };
 const run = (entry: string, verb: string, extra: string[] = []) => exec(process.execPath, [entry, 'daemon', verb, ...extra], { cwd: root, timeout: 120_000 });
-function bridge(body: unknown): Promise<{ ok: boolean; result?: RepairPlan; error?: { code: string } }> {
+function bridge(body: unknown): Promise<{ ok: boolean; result?: RepairPlan; error?: { code: string; native?: { code: string } } }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [app, 'daemon', 'desktop'], { cwd: root, stdio: ['pipe', 'pipe', 'inherit'], timeout: 180_000 });
     let output = '';
@@ -119,6 +119,8 @@ try {
       if (el('repair-agents').hidden || el('repair-agents').children.length !== 1 ||
         !el('repair-agents').textContent?.includes(`${agent.name} (fixture-seat) in ${space}`))
         failures.push('The Repair plan must name the running agent in a visible list.');
+      if (!el('repair-consent').textContent?.endsWith("This agent stops and doesn't start again by itself:"))
+        failures.push('The Repair plan must show the one-agent consent sentence.');
       await uptime();
       // Re-create the digest of the nameless takeover offered by older app versions.
       const namelessSteps = plan.steps.map(step => step === owner ? { ...step, agents: [], agentsUnknown: undefined } : step);
@@ -130,6 +132,12 @@ try {
         failures.push('Applying takeover with approval for an empty list must leave the agent and its host running.');
       if (failures.length) assert.fail(failures.join('\n'));
       assert.equal(applied.ok, false, 'The nameless plan must be refused.');
+      assert.equal(applied.error?.native?.code, 'PLAN_CHANGED');
+      assert.equal(after.ownerPid, 0, 'A refused takeover must leave the background service stopped.');
+      const approved = await bridge({ op: 'repair-apply', digest: plan.digest, consent: consents(plan) });
+      assert.equal(approved.ok, true, JSON.stringify(approved));
+      assert.ok(await pid(service) > 0, 'An approved takeover starts the replacement background service.');
+      assert.ok(!alive(managerPid) && !alive(agent.pid), 'An approved takeover stops the named agent and its host.');
     } finally {
       if (alive(agent.pid)) await seat.stop(manager.instanceId).catch(error => console.error('fixture seat stop:', error.message));
       seat.release();

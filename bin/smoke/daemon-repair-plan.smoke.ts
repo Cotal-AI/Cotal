@@ -99,6 +99,25 @@ await cell("offline takeover invalidates approval when another retained agent st
   assert.notEqual(atApply.digest, approved.digest, "the apply digest must reject approval for the older list");
 });
 
+const unreadableRetainedHost = (observedAt: string): HostedAgents => ({ space: "team", state: "unreadable", observedAt, message: "fixture timeout" });
+
+await cell("offline takeover keeps approval for the same unreadable host", () => {
+  const approved = offlineTakeover([unreadableRetainedHost("first")]);
+  const atApply = offlineTakeover([unreadableRetainedHost("second")]);
+  assert.equal(approved.steps[0]?.agentsUnknown, true);
+  assert.equal(atApply.digest, approved.digest);
+});
+
+await cell("offline takeover invalidates named approval when the host becomes unreadable", () => {
+  const approved = offlineTakeover([retainedAgents(["fixture"])]);
+  assert.notEqual(offlineTakeover([unreadableRetainedHost("second")]).digest, approved.digest);
+});
+
+await cell("offline takeover invalidates unknown approval when the host becomes readable", () => {
+  const approved = offlineTakeover([unreadableRetainedHost("first")]);
+  assert.notEqual(offlineTakeover([retainedAgents(["fixture"])]).digest, approved.digest);
+});
+
 await cell("finding 3: the spaces fix starts 1 named space of 3 refused", async () => {
   const plan = planFrom({ status: status({ managers: [refused("alpha"), refused("beta", STALE)] }), statusUnknown: false, service: { kind: "this" } }, VERSION);
   const spaces = plan.steps.find(item => item.step === "spaces")!;

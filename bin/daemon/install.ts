@@ -1315,7 +1315,7 @@ async function openDaemonForRemoval(paths: DaemonPaths, retryBusy: boolean) {
  * there; a move keeps every record and installs this installation's unit instead.
  */
 async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | undefined, recover: boolean, verb: "uninstall" | "move",
-  finish: (plan: UninstallPlan, service: NativeService | undefined, receipt: UnitReceipt) => T | Promise<T>): Promise<T> {
+  finish: (plan: UninstallPlan, service: NativeService | undefined, receipt: UnitReceipt) => T | Promise<T>, checkMove?: (answering: boolean) => Promise<void>): Promise<T> {
   const { receipt, plan, service, recovered } = recordedUnit(paths, daemonHome, nativeRun, recover);
   if (recovered) {
     submitSystemdUnitControl("stop", plan.unit);
@@ -1340,7 +1340,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
     if (owner?.start && processBirth(owner.pid) === owner.start && !socket)
       throw uncertain("the recorded daemon has no verified answering endpoint");
     if (!socket) exclusion = excludeLifetime(paths.lock);
-    // The supervisor can close this connection during the synchronous native step.
+    await checkMove?.(socket !== undefined);
     socket?.on("error", () => {});
     if (socket && owner?.start && processBirth(owner.pid) === owner.start) {
       const id = randomUUID().replaceAll("-", "");
@@ -1397,7 +1397,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
     // A delayed native child must acquire this same lock and recheck its receipt before
     // publishing. Keep exclusion through final absence and both deletions.
     exclusion ??= excludeLifetime(paths.lock);
-    if (process.platform === "linux" || process.platform === "darwin" || process.platform === "win32") await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, daemonHome);
+    if ((!checkMove || socket) && (process.platform === "linux" || process.platform === "darwin" || process.platform === "win32")) await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, daemonHome);
     try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); throw uncertain("a daemon endpoint still answers"); }
     catch (error) { if (!(error instanceof EndpointRefusal && error.code === "NOT_RUNNING")) throw error; }
     // The wait above must not turn a changed source/receipt into deletion authority.
@@ -1420,7 +1420,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
  * removed and before this one is published leaves no unit; the next Repair finds the service not
  * set up and offers to set it up.
  */
-export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string }, report?: (detail: string) => void): Promise<MoveResult> {
+export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string; offlineKey?: string }, report?: (detail: string) => void): Promise<MoveResult> {
   const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try {
     const before = recordedUnit(paths, daemonHome, nativeRun, false);
@@ -1438,7 +1438,7 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
       rmSync(plan.unitPath, { force: true });
       if (!service) submitSystemdUnitRegistration("reload", plan.unit);
       rmSync(unitReceiptFile(paths), { force: true });
-    });
+    }, process.platform === "linux" ? async answering => (await import("./manager-unit-offline.js")).stopApprovedOfflineManagers(paths, daemonHome, expected.offlineKey, answering) : undefined);
     let unit: string;
     try {
       report?.("installing this installation's background service");

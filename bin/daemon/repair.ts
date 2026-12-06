@@ -30,7 +30,8 @@ import { InvalidServiceReceipt, unitReceiptFile } from "./install-receipt.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
-import type { DaemonStatus, HostedManager } from "./protocol.js";
+import type { DaemonStatus, HostedAgents, HostedManager } from "./protocol.js";
+import { offlineTakeoverInventory, offlineTakeoverKey } from "./manager-unit-offline.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { StaleCleanupRefusal, type StaleCleanupOutcome, type StaleCleanupReason } from "./manager-stale-cleanup.js";
 import { finishLogoutCleanup, pendingLogoutCleanups } from "./logout-cleanup.js";
@@ -112,6 +113,8 @@ export interface RepairProbe {
   readonly status: DaemonStatus | undefined;
   /** A service may be running but its status could not be read, so the agents it runs are unknown. */
   readonly statusUnknown: boolean;
+  readonly offlineAgents?: readonly HostedAgents[] | null;
+  readonly offlineInvocations?: readonly string[];
   readonly service:
     | { readonly kind: "none" }
     | { readonly kind: "this" }
@@ -190,7 +193,9 @@ async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
   }
   const identity = installedDaemonIdentity(opts.paths, opts.daemonHome);
   if (identity.same) return { status, statusUnknown: unknown, service: { kind: "this" }, ...here };
-  return { status, statusUnknown: unknown, ...here, service: { kind: "other", installed: identity.installed, entry: identity.installedEntry, version: status?.version ?? packageVersion(identity.installedEntry), ...(existsSync(identity.installedEntry) ? {} : { missing: true }), ...(temporaryCopy(identity.installedEntry) ? { temporary: true } : {}) } };
+  const offline = process.platform === "linux" && !status && !unknown ? await offlineTakeoverInventory(opts.paths, opts.daemonHome) : undefined;
+  return { status, statusUnknown: unknown, ...here, service: { kind: "other", installed: identity.installed, entry: identity.installedEntry, version: status?.version ?? packageVersion(identity.installedEntry), ...(existsSync(identity.installedEntry) ? {} : { missing: true }), ...(temporaryCopy(identity.installedEntry) ? { temporary: true } : {}) },
+    ...(offline === null ? { offlineAgents: null } : offline && { offlineAgents: offline.map(host => host.row), offlineInvocations: offline.map(host => host.invocation) }) };
 }
 
 async function readLifetimeRepairReceipt(opts: RepairOptions) {
@@ -220,12 +225,13 @@ export function compareVersions(a: string, b: string): number | undefined {
 /** The service's agents cannot be listed: its status or one of its agent rows could not be read. */
 function agentsUnknown(probe: RepairProbe): boolean {
   if (probe.statusUnknown) return true;
+  if (probe.offlineAgents !== undefined) return probe.offlineAgents === null || probe.offlineAgents.some(row => row.state !== "read");
   if (!probe.status) return false;
   return !probe.status.agents || probe.status.agents.some(row => row.state !== "read");
 }
 
-function runningAgents(status: DaemonStatus | undefined): NonNullable<RepairStep["agents"]> {
-  return (status?.agents ?? []).flatMap(row => row.state === "read"
+function runningAgents(rows: DaemonStatus["agents"]): NonNullable<RepairStep["agents"]> {
+  return (rows ?? []).flatMap(row => row.state === "read"
     ? row.agents.filter(agent => agent.state === "running").map(agent => ({ space: row.space, name: agent.name, application: APPLICATIONS[agent.application] ?? agent.application }))
     : []);
 }
@@ -263,7 +269,7 @@ function ownerStep(probe: RepairProbe, version: string): RepairStep {
   if (order === undefined) return { step: "service-owner", outcome: "cannot", owner, action: "update", found: "Cotal can't tell which version the other copy is, so it won't replace it with this one. Update this app, then repair again." };
   if (order > 0)
     return { step: "service-owner", outcome: "cannot", owner, action: "update", found: "A newer copy of Cotal runs the background service. Update this app, then repair again." };
-  const agents = runningAgents(status);
+  const agents = runningAgents(probe.offlineAgents ?? status?.agents);
   const unknown = agentsUnknown(probe);
   return {
     step: "service-owner", outcome: "fix", consent: "takeover", owner, agents, ...(unknown ? { agentsUnknown: true as const } : {}),
@@ -413,7 +419,7 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
     }
     return [step];
   });
-  return steps.length === plan.steps.length && steps.every((step, index) => step === plan.steps[index]) ? plan : { digest: digestOf(steps), steps };
+  return steps.length === plan.steps.length && steps.every((step, index) => step === plan.steps[index]) ? plan : { digest: digestOf(steps, plan.digest), steps };
 }
 
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
@@ -434,7 +440,8 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
       found: damaged ? "This computer's registration in this space is damaged. Repair registers it again." : `This computer needs a new registration in ${space}.`,
       change: "Close the old request and send a new one. The space owner will be asked to approve this computer again." });
   }
-  return recordConnectorFailures({ digest: digestOf(steps), steps }, status);
+  const key = owner.consent === "takeover" && probe.offlineAgents !== undefined ? offlineTakeoverKey(probe.offlineAgents, probe.offlineInvocations) : undefined;
+  return recordConnectorFailures({ digest: digestOf(steps, key), steps }, status);
 }
 
 /** Read this computer and say what Repair would do. Changes nothing. */
@@ -550,11 +557,11 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   // The agent-app admission gate covers every step that changes the service, so no agent-app install,
   // sign-in or pickup runs across a set-up, start, restart, move or space start. The agent-apps step
   // goes through the agent-app routing, which takes the same gate itself, so it runs between them.
-  const done = await runSteps(plan.steps, step => fix(opts, step, probe.service, opts.scope), opts.report, error => { failure = error; },
+  const done = await runSteps(plan.steps, step => fix(opts, step, probe, opts.scope), opts.report, error => { failure = error; },
     run => withAppMutation(opts.paths, run), step => step.step === "agent-apps");
   // The command line reports a failed step as its refusal; the window reads the partial result.
   if (failure !== undefined) opts.onFailure?.(failure);
-  if (failure !== undefined && opts.throwOnFailure) throw failure;
+  if (failure !== undefined && (opts.throwOnFailure || failure instanceof CommandFailure && failure.native?.code === "PLAN_CHANGED")) throw failure;
   let remaining: RepairStep[] | undefined;
   try { remaining = scoped(await planRepair(opts)).steps.filter(step => step.outcome !== "ok"); } catch { remaining = undefined; }
   return { steps: done, repaired: failure === undefined && remaining?.length === 0, ...(remaining ? { remaining } : {}) };
@@ -569,7 +576,8 @@ export function pickupOutcome(result: AgentAppResult): string {
   throw new Error("the background service did not confirm it picked up your agent apps");
 }
 
-async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["service"], scope?: RepairScope): Promise<string> {
+async function fix(opts: RepairOptions, step: RepairStep, probe: RepairProbe, scope?: RepairScope): Promise<string> {
+  const { service, offlineAgents, offlineInvocations } = probe;
   if (step.step === "sign-out-cleanup") {
     finishLogoutCleanup(opts.daemonHome ?? homeCotalDir(), step.space!);
     return "Cotal finished cleaning up after you signed out.";
@@ -609,7 +617,8 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
     // The new service's startup never takes the admission gate, so waiting for it to answer cannot deadlock.
     const identity = installedDaemonIdentity(opts.paths, opts.daemonHome);
     refuseTemporaryEntry();
-    const moved = await applyMove(opts.paths, opts.daemonHome, { from: identity.installed, version: opts.version }, line => opts.report?.(line));
+    const offlineKey = offlineAgents === undefined ? undefined : offlineTakeoverKey(offlineAgents, offlineInvocations);
+    const moved = await applyMove(opts.paths, opts.daemonHome, { from: identity.installed, version: opts.version, offlineKey }, line => opts.report?.(line));
     return `This app now runs the background service. ${moved.spaces.length === 1 ? "1 space was" : `${moved.spaces.length} spaces were`} kept.`;
   }
   if (step.step === "service-owner") {
