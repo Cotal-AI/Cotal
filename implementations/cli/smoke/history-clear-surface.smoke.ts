@@ -67,8 +67,8 @@ const tlsOperations: { args: string[]; dials: number }[] = [
   { args: ["clean", "history", "--force"], dials: 2 },
   { args: ["channel", "set", "tls-policy", "--desc", "Compatibility fixture"], dials: 2 },
   { args: ["channel", "defaults", "--no-replay"], dials: 2 },
-  // Two preflights, the registry precheck, the purge, and the registry delete.
-  { args: ["channel", "remove", "tls-policy", "--purge", "--yes"], dials: 5 },
+  // Two preflights, the registry precheck, and one dial for history, registry and label cleanup.
+  { args: ["channel", "remove", "tls-policy", "--purge", "--yes"], dials: 4 },
 ];
 
 async function checkOperationTls(dir: string, server: string, space: string, ca: Record<string, string>): Promise<void> {

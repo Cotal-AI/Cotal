@@ -201,8 +201,7 @@ export async function channels(args: ParsedArgs): Promise<void> {
       { target, ...(purged === undefined ? {} : { changed: [{ kind: "channel-history", channel: name, purged }] }), remedy: "Read the channel and its history before retrying; do not assume the change failed." });
   }
   seedReapplies(connection.space, action, name, action === "remove" ? [] : Object.keys(patch(values)));
-  // A channel with no saved entry and no retained message to purge is left as it was, and so is an
-  // entry that already holds every value a set gives.
+  // A confirmed purge can advance the label fence even if no card or message was removed.
   const unchanged = action === "remove" ? !removed && !purged && displayLabels !== "cleared" : !wrote;
   const result = { action, name, space: connection.space, patch: action === "remove" ? null : patch(values), purged: purged ?? null,
     removed: action === "remove" ? removed : null, ...(action === "remove" ? { displayLabels } : {}) };
