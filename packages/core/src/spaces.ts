@@ -8,11 +8,10 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import { JetStreamApiCodes, JetStreamApiError, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { DEFAULT_SERVER } from "./endpoint.js";
-import { CHANNEL_DEFAULTS_KEY, channelBucket, chatStream, isPrincipalOwnerToken, parseSubject, isTransferStream, mintLifecycleUid, isPresenceRow } from "./subjects.js";
+import { CHANNEL_DEFAULTS_KEY, channelBucket, chatStream, isPrincipalOwnerToken, parseSubject, mintLifecycleUid, isPresenceRow } from "./subjects.js";
 import { decodeChannelEntry } from "./channels.js";
 import { isEventChannel } from "./event-channel.js";
-import { spaceDeletionStreams } from "./space-deletion-targets.js";
-import { pluginChannelStream } from "./plugin-channel-route.js";
+import { isOptionalSpaceDeletionStream, spaceDeletionStreams } from "./space-deletion-targets.js";
 import { newIdentity } from "./identity.js";
 import { mintCreds, type SpaceAuth } from "./provision.js";
 import { lastKvEntries } from "./kv-scan.js";
@@ -124,11 +123,10 @@ export async function listSpaces(opts: ListSpacesOptions = {}): Promise<SpaceInf
   }
 }
 
-async function listTransferStreams(nc: NatsConnection, space: string): Promise<string[]> {
+async function listOptionalDeletionStreams(nc: NatsConnection, space: string): Promise<string[]> {
   const names: string[] = [];
-  const pluginHistory = pluginChannelStream(space);
   for await (const name of (await jetstreamManager(nc)).streams.names())
-    if (isTransferStream(space, name) || name === pluginHistory) names.push(name);
+    if (isOptionalSpaceDeletionStream(space, name)) names.push(name);
   return names;
 }
 
@@ -159,7 +157,7 @@ export async function deleteSpace(opts: { servers?: string; creds?: string; tls?
   // listing the space's streams, so trust material mints one teardown to list them and a second
   // that names them.
   const creds = opts.auth
-    ? await mintTeardown(opts.auth, await withSpaceConnection({ ...opts, creds: await mintTeardown(opts.auth, []) }, (nc) => listTransferStreams(nc, opts.space)))
+    ? await mintTeardown(opts.auth, await withSpaceConnection({ ...opts, creds: await mintTeardown(opts.auth, []) }, (nc) => listOptionalDeletionStreams(nc, opts.space)))
     : opts.creds;
   await withSpaceConnection({ ...opts, creds }, async (nc) => {
     const jsm = await jetstreamManager(nc);
@@ -168,7 +166,7 @@ export async function deleteSpace(opts: { servers?: string; creds?: string; tls?
     // `teardown` is the only STREAM.DELETE holder for every one of them, nothing else could ever reap them.
     // The same closed target list mints teardown's exact grants. Transfer streams are enumerated
     // under this account and filtered to this space, never inferred from a prefix alone.
-    const streams = spaceDeletionStreams(opts.space, await listTransferStreams(nc, opts.space));
+    const streams = spaceDeletionStreams(opts.space, await listOptionalDeletionStreams(nc, opts.space));
     const survived: string[] = [];
     for (const s of streams)
       await jsm.streams.delete(s).catch((e: unknown) => {

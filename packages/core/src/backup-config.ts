@@ -16,6 +16,8 @@ import {
   chatWildcard,
   deliveryBucket,
   dlvStream,
+  displayLabelBucket,
+  displayLabelStream,
   dmStream,
   inboxStream,
   managerBucket,
@@ -34,7 +36,7 @@ export { spaceStreamCreationBase, type CanonicalBackupStreamConfig } from "./spa
 export type SpaceBackupSelection = "full" | "registry";
 /** `workflow` is the state a workflow run resumes from: its step journal, its records and its
  *  admission. Every other endpoint store is control state and is recreated empty. */
-export type SpaceBackupStreamClass = "messages" | "registry" | "authorization" | "workflow";
+export type SpaceBackupStreamClass = "messages" | "registry" | "authorization" | "workflow" | "display-labels";
 /** Why a stream is outside the backup artifact. `artifact` is its own class deliberately: object
  *  bytes are neither transient (they outlive a session), derived (nothing can recompute them),
  *  nor a lease. Excluding them is a RETENTION decision — pin extends lifetime, not durability —
@@ -68,9 +70,10 @@ export interface SpaceBackupInventory {
  * teardown grant names, and this throws when they differ. Without that, a stream added to the
  * deletion set alone, or classified here alone, would leave backup and teardown disagreeing about
  * what the space owns, and only the backup side is ever checked against a live space. */
-export function spaceBackupInventory(space: string, pluginChannels = false): SpaceBackupInventory {
+export function spaceBackupInventory(space: string, pluginChannels = false, displayLabels = false, transfers: readonly string[] = []): SpaceBackupInventory {
   const registry = `KV_${channelBucket(space)}`;
   const pluginStreams = pluginChannels ? spacePluginStreams(space) : [];
+  const labelStreams: SpaceBackupStream[] = displayLabels ? [{ name: displayLabelStream(space), class: "display-labels" }] : [];
   const backedUp: SpaceBackupStream[] = [
     { name: registry, class: "registry" },
     { name: chatStream(space), class: "messages" },
@@ -85,6 +88,7 @@ export function spaceBackupInventory(space: string, pluginChannels = false): Spa
     { name: wfjStreamName(space), class: "workflow" },
     { name: recordsKvStreamName(space), class: "workflow" },
     { name: `KV_${admissionBucket(space)}`, class: "workflow" },
+    ...labelStreams,
   ];
   const workflow = new Set(backedUp.filter((s) => s.class === "workflow").map((s) => s.name));
   const excluded: SpaceBackupExcludedStream[] = [
@@ -96,9 +100,10 @@ export function spaceBackupInventory(space: string, pluginChannels = false): Spa
     ...endpointPlaneStreamNames(space).filter((name) => !workflow.has(name)).map((name) => ({ name, class: "control" as const })),
     { name: objectStoreStream(artifactBucket(space)), class: "artifact" },
     ...artifactIndexStreamNames(space).map((name) => ({ name, class: "artifact" as const })),
+    ...transfers.map((name) => ({ name, class: "transfer" as const })),
   ];
   const classified = [...backedUp, ...excluded].map((s) => s.name);
-  const owned = spaceDeletionStreams(space, pluginStreams);
+  const owned = spaceDeletionStreams(space, [...pluginStreams, ...labelStreams.map(({ name }) => name), ...transfers]);
   const unclassified = owned.filter((name) => !classified.includes(name));
   const unowned = classified.filter((name) => !owned.includes(name));
   if (unclassified.length || unowned.length || classified.length !== owned.length)
@@ -125,22 +130,21 @@ export function spaceBackupInventory(space: string, pluginChannels = false): Spa
 export function validateSpaceBackupInventory(
   space: string,
   actualNames: readonly string[],
-  options: { atRest?: boolean; pluginChannels?: boolean } = {},
+  options: { atRest?: boolean; pluginChannels?: boolean; displayLabels?: boolean } = {},
 ): SpaceBackupInventory {
-  const fixed = spaceBackupInventory(space, options.pluginChannels);
+  const actual = [...actualNames].sort();
+  const duplicate = actual.find((name, index) => index > 0 && name === actual[index - 1]);
+  if (duplicate !== undefined) throw new Error(`space backup inventory contains duplicate stream name ${duplicate}`);
   // A resume transfer bucket exists per receiving manager instance, so it is matched by name shape.
   // Its objects are deleted once staged and are not state to restore.
   const transfers = actualNames.filter((name) => isTransferStream(space, name));
-  const inventory = { ...fixed, excluded: [...fixed.excluded, ...transfers.map((name) => ({ name, class: "transfer" as const }))] };
-  const actual = [...actualNames].sort();
+  const inventory = spaceBackupInventory(space, options.pluginChannels, options.displayLabels ?? actual.includes(displayLabelStream(space)), transfers);
   const optional = new Set(
     options.atRest ? inventory.excluded.filter((s) => s.class === "transient" || s.class === "derived").map((s) => s.name) : [],
   );
   const expected = [...inventory.full, ...inventory.excluded.map((s) => s.name)]
     .filter((name) => !optional.has(name) || actual.includes(name))
     .sort();
-  if (new Set(actual).size !== actual.length)
-    throw new Error("space backup inventory contains duplicate stream names");
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {
     const expectedSet = new Set(expected);
     const actualSet = new Set(actual);
@@ -298,6 +302,7 @@ export function canonicalBackupStreamConfig(
   if (target === "inbox") return { ...baseConfig(stream, [`${p}.dinbox.>`]), ...limits, duplicate_window: PLANE3_DUPLICATE_WINDOW };
   if (target === "dlv") return { ...baseConfig(stream, [`${p}.dlv.>`]), ...limits, duplicate_window: PLANE3_DUPLICATE_WINDOW };
   if (target === "plugin-history") return { ...baseConfig(stream, [pluginChannelFilter(space)]), ...limits };
+  if (stream === displayLabelStream(space)) return displayLabelStreamConfig(space);
   if (stream === wfjStreamName(space)) return baseConfig(stream, [`${p}.wfj.*`]);
   // The records and admission stores are KV buckets hardened after creation, as their own
   // definitions say.
@@ -317,6 +322,17 @@ export function canonicalBackupStreamConfig(
     }
   }
   throw new Error(`stream ${JSON.stringify(stream)} is not a backed-up stream for space ${JSON.stringify(space)}`);
+}
+
+/** The writable native bucket shape used for first creation and in backup manifests. */
+export function displayLabelStreamConfig(space: string): CanonicalBackupStreamConfig {
+  return {
+    ...baseConfig(displayLabelStream(space), [`$KV.${displayLabelBucket(space)}.>`]),
+    discard: DiscardPolicy.New,
+    max_msg_size: 16_384,
+    deny_delete: true,
+    deny_purge: true,
+  };
 }
 
 /** A KV bucket with one value per key, as the KV client creates it. */

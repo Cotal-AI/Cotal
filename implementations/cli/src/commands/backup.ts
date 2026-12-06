@@ -226,7 +226,7 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
     offset = next;
   }
   // The clone is a stopped store on a fresh broker, so the memory-backed presence bucket is gone.
-  const inventory = validateSpaceBackupInventory(space, streamNames, { atRest: true, pluginChannels });
+  const inventory = validateSpaceBackupInventory(space, streamNames, { atRest: true, pluginChannels, displayLabels: false });
   const held = artifactStreams({ format: BACKUP_MANIFEST_FORMAT, space, selection: selected, mode }, inventory);
   const consumersByStream: Record<string, ConsumerInfo[]> = {};
   const statesByStream: Record<string, BackupStreamState> = {};

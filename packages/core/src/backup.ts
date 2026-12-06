@@ -36,6 +36,7 @@ import {
   INBOX_READER_DURABLE,
   assertInboxConnId,
   chatStream,
+  displayLabelStream,
   dlvStream,
   dmStream,
   inboxStream,
@@ -615,11 +616,12 @@ export function backupProfilePermissions(
   if (scope.operation === "inspect") {
     if (scope.selection !== "full" && scope.selection !== "registry")
       throw new Error(`unsupported backup selection ${JSON.stringify(scope.selection)}`);
-    const streams = spaceBackupInventory(space, scope.pluginChannels)[scope.selection];
+    const streams = spaceBackupInventory(space, scope.pluginChannels, true)[scope.selection];
     return {
       pub: {
         allow: [
           "$JS.API.STREAM.NAMES",
+          ...(scope.selection === "registry" ? [`$JS.API.STREAM.INFO.${displayLabelStream(space)}`] : []),
           ...streams.flatMap((stream) => [
             `$JS.API.STREAM.INFO.${stream}`,
             `$JS.API.CONSUMER.LIST.${stream}`,

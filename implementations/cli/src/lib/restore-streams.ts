@@ -314,7 +314,7 @@ async function createOmittedInfrastructure(
       if (next <= offset) throw new Error("post-restore inventory pagination made no progress");
       offset = next;
     }
-    validateSpaceBackupInventory(space, names, { pluginChannels });
+    validateSpaceBackupInventory(space, names, { pluginChannels, displayLabels: false });
   } finally {
     await drainAndClose(nc).catch(() => {});
   }
