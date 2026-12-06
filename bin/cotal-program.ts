@@ -39,15 +39,5 @@ if (process.argv[2] === "__update-check") {
     const { retireSupersededExecutionDescriptor } = await import("./execution-transaction.js");
     retireSupersededExecutionDescriptor(dirname(dirname(identity.logicalEntry)));
   }
-  if (commandWord === "__service-manager") {
-    const { pinStandaloneConnectors, retainStandaloneManager } = await import("./standalone-manager-runtime.js");
-    const warning = identity?.standaloneManagerHome
-      ? pinStandaloneConnectors()
-      : await retainStandaloneManager(identity);
-    if (warning) {
-      console.error(warning);
-      Object.defineProperty(globalThis, Symbol.for("cotal.manager.runtime.warning"), { value: warning });
-    }
-  }
   if (!(await runVersionFlag())) await import("./run.js");
 }

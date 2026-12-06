@@ -35,7 +35,6 @@ import {
   isCommandFailure,
   loadMeshes,
   localMeshesForRoot,
-  MANAGER_SERVICE_READINESS_MS,
   NATS_PIDFILE,
   presentationOf,
   readBrokerPolicy,
@@ -1341,7 +1340,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
         options.launch = launch.path;
         options["launch-sha256"] = launch.sha256;
       }
-      const manager = ensureDefinition(space, "manager", adapterDefinition(space, STACK_ADAPTER.manager, options, MANAGER_SERVICE_READINESS_MS), root, replace("manager"));
+      const manager = ensureDefinition(space, "manager", adapterDefinition(space, STACK_ADAPTER.manager, options, 60000), root, replace("manager"));
       await withManagerName({ root, space }, request.managerName, () => start("manager", manager));
     }
     if (!loginBlock) settle("completed");
