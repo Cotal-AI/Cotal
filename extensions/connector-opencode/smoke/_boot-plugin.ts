@@ -44,6 +44,11 @@ export function fakeOpenCode2Context(): FakeOpenCode2Context {
   const toolHooks = new Map<string, (e: never) => void | Promise<void>>();
   const permissionHooks = new Map<string, (e: never) => void | Promise<void>>();
   const addedTools: Parameters<OpenCode2ToolEditor["add"]>[0][] = [];
+  const toolTransforms: Array<(ed: OpenCode2ToolEditor) => void | Promise<void>> = [];
+  const toolEditor: OpenCode2ToolEditor = {
+    add: (def) => addedTools.push(def),
+    list: () => addedTools.map((t) => ({ id: t.name })),
+  };
   const pending: OpenCode2Event[] = [];
   let wake: (() => void) | undefined;
   let ended = false;
@@ -71,14 +76,16 @@ export function fakeOpenCode2Context(): FakeOpenCode2Context {
       },
     },
     tool: {
+      async reload() {
+        addedTools.length = 0;
+        for (const transform of toolTransforms) await transform(toolEditor);
+      },
       async hook(name: string, fn: (e: never) => void | Promise<void>) {
         toolHooks.set(name, fn);
       },
       async transform(fn: (ed: OpenCode2ToolEditor) => void | Promise<void>) {
-        await fn({
-          add: (def) => addedTools.push(def),
-          list: () => addedTools.map((t) => ({ id: t.name })),
-        });
+        toolTransforms.push(fn);
+        await fn(toolEditor);
       },
     },
     permission: {

@@ -193,7 +193,9 @@ class CotalSeat {
   this.bootPrompt = process.env.COTAL_OPENCODE_PROMPT?.trim() || undefined;
   this.bootReady = false;
   this.wakeSeq = 0;
-  return this.wireSeat(meshReady);
+  const offersLabels = this.config.userAuth && await this.agent.waitUntilConnected(3000)
+    .then(() => this.agent.displayLabels.offersLabels(), () => false);
+  return this.wireSeat(meshReady, offersLabels === true);
   }
 
   private async quiesce(): Promise<void> {
@@ -794,7 +796,7 @@ class CotalSeat {
     if (this.workPending()) void this.drive();
   }
 
-  private async wireSeat(meshReady: Promise<unknown>): Promise<Hooks> {
+  private wireSeat(meshReady: Promise<unknown>, offersLabels: boolean): Hooks {
     const seat = this;
   // A once seat that must end itself, because its task's handoff could not be reported, leaves
   // through the same teardown as every other stop.
@@ -908,8 +910,6 @@ class CotalSeat {
 
   const intake = this.intakeHooks();
 
-  const offersLabels = this.config.userAuth && await this.agent.waitUntilConnected(3000)
-    .then(() => this.agent.displayLabels.offersLabels(), () => false);
   const hooks: Hooks = {
     tool: fenceTools(buildCotalTools(this.agent, this.config, offersLabels)),
     ...fence(intake),

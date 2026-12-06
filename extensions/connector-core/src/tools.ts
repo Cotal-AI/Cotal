@@ -63,7 +63,8 @@ export function scopeDisplayLabelToolList(server: McpServer, tools: readonly Lis
     inputSchema: z.toJSONSchema(tool.inputSchema, { target: "draft-7", io: "input" }) as Tool["inputSchema"],
   }));
   server.server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const allowed = await Promise.resolve().then(offersLabels).catch(() => false);
+    let allowed = false;
+    try { allowed = await offersLabels(); } catch { /* An unreadable label surface does not hide other tools. */ }
     return { tools: listed.filter(tool => tool.name !== "cotal_tags" || allowed) };
   });
 }

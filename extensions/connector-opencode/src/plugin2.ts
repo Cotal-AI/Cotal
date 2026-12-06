@@ -621,11 +621,19 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // no `sessionID` field, so there is nothing to scope an `ours()` check against — this adapter
   // drives exactly one session, so every `primary` request is ours by construction. The model is
   // 2.4.1's `Model.Ref`, which carries the variant too.
-  await ctx.session.hook("model.request", (e) => {
+  let offersLabels = false;
+  const refreshLabelTools = async () => {
+    if (!config.userAuth || controller.signal.aborted) return;
+    const allowed = await agent.displayLabels.offersLabels();
+    if (controller.signal.aborted || allowed === offersLabels) return;
+    offersLabels = allowed;
+    await ctx.tool.reload();
+  };
+  await ctx.session.hook("model.request", async (e) => {
     if (e.kind !== "primary") return;
     const model = `${e.model.providerID}/${e.model.id}`;
     commands.modelRan(model);
-    return agent.setModel(model, e.model.variant);
+    await Promise.all([agent.setModel(model, e.model.variant), refreshLabelTools()]);
   });
 
   // Surface the running tool as presence activity — parity with 1.x's `tool.execute.before`.
@@ -639,7 +647,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // Register the shared cotal_* tools, rendered by `buildCotalTools2` from the SAME specs
   // `buildCotalTools` renders for 1.x (`./tools.ts`).
   await ctx.tool.transform((ed) => {
-    for (const t of buildCotalTools2(agent, config, (tool) => replyCheck.toolSucceeded(tool))) ed.add(t);
+    for (const t of buildCotalTools2(agent, config, (tool) => replyCheck.toolSucceeded(tool), offersLabels)) ed.add(t);
   });
 
   // Queued only now, after the last step that can throw: a setup the host refuses returns no
@@ -664,15 +672,6 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     if (controller.signal.aborted) return;
     log(error.message);
     process.exit(1);
-  });
-  if (config.userAuth) void meshReady.then(async () => {
-    await agent.waitUntilConnected();
-    if (controller.signal.aborted || !await agent.displayLabels.offersLabels()) return;
-    const tagTool = buildCotalTools2(agent, config, (tool) => replyCheck.toolSucceeded(tool), true)
-      .find(tool => tool.name === "cotal_tags");
-    if (tagTool && !controller.signal.aborted) await ctx.tool.transform(ed => ed.add(tagTool));
-  }).catch((error: Error) => {
-    if (!controller.signal.aborted) log(`Could not list display labels: ${error.message}`);
   });
 
   const sessionReady: Promise<string | undefined> = resolveManagedSession({

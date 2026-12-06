@@ -61,6 +61,7 @@ export interface OpenCode2ToolEditor {
 interface OpenCode2ToolHooks {
   hook(name: "execute.before", fn: (e: OpenCode2ToolExecuteBeforeEvent) => void | Promise<void>): Promise<void>;
   transform(fn: (ed: OpenCode2ToolEditor) => void | Promise<void>): Promise<void>;
+  reload(): Promise<void>;
 }
 
 /** The 2.x `setup(context)` argument, structurally, restricted to what plugin2.ts reads. */
