@@ -981,8 +981,8 @@ function placeRefreshAction(): void {
 const REMOVE_SPACE_LABEL = "Remove";
 const approvalFailures = new Map<string, string>();
 const REQUESTING_APPROVAL = "Requesting approval for";
-function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
-  const row = document.createElement("li"); row.dataset.testid = testId; row.dataset.space = space;
+function spaceRow(space: string, state: string, using: boolean): HTMLLIElement {
+  const row = document.createElement("li"); row.dataset.testid = using ? "connected-space-row" : "other-space-row"; row.dataset.space = space;
   const copy = document.createElement("span");
   const name = document.createElement("strong"); name.textContent = shownSpaceLabel(accountSpaces.get(space)?.label, space);
   const kind = document.createElement("span"); kind.className = "space-kind"; kind.textContent = shownSpaceKind(accountSpaces.get(space)?.kind);
@@ -1022,7 +1022,7 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
   row.append(copy, detail);
   if (accountRow?.removal?.state === "running") return row;
   const actions = document.createElement("div"); actions.className = "space-actions"; actions.append(button);
-  if (label !== REMOVE_SPACE_LABEL) {
+  if (using && label !== REMOVE_SPACE_LABEL) {
     const remove = document.createElement("button"); remove.type = "button"; remove.className = "text-button"; remove.textContent = REMOVE_SPACE_LABEL; remove.disabled = button.disabled; remove.setAttribute("aria-label", `${REMOVE_SPACE_LABEL} ${name.textContent}`);
     remove.addEventListener("click", () => { if (window.confirm(`Remove ${name.textContent} from this computer? Agents from this space stop running here.`)) void rowAction(space, false); }); actions.append(remove);
   }
@@ -1049,8 +1049,8 @@ function renderConnections(): void {
   const signature = JSON.stringify([...using, ...removed].map(([space, state]) => [space, state, incompleteRemovalRows.has(space), accountSpaces.get(space), computerRows.get(space), managerReasons.get(space), approvalFailures.get(space), busy, rowOperation]));
   if (list.dataset.rows === signature) return;
   list.dataset.rows = signature;
-  list.replaceChildren(...using.map(([space, state]) => spaceRow(space, state, "connected-space-row")));
-  el("other-spaces-list").replaceChildren(...removed.map(([space, state]) => spaceRow(space, state, "other-space-row")));
+  list.replaceChildren(...using.map(([space, state]) => spaceRow(space, state, true)));
+  el("other-spaces-list").replaceChildren(...removed.map(([space, state]) => spaceRow(space, state, false)));
 }
 async function rowAction(space: string, restore: boolean, recovery?: { candidate: string; holder: string }, askAgain = false): Promise<void> {
   if (busy || rowOperation) return;

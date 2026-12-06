@@ -2288,8 +2288,9 @@ for (const fault of ["approval", "remove", "headline", "inventory"] as const) {
         assert.ok(row.querySelector(".dot.connected"));
       } else if (fault === "remove") {
         assert.ok(labels.includes("Remove"), row.textContent!);
+        assert.deepEqual([...a.doc.querySelectorAll('#other-spaces-list button')].map(button => button.textContent), ["Add"]);
       } else if (fault === "headline") {
-        assert.equal(a.node("connection-title").textContent, "This computer is connected");
+        assert.equal(a.node("connection-title").textContent, "This computer is starting");
       } else {
         assert.equal(a.node("agents-heading").textContent, "Running on this computer (3)", a.node("agents-unavailable").textContent!);
         assert.equal(a.node("agents-unavailable").hidden, true);
@@ -2317,7 +2318,7 @@ test("Ask again sends one fresh approval request and keeps the working space", a
     assert.match(space().textContent!, /Approval requested\. Waiting for the space owner to approve this computer\./);
     assert.ok(space().querySelector(".dot.connected"));
     assert.deepEqual([...space().querySelectorAll("button")].map(button => button.textContent), ["Remove"]);
-    assert.equal(a.node("connection-title").textContent, "This computer is connected");
+    assert.equal(a.node("connection-title").textContent, "This computer is starting");
   } finally { a.dom.window.close(); }
 });
 

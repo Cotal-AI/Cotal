@@ -11,14 +11,14 @@
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createServer as createSocketServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { acquireLock, createSpaceAuth } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, authDir, CommandFailure, ConnectRefusal, maintenancePaths, MeshTargetError, recordEnvironmentOptOut, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, authDir, canonicalLocalProcessPath, CommandFailure, ConnectRefusal, maintenancePaths, MANAGER_PIDFILE, MeshTargetError, recordEnvironmentOptOut, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
@@ -58,14 +58,14 @@ function sandbox(projectName = "project") {
   const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", COTAL_TELEMETRY_URL: url, SHELL: "/bin/zsh", TERM_PROGRAM: "smoke-term" };
   const settingsPath = join(home, ".cotal", "telemetry.json");
   // Asynchronous, so the intake in this process keeps answering while the child runs.
-  const run = async (args: string[], extra: Record<string, string | undefined> = {}, entry = [BIN], input?: string) => {
+  const run = async (args: string[], extra: Record<string, string | undefined> = {}, entry = [BIN], input?: string, node = process.execPath) => {
     const before = received.length;
     const started = Date.now();
     const options = { cwd: project, env: { ...env, ...extra } };
     // This suite owns no stack. It inspects shutdown diagnostics but must never run a shutdown.
     assertSmokeSandboxDown(undefined, args, options);
     // Stdin ends at once unless the check gives it input, so a child reads end-of-file as from /dev/null.
-    const child = spawn(process.execPath, [...entry, ...args], { ...options, stdio: ["pipe", "pipe", "pipe"], timeout: 120_000 });
+    const child = spawn(node, [...entry, ...args], { ...options, stdio: ["pipe", "pipe", "pipe"], timeout: 120_000 });
     child.stdin.end(input);
     let stdout = "", stderr = "";
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
@@ -91,6 +91,20 @@ const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "err
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
 
 {
+  const s = sandbox("private-node-only"), node = join(s.project, process.platform === "win32" ? "node.exe" : "node");
+  // An empty PATH alone still allows the npm bundled with the invoking Node.
+  copyFileSync(process.execPath, node);
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["update", "--self"], { PATH: s.project, COTAL_TELEMETRY: level, COTAL_NO_UPDATE_CHECK: "1" }, [BIN], undefined, node);
+    const events = r.sent.filter(body => body.event === "command"), [event] = events;
+    check(`self-update reports missing npm at ${level} without sending the search path`,
+      r.status === 1 && r.stderr.includes("npm is not on PATH") && events.length === 1 && event?.exitCode === 1 && event.outcome === "error" &&
+      !JSON.stringify(r.sent).includes("private-node-only") && (level === "minimal" ? sameKeys(event, MINIMAL) :
+        event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === "npm is not on PATH" && event.errorStack === null), shown(r));
+  }
+}
+
+{
   const s = sandbox(), space = "fixture-policy-space", role = "fixture-reviewer";
   const allowed = "fixture-allowed-model", model = "fixture-denied-model";
   const server = `nats://127.0.0.1:${await freePort()}`, file = join(s.project, "fixture-persona.md");
@@ -106,6 +120,26 @@ const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMe
     check(`foreground model policy reports a refusal without policy details at ${level}`, events.length === 1 && event?.command === "spawn" && event.exitCode === 1 && event.outcome === "refused" &&
       (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "USAGE_INVALID" && event.errorMessage === "the local model policy refused the foreground launch" && event.errorStack === null) &&
       ![file, space, role, allowed, model].some(value => JSON.stringify(r.sent).includes(value)));
+  }
+}
+
+{
+  const s = sandbox("private-inventory-root"), space = "private-inventory-space";
+  const prepared = await s.run(["space", "create", space, "--root", s.project, "--json"], { COTAL_TELEMETRY: "off" });
+  const args = ["service", "list", "--space", space, "--json"];
+  const clean = await s.run(args, { COTAL_TELEMETRY: "regular" });
+  const [cleanEvent] = clean.sent.filter(row => row.event === "command");
+  check("readable service inventory has no failure diagnostic", prepared.status === 0 && clean.status === 0 && clean.envelope?.completeness === "complete" && cleanEvent?.errorCode === null && cleanEvent.errorMessage === null);
+  const record = canonicalLocalProcessPath(MANAGER_PIDFILE, { root: s.project, space });
+  mkdirSync(record, { recursive: true });
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(args, { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(row => row.event === "command"), [event] = events;
+    check(`unreadable service inventory remains partial at ${level}`, r.status === 4 && r.envelope?.completeness === "partial" &&
+      (r.envelope.error as Body | undefined)?.code === "OPERATION_PARTIAL" && (r.envelope.warnings as Body[] | undefined)?.some(w => w.code === "LOCAL_PROCESS_UNREADABLE") === true && lstatSync(record).isDirectory());
+    check(`unreadable service inventory sends no local details at ${level}`, events.length === 1 && event?.command === "service" && event.exitCode === 4 && event.outcome === "error" &&
+      ![s.project, space].some(value => JSON.stringify(r.sent).includes(value)) && (level === "minimal" ? sameKeys(event, MINIMAL) :
+        event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === "a local process record could not be read for the service inventory" && event.errorStack === null));
   }
 }
 
@@ -1000,6 +1034,15 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     event?.outcome === "error" && event.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" &&
     event.errorMessage === "the mesh registry could not be read" && event.errorStack === null && !JSON.stringify(registry.sent).includes(space),
     { exit: registry.status, code: event?.errorCode, message: event?.errorMessage, registryWarning: registry.stdout.includes("MESH_REGISTRY_UNREADABLE") });
+  for (const level of ["regular", "minimal"] as const) {
+    const r = await s.run(["status", "--components", "--space", space], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(body => body.event === "command"), [component] = events;
+    check(`component status reports an unreadable registry at ${level} without sending the record`,
+      r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes(file) && events.length === 1 &&
+      component?.outcome === "refused" && component.exitCode === 3 && !JSON.stringify(r.sent).includes(space) &&
+      (level === "minimal" ? sameKeys(component, MINIMAL) : component.errorCode === "SCHEMA_INVALID" &&
+        component.errorMessage === "the mesh registry could not be read" && component.errorStack === null));
+  }
   const journalFixture = sandbox("project private-status-journal");
   const paths = maintenancePaths(journalFixture.project);
   mkdirSync(paths.versionDir, { recursive: true, mode: 0o700 });
@@ -1089,9 +1132,13 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     if (code === "PERMISSION_DENIED") chmodSync(file, 0);
     else writeFileSync(file, "{broken");
     try {
-      const r = await s.run(["status", "--components", "--space", space]), event = r.sent.find(body => body.event === "command");
+      const r = await s.run(["status", "--components", "--space", space], { COTAL_TELEMETRY: "regular" });
+      const events = r.sent.filter(body => body.event === "command"), [event] = events;
+      const sent = JSON.stringify(r.sent);
       check(`component health distinguishes a registry ${code} locally and in telemetry`, r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes(code) && r.stdout.includes(file) &&
-        event?.outcome === "refused" && event.errorCode === code && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(file), shown(r));
+        events.length === 1 && event?.outcome === "refused" && event.exitCode === 3 && event.errorCode === code &&
+        event.errorMessage === "the mesh registry could not be read" && event.errorStack === null && !sent.includes(file) && !sent.includes(space),
+      { ...shown(r), eventCount: events.length, outcome: event?.outcome, code: event?.errorCode });
     } finally { chmodSync(file, 0o600); }
   }
 }

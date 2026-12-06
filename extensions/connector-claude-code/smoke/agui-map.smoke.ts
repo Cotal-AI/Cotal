@@ -861,6 +861,35 @@ c("mechanism:a-turn-with-no-work-and-work-after-a-terminal-still-publish-nothing
   const afterPlumbing = unitOf(m.map(worked("after-plumbing")));
   return stray === null && prompt !== null && turnSourceOf(prompt) !== "notification" && after === null && afterPlumbing === null && openRunOf(m) === null;
 })());
+// A PROMPT THE HARNESS FIRED ON A SCHEDULE OPENS A RUN. It has no `origin` and `promptSource:
+// "system"`, as plumbing has; `turnOrigin: "scheduled"` is what tells them apart. Read as plumbing,
+// a session driven by `/loop` published nothing of the turns its schedule began.
+const scheduled = (uuid: string, extra: Partial<ClaudeEntry> = {}): ClaudeEntry => ({
+  type: "user", uuid, timestamp: "2026-12-06T13:41:19.816Z", promptSource: "system", turnOrigin: "scheduled", promptId: `prompt-${uuid}`,
+  message: { content: "the scheduled words" }, ...extra,
+}) as ClaudeEntry;
+c("mechanism:a-scheduled-prompt-opens-an-AUTO-CONTINUATION-run-and-withholds-its-text", (() => {
+  let n = 0;
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0 });
+  const opened = unitOf(m.map(scheduled("s1")));
+  const work = unitOf(m.map(worked("ws1")));
+  return turnSourceOf(opened) === "auto-continuation" && opened!.events.length === 1 && opened!.events[0]!.type === "RUN_STARTED" &&
+    !JSON.stringify(opened!.events).includes("the scheduled words") && openRunOf(m) === opened!.runId &&
+    work !== null && work.runId === opened!.runId && work.events.some((e) => e.type === "TOOL_CALL_START");
+})());
+c("mechanism:a-scheduled-prompt-closes-the-run-before-it-and-plumbing-of-the-same-shape-opens-none", (() => {
+  let n = 0;
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0 });
+  const first = unitOf(m.map(scheduled("s2")));
+  const second = unitOf(m.map(scheduled("s3")));
+  const closesFirst = second !== null && second.events[0]!.type === "RUN_FINISHED" && second.events[1]!.type === "RUN_STARTED" && second.runId !== first!.runId;
+  // The same record without the harness's mark, and with another mark, stays plumbing.
+  const q = createClaudeMapper({ threadId: THREAD, mintRunId: () => "run-q", now: () => 0 });
+  const unmarked = unitOf(q.map(scheduled("p1", { turnOrigin: undefined })));
+  const otherMark = unitOf(q.map(scheduled("p2", { turnOrigin: "system" })));
+  const after = unitOf(q.map(worked("wp")));
+  return closesFirst && unmarked === null && otherMark === null && after === null && openRunOf(q) === null;
+})());
 c("mechanism:a-notification-during-an-open-run-does-not-open-a-second-one", (() => {
   let n = 0;
   const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0 });
@@ -1286,7 +1315,7 @@ c("real:the-mapper-ALONE-leaves-the-LAST-run-open-at-EOF", (() => {
 // otherwise leaves the run green with a smaller number that nobody compares. The PR body leans on
 // this total, so the suite is what holds it.
 if (SESSION.endsWith("session-shape.jsonl")) {
-  const EXPECTED = 60;
+  const EXPECTED = 62;
   c(`fixture:every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 }
 

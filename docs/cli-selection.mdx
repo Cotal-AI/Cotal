@@ -31,6 +31,7 @@ cotal use [<space> | --clear] [--json|--plain]
 ### Space inventory
 
 If `space show` or `who --space` cannot find the named space, the suggested inventory command keeps the requested `--json` or `--plain` output. It uses the current CLI launcher when `cotal` is not on your PATH.
+The listing's own Next commands, such as `cotal login`, `cotal use <name>` and `cotal space add`, use the same launcher, so they also run from another folder without a global CLI installation.
 
 `space` lists the spaces this machine can reach: each one's broker state, server, mode, origin
 (`started here`, `registered` or `discovered`) and root, with the selected one marked. Inside a
@@ -1041,6 +1042,9 @@ creating a control directory or lock. An explicit IdP without a cached login ref
 `AUTH_REQUIRED`. An unreadable sign-in or catalog cache refuses with `DEPENDENCY_UNAVAILABLE`
 before refresh or registry application. Both exit 2 and leave the cache untouched; diagnostics
 name the path without printing cache contents or parser excerpts.
+If the local catalog cache is busy during replacement, preparation retries the save once without
+fetching the catalog again. If it is still busy, the command exits 5 (`OPERATION_FAILED`). Retry
+once the file is no longer busy. You do not need to sign in again.
 `cotal sync` bypasses freshness and reports added, changed, removed, unchanged, name collisions, and the spaces the catalog marks unavailable. `--idp` limits it to one signed-in account. It never connects
 to a broker or installs connectors. An empty or malformed `--idp` refuses with `USAGE_INVALID`,
 exit 1, before reading accounts. Use HTTPS, or HTTP on a loopback IP literal, without embedded
@@ -1052,7 +1056,7 @@ its last snapshot and is named in a `CATALOG_UNAVAILABLE` warning, so the result
 when no account could be refreshed, `sync` exits 2. If every provider explicitly rejected its cached session,
 it reports `AUTH_REQUIRED` and asks you to sign in again. Other failures, including a mix of session
 rejections and outages, report `DEPENDENCY_UNAVAILABLE`.
-If you selected an account with `--idp`, the suggested retry refreshes only that account.
+When every refresh fails, the printed retry keeps your account selection and any `--json` or `--plain` flag. It works without a global CLI.
 
 The registry is updated under the same lock that guards the catalog cache, so a command never lists
 a discovered space set that another command is still writing. The cache records a fetched snapshot
@@ -1098,7 +1102,7 @@ broker is probed before anything is recorded. An open broker must serve the name
 address or credentials that mesh will not accept fail here instead of at the first `spawn`.
 `--force` records without verifying and replaces a record added by hand. The guided form also lets
 you explicitly accept an unchecked registration. `space show` marks the unchecked registration,
-and `whoami` reports conditional access and exits 4 with `MODE_NOT_CHECKED`. To verify an unchecked
+and `whoami` reports conditional access and exits 4 with `MODE_NOT_CHECKED`. Its inspection command works without a global CLI and keeps the requested output format. To verify an unchecked
 open or static-auth registration, repeat `meshes add` with the same broker, root, mode and transport
 settings but without `--force`. A successful check keeps the registration and selection in place.
 A name that is prepared
@@ -1371,7 +1375,7 @@ A part it cannot read is named on its row and as a warning, and the run is
 `partial` with exit 4: a PID record, the folder's trust material, the delivery-aware marker, the
 connectors, the skills bundle, the web records, a persona catalog, the mesh
 registry or one of its records, the current-mesh pointer, a user-auth login, or the selected mesh's
-channels or its owned service definition/instance records. Only an absent catalog, registry or pointer reads as empty or unset; an empty pointer is
+channels or its owned service definition/instance records. If a filesystem read prevents status from identifying the folder's runtime space, it also exits 4 and leaves `folder.processes` null. Only an absent catalog, registry or pointer reads as empty or unset; an empty pointer is
 named too. A registry directory or record that cannot be read also leaves the selected mesh
 unresolved, because resolution refuses it, and the readable records are still listed. The manager
 row asks the service endpoint once: a live process that does
