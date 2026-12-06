@@ -241,17 +241,58 @@ async function proveIdleManagerUpdate(previous, processBirth) {
   record('idle Manager before update', { manager: previous, birth, taskLifetimes, service: before });
   await ui('click', 'restart-update');
   await until('idle Manager update downloaded and verified', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+  const stray = spawn(node, ['-e', 'setInterval(()=>{},1000)'], { env, windowsHide: true, stdio: 'ignore' });
+  try {
+    await ui('click', 'restart-update');
+    const refusal = await until('stray installed node refused', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 21);
+    assert.match(refusal.message, new RegExp(`node\\.exe \\(${stray.pid}\\)`));
+    assert.equal(installed(), '0.164.8');
+    assert.equal(await processBirth(previous.pid), birth);
+  } finally {
+    if (stray.exitCode === null && stray.signalCode === null) { const ended = new Promise(resolveExit => stray.once('exit', resolveExit)); stray.kill(); await ended; }
+  }
+  await until('app returned after stray refusal', () => ui('describe'), value => value.visible);
+  await ui('settings');
+  await ui('click', 'check-updates');
+  await until('candidate after stray refusal', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
+  const occupied = await seat.spawn(previous.instanceId);
+  seatStarted = true;
+  const occupiedBirth = await processBirth(occupied.pid);
   await ui('click', 'restart-update');
-  const setup = await until('idle Manager update setup returned', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && typeof value.code === 'number');
+  await until('occupied update verified', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+  await ui('click', 'restart-update');
+  const occupiedRefusal = await until('occupied update refused', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 20);
+  assert.equal(occupiedRefusal.activeAgents, 1);
+  assert.equal(await processBirth(occupied.pid), occupiedBirth);
+  assert.equal(await processBirth(previous.pid), birth);
+  assert.equal((await call('daemon', 'status')).result.pid, before.result.pid);
+  await seat.stop(previous.instanceId); seatStarted = false;
+  await until('agent cleared', () => call('daemon', 'status'), reply => reply.ok && reply.result.agents?.every(row => row.state === 'read' && row.agents.length === 0));
+  await ui('settings');
+  await ui('click', 'check-updates');
+  await until('candidate after occupied refusal', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
+  await ui('click', 'restart-update');
+  await until('idle retry verified', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+  await ui('click', 'restart-update');
+  const setup = await until('idle Manager update setup returned', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 0);
   const after = await call('daemon', 'status');
   const afterTasks = await Promise.all((await managerTaskProcesses()).map(async row => ({ ...row, birth: await processBirth(row.ProcessId) })));
   const afterManager = after.result?.managers?.find(row => row.space === fixture.space);
   record('idle Manager setup result and lifetime', { setup, managerBirth: await processBirth(previous.pid), manager: afterManager, tasks: afterTasks, service: after });
   assert.equal(setup.code, 0, `Update with idle Manager must succeed: ${JSON.stringify(setup)}`);
   assert.equal(installed(), '0.164.9');
-  await until('updated service sees same idle Manager', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.state === 'ready' && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.instanceId === previous.instanceId && item.pid === previous.pid && item.restarts === 0));
-  assert.equal(await processBirth(previous.pid), birth);
-  for (const row of taskLifetimes) assert.equal(await processBirth(row.ProcessId), row.birth);
+  const ready = await until('updated service sees same idle Manager instance', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.state === 'ready' && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.instanceId === previous.instanceId && item.restarts === 0), 60_000);
+  assert.ok(Date.now() - Date.parse(ready.result.startedAt) <= 60_000, 'Manager must answer within sixty seconds of service start');
+  assert.notEqual(await processBirth(previous.pid), birth);
+  for (const row of taskLifetimes) assert.notEqual(await processBirth(row.ProcessId), row.birth);
+  const newTasks = await managerTaskProcesses();
+  for (const row of newTasks) assert.ok(!taskLifetimes.some(old => old.ExecutablePath.toLowerCase() === row.ExecutablePath.toLowerCase()), 'Old retained runtime must no longer run');
+  const joined = await seat.spawn(previous.instanceId);
+  seatStarted = true;
+  const joinedStatus = await until('agent joined on updated Manager', () => call('daemon', 'status'), reply => reply.ok && reply.result.agents?.some(row => row.space === fixture.space && row.state === 'read' && row.agents.some(agent => agent.name === joined.name)));
+  const agent = joinedStatus.result.agents.find(row => row.space === fixture.space).agents.find(agent => agent.name === joined.name);
+  const peer = await fixture.openPeer();
+  assert.equal(await peer.exchangeMessage(agent.id, 'hosted-update:idle-restarted'), `${joined.pid}:hosted-update:idle-restarted`);
   writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, idleManager: previous, setup }, null, 2));
 }
 proof: try {
@@ -292,7 +333,7 @@ proof: try {
   const { createFixtureSpace } = await import(pathToFileURL(join(fixtureRoot, 'bin/smoke/_fixture-space.mjs')).href);
   const { installFixtureSeat } = await import(pathToFileURL(join(fixtureRoot, 'bin/smoke/_fixture-seat.mjs')).href);
   fixture = await createFixtureSpace({ root: join(root, 'occupied'), machineHome: workspace.homeCotalDir(), runtime, node, env });
-  seat = await installFixtureSeat({ root: join(root, 'occupied'), runtime, node, env, cwd: fixture.participant, space: fixture.space });
+  seat = await installFixtureSeat({ root: join(root, 'occupied'), runtime, node, env, cwd: fixture.participant, space: fixture.space, echo: idleManagerProof });
   const startManagerScript = `
     import { pathToFileURL } from 'node:url';
     const { openVerified, readLine } = await import(pathToFileURL(${JSON.stringify(join(runtime, 'dist/daemon/client.js'))}).href);
