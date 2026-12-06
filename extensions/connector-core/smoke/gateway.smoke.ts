@@ -196,7 +196,7 @@ const http = createServer(async (req, res) => {
   const selection = req.url === "/mcp-selection" || req.url === "/mcp-selection-labels";
   await handleGatewayRequest(req.url === "/mcp-viewer" ? viewerHost : host, {
     req, res, body: req.method === "POST" ? await readBody(req) : undefined,
-    waitSeconds: WAIT, approvalHoldSeconds: 3, approvalResume: true, selection,
+    waitSeconds: WAIT, approvalHoldSeconds: req.url === "/mcp-selection-labels" ? 0 : 3, approvalResume: true, selection,
     ...(req.url === "/mcp-selection-labels" ? { conversationDisplayLabels: true } : {}),
     ...(req.url === "/mcp-space" ? { space: true } : {}),
     ...(req.url === "/mcp-manager" ? { tools: managerTools } : {}), ...(auth ? { auth } : {}),
@@ -1124,7 +1124,9 @@ try {
   check("the other account's connection keeps working", !stillB.isError && stillB.text.includes("ready"), stillB);
 
   await httpManagerTools();
+  const beforeLabels = pass;
   await checkDisplayLabelSelection();
+  assert.equal(pass - beforeLabels, 2);
   console.log(`\nGATEWAY TESTS PASSED ✅  (${pass} checks)`);
 } catch (e) {
   failure = e;
