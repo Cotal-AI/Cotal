@@ -739,7 +739,8 @@ test("a continuity loss reports the installed version and no update recovery but
   const a = await app({ platform: "win32", appVersion: "0.197.1", installed: true, appReceipt: receipt });
   try {
     assert.equal(a.node("applied-update").textContent, "Cotal 0.197.1 is installed, but writer stopped while it was installing.");
-    assert.equal(a.node("sidebar-status-word").textContent, "Updated");
+    assert.notEqual(a.node("sidebar-status-word").textContent, "Updated");
+    assert.equal(a.node("notice").textContent, "Cotal 0.197.1 is installed, but writer stopped while it was installing.");
     assert.equal(a.node("applied-update-retry").hidden, true);
     assert.equal(a.node("recovery-panel").hidden, true);
   } finally { a.dom.window.close(); }
