@@ -100,11 +100,11 @@ async function measureCommand(label, argv) {
 const warmClient = (runtimeUrl, entry, statusOnly = false) => `
 import { randomUUID } from 'node:crypto';
 // Match the CLI entry identity used by the bridge's native ownership comparison.
-process.argv[1]=${JSON.stringify(entry)};
 const { queryDaemon, openVerified, readLine } = await import(new URL('client.js', ${JSON.stringify(runtimeUrl)}));
 const { daemonPathsFor } = await import(new URL('endpoint.js', ${JSON.stringify(runtimeUrl)}));
 const { runDesktopBridge } = await import(new URL('desktop.js', ${JSON.stringify(runtimeUrl)}));
 const { Readable, Writable } = await import('node:stream');
+process.argv[1]=${JSON.stringify(entry)};
 const paths = daemonPathsFor(${JSON.stringify(daemonHome)});
 const responses = {};
 for (const body of ${JSON.stringify(statusOnly ? [{op:'status'}] : [{op:'status'},{op:'spaces',refresh:false},{op:'service-status',space:'timing-unregistered'}])}) {
@@ -134,8 +134,24 @@ for (const body of ${JSON.stringify(statusOnly ? [{op:'status'}] : [{op:'status'
     }
   }
 }
-process.stdout.write(JSON.stringify(responses));
+process.stdout.write('COTAL_TIMING_RESULT '+JSON.stringify(responses)+'\\n');
 `;
+
+async function warmSamples(label, source) {
+  try {
+    const { stdout } = await run(process.execPath, ['--input-type=module', '-e', source]);
+    const line = stdout.split(/\r?\n/).findLast(value => value.startsWith('COTAL_TIMING_RESULT '));
+    if (!line) throw new Error(`No timing result: ${stdout.slice(0, 300)}`);
+    const result = JSON.parse(line.slice('COTAL_TIMING_RESULT '.length));
+    assert.ok(result && Object.values(result).every(samples => Array.isArray(samples) && samples.length === 30));
+    return result;
+  } catch (error) {
+    report.measurementFailures ??= {};
+    report.measurementFailures[label] = error.message;
+    console.log(`${label} measurement failed: ${error.message}`);
+    return undefined;
+  }
+}
 
 let installed = false;
 try {
@@ -167,12 +183,12 @@ try {
   }
   await measureCommand('bare-node', ['-e', '0']);
   await measureCommand('cli-version', [cli, '--version']);
-  const warm = await run(process.execPath, ['--input-type=module', '-e', warmClient(runtimeUrl, cli)]);
-  Object.assign(report.samples, JSON.parse(warm.stdout));
+  const warm = await warmSamples('released-warm', warmClient(runtimeUrl, cli));
+  if (warm) Object.assign(report.samples, warm);
   if (process.env.APP_REQUEST_CHECKOUT === 'true') {
     const checkoutUrl = pathToFileURL(resolve('bin/dist/daemon') + '/').href;
-    const candidate = await run(process.execPath, ['--input-type=module', '-e', warmClient(checkoutUrl, resolve('bin/dist/cotal.js'), true)]);
-    report.samples['checkout-bridge-status'] = JSON.parse(candidate.stdout)['bridge-status'];
+    const candidate = await warmSamples('checkout-warm', warmClient(checkoutUrl, resolve('bin/dist/cotal.js'), true));
+    if (candidate) report.samples['checkout-bridge-status'] = candidate['bridge-status'];
     report.checkoutNote = 'Same released daemon and native receipt; the checkout bridge is a different installation.';
   }
   const fixture = `
@@ -194,6 +210,10 @@ try {
   console.log(`${process.platform}: released ${version}, one fresh process per request, no GUI`);
   console.table(table);
   report.table = table;
+  if (process.env.APP_REQUEST_CHECKOUT === 'true') {
+    assert.ok(report.samples['bridge-status'] && report.samples['checkout-bridge-status'], 'Both paired Windows warm measurements are required');
+    assert.equal(report.samples['checkout-bridge-status'][0].observation.owner, 'cli', 'Checkout bridge must identify the released service as another installation');
+  }
   report.result = 'passed';
 } catch (error) {
   report.result = 'failed';
