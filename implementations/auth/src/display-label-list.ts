@@ -51,11 +51,7 @@ async function mayRead(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, cal
   return access.read !== null;
 }
 
-async function recheck(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, caller: IssuedCaller, channels: readonly string[], probe: string) {
-  const checked = await Promise.all((channels.length ? channels : [probe]).map(name => mayRead(deps, ctx, caller, name)));
-  if (channels.length && checked.includes(false)) throw denied();
-  // The asynchronous native checks can finish at different times. Recheck the whole live ledger
-  // on one turn so an earlier row cannot ride a grant withdrawn while a later check was pending.
+function assertReadAtRelease(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, channels: readonly string[]) {
   try {
     deps.refuse();
     const current = findActorUnified(deps.dir, caller.owner, caller.actor);
@@ -98,18 +94,25 @@ export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, 
         if (row) rows.push(row);
       } catch (error) { failed = { channel: name, error }; break; }
     }
-    if (!ctx.beforeReply || !ctx.replyFits) throw new EpEnvelopeError("unavailable", "Display label reply checks are unavailable.", undefined, "not-executed");
+    const { beforeReply, replyFits } = ctx;
+    if (!beforeReply || !replyFits) throw new EpEnvelopeError("unavailable", "Display label reply checks are unavailable.", undefined, "not-executed");
     const data = many ? { channels: rows } : rows[0];
     // Size and dependency refusals use the same release check as successful reads.
-    ctx.beforeReply(async () => {
+    beforeReply(async () => {
       const releaseNames = many ? rows.map(row => row.channel) : [channel];
       if (many && failed) releaseNames.push(failed.channel);
-      await recheck(deps, ctx, caller, releaseNames, names[0]!);
-      if (failed) throw failed.error;
-      if (!data) throw new EpEnvelopeError("not-found", "That channel does not exist.", undefined, "not-executed");
-      if (!ctx.replyFits!(data, many ? Number.MAX_SAFE_INTEGER : 16_384))
-        throw new EpEnvelopeError("resource-exhausted", many ? "The display label batch would exceed the broker limit. Ask for fewer channels."
-          : "The display label reply would exceed the broker limit.", many ? [{ kind: DISPLAY_LABEL_BATCH_LIMIT_DETAIL }] : undefined, "not-executed");
+      const checked = await Promise.all((releaseNames.length ? releaseNames : [names[0]!]).map(name => mayRead(deps, ctx, caller, name)));
+      if (releaseNames.length && checked.includes(false)) throw denied();
+      return () => {
+        // An earlier native check can finish while a later check is still pending. Prove the
+        // whole live ledger again in the publish turn, including for a size or read refusal.
+        assertReadAtRelease(deps, caller, releaseNames);
+        if (failed) throw failed.error;
+        if (!data) throw new EpEnvelopeError("not-found", "That channel does not exist.", undefined, "not-executed");
+        if (!replyFits(data, many ? Number.MAX_SAFE_INTEGER : 16_384))
+          throw new EpEnvelopeError("resource-exhausted", many ? "The display label batch would exceed the broker limit. Ask for fewer channels."
+            : "The display label reply would exceed the broker limit.", many ? [{ kind: DISPLAY_LABEL_BATCH_LIMIT_DETAIL }] : undefined, "not-executed");
+      };
     });
     return data ?? { channel, labelVersion: 0, labels: [] };
   };
