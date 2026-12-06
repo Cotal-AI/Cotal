@@ -240,6 +240,7 @@ async function perform(fix: ServiceFix): Promise<void> {
 async function submit(op: "restart" | "remove-service", lines?: readonly ServiceLine[]): Promise<void> {
   if (!deps) return;
   deps.clearStop();
+  let reload = false;
   await deps.action(op === "restart" ? progressCopy.restartService : progressCopy.removeService, async () => {
     const body: Request = lines ? { op, confirm: true, agents: lines.map((line) => line.id) } : { op };
     let result: Record<string, unknown>;
@@ -267,8 +268,9 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
     } else if (result?.state === "kept") outcome = { sentence: "Another copy of Cotal runs the background service, so it was not removed.", label: "Repair", fix: "repair" };
     else outcome = undefined;
     shown = false;
-    await load();
+    reload = true;
   });
+  if (reload) void load();
 }
 
 export function clearServiceReview(): void {

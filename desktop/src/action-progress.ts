@@ -17,32 +17,30 @@ export const progressCopy = {
   autostart: "Saving…",
   checkDisk: "Checking free space…",
   openBrowser: "Opening your browser…",
-  copyLink: "[Progress copy: copy approval link]",
-  renameComputer: "[Progress copy: rename computer]",
-  disconnectSpace: "[Progress copy: disconnect space]",
-  disconnectAccount: "[Progress copy: disconnect account]",
-  signOut: "[Progress copy: sign out]",
-  signOutLocal: "[Progress copy: sign out locally]",
-  retrySignOutPermissions: "[Progress copy: retry sign-out with permissions repair]",
+  renameComputer: "Saving the name…",
+  disconnectSpace: (space: string) => `Disconnecting ${space} from this computer…`,
+  disconnectAccount: "Disconnecting your spaces from this computer…",
+  signOut: "Signing out…",
+  signOutLocal: "Signing out on this computer…",
+  retrySignOutPermissions: "Finishing sign-out…",
   readService: "Checking the background service…",
   reviewStop: "Checking the background service…",
-  restartService: "[Progress copy: restart background service]",
-  removeService: "[Progress copy: remove background service]",
+  restartService: "Restarting the background service…",
+  removeService: "Removing the background service…",
   readLog: "Reading recent output…",
   checkUpdates: "Checking for updates…",
-  saveUpdatePolicy: "[Progress copy: save update preference]",
-  downloadUpdate: "[Progress copy: download app update]",
+  saveUpdatePolicy: "Saving…",
+  downloadUpdate: (percent?: number) => `Downloading the update${percent === undefined ? "" : ` (${percent}%)`}…`,
   applyUpdate: "Installing Cotal…",
   moveApp: "Moving Cotal to Applications…",
-  openApp: "[Progress copy: open installed app]",
-  readApps: "[Progress copy: check agent apps]",
+  openApp: "Opening Cotal…",
+  readApps: "Checking your agent apps…",
   installAgentApp: (maker: string) => `Installing from ${maker}…`,
   replaceCodex: "Checking Codex…",
   signInAgentApp: (title: string) => `Sign in to ${title} in your browser.`,
   openCodexFolder: "Opening Windows…",
-  openAgentSession: "[Progress copy: open agent session]",
-  pinApp: "[Progress copy: pin app]",
-  dismissOffer: "[Progress copy: dismiss offer]",
+  openAgentSession: (agent: string) => `Opening ${agent}…`,
+  pinApp: "Pinning Cotal…",
 } as const;
 
 const controlSelector = 'button, a[href], summary, select, input, [role="button"], [role="tab"]';
@@ -112,18 +110,20 @@ function render(): void {
   } else if (anchor && anchor.nextElementSibling !== status) anchor.after(status);
 }
 
-export function beginActionProgress(message: string, anchor?: string): () => void {
+export function beginActionProgress(message: string, anchor?: string): (() => void) & { update: (message: string) => void } {
   const token = Symbol();
   const space = pressed?.closest<HTMLElement>("#connected-spaces [data-space], #other-spaces-list [data-space]")?.dataset.space;
-  active.set(token, { control: pressed, message, anchor, row: space ? `[data-space="${CSS.escape(space)}"]` : undefined, label: pressed?.getAttribute("aria-label") ?? undefined });
+  const pending = { control: pressed, message, anchor, row: space ? `[data-space="${CSS.escape(space)}"]` : undefined, label: pressed?.getAttribute("aria-label") ?? undefined };
+  active.set(token, pending);
   render();
   observer ??= new MutationObserver(render);
   observer.observe(document.querySelector("main")!, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden", "aria-busy"] });
-  return () => {
-    active.delete(token);
+  const end = () => {
+    if (!active.delete(token)) return;
     if (!active.size) observer?.disconnect();
     render();
   };
+  return Object.assign(end, { update(next: string) { pending.message = next; if (active.has(token)) render(); } });
 }
 
 export async function showActionProgress<T>(message: string, run: () => Promise<T>, anchor?: string): Promise<T> {

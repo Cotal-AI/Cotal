@@ -98,7 +98,8 @@ async function auditControl(page, target) {
   if (target.id === "connection-status" && frame.pane !== "connection-view") return "sidebar status did not open Home";
   if (calls.length) {
     held++;
-    if (calls.every(name => name === "clipboard") && target.id === "copy-code") return frame.currentLabel === "Copied" ? undefined : "copy code did not say Copied in the first frame";
+    if (calls.every(name => name === "clipboard") && ["copy-code", "copy-link"].includes(target.id)) return frame.currentLabel === "Copied" ? undefined : "copy did not say Copied in the first frame";
+    if (calls.every(name => name === "dismiss_presence_offer")) return !frame.controlVisible && frame.changed ? undefined : "dismissed offer stayed visible in the first frame";
     if (!frame.spinner || frame.status !== 1 || frame.controlVisible && (!frame.busy || frame.currentLabel !== frame.label)) {
       return `${calls.join(", ")}: expected one pending sentence and a spinner in the first frame, with the control's label unchanged if visible`;
     }

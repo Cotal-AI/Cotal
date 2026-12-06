@@ -20,7 +20,10 @@ function offer(id: string, message: string, primary: string, pending: string, ac
     try { await fn(); box.remove(); } catch (error) { report(String(error), true); yes.disabled = no.disabled = false; }
   };
   yes.addEventListener("click", () => void showActionProgress(pending, () => act(accept), id));
-  no.addEventListener("click", () => void showActionProgress(progressCopy.dismissOffer, () => act(decline), id));
+  no.addEventListener("click", () => {
+    box.hidden = true;
+    void decline().then(() => box.remove(), error => { box.hidden = false; report(String(error), true); });
+  });
   const actions = document.createElement("div"); actions.className = "actions";
   actions.append(yes, no);
   box.append(explanation, actions);

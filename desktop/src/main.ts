@@ -94,6 +94,7 @@ let appCheckRunning = false;
 let manualCheckRunning = false;
 let acknowledgedCheck = false;
 let appApplyRunning = false;
+let downloadProgress: ReturnType<typeof beginActionProgress> | undefined;
 // Install again after setup stopped partway: it may check first, so the card stays on its progress.
 let reinstallRunning = false;
 // The code-25 receipt this session started with. Applying clears appliedUpdate, and the card must keep
@@ -216,7 +217,7 @@ async function chooseAppUpdate(): Promise<void> {
     return;
   }
   if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !appUpdate.version || appUpdate.moveRequired) return;
-  const endProgress = beginActionProgress(progressCopy.downloadUpdate);
+  const endProgress = downloadProgress = beginActionProgress(progressCopy.downloadUpdate());
   appApplyRunning = true;
   installerMessage = undefined;
   text("settings-message", "");
@@ -225,7 +226,7 @@ async function chooseAppUpdate(): Promise<void> {
   catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (settingsOpen) text("settings-message", message); else notice(message, true);
-  } finally { endProgress(); appApplyRunning = false; renderSettings(); }
+  } finally { endProgress(); downloadProgress = undefined; appApplyRunning = false; renderSettings(); }
 }
 /** Install again after setup stopped partway. Checks for an update when the updater holds none (right
  *  after launch, or before the first check), then applies whatever verified version it offers: the
@@ -658,6 +659,7 @@ async function runAccountAction(): Promise<void> {
         text("account-outcome", outcomes.join("\n"));
       }
     }
+    endProgress();
     try { await spaces(false); catalogRefreshed = true; } catch (error) { if (target.kind !== "logout") outcomes.push(`Space refresh: ${error instanceof Error ? error.message : String(error)}`); }
     await refresh();
     // Replace progress-only rows with the final observation, keeping operation errors.
@@ -1021,7 +1023,7 @@ function spaceRow(space: string, state: string, using: boolean): HTMLLIElement {
     else if (fix?.action === "apps") openApps();
     else if (fix?.action === "repair") void action(progressCopy.planRepair, () => openRepair(space, accountRow?.serviceIdentityNeedsRepair === "unconfirmed"));
     else if (fix?.action === "repair-removal") void rowAction(space, false);
-    else if (fix?.action === "retry-manager") void action(progressCopy.startSpace(name.textContent ?? space), async () => { await request({ op: "manager-start", space }); await refresh(); });
+    else if (fix?.action === "retry-manager") void action(progressCopy.startSpace(name.textContent ?? space), async () => { await request({ op: "manager-start", space }); refreshAfterAction = !watchActive; });
     else if (fix?.action === "restart-service") { openSettings(); restartServiceFromSpace(); }
     else if (fix?.action === "check") void action(progressCopy.checkConnection, refresh);
     else if (fix?.action === "ask-again") void rowAction(space, false, undefined, true);
@@ -1071,6 +1073,7 @@ async function rowAction(space: string, restore: boolean, recovery?: { candidate
   const endProgress = beginActionProgress(message);
   const operation = { space, label: `${askAgain ? REQUESTING_APPROVAL : recovery ? "Moving" : restore ? "Adding" : "Removing"} ${name}` };
   rowOperation = operation; refreshGeneration++; renderConnections();
+  let refreshAfterRow = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([
@@ -1080,12 +1083,12 @@ async function rowAction(space: string, restore: boolean, recovery?: { candidate
           if (rowOperation !== operation) return;
           if (!["approval-required", "pending", "registered"].includes(String(result.outcome))) { approvalFailures.set(space, String(result.reason ?? result.outcome)); return; }
           approvalFailures.delete(space);
-          if (rowOperation === operation) await refresh();
+          if (!watchActive) refreshAfterRow = true;
         } else if (recovery || restore) {
           await request(recovery ? { op: "space-recover", space, ...recovery } : { op: "space-intent", space, enabled: true });
           if (rowOperation !== operation) return;
-          await refresh();
-        } else await removeSpace(space, () => rowOperation === operation);
+          if (!watchActive) refreshAfterRow = true;
+        } else { await removeSpace(space, () => rowOperation === operation); if (!watchActive) refreshAfterRow = true; }
       })(),
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${operation.label} did not finish within 15 seconds. The background service may still complete the request. Check this space’s status before trying again.`)), 15_000); }),
     ]);
@@ -1097,6 +1100,7 @@ async function rowAction(space: string, restore: boolean, recovery?: { candidate
     if (timer) clearTimeout(timer);
     endProgress();
     rowOperation = undefined; refreshGeneration++; renderConnections(); buttons();
+    applyPendingStatus(refreshAfterRow);
   }
 }
 async function removeSpace(space: string, current: () => boolean = () => true): Promise<void> {
@@ -1109,7 +1113,17 @@ async function removeSpace(space: string, current: () => boolean = () => true): 
   }
   if (result.state === "unavailable" || result.state === "refused") throw new Error(String(result.message ?? "The space could not be removed. Try again."));
   incompleteRemovalRows.delete(space);
-  if (computerAccount?.hostSupport === "supported") { await refresh(); return; }
+  if (computerAccount?.hostSupport === "supported") {
+    const row = computerRows.get(space);
+    if (row && result.state === "disconnected") {
+      computerRows.set(space, { space, desired: row.desired, observed: "removed on this computer" });
+      connections.set(space, "removed on this computer");
+      observedReadySpaces = observedReadySpaces.filter(name => name !== space);
+      instances.delete(space);
+      showStage("finished");
+    }
+    return;
+  }
   connections.delete(space); instances.delete(space); applicationRefusals.delete(space);
   if (space === selectedSpace()) connection = { space, state: "disconnected" };
   progress = progressNames.map(() => "waiting"); clearDetails(); notice("");
@@ -1143,15 +1157,17 @@ function updateCountdown(): void {
     if (countdown) clearInterval(countdown);
   }
 }
-el("copy-code").addEventListener("click", () => {
-  const button = el<HTMLButtonElement>("copy-code");
+function showCopied(id: "copy-code" | "copy-link", write: () => Promise<void>, success: () => void, failure: () => void): void {
+  const button = el<HTMLButtonElement>(id);
   if (button.textContent === "Copied") return;
   const label = button.textContent ?? "";
-  text("copy-code", "Copied");
-  void navigator.clipboard.writeText(el("approval-code").textContent ?? "").then(() => {
-    text("announcer", "Approval code copied.");
-    window.setTimeout(() => { if (button.textContent === "Copied") text("copy-code", label); }, 1500);
-  }).catch(() => { text("copy-code", label); notice("The code could not be copied. Select the code and copy it manually.", true); });
+  text(id, "Copied");
+  const restore = () => { if (button.textContent === "Copied") text(id, label); };
+  const timer = window.setTimeout(restore, 1500);
+  void write().then(success, () => { window.clearTimeout(timer); restore(); failure(); });
+}
+el("copy-code").addEventListener("click", () => {
+  showCopied("copy-code", () => navigator.clipboard.writeText(el("approval-code").textContent ?? ""), () => announce("Approval code copied."), () => notice("The code could not be copied. Select the code and copy it manually.", true));
 });
 async function openApprovalPage(clicked = false): Promise<void> {
   const url = approval, expires = approvalExpires, signingIn = loginActive;
@@ -1171,13 +1187,13 @@ async function openApprovalPage(clicked = false): Promise<void> {
     }
   }
 }
-el("copy-link").addEventListener("click", async () => {
+el("copy-link").addEventListener("click", () => {
   const url = approval, expires = approvalExpires;
   if (!loginActive || !url || expires <= Date.now() || el("approval-browser-help").hidden) return;
-  let message = "Approval link copied.";
-  try { await showActionProgress(progressCopy.copyLink, () => navigator.clipboard.writeText(url)); }
-  catch { message = "The link could not be copied. Select the link and copy it manually."; }
-  if (loginActive && approval === url && approvalExpires === expires && expires > Date.now()) text("copy-link-status", message);
+  const report = (message: string) => {
+    if (loginActive && approval === url && approvalExpires === expires && expires > Date.now()) text("copy-link-status", message);
+  };
+  showCopied("copy-link", () => navigator.clipboard.writeText(url), () => report("Approval link copied."), () => report("The link could not be copied. Select the link and copy it manually."));
 });
 async function request(body: Request): Promise<Record<string, unknown>> {
   const visit = homeVisit;
@@ -1353,7 +1369,7 @@ async function actOnLocalAgent(agent: LocalAgent, op: AgentAction): Promise<void
   if (!agent.lifecycleUid) return;
   const key = JSON.stringify([agent.space, agent.name, agent.lifecycleUid]);
   if (pendingAgentActions.has(key)) return;
-  const endProgress = beginActionProgress(op === "agent-stop" ? progressCopy.stopAgents : progressCopy.openAgentSession);
+  const endProgress = beginActionProgress(op === "agent-stop" ? progressCopy.stopAgents : progressCopy.openAgentSession(shownAgentName(agent.name)));
   if (agentActionProblem) clearDetails();
   pendingAgentActions.set(key, op);
   if (serviceStatus) renderAgentRows(serviceStatus);
@@ -1721,6 +1737,16 @@ async function spaces(refreshCatalog: boolean): Promise<void> {
   if (message) notice(message);
   buttons();
 }
+function applyPendingStatus(read: boolean, after?: () => void): void {
+  const status = deferredStatus;
+  if (!status && !read) return;
+  deferredStatus = undefined;
+  const generation = refreshGeneration;
+  const space = selectedSpace();
+  const current = () => generation === refreshGeneration && space === selectedSpace();
+  const pending = read ? refresh() : applyStatus(status!, current);
+  void pending.then(after).catch(error => { if (current()) refusal(error, true); });
+}
 async function action(message: string, fn: () => Promise<unknown>, anchor?: string): Promise<void> {
   if (busy) return; busy = true; refreshGeneration++; buttons();
   const endProgress = beginActionProgress(message, anchor);
@@ -1729,18 +1755,9 @@ async function action(message: string, fn: () => Promise<unknown>, anchor?: stri
   finally {
     endProgress();
     refreshGeneration++; busy = false; showStage(stage);
-    const status = deferredStatus;
-    if (status || refreshAfterAction) {
-      deferredStatus = undefined;
-      const generation = refreshGeneration;
-      const space = selectedSpace();
-      const current = () => generation === refreshGeneration && space === selectedSpace();
-      const pending = refreshAfterAction ? refresh() : applyStatus(status!, current);
-      refreshAfterAction = false;
-      void pending.then(() => {
-        if (visit === homeVisit && repairDone && repairPlan && repairFailureDetail) showRefusalDetail(repairFailureDetail);
-      }).catch(error => { if (current()) refusal(error, true); });
-    }
+    const read = refreshAfterAction;
+    refreshAfterAction = false;
+    applyPendingStatus(read, () => { if (visit === homeVisit && repairDone && repairPlan && repairFailureDetail) showRefusalDetail(repairFailureDetail); });
     if (retrySignIn) { retrySignIn = false; beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
   }
 }
@@ -1843,7 +1860,11 @@ async function startStoppedService(): Promise<void> {
     }
     return undefined;
   });
-  if (result?.state === "start-requested") { await refresh(); if (ready) return; }
+  if (result?.state === "start-requested") {
+    serviceAvailability = undefined;
+    refreshAfterAction = !watchActive;
+    return;
+  }
   await recheckServicePower("start");
 }
 async function recheckServicePower(operation: "stop" | "start", review = stopReviewGeneration): Promise<void> {
@@ -1962,10 +1983,9 @@ el("connect").addEventListener("click", () => void action(progressCopy.connect, 
     throw error;
   } finally { setupActive = false; setupWaitStarted = undefined; }
 }));
-el("disconnect").addEventListener("click", () => void action(progressCopy.disconnectSpace, async () => {
+el("disconnect").addEventListener("click", () => void action(progressCopy.disconnectSpace(shownSpaceLabel(accountSpaces.get(selectedSpace())?.label, selectedSpace())), async () => {
   const space = selectedSpace(); instances.delete(space);
   const result = await request({ op: "service-disconnect", space });
-  await request({ op: "status" });
   applicationRefusals.delete(space); progress = progressNames.map(() => "waiting"); clearDetails();
   state(String(result.state), space); notice("");
 }));
@@ -2101,6 +2121,7 @@ async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<vo
   clearServiceReview();
   selectView("view-settings");
   const review = stopReviewGeneration;
+  let recheck = false;
   await action(lines ? progressCopy.stopAgents : progressCopy.reviewStop, async () => {
     const body: Request = lines ? { op: "stop", confirm: true, agents: lines.map((line) => line.id) } : { op: "stop" };
     clearStopReview();
@@ -2136,13 +2157,15 @@ async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<vo
     clearStopReview();
     el<HTMLDetailsElement>("service-log").open = false;
     if (result?.state !== "stopped") {
-      await recheckServicePower("stop", review);
+      recheck = true;
       return;
     }
     if (review === stopReviewGeneration) selectView("view-connection");
     clearDetails(); notice("");
-    await refresh();
+    serviceAvailability = "stopped";
+    refreshAfterAction = !watchActive;
   });
+  if (recheck) await recheckServicePower("stop", review);
   if (settingsOpen && stopRefusal?.action === "stop") el("stop-service-retry").focus();
 }
 el("stop-service").addEventListener("click", () => void stopBackgroundService());
@@ -2196,7 +2219,7 @@ async function manualUpdateCheck(): Promise<void> {
 }
 async function settingsAction(body: Request): Promise<void> {
   if (busy) return;
-  const endProgress = beginActionProgress(progressCopy.saveUpdatePolicy, "update-policy");
+  const endProgress = beginActionProgress(progressCopy.saveUpdatePolicy, "update-preference-switch");
   busy = true; refreshGeneration++;
   installerMessage = undefined;
   el<HTMLInputElement>("update-preference").disabled = true;
@@ -2376,6 +2399,7 @@ async function start(): Promise<void> {
     }
     await listen<AppUpdate>("desktop-update", event => {
       appUpdate = event.payload;
+      if (appUpdate.phase === "downloading" && appUpdate.total) downloadProgress?.update(progressCopy.downloadUpdate(Math.min(100, Math.floor((appUpdate.downloaded ?? 0) / appUpdate.total * 100))));
       if (appUpdate.phase === "downloading" || appUpdate.phase === "installing") appliedUpdate = undefined;
       renderSettings();
       // Install again shows the updater's progress on its card.
