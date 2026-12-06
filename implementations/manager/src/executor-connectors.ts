@@ -4,11 +4,12 @@ import { ExecutorError } from "./executor-channel.js";
 
 const hooks = ["buildLaunch", "launchUnavailable", "seatModes", "eventChannel", "waitsForOperator", "listModels"] as const;
 const fields = ["name", "kind", "setup", "requires", "supportsLaunchValidation", "supportsSnapshotFork", "prompts", "supportsResume",
-  "resumeTranscript", "supportsSessionContinuation", "supportsSleep", "supportsSessionReopen", "supportsFreshStart", "supportsModelVariant",
+  "supportsSessionContinuation", "supportsSleep", "supportsSessionReopen", "supportsFreshStart", "supportsModelVariant",
   "supportsModes", "supportsPrompt", "supportsAskPermissions", "supportsReasoningEvents", "fixedOptions", "interruptKey", "supportsTurnRelay",
   "turnRelayRefusal", "onceNeedsConfirmed", "idleWakeNeedsConfirmed", "turnFrameLimit", "readinessTimeoutMs"] as const;
 
 type ConnectorProjection = Pick<Connector, typeof fields[number]> & {
+  resumeTranscript?: true;
   hooks: readonly typeof hooks[number][];
   commands?: NonNullable<Connector["commands"]>["targets"];
   sessions?: { capture: boolean };
@@ -72,6 +73,7 @@ export function executorConnectors(version: string) {
       resolved.set(name, connector);
       return {
         ...Object.fromEntries(fields.flatMap(field => connector[field] === undefined ? [] : [[field, connector[field]]])),
+        ...(connector.resumeTranscript ? { resumeTranscript: true } : {}),
         hooks: hooks.filter(hook => typeof connector[hook] === "function"),
         commands: connector.commands?.targets,
         sessions: connector.sessions && { capture: !!connector.sessions.capture },

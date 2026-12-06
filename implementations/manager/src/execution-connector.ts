@@ -11,7 +11,10 @@ type AwaitableHooks<T> = {
 
 /** Local connectors and private executors expose the same launch operations. The Manager still
  * owns admission and waits for each result before it publishes dependent state. */
-export type ExecutionConnector = Omit<Connector, ExecutionHooks> & AwaitableHooks<Pick<Connector, ExecutionHooks>>;
+export type ExecutionConnector = Omit<Connector, ExecutionHooks | "resumeTranscript"> & AwaitableHooks<Pick<Connector, ExecutionHooks>> & {
+  /** The Manager checks support; transcript lookup stays with the caller that holds the file. */
+  readonly resumeTranscript?: Connector["resumeTranscript"] | true;
+};
 
 export interface ConnectorExecution {
   resolveConnector(name: string): Promise<ExecutionConnector>;
