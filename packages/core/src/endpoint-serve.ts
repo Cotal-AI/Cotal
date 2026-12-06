@@ -72,6 +72,8 @@ export interface EpServeContext {
   obligations?: readonly GuardObligation[];
   /** Measure the complete success reply against this connection and a handler's byte ceiling. */
   replyFits?: (data: unknown, ceiling: number) => boolean;
+  /** Recheck a held success at the send boundary, after output validation. A refusal replaces it. */
+  beforeReply?: (check: () => void | Promise<void>) => void;
 }
 
 const describeContexts = new WeakMap<EpServeContext, DescribeRequestContext>();
@@ -289,6 +291,7 @@ interface RouteSteps<P extends ParsedEpRequest | ParsedEpPrincipalRequest, C, D 
   context(a: {
     parsed: P; env: EndpointRequest; def: D; subject: string; original: unknown; receivedAtMonotonicMs: number;
     obligations: readonly GuardObligation[] | undefined; replyFits: (data: unknown, ceiling: number) => boolean;
+    beforeReply: (check: () => void | Promise<void>) => void;
   }): C;
   /** The reply subject, derived from this process and the parsed request. */
   replySubject(parsed: P): string;
@@ -326,6 +329,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   let env: EndpointRequest | undefined;
   let dispatched = false;
   let returned = false;
+  let release: (() => void | Promise<void>) | undefined;
   let reply: EndpointReply;
   try {
     const original: unknown = JSON.parse(dec.decode(msg.data));
@@ -351,6 +355,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     const requestId = env.id;
     const ctx = steps.context({
       parsed, env, def, subject: msg.subject, original, receivedAtMonotonicMs, obligations,
+      beforeReply: (check) => { release = check; },
       replyFits: (data, ceiling) => {
         const maxPayload = nc.info?.max_payload;
         if (!Number.isSafeInteger(maxPayload) || maxPayload === undefined || maxPayload <= 0)
@@ -371,6 +376,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     // same fixed budget as args — an invalid reply is a server bug and fails loud, never
     // reaches the caller as success.
     assertOutputValid(def.validate.output, data);
+    if (release) await release();
     reply = successReply(env.id, data);
   } catch (err) {
     if (env && !env.replyExpected) return; // a failed cast stays silent (§13.5 at-most-once)
@@ -384,7 +390,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     // whatever outcome it stated: the loop cannot tell how far it got.
     // The id echoes the request where one parsed; the reply subject is already nonce-scoped
     // to exactly this request's caller, so attribution never rides the echo.
-    const stated = !dispatched ? "not-executed" : returned ? "executed" : undefined;
+    const stated = !dispatched ? "not-executed" : returned && !release ? "executed" : undefined;
     reply = { v: 1, id: env?.id ?? "invalid", ok: false, error: stated === undefined ? error : { ...error, outcome: stated } };
   }
   // Everything from here to the publish is synchronous, so the route's final decision on the reply
@@ -694,11 +700,11 @@ export function serveEndpoint(
         await assertTargetCurrent(env, opts.resolveTarget);
       return obligations;
     },
-    context: ({ parsed, env, def, subject, original, receivedAtMonotonicMs, obligations, replyFits }) => {
+    context: ({ parsed, env, def, subject, original, receivedAtMonotonicMs, obligations, replyFits, beforeReply }) => {
       const ctx: EpServeContext = {
         identity, subject: parsed, requestSubject: subject, request: env, receivedAtMonotonicMs,
         ...(obligations !== undefined ? { obligations } : {}),
-        replyFits,
+        replyFits, beforeReply,
       };
       if (def.command === "describe" && needsDescribeContext) {
         const observed = parseDescribeObservation(space, subject, original);

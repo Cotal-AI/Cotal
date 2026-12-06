@@ -8163,7 +8163,7 @@ Display labels are shared metadata for one concrete channel name in one user-aut
 are stored separately from access policy. No access rule reads a display label. Open and static
 credential spaces do not serve display labels.
 
-Revision 2 of `ai.cotal.auth` serves four untargeted, ephemeral commands with a reply expected:
+Revision 3 of `ai.cotal.auth` serves five untargeted, ephemeral commands with a reply expected:
 
 | Command | Input | Success data |
 | --- | --- | --- |
@@ -8171,12 +8171,22 @@ Revision 2 of `ai.cotal.auth` serves four untargeted, ephemeral commands with a 
 | `label-remove` | `{channel, tag}` | `{channel, labelVersion, status}` |
 | `label-set` | `{channel, tag}` | `{channel, labelVersion, status}` |
 | `label-list` | `{channel}` | `{channel, labelVersion, labels}` |
+| `label-list-many` | `{channels}` | `{channels: [{channel, labelVersion, labels}]}` |
 
 The shapes are closed. A tag is `name` or `name:value`. Each component matches
 `[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the valued form and replaces all valued labels
 with the same name. A bare label of that name remains independent. `label-list` returns distinct
 labels in lexical order and refuses an absent channel. A label record alone does not make a
 channel exist.
+
+`label-list-many` takes 1 to 50 unique concrete channel names. It returns only channels the caller
+may read and ordinary channel discovery shows to exist, in request order. The service checks the
+live caller and `tags` before discovery. It checks current and issued read authority for each name
+before looking up that name. Absent and unreadable names are omitted without a count or a reason.
+Unconfirmed authority or storage evidence fails the call without identifying the affected channel.
+The service rechecks the full returned set for the same issued caller before sending the reply.
+If the visible reply exceeds the broker limit, the entire call is refused as `resource-exhausted`
+with detail `ai.cotal.tags.channel-label-batch-limit`. The client can request fewer names.
 
 `labelVersion` starts at zero and advances once per committed edit or channel purge. A mutation
 reports `stored` or `unchanged`. Adding an existing label and removing an absent label are
@@ -8186,7 +8196,7 @@ again under the same name shows its labels. A channel purge clears its labels an
 admitted before the purge from restoring them, even if its label set was already empty. A purge with
 unconfirmed label cleanup MUST report that uncertainty. Neither operation modifies access assignments.
 
-The ordinary user-auth callout grants the four request subjects on the credential's issued
+The ordinary user-auth callout grants the five request subjects on the credential's issued
 listing generation (§13.15) when its signed scope includes `tags`. The handler checks that the
 broker-authenticated caller has a live user-auth grant and `tags`. It checks channel read against
 both the current grant and issued subscribe permissions. It checks all three before an admission
@@ -8194,7 +8204,7 @@ and again before the reply. Revocation blocks new admissions; an edit already ad
 If the final check refuses, a committed label and its audit entry remain.
 
 Each edit and its audit entry commit together. The audit identifies the credential's verified
-person or managed agent incarnation; callers cannot supply attribution. The four commands have no
+person or managed agent incarnation; callers cannot supply attribution. These commands have no
 operation ID and no replay. Clients MUST NOT rerun a mutation whose outcome is unknown. They can
 request a fresh list under current authority.
 

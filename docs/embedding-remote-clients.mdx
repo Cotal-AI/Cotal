@@ -274,6 +274,12 @@ the registered broker and TLS settings. With that connection, use `resolveDispla
 and channel read must still hold when the service handles the call. A user ID in the body cannot
 supply attribution. If an edit's outcome is unknown, offer a fresh list on the same channel.
 
+For a view of several channels, discover `auth` and invoke `label-list-many` on the same issued
+connection. Pass 1 to 50 unique concrete names as `channels`. The reply keeps the request order
+and gives each visible channel the same labels and version as `label-list`. An omitted name may
+be absent or unreadable. If the service refuses the batch with `ai.cotal.tags.channel-label-batch-limit`,
+ask for fewer names.
+
 ### Goal outcomes
 
 `followGoal` submits a goal command once under an envelope id the host persisted before calling

@@ -1,7 +1,7 @@
-import { assertInboxConnId, channelBucket, chatStream, chatSubject, DEV_OWNER, DISPLAY_LABEL_COMMANDS, EpEnvelopeError,
-  displayLabelBucket, isStreamNotFound, mintLifecycleUid, newIdentity, principalKey, recordsBucket, registerServingInstance,
-  subjectMatches, validateChannelConfig, type EpServeContext, type SecretStore } from "@cotal-ai/core";
-import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { assertInboxConnId, channelBucket, chatStream, DEV_OWNER, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, EpEnvelopeError,
+  displayLabelBucket, mintLifecycleUid, newIdentity, principalKey, recordsBucket, registerServingInstance,
+  type EpServeContext, type SecretStore } from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { createAuthInstanceIdentity } from "@cotal-ai/workspace";
 import type { AuthorityClientOpts } from "./authority-client.js";
@@ -9,6 +9,7 @@ import { openAuthorityClient, registrationExecutorGrants } from "./authority-cli
 import { AUTH_SERVICE_ENDPOINT, authClusterArtifacts, authContractArtifactValues } from "./auth-service-contract.js";
 import type { AuthServiceHandlers } from "./auth-service-contract.js";
 import { labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
+import { labelListHandler } from "./display-label-list.js";
 import { openDisplayLabels, type DisplayLabelAuthority } from "./display-labels.js";
 import { registerSelfAuthorizedInstance } from "./service-registration.js";
 import { claimAuthInstanceIdentity } from "./store.js";
@@ -24,33 +25,8 @@ function grants(space: string, connId: string) {
   subscribe: [`_INBOX_${assertInboxConnId(connId)}.>`] };
 }
 
-async function channelExists(jsm: JetStreamManager, space: string, channel: string): Promise<boolean> {
-  const bucket = channelBucket(space);
-  try {
-    const entry = await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.${channel}` });
-    const op = entry?.header?.get("KV-Operation");
-    if (entry && !op) {
-      const data: unknown = entry.json();
-      if (data === null || typeof data !== "object" || Array.isArray(data)) throw new Error("display labels: invalid channel registry entry");
-      validateChannelConfig(data);
-      return true;
-    }
-    if (entry && op !== "DEL" && op !== "PURGE") throw new Error("display labels: invalid channel registry entry");
-  } catch (error) {
-    if ((error as { code?: unknown }).code !== 10037) throw error;
-  }
-  try {
-    const filter = chatSubject(space, "*", "*", channel);
-    const { state } = await jsm.streams.info(chatStream(space), { subjects_filter: filter });
-    return Object.entries(state.subjects ?? {}).some(([subject, count]) => count > 0 && subjectMatches(filter, subject));
-  } catch (error) {
-    if (isStreamNotFound(error)) return false;
-    throw error;
-  }
-}
-
 function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnType<typeof openDisplayLabels>>,
-  action: keyof typeof DISPLAY_LABEL_COMMANDS) {
+  action: "add" | "remove" | "set") {
   return async (ctx: EpServeContext) => {
     const caller = labelRequestCaller(ctx);
     const { channel, tag } = ctx.request.args as { channel: string; tag: string };
@@ -61,24 +37,16 @@ function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnTyp
         .catch(error => { throw namedAuthorityError(error, disposition); });
       return use(access);
     };
-    const operation = action === "list" ? { kind: action } : { kind: action, tag };
-    if (action !== "list" && !ctx.replyFits?.({ channel, labelVersion: Number.MAX_SAFE_INTEGER, status: "unchanged" }, 16_384))
+    if (!ctx.replyFits?.({ channel, labelVersion: Number.MAX_SAFE_INTEGER, status: "unchanged" }, 16_384))
       throw new EpEnvelopeError("resource-exhausted", "The display label reply would exceed the broker limit.", undefined, "not-executed");
-    const result = await labels.execute(caller, { kind: "channel", channel }, operation, authority);
+    const result = await labels.execute(caller, { kind: "channel", channel }, { kind: action, tag }, authority);
     if (result.kind === "refused") throw labelRefusal(result.reason, disposition);
-    if (result.kind === "listed" && !await channelExists(deps.records, deps.space, channel))
-      throw new EpEnvelopeError("not-found", "That channel does not exist.", undefined, "not-executed");
-    if (result.kind === "listed") {
-      const access = await readDisplayLabelAuthority(deps, ctx, caller, channel).catch(error => { throw namedAuthorityError(error, disposition); });
-      if (access.mode !== "user" || !access.authenticated || !access.tags || !access.read)
-        throw new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, disposition);
-    }
     if (result.kind === "unknown")
       throw new EpEnvelopeError("unavailable", "The display label change could not be confirmed.", undefined, "unknown");
     if (result.kind === "conflict")
       throw new EpEnvelopeError("conflict", "Concurrent display label edits prevented the change.", undefined, "not-executed");
     if (!("version" in result)) throw new Error("display labels: invalid edit result");
-    const data = { channel, labelVersion: result.version, ...(result.kind === "listed" ? { labels: result.labels } : { status: result.kind }) };
+    const data = { channel, labelVersion: result.version, status: result.kind };
     if (!ctx.replyFits?.(data, 16_384)) throw new EpEnvelopeError("resource-exhausted", "The display label reply would exceed the broker limit.", undefined, disposition);
     return data;
   };
@@ -106,8 +74,14 @@ export async function openDisplayLabelService(wiring: Wiring, probe?: (nc: NatsC
     const records = await jetstreamManager(client.nc);
     const labels = await openDisplayLabels(client.nc, wiring.space);
     probe?.(client.nc);
-    const handlers = Object.fromEntries((Object.keys(DISPLAY_LABEL_COMMANDS) as Array<keyof typeof DISPLAY_LABEL_COMMANDS>).map(action =>
-      [DISPLAY_LABEL_COMMANDS[action], labelHandler({ ...wiring, records }, labels, action)])) as Omit<AuthServiceHandlers, "retireLifecycle">;
+    const deps = { ...wiring, records };
+    const handlers: Omit<AuthServiceHandlers, "retireLifecycle"> = {
+      [DISPLAY_LABEL_COMMANDS.add]: labelHandler(deps, labels, "add"),
+      [DISPLAY_LABEL_COMMANDS.remove]: labelHandler(deps, labels, "remove"),
+      [DISPLAY_LABEL_COMMANDS.set]: labelHandler(deps, labels, "set"),
+      [DISPLAY_LABEL_COMMANDS.list]: labelListHandler(deps, labels, false),
+      [DISPLAY_LABEL_LIST_MANY]: labelListHandler(deps, labels, true),
+    };
     return { handlers, close: client.close };
   } catch (error) { await client.close(); throw error; }
 }

@@ -369,6 +369,7 @@ export const ARTIFACTS_CAPABILITY = "artifacts";
 
 export const TAGS_CAPABILITY = "tags";
 export const DISPLAY_LABEL_COMMANDS = Object.freeze({ add: "label-add", remove: "label-remove", set: "label-set", list: "label-list" } as const);
+export const DISPLAY_LABEL_LIST_MANY = "label-list-many";
 
 /** The `artifacts` capability's rows: one untargeted class-rail request row per served command. The
  *  commands authorize each call against the caller's live read rule and possession; the row only

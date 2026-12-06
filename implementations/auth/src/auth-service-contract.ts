@@ -87,9 +87,9 @@ export const AUTH_CONTRACTS = TABLE.contracts;
 export const authContractArtifactValues = TABLE.artifactValues;
 
 /** The §13.7 cluster DOCUMENT: the content-addressed authority for the auth plane's served
- *  command surface. Revision 2 adds channel display labels. */
+ *  command surface. Revision 3 adds batched display label reads. */
 export function authClusterDocument(): ClusterDocument {
-  return buildClusterDocument(AUTH_CLUSTER_URN, 2, ROWS);
+  return buildClusterDocument(AUTH_CLUSTER_URN, 3, ROWS);
 }
 
 /** The two-digest §13.7 content addressing for the auth document: both artifacts publish to the

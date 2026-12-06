@@ -52,6 +52,7 @@ function authorizeBoundary<T, R>(authority: DisplayLabelAuthority, request: Omit
 export async function openDisplayLabels(nc: NatsConnection, space: string, defaultAuthority?: DisplayLabelAuthority) {
   const store = await openDisplayLabelBucket(nc, space, true);
   return {
+    read: (channel: string) => readDisplayLabels(store, space, channel),
     async execute(caller: EpCaller, target: DisplayLabelTarget, operation: DisplayLabelOperation, authority = defaultAuthority): Promise<DisplayLabelResult> {
       if (!authority) throw new Error("display labels: missing authority");
       if (target.kind !== "channel") return refused("unsupported-target");
