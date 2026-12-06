@@ -1,6 +1,6 @@
 import {
   AUTH_ENDPOINT, DISPLAY_LABEL_COMMANDS, EpEnvelopeError, TAGS_CAPABILITY,
-  resolveDisplayLabelCall,
+  registryListingCaller, resolveDisplayLabelCall,
 } from "@cotal-ai/core";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { MeshAgent } from "./agent.js";
@@ -41,12 +41,13 @@ export class AgentDisplayLabels {
 
   async offersLabels(): Promise<boolean> {
     if (!this.agent.config.userAuth) return false;
-    const { nc, bearer } = this.credential();
-    const claims = JSON.parse(Buffer.from(bearer.split(".")[1]!, "base64url").toString("utf8")) as { act?: { scope?: string[] } };
+    const { nc, bearer, connId, caller } = this.credential();
+    const claims = JSON.parse(Buffer.from(bearer.split(".")[1]!, "base64url").toString("utf8")) as { exp?: number; act?: { scope?: string[] } };
     if (!claims.act?.scope?.includes(TAGS_CAPABILITY)) return false;
-    // Scope here only controls discovery. The accepted row must match the resident connection.
-    const listing = await this.agent.ep.listingCaller();
-    return listing !== undefined && nc === this.connection && bearer === this.bearer && this.agent.transportConnected;
+    // A fetched renewal can precede its CONNECT. Match its accepted generation to the one on the wire.
+    const listing = await registryListingCaller(nc, this.agent.config.space, caller, { connId, exp: claims.exp });
+    return listing !== undefined && listing.generation === (await this.agent.ep.listingCaller())?.generation &&
+      nc === this.connection && bearer === this.bearer && this.agent.transportConnected;
   }
 
   async invoke(action: Action, args: Record<string, unknown> | undefined, deadlineMs?: number) {

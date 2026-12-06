@@ -196,6 +196,17 @@ const endpointInstanceArg = z
   .optional()
   .describe("Optional instance id: call this one instance of the endpoint on its own rail, never another. Pass it when you were handed a command on one instance; cotal_orientation shows which. Omitted, the endpoint picks an instance.");
 
+const reconnectToolSpec: CotalToolSpecDecl = {
+  name: "cotal_reconnect",
+  title: "Cotal: reconnect to the mesh",
+  description:
+    "Tear down and rebuild this session's mesh connection in-process: the manual recovery path when the connection has wedged (the counterpart to Claude Code's /mcp reconnect, and a complement to the automatic self-heal). Zero-argument and local only; it does not ride the mesh link. Returns a one-line status. If channel drop tracking is exhausted, reports transport recovery with persistent channel degradation and the need to restart the session. Direct messages, anycast and fresh unmuted mentions remain available. On an authenticated mesh, if this session's direct-message inbox is gone from the broker, reports that reconnecting cannot restore it and that restarting or respawning the session does.",
+  async run(agent) {
+    const r = await agent.reconnect();
+    return r.ok ? ok(r.message) : err(r.message);
+  },
+};
+
 /** One-line meaning of each attention mode, echoed back on set/read so the agent always sees the
  *  effect of a mode it may have set turns ago (self-visibility is the escape hatch for `focus`). */
 const ATTENTION_DESC: Record<"open" | "dnd" | "focus", string> = {
@@ -1086,16 +1097,7 @@ export function cotalToolSpecs(
         }
       },
     },
-    {
-      name: "cotal_reconnect",
-      title: "Cotal: reconnect to the mesh",
-      description:
-        "Tear down and rebuild this session's mesh connection in-process: the manual recovery path when the connection has wedged (the counterpart to Claude Code's /mcp reconnect, and a complement to the automatic self-heal). Zero-argument and local only; it does not ride the mesh link. Returns a one-line status. If channel drop tracking is exhausted, reports transport recovery with persistent channel degradation and the need to restart the session. Direct messages, anycast and fresh unmuted mentions remain available. On an authenticated mesh, if this session's direct-message inbox is gone from the broker, reports that reconnecting cannot restore it and that restarting or respawning the session does.",
-      async run(agent) {
-        const r = await agent.reconnect();
-        return r.ok ? ok(r.message) : err(r.message);
-      },
-    },
+    reconnectToolSpec,
   ];
   // CLOSE EVERY SHAPE, EXACTLY ONCE, HERE. This is the only place a `CotalToolSpec` is minted, so
   // an adapter cannot be handed an open object and no author can forget to close one — the seam is
