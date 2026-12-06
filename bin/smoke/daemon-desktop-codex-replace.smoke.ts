@@ -209,7 +209,7 @@ try {
   Object.assign(process.env, { LOCALAPPDATA: env.LOCALAPPDATA });
   delete process.env.COTAL_CODEX_BIN;
   const path = await windowsApplicationPath();
-  const lookup = { ...process.env, PATH: path };
+  const lookup = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("COTAL_"))), PATH: path };
   assert.ok(resolveOnPath("codex", lookup)?.toLowerCase().startsWith(`${npm.prefix.toLowerCase()}\\`));
   const codex = join(bin, "codex.exe");
   assert.equal(desktopAppBinary({ name: "codex", pkg: OFFICIAL_CONNECTORS.codex }, "codex"), codex, "sign-in uses the standalone executable");
@@ -393,7 +393,7 @@ async function verifyHostedManagerSelection(path: string, executable: string) {
     import { homeCotalDir, resolveOnPath } from '@cotal-ai/workspace';
     import { resolveHarness } from ${JSON.stringify(resolver)};
     const receipt = ${JSON.stringify(receipt)};
-    const lookup = { ...process.env, PATH: ${JSON.stringify(path)} };
+    const lookup = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('COTAL_'))), PATH: ${JSON.stringify(path)} };
     writeFileSync(receipt + '.tmp', JSON.stringify({ home: homeCotalDir(), onPath: resolveOnPath('codex', lookup), selected: resolveHarness('codex', ['codex'], undefined, lookup).binaries.codex }));
     renameSync(receipt + '.tmp', receipt);
   `, { flag: "wx" });

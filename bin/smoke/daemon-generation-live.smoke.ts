@@ -19,10 +19,11 @@ const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 // process can enter them. Never merge artifact assembly into an existing install.
 const root = realpathSync(mkdtempSync(join(tmpdir(), "daemon-generation-ci-")));
 const fixture = join(root, "packages");
-async function run(args: string[], env = process.env, cpuQuota?: string): Promise<void> {
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
+async function run(args: string[], childEnv = env, cpuQuota?: string): Promise<void> {
   const child = cpuQuota
-    ? spawn("systemd-run", ["--user", "--scope", "--quiet", "-p", `CPUQuota=${cpuQuota}`, process.execPath, ...args], { cwd: repo, env, stdio: "inherit" })
-    : spawn(process.execPath, args, { cwd: repo, env, stdio: "inherit" });
+    ? spawn("systemd-run", ["--user", "--scope", "--quiet", "-p", `CPUQuota=${cpuQuota}`, process.execPath, ...args], { cwd: repo, env: childEnv, stdio: "inherit" })
+    : spawn(process.execPath, args, { cwd: repo, env: childEnv, stdio: "inherit" });
   const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
   if (code !== 0) throw new Error(`generation acceptance subprocess exited ${code}`);
 }
@@ -57,7 +58,7 @@ async function checkRetainedAppConnectors(): Promise<void> {
   chmodSync(appNode, 0o700);
   mkdirSync(join(config, "cotal", "extensions"), { mode: 0o700 });
   const invoke = (node: string, entry: string) => {
-    const child = spawnSync(node, [entry], { env: { ...process.env, XDG_CONFIG_HOME: config }, encoding: "utf8", timeout: 15_000 });
+    const child = spawnSync(node, [entry], { env: { ...env, XDG_CONFIG_HOME: config }, encoding: "utf8", timeout: 15_000 });
     assert.ifError(child.error);
     assert.equal(child.status, 0, child.stderr);
     return child.stdout.trim();
@@ -264,8 +265,7 @@ if (args.length === 0 || args.includes("--retain-hosted-repro") || args.includes
   if (args.includes("--runtime-copy-node")) process.exit(0);
 }
 await run([join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixture, "--workspace-source"],
-  args.includes("--retained-incompatible-worker") ? { ...process.env, COTAL_SMOKE_INCOMPATIBLE_WORKER: "1" } : process.env);
-const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
+  args.includes("--retained-incompatible-worker") ? { ...env, COTAL_SMOKE_INCOMPATIBLE_WORKER: "1" } : env);
 if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")) {
   const home = join(root, "cold-home");
   await run(["--input-type=module", "-e", `
