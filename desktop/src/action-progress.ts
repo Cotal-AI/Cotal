@@ -116,9 +116,9 @@ function render(): void {
   status.setAttribute("data-action-progress", "");
   if (status.textContent !== pending.message) status.textContent = pending.message;
   status.toggleAttribute("data-progress-spinner", !control || control instanceof HTMLSelectElement);
-  const defaultAnchor = pane.id === "apps-panel" ? "apps-message" : pane.id === "settings-panel" ? "computer-heading" : pane.querySelector("#setup-progress:not([hidden])") ? "setup-progress" : "notice-wrap";
+  const defaultAnchor = pane.id === "apps-panel" ? "apps-message" : pane.id === "settings-panel" ? undefined : pane.querySelector("#setup-progress:not([hidden])") ? "setup-progress" : "notice-wrap";
   const requested = pending.anchor ? document.getElementById(pending.anchor) : null;
-  const anchor = requested && pane.contains(requested) ? requested : document.getElementById(defaultAnchor);
+  const anchor = requested && pane.contains(requested) ? requested : defaultAnchor ? document.getElementById(defaultAnchor) : pane.querySelector<HTMLElement>(".pane-description");
   if (anchor?.id === "setup-progress") {
     if (anchor.previousElementSibling !== status) anchor.before(status);
   } else if (anchor && anchor.nextElementSibling !== status) anchor.after(status);
