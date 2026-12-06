@@ -8108,6 +8108,31 @@ direct store:
   with the possession that authorized it. A lapsed reservation is deleted only if it has not changed
   since it was read.
 
+**Store ownership.** A space's artifact index belongs to one store. The direct path's generation
+marker exists exactly when the index belongs to a direct store, and its `configId` names which one;
+with no marker the index belongs to the default store. A server MUST NOT serve a store that does not
+own the index while the index holds anything live: an attachment in state `attached`, expired or not;
+a reservation before its deadline; a direct upload that has not ended, or its pending marker; or a
+kept object whose removal has started and not finished. It then does not serve `artifacts` and names
+the command that binds the owning store again. With nothing live, it removes the left store's rows
+from the index before it serves the new store, the marker last, after recording what it will remove,
+and finishes such a removal before anything else at its next start. It never removes bytes. It does
+this only when no store is serving, never while a set serves. An index with rows of two stores is
+reported and served as before.
+
+The server checks, at every bind of a direct store, that the stored material is the one its last
+bind proof record names, by a digest over the exact stored bytes; a mismatch refuses the bind.
+
+**Operator reads (delivery-admin).** Both are read-only, on the delivery-admin rail, for `{endpoint:
+"artifacts"}`:
+- `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. On a direct store, `state`
+  carries `proofFailed: boolean`, true while the bound store's last daily proof failed.
+- `artifactHolders` answers, from a scan made for the request by the server that holds the space's
+  lease, `{marker: {configId, generation} | null, live, capped, consistent, serving}`, with `refused`
+  set to the reason only while nothing serves because the last bind was refused. `live` counts live rows as above, at most a bound, with `capped`
+  set past it; it is never zero for a scan that did not finish, which is an error instead.
+  `consistent` is false when the index holds rows of two stores. Fields are closed.
+
 **Residuals (named).**
 - On a direct store, a link already issued stays usable until it expires after the reader loses
   access, and the store sees each uploader's and reader's network address.
@@ -8121,6 +8146,9 @@ direct store:
 - `pin` has no quota in this revision; a mesh's admission hook decides any limit.
 - The daemon's data credential reads the index buckets by a body-selected leader read and the chat
   stream by sequence for `confirm-attach`; both reads are sealed in one module each.
+- A store change is judged when it is requested and again when the server starts. A hold that lands
+  between the two is not lost, but leaves `artifacts` unserved at the start until the binding is put
+  back.
 
 ---
 
