@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from server import Fixture, Proxy, serving
+from server import BrowserProbe, Proxy, fixture_handler, serving
 
 
 RESULTS = Path('results')
@@ -17,10 +17,12 @@ BUILD = Path('target/release')
 if platform.system() == 'Darwin':
     BUILD = BUILD / 'Cloud Webview Trial.app/Contents/MacOS'
 EXE = (BUILD / ('cloud-webview-trial.exe' if os.name == 'nt' else 'cloud-webview-trial')).resolve()
+LANDING = 'https://cotal.cloud/'
+SIGNED_OUT = 'https://cotal.cloud/signin'
 
 
 class App:
-    def __init__(self, page, profile, proxy=None, store=None):
+    def __init__(self, page, profile, proxy=None, store=None, strip=False, browser_probe=None):
         profile = (RESULTS.parent / '.deps' / profile).resolve()
         profile.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, TRIAL_PAGE=page, TRIAL_PROFILE=str(profile))
@@ -28,6 +30,10 @@ class App:
             env['TRIAL_PROXY'] = proxy
         if store:
             env['TRIAL_STORE'] = store
+        if strip:
+            env['TRIAL_ICON_STRIP'] = '1'
+        if browser_probe:
+            env['TRIAL_BROWSER_PROBE'] = browser_probe + '/'
         self.started = time.monotonic()
         self.events = []
         self.incoming = queue.Queue()
@@ -274,7 +280,8 @@ def exercise_shape(result):
     checks = result['shape']
     app = None
     try:
-        with serving(Fixture) as fixture, App(fixture + '/', 'fixture-profile') as app:
+        with serving(fixture_handler()) as fixture, App(fixture + '/', 'fixture-profile') as app:
+            record_engine(app, result)
             app.wait('local', seconds=25)
             app.wait('site', seconds=25)
             initial = app.wait('geometry')['data']
@@ -317,14 +324,19 @@ def worker(state):
     return state.get('kind') == 'worker'
 
 
-def start_sample(app, label, result):
+def record_engine(app, result):
+    if result['engine'].get('version') is None:
+        result['engine'] = app.wait('engine')['data']
+
+
+def start_sample(app, label, samples, result):
     page = app.wait('site', ready, seconds=32)
     local = app.find('local')
     start = app.find('navigation_started')
     sample = dict(page['data'], launchToSiteReadyMs=page['ms'], launchToLocalReadyMs=local['ms'] if local else None,
                   launchToNavigationMs=start['ms'] if start else None)
     sample.update(outcome(sample['hasVisibleContent'], 'no rendered page text detected'))
-    result['startup'][label] = sample
+    samples[label] = sample
     capture(label, result)
 
 
@@ -337,50 +349,78 @@ def worker_sample(app, seconds):
         return states[-1] if states else unavailable(str(error))
 
 
-def offline(app, proxy, online, result):
+def offline(app, proxy, online):
     previous = proxy.snapshot()
     if not previous['pageTunnels']:
         return unavailable('the public page did not establish a connection through the trial proxy')
     proxy.stop_network()
     mark = app.mark()
+    requested_at = time.monotonic()
     app.send('offline')
+    evidence = {'onlineContentLength': online.get('contentLength')}
     try:
-        page = app.wait('site', ready, after=mark, seconds=22)['data']
+        page_event = app.wait('site', ready, after=mark, seconds=22)
+        page = page_event['data']
+        evidence['page'] = page
+        evidence['reloadToReadyMs'] = page_event['ms'] - round((requested_at - app.started) * 1000)
         state = app.wait('site', worker, after=mark)['data']
+        evidence['worker'] = state
     except RuntimeError as error:
         if not proxy.snapshot()['deniedWhileOffline']:
-            return unavailable(f'reload did not report and no network attempt was observed: {error}')
-        return outcome(False, str(error))
+            return unavailable(f'reload did not report and no network attempt was observed: {error}') | evidence
+        return outcome(False, str(error), **evidence)
     has_worker = state['controller'] == 'activated'
     # A navigation timing workerStart is direct evidence; WebKit may not expose it.
     normalized = page['workerStartMs'] or 0
     if not page['hasVisibleContent'] or not has_worker:
         reason = 'network-blocked reload lacked visible content or an activated controller'
-        return outcome(False, reason, page=page, worker=state)
+        return outcome(False, reason, **evidence)
     if normalized <= 0:
-        return unavailable('visible content and control persisted; no navigation workerStart to attribute the reload') | {
-            'page': page, 'worker': state, 'onlineContentLength': online.get('contentLength'),
-        }
-    return outcome(True, None, page=page, worker=state, onlineContentLength=online.get('contentLength'))
+        return unavailable('visible content and control persisted; no navigation workerStart to attribute the reload') | evidence
+    return outcome(True, None, **evidence)
 
 
-def exercise_cloud(page, result):
+def exercise_cloud(page, result, dashboard=False):
     proxy = Proxy(urlsplit(page).hostname)
     store = uuid4().hex[:16]
+    samples = result['dashboardStartup' if dashboard else 'startup']
     with serving(proxy.handler()) as address:
         for label in ['cold', 'warm']:
+            name = f'dashboard-{label}' if dashboard else label
             try:
-                with App(page, f'cloud-{store}', address, store) as app:
-                    start_sample(app, label, result)
-                    result['serviceWorker'][label] = worker_sample(app, 14 if label == 'cold' else 8)
-                    if label == 'warm' and result['startup'][label]['status'] == 'pass':
-                        result['serviceWorker']['offline'] = offline(app, proxy, result['startup'][label], result)
-                        capture('offline', result)
+                with App(page, f'cloud-{store}', address, store, strip=dashboard) as app:
+                    record_engine(app, result)
+                    start_sample(app, name, samples, result)
+                    if dashboard:
+                        dashboard_sample(app, name, samples, proxy, result)
             except Exception as error:
-                if result['startup'][label]['status'] == 'not_measured':
-                    result['startup'][label] = outcome(False, str(error))
-                result['serviceWorker'][label] = unavailable(str(error))
-                capture(label + '-error', result)
+                if samples[name]['status'] == 'not_measured':
+                    samples[name] = outcome(False, str(error))
+                if dashboard:
+                    result['serviceWorker'][label] = unavailable(str(error))
+                capture(name + '-error', result)
+    if dashboard:
+        summarize_worker(proxy, result)
+
+
+def dashboard_sample(app, name, samples, proxy, result):
+    worker_results = result['serviceWorker']
+    if name == 'dashboard-cold':
+        worker_results['cold'] = worker_sample(app, 14)
+        return
+    result['capabilities'] = samples[name]['capabilities']
+    worker_results['warmControlledAtReady'] = samples[name]['controllerAtReady'] == 'activated'
+    worker_results['warm'] = worker_sample(app, 8)
+    first_observation = app.find('site', worker)
+    if first_observation:
+        worker_results['warmFirstObservation'] = first_observation['data']
+    if samples[name]['status'] == 'pass':
+        capture('icon-strip', result)
+        worker_results['offline'] = offline(app, proxy, samples[name])
+        capture('offline', result)
+
+
+def summarize_worker(proxy, result):
     result['serviceWorker']['proxy'] = proxy.snapshot()
     observed = [result['serviceWorker'][label] for label in ('cold', 'warm')]
     if any(state.get('supported') is False and state.get('secureContext') for state in observed):
@@ -393,13 +433,41 @@ def exercise_cloud(page, result):
     result['serviceWorker']['verdict'] = verdict
 
 
-def public_page():
-    page = os.environ.get('PUBLIC_PAGE', '').strip()
-    url = urlsplit(page)
-    if (url.scheme != 'https' or not url.hostname or url.username
-            or url.password or url.query or url.fragment or url.port not in {None, 443}):
-        raise ValueError('public_page must be a public Cloud HTTPS URL without credentials, query or fragment')
-    return page
+def handoff(app, desktop, image, probe, label, event, color, result):
+    mark = app.mark()
+    desktop.click_color(image, color)
+    native = app.wait(event, after=mark)['data']
+    arrived = native['launcherAccepted'] and probe.arrivals[label].wait(timeout=12)
+    capture('browser-' + label, result)
+    return outcome(arrived, native['error'] or 'system launcher returned success but the browser did not reach the probe',
+                   **native, browserRequest=arrived)
+
+
+def exercise_browser(result):
+    probe = BrowserProbe()
+    cases = {'link': ('external_link', (143, 235, 180)), 'new-window': ('new_window', (238, 182, 225))}
+    reported = result['browserHandoff']
+    with serving(probe.handler(), host='localhost') as address, serving(fixture_handler(address)) as fixture:
+        for label, (event, color) in cases.items():
+            try:
+                with App(fixture + '/', f'browser-{label}', browser_probe=address) as app:
+                    app.wait('site', seconds=20)
+                    image = capture('before-' + label, result)
+                    if image is None or not color_box(image, color):
+                        reported[label] = unavailable('link is not visible in the desktop capture')
+                        continue
+                    desktop = Desktop(image)
+                    reported[label] = run_check(handoff, app, desktop, image, probe, label, event, color, result)
+            except Exception as error:
+                    reported[label] = unavailable(str(error))
+
+
+def paint_sample(sample):
+    for key, source in [('firstContentfulPaintMs', 'first-contentful-paint'), ('firstPaintMs', 'first-paint'),
+                        ('readinessMs', 'DOMContentLoaded + two animation frames (proxy)')]:
+        if sample.get(key) is not None:
+            return {'ms': sample[key], 'source': source}
+    return unavailable('page did not report a paint or a readiness signal')
 
 
 def main():
@@ -407,9 +475,17 @@ def main():
     result = {
         'platform': {'system': platform.system(), 'release': platform.release(), 'arch': platform.machine(),
                      'runnerImage': os.environ.get('ImageVersion')},
+        'engine': unavailable('app did not report the system webview'),
+        'pages': {'landing': LANDING, 'dashboardSignedOut': SIGNED_OUT},
+        'capabilities': unavailable('signed-out dashboard did not report features'),
+        'iconStrip': {'appWidthCssPx': 56, 'cloudWidthCssPx': 56, 'cloudStripIsStandIn': True,
+                      'capture': 'icon-strip'},
         'shape': {name: unavailable('window did not reach the probe') for name in SHAPE_CHECKS},
         'startup': {label: unavailable('launch did not reach the probe') for label in ('cold', 'warm')},
+        'dashboardStartup': {f'dashboard-{label}': unavailable('launch did not reach the probe') for label in ('cold', 'warm')},
         'serviceWorker': {label: unavailable('launch did not reach the probe') for label in ('cold', 'warm', 'offline')},
+        'offlineMethod': 'Webview HTTP CONNECT proxy: close existing tunnels and deny new connections',
+        'browserHandoff': {label: unavailable('window did not reach the probe') for label in ('link', 'new-window')},
         'screenshots': {},
     }
     try:
@@ -418,11 +494,19 @@ def main():
 
             ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
         exercise_shape(result)
-        result['publicPage'] = public_page()
-        exercise_cloud(result['publicPage'], result)
+        exercise_cloud(LANDING, result)
+        exercise_cloud(SIGNED_OUT, result, dashboard=True)
+        exercise_browser(result)
     except Exception as error:
         result['driverError'] = str(error)
     finally:
+        result['paint'] = {
+            'landingCold': paint_sample(result['startup']['cold']),
+            'landingWarm': paint_sample(result['startup']['warm']),
+            'dashboardCold': paint_sample(result['dashboardStartup']['dashboard-cold']),
+            'dashboardWarm': paint_sample(result['dashboardStartup']['dashboard-warm']),
+            'dashboardOffline': paint_sample(result['serviceWorker']['offline'].get('page', {})),
+        }
         # Ambient job failures and actual webview failures are separate outcomes.
         (RESULTS / 'result.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
 

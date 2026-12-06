@@ -1,12 +1,12 @@
 name: Cloud webview trial
 
 on:
-  workflow_dispatch:
-    inputs:
-      public_page:
-        description: Public Cloud HTTPS page, final URL with no query or fragment
-        required: true
-        type: string
+  push:
+    branches: ['verify/cloud-view-trial']
+
+concurrency:
+  group: cloud-webview-trial-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -59,8 +59,6 @@ jobs:
           cp target/release/cloud-webview-trial "$app/MacOS/"
           cp Info.plist "$app/"
       - name: Drive webviews and capture results
-        env:
-          PUBLIC_PAGE: ${{ inputs.public_page }}
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
             source .deps/venv/Scripts/activate
@@ -68,7 +66,13 @@ jobs:
             source .deps/venv/bin/activate
           fi
           if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash -c 'openbox & exec python driver.py'
+            xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash -c '
+              openbox &
+              if command -v google-chrome >/dev/null; then
+                xdg-settings set default-web-browser google-chrome.desktop
+              fi
+              exec python driver.py
+            '
           else
             python driver.py
           fi

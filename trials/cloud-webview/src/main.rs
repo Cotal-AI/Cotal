@@ -35,14 +35,14 @@ fn geometry(window: &Window) -> tauri::Result<()> {
     Ok(())
 }
 
-fn attach_resize(window: &Window, local: Webview, site: Webview) {
+fn attach_resize(window: &Window, local: Webview, site: Webview, split: f64) {
     let win = window.clone();
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::Resized(size) = event {
             let result = (|| -> tauri::Result<()> {
                 let size = size.to_logical::<f64>(win.scale_factor()?);
                 local.set_size(size)?;
-                site.set_size(LogicalSize::new((size.width - SPLIT).max(1.0), size.height))?;
+                site.set_size(LogicalSize::new((size.width - split).max(1.0), size.height))?;
                 geometry(&win)
             })();
             if let Err(error) = result {
@@ -117,6 +117,34 @@ fn website_store(builder: WebviewBuilder<tauri::Wry>) -> WebviewBuilder<tauri::W
     builder
 }
 
+fn handoff(kind: &'static str, url: tauri::Url) {
+    std::thread::spawn(move || {
+        let error = open::that(url.as_str()).err().map(|error| error.to_string());
+        emit(kind, serde_json::json!({"launcherAccepted": error.is_none(), "error": error}));
+    });
+}
+
+fn fixture_builder(url: tauri::Url, probe: Option<tauri::Url>) -> WebviewBuilder<tauri::Wry> {
+    let same_tab = probe.as_ref().map(|url| url.join("link").unwrap());
+    let popup = probe.map(|url| url.join("new-window").unwrap());
+    let fixture = url.clone();
+    WebviewBuilder::new("site", WebviewUrl::External(url))
+        .on_navigation(move |target| {
+            if Some(target) == same_tab.as_ref() {
+                handoff("external_link", target.clone());
+            }
+            target == &fixture
+        })
+        .on_new_window(move |target, _| {
+            if Some(&target) == popup.as_ref() {
+                handoff("new_window", target);
+            }
+            NewWindowResponse::Deny
+        })
+        .on_document_title_changed(record_title)
+        .disable_drag_drop_handler()
+}
+
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let profile = std::env::var("TRIAL_PROFILE")?;
     let window = WindowBuilder::new(app, "trial")
@@ -126,8 +154,15 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .center()
         .visible(false)
         .build()?;
+    let strip = std::env::var_os("TRIAL_ICON_STRIP").is_some();
+    let (local_page, split) = if strip {
+        // The signed-out page has no dashboard rail. Reserve room for a labeled stand-in.
+        ("strip.html", 112.0)
+    } else {
+        ("index.html", SPLIT)
+    };
     let local = window.add_child(
-        WebviewBuilder::new("local", WebviewUrl::App("index.html".into()))
+        WebviewBuilder::new("local", WebviewUrl::App(local_page.into()))
             .on_document_title_changed(record_title),
         LogicalPosition::new(0.0, 0.0),
         LogicalSize::new(WIDTH, HEIGHT),
@@ -136,18 +171,17 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let site = if let Ok(proxy) = std::env::var("TRIAL_PROXY") {
         cloud_builder(url, proxy.parse()?)
     } else {
-        WebviewBuilder::new("site", WebviewUrl::External(url))
-            .on_document_title_changed(record_title)
-            .disable_drag_drop_handler()
+        let probe = std::env::var("TRIAL_BROWSER_PROBE").ok().map(|url| url.parse()).transpose()?;
+        fixture_builder(url, probe)
     };
     let site = window
         .add_child(
             website_store(site).data_directory(profile.into()),
-            LogicalPosition::new(SPLIT, 0.0),
-            LogicalSize::new(WIDTH - SPLIT, HEIGHT),
+            LogicalPosition::new(split, 0.0),
+            LogicalSize::new(WIDTH - split, HEIGHT),
         )
         .inspect_err(|error| emit("second_view_error", serde_json::json!(error.to_string())))?;
-    attach_resize(&window, local, site.clone());
+    attach_resize(&window, local, site.clone(), split);
     window.show()?;
     window.set_focus()?;
     geometry(&window)?;
@@ -156,6 +190,19 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() {
+    let engine = if cfg!(target_os = "macos") {
+        "WKWebView"
+    } else if cfg!(target_os = "windows") {
+        "WebView2"
+    } else {
+        "WebKitGTK"
+    };
+    let version = wry::webview_version();
+    emit("engine", serde_json::json!({
+        "name": engine,
+        "version": version.as_ref().ok(),
+        "versionError": version.err().map(|error| error.to_string()),
+    }));
     tauri::Builder::default()
         .setup(setup)
         .run(tauri::generate_context!())

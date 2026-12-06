@@ -38,12 +38,19 @@
       const content = document.querySelector('main, [role=main]') || document.body;
       ready = {
         readinessMs: Math.round(performance.now()),
+        firstPaintMs: paints.find(entry => entry.name === 'first-paint')?.startTime ?? null,
         firstContentfulPaintMs: paints.find(entry => entry.name === 'first-contentful-paint')?.startTime ?? null,
         workerStartMs: nav?.workerStart ?? null,
+        controllerAtReady: workers?.controller?.state ?? null,
         responseStatus: nav?.responseStatus || null,
         hasVisibleContent: Boolean(content?.innerText.trim()),
         contentLength: content?.innerText.trim().length ?? 0,
         userAgent: navigator.userAgent,
+        capabilities: {
+          Notification: typeof globalThis.Notification === 'function',
+          PushManager: typeof globalThis.PushManager === 'function',
+          PublicKeyCredential: typeof globalThis.PublicKeyCredential === 'function',
+        },
       };
       // Some pages fill their root asynchronously after their document is ready.
       if (!ready.hasVisibleContent && ready.readinessMs < 12000) {

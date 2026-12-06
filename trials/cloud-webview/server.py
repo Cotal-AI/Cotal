@@ -9,12 +9,12 @@ from pathlib import Path
 
 
 @contextlib.contextmanager
-def serving(handler):
+def serving(handler, host='127.0.0.1'):
     with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f'http://127.0.0.1:{server.server_port}'
+            yield f'http://{host}:{server.server_port}'
         finally:
             server.shutdown()
             thread.join()
@@ -25,17 +25,49 @@ class QuietHandler(BaseHTTPRequestHandler):
         pass
 
 
-class Fixture(QuietHandler):
-    def do_GET(self):
-        if self.path == '/':
-            body = Path('fixture.html').read_bytes()
+def fixture_handler(probe=None):
+    class Fixture(QuietHandler):
+        def do_GET(self):
+            if self.path != '/':
+                self.send_error(404)
+                return
+            body = Path('fixture.html').read_text(encoding='utf-8')
+            body = body.replace('<!-- browser-probe -->', browser_links(probe) if probe else '')
+            body = body.encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        else:
-            self.send_error(404)
+
+    return Fixture
+
+
+def browser_links(probe):
+    return (f'<a id="outside" href="{probe}/link">Outside link</a> '
+            f'<a id="popup" href="{probe}/new-window" target="_blank" rel="noopener">New window</a>')
+
+
+class BrowserProbe:
+    def __init__(self):
+        self.arrivals = {route: threading.Event() for route in ('link', 'new-window')}
+
+    def handler(self):
+        arrivals = self.arrivals
+
+        class BrowserPage(QuietHandler):
+            def do_GET(self):
+                route = self.path.removeprefix('/')
+                if route not in arrivals:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(b'<title>Trial browser handoff</title><p>Browser handoff reached.</p>')
+                arrivals[route].set()
+
+        return BrowserPage
 
 
 class Proxy:
