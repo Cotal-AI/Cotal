@@ -269,6 +269,63 @@ async function windowVariants(broker: HostedAuthFixture, account: HostedAuthAcco
     guarantee: (cut) => ({ position: cut.snapshot.revision, native: [proof], window: { ...window, spent: 1 }, service: service(2) }) });
 }
 
+async function limitOnlyRevision(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const profile = native("worker", worker), proof = await nativeProof(profile);
+  const oldSchedule = memberSchedule(4);
+  const newSchedule = JSON.stringify({ ...JSON.parse(memberSchedule(1)), revision: "2" });
+  const edit = (f: Parameters<NonNullable<Parameters<typeof exercise>[2]["beforeDecision"]>>[0]) =>
+    f.editPolicy({ revision: "8", schedules: [newSchedule] });
+  const seed = { ...common, profiles: [profile], schedules: [oldSchedule], profileEffects: [gainProfileEffect(profile)] };
+  await exercise(broker, account, { ...seed, beforeDecision: edit, stop: "S",
+    guarantee: () => { throw new Error("stale must precede the new schedule check"); } });
+  for (const spent of [0, 1]) {
+    const assurance = nativeAssurance(proof, subject);
+    await exercise(broker, account, { ...seed, beforeRegistration: edit, expectedRevision: "8",
+      guarantee: (cut) => ({ position: cut.snapshot.revision, native: [proof], window: { ...window, revision: "2", spent }, service: service(2) }),
+      ...(spent ? { stop: "W", windowEnd: 2 } : { assurance: { ...assurance, window: { ...assurance.window, revision: "2", limit: 1 } } }) });
+  }
+}
+
+async function durationEditLedger(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const profile = native("worker", worker), proof = await nativeProof(profile);
+  const schedule = JSON.stringify({ ...JSON.parse(memberSchedule(4)), revision: "2", anchor: 1, duration: 3,
+    changedAt: 1, previousRevision: "1", previousAnchor: 0, previousDuration: 2 });
+  const seed = { ...common, profiles: [profile], schedules: [schedule], profileEffects: [gainProfileEffect(profile)] };
+  const assurance = nativeAssurance(proof, subject);
+  const active = { ...window, revision: "2", start: 1, end: 4, spent: 1,
+    activeBeforeEdit: { revision: "1", start: 0, end: 2, spent: 1, carry: 1 } };
+  await exercise(broker, account, { ...seed, guarantee: (cut) => ({ position: cut.snapshot.revision,
+    native: [proof], window: active, service: service(2),
+  }), assurance: { ...assurance, window: { revision: "2", start: 1, end: 4, limit: 4, spent: 2, carry: 1 } } });
+  const later = { ...seed, beforeDecision: (f: Parameters<NonNullable<Parameters<typeof exercise>[2]["beforeDecision"]>>[0]) =>
+    f.editFixtureHead((head) => ({ ...head, now: 4100, horizon: 4000 })) };
+  const current = { ...window, revision: "2", start: 4, end: 7 };
+  const capacity = { outstanding: [], windows: [{ at: 5, units: 1, spent: 0, reserved: 0 }], offline: [] };
+  for (const activeBeforeEdit of [undefined, active.activeBeforeEdit]) {
+    await exercise(broker, account, { ...later, guarantee: (cut) => ({ position: cut.snapshot.revision,
+      native: [{ ...proof, replacement: { ...proof.replacement, due: 6 } }], window: { ...current, activeBeforeEdit }, service: capacity,
+    }), ...(activeBeforeEdit ? { stop: "K" } : { assurance: { ...assurance,
+      window: { revision: "2", start: 4, end: 7, limit: 4, spent: 0, carry: 0 } } }) });
+  }
+}
+
+async function outsideRate(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const profile = native("worker", worker), proof = await nativeProof(profile);
+  const outsideSchedule = JSON.stringify({ v: 1, kind: "outside", revision: "1", anchor: 0, duration: 2, limit: 1 });
+  const seed = { ...common, profiles: [profile], workerOwner: bob.id, rules: [rule("01", { author: bob })],
+    grants: [...common.grants, grant("outside-owner", bobRead)], nowBefore: [ownerRead, bobRead], nowAfter: [ownerRead, bobRead, workerRead],
+    schedules: [memberSchedule(), outsideSchedule], profileEffects: [gainProfileEffect(profile)] };
+  const assurance = nativeAssurance(proof, subject);
+  for (const ledger of [window, { ...window, spent: 1 }, { ...window, carry: 1 }]) {
+    await exercise(broker, account, { ...seed, guarantee: (cut) => ({ position: cut.snapshot.revision, native: [proof], window,
+      outsideWindow: ledger, service: service(2),
+    }), ...(ledger.carry ? { stop: "K" } : ledger.spent ? { stop: "W", windowEnd: 2 } : {
+      assurance: { ...assurance, native: assurance.native.map((row) => ({ ...row, outside: row.bound.outside })), outsideUnits: 1,
+        outsideWindow: { ...assurance.window, limit: 1 } },
+    }) });
+  }
+}
+
 async function heldOnlyBytes(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const profile = { ...native("held", worker), accepted: [workerRead], acceptedBlock: { profile: "held", lineage: "held-lineage", bytes: block(subject) } };
   const grants = [grant("owner", ownerRead), grant("outside-owner", bobRead), grant("retained", workerRead)];
@@ -283,6 +340,9 @@ export const guaranteeCells = [
   ["24 HeldOnly: exact bytes require a bound", heldOnlyBytes],
   ["25 DecisionWindow: actual ordered slot (OWNER CHOICE 3)", measuredWindow],
   ["25 DecisionWindow: rollover, duration edit and stale schedule (OWNER CHOICE 3)", windowVariants],
+  ["25 DecisionWindow: fresh revision sees ordered limit edit", limitOnlyRevision],
+  ["25 DecisionWindow: preserve active spend once (OWNER CHOICE 3)", durationEditLedger],
+  ["25 DecisionWindow: outside rate is separate and carries nothing (OWNER CHOICE 3)", outsideRate],
   ["22 FutureGuarantee: deadline prefix, full batch and offline proof", futureGuaranteeVariants],
   ["22 FutureGuarantee: service evidence before known transport excess", serviceBeforeFit],
   ["22 FutureGuarantee: prospective protected bytes before acceptance", prospectiveBound],

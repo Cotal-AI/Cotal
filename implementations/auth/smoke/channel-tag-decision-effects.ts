@@ -62,6 +62,8 @@ type Scenario = {
   windowEnd?: number;
   guarantee?: NonNullable<ChannelTagDecisionEvidence["tagGuarantee"]>;
   assurance?: unknown;
+  expectedRevision?: string;
+  beforeRegistration?: (fixture: Fixture) => Promise<void>;
   beforeDecision?: (fixture: Fixture) => Promise<void>;
   schedules?: string[];
   missingWorld?: "policy" | "paths" | "withdrawals" | "nativeScope";
@@ -70,7 +72,7 @@ type Scenario = {
 // STAND-IN: complete bounded policy domain, standing identities, ceilings, launch lineage and common
 // non-read removal inventory at the exact ordered cut. Broker-seeded rules and grants supply the inputs, not verdicts.
 export async function exercise(broker: HostedAuthFixture, account: HostedAuthAccount, scenario: Scenario) {
-  const { tag = "team:eng", rules, grants = [], assignments = [] } = scenario;
+  const { tag = "team:eng", expectedRevision = "7", rules, grants = [], assignments = [] } = scenario;
   const principals = [{ actor: alice, owner: alice.id, live: true, parent: null }, { actor: bob, owner: bob.id, live: true, parent: null },
     { actor: worker, owner: scenario.workerOwner ?? alice.id, live: true, parent: null },
     { actor: child, owner: scenario.childOwner ?? bob.id, live: !scenario.retirement, parent: scenario.choice6 ? worker : null }];
@@ -109,8 +111,9 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
     ...(scenario.schedules ? { schedules: scenario.schedules } : {}) },
     base: scenario.replacementOnly ? { prohibited: "replacement" } : {} });
   try {
+    await scenario.beforeRegistration?.(f);
     const seed = await f.read();
-    const original = await f.register(person, "7", tag);
+    const original = await f.register(person, expectedRevision, tag);
     const basis = await pin(f);
     assert.deepEqual((await f.read()).head.policy, seed.head.policy, "registration preserves policy");
     await scenario.beforeDecision?.(f);
@@ -149,12 +152,12 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
           losses: [], addedSupport: [], lostSupport: [], mixedHold: false,
         } };
       assert.deepEqual(seen.cause, scenario.guarantee ? { kind: "ready", key: original.key, attempt: original.attempt,
-        at: before.head.now, predecessor: before.position, revision: "7", ceiling: "cap-2", analysis,
+        at: before.head.now, predecessor: before.position, revision: expectedRevision, ceiling: "cap-2", analysis,
         assurance: scenario.assurance, application: silent } : analysis, "whole private preparation");
       assert.equal(f.releases(), 0, "the incomplete decision has no original application reply");
       assert.equal(f.terminalSends(), 0);
       assert.deepEqual(await f.read(), before);
-      assert.deepEqual(await f.call(person, "observe", "pending-check", undefined, "7", "build", tag), reply("pending-check", "U"));
+      assert.deepEqual(await f.call(person, "observe", "pending-check", undefined, expectedRevision, "build", tag), reply("pending-check", "U"));
       assert.deepEqual(await f.read(), before);
       assert.equal(domainReads, 1);
     }
