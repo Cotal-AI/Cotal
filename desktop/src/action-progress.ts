@@ -46,7 +46,8 @@ export const progressCopy = {
 const controlSelector = 'button, a[href], summary, select, input, [role="button"], [role="tab"]';
 let pressed: HTMLElement | undefined;
 let pressTimer: number | undefined;
-const active = new Map<symbol, { control?: HTMLElement; message: string; anchor?: string; space?: string; label?: string }>();
+const active = new Map<symbol, { control?: HTMLElement; message: string; anchor?: string; space?: string; label?: string; pane?: string }>();
+const visiblePane = () => document.querySelector<HTMLElement>('main [role="tabpanel"]:not([hidden])');
 let shownControl: HTMLElement | undefined;
 let previousBusy: string | null = null;
 let status: HTMLElement | undefined;
@@ -78,8 +79,8 @@ function replacementControl(space: string | undefined, label: string | undefined
 }
 
 function render(): void {
-  const pending = [...active.values()].at(-1);
-  const pane = document.querySelector<HTMLElement>('main [role="tabpanel"]:not([hidden])');
+  const pane = visiblePane();
+  const pending = [...active.values()].filter(item => item.pane === pane?.id).at(-1);
   const replacement = replacementControl(pending?.space, pending?.label);
   const origin = pending?.control;
   const control = visible(origin) ? origin : visible(replacement) ? replacement : undefined;
@@ -126,7 +127,7 @@ export function beginActionProgress(message: string, anchor?: string): (() => vo
   const token = Symbol();
   const control = pressed?.matches('[role="tab"]') ? undefined : pressed;
   const space = control?.closest<HTMLElement>("#connected-spaces [data-space], #other-spaces-list [data-space]")?.dataset.space;
-  const pending = { control, message, anchor, space, label: control?.getAttribute("aria-label") ?? undefined };
+  const pending = { control, message, anchor, space, label: control?.getAttribute("aria-label") ?? undefined, pane: visiblePane()?.id };
   active.set(token, pending);
   render();
   observer ??= new MutationObserver(render);

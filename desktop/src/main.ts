@@ -712,6 +712,7 @@ let nextServiceUpdate = 0;
 let busy = false;
 let rowOperation: { space: string; label: string } | undefined;
 let loginActive = false;
+let endSignInProgress: (() => void) | undefined;
 let setupActive = false;
 let approval: string | undefined;
 let requestedSpace: string | undefined;
@@ -1164,6 +1165,7 @@ async function openApprovalPage(clicked = false): Promise<void> {
   const url = approval, expires = approvalExpires, signingIn = loginActive;
   if (!url || expires <= Date.now()) {
     if (clicked) notice("This sign-in code has expired. Get a new code to continue.");
+    if (signingIn) endSignInProgress?.();
     return;
   }
   try { await (clicked ? openBrowser(url) : invoke("open_browser", { url })); }
@@ -1176,7 +1178,7 @@ async function openApprovalPage(clicked = false): Promise<void> {
       help.hidden = false;
       announce(el("approval-browser-message").textContent ?? "");
     }
-  }
+  } finally { if (signingIn) endSignInProgress?.(); }
 }
 el("copy-link").addEventListener("click", () => {
   const url = approval, expires = approvalExpires;
@@ -1738,9 +1740,10 @@ function applyPendingStatus(read: boolean, after?: () => void): void {
   const pending = read ? refresh() : applyStatus(status!, current);
   void pending.then(after).catch(error => { if (current()) refusal(error, true); });
 }
-async function action(message: string, fn: () => Promise<unknown>, anchor?: string): Promise<void> {
+async function action(message: string, fn: () => Promise<unknown>, anchor?: string, onProgress?: (end: () => void) => void): Promise<void> {
   if (busy) return; busy = true; refreshGeneration++; buttons();
   const endProgress = beginActionProgress(message, anchor);
+  onProgress?.(endProgress);
   const visit = homeVisit;
   try { await fn(); } catch (error) { if (visit === homeVisit) refusal(error); }
   finally {
@@ -1796,7 +1799,7 @@ el("login-form").addEventListener("submit", (event) => {
       el("approval").hidden = true; el("approval-browser-help").hidden = true;
       text("approval-link", ""); text("copy-link-status", "");
     }
-  });
+  }, undefined, end => { endSignInProgress = end; });
 });
 // The Settings copy of the service button runs the main window's recovery, then shows it there.
 el("settings-service-fix").addEventListener("click", () => {
