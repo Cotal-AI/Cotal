@@ -295,11 +295,13 @@ if (process.platform === "linux") {
     const after = lstatSync(path, { throwIfNoEntry: false });
     const error = r.envelope?.error as Body | undefined;
     const event = r.sent.find(row => row.event === "command");
-    check("daemon serve refuses an unmatched socket without touching its listener or hiding local recovery",
+    check("daemon serve refuses an unrecorded socket after one probe, preserving it and reporting local recovery",
       r.status === 2 && error?.code === "CONFLICT" && typeof error.message === "string" && error.message.includes(path) &&
-      error.message.includes("lock record names no socket to compare it with") && typeof error.remedy === "string" &&
-      error.remedy.includes("inspect the socket at the reported path") && connections === 0 && after?.isSocket() === true &&
-      after.dev === before.dev && after.ino === before.ino && after.mode === before.mode && after.uid === before.uid, shown(r));
+      error.message.includes("a connect to it was answered") && (error.cause as Body | undefined)?.code === "ALREADY_RUNNING" &&
+      typeof error.remedy === "string" && error.remedy.startsWith("find that process with `ss -xlp` or `fuser ") &&
+      error.remedy.includes(path) && error.remedy.endsWith("and stop it; then run `cotal daemon serve` again") &&
+      connections === 1 && after?.isSocket() === true && after.dev === before.dev && after.ino === before.ino &&
+      after.mode === before.mode && after.uid === before.uid, { ...shown(r), connections, remedy: error?.remedy });
     check("daemon serve reports an occupied endpoint without sending its socket path, UID or stack",
       event?.command === "daemon" && event.subcommand === "serve" && event.outcome === "refused" && event.exitCode === 2 &&
       event.errorCode === "CONFLICT" && event.errorMessage === "the selected daemon endpoint was already occupied" &&
