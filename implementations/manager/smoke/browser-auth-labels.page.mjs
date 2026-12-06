@@ -5,6 +5,9 @@ import { contracts } from "virtual:auth-contracts";
 import { contracts as oldContracts } from "virtual:old-auth-contracts";
 import { batchCalls } from "./browser-auth-labels-batch.page.mjs";
 import { attemptRetirement } from "./browser-auth-labels-retirement.page.mjs";
+import { checkOpenBudget } from "./browser-auth-labels-open.page.mjs";
+import { checkClassHandoff } from "./browser-auth-labels-bind.page.mjs";
+import { openWithDefaultInbox } from "./browser-auth-labels-access.page.mjs";
 
 const violations = [];
 document.addEventListener("securitypolicyviolation", event => violations.push(event.blockedURI));
@@ -25,18 +28,19 @@ async function session(kind, cfg, use) {
   const connId = userInboxConnId(caller.owner, caller.actor);
   const nc = await wsconnect({ servers: cfg.wsServers, name: connId, inboxPrefix: `_INBOX_${connId}`,
     authenticator: [credsAuthenticator(new TextEncoder().encode(cfg.sentinelCreds)), tokenAuthenticator(token)], maxReconnectAttempts: 0 });
-  const sent = { describe: 0, label: 0, nonClassLabel: 0 };
+  const sent = { describe: 0, label: 0, nonClassLabel: 0, binds: [] };
   const publish = nc.publish.bind(nc);
   nc.publish = (subject, data, opts) => {
     if (subject.includes(".auth.describe.")) sent.describe++;
     if (subject.includes(".auth.label-")) {
       sent.label++;
+      sent.binds.push(JSON.parse(new TextDecoder().decode(data)).bind);
       if (!subject.includes(".ep.v1.one.auth.label-")) sent.nonClassLabel++;
     }
     return publish(subject, data, opts);
   };
   const options = { nc, space: cfg.space, endpoint: "auth", route: "class", caller, listing: { connId, exp }, deadlineMs: 5000 };
-  try { return await use({ options, sent }); }
+  try { return await use({ options, sent, auth: token }); }
   finally { await nc.close(); }
 }
 
@@ -64,16 +68,26 @@ async function exercise() {
     const edits = await calls(caller, cfg.channel);
     const batch = await batchCalls(caller, options.nc, cfg, sent, observe);
     const retirement = await observe(() => attemptRetirement(options.nc, cfg, options.caller, caller));
-    return { mismatch, before, caller: caller.caller, calls: edits, sent, batch, retirement };
+    const openBudget = await checkOpenBudget({ ...options, contracts });
+    return { mismatch, before, caller: caller.caller, calls: edits, sent, batch, retirement, openBudget, responder: caller.service.responder };
   }));
   const denied = {};
   for (const kind of ["no-tags", "no-read"]) {
     denied[kind] = await observe(() => session(kind, cfg, async ({ options, sent }) => {
       const caller = await openBrowserEndpointCaller({ ...options, contracts });
-      return { calls: await calls(caller, cfg.channel), sent };
+      return { calls: await calls(caller, cfg.channel), sent, responder: caller.service.responder };
     }));
   }
-  return { allowed, denied, violations };
+  const inbox = await observe(() => session("allowed", cfg, session => openWithDefaultInbox(cfg, session, contracts)));
+  const release = await observe(() => session("release", cfg, async ({ options }) => {
+    const caller = await openBrowserEndpointCaller({ ...options, contracts });
+    return caller.invoke("label-add", { channel: cfg.release, tag: "committed" });
+  }));
+  const handoff = await observe(() => session("allowed", cfg, async ({ options, sent }) => {
+    const caller = await openBrowserEndpointCaller({ ...options, contracts });
+    return checkClassHandoff(caller, options, contracts, cfg.channel, sent, observe);
+  }));
+  return { allowed, denied, violations, inbox, release, handoff };
 }
 
 const result = await observe(exercise);

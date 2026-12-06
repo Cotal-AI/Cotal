@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { authBrowserContractSource, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, loadServiceKeys, startAuthService } from "@cotal-ai/auth";
 import { buildClusterArtifacts, DISPLAY_LABEL_CONTRACTS, mintCreds, mintLifecycleUid, newIdentity, seedChannelRegistry, setupSpaceStreams } from "@cotal-ai/core";
 import { generateBrowserContracts } from "@cotal-ai/core/browser-validators-build";
 import { createSuite, killAndAwaitExit } from "@cotal-ai/smoke-kit";
+import { processGroupMembers } from "@cotal-ai/workspace";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { build } from "esbuild";
 import { authClusterArtifacts } from "../../auth/src/auth-service-contract.js";
@@ -18,15 +20,17 @@ import { openAuthorityClient } from "../../auth/src/authority-client.js";
 import { startHostedAuthFixture, type HostedAuthAccount } from "../../auth/smoke/_hosted-auth-fixture.js";
 import { HIDDEN, LARGE, MAX_PAYLOAD, seedBatchRows, watchBatchReads } from "./browser-auth-labels-batch.js";
 import { stageRetirementTarget } from "./browser-auth-labels-retirement.js";
+import { RELEASE_CHANNEL, revokeReadAfterCommit } from "./browser-auth-labels-access.js";
+import { gradeReview, type ReviewResult } from "./browser-auth-labels-review.js";
 
 const suite = createSuite();
 const CHANNEL = "labels.shared";
 suite.check("the auth package exports its browser contract source", typeof authBrowserContractSource === "function");
 const source = authBrowserContractSource();
 const { document, closureDigest } = authClusterArtifacts();
-suite.check("the source matches the full registered auth cluster", source.clusterDigest === closureDigest &&
+suite.check("the source matches the full registered revision 3 auth cluster", source.clusterDigest === closureDigest && document.revision === 3 &&
   JSON.stringify(source.document) === JSON.stringify(document) &&
-  ["label-add", "label-list", "label-remove", "label-set", "retire-lifecycle"].every(name =>
+  ["label-add", "label-list", "label-list-many", "label-remove", "label-set", "retire-lifecycle"].every(name =>
     document.commands.some(row => row.name === name)));
 const generated = generateBrowserContracts([source]);
 const digests = new Set(document.commands.flatMap(row => [row.inputDigest, row.outputDigest]));
@@ -36,7 +40,7 @@ suite.check("build-time generation includes each command's input and output clos
     return row?.inputDigest === contract.input.closureDigest && row.outputDigest === contract.output.closureDigest;
   }));
 await live();
-assert.equal(suite.passed() + suite.failed(), 24);
+assert.equal(suite.passed() + suite.failed(), 33);
 suite.finish();
 
 function browserExecutable() {
@@ -99,15 +103,17 @@ type Batch = { absent: Observation; hidden: Observation; wire: number[][]; large
 type Retirement = Awaited<ReturnType<typeof stageRetirementTarget>>;
 type BatchPrincipal = Parameters<typeof seedBatchRows>[2];
 type Calls = Partial<Record<string, Observation>>;
-type Sent = { label: number; nonClassLabel: number };
-type BrowserResult = Observation & {
+type Sent = { label: number; nonClassLabel: number; binds: unknown[] };
+type BrowserResult = Observation & ReviewResult & {
   allowed?: Observation & { mismatch: Observation; before: { describe: number; label: number }; caller: unknown; calls: Calls; sent: Sent; batch: Batch; retirement: Observation };
   denied?: Record<string, Observation & { calls?: Calls; sent?: Sent }>;
   violations?: string[];
 };
 
 async function driveBrowser(browser: string, script: string, config: { space: string; wsServers: string; sentinelCreds: string; channel: string; retirement: Retirement["config"] },
-  exchange: (kind: string) => Promise<Response>, seedBatch: (principal: BatchPrincipal) => Promise<void>): Promise<BrowserResult> {
+  exchange: (kind: string) => Promise<Response>, seedBatch: (principal: BatchPrincipal) => Promise<void>,
+  restartAuth: () => Promise<void>, marker: string): Promise<BrowserResult> {
+  assert.ok(process.platform === "linux" || process.platform === "darwin", "browser smoke requires owned process-group observation");
   const csp = `default-src 'none'; script-src 'self'; connect-src 'self' ${config.wsServers}; base-uri 'none'; form-action 'none'`;
   let resolve!: (result: BrowserResult) => void;
   let reject!: (error: unknown) => void;
@@ -119,7 +125,9 @@ async function driveBrowser(browser: string, script: string, config: { space: st
     } else if (request.method === "GET" && request.url === "/page.js") {
       res.writeHead(200, { "content-type": "text/javascript" }); res.end(script);
     } else if (request.method === "GET" && request.url === "/config") {
-      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }); res.end(JSON.stringify({ ...config, hidden: HIDDEN, large: LARGE }));
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }); res.end(JSON.stringify({ ...config, hidden: HIDDEN, large: LARGE, release: RELEASE_CHANNEL }));
+    } else if (request.method === "POST" && request.url === "/restart-auth") {
+      await restartAuth(); res.writeHead(204); res.end();
     } else if (request.method === "POST" && request.url === "/seed-batch") {
       await seedBatch(await readJson<BatchPrincipal>(request)); res.writeHead(204); res.end();
     } else if (request.method === "POST" && request.url?.startsWith("/exchange/")) {
@@ -132,19 +140,13 @@ async function driveBrowser(browser: string, script: string, config: { space: st
   })().catch(error => { res.destroy(); reject(error); }));
   const url = await listen(page);
   const profile = mkdtempSync(join(tmpdir(), "browser-auth-labels-"));
-  const ownProcessGroup = process.platform !== "win32";
-  const chrome = spawn(browser, ["--headless", "--no-sandbox", "--disable-gpu", "--disable-extensions", `--user-data-dir=${profile}`, url],
-    { detached: ownProcessGroup, stdio: ["ignore", "ignore", "pipe"], windowsHide: true,
+  const wrapper = fileURLToPath(new URL("./browser-auth-labels-wrapper.mjs", import.meta.url));
+  const chrome = spawn(process.execPath, [wrapper, browser, marker, profile, "--headless", "--no-sandbox", "--disable-gpu", "--disable-extensions", `--user-data-dir=${profile}`, url],
+    { detached: true, stdio: ["ignore", "ignore", "pipe"],
       env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))) });
   let diagnostics = "";
   chrome.stderr.on("data", chunk => { diagnostics = (diagnostics + chunk).slice(-4096); });
-  const stop = (signal: NodeJS.Signals) => {
-    if (chrome.pid === undefined) return;
-    if (!ownProcessGroup) { chrome.kill(signal); return; }
-    try { process.kill(-chrome.pid, signal); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-  };
-  const onExit = () => stop("SIGKILL");
+  const onExit = () => signalBrowserGroup(chrome.pid, "SIGKILL");
   process.once("exit", onExit);
   chrome.once("error", reject);
   chrome.once("exit", code => reject(new Error(`browser exited ${code}: ${diagnostics}`)));
@@ -153,16 +155,46 @@ async function driveBrowser(browser: string, script: string, config: { space: st
   finally {
     clearTimeout(timer);
     try {
-      // Some browser executables are wrappers. Stop their children before removing the profile.
-      stop("SIGTERM");
-      if (chrome.pid !== undefined) await killAndAwaitExit(chrome);
-      stop("SIGKILL");
+      await stopBrowser(chrome, profile);
+      rmSync(profile, { recursive: true, force: true });
     } finally {
       process.removeListener("exit", onExit);
       page.closeAllConnections();
       await close(page);
-      rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
+  }
+}
+
+function signalBrowserGroup(pid: number | undefined, signal: NodeJS.Signals | 0): boolean {
+  if (pid === undefined) return false;
+  try { process.kill(-pid, signal); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+async function stopBrowser(chrome: ChildProcess, profile: string) {
+  const pid = chrome.pid;
+  if (pid === undefined) return;
+  const waitForGroup = async (ms: number) => {
+    const deadline = performance.now() + ms;
+    do {
+      if (!signalBrowserGroup(pid, 0) || processGroupMembers(pid).length === 0) return true;
+      await delay(25);
+    } while (performance.now() < deadline);
+    return false;
+  };
+  try {
+    signalBrowserGroup(pid, "SIGTERM");
+    if (!await waitForGroup(3000)) {
+      signalBrowserGroup(pid, "SIGKILL");
+      if (!await waitForGroup(3000)) throw new Error("the owned browser group still has live processes");
+    }
+    await killAndAwaitExit(chrome, "SIGKILL");
+    assert.ok(chrome.exitCode !== null || chrome.signalCode !== null, "browser wrapper exit is unconfirmed");
+  } catch (cause) {
+    throw new Error(`browser profile retained at ${profile}: could not confirm group exit`, { cause });
   }
 }
 
@@ -183,7 +215,7 @@ async function readAudit(account: HostedAuthAccount, server: string) {
       const request = { seq, next_by_subj };
       const entry = await jsm.streams.getMessage(stream, request);
       assert.ok(entry);
-      rows.push(entry.json<{ version: number; audit: { operation: string; principal: unknown } }>());
+      rows.push(entry.json<{ version: number; labels: string[]; audit: { operation: string; principal: unknown } }>());
       seq = entry.seq + 1;
     }
     return rows;
@@ -245,18 +277,16 @@ async function live() {
   });
   const origin = await listen(idp);
   try {
-    const fx = await startHostedAuthFixture("browser-labels", 1, { websocket: true, maxPayload: MAX_PAYLOAD });
+    const fx = await startHostedAuthFixture("browser-labels", 1, { websocket: true, maxPayload: MAX_PAYLOAD, idpUrl: `${origin}/api/auth` });
     try {
       const account = fx.accounts[0]!;
       const { space, stateDir, store, sentinelCreds } = account;
       const wsServers = fx.wsServers;
       assert.ok(wsServers);
-      writeFileSync(join(stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${origin}/api/auth`, issuer: origin,
-        audience: origin, jwksUri: `${origin}/api/auth/jwks` }), { mode: 0o600 });
       const ownerSecret = await loadOwnerSecret(store, space);
       assert.ok(ownerSecret);
       const people = new Map<string, { token: string; owner: string; uid: string }>();
-      for (const [kind, scope, allowSubscribe] of [["allowed", ["tags"], [CHANNEL, ...LARGE]], ["no-tags", [], [CHANNEL]], ["no-read", ["tags"], []]] as const) {
+      for (const [kind, scope, allowSubscribe] of [["allowed", ["tags"], [CHANNEL, ...LARGE]], ["no-tags", [], [CHANNEL]], ["no-read", ["tags"], []], ["release", ["tags"], [RELEASE_CHANNEL]]] as const) {
         const owner = deriveOwnerForIdpSubject(ownerSecret, origin, kind), uid = mintLifecycleUid();
         grantActor(stateDir, { owner, actor: "web", lifecycleUid: uid, scope: [...scope], allowSubscribe: [...allowSubscribe], allowPublish: [] });
         const token = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setIssuer(origin)
@@ -266,25 +296,33 @@ async function live() {
       const creds = await mintCreds(account.auth, newIdentity(), "provisioner");
       const broker = { servers: fx.servers, space, creds };
       await setupSpaceStreams(broker);
-      await seedChannelRegistry({ ...broker, file: { channels: { [CHANNEL]: {}, ...Object.fromEntries(LARGE.map(name => [name, {}])) } } });
+      await seedChannelRegistry({ ...broker, file: { channels: { [CHANNEL]: {}, [RELEASE_CHANNEL]: {}, ...Object.fromEntries(LARGE.map(name => [name, {}])) } } });
       const reads: string[] = [];
-      const service = await startAuthService({ context: { accountPublicKey: account.accountPublicKey, lifecycleUid: mintLifecycleUid() },
-        space, servers: fx.servers, stateDir, store, storeIdentity: store.identity, probeDisplayLabelWriter: nc => watchBatchReads(nc, space, reads), publicFace: { port: 0, trustedProxy: false } });
+      const bootAuth = () => startAuthService({ context: { accountPublicKey: account.accountPublicKey, lifecycleUid: mintLifecycleUid() },
+        space, servers: fx.servers, stateDir, store, storeIdentity: store.identity, probeDisplayLabelWriter: nc => {
+          watchBatchReads(nc, space, reads);
+          revokeReadAfterCommit(nc, space, stateDir, people.get("release")!);
+        }, publicFace: { port: 0, trustedProxy: false } });
+      let service = await bootAuth();
       try {
-        const exchange = (kind: string) => {
+        const exchange = (kind: string, requestOrigin?: string) => {
           const person = people.get(kind);
           if (!person) throw new Error("missing fixture person");
-          return fetch(`${service.publicUrl}/exchange`, { method: "POST", headers: { "content-type": "application/json" },
+          return fetch(`${service.publicUrl}/exchange`, { method: "POST", headers: { "content-type": "application/json", ...(requestOrigin ? { origin: requestOrigin } : {}) },
             body: JSON.stringify({ idpToken: person.token, actor: "web" }) });
         };
+        const direct = await exchange("allowed", origin);
         const expected = people.get("allowed")!;
         const retirement = await stageRetirementTarget(account, fx.servers, expected.owner);
         try {
+          const marker = join(fx.dir, "browser-writer-finished");
+          const restartAuth = async () => { await service.close(); service = await bootAuth(); };
           const result = await driveBrowser(browser, script, { space, wsServers, sentinelCreds, channel: CHANNEL, retirement: retirement.config },
-            exchange, principal => seedBatchRows(account, fx.servers, principal));
+            exchange, principal => seedBatchRows(account, fx.servers, principal), restartAuth, marker);
           grade(result);
           gradeBatch(result.allowed?.batch, reads);
           await gradeRetirement(result, retirement);
+          gradeReview(suite, result, { directStatus: direct.status, wrapperFinished: existsSync(marker), channel: CHANNEL });
           await checkAudit(account, fx.servers, result, { owner: expected.owner, actor: "web", uid: expected.uid });
         } finally { await retirement.close(); }
       } finally { await service.close(); }
@@ -310,7 +348,8 @@ async function checkAudit(account: HostedAuthAccount, server: string, result: Br
     Array.isArray(audit) && audit.length === 3 && caller?.owner === expected.owner && caller.actor === expected.actor &&
     caller.uid === expected.uid && /^[a-f0-9]{32}$/.test(caller.generation) && audit.every((row, i) => {
       const p = row.audit.principal as typeof caller & { kind: string };
-      return row.version === i + 1 && row.audit.operation === ["add", "set", "remove"][i] &&
+      return row.version === i + 1 && JSON.stringify(row.labels) === JSON.stringify([["status:old"], ["status:new"], []][i]) &&
+        row.audit.operation === ["add", "set", "remove"][i] &&
         p.owner === caller.owner && p.actor === caller.actor && p.uid === caller.uid && p.kind === "person" && p.generation === caller.generation;
     }), audit);
 }
