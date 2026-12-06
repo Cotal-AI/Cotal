@@ -141,11 +141,15 @@ export function executorRuntimes(space: string, version: string, runtime: Runtim
     },
     stop() {
       clearInterval(timer);
-      for (const { handle, unsubscribe } of seats.values()) {
+      for (const { handle, unsubscribe, exit } of seats.values()) {
         unsubscribe?.();
+        exit?.();
         if (handle.release) handle.release();
-        else handle.stop({ graceful: false });
+        // Only an in-process PTY belongs to the executor's lifetime. External seats may have
+        // been deliberately spared by the front, even if their backend has no release hook.
+        else if (handle.kind === "pty") handle.stop({ graceful: false });
       }
+      seats.clear();
     },
   };
 }
