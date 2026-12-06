@@ -185,11 +185,14 @@ async function interruptCopy(previousApp) {
     }
   }
   const reopened = await until('interrupted update reopened visible app', () => ui('describe'), value => value.visible && value.pid !== previousApp.pid);
+  const downloadsBeforePress = requests.filter(item => item.path === '/update.exe').length;
+  assert.equal(downloadsBeforePress, 1, 'Relaunch must not download another update before Install again is pressed');
   assert.equal(installed(), '0.164.8');
   const service = await call('daemon', 'status');
   record('service after interrupted copy', service);
   assert.ok(!(service.ok && service.result?.state === 'ready'), 'Service must remain off during a partial installation');
   await until('main card offers Install again', () => ui('text', 'recover'), text => text === 'Install again');
+  assert.equal(requests.filter(item => item.path === '/update.exe').length, downloadsBeforePress, 'Relaunch must wait for Install again before downloading');
   record('interrupted update main view', await ui('dump'));
   return reopened;
 }

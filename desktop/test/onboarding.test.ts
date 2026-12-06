@@ -681,6 +681,18 @@ test("interrupted setup shows installer recovery without offering Start service"
   } finally { a.dom.window.close(); }
 });
 
+test("a stopped Windows update waits for Install again after relaunch", async () => {
+  const a = await app({ installed: true, interrupted: true, platform: "win32", appUpdate: { phase: "available", version: "0.164.9" }, appReceipt: { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: true, reason: "Setup code 25: Setup could not replace a file and stopped partway." } });
+  try {
+    await settle();
+    assert.equal(a.node("recover").textContent, "Install again");
+    assert.equal(a.applyArgs.length, 0, "relaunch must not apply without a press");
+    assert.equal(a.checkArgs.filter(call => call.manual === true).length, 0, "relaunch must not trigger a recovery check");
+    await a.click("recover");
+    assert.deepEqual(a.applyArgs, [{ explicit: true }]);
+  } finally { a.dom.window.close(); }
+});
+
 test("interrupted about shows truthful unavailable computer details", async () => {
   const a = await app({ interruptedAbout: true });
   try {
