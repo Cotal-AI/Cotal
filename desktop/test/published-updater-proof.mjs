@@ -76,14 +76,17 @@ async function openSurfaceReader() {
   try {
     await run('/usr/bin/swiftc', ['-O', driver, '-o', binary], { timeout: 300_000 });
     reader = [binary, app, 'surface'];
-    const probe = JSON.parse(await run(reader[0], reader.slice(1)));
-    assert.ok(probe.visible && typeof probe.word === 'string', `the compiled window reader cannot read the sidebar word: ${JSON.stringify(probe)}`);
-    record('window reader compiled', { binary, firstReading: probe });
+    record('window reader compiled', { binary });
   } catch (error) {
-    reader = ['/usr/bin/swift', driver, app, 'surface'];
     record('window reader runs interpreted', { message: readable(error.message).slice(0, 600) });
   }
-  return async () => JSON.parse(await run(reader[0], reader.slice(1)));
+  // Compiled or interpreted, the reader must show it can read the word before the update starts. A reader that cannot see the
+  // window would otherwise report nothing for the whole update, and nothing is not a window that stayed on Connected.
+  const read = async () => JSON.parse(await run(reader[0], reader.slice(1)));
+  const probe = await read();
+  assert.ok(probe.visible && typeof probe.word === 'string' && probe.word.length > 0, `the window reader cannot read the sidebar word: ${JSON.stringify(probe)}`);
+  record('window reader first reading', probe);
+  return read;
 }
 // Suspend the replacement service as soon as launchd starts it, hold it, then let it go. launchd restarts a job only when it
 // exits, so a suspended one stays: it exists and has not answered, which is the service coming up slowly. Fixture only.
@@ -274,8 +277,8 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, wat
     { part: 'APP', green: version === target && finalApp.visible && finalApp.pid !== first.pid, before: { version: previous, app: first }, after: { version, app: finalApp }, reason: setup?.code === 20 ? 'setup refused, code 20, agents running' : undefined },
     { part: 'AGENT', green: same(2) && afterAgent?.lifecycleUid === originalAgent.lifecycleUid && finalEcho === true && agentSamples.every(sample => sample.value.answered === true), before: { ...identities[2], id: originalAgent.id, lifecycleUid: originalAgent.lifecycleUid }, after: { ...afterIds[2], id: afterAgent?.id, lifecycleUid: afterAgent?.lifecycleUid, finalEcho, missedExchanges: agentSamples.filter(sample => sample.value.answered !== true).length } },
     { part: 'MANAGER', green: same(1) && afterRow?.instanceId === row.instanceId && afterRow?.state === 'answering', before: { ...identities[1], instanceId: row.instanceId }, after: { ...afterIds[1], instanceId: afterRow?.instanceId, state: afterRow?.state } },
-    { part: 'WINDOW', green: !repairSeen && (holdSeconds === 0 || hold?.held === true), before: { word: 'Connected', hold: holdRecord }, after: { repairSeen, wordsSeen: windowView.wordsSeen, longestNotConnected: windowView.longestNotConnected, readings: windowView.readings, longestPauseBetweenReadingsMs: windowView.longestPauseBetweenReadingsMs },
-      reason: repairSeen ? `the window showed "Repair needed" while the replacement service was ${hold?.held ? `held for ${holdSeconds} s` : 'still coming up'}` : hold && !hold.held ? `the hold did not take effect: ${hold.reason}` : undefined },
+    { part: 'WINDOW', green: !repairSeen && windowSamples.some(sample => typeof sample.value?.word === 'string') && (holdSeconds === 0 || hold?.held === true), before: { word: 'Connected', hold: holdRecord }, after: { repairSeen, wordsSeen: windowView.wordsSeen, longestNotConnected: windowView.longestNotConnected, readings: windowView.readings, longestPauseBetweenReadingsMs: windowView.longestPauseBetweenReadingsMs },
+      reason: !windowSamples.some(sample => typeof sample.value?.word === 'string') ? 'the window reader never returned a sidebar word during the update, so the window was not observed' : repairSeen ? `the window showed "Repair needed" while the replacement service was ${hold?.held ? `held for ${holdSeconds} s` : 'still coming up'}` : hold && !hold.held ? `the hold did not take effect: ${hold.reason}` : undefined },
     { part: 'SEAT_IN_SPACE', green: watched.length > 0 && notOnline.length === 0 && offlineEvents.length === 0 && runtimes.length === 1 && seatDrops.length === 0 && (longestBeatPause ?? 0) <= presenceWindowMs && watcher.transport.every(event => event.connected !== false),
       before: { agentId: originalAgent.id, runtime: runtimes[0] ?? null }, after: spaceView,
       reason: watched.length === 0 ? 'the second participant never saw the agent' : seatDrops.length ? `the seat's own broker connection dropped ${seatDrops.length} time(s)` : notOnline.length || offlineEvents.length ? 'the space showed the agent as not online' : runtimes.length !== 1 ? `the agent's runtime id changed: ${runtimes.length} seen` : (longestBeatPause ?? 0) > presenceWindowMs ? `the agent's heartbeat paused ${longestBeatPause} ms, past the ${presenceWindowMs} ms presence window` : 'the second participant lost its own connection during the update' },
