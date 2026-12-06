@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {deserialize, serialize} from 'node:v8';
@@ -11,14 +11,19 @@ try {
   process.env.XDG_CONFIG_HOME = join(root, 'config');
   process.env.COTAL_HOME = join(root, 'state');
   const prefix = join(process.env.XDG_CONFIG_HOME, 'cotal', 'extensions');
-  mkdirSync(prefix, {recursive: true, mode: 0o700});
-  await import('../../extensions/connector-claude-code/dist/extension.js');
+  const source = new URL('../../extensions/connector-claude-code/', import.meta.url);
+  const manifest = JSON.parse(readFileSync(new URL('package.json', source), 'utf8'));
+  const {name, version} = manifest;
+  const installed = join(prefix, 'node_modules', name);
+  mkdirSync(installed, {recursive: true, mode: 0o700});
+  cpSync(new URL('dist/', source), join(installed, 'dist'), {recursive: true});
+  writeFileSync(join(installed, 'package.json'), JSON.stringify(manifest));
   writeFileSync(join(prefix, 'extensions.json'), JSON.stringify({extensions: [{
-    pkg: '@cotal-ai/connector-claude-code', version: '1.0.0', spec: '@cotal-ai/connector-claude-code@1.0.0',
+    pkg: name, version, spec: `${name}@${version}`,
     source: 'seeded', provides: [{kind: 'connector', name: 'claude'}], commands: [],
   }]}));
 
-  const invoke = executorConnectors('1.0.0');
+  const invoke = executorConnectors(version);
   const unexpected = () => assert.fail('Unexpected reverse call or event');
   const transport = (receive) => (frame, done) => {
     const copy = deserialize(serialize(frame));
