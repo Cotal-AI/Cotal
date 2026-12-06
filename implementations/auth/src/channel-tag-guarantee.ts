@@ -1,7 +1,8 @@
 import type { TagEffectAnalysis } from "./channel-tag-effects.js";
 import { actorKey, tagFactKey, type TagFact } from "./channel-tag-effect-domain.js";
 import type { DecisionCut } from "./channel-tag-gates.js";
-import type { TagPath } from "./channel-tag-paths.js";
+import { readConcreteTagPermissions, type TagPath } from "./channel-tag-paths.js";
+import { isDeepStrictEqual } from "node:util";
 import type { ChannelTagPolicy } from "./channel-tag-policy.js";
 import type { ClosedTagProfile } from "./channel-tag-profiles.js";
 import { boundTagCredential, isCount, measureTagCandidate, outsideBytes, saneTagLimits,
@@ -42,6 +43,13 @@ function reservation(profile: ClosedTagProfile, path: TagPath, proof: NativeProo
   };
   const required = subjects([...profile.held, ...profile.gained]);
   const allowed = subjects(profile.after);
+  if (profile.acceptedBlock) {
+    const accepted = readConcreteTagPermissions(profile.acceptedBlock.bytes);
+    if (!accepted || accepted.publish.allow.mode !== "patterns" || !proof.reserve?.fixedSubjects
+      || !isDeepStrictEqual(accepted.publish.allow.patterns, proof.reserve.fixedSubjects.pub)
+      || !isDeepStrictEqual(accepted.publish.deny, proof.reserve.fixedSubjects.denyPub)
+      || !isDeepStrictEqual(accepted.subscribe.deny, proof.reserve.fixedSubjects.denySub)) return undefined;
+  }
   const bound = boundTagCredential(proof.reserve, required);
   const { limits } = proof;
   if (!bound || bound.outside > limits.outside || bound.signed > limits.signed || bound.transport > limits.transport) return undefined;

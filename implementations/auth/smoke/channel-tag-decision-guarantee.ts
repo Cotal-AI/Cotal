@@ -4,7 +4,7 @@ import type { TagProfile } from "../src/channel-tag-profiles.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { alice, bob, child, worker, exercise, fact, grant, rule } from "./channel-tag-decision-effects.js";
 
-const ownerRead = fact(alice), bobRead = fact(bob), workerRead = fact(worker);
+const ownerRead = fact(alice), bobRead = fact(bob), workerRead = fact(worker), childRead = fact(child);
 const subject = "fixture.read.build", fixed = "fixture.fixed";
 const block = (subject: string) => JSON.stringify({ pub: { allow: [fixed] }, sub: { allow: [subject] } });
 const native = (id: string, principal: typeof worker | typeof child, placement = id, row = subject): TagProfile => ({
@@ -22,11 +22,124 @@ const service = (units: number) => ({ outstanding: [{ lineage: "old-owed", due: 
 // STAND-IN: the bounded exact credential and a full private transport frame, produced without release.
 async function nativeProof(profile: TagProfile, limits = { signed: 16384, transport: 16384, outside: 2048 }) {
   const account = createAccount(), user = createUser();
-  const signed = await encodeUser("bounded-profile", user, account, { pub: { allow: [fixed] }, sub: { allow: [profile.paths![0]!.rows[0]!.subject] } });
+  const signed = await encodeUser("bounded-profile", user, account, { pub: { allow: [fixed] }, sub: { allow: profile.paths![0]!.rows.map(({ subject }) => subject) } });
   return { profile: profile.id, placement: profile.placements[0], generation: "g1", limits,
     reserve: { fixedJwtJson: 350, signatureAndSeparators: 90, frameOverhead: 128, fixedSubjects: { pub: [fixed], denyPub: [], denySub: [] } },
     replacement: { due: 2, candidate: { issuer: account.getPublicKey(), holder: user.getPublicKey(), signed,
       frames: [JSON.stringify({ jwt: signed })] } } };
+}
+
+const noNative = { kind: "assured", native: [], window: null, outsideWindow: null, principalUnits: 0, outsideUnits: 0 };
+
+async function finalMediated(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const ready = { guarantee: (cut: Parameters<NonNullable<Parameters<typeof exercise>[2]["guarantee"]>>[0]) => ({
+    position: cut.snapshot.revision, native: [], window: null, service: null,
+  }), assurance: noNative };
+  await exercise(broker, account, { ...common, ...ready });
+  await exercise(broker, account, { ...common, ...ready, missingWorld: "paths", stop: "K" });
+  await exercise(broker, account, { ...common, ...ready, tag: "team:eng-ui", rules: [rule("01", { tags: [{ kind: "value-prefix", category: "team", prefix: "eng-" }] })] });
+  await exercise(broker, account, { ...common, ...ready, rules: [rule("01", { tags: ["team:eng", "team:ops"] })],
+    nowAfter: [ownerRead], replacementOnly: true });
+  await exercise(broker, account, { ...common, ...ready, rules: [rule("02", { who: child, author: worker, tags: [] }), rule("01")],
+    childOwner: alice.id, nowAfter: [ownerRead, workerRead, childRead] });
+  const ownerPost = fact(alice, "post"), workerPost = fact(worker, "post");
+  await exercise(broker, account, { ...common, ...ready, rules: [rule("01"), rule("02", { action: "post" })],
+    grants: [...common.grants, grant("owner-post", ownerPost), grant("worker-post", workerPost)],
+    nowBefore: [ownerRead, ownerPost, workerPost], nowAfter: [ownerRead, ownerPost, workerRead, workerPost] });
+}
+
+const gainProfileEffect = (profile: TagProfile, reader = workerRead) => ({ ...profile, before: [], after: [reader], gained: [reader], lost: [],
+  held: [], affected: true, outsideBefore: [], outsideAfter: [], compiledGains: [reader], compiledLosses: [], deferredNative: [] });
+
+function nativeAssurance(proof: Awaited<ReturnType<typeof nativeProof>>, subject: string) {
+  const { candidate } = proof.replacement;
+  const encoded = Buffer.byteLength(JSON.stringify(subject)) + 1 + Buffer.byteLength(JSON.stringify(fixed)) + 1;
+  const signed = Math.ceil(4 * (350 + encoded) / 3) + 90;
+  const bound = { signed, transport: signed + 128, outside: Math.ceil(4 * Buffer.byteLength(JSON.stringify(subject)) / 3) };
+  return { kind: "assured", native: [{ profile: proof.profile, placement: proof.placement, fit: {
+    signed: Buffer.byteLength(candidate.signed), transports: candidate.frames.map((frame) => Buffer.byteLength(frame)), rows: [subject],
+  }, outside: 0, priorShare: 0, bound }], window: { revision: "1", start: 0, end: 2, limit: 2, spent: 0, carry: 0 },
+  outsideWindow: null, principalUnits: 1, outsideUnits: 0 };
+}
+
+async function futureGuaranteeVariants(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const profile = native("worker", worker);
+  const proof = await nativeProof(profile);
+  const seed = { ...common, profiles: [profile], schedules: [memberSchedule()], profileEffects: [gainProfileEffect(profile)] };
+  for (const units of [1, 2]) {
+    await exercise(broker, account, { ...seed, guarantee: (cut) => ({ position: cut.snapshot.revision, native: [proof], window,
+      service: { ...service(units), windows: [{ at: 1, units: 1, spent: 1, reserved: 0 }, ...service(units).windows] } }),
+      ...(units === 1 ? { stop: "K" } : { assurance: nativeAssurance(proof, subject) }) });
+  }
+  await exercise(broker, account, { ...seed, profiles: [{ ...profile, state: "offline" }], stop: "K", guarantee: (cut) => ({
+    position: cut.snapshot.revision, native: [{ ...proof, replacement: { ...proof.replacement, due: "connect" } }], window,
+    service: { outstanding: [], windows: [], offline: [] },
+  }) });
+  // The issuer's future credential may not silently change a fixed restriction in a held block.
+  const held = { ...profile, acceptedBlock: { profile: profile.id, lineage: profile.lineage!, bytes: JSON.stringify({
+    pub: { allow: [fixed], deny: ["fixture.restricted"] }, sub: { allow: ["fixture.unrelated"] },
+  }) } };
+  await exercise(broker, account, { ...seed, profiles: [held], stop: "K", guarantee: (cut) => ({
+    position: cut.snapshot.revision, native: [proof], window, service: service(2),
+  }) });
+}
+
+async function wholeFitVariants(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const a = native("a", worker), b = native("b", child, "b", "fixture.child.build");
+  const fitA = await nativeProof(a, { signed: 16384, transport: 1000, outside: 2048 });
+  const oversizedA = { ...fitA, replacement: { ...fitA.replacement, candidate: { ...fitA.replacement.candidate,
+    frames: [JSON.stringify({ jwt: fitA.replacement.candidate.signed, framing: "x".repeat(1500) })] } } };
+  const fitB = await nativeProof(b, { signed: 800, transport: 4096, outside: 2048 });
+  const user = createUser(), signer = createAccount();
+  const oversizedJwt = await encodeUser("x".repeat(1000), user, signer, { pub: { allow: [fixed] }, sub: { allow: ["fixture.child.build"] } });
+  const oversizedB = { ...fitB, replacement: { ...fitB.replacement, candidate: { issuer: signer.getPublicKey(), holder: user.getPublicKey(),
+    signed: oversizedJwt, frames: [JSON.stringify({ jwt: oversizedJwt })] } } };
+  for (const profiles of [[a, b], [b, a]]) {
+    await exercise(broker, account, { ...common, profiles, childOwner: alice.id, rules: [rule("01"), rule("02", { who: child })],
+      schedules: [memberSchedule()], stop: "Zs", guarantee: (cut) => ({ position: cut.snapshot.revision, native: [oversizedA, oversizedB], window,
+        service: { ...service(2), outstanding: [] } }) });
+  }
+  await exercise(broker, account, { ...common, profiles: [a, b], childOwner: alice.id, rules: [rule("01"), rule("02", { who: child })],
+    schedules: [memberSchedule()], stop: "K", guarantee: (cut) => ({ position: cut.snapshot.revision,
+      native: [{ ...oversizedA, replacement: { ...oversizedA.replacement, candidate: { ...oversizedA.replacement.candidate, frames: [] } } }, oversizedB],
+      window, service: { ...service(2), outstanding: [] } }) });
+}
+
+async function heldOnlyVariants(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const row = `fixture.${"a".repeat(65)}`;
+  assert.equal(Buffer.byteLength(JSON.stringify(row)), 75);
+  const base = native("held", worker, "held", row);
+  const profile = { ...base, accepted: [workerRead], acceptedBlock: { profile: "held", lineage: "held-lineage", bytes: block(row) } };
+  const draft = await nativeProof(profile);
+  const proof = { ...draft, replacement: null, limits: { ...draft.limits, outside: 100 } };
+  const grants = [grant("owner", ownerRead), grant("outside-owner", bobRead), grant("retained", workerRead)];
+  const retained = [ownerRead, bobRead, workerRead];
+  const seed = { ...common, workerOwner: bob.id, grants, sourceOwners: { retained: bob.id }, removable: ["retained"],
+    nowBefore: retained, nowAfter: retained, classification: { kind: "support-addition", gains: [], losses: [],
+      addedSupport: [workerRead], lostSupport: [], mixedHold: false } };
+  const heldEffect = { ...profile, before: [workerRead], after: [workerRead], gained: [], lost: [], held: [workerRead], affected: true,
+    outsideBefore: [workerRead], outsideAfter: [], compiledGains: [], compiledLosses: [], deferredNative: [] };
+  const noIssue = { outstanding: [], windows: [], offline: [] };
+  for (const outside of [99, 100]) {
+    const signed = Math.ceil(4 * (350 + 76 + 16) / 3) + 90;
+    await exercise(broker, account, { ...seed, profiles: [profile], profileEffects: [heldEffect], guarantee: (cut) => ({
+      position: cut.snapshot.revision, native: [{ ...proof, limits: { ...proof.limits, outside } }], window: null, service: noIssue,
+    }), ...(outside === 99 ? { stop: "K" } : { assurance: { ...noNative, native: [{ profile: "held", placement: "held", fit: null,
+      outside: 0, priorShare: 100, bound: { signed, transport: signed + 128, outside: 100 } }] } }) });
+  }
+  const wider = `${row}ab`;
+  const excessive = { ...profile, paths: [{ ...profile.paths![0]!, rows: [{ fact: workerRead, subject: wider }] }],
+    acceptedBlock: { ...profile.acceptedBlock, bytes: block(wider) } };
+  await exercise(broker, account, { ...seed, profiles: [excessive], stop: "K", guarantee: (cut) => ({
+    position: cut.snapshot.revision, native: [proof], window: null, service: noIssue,
+  }) });
+  await exercise(broker, account, { ...seed, profiles: [{ ...profile, acceptedBlock: undefined }], stop: "K",
+    guarantee: (cut) => ({ position: cut.snapshot.revision, native: [proof], window: null, service: noIssue }) });
+  const empty = { ...profile, accepted: [], acceptedBlock: null };
+  const signed = Math.ceil(4 * (350 + 16) / 3) + 90;
+  await exercise(broker, account, { ...seed, profiles: [empty], profileEffects: [{ ...heldEffect, ...empty, held: [], outsideBefore: [], outsideAfter: [] }],
+    guarantee: (cut) => ({ position: cut.snapshot.revision, native: [proof], window: null, service: noIssue }), assurance: { ...noNative,
+      native: [{ profile: "held", placement: "held", fit: null, outside: 0, priorShare: 0, bound: { signed, transport: signed + 128, outside: 0 } }] } });
 }
 
 async function guaranteeBeforeFit(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -69,4 +182,9 @@ export const guaranteeCells = [
   ["23 WholeFit: transport refusal precedes measured balance", fitBeforeBalance],
   ["24 HeldOnly: exact bytes require a bound", heldOnlyBytes],
   ["25 DecisionWindow: actual ordered slot (OWNER CHOICE 3)", measuredWindow],
+  ["22 FutureGuarantee: deadline prefix, full batch and offline proof", futureGuaranteeVariants],
+  ["23 WholeFit: signed before transport, evidence before both", wholeFitVariants],
+  ["24 HeldOnly: unchanged accepted block and proved empty binding", heldOnlyVariants],
+  ["13, 16, 17, 18(c): final private ready and one missing path census", finalMediated],
 ] as const;
+import assert from "node:assert/strict";
