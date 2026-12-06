@@ -15,8 +15,8 @@
  *      events (a turn end, a `/new` top-level session) do not issue a second one; a boot without a
  *      prompt issues none at all.
  *   3. THE 2.x ADAPTER (`plugin2.ts`, `setupCotal` against a fake `/api` server): the same floor,
- *      ported — a boot prompt drives a turn with no peer traffic, the turn carries the briefing and
- *      the persona as `system`, a later DM drives a turn carrying the DM and not the boot text
+ *      ported — a boot prompt drives a turn with no peer traffic after the briefing and persona
+ *      are stored as session instructions, a later DM drives a turn carrying the DM and not the boot text
  *      again, no prompt means no turn until a peer speaks, and a failed first submission keeps the
  *      text for the next drive. A turn that carried a DM and ended with no reply sent is re-prompted
  *      once; a reply sent, an undirected turn or a failed turn is not.
@@ -464,6 +464,9 @@ try {
   const releaseBroker2 = teardownOnSignal(nats2, dir2);
   const auth2 = `Basic ${Buffer.from("opencode:test-secret-3").toString("base64")}`;
   const prompts2: { session: string; text: string; system?: string }[] = [];
+  const instructions2 = `/api/experimental/session/${SID2}/instructions/entries`;
+  let instructionValue: string | undefined;
+  let instructionsRead = false;
   let firstPromptFails = false;
   let firstPromptFailed = false;
 
@@ -479,6 +482,15 @@ try {
       if (req.method === "POST" && req.url === "/api/session") {
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: SID2 } }));
         return;
+      }
+      if (req.method === "PUT" && req.url === `${instructions2}/cotal-persona`) {
+        instructionValue = (JSON.parse(raw) as { value: string }).value;
+        return void res.writeHead(204).end();
+      }
+      if (req.method === "GET" && req.url === instructions2) {
+        instructionsRead = true;
+        return void res.writeHead(200, { "content-type": "application/json" })
+          .end(JSON.stringify({ data: [{ key: "cotal-persona", value: instructionValue }] }));
       }
       if (req.method === "POST" && req.url === `/api/session/${SID2}/prompt`) {
         const body = raw ? (JSON.parse(raw) as { text?: string; system?: string }) : {};
@@ -510,6 +522,7 @@ try {
     COTAL_SERVERS: servers2,
     COTAL_SUBSCRIBE: "general",
     COTAL_OPENCODE_SERVER_URL: `http://127.0.0.1:${ocPort2}`,
+    COTAL_OPENCODE_VERSION: "opencode v2.4.3",
     OPENCODE_SERVER_USERNAME: "opencode",
     OPENCODE_SERVER_PASSWORD: "test-secret-3",
   });
@@ -531,7 +544,7 @@ try {
     await watcher2.start();
 
     // CELLS 1-2: a boot prompt, with no peer traffic, drives a turn carrying the boot text, the
-    // briefing and the persona as system.
+    // persona and briefing having already been verified in the session.
     process.env.COTAL_NAME = "Booty2";
     process.env.COTAL_ID = "booty2";
     process.env.COTAL_AGENT_FILE = agentFile;
@@ -542,8 +555,9 @@ try {
     await waitForPrompts2(1);
     check("on 2.x a boot prompt drives a turn without any peer traffic", prompts2.length === 1, prompts2);
     check(
-      "the 2.x boot turn carries the operator's prompt text, the briefing and the persona as system",
-      prompts2[0]?.text.includes(BOOT_TEXT) === true && prompts2[0]?.system?.includes(PERSONA_TEXT) === true,
+      "the 2.x boot turn carries only the prompt after the persona and briefing are verified",
+      prompts2[0]?.text.includes(BOOT_TEXT) === true && prompts2[0]?.system === undefined && instructionsRead &&
+        instructionValue?.startsWith(PERSONA_TEXT) === true && instructionValue.includes("You are connected to the Cotal mesh"),
       prompts2[0],
     );
 

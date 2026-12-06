@@ -40,10 +40,6 @@ export interface Commands2Deps {
   /** Only the launch-created session is eligible for the fixed Compact operation. */
   compactSession(): string | undefined;
   version?: string;
-  /** The `system` field of the first turn the plugin submits, or undefined once one went out. */
-  firstTurnSystem(): string | undefined;
-  /** A turn carrying the first-turn `system` field went out. */
-  primed(): void;
   /** Aborted when teardown begins. */
   signal: AbortSignal;
   /** The model the launch pinned, absent when it pinned none. */
@@ -73,20 +69,18 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
   async function turn({ text, images, id: owned }: AgentTurn): Promise<void> {
     const id = await deps.ensureSession();
     if (!id) throw new CommandRefused("failed-precondition", "this agent has no OpenCode session yet");
-    const system = deps.firstTurnSystem();
     const files = images.map(({ mimeType, data }) => ({ uri: `data:${mimeType};base64,${data}` }));
     const messageId = owned !== undefined ? deps.owned?.send(owned) : undefined;
     try {
       await deps.api(
         `/api/session/${encodeURIComponent(id)}/prompt`,
-        { method: "POST", body: JSON.stringify({ ...(messageId ? { id: messageId } : {}), text, ...(files.length ? { files } : {}), ...(system ? { system } : {}) }) },
+        { method: "POST", body: JSON.stringify({ ...(messageId ? { id: messageId } : {}), text, ...(files.length ? { files } : {}) }) },
         10_000,
       );
     } catch (e) {
       if (e instanceof OpenCodeHttpError && e.status >= 400 && e.status < 500) throw new CommandRefused("failed-precondition", e.message);
       throw e;
     }
-    if (system) deps.primed();
   }
 
   /** The window T3 Code shows: the model's input limit, else its context limit. */
@@ -145,14 +139,13 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
       if (compact && isCompact(command)) return compactOpenCode2(deps.api, deps.compactSession, deps.signal, command.args);
       const id = await deps.ensureSession();
       if (!id) throw new CommandRefused("failed-precondition", "this agent has no OpenCode session yet");
-      const system = deps.firstTurnSystem();
       const [path, body] = COMMAND_ROUTES[command.target].run(command.name, command.args);
       try {
         // No client timeout: OpenCode answers only once the template's shell snippets finish, and a
         // client that leaves first cancels the command (measured on 2.2.5).
         await deps.api(`/api/session/${encodeURIComponent(id)}/${path}`, {
           method: "POST",
-          body: JSON.stringify({ ...body, ...(system ? { system } : {}) }),
+          body: JSON.stringify(body),
           signal: deps.signal,
         });
       } catch (e) {
@@ -164,7 +157,6 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
         if (unknown) throw new CommandRefused("not-found", `OpenCode has no ${command.target} named "${command.name}"`);
         throw new CommandRefused("failed-precondition", e.message);
       }
-      if (system) deps.primed();
     },
     // Measured on OpenCode 2.2.5: the route answers `{ interrupted }`, false when no execution ran, and
     // a stopped execution ends as `session.execution.interrupted`, which completes the turn in plugin2.ts. Without
