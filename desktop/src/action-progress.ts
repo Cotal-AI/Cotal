@@ -46,7 +46,7 @@ export const progressCopy = {
 const controlSelector = 'button, a[href], summary, select, input, [role="button"], [role="tab"]';
 let pressed: HTMLElement | undefined;
 let pressTimer: number | undefined;
-const active = new Map<symbol, { control?: HTMLElement; message: string; anchor?: string; space?: string; label?: string; pane?: string }>();
+const active = new Map<symbol, { control?: HTMLElement; message: string; anchor?: string; space?: string; label?: string; pane?: string; adopting?: boolean }>();
 const visiblePane = () => document.querySelector<HTMLElement>('main [role="tabpanel"]:not([hidden])');
 let shownControl: HTMLElement | undefined;
 let previousBusy: string | null = null;
@@ -80,6 +80,7 @@ function replacementControl(space: string | undefined, label: string | undefined
 
 function render(): void {
   const pane = visiblePane();
+  for (const item of active.values()) if (item.adopting) item.pane = pane?.id;
   const pending = [...active.values()].filter(item => item.pane === pane?.id).at(-1);
   const replacement = replacementControl(pending?.space, pending?.label);
   const origin = pending?.control;
@@ -127,8 +128,9 @@ export function beginActionProgress(message: string, anchor?: string): (() => vo
   const token = Symbol();
   const control = pressed?.matches('[role="tab"]') ? undefined : pressed;
   const space = control?.closest<HTMLElement>("#connected-spaces [data-space], #other-spaces-list [data-space]")?.dataset.space;
-  const pending = { control, message, anchor, space, label: control?.getAttribute("aria-label") ?? undefined, pane: visiblePane()?.id };
+  const pending = { control, message, anchor, space, label: control?.getAttribute("aria-label") ?? undefined, pane: visiblePane()?.id, adopting: true };
   active.set(token, pending);
+  window.setTimeout(() => { pending.adopting = false; }, 0);
   render();
   observer ??= new MutationObserver(render);
   observer.observe(document.querySelector("main")!, { subtree: true, childList: true, attributes: true, attributeFilter: ["hidden", "aria-busy"] });
