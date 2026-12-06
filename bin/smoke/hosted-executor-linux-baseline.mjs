@@ -349,15 +349,21 @@ async function observeUpdate(before) {
   })() : Promise.resolve();
   void samples.catch(() => {});
   let service;
+  let releaseDue;
   try {
     write(join(cotalHome, 'update-settings.json'), {v: 1, auto: true, notify: true});
     await until(status, row => row?.update?.automatic === true && !/verifying native service ownership/.test(row.update.lastResult));
     if (nativeContinuity) {
+      const {updateViaDaemon} = await import('../daemon/client.ts');
+      const {daemonPaths} = await import('../daemon/endpoint.ts');
+      const initialAttempt = read(attempt);
+      const discovered = await updateViaDaemon({paths: daemonPaths()}, {op: 'update-check'});
+      assert.equal(discovered.update?.latest, B, 'the real daemon registry check discovers the candidate');
       const check = await until(() => read(join(cotalHome, 'update-check.json')), row => row.latest === B && Number.isFinite(row.firstSeenAt));
-      const held = await until(() => read(attempt), row => row.result === 'waiting for release hold');
-      assert.equal(held.next, check.firstSeenAt + 3_600_000);
+      releaseDue = check.firstSeenAt + 3_600_000;
+      assert(initialAttempt.next <= releaseDue, 'initial scheduling jitter must fit within the registry hold');
       assert.equal((await status()).version, A);
-      console.log(cell, 'REGISTRY HOLD', JSON.stringify({firstSeenAt: check.firstSeenAt, due: held.next}));
+      console.log(cell, 'REGISTRY HOLD', JSON.stringify({firstSeenAt: check.firstSeenAt, initialNext: initialAttempt.next, releaseDue}));
     } else {
       const now = Date.now();
       write(join(cotalHome, 'update-check.json'), {v: 1, latest: B, checkedAt: now, attemptedAt: now, firstSeenAt: now - 3_601_000});
@@ -366,7 +372,18 @@ async function observeUpdate(before) {
       console.log(cell, 'SCHEDULER', JSON.stringify({result:scheduled.result,at:Date.now()}));
     }
     if (startupClosure) { await observeStartupClosure(before, attempt); return; }
-    service = await until(status, row => row?.version === B && row.managers?.some(manager => manager.space === space && manager.state === 'answering'), nativeContinuity ? 4_260_000 : 660_000, 2_000);
+    service = await until(async () => {
+      const row = await status();
+      const observedAt = Date.now();
+      const scheduler = nativeContinuity ? read(attempt) : undefined;
+      return {row, observedAt, scheduler};
+    }, ({row, observedAt, scheduler}) => {
+      // Return early if the hold is violated so the assertion below reports it without retrying.
+      if (releaseDue !== undefined && observedAt < releaseDue && (row.version === B || scheduler.result === `updating to ${B}`)) return true;
+      return row?.version === B && row.managers?.some(manager => manager.space === space && manager.state === 'answering');
+    }, nativeContinuity ? 4_260_000 : 660_000, 2_000);
+    assert(releaseDue === undefined || service.observedAt >= releaseDue, 'automatic activation must respect the registry hold');
+    service = service.row;
   } finally {
     pending = false;
     try { await Promise.all([samples, listings]); } finally {
