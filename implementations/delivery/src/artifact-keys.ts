@@ -101,3 +101,82 @@ export function parseAttachmentKey(key: string): { channel: string; digest: stri
 export function principalDigestKey(digest: string, caller: { owner: string; actor: string; uid: string }): string {
   return `${digestToken(digest)}.${principalKey(caller.owner, caller.actor).key}.${assertLifecycleToken(caller.uid, "lifecycleUid")}`;
 }
+
+/** The direct path's families. `=` cannot start a channel or a digest token, and the four
+ *  prefixes are disjoint from each other and from the families above. */
+const UPLOAD = /^[0-9a-f]{32}$/;
+
+/** A direct upload row: `=u.<uploadId>`, in the reservation bucket. */
+export function directUploadKey(uploadId: string): string {
+  if (!UPLOAD.test(uploadId)) throw new Error(`"${uploadId}" is not an upload id`);
+  return `=u.${uploadId}`;
+}
+
+/** A pending marker: `=p.<digestToken>.<uploadId>`, in the reservation bucket. */
+export function directPendingKey(digest: string, uploadId: string): string {
+  if (!UPLOAD.test(uploadId)) throw new Error(`"${uploadId}" is not an upload id`);
+  return `=p.${digestToken(digest)}.${uploadId}`;
+}
+
+/** Every pending marker of one digest. */
+export function directPendingFilter(digest: string): string {
+  return `=p.${digestToken(digest)}.*`;
+}
+
+/** The upload id a pending marker key names, under {@link directPendingFilter} for `digest`. */
+export function directPendingUpload(digest: string, key: string): string | undefined {
+  const prefix = `=p.${digestToken(digest)}.`;
+  if (!key.startsWith(prefix)) return undefined;
+  const id = key.slice(prefix.length);
+  return UPLOAD.test(id) ? id : undefined;
+}
+
+/** A digest's kept pointer: `=k.<digestToken>`, in the possession bucket. */
+export function directPointerKey(digest: string): string {
+  return `=k.${digestToken(digest)}`;
+}
+
+/** Every kept pointer. */
+export const DIRECT_POINTER_FILTER = "=k.*";
+
+/** The digest a kept pointer key names. */
+export function directPointerDigest(key: string): string | undefined {
+  if (!key.startsWith("=k.")) return undefined;
+  try { return digestOfToken(key.slice(3)); } catch { return undefined; }
+}
+
+/** Every direct upload row. */
+export const DIRECT_UPLOAD_FILTER = "=u.*";
+
+/** The upload id a direct upload row key names. */
+export function directUploadId(key: string): string | undefined {
+  if (!key.startsWith("=u.")) return undefined;
+  const id = key.slice(3);
+  return UPLOAD.test(id) ? id : undefined;
+}
+
+/** The space's storage generation: `=g.current`, in the possession bucket. */
+export function directGenerationKey(): string {
+  return "=g.current";
+}
+
+/** Every pending marker, of every digest. */
+export const DIRECT_PENDING_ALL = "=p.*.*";
+
+/** The digest and upload id a pending marker key names. */
+export function parsePendingKey(key: string): { digest: string; uploadId: string } | undefined {
+  const parts = key.split(".");
+  if (parts.length !== 3 || parts[0] !== "=p") return undefined;
+  try { return UPLOAD.test(parts[2]!) ? { digest: digestOfToken(parts[1]!), uploadId: parts[2]! } : undefined; } catch { return undefined; }
+}
+
+/** Every possession or reservation row: `<digestToken>.<owner>.<actor>.<uid>`. */
+export const PRINCIPAL_ROW_FILTER = "*.*.*.*";
+
+/** Every digest-index row, of every digest and channel. */
+export const DIGEST_INDEX_ALL = "=d.>";
+
+/** Every channel attachment row: any key of the attachment bucket that is not a digest-index row. */
+export function isAttachmentRowKey(key: string): boolean {
+  return !isIndexKey(key) && !key.startsWith("=");
+}
