@@ -5,6 +5,7 @@ import { MeshView, openObserver } from "@cotal-ai/workspace/view";
 import { spaceChoiceRemedy } from "../lib/choose-target.js";
 import { completingFlagValue } from "../lib/completion.js";
 import { connectOrThrow, userViewAuthOrExit } from "../lib/connect.js";
+import { crossFolderRemedy, displayRemedy, hasMovedStackRemedy } from "../lib/self-exec.js";
 import { watchSetupFailureRecords } from "../lib/stream-setup-failure.js";
 import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { watchViews, type WatchFilter } from "../watch-data.js";
@@ -53,7 +54,8 @@ export async function watch(args: ParsedArgs): Promise<void> {
     // its message is not written for an operator.
     const refusal = isConnectRefusal(error) ? error : undefined;
     const remedy = refusal && spaceChoiceRemedy(refusal.cause, "watch", args, args.raw);
-    const failure = isCommandFailure(error) ? error : refusal?.failure(remedy === undefined ? undefined : () => remedy);
+    const failure = isCommandFailure(error) ? error : refusal?.failure(remedy !== undefined ? () => remedy
+      : refusal.parts?.restartRoot !== undefined ? crossFolderRemedy : hasMovedStackRemedy(refusal.cause) ? displayRemedy : undefined);
     if (failure) recordTelemetryFailure(failure.outcome, failure.code);
     const refusedSpace = refusal?.target?.space;
     const space = resolved.space ?? (typeof refusedSpace === "string" ? refusedSpace : undefined);

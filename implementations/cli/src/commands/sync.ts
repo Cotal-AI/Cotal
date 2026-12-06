@@ -30,6 +30,7 @@ import {
   type RefusalCode,
 } from "@cotal-ai/workspace";
 import { shellWord } from "../lib/endpoint-errors.js";
+import { displayCmd } from "../lib/self-exec.js";
 import { checkBundleDocument, type UserBundle } from "./meshes-add.js";
 import { c } from "../ui.js";
 
@@ -423,8 +424,8 @@ export class CatalogPreparationError extends Error {
   }
 }
 
-function syncCommand(idp: string | undefined): string {
-  return idp === undefined ? "cotal sync" : `cotal sync --idp ${shellWord(idp)}`;
+function syncCommand(idp: string | undefined, launcher = "cotal"): string {
+  return `${launcher} sync${idp === undefined ? "" : ` --idp ${shellWord(idp)}`}`;
 }
 
 function targetCatalogRefreshFailure(failures: readonly AuthSpaceCatalogResult[]): CatalogPreparationError {
@@ -563,11 +564,12 @@ export async function sync(args: ParsedArgs): Promise<void> {
   });
   const failed = accounts.filter((a) => a.error !== null);
   const failure = failed.map((a) => `space catalog for ${a.idp} failed: ${a.error}`).join("; ");
-  const retry = syncCommand(values.idp);
   const rejected = results.filter(r => r.state === "failed" && r.sessionRejected).length;
   const signIn = "sign in again to each account whose session was rejected" + (rejected < failed.length ? " and resolve the other catalog errors" : "");
   if (failed.length > 0 && failed.length === accounts.length) {
-    const action = rejected ? signIn : "check the IdP is reachable and you are signed in (`cotal whoami`)";
+    const launcher = displayCmd({ fromAnyFolder: true });
+    const retry = syncCommand(values.idp, launcher) + (presentation === "rich" ? "" : ` --${presentation}`);
+    const action = rejected ? signIn : `check the IdP is reachable and you are signed in (${codeSpan(`${launcher} whoami`)})`;
     throw new CommandFailure("refused", rejected === failed.length ? "AUTH_REQUIRED" : "DEPENDENCY_UNAVAILABLE", failure, { remedy: `${action}, then run ${codeSpan(retry)} again` });
   }
   const warnings: OutputWarning[] = failed.map((a) => ({ code: "CATALOG_UNAVAILABLE", target: { idp: a.idp }, message: `space catalog for ${a.idp} failed: ${a.error}; its last snapshot stays applied` }));

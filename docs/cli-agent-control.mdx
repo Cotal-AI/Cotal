@@ -36,6 +36,8 @@ cotal attach [<name>] [--on <instance>] [--no-reconnect] [--space <s>]
 | `--no-reconnect` (`attach`) | off | End the attach when its session ends, instead of re-establishing it. For scripts that want one run and one exit code |
 
 
+When only some managers answer `ps`, the report keeps the rows it received. Its command for reading one manager also works when `cotal` is not on PATH. Replace `<instance>` with the full ID of the manager you want to read.
+
 When a single manager returns an empty list, Next checks the local default harness before offering
 `cotal spawn`. If a required executable is missing, Next names it and links to its installation guide.
 
@@ -51,7 +53,7 @@ If `stop` or `attach` refuses multiple agent names, keep just one name in your o
 If `stop`, `attach`, `input` or named `status` refuses an empty pin or a roster principal ID, look up
 the manager in the space and on the broker you selected. The refusal identifies that roster.
 A suggested retry keeps the broker address but omits URL user information, query strings and fragments.
-When `stop` or `input` cannot find a named agent, its suggested roster command names the space it checked, even if you did not pass `--space`. You can run it from another project. It keeps your broker and output format. If the lookup checked all managers, the retry checks them all again; if you supplied a manager pin, it keeps that pin.
+When `stop` or `input` cannot find a named agent, its suggested roster command names the space it checked, even if you did not pass `--space`. You can run it from another project. It keeps your broker and output format. If the lookup checked all managers, the retry works without a global CLI and checks them all again; if you supplied a manager pin, it keeps that pin.
 
 Without an agent name or an interactive terminal, `attach` refuses and suggests a roster command
 and an attach command with a name. Both keep the explicit `--space` and `--server`, and the attach
@@ -84,11 +86,13 @@ On a static-auth space, `ps` prepares access before it asks the manager for seat
 passes its connection check but preparation timed out, `ps` exits 2 with `TARGET_UNAVAILABLE` and
 names the space. The manager did not receive the read. Check the broker connection and JetStream
 health before retrying. A timeout does not show whether a preparation write reached storage.
+If the connection used to prepare access closes before the broker greeting, the CLI also exits 2
+and names the space. A later successful connection check does not repeat preparation or send the request.
 
 On an open mesh, `ps` lists the registered managers and reads their seats on the same broker
 connection. On a static-auth mesh, the second connection uses a credential scoped to the registered
-managers. If a connection times out before opening, `ps` exits 2 with `TARGET_UNAVAILABLE` and
-names the selected space. No manager was asked. Check the broker connection before retrying.
+managers. If the broker connection times out or the socket closes before the NATS greeting,
+`ps` exits 2 with `TARGET_UNAVAILABLE` and names the selected space. No manager was asked. Check the broker connection before retrying.
 
 On any other static or open space, such as a legacy stack started with `--no-manager`, a manager
 registry that lists no live manager makes `ps` refuse `TARGET_UNAVAILABLE`, exit 2: no manager is
@@ -271,7 +275,8 @@ On a user-auth mesh `ps` also renders each managed agent's last credential-refre
   `ps` reports the registry error. If a broker registry request times out before sending the roster
   request, `ps` and `ps --slots` refuse with `TARGET_UNAVAILABLE` (exit 2) and keep
   `failed-precondition` as the cause. Retry the indicated roster read once the broker's registry
-  responds. The retry keeps the original view and target. Either registry read can also confirm there are no live
+  responds. The retry keeps the original view and target and works without a global `cotal` on PATH.
+  Either registry read can also confirm there are no live
   registrations and refuse with `TARGET_UNAVAILABLE`. No roster request is sent in that case.
   If the registry stream is missing, the read still refuses with `LIFECYCLE_BLOCKED` (exit 2).
   None of these cases returns a roster. When nothing answered and this root's stack manager process still runs, as a hung

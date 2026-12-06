@@ -12,9 +12,11 @@
  * emits it on a faster-than-interval poll this client never sends; the handling is code-reviewed.
  * Loopback HTTP only; broker-free. Run: pnpm smoke:auth-login
  */
-import { execFile } from "node:child_process";
+import { exec, execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { checkBusyCatalog } from "./_catalog-busy.js";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
@@ -484,12 +486,18 @@ console.log("C2) advertised space catalog cache");
   const priorHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = catalogDir;
   rejectSession = true;
-  const rejected = await syncMod.sync({ positionals: [], raw: [], values: { idp: catalogIdp, json: true } }).then(() => undefined, (e: unknown) => e);
-  check("sync classifies a real catalog 401 as a rejected sign-in, with a scoped retry",
-    (await import("@cotal-ai/workspace")).isCommandFailure(rejected) && rejected.code === "AUTH_REQUIRED" &&
-    rejected.remedy?.includes(`cotal sync --idp ${catalogIdp}`) === true && !rejected.remedy.includes("check the IdP is reachable"));
+  const cliEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_"))), HOME: catalogDir, USERPROFILE: catalogDir, XDG_CONFIG_HOME: join(catalogDir, "config"), COTAL_HOME: catalogDir, DO_NOT_TRACK: "1", COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1" };
+  const options = { cwd: catalogDir, env: cliEnv, timeout: 30_000 };
+  const entry = join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts");
+  const rejected = await promisify(execFile)(process.execPath, ["--import", import.meta.resolve("tsx"), entry, "sync", "--idp", catalogIdp, "--json"], options)
+    .then(() => undefined, (e: { code?: number; stdout?: string }) => e.code === 2 ? JSON.parse(e.stdout ?? "{}").error : undefined);
+  const retry = /then run `([^`]+)` again$/.exec(rejected?.remedy ?? "")?.[1];
+  check("sync classifies a real catalog 401 as a rejected sign-in, with a scoped retry", rejected?.code === "AUTH_REQUIRED" && retry?.endsWith(` sync --idp ${catalogIdp} --json`) === true);
   rejectSession = false;
-  await prepareCatalogTargets({ idpUrl: catalogIdp, force: true });
+  if (!retry) throw new Error("catalog refusal did not provide a retry");
+  const requestsBeforeRetry = catalogRequests;
+  const refreshed = JSON.parse((await promisify(exec)(retry, options)).stdout);
+  check("the complete printed retry refreshes the same account and returns JSON", catalogRequests === requestsBeforeRetry + 1 && refreshed.outcome === "ok" && refreshed.target?.idp === catalogIdp && refreshed.result?.accounts?.length === 1);
   const discoveredRequired = (await import("@cotal-ai/workspace")).findMesh("shared_project");
   check("catalog reconciliation preserves registration.policy.events required",
     discoveredRequired?.policy?.events === "required", discoveredRequired);
@@ -559,6 +567,8 @@ console.log("C2) advertised space catalog cache");
   check("two preparations wait without blocking the lock holder and make one catalog request",
     firstWaiting[0]?.state === "not-modified" && secondWaiting[0]?.state === "not-modified" && catalogRequests === beforeConcurrent + 1,
     catalogRequests);
+  await checkBusyCatalog(cacheFile, () => prepareIdpSpaceCatalogs({ dir: catalogDir, idpUrl: catalogIdp, force: true, validate, apply }), () => catalogRequests, () => applied.length);
+  check("a busy catalog save retries only the local file and preserves the application checkpoint", true);
   // An application that never finished. The provider commits a fetched candidate as `applied: false`
   // before the consumer's first registry write and marks it applied after the last, so a process
   // that dies or is paused mid-way leaves exactly this cache. The next preparation must apply that

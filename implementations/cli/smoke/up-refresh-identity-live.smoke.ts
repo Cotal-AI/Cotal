@@ -573,7 +573,7 @@ function checkStoppedOpenWatch(fixture: Awaited<ReturnType<typeof makeFixture>>,
     named.status === 2 && implicit.status === 2 && named.records.map((row) => row.type).join() === "error,end"
     && named.records.every((row) => row.target.requestedSpace === space && row.target.space === space)
     && error?.code === "TARGET_UNAVAILABLE" && error.message?.includes(fixture.server) === true
-    && /^start it again with `(?:pnpm )?cotal up` in /.test(error.remedy ?? "") && error.remedy?.endsWith(fixture.root) === true
+    && /^start it again with `[^`]+ up` in /.test(error.remedy ?? "") && error.remedy?.endsWith(fixture.root) === true
     && JSON.stringify(error) === JSON.stringify(implicit.records[0]?.data) && named.records[1]?.data.reason === "setup-failed", { named, implicit });
   check("watch does not use this project's stopped record for a different space name",
     other.status === 2 && other.records[0]?.data.code === "TARGET_NOT_FOUND" && other.records[0].target.space === undefined, other);
