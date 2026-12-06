@@ -3,7 +3,7 @@ import { isCasLoss, parseAgentUid } from "@cotal-ai/core";
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
   assertTagPlacement, bindTagStore, isTagSuccessor, readTagHead, readTagMessage,
-  tagAppendFits, tagAppendHeaders, tagEncoder, type BoundTagStore, type TagHeadMessage, type TagStorePin,
+  tagAppendFits, tagAppendHeaders, tagEncoder, isTagAttemptId, type BoundTagStore, type TagHeadMessage, type TagStorePin,
 } from "./tag-store-broker.js";
 import { MAX_TAGS_PER_OWNER, storedTerminal, type TagHead, type TagStored } from "./tag-store-head.js";
 import {
@@ -11,7 +11,7 @@ import {
   type TagAssignment, type TagAuditEntry, type VerifiedRetiredTagWriter, type VerifiedTagObject, type VerifiedTagOwner, type VerifiedTagWriter,
 } from "./tag-store-records.js";
 
-export { initializeTagStore, type TagStorePin } from "./tag-store-broker.js";
+export { initializeTagStore, type TagStorePin, type VerifiedFirstTagProvisioning } from "./tag-store-broker.js";
 
 declare const storeBrand: unique symbol;
 export type TagStore = { readonly [storeBrand]: true };
@@ -40,7 +40,9 @@ export type TagWriteResult =
   | { status: "cas-lost" }
   | { status: "unknown"; attempt: TagAttempt };
 
+declare const attemptBrand: unique symbol;
 export type TagAttempt = Readonly<{
+  readonly [attemptBrand]: true;
   pin: TagStorePin;
   operationRef: string;
   attemptId: string;
@@ -90,6 +92,7 @@ async function findTerminal(bound: BoundTagStore, current: TagHeadMessage, opera
 
 export async function readTagTerminal(store: TagStore, operationRef: string): Promise<TagStored | null> {
   const bound = requireBinding(store);
+  await assertTagPlacement(bound);
   const terminal = await findTerminal(bound, await readTagHead(bound), operationRef);
   await assertTagPlacement(bound);
   return terminal;
@@ -166,14 +169,24 @@ export async function writeTag(store: TagStore, request: TagWrite): Promise<TagW
     pin: Object.freeze({ ...bound.pin }), operationRef: input.operationRef, attemptId, intendedDigest: digest(body),
     previous: Object.freeze({ seq: message.seq, revision: head.revision, attemptId: previousId, digest: digest(message.data) }),
   };
+  let ack;
   try {
-    const ack = await bound.jsm.jetstream().publish(bound.subject, body, { headers: h, retries: 1 });
-    if (!ack.duplicate && ack.stream === bound.pin.stream && ack.seq === message.seq + 1)
-      return storedTerminal(next, next.change!);
+    ack = await bound.jsm.jetstream().publish(bound.subject, body, { headers: h, retries: 1 });
   } catch (error) {
-    if (isCasLoss(error)) return { status: "cas-lost" };
+    if (isCasLoss(error)) {
+      await assertTagPlacement(bound);
+      return { status: "cas-lost" };
+    }
+    // JetStream rejects these before it writes the record. Other errors may have lost the ack.
+    const code = (error as { code?: unknown })?.code;
+    if (code === 10002 || code === 10023 || code === 10054)
+      return { status: "refused", reason: "tag-store-capacity", revision: head.revision };
   }
-  return { status: "unknown", attempt: Object.freeze(attempt) };
+  if (ack && !ack.duplicate && ack.stream === bound.pin.stream && ack.seq === message.seq + 1) {
+    const samePlacement = await assertTagPlacement(bound).then(() => true, () => false);
+    if (samePlacement) return storedTerminal(next, next.change!);
+  }
+  return { status: "unknown", attempt: Object.freeze(attempt) as TagAttempt };
 }
 
 /** A verified different successor fences only this append. The original owner must revalidate before a new CAS. */
@@ -182,8 +195,10 @@ export async function resolveTagAttempt(store: TagStore, attempt: TagAttempt): P
 > {
   const bound = requireBinding(store), { pin } = bound;
   const unresolved = { status: "unresolved" } as const;
-  if (attempt.pin.account !== pin.account || attempt.pin.stream !== pin.stream || attempt.pin.created !== pin.created
-    || attempt.pin.incarnation !== pin.incarnation) return unresolved;
+  if (attempt?.pin?.account !== pin.account || attempt.pin.stream !== pin.stream || attempt.pin.created !== pin.created
+    || attempt.pin.incarnation !== pin.incarnation || !isTagAttemptId(attempt.attemptId) || !isTagAttemptId(attempt.previous?.attemptId)
+    || !positiveInteger(attempt.previous.seq) || !positiveInteger(attempt.previous.seq + 1)
+    || typeof attempt.operationRef !== "string" || !/^[0-9a-f]{64}$/.test(attempt.intendedDigest)) return unresolved;
   try {
     await assertTagPlacement(bound);
     const previous = await readTagMessage(bound, { seq: attempt.previous.seq });

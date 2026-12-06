@@ -25,6 +25,8 @@ export const tagEncoder = new TextEncoder();
 export const isTagAttemptId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
 
 type BrokerIdentity = { user: string; account: string };
+declare const firstProvisioning: unique symbol;
+export type VerifiedFirstTagProvisioning = BrokerIdentity & { readonly [firstProvisioning]: true };
 export type TagStorePin = Readonly<{ account: string; stream: string; created: string; incarnation: string }>;
 export type BoundTagStore = {
   nc: NatsConnection; jsm: JetStreamManager; pin: TagStorePin; subject: string;
@@ -119,7 +121,7 @@ export function tagAppendFits(bound: BoundTagStore, body: Uint8Array, h: ReturnT
 }
 
 /** The trusted provisioner calls this only for proved first use and retains the returned pin. */
-export async function initializeTagStore(nc: NatsConnection, space: string, maxMessageSize: number, identity: BrokerIdentity): Promise<TagStorePin> {
+export async function initializeTagStore(nc: NatsConnection, space: string, maxMessageSize: number, identity: VerifiedFirstTagProvisioning): Promise<TagStorePin> {
   if (!positiveInteger(maxMessageSize)) throw new Error("tag-store-config: expected a positive broker message size limit");
   const { stream, subject } = coordinates(space);
   const connection = await observeConnection(nc, identity);

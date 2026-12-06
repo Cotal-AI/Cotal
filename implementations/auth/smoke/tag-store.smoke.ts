@@ -9,7 +9,7 @@ import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { connect, headers, type NatsConnection } from "@nats-io/transport-node";
 import {
   initializeTagStore, openTagStore, readObjectTags, readTagTerminal, resolveTagAttempt, writeTag,
-  type TagAttempt, type TagStore, type TagStorePin, type TagWrite, type TagWriteResult,
+  type TagAttempt, type TagStore, type TagStorePin, type TagWrite, type TagWriteResult, type VerifiedFirstTagProvisioning,
 } from "../src/tag-store.js";
 import {
   parseTag, parseTagObjectKey, type TagAssignment, type TagAuditEntry, type TagObjectKey,
@@ -58,7 +58,8 @@ async function cell(observer: JetStreamManager, admin: Dialed, name: string, run
   const grants = ["$JS.API.INFO", `$JS.API.STREAM.INFO.${stream}`, `$JS.API.STREAM.MSG.GET.${stream}`, subject];
   let caller: Dialed | undefined, peer: Dialed | undefined;
   try {
-    const pin = await initializeTagStore(admin.nc, space, maxMessageSize, { user: admin.user, account: account.accountPublicKey });
+    const firstUse = { user: admin.user, account: account.accountPublicKey } as VerifiedFirstTagProvisioning;
+    const pin = await initializeTagStore(admin.nc, space, maxMessageSize, firstUse);
     caller = await dial(grants);
     peer = await dial(grants);
     const store = await openTagStore(caller.nc, space, pin, caller.user);
@@ -260,9 +261,12 @@ async function race(f: Scope, reversed: boolean) {
   const first = assignment(winner), second = assignment(loser);
   const lost = await duringPublish(f, loser, () => checkWrite(competitor, winner, result(1, first)));
   assert.deepEqual(lost, { status: "cas-lost" });
+  assert.deepEqual(await readTagTerminal(competitor, winner.operationRef), result(1, first));
+  assert.equal(await readTagTerminal(competitor, loser.operationRef), null);
   await checkState(f, [first], [change(winner, audit(winner, 1, null, first))]);
   await checkWrite(f.store, loser, { status: "refused", reason: "stale-revision", revision: 1 });
   await checkWrite(f.store, { ...loser, expectedRevision: 1 }, result(2, second));
+  assert.deepEqual(await readTagTerminal(competitor, loser.operationRef), result(2, second));
   await checkState(f, [first, second], [change(winner, audit(winner, 1, null, first)), change(loser, audit(loser, 2, null, second))]);
 }
 
@@ -410,10 +414,21 @@ async function replayTerminal(f: Scope) {
   await checkWrite(reopened, set, terminal);
   await checkWrite(reopened, { ...set, expectedRevision: 4 }, terminal);
   assert.deepEqual(await readTagTerminal(reopened, set.operationRef), terminal);
+  assert.deepEqual(await readTagTerminal(reopened, a.operationRef), result(2, second));
   assert.equal(await readTagTerminal(reopened, "absent"), null);
   await checkState(f, [], [change(z, audit(z, 1, null, first)), change(a, audit(a, 2, null, second)),
     change(set, audit(set, 3, first, null), audit(set, 4, second, null), audit(set, 5, null, desired)),
     change(remove, audit(remove, 6, desired, null))]);
+}
+
+async function sameReferenceRace(f: Scope) {
+  const peer = await openTagStore(f.peer.nc, f.space, f.pin, f.peer.user);
+  const add = request("shared", 0, "x"), a = assignment(add);
+  const first = result(1, a);
+  assert.deepEqual(await duringPublish(f, add, () => checkWrite(peer, add, first)), { status: "cas-lost" });
+  await checkWrite(f.store, { ...add, expectedRevision: 1 }, first);
+  assert.deepEqual(await readTagTerminal(f.store, add.operationRef), first);
+  await checkState(f, [a], [change(add, audit(add, 1, null, a))]);
 }
 
 async function freshReadDecisions(f: Scope) {
@@ -458,11 +473,13 @@ async function smallStreamCapacity(f: Scope) {
   assert.equal(old.config.max_msg_size, 1_000);
   const reopened = await openTagStore(f.peer.nc, f.space, f.pin, f.peer.user);
   const first = request("small", 0, "x"), a = assignment(first);
+  await assert.rejects(writeTag(f.store, first), /tag-store-config-changed/);
   await checkWrite(reopened, first, result(1, a));
   const tooBig = request("big", 1, "x", { object: channel("x".repeat(600)) });
   await checkWrite(reopened, tooBig, { status: "refused", reason: "tag-store-capacity", revision: 1 });
   assert.equal(await readTagTerminal(reopened, tooBig.operationRef), null);
   await checkState({ ...f, store: reopened }, [a], [change(first, audit(first, 1, null, a))]);
+  console.log(`  smaller stream: one assignment fits at ${(await stored(f)).data.byteLength} body bytes with max message ${old.config.max_msg_size}`);
 }
 
 async function heldAtBound(f: Scope) {
@@ -548,7 +565,8 @@ async function replacedStream(f: Scope) {
   assert.equal(await manager.streams.delete(f.stream), true);
   const replacement = await manager.streams.add(original.config);
   assert.notEqual(replacement.created, original.created);
-  await assert.rejects(initializeTagStore(f.admin.nc, f.space, maxMessageSize, { user: f.admin.user, account: account.accountPublicKey }), /tag-store-(already-provisioned|incarnation)/);
+  const falseFirstUse = { user: f.admin.user, account: account.accountPublicKey } as VerifiedFirstTagProvisioning;
+  await assert.rejects(initializeTagStore(f.admin.nc, f.space, maxMessageSize, falseFirstUse), /tag-store-already-provisioned/);
   assert.deepEqual(await resolveTagAttempt(f.store, reply.attempt), { status: "unresolved" });
   await assert.rejects(writeTag(f.store, add), /tag-store-incarnation/);
   await assert.rejects(openTagStore(f.peer.nc, f.space, f.pin, f.peer.user), /tag-store-incarnation/);
@@ -574,6 +592,7 @@ const cells: [string, (f: Scope) => Promise<void>][] = [
   ["An ownerless or corrupt head fails closed for reads and writes", malformed],
   ["Set assigns audit sequences in tag-byte order after reverse insertion", sortedSet],
   ["A stored terminal replays from a reopened store after later changes", replayTerminal],
+  ["Two attempts with one operation reference cannot store two decisions", sameReferenceRace],
   ["An unchanged or refused reference leaves no terminal and can be decided fresh", freshReadDecisions],
   ["Shrinking the projection can still refuse because the complete set audit does not fit", shrinkingSetCapacity],
   ["Reopening reads a smaller stream limit before attempting a write", smallStreamCapacity],
@@ -596,6 +615,6 @@ try {
   await observer?.nc.close();
   await fx.close();
   const count = suite.passed() + suite.failed();
-  if (count !== 27) suite.check(`cell count: ran ${count}, expected 27`, false);
+  if (count !== 28) suite.check(`cell count: ran ${count}, expected 28`, false);
   suite.finish();
 }
