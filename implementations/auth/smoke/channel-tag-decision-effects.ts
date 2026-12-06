@@ -3,7 +3,7 @@ import type { TagProfile } from "../src/channel-tag-profiles.js";
 import type { TagEffectDomain, TagFact } from "../src/channel-tag-effect-domain.js";
 import type { ChannelTagDecisionEvidence } from "../src/channel-tag-gates.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { agentLink, decide, fixture, person, pin, reply } from "./_channel-tag-decision-fixture.js";
+import { agentLink, decide, fixture, person, pin, reply, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
 
 export const alice = person;
 export const bob = { kind: "person", id: ["https://id.example", "bob"] } as const;
@@ -57,7 +57,12 @@ type Scenario = {
   previous?: ReturnType<typeof assignment>;
   nowBefore?: Fact[];
   nowAfter?: Fact[];
-  stop?: "K" | "B";
+  stop?: "K" | "B" | "Zs" | "Zt" | "W" | "S";
+  windowEnd?: number;
+  guarantee?: NonNullable<ChannelTagDecisionEvidence["tagGuarantee"]>;
+  assurance?: unknown;
+  beforeDecision?: (fixture: Fixture) => Promise<void>;
+  schedules?: string[];
   missingWorld?: "policy" | "paths" | "withdrawals" | "nativeScope";
 };
 
@@ -95,31 +100,34 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
       removals: scenario.removals ?? (scenario.removable === null ? null : (scenario.removable ?? []).map((source) => ({ source, member: bob.id }))),
       world };
   };
-  const evidence = { effectDomain, retirement: () => scenario.retirement ?? false, delegationFacts: (row: { id: string }) => {
+  const evidence = { effectDomain, tagGuarantee: scenario.guarantee, retirement: () => scenario.retirement ?? false, delegationFacts: (row: { id: string }) => {
     checked.push(row.id);
     return { recordedSideAuthority: row.id !== scenario.refuseRule, entireReachAuthority: true, eligibleFutureReachAuthority: true };
   } };
-  const f = await fixture(broker, account, { evidence, policy: { revision: "7", rules, directGrants: [...visibleGrants, ...grants], assignments },
+  const f = await fixture(broker, account, { evidence, policy: { revision: "7", rules, directGrants: [...visibleGrants, ...grants], assignments,
+    ...(scenario.schedules ? { schedules: scenario.schedules } : {}) },
     base: scenario.replacementOnly ? { prohibited: "replacement" } : {} });
   try {
     const seed = await f.read();
     const original = await f.register(person, "7", tag);
-    const before = await f.read();
     const basis = await pin(f);
-    assert.deepEqual(before.head.policy, seed.head.policy, "registration preserves policy");
+    assert.deepEqual((await f.read()).head.policy, seed.head.policy, "registration preserves policy");
+    await scenario.beforeDecision?.(f);
+    const before = await f.read();
     const seen = await decide(f, original, basis).catch((error: unknown) => error);
     if (scenario.stop) {
       const blocking = scenario.stop === "B" ? { id: scenario.refuseRule!, incarnation: `rule-${scenario.refuseRule}` } : undefined;
       const application = blocking ? { kind: "reply", reply: { v: 1, id: original.transportId, ok: false, error: {
         code: "permission-denied", message: `tag edit blocked by rule ${blocking.id}`, outcome: "not-executed",
         details: [{ kind: "ai.cotal.access.tag-edit-rule", ruleId: blocking.id }],
-      } } } : reply(original.transportId, "K");
-      const terminal = { kind: "stop", reason: scenario.stop, phase: "projected", revision: "7", ceiling: "cap-2",
-        at: before.head.now, predecessor: before.position, ...(blocking ? { blocker: blocking } : {}) };
+      } } } : reply(original.transportId, scenario.stop === "B" ? "K" : scenario.stop, scenario.windowEnd);
+      const terminal = { kind: "stop", reason: scenario.stop, phase: "projected", revision: (before.head.policy as {revision: string}).revision, ceiling: "cap-2",
+        at: before.head.now, predecessor: before.position, ...(blocking ? { blocker: blocking } : {}),
+        ...(scenario.windowEnd === undefined ? {} : { windowEnd: scenario.windowEnd }) };
       assert.deepEqual(seen, { kind: "stopped", reason: scenario.stop, terminal, application });
       assert.equal(f.releases(), 1);
       assert.equal(f.terminalSends(), 1);
-      assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, registrations: {
+      assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, lastTime: before.head.now, registrations: {
         [original.key]: { ...before.head.registrations[original.key], terminal },
       } } });
       if (blocking) {
@@ -127,15 +135,19 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
         assert.equal(domainReads, 0, "G2 runs without peer or effect evidence");
       }
     } else {
-      assert(seen instanceof Error && /ChannelTagGate4Unavailable/.test(seen.message),
-        `expected the named G4 boundary for ${tag}, received ${JSON.stringify(seen)}`);
-      assert.deepEqual(seen.cause, { overlay: { before: scenario.previous ?? null, after: { v: 1, object: build, tag,
+      const boundary = scenario.guarantee ? /ChannelTagGate6Unavailable/ : /ChannelTagGate4Unavailable/;
+      assert(seen instanceof Error && boundary.test(seen.message),
+        `expected ${boundary} for ${tag}, received ${seen instanceof Error ? seen.message : JSON.stringify(seen)}`);
+      const analysis = { overlay: { before: scenario.previous ?? null, after: { v: 1, object: build, tag,
         writerOwner: alice.id, addedBy: alice, addedAt: scenario.previous ? 850 : null } },
         profiles: scenario.profileEffects ?? [], before: withVisibility(scenario.nowBefore!), after: withVisibility(scenario.nowAfter!), classification: scenario.classification ?? {
           kind: scenario.nowAfter!.some((row) => !scenario.nowBefore!.some((before) => JSON.stringify(before) === JSON.stringify(row))) ? "gain" : "neutral",
           gains: withVisibility(scenario.nowAfter!).filter((row) => row.action === "read" && !withVisibility(scenario.nowBefore!).includes(row)),
           losses: [], addedSupport: [], lostSupport: [], mixedHold: false,
-        } }, "whole private fixed-point analysis, with no final ready");
+        } };
+      assert.deepEqual(seen.cause, scenario.guarantee ? { kind: "ready", key: original.key, attempt: original.attempt,
+        at: before.head.now, predecessor: before.position, revision: "7", ceiling: "cap-2", analysis,
+        assurance: scenario.assurance, application: silent } : analysis, "whole private preparation");
       assert.equal(f.releases(), 0, "the incomplete decision has no original application reply");
       assert.equal(f.terminalSends(), 0);
       assert.deepEqual(await f.read(), before);
@@ -144,9 +156,9 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
       assert.equal(domainReads, 1);
     }
     const after = await f.read();
-    assert.deepEqual(after.head.policy, seed.head.policy, "no assignment, rule, revision, grant, or effect edit");
+    assert.deepEqual(after.head.policy, before.head.policy, "no assignment, rule, revision, grant, or effect edit");
     assert.deepEqual(f.relinquished, []);
-    assert.equal(after.position - seed.position, scenario.stop ? 2 : 1, "Reg and optional Stop are the only broker appends");
+    assert.equal(after.position - before.position, scenario.stop ? 1 : 0, "only the optional Stop appends after preparation");
     assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.stream]);
   } finally { await f.close(); }
 }

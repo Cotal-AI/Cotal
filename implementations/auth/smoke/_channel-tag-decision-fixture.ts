@@ -40,9 +40,13 @@ const errors = {
   T: ["expired", "policy operation ID expired"],
   U: ["unavailable", "operation result not available"],
   V: ["unavailable", "policy operation service unavailable"],
+  Zs: ["failed-precondition", "signed credential does not fit; nothing stored"],
+  Zt: ["failed-precondition", "credential transport does not fit; nothing stored"],
 };
-export function reply(id: string, reason: keyof typeof errors) {
-  const [code, message] = errors[reason];
+export function reply(id: string, reason: keyof typeof errors | "W", windowEnd?: number) {
+  const [code, message] = reason === "W"
+    ? ["failed-precondition", `reissue budget, rate or share check failed; nothing stored; member write budget window ends at ${windowEnd}`]
+    : errors[reason];
   return { kind: "reply", reply: { v: 1, id, ok: false, error: { code, message, outcome: "not-executed" } } };
 }
 
@@ -91,7 +95,7 @@ export const [policyModule, decisionModule] = process.env.COTAL_TAG_G1_E1_BASELI
 type Visibility = ReturnType<EntryAuthority["project"]>;
 type Base = ReturnType<ChannelTagDecisionEvidence["baseSupport"]>;
 type PolicySeed = Partial<{ revision: string | null; assignments: unknown; rules: unknown; directGrants: string[];
-  liveChannel: "never-used" | "deleted" }>;
+  schedules: string[]; liveChannel: "never-used" | "deleted" }>;
 const defaultBase: Base = { userAuthenticated: true, hidingOff: true, ordinaryChannel: true, ownerKeys: true, ruleSemantics: true,
   atomicDecisionAudit: true, recovery: true, boundReply: true, prohibited: "none" };
 // STAND-IN: per-cut policy, historical identity, delegation and C10 authority facts.

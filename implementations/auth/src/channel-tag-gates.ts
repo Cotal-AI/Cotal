@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { TagEffectDomain } from "./channel-tag-effect-domain.js";
 import { analyzeChannelTagEffects } from "./channel-tag-effects.js";
+import { checkTagGuarantees, type TagGuaranteeProof } from "./channel-tag-guarantee.js";
 import { consultsChannelTag, readTagRule, type TagActor, type TagRule } from "./channel-tag-match.js";
 import { rowObject, type AssignmentRecord, type ChannelTagPolicy } from "./channel-tag-policy.js";
 import { type PersonId, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
@@ -32,6 +33,7 @@ export interface ChannelTagDecisionEvidence {
   reportScope(cut: DecisionCut, decisionCeiling: string): { registration: Fact; decision: Fact; current: Fact };
   firstFormGeneration(cut: DecisionCut, preliminaryPosition: number): string | null;
   effectDomain?(cut: DecisionCut): TagEffectDomain | null;
+  tagGuarantee?(cut: DecisionCut): TagGuaranteeProof | null;
 }
 
 type GateResult = ChannelTagTerminal | "unresolved";
@@ -142,7 +144,17 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
   if (!consultation.complete || !consultation.consultingRead || !supported(evidence.baseSupport(cut))) return stop("K");
   if (edit === "unchanged") return { ...projected, kind: "unchanged" };
   if (!evidence.effectDomain) throw new Error("ChannelTagGate4Unavailable: no whole-policy producer is configured");
-  const analysis = analyzeChannelTagEffects(policy, cut, evidence, evidence.effectDomain(cut), consultation.parsed, owner);
+  let ownerAfter: ReadonlySet<string> | undefined;
+  const analysis = analyzeChannelTagEffects(policy, cut, evidence, evidence.effectDomain(cut), consultation.parsed, owner,
+    (facts) => { ownerAfter = facts; });
   if (typeof analysis === "string") return stop("K");
-  throw new Error("ChannelTagGate4Unavailable: pass five guarantee and fit proof is required", { cause: analysis });
+  if (!evidence.tagGuarantee) throw new Error("ChannelTagGate4Unavailable: no guarantee producer is configured", { cause: analysis });
+  if (!ownerAfter) throw new Error("ChannelTagOwnerAttributionUnproved: successful analysis lacks owner evidence");
+  const assurance = checkTagGuarantees(analysis, policy.schedules, cut, evidence.tagGuarantee(cut), ownerAfter);
+  if (assurance.kind === "stop") {
+    return assurance.reason === "W" ? { ...projected, ...assurance } : { ...projected, kind: "stop", reason: assurance.reason };
+  }
+  const ready = { ...position, kind: "ready", key: cut.key, attempt: cut.attempt, ceiling: projection.ceiling,
+    analysis, assurance, application: { kind: "silent" } } as const;
+  throw new Error("ChannelTagGate6Unavailable: controlled closes and final revalidation are required", { cause: ready });
 }

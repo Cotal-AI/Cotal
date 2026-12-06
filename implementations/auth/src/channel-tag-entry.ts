@@ -45,6 +45,8 @@ const errors = {
   K: ["failed-precondition", "write class unsupported for this caller; nothing stored"],
   S: ["conflict", "policy write precondition changed; nothing stored"],
   Q: ["resource-exhausted", "channel tag assignment limit reached; nothing stored"],
+  Zs: ["failed-precondition", "signed credential does not fit; nothing stored"],
+  Zt: ["failed-precondition", "credential transport does not fit; nothing stored"],
 } as const;
 type Refusal = keyof typeof errors;
 const silent = { kind: "silent" } as const;
@@ -164,6 +166,9 @@ function reportTerminal(authority: EntryAuthority, snapshot: RegistrationSnapsho
       ? { enforcement: "not-required", replacement: "not-required" } : {}) };
     return { kind: "reply", reply: { v: 1, id: request.transportId, ok: true, data } };
   }
+  if (terminal.reason === "W") return { kind: "reply", reply: { v: 1, id: request.transportId, ok: false,
+    error: { code: "failed-precondition", message: `reissue budget, rate or share check failed; nothing stored; member write budget window ends at ${terminal.windowEnd}`,
+      outcome: "not-executed" } } };
   if (terminal.reason !== "B") return terminal.reason;
   const { blocker } = terminal;
   if (!isFrozenRulePresent(readChannelTagPolicy(snapshot.head), blocker)

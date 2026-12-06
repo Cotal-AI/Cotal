@@ -13,7 +13,7 @@ type Overlay = {
   before: AssignmentRecord | null;
   after: { v: 1; object: { kind: "channel"; id: string }; tag: string; writerOwner: PersonId; addedBy: TagActor; addedAt: number | null };
 };
-type TagEffectAnalysis = { overlay: Overlay; before: TagFact[]; after: TagFact[]; classification: TagClassification; profiles: NonNullable<ReturnType<typeof closeTagProfiles>> };
+export type TagEffectAnalysis = { overlay: Overlay; before: TagFact[]; after: TagFact[]; classification: TagClassification; profiles: NonNullable<ReturnType<typeof closeTagProfiles>> };
 type Rejection = "domain-unproved" | "rules-unproved" | "assignments-unproved" | "sources-unproved" | "non-read-effect"
   | "profiles-unproved" | "non-read-support-unproved" | "non-read-support-changed";
 
@@ -80,6 +80,7 @@ function readEffectGrants(policy: ChannelTagPolicy, domain: ProvedTagDomain): Ef
 
 export function analyzeChannelTagEffects(policy: ChannelTagPolicy, cut: DecisionCut, evidence: ChannelTagDecisionEvidence,
   domainInput: TagEffectDomain | null, rules: readonly TagRule[], owner: PersonId,
+  captureOutside?: (ownerFacts: ReadonlySet<string>) => void,
 ): Rejection | TagEffectAnalysis {
   const domain = domainInput && readTagDomain(domainInput, cut);
   if (!domain) return "domain-unproved";
@@ -115,6 +116,7 @@ export function analyzeChannelTagEffects(policy: ChannelTagPolicy, cut: Decision
   const ownerAfter = tagFixedPoint(domain, parsed, ownerGrants, prospective, new Set(), owner);
   const profiles = closeTagProfiles(domain, domainInput!.profiles, classification, left, right, ownerBefore, ownerAfter);
   if (!profiles || !provedTagWorld(domainInput!, classification, profiles, domain.facts)) return "profiles-unproved";
+  captureOutside?.(ownerAfter);
   return { classification, profiles, overlay, before: domain.facts.filter((fact) => left.has(tagFactKey(fact))),
     after: domain.facts.filter((fact) => right.has(tagFactKey(fact))) };
 }

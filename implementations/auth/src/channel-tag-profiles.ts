@@ -62,3 +62,5 @@ export function closeTagProfiles(domain: ProvedTagDomain, input: readonly TagPro
   }
   return output;
 }
+
+export type ClosedTagProfile = NonNullable<ReturnType<typeof closeTagProfiles>>[number];
