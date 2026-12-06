@@ -3348,6 +3348,28 @@ export const scenarios = [
     await page.evaluate(() => window.__releaseCheck());
     await page.waitForFunction(() => !document.querySelector("#settings-update-summary").hasAttribute("data-action-progress"));
   } },
+  ...["signout", "disconnect"].map(action => ({
+    name: `${action}-line-visible-in-the-first-frame`,
+    state: { installed: true, signedIn: true, connected: true, multiple: true, accountAction: `${action}-busy` },
+    act: async page => {
+      await page.click("#view-settings");
+      await page.click(`#settings-${action}`);
+      await page.locator("#account-confirmation:not([hidden])").waitFor();
+      await page.evaluate(() => {
+        document.querySelector("#account-confirm").click();
+        window.__firstFrame = new Promise(resolve => requestAnimationFrame(() => {
+          const line = [...document.querySelectorAll("#settings-panel [data-action-progress]")].find(element => element.textContent.trim());
+          resolve(line ? { text: line.textContent.trim(), visible: line.checkVisibility({ checkVisibilityCSS: true }) } : null);
+        }));
+      });
+    },
+    expect: async page => {
+      const frame = await page.evaluate(() => window.__firstFrame);
+      assert.ok(frame, "a progress line is in the Settings pane in the first frame");
+      assert.equal(frame.visible, true, `the line ${JSON.stringify(frame.text)} is visible, not only present`);
+      assert.match(frame.text, action === "signout" ? /^Signing out/ : /^Disconnecting/);
+    },
+  })),
   { name: "tab-then-repair-in-one-task", state: { installed: true, signedIn: true, connected: true, holdRepairPlan: true }, act: async page => {
     await page.evaluate(() => { document.querySelector("#view-settings").click(); document.querySelector("#settings-repair").click(); });
   }, expect: async page => {
