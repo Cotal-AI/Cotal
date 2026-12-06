@@ -22,9 +22,10 @@ import { managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } fr
 import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@cotal-ai/auth";
 import { canFinishSpaceWithdrawal } from "./account-state.js";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
-import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeSourceEdit, startInstalled } from "./install.js";
+import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, planInterruptedRemoval, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeInterruptedServiceChange, resumeSourceEdit, startInstalled } from "./install.js";
 import { repairLinuxLifetime } from "./install-linux-repair.js";
 import { pendingServiceSourceEdit } from "./install-source-edit.js";
+import { pendingNativeInstall } from "./install-native-intent.js";
 import { InvalidServiceReceipt, unitReceiptFile } from "./install-receipt.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
@@ -118,6 +119,8 @@ export interface RepairProbe {
     | { readonly kind: "socket-in-use"; readonly foreignOwner?: true }
     | { readonly kind: "record"; readonly digest: string }
     | { readonly kind: "source-edit"; readonly digest: string }
+    | { readonly kind: "service-removal"; readonly digest: string }
+    | { readonly kind: "service-install"; readonly digest: string }
     /** `temporary`: the other copy is under App Translocation or on a read-only volume (`temporaryCopy`). */
     | { readonly kind: "other"; readonly installed: string; readonly entry: string; readonly version?: string; readonly missing?: boolean; readonly temporary?: boolean }
     /** The service record could not be verified, so nothing about it can be changed safely. */
@@ -172,6 +175,10 @@ async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
   if (socketUse) return { status, statusUnknown: unknown, service: { kind: "socket-in-use", ...(socketUse === "foreign-owner" ? { foreignOwner: true } : {}) } };
   const edit = pendingServiceSourceEdit(opts.paths);
   if (edit) return { status, statusUnknown: unknown, service: { kind: "source-edit", digest: edit }, ...here };
+  const removal = planInterruptedRemoval(opts.paths, opts.daemonHome);
+  if (removal && !status && !unknown) return { status, statusUnknown: false, service: { kind: "service-removal", digest: removal.digest }, ...here };
+  const install = pendingNativeInstall(opts.paths);
+  if (install && !unknown) return { status, statusUnknown: false, service: { kind: "service-install", digest: install.key }, ...here };
   try {
     if (!preflightInstalledDaemon(opts.paths, opts.daemonHome)) return { status, statusUnknown: unknown, service: { kind: "none" }, ...here };
   } catch (error) {
@@ -233,6 +240,8 @@ function ownerStep(probe: RepairProbe, version: string): RepairStep {
   if (service.kind === "lifetime") return { step: "service-owner", outcome: "fix", found: "The running background service lost its local record.", change: "Restore the record without stopping the background service or its agents." };
   if (service.kind === "socket-in-use") return { step: "service-owner", outcome: "cannot", found: service.foreignOwner ? "Another user account owns the background service's place on this computer. Repair leaves it in place." : "A program answers where the background service should run, but Repair cannot verify it. Repair leaves it running." };
   if (service.kind === "source-edit") return { step: "service-owner", outcome: "fix", found: "A change to the background service did not finish.", change: "Finish the change without stopping the background service." };
+  if (service.kind === "service-removal") return probe.thisTemporary ? temporaryHere : { step: "service-owner", outcome: "fix", found: "Removal of the background service did not finish.", change: "Finish removing it and set up the background service again." };
+  if (service.kind === "service-install") return probe.thisTemporary ? temporaryHere : { step: "service-owner", outcome: "fix", found: "Setup of the background service did not finish.", change: "Finish setting up the background service." };
   if (service.kind === "record") return { step: "service-owner", outcome: "fix", found: "Cotal couldn't read its background service record.", change: "Restore the record without stopping the background service." };
   if (service.kind === "unverified") return { step: "service-owner", outcome: "cannot", action: "reinstall", found: "Cotal can't confirm the background service on this computer is the one it set up, so Repair won't change it. Download Cotal and install it again to replace the service." };
   if (service.kind === "none") {
@@ -411,7 +420,7 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
 export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistrations = false): RepairPlan {
   const { status } = probe;
   const owner = ownerStep(probe, version);
-  if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
+  if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime" || probe.service.kind === "service-removal" || probe.service.kind === "service-install") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
   if (probe.service.kind === "socket-in-use") return { digest: digestOf([owner]), steps: [owner] };
   const reconnect = (status?.reconnectNotSaved ?? []).map((space): RepairStep => ({
     step: "space-reconnect", outcome: "fix", space,
@@ -577,6 +586,19 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
   if (step.step === "service-owner" && service.kind === "source-edit") {
     await resumeSourceEdit(opts.paths, opts.daemonHome, service.digest);
     return "The background service record was checked after the interrupted change.";
+  }
+  if (step.step === "service-owner" && service.kind === "service-removal") {
+    await resumeInterruptedServiceChange(opts.paths, opts.daemonHome, service.digest);
+    await applyInstall(opts.paths, opts.daemonHome);
+    if ((await readStatus(opts)).status === undefined) await startInstalled(opts.paths, opts.daemonHome, opts.version);
+    await answeringAt(opts.paths, opts.version, 60_000);
+    return "The background service was set up again.";
+  }
+  if (step.step === "service-owner" && service.kind === "service-install") {
+    await resumeInterruptedServiceChange(opts.paths, opts.daemonHome, undefined, service.digest);
+    if (!preflightInstalledDaemon(opts.paths, opts.daemonHome)) await applyInstall(opts.paths, opts.daemonHome);
+    await answeringAt(opts.paths, opts.version, 60_000);
+    return "The background service was set up.";
   }
   if (step.step === "service-owner" && service.kind === "record") {
     const application = process.platform === "linux" ? await discoverDesktopApplicationPath() : undefined;

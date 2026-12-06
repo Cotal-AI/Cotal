@@ -5,29 +5,10 @@
  * (`install-win32.ts`). Each runs the daemon as the user who installed it, which is the desktop
  * profile. A system-scoped headless profile (a system unit, a LaunchDaemon or a Windows service under
  * a service account) is not offered here, and nothing here runs as root or LocalSystem.
- *
  * Every mechanism keeps the same ownership rule. `install` publishes its source at an absent name
  * and records its exact digest in a receipt before any registration, and `uninstall` acts only on
  * the receipt's unchanged source and the job registered from it. A name alone is never a claim.
- *
- * On Linux it starts at login, restarts on its own when it dies, and keeps running after the
- * operator logs out, which on a headless box is what linger provides. The unit is written to the
- * user manager's own configuration directory and registered through the same bounded
- * `systemctl --user` steps the rest of this CLI uses for its owned units; nothing here is a second
- * supervision mechanism.
- *
- * Why not `cotal service install`. That route supervises a saved service *definition* in one
- * *space*, through an instance record, a revision-pinned supervisor receipt and a per-instance
- * private extension store. The machine daemon is none of those: it is one per-user singleton that
- * runs before any space is chosen, and its sign-in and registration are its own state, not a
- * space's. So this reuses that route's unit rendering, publication and registration primitives and
- * leaves its definition/instance apparatus alone.
- *
- * Linger is required, not worked around. Without it the user manager stops at logout and takes the
- * daemon with it, which is the opposite of a persistent service, so `install` enables it and
- * reports it as a change. A refusal to enable it fails the install; there is no degraded install
- * that quietly dies at logout. `uninstall` does not disable it again, because other user services
- * may rely on it.
+ * On Linux, require linger so the service survives logout and leave it enabled at removal.
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -48,7 +29,7 @@ import { ClosedPeerRefusal, isDaemonConnectBusy, isStoppingLifetime, openVerifie
 import { excludeLifetime, processBirth, readLifetimeRecord, type DaemonPeerLifetime } from "./lifetime.js";
 import { darwinLaunchdJob, lockExclusiveNb, windowsUserSid } from "@cotal-ai/seat";
 import { encode, type DaemonResponse } from "./protocol.js";
-import { launchAgentService, missingLaunchAgentProgram, publishLaunchAgentPath, renderLaunchAgent, xmlText } from "./install-darwin.js";
+import { launchAgentService, missingLaunchAgentProgram, renderLaunchAgent, xmlText } from "./install-darwin.js";
 import { refuseTemporaryEntry } from "./temporary-copy.js";
 import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRepairUnit, reconcileInstalledSystemdOomPolicy as reconcileSystemdOomPolicy, reloadRecoveredSystemdSource, restoreLinuxLifetime, unitValue } from "./install-linux-repair.js";
 import { scheduledTaskName, scheduledTaskService } from "./install-win32.js";
@@ -63,6 +44,8 @@ import { removeAllServiceRecords } from "./service-records.js";
 import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
 import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { finishSourceEdit, publishSourceEdit, readSourceEdit, resumeSourceEditLocked } from "./install-source-edit.js";
+import { finishServiceRemoval, planInterruptedRemoval as planRemoval, recordServiceRemoval, resumeInterruptedRemoval } from "./install-removal.js";
+import { finishNativeInstall, installNativeSource, pendingNativeInstall, resumeNativeInstall } from "./install-native-intent.js";
 
 /** The native supervisor that runs the daemon: one per desktop OS. */
 export type ServiceMechanism = "systemd-user" | "launchd-agent" | "scheduled-task";
@@ -205,7 +188,8 @@ export interface NativeService {
   readonly mechanism: Exclude<ServiceMechanism, "systemd-user">;
   plan(paths: DaemonPaths, daemonHome: string | undefined, argv: readonly string[], searchPath: () => string): NativePlan;
   publish(plan: NativePlan): void;
-  register(plan: NativePlan): void;
+  register(plan: Pick<NativePlan, "unit" | "unitPath">): void;
+  finishInstall(receipt: UnitReceipt): void;
   check(receipt: UnitReceipt): void;
   stopped(receipt: UnitReceipt): boolean;
   isEnabled?(receipt: UnitReceipt): boolean;
@@ -398,6 +382,7 @@ interface InstallResult extends InstallPlan {
  */
 export async function applyInstall(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[]): Promise<InstallResult> {
   refuseTemporaryEntry();
+  if (process.platform === "linux") await resumeInterruptedServiceChange(paths, daemonHome);
   // Before the service first starts: it never sees this process's DO_NOT_TRACK or COTAL_TELEMETRY.
   recordEnvironmentOptOut(process.env);
   if (process.platform !== "darwin" && process.platform !== "linux" && process.platform !== "win32") return applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries);
@@ -413,11 +398,16 @@ async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | und
   const omitted = omittedRelativePathEntries?.length ? { omittedRelativePathEntries } : {};
   const service = nativeService();
   if (service) {
+    if (pendingNativeInstall(paths)) {
+      const recovered = resumeNativeInstallUnderLock(paths, daemonHome, service);
+      if (recovered) {
+        const { receipt: { unit, unitPath, unitSha256: sha256 }, user, restart, wantedBy } = recovered;
+        return { mechanism: service.mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted, state: "installed" };
+      }
+    }
     const plan = nativeInstallPlan(service, paths, daemonHome);
     mkSecretDir(paths.state);
-    service.publish(plan);
-    writeReceipt(paths, { v: 1, mechanism: plan.mechanism, unit: plan.unit, unitPath: plan.unitPath, unitSha256: plan.sha256, installedAt: new Date().toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted });
-    service.register(plan);
+    installNativeSource(paths, service, plan, { v: 1, mechanism: plan.mechanism, unit: plan.unit, unitPath: plan.unitPath, unitSha256: plan.sha256, installedAt: new Date().toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted });
     clearPersonStop(paths);
     const { mechanism, unit, unitPath, sha256, user, restart, wantedBy } = plan;
     return { mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted, state: "installed" };
@@ -457,6 +447,26 @@ async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | und
   submitSystemdUnitControl("start", rendered.unit);
   clearPersonStop(paths);
   return { ...plan, lingerEnabled: true, ...omitted, state: "installed" };
+}
+
+/** Plan from verified removal evidence without making a native change. */
+export function planInterruptedRemoval(paths: DaemonPaths, home?: string) {
+  return planRemoval(paths, home, daemonUnitName(home));
+}
+
+export async function resumeInterruptedServiceChange(paths: DaemonPaths, home?: string, expectedRemoval?: string, expectedInstall?: string): Promise<void> {
+  await resumeSourceEdit(paths, home);
+  await resumeInterruptedRemoval(paths, home, daemonUnitName(home), () => recordedUnit(paths, home, nativeRun, false, true).receipt, () => clearPersonStop(paths), expectedRemoval);
+  await resumeNativeInstall(paths, () => resumeNativeInstallUnderLock(paths, home, nativeService()!, expectedInstall), expectedInstall);
+}
+
+function resumeNativeInstallUnderLock(paths: DaemonPaths, home: string | undefined, service: NativeService, expectedInstall?: string) {
+  return finishNativeInstall(paths, home, service, receipt => {
+    if (service.mechanism === "scheduled-task") checkWindowsRecordedUnit(paths, receipt, service);
+    else service.check(receipt);
+    if (!recordedSourceIdentity(receipt, service.mechanism, () => daemonServeArgv(home)).same)
+      throw new CommandFailure("refused", "CONFLICT", "The unfinished background service setup belongs to another installation. Nothing was changed.");
+  }, expectedInstall);
 }
 
 export interface UninstallPlan {
@@ -607,8 +617,7 @@ export function planInstalledPathRefresh(paths: DaemonPaths, daemonHome?: string
     assertOwner?.();
     const current = recordedUnit(paths, daemonHome).receipt;
     if (current.unitSha256 !== receipt.unitSha256) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon service changed during setup; run setup again");
-    if (plan.mechanism === "systemd-user") publishSourceEdit(paths, receipt, source, next);
-    else publishLaunchAgentPath(paths, receipt, source, next);
+    publishSourceEdit(paths, receipt, source, next);
     } finally { lock?.release(); }
   };
 }
@@ -735,7 +744,10 @@ function reconcileShellRuntime(paths: Pick<DaemonPaths, "state">, root: string):
 }
 
 function resumeSourceEditUnderLock(paths: Pick<DaemonPaths, "state">, home: string | undefined, expected?: string): void {
-  finishSourceEdit(paths, home, expected, receipt => assertLinuxRecordedUnit(paths, home, receipt), reloadRecoveredSystemdSource);
+  const service = process.platform === "darwin" ? launchAgentService(nativeRun) : undefined;
+  finishSourceEdit(paths, home, expected, receipt => service ? service.check(receipt) : assertLinuxRecordedUnit(paths, home, receipt), receipt => {
+    if (!service) reloadRecoveredSystemdSource(receipt);
+  });
 }
 
 export function resumeSourceEdit(paths: Pick<DaemonPaths, "state">, home: string | undefined, expected?: string): Promise<void> {
@@ -776,8 +788,8 @@ export function linuxMissingProgram(paths: Pick<DaemonPaths, "state">): boolean 
 export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHome?: string, report?: (line: string) => void): Promise<boolean> {
   const linux = process.platform === "linux";
   if (!linux && process.platform !== "darwin") return false;
+  await resumeInterruptedServiceChange(paths, daemonHome);
   if (linux) {
-    await resumeSourceEdit(paths, daemonHome);
     await finishRecordedOomPolicyIntent(paths, daemonHome, daemonUnitName(daemonHome), report);
   }
   const remedy = `inspect the recorded service. To replace a verified installation, run ${codeSpan(daemonCommandCopy("uninstall", daemonHome, ["--yes"]) + " && " + daemonCommandCopy("install", daemonHome))}`;
@@ -1273,13 +1285,14 @@ function uninstallUnconfirmedRemedy(daemonHome: string | undefined): string {
 }
 
 async function applyUninstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined): Promise<UninstallResult> {
-  return stopAndDeregister(paths, daemonHome, true, "uninstall", (plan, service) => {
+  return stopAndDeregister(paths, daemonHome, true, "uninstall", (plan, service, receipt) => {
     let removedServiceRecords: string[];
     try { removedServiceRecords = removeAllServiceRecords(daemonHome ?? dirname(paths.state)); }
     catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "removing local service credentials and identity records failed; some records may remain. Repair their permissions and retry uninstall; the remote records may remain until you remove the computer in the dashboard; the daemon source and receipt were retained", { remedy: uninstallUnconfirmedRemedy(daemonHome) }); }
+    if (!service) recordServiceRemoval(paths, receipt);
     rmSync(plan.unitPath, { force: true });
-    if (!service) submitSystemdUnitRegistration("reload", plan.unit);
-    rmSync(unitReceiptFile(paths), { force: true });
+    if (!service) finishServiceRemoval(paths, receipt, () => submitSystemdUnitRegistration("reload", plan.unit));
+    else rmSync(unitReceiptFile(paths), { force: true });
     clearPersonStop(paths);
     // Leave published Node copies: a detached updater may still re-exec one after unregistering.
     return { ...plan, state: "removed" as const, removedServiceRecords };
@@ -1476,8 +1489,7 @@ async function restoreMovedUnit(paths: DaemonPaths, daemonHome: string | undefin
     writeSecretFileAtomic(unitReceiptFile(paths), previous.receipt);
   } finally { exclusion.release(); }
   if (previous.service) {
-    const { mechanism, unit, unitPath } = previous.plan;
-    previous.service.register({ mechanism: mechanism as NativePlan["mechanism"], unit, unitPath, bytes: previous.source, sha256: previous.parsed.unitSha256, user: "", restart: "", wantedBy: "" });
+    previous.service.register(previous.plan);
   } else {
     submitSystemdUnitRegistration("reload", previous.plan.unit);
     submitSystemdUnitRegistration("enable", previous.plan.unit);
