@@ -3879,7 +3879,12 @@ process.stdin.once('data', () => {
               if (process.argv.includes("--manager-identity-remove")) {
                 const removal = await bridge({ op: "service-disconnect", space: ON });
                 assert.equal(removal.state, "unavailable");
-                assert.equal((await observed()).account.spaces.find((row: any) => row.space === ON).desired, true);
+                const row = (await observed()).account.spaces.find((row: any) => row.space === ON);
+                assert.equal(row.desired, true);
+                assert.equal(row.observed, "removed on this computer");
+                const binding = JSON.parse(readFileSync(join(home, "daemon", "account-spaces.json"), "utf8")).spaces[ON];
+                assert.ok(Number.isSafeInteger(binding.removedAt) && binding.removedAt === binding.revision);
+                assert.equal(JSON.parse(readFileSync(cleanupPath, "utf8")).instanceId, old);
               }
               const plan = await bridge({ op: "repair-plan", space: ON });
               assert.equal(plan.steps.length, 1);

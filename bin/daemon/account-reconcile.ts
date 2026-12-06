@@ -15,6 +15,7 @@ import { clearCompletedLocalWithdrawal, managerLogin, readManagerWithdrawal } fr
 import { loadIdpSession } from "@cotal-ai/auth";
 import { readManagerCleanup, readStaleManagerCleanup, STALE_MANAGER_CLEANUP, StaleManagerAuthorityRefusal } from "./manager-cleanup.js";
 import type { StaleCleanup, StaleCleanupOutcome } from "./manager-stale-cleanup.js";
+import { canFinishSpaceWithdrawal, WITHDRAWAL_NEEDED } from "./account-state.js";
 
 interface RemovalAttempt { recorded: string; current: string; failure?: string }
 interface ManagedSpace { owner: string; id: string; revision: number; removedAt?: number; removalAttempt?: RemovalAttempt }
@@ -371,8 +372,11 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   });
   const repairRemoval = (space: string, withdrawnOnly: boolean) => serial(async () => {
     const state = saved.spaces[space];
-    const withdrawn = (!wanted(space) || state?.removedAt !== undefined) && managers.status(space).hostingIntent === false;
-    if (withdrawnOnly && !withdrawn) throw new Error("This computer is set to host the space again.");
+    const hosting = managers.status(space).hostingIntent === true;
+    const desired = wanted(space);
+    const withdrawn = canFinishSpaceWithdrawal(hosting, desired, !hosting && desired && locallyRemovedSpace(home, space, state));
+    if (withdrawnOnly && !withdrawn) throw new Error(hosting ? "This computer is set to host the space again."
+      : WITHDRAWAL_NEEDED);
     if (state?.removalAttempt && withdrawn && finishableRemoval(home, space, state.removalAttempt)) {
       await disconnect(space);
       finishRemoval(space, state);

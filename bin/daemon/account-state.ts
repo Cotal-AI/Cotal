@@ -20,6 +20,13 @@ export interface AccountComputerStatus {
   spaces: { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" } | { state: "failed"; reason: string }; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }[];
 }
 
+/** Disconnected cleanup can only finish a withdrawal. The account may still list a space removed locally. */
+export function canFinishSpaceWithdrawal(hostingIntent: boolean, desired: boolean, locallyRemoved: boolean): boolean {
+  return !hostingIntent && (!desired || locallyRemoved);
+}
+
+export const WITHDRAWAL_NEEDED = "An old registration of this computer is still in this space. Remove the space from this computer to clear it.";
+
 export function validAccountComputerStatus(raw: unknown): raw is AccountComputerStatus {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
   const r = raw as Record<string, unknown>;

@@ -20,6 +20,7 @@ import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@cotal-ai/auth";
+import { canFinishSpaceWithdrawal } from "./account-state.js";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
 import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, lifetimeRepairReceipt, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeSourceEdit, startInstalled } from "./install.js";
 import { repairLinuxLifetime } from "./install-linux-repair.js";
@@ -329,18 +330,23 @@ const staleCleanup = (manager: HostedManager): boolean => manager.startupFailure
 
 /** One step per space with an old registration of this computer's agent host left in it. */
 function staleCleanupSteps(status: DaemonStatus | undefined, onlyHosted: boolean): RepairStep[] {
-  const pendingRemovals = new Set((status?.account?.spaces ?? [])
+  const accountSpaces = status?.account?.spaces ?? [];
+  const pendingRemovals = new Set(accountSpaces
     .filter(row => row.observed === "removed on this computer" || (row.desired === false && row.lastRefusal === "disconnect refused; inspect daemon status before retrying"))
     .map(row => row.space));
-  const automatic = new Map((status?.account?.spaces ?? []).filter(row => !row.desired).map(row => [row.space, row.removal?.state]));
+  const accountRows = new Map(accountSpaces.map(row => [row.space, row]));
+  const automatic = new Map(accountSpaces.filter(row => !row.desired).map(row => [row.space, row.removal?.state]));
   const eligible = (manager: HostedManager) => {
     const removal = automatic.get(manager.space);
-    if (removal === "running") return false;
+    const row = accountRows.get(manager.space);
+    const hosting = manager.hostingIntent === true;
+    if (removal === "running" || (!hosting && !canFinishSpaceWithdrawal(hosting, row?.desired === true, row?.observed === "removed on this computer"))) return false;
     if (manager.registrationCleanup === "pending" && !manager.hostingIntent && pendingRemovals.has(manager.space)) return true;
     return staleCleanup(manager) && (!onlyHosted || manager.hostingIntent === true || pendingRemovals.has(manager.space));
   };
   const candidates = new Map<string, HostedManager | undefined>((status?.managers ?? []).filter(eligible).map(manager => [manager.space, manager]));
-  for (const [space, removal] of automatic) if (removal === "failed" && !candidates.has(space)) candidates.set(space, undefined);
+  for (const [space, removal] of automatic) if (removal === "failed" && !candidates.has(space)
+    && canFinishSpaceWithdrawal(status?.managers?.find(manager => manager.space === space)?.hostingIntent === true, false, false)) candidates.set(space, undefined);
   return [...candidates].map(([space, manager]) => ({
     step: "stale-registration", outcome: "fix", consent: "remove-old-registration", space,
     found: manager?.registrationCleanup === "pending" ? `Removing ${space} from this computer didn't finish.` : `An old copy of this computer's agent host is still registered in ${space}.`,
