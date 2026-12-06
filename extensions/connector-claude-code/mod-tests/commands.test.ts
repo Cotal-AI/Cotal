@@ -36,6 +36,7 @@ interface Options {
   abort?: (turnId: string) => Stub
   messages?: SessionMessage[] | (() => SessionMessage[])
   stop?: (taskId: string) => Stub
+  node?: string
   nativeBinding?: string
   readerFails?: boolean
   drop?: string
@@ -50,7 +51,9 @@ function seat(on: On, options: Options = {}) {
   const answers = new Map<string, (frame: Frame) => void>()
   let wake = () => {}
   mock.env(on, options.env ?? { COTAL_NAME: 'seat-a' })
-  on('fs.read', () => options.nativeBinding ? { value: JSON.stringify({ argv: ['node'] }) } : { deny: 'this test has no CLI record' })
+  on('fs.read', (_, e) => e.path.endsWith('/.mcp.json')
+    ? { value: JSON.stringify({ mcpServers: { cotal: { command: options.node ?? 'node' } } }) }
+    : options.nativeBinding ? { value: JSON.stringify({ argv: [options.node ?? 'node'] }) } : { deny: 'this test has no CLI record' })
   on('session.id', () => ({ value: 'sdk-session' }))
   on('ui.log', () => ({ value: undefined }))
   on('session.start', () => ({ cwd: '/work' }))
@@ -587,16 +590,25 @@ describe('reader and helper', () => {
     expect(record.reader).toHaveLength(0)
   })
   for (const bound of [true, false]) {
-    test(`a noninteractive native conversation ${bound ? 'serves its own prompt once' : 'refuses a foreign binding'}`, async ($, on) => {
+    test(`a noninteractive native conversation ${bound ? 'serves one prompt and relays its streamed reply' : 'refuses a foreign binding'}`, async ($, on) => {
       const clock = mock.clock(on)
-      const { record, ask } = seat(on, { env: {}, nativeBinding: bound ? 'sdk-session' : 'other-session' })
+      const node = '/bundled runtime/cotal-node'
+      on('classic.MessageDisplay', () => ({}))
+      const { record, ask } = seat(on, { env: {}, node, nativeBinding: bound ? 'sdk-session' : 'other-session' })
       await $.session.start({ surface: null, isInteractive: false, cwd: '/work' })
       for (let i = 0; i < 2; i++) await $.tool.call({ tool: 'mcp__cotal__cotal_connect', input: {} })
       await clock.settle()
       expect(record.reader).toHaveLength(bound ? 1 : 0)
       if (bound) {
         expect(await ask({ op: 'prompt', text: 'one native instruction' })).toEqual({ id: 'r1', op: 'prompt', outcome: 'submitted' })
+        expect(record.reader[0]?.[0]).toBe(node)
+        expect(record.helper[0]?.[0]).toBe(node)
         expect(record.prompts).toHaveLength(1)
+        const streamed = ask({ op: 'stream' })
+        await clock.settle()
+        await $.classic.MessageDisplay({ turn_id: 't', prompt_id: 'p', message_id: 'm', index: 0, final: true, delta: 'reply' })
+        expect(await streamed).toEqual({ id: 'r2', op: 'deltas', deltas: [{ key: 'stream:p:1', text: 'reply' }] })
+        expect(record.helper[1]).toEqual([node, record.reader[0]![1], 'answer', ROUTE])
       }
     })
   }
