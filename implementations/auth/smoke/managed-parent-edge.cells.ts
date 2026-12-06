@@ -21,6 +21,17 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
   const root = grantActor(dir, { owner, actor: "delegator", ...ceiling });
   const rootCaller = { owner, actor: root.actor, uid: root.lifecycleUid! };
   const rootOccurrence = captureGrantOccurrence(dir, rootCaller)?.grantOccurrence;
+  const malformedCeilings = [
+    { scope: "admin", allowSubscribe: [], allowPublish: [] },
+    { scope: ["admin", 1], allowSubscribe: [], allowPublish: [] },
+    { scope: ["admin"], allowSubscribe: ["a.>.b"], allowPublish: [] },
+    { scope: ["admin"], allowSubscribe: [], allowPublish: [], extra: true },
+  ];
+  for (const [index, raw] of malformedCeilings.entries()) {
+    const key = `malformed-ceiling-${index}`;
+    recordParentAdmission(dir, space, "spawn", key, { ...captureGrantOccurrence(dir, rootCaller)!, ceiling: raw as never });
+    check("malformed persisted delegation ceiling cannot attest", readParentAdmission(dir, space, "spawn", key)?.ceiling === undefined);
+  }
   const handoffs = await kvm.open(epAuthBucket(space));
   let live = true;
   let checked = 0;
