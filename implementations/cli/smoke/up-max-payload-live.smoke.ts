@@ -207,7 +207,8 @@ async function checkMode(mode: "auth" | "open-legacy" | "open-controller"): Prom
   ok("down exits 0", down.status === 0, down.out.slice(-1500));
   if (mode === "open-controller") {
     const watch = await run(["watch", "--space", space, "--plain"]);
-    ok("watch still recommends bare up for a stopped manager-backed stack", watch.status === 2 && watch.out.includes(`start it again with \`cotal up\` in ${root}`), watch.out);
+    ok("watch still recommends up without flags for a stopped manager-backed stack",
+      watch.status === 2 && /start it again with `[^`]+ up` in ([^\r\n]+)/.exec(watch.out)?.[1] === root, watch.out);
   }
   const again = await run(["up", "--detach", ...flags, "--space", space, "--server", server]);
   ok("a plain up with no flag exits 0", again.status === 0, again.out.slice(-1500));
@@ -318,19 +319,19 @@ async function checkStoppedOpenForeground(server: string, port: number): Promise
 }
 
 async function checkStoppedBrokerOnly(space: string, port: number): Promise<void> {
-  const next = `start it again with \`cotal up --no-manager\` in ${root}`;
   const plain = await run(["watch", "--space", space, "--plain"]);
-  ok("watch refuses a stopped broker-only space and names the broker-only restart", plain.status === 2 && plain.out.includes("TARGET_UNAVAILABLE") && plain.out.includes(next), plain.out);
+  const restartRoot = /start it again with `[^`]+ up --no-manager` in ([^\r\n]+)/.exec(plain.out);
+  ok("watch refuses a stopped broker-only space and names the broker-only restart", plain.status === 2 && plain.out.includes("TARGET_UNAVAILABLE") && restartRoot?.[1] === root, plain.out);
   const json = await run(["watch", "--space", space, "--json"]);
   const [error, end] = json.out.trim().split("\n").map((line) => JSON.parse(line));
-  ok("watch JSON reports the same refusal and restart remedy", json.status === 2 && error?.type === "error" && error.data.code === "TARGET_UNAVAILABLE" && error.data.remedy === next && end?.type === "end", json.out);
+  ok("watch JSON reports the same refusal and restart remedy", json.status === 2 && error?.type === "error" && error.data.code === "TARGET_UNAVAILABLE" && error.data.remedy === restartRoot?.[0] && end?.type === "end", json.out);
   const status = await run(["status", "--components", "--space", space]);
   const health = status.out.split("Component Health")[1] ?? "";
   ok("component health keeps the broker-only restart advice", status.status === 1 && /start it again with `(?:pnpm )?cotal up --no-manager` in /.test(health), status.out);
   for (const args of [["space", "show", space], ["use", space]]) {
     const result = await run(args);
     const advice = result.out.replace("`pnpm cotal up", "`cotal up");
-    ok(`${args.join(" ")} names the broker-only restart in the saved project`, result.status === 0 && advice.includes(next), result.out);
+    ok(`${args.join(" ")} names the broker-only restart in the saved project`, result.status === 0 && advice.includes(`start it again with \`cotal up --no-manager\` in ${root}`), result.out);
   }
 
   const restart = await run(["up", "--no-manager"]);

@@ -60,7 +60,7 @@ import { CommandFailure, isCommandFailure, nativeEndpointRefusal, type RefusalCo
 import { codeSpan } from "../text-wrap.js";
 import { presenceSeat } from "./seat-presence.js";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, dialWithRetry, notAdmittedRefusal } from "./dial-retry.js";
-import { RosterDialTimeout, withControlConnection, withRosterConnection } from "./connection.js";
+import { RosterDialFailure, withControlConnection, withRosterConnection } from "./connection.js";
 export { withControlConnection } from "./connection.js";
 
 /** What the surface making control calls supplies, because only it knows. */
@@ -417,7 +417,7 @@ export interface ManagerPin {
  *  is stated for it either: its message stands alone. `managerVersion` is the version the refusing
  *  manager reported in its own `status`, for a key its contract does not declare. */
 export function epRailFailure(client: ControlClient, e: unknown, pin?: ManagerPin, managerVersion?: string): ManagerReply {
-  if (e instanceof RosterDialTimeout) return { ok: false, code: "unavailable", unanswered: false, error: e.message };
+  if (e instanceof RosterDialFailure) return { ok: false, code: "unavailable", unanswered: false, error: e.message };
   if (!(e instanceof EpEnvelopeError)) return { ok: false, unanswered: false, error: e instanceof Error ? e.message : String(e) };
   return { ...controlReplyFromThrown(e, epRailMessage(client, e, pin, managerVersion)), unanswered: unansweredRequest(e) };
 }

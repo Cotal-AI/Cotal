@@ -4,6 +4,7 @@ import { commandSurface } from "../ext-loader.js";
 import { printCommandList, printHelpPath } from "../help.js";
 import { metadataPositionals } from "../lib/command-path.js";
 import { unknownCommandMessage } from "../lib/nearest-word.js";
+import { displayCmd } from "../lib/self-exec.js";
 import { findServicePreset, servicePresetCommand } from "../lib/service-presets.js";
 import { partialVersionInventory, printVersion, readVersionState } from "../lib/version.js";
 import { managerServiceCommand } from "./manager-service.js";
@@ -21,7 +22,7 @@ export async function help(args: ParsedArgs): Promise<void> {
   const commands = commandSurface();
   if (word === undefined) return paintFor(process.stdout, () => printCommandList(commands));
   const cmd = findCommand(commands, word);
-  if (!cmd || cmd.name.startsWith("__")) throw new CommandFailure("refused", "USAGE_INVALID", unknownCommandMessage(commands, word), { selfContained: true });
+  if (!cmd || cmd.name.startsWith("__")) throw new CommandFailure("refused", "USAGE_INVALID", unknownCommandMessage(commands, word, displayCmd({ fromAnyFolder: true })), { selfContained: true });
   const lifecycle = managerServiceCommand(cmd, words);
   let scoped = lifecycle?.cmd ?? cmd;
   if (cmd.name === "service") {

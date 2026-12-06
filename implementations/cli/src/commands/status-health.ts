@@ -719,6 +719,7 @@ export async function printComponentHealth(selected: Selected, preflight: Select
     if (refusal)
       return printComponents([{ name: "target", verdict: "refused", facts: [refusal.code, refusal.message, ...(refusal.remedy ? [refusal.remedy] : [])] }], refusal.code);
     if (isMeshRegistryError(e)) {
+      recordTelemetryError("the mesh registry could not be read");
       const code = e.refusal ?? "SCHEMA_INVALID";
       return printComponents([{ name: "target", verdict: "refused", facts: [code, e.message] }], code);
     }

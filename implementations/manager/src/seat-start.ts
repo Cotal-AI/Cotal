@@ -456,7 +456,7 @@ export class SeatStart {
     // THE DELEGATION BOUND, on the grant as it will be minted: every channel and capability the
     // helper gets, from the persona, the raw overrides and the `callerAcl` default alike, and its own
     // event plane, so no door reaches the mint around it. Before any reserve or mint, so a refusal
-    // leaves nothing.
+    // leaves nothing. It is an authority refusal, as `define-persona` reports the same bound.
     const boundRefusal = this.spawnBoundRefusal(bound, {
       allowSubscribe,
       ...(allowPublish !== undefined ? { allowPublish } : {}),
@@ -464,7 +464,7 @@ export class SeatStart {
       ...(capabilities !== undefined ? { capabilities } : {}),
       ...(endpoints.length ? { endpoints } : {}),
     }, events);
-    if (boundRefusal) return { ok: false, error: boundRefusal };
+    if (boundRefusal) return { ok: false, code: "permission-denied", outcome: "not-executed", error: boundRefusal };
     // A run saves for the caller it was admitted for, whose catalog reads then find the copy.
     const savedBy = authenticatedCaller === undefined ? undefined : this.runHosting?.admittedCaller(authenticatedCaller);
     // What a saved copy keeps: the grant just checked, without the helper's own event row, which each
