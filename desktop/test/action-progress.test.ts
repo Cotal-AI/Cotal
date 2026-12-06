@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "vite";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
-const page = '<div role="tablist"><button id="tab" role="tab" type="button">Settings</button></div><main><section id="other" role="tabpanel" hidden><div id="other-top"></div></section><section id="pane" role="tabpanel"><div id="notice-wrap"></div><button id="a" type="button">A</button><button id="b" type="button">B</button><form id="form"><button id="save" type="submit">Save</button></form></section></main>';
+const page = '<div role="tablist"><button id="tab" role="tab" type="button">Settings</button></div><main><section id="apps-panel" role="tabpanel" hidden><p id="apps-message"></p></section><section id="other" role="tabpanel" hidden><div id="other-top"></div></section><section id="pane" role="tabpanel"><div id="notice-wrap"></div><button id="a" type="button">A</button><button id="b" type="button">B</button><form id="form"><button id="save" type="submit">Save</button></form></section></main>';
 const later = () => new Promise<void>(resolve => setTimeout(resolve, 5));
 
 async function presenter() {
@@ -84,6 +84,7 @@ test("a progress line shows only in the pane that was on screen when the work be
   try {
     const end = api.beginActionProgress("Working…");
     assert.equal(doc.querySelectorAll("[data-action-progress]").length, 1);
+    await later();
     doc.getElementById("pane")!.hidden = true;
     doc.getElementById("other")!.hidden = false;
     await later();
@@ -92,6 +93,31 @@ test("a progress line shows only in the pane that was on screen when the work be
     doc.getElementById("pane")!.hidden = false;
     await later();
     assert.equal(doc.querySelector("[data-action-progress]")?.textContent, "Working…");
+    end();
+    assert.equal(doc.querySelector("[data-action-progress]"), null);
+  } finally { dom.window.close(); }
+});
+
+test("navigation the action does itself takes the line with it; a later switch by the person hides it", async () => {
+  const { dom, doc, api } = await presenter();
+  const apps = doc.getElementById("apps-panel")!;
+  const home = doc.getElementById("pane")!;
+  try {
+    doc.getElementById("a")!.click();
+    const end = api.beginActionProgress("Opening…");
+    home.hidden = true; apps.hidden = false;
+    await new Promise<void>(resolve => dom.window.queueMicrotask(resolve));
+    const line = doc.querySelector("[data-action-progress]");
+    assert.equal(line?.textContent, "Opening…", "the first frame already shows the line");
+    assert.equal(apps.contains(line), true, "it shows in the pane the action moved to");
+    await later();
+    assert.equal(doc.querySelectorAll("[data-action-progress]").length, 1);
+    apps.hidden = true; home.hidden = false;
+    await later();
+    assert.equal(doc.querySelector("[data-action-progress]"), null, "a switch by the person afterwards hides it");
+    home.hidden = true; apps.hidden = false;
+    await later();
+    assert.equal(apps.contains(doc.querySelector("[data-action-progress]")), true, "coming back shows it again");
     end();
     assert.equal(doc.querySelector("[data-action-progress]"), null);
   } finally { dom.window.close(); }
