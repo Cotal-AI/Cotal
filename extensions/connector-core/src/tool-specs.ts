@@ -315,7 +315,10 @@ export async function orientationCard(
   env?: NodeJS.ProcessEnv,
   offered?: ReadonlySet<string>,
 ): Promise<string> {
-  const visible: OrientationTool[] = cotalToolSpecs(config, source, env, offered).map((s) => ({ name: s.name, title: s.title }));
+  const specs = cotalToolSpecs(config, source, env, offered);
+  const offersLabels = config.userAuth && specs.some(spec => spec.name === "cotal_tags") && await agent.displayLabels.offersLabels();
+  const visible: OrientationTool[] = specs.filter(spec => spec.name !== "cotal_tags" || offersLabels)
+    .map((spec) => ({ name: spec.name, title: spec.title }));
   return renderOrientation(buildOrientation(agent, config, visible, Date.now(), await agent.readRoster()));
 }
 
@@ -1037,9 +1040,12 @@ export function cotalToolSpecs(
         try {
           const instanceId = instance ?? (endpoint === "manager" && !isAuthed(config) ? config.managerInstanceId : undefined);
           const svc = await agent.ep.describeService(endpoint, { refresh, ...(instanceId !== undefined ? { instanceId } : {}) });
-          const commands = [...svc.commands.values()];
-          const offersLabels = commands.some(c => displayLabelAction(endpoint, c.command) !== undefined) && await agent.displayLabels.offersLabels();
-          const visible = commands.filter(c => offersLabels || displayLabelAction(endpoint, c.command) === undefined)
+          const commands = [...svc.commands.values()].filter(c => displayLabelAction(endpoint, c.command) === undefined);
+          if (endpoint === "auth") {
+            const labels = await agent.displayLabels.describe(svc.responder.instanceId).catch(() => undefined);
+            if (labels?.responder.epoch === svc.responder.epoch) commands.push(...labels.commands.values());
+          }
+          const visible = commands
             .sort((a, b) => a.command.localeCompare(b.command))
             .map((c) => ({
               command: c.command,

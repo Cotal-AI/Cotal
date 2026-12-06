@@ -1,6 +1,6 @@
 import {
-  AUTH_ENDPOINT, DISPLAY_LABEL_COMMANDS, EpEnvelopeError, TAGS_CAPABILITY,
-  registryListingCaller, resolveDisplayLabelCall,
+  AUTH_ENDPOINT, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_PERMISSION_DENIED, EpEnvelopeError,
+  resolveDisplayLabelCall, resolveService,
 } from "@cotal-ai/core";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { MeshAgent } from "./agent.js";
@@ -30,7 +30,7 @@ export class AgentDisplayLabels {
     const nc = this.connection;
     const bearer = this.bearer;
     if (!this.agent.config.userAuth)
-      throw new EpEnvelopeError("permission-denied", "Display labels require a user-auth connection with the tags permission.", undefined, "not-executed");
+      throw new EpEnvelopeError("permission-denied", DISPLAY_LABEL_PERMISSION_DENIED, undefined, "not-executed");
     if (!this.agent.transportConnected || !nc || nc.isClosed() || !bearer)
       throw new EpEnvelopeError("unavailable", "The agent has no live display label credential.", undefined, "not-executed");
     // The pinned nats.js implementation retains the CONNECT name that scoped this listing row.
@@ -40,14 +40,25 @@ export class AgentDisplayLabels {
   }
 
   async offersLabels(): Promise<boolean> {
-    if (!this.agent.config.userAuth) return false;
-    const { nc, bearer, connId, caller } = this.credential();
-    const claims = JSON.parse(Buffer.from(bearer.split(".")[1]!, "base64url").toString("utf8")) as { exp?: number; act?: { scope?: string[] } };
-    if (!claims.act?.scope?.includes(TAGS_CAPABILITY)) return false;
-    // A fetched renewal can precede its CONNECT. Match its accepted generation to the one on the wire.
-    const listing = await registryListingCaller(nc, this.agent.config.space, caller, { connId, exp: claims.exp });
-    return listing !== undefined && listing.generation === (await this.agent.ep.listingCaller())?.generation &&
-      nc === this.connection && bearer === this.bearer && this.agent.transportConnected;
+    return this.describe().then(result => result !== undefined, () => false);
+  }
+
+  async describe(instanceId?: string) {
+    if (!this.agent.config.userAuth || !this.agent.transportConnected || !this.connection || !this.bearer) return undefined;
+    const nc = this.connection;
+    const bearer = this.bearer;
+    const listing = await this.agent.ep.listingCaller();
+    if (!listing) return undefined;
+    const { space } = this.agent.config;
+    const commands = Object.values(DISPLAY_LABEL_COMMANDS);
+    const service = await resolveService(nc, space, AUTH_ENDPOINT, listing, {
+      deadlineMs: 3000, commands, optionalCommands: commands, requireScoped: true,
+      ...(instanceId !== undefined ? { classInstanceId: instanceId } : {}),
+    });
+    if (!commands.every(command => service.commands.has(command))) return undefined;
+    const current = await this.agent.ep.listingCaller();
+    if (listing.generation !== current?.generation || nc !== this.connection || bearer !== this.bearer || !this.agent.transportConnected) return undefined;
+    return service;
   }
 
   async invoke(action: Action, args: Record<string, unknown> | undefined, deadlineMs?: number) {

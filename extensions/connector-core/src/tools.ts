@@ -8,6 +8,8 @@
  * native plugin tools — so the surface stays identical across adapters.
  */
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
 import { cotalToolSpecs, type ToolResult } from "./tool-specs.js";
 import type { MeshAgent } from "./agent.js";
 import type { AgentConfig } from "./config.js";
@@ -30,7 +32,8 @@ export function registerCotalTools(server: McpServer, agent: MeshAgent, config: 
   // tool accept `{owner, actor}` and drop it: the host has nothing to check against, so it forwards
   // whatever arrived. Every spec now carries a closed object, empty ones included, and the host
   // refuses the extras for us.
-  for (const spec of cotalToolSpecs(config, source, env, undefined, emptyInboxNote)) {
+  const specs = cotalToolSpecs(config, source, env, undefined, emptyInboxNote);
+  for (const spec of specs) {
     server.registerTool(
       spec.name,
       { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
@@ -45,4 +48,12 @@ export function registerCotalTools(server: McpServer, agent: MeshAgent, config: 
       },
     );
   }
+  const listed = specs.map(spec => ({ name: spec.name, title: spec.title, description: spec.description,
+    annotations: spec.annotations, inputSchema: z.toJSONSchema(spec.schema, { target: "draft-7", io: "input" }) as Tool["inputSchema"],
+  }));
+  // Keep the tool callable by name; Auth rechecks the grant on every call independently of discovery.
+  server.server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const offersLabels = config.userAuth && await agent.displayLabels.offersLabels();
+    return { tools: offersLabels ? listed : listed.filter(tool => tool.name !== "cotal_tags") };
+  });
 }

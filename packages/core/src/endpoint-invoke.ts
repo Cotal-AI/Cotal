@@ -197,7 +197,7 @@ export async function resolveService(
   space: string,
   endpoint: string,
   caller: EpCaller,
-  opts: { deadlineMs?: number; instanceId?: string; classInstanceId?: string; signal?: AbortSignal; commands?: readonly string[]; optionalCommands?: readonly string[] } = {},
+  opts: { deadlineMs?: number; instanceId?: string; classInstanceId?: string; signal?: AbortSignal; commands?: readonly string[]; optionalCommands?: readonly string[]; requireScoped?: boolean } = {},
 ): Promise<ResolvedService> {
   if (opts.commands !== undefined) {
     if (!Array.isArray(opts.commands) || opts.commands.length === 0)
@@ -220,6 +220,8 @@ export async function resolveService(
   const startedAt = performance.now();
   const deadlineMs = opts.deadlineMs ?? 10_000;
   const { answer, responder } = await describeEndpoint(nc, space, endpoint, caller, { ...opts, deadlineMs });
+  if (opts.requireScoped && answer.public)
+    throw new EpEnvelopeError("failed-precondition", `the ${endpoint} endpoint did not return a scoped description`, undefined, "not-executed");
   const store = await contractStoreContext(nc, space);
   const visible = new Set<string>(answer.descriptor.clusters.flatMap((cl) => cl.commands));
   const requested = opts.commands === undefined ? visible : new Set(opts.commands);

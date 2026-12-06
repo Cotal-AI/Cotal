@@ -159,6 +159,7 @@ export async function openAuthAdminListener(opts: {
   retirement: RetirementDeps;
   barrierFlight: RetirementFlights;
   labels: Omit<AuthServiceHandlers, "retireLifecycle">;
+  describe: import("@cotal-ai/core").DescribeAuthorization;
   /** The plane's #399 M2-registered instance id and current process epoch (`authServeGrant.epoch`)
    *  — the SAME instance/epoch the registration ceremony fenced. The gate's process-epoch reader is
    *  the fence now; there is no separate fixed responder identity to mint. */
@@ -299,12 +300,8 @@ export async function openAuthAdminListener(opts: {
     },
   };
 
-  // §13.9: the descriptor is PUBLIC. The broker grant on the request subject (who holds the
-  // caller triple's request-publish row, minted only by the `retirement-requester` profile) is the
-  // load-bearing authority tier; describe merely lists command names/schemas, which leaks nothing
-  // a holder of that grant does not already need to know to call successfully.
   const handle: import("@cotal-ai/core").EpServeHandle = serveEndpoint(
-    client.nc, space, opts.grant, authCommandDefs(handlers), { public: true }, { resolveTarget },
+    client.nc, space, opts.grant, authCommandDefs(handlers), opts.describe, { resolveTarget },
   );
   try { await handle.bound(); }
   catch (error) { await handle.stop(); await client.close(); throw error; }

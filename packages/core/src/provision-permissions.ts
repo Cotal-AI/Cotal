@@ -156,6 +156,7 @@ function addAgentListingRows(space: string, opts: MintOpts, caller: EpCaller, pu
   sub.push(...rows.sub);
   if (opts.displayLabels) {
     const issued = { ...caller, generation: assertGeneration(opts.listing.generation) };
+    pub.push(...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command: "describe" }, issued));
     for (const command of Object.values(DISPLAY_LABEL_COMMANDS))
       pub.push(...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command }, issued));
   }

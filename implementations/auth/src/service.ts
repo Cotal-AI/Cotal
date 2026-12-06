@@ -586,7 +586,8 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     reader: () => reader.current(), refuse: () => refuseIfFenced() }, opts.probeDisplayLabelWriter);
   unwind.push(labels.close);
   const { grant: authServeGrant } = await registerAuthSurface(labelWiring, opts.identityRoot, opts.identityStore);
-  const authAdmin = await openAuthAdminListener({ ...labelWiring, reg: barrierReg, retirement, barrierFlight: retirementFlights, instanceId: authServeGrant.instanceId, epoch: authServeGrant.epoch, grant: authServeGrant, labels: labels.handlers });
+  const authAdmin = await openAuthAdminListener({ ...labelWiring, reg: barrierReg, retirement, barrierFlight: retirementFlights,
+    instanceId: authServeGrant.instanceId, epoch: authServeGrant.epoch, grant: authServeGrant, labels: labels.handlers, describe: { view: labels.view } });
   unwind.push(() => authAdmin.close());
   if (opts.registry !== undefined) {
     unwind.push(async () => { await registryHost?.close(); });

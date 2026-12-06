@@ -1,6 +1,6 @@
-import { assertInboxConnId, channelBucket, chatStream, chatSubject, DEV_OWNER, DISPLAY_LABEL_COMMANDS, EpEnvelopeError,
-  isStreamNotFound, mintLifecycleUid, newIdentity, principalKey, recordsBucket, registerServingInstance,
-  subjectMatches, validateChannelConfig, type EpServeContext, type SecretStore } from "@cotal-ai/core";
+import { assertInboxConnId, channelBucket, chatStream, chatSubject, DEV_OWNER, DISPLAY_LABEL_COMMANDS, EP_CMD_RETIRE_LIFECYCLE, EpEnvelopeError,
+  isIssuedCaller, isStreamNotFound, mintLifecycleUid, newIdentity, principalKey, recordsBucket, registerServingInstance,
+  subjectMatches, validateChannelConfig, type EpCaller, type EpServeContext, type SecretStore } from "@cotal-ai/core";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { createAuthInstanceIdentity } from "@cotal-ai/workspace";
@@ -58,7 +58,7 @@ function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnTyp
     let disposition: "executed" | "not-executed" | "unknown" = "not-executed";
     const authority: DisplayLabelAuthority = async (request, use) => {
       disposition = request.outcome ?? "not-executed";
-      const access = await readDisplayLabelAuthority(deps, ctx, caller, request.channel)
+      const access = await readDisplayLabelAuthority(deps, caller, { subject: ctx.requestSubject, channel: request.channel })
         .catch(error => { throw namedAuthorityError(error, disposition); });
       return use(access);
     };
@@ -70,7 +70,8 @@ function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnTyp
     if (result.kind === "listed" && !await channelExists(deps.records, deps.space, channel))
       throw new EpEnvelopeError("not-found", "That channel does not exist.", undefined, "not-executed");
     if (result.kind === "listed") {
-      const access = await readDisplayLabelAuthority(deps, ctx, caller, channel).catch(error => { throw namedAuthorityError(error, disposition); });
+      const access = await readDisplayLabelAuthority(deps, caller, { subject: ctx.requestSubject, channel })
+        .catch(error => { throw namedAuthorityError(error, disposition); });
       if (access.mode !== "user" || !access.authenticated || !access.tags || !access.read)
         throw new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, disposition);
     }
@@ -107,9 +108,18 @@ export async function openDisplayLabelService(wiring: Wiring, probe?: (nc: NatsC
     const records = await jetstreamManager(client.nc);
     const labels = await openDisplayLabels(client.nc, wiring.space);
     probe?.(client.nc);
+    const deps = { ...wiring, records };
     const handlers = Object.fromEntries((Object.keys(DISPLAY_LABEL_COMMANDS) as Array<keyof typeof DISPLAY_LABEL_COMMANDS>).map(action =>
-      [DISPLAY_LABEL_COMMANDS[action], labelHandler({ ...wiring, records }, labels, action)])) as Omit<AuthServiceHandlers, "retireLifecycle">;
-    return { handlers, close: client.close };
+      [DISPLAY_LABEL_COMMANDS[action], labelHandler(deps, labels, action)])) as Omit<AuthServiceHandlers, "retireLifecycle">;
+    const view = async (caller: EpCaller) => {
+      const commands: string[] = [EP_CMD_RETIRE_LIFECYCLE];
+      if (isIssuedCaller(caller)) {
+        const access = await readDisplayLabelAuthority(deps, caller).catch(() => undefined);
+        if (access?.mode === "user" && access.tags) commands.push(...Object.values(DISPLAY_LABEL_COMMANDS));
+      }
+      return { commands };
+    };
+    return { handlers, view, close: client.close };
   } catch (error) { await client.close(); throw error; }
 }
 
