@@ -101,29 +101,27 @@ const watchSnapshotOwners = () => {
   const timer = setInterval(poll, 50);
   return () => { clearInterval(timer); poll(); return seen; };
 };
-// Read only. Which processes have conpty.node loaded: image, pid and creation token, nothing else.
+// Read only. Which processes have conpty.node loaded: the process image path, pid, creation token and the path of the
+// loaded conpty.node, so a file under the npm prefix reads differently from one under the retained runtime.
+const conptyScript = "$ErrorActionPreference='SilentlyContinue';" +
+  "$rows=foreach($p in Get-Process){$m=$p.Modules|Where-Object{$_.ModuleName -eq 'conpty.node'};if($m){[pscustomobject]@{pid=$p.Id;image=$p.Path;conpty=$m.FileName}}};" +
+  "ConvertTo-Json -Compress -InputObject @($rows)";
 const conptyHolders = async () => {
   try {
-    const { stdout } = await exec('tasklist.exe', ['/m', 'conpty.node', '/fo', 'csv', '/nh'], { windowsHide: true });
-    return stdout.split(/\r?\n/).filter(line => /^"/.test(line)).map(line => {
-      const [image, pid] = line.replace(/^"|"$/g, '').split('","');
-      return { image, pid: Number(pid), birth: birth(Number(pid)) };
+    const { stdout } = await exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', conptyScript], { windowsHide: true, timeout: 60_000, maxBuffer: 1024 * 1024 });
+    const rows = JSON.parse(stdout.trim() || '[]');
+    return (Array.isArray(rows) ? rows : [rows]).map(row => {
+      try { return { ...row, birth: birth(row.pid) }; } catch { return { ...row, birth: null }; }
     });
   } catch (error) { return { error: String(error.message).slice(0, 200) }; }
 };
-// Read only. What the paused state shows: the service's own status reply and the update's records, as they are on disk.
-const failedState = async () => {
-  const records = {};
-  for (const name of ['update-recovery.json', 'update-attempt.json', 'update-windows.json', 'update-windows-paused.json'])
-    try { records[name] = JSON.parse(readFileSync(join(machineHome, name), 'utf8')); } catch (error) { records[name] = error.code === 'ENOENT' ? null : `unreadable: ${error.code ?? error.message}`; }
-  const status = await run(['daemon', 'status', '--json']);
-  return { status: { code: status.code, stdout: status.stdout?.slice(0, 6000), stderr: status.stderr?.slice(0, 2000) }, records };
-};
+const noteConptyHolders = async key => note(key, await conptyHolders());
 const observedUpdate = async (label, args, cwd) => {
+  await noteConptyHolders(`${label}ConptyHoldersBefore`);
   const stop = watchSnapshotOwners();
   const result = await run(args, cwd);
   note(`${label}SnapshotOwners`, stop());
-  if (/EBUSY/.test(`${result.stdout}${result.stderr}`)) note(`${label}ConptyHolders`, await conptyHolders());
+  if (/EBUSY/.test(`${result.stdout}${result.stderr}`)) await noteConptyHolders(`${label}ConptyHolders`);
   if (result.code !== 0) note(`${label}FailedState`, await failedState());
   return result;
 };
@@ -386,6 +384,7 @@ try {
   seatProcess = await seat.spawn(originalManager.instanceId);
   const before = await observe();
   note('before', before);
+  await noteConptyHolders('conptyHoldersAfterAgentHostStart');
   note('beforeTask', await observeTask(receipt.unit, before.service.pid));
   const beforeJob = verdict === 'live' ? await observeManagerJob(before) : undefined;
   if (beforeJob) note('beforeManagerJob', beforeJob);
