@@ -106,7 +106,9 @@ function Read-ElementText($element) {
 function Wait-MainScreen($root) {
   $boundMs = 60000
   $sw = [Diagnostics.Stopwatch]::StartNew()
-  $openCond = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'open-settings')
+  $openCond = [System.Windows.Automation.OrCondition]::new(
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'open-settings'),
+    [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'view-settings'))
   $loadCond = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'loading-title')
   $openSettings = @()
   $loadingTitle = @()
@@ -143,6 +145,11 @@ function Press-Element($root, $element, [string]$id) {
   if ($element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) {
     $invoke.Invoke()
     return @{ method = 'invoke'; pid = $appPid; id = $id; title = (Read-ElementText $element) }
+  }
+  $selection = $null
+  if ($element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selection)) {
+    $selection.Select()
+    return @{ method = 'select'; pid = $appPid; id = $id; title = (Read-ElementText $element) }
   }
   $toggle = $null
   if ($element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$toggle)) {
@@ -194,8 +201,10 @@ switch ($Operation) {
     if ($existing.Count -eq 1) {
       @{ operation = 'settings'; pid = $appPid; alreadyOpen = $true; mainScreenWait = $wait } | ConvertTo-Json -Compress
     } else {
-      $btn = Find-ById $root 'open-settings'
-      $pressed = Press-Element $root $btn 'open-settings'
+      $tabs = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'view-settings')) | Where-Object { !$_.Current.IsOffscreen })
+      $id = if ($tabs.Count -eq 1) { 'view-settings' } else { 'open-settings' }
+      $btn = Find-ById $root $id
+      $pressed = Press-Element $root $btn $id
       $check = @()
       for ($i = 0; $i -lt 30; $i++) {
         $check = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) | Where-Object { !$_.Current.IsOffscreen })

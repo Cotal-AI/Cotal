@@ -575,13 +575,14 @@ proof: try {
       desc = await until('reopen hidden app after failure', () => ui('describe'), value => value.visible === true, 30_000);
     }
     failure.appAfterReopen = desc;
+    writeFileSync(join(out, 'app-ui-before-settings.json'), JSON.stringify(await ui('dump'), null, 2));
     await ui('settings');
     const settingsDump = await ui('dump');
     failure.settingsUpdateSummary = settingsDump.nodes.find(item => item.id === 'settings-update-summary')?.text ?? (await ui('text', 'settings-update-summary'));
     failure.settingsMessage = settingsDump.nodes.find(item => item.id === 'settings-message')?.text ?? '';
     failure.settingsLastCheck = settingsDump.nodes.find(item => item.id === 'settings-last-check')?.text ?? '';
     failure.restartButtonVisible = settingsDump.nodes.some(item => item.id === 'restart-update' && !item.offscreen);
-    await ui('click', 'open-settings');
+    await ui('click', 'view-connection');
     const mainDump = await ui('dump');
     failure.appliedUpdate = mainDump.nodes.find(item => item.id === 'applied-update')?.text ?? '';
     failure.notice = mainDump.nodes.find(item => item.id === 'notice')?.text ?? '';
