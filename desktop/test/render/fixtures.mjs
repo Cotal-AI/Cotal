@@ -326,6 +326,7 @@ export function nativeStub(scenario) {
         return ok({ outcome: "signed-in" });
       }
       if (request.op === "setup") {
+        (state.setupRequests ??= []).push(request);
         const progress = (step, outcome, detail, extra = {}) => send({ v: 1, event: "setup-progress", line: detail, progress: { step, outcome, detail, ...extra } });
         progress("install", "ready", "service: background service answers");
         progress("sign-in", "already-signed-in", "sign-in: already signed in");
@@ -3082,6 +3083,59 @@ export const scenarios = [
   { name: "welcome", state: {} },
   { name: "four-steps", state: {}, expect: async page => assert.equal(await page.locator('#connection-view #journey li').count(), 4) },
   { name: "link", state: { link } },
+  // A link to a space this account cannot reach says so, and the app connects nothing until the person presses Connect this computer.
+  ...[
+    ["one-other-space", {}, "Acme team"],
+    ["only-a-personal-space", { personal: true }, "Acme team"],
+    ["two-spaces", { multiple: true }, undefined],
+  ].map(([name, extra, selected]) => ({
+    name: `linked-space-unavailable-${name}`,
+    state: { link: "cotal://connect?idp=https%3A%2F%2Fcloud.cotal.ai%2Fapi%2Fauth&space=sp_missing", ...extra },
+    act: signIn,
+    expect: async page => {
+      const held = await page.locator("#space").inputValue();
+      const notice = (await page.locator("#notice").textContent()).trim();
+      const sentence = selected
+        ? `The requested space is not available to this account, so ${selected} is selected instead. Ask the requested space's owner for access, then open the link again.`
+        : "The requested space is not available to this account. Ask its owner for access, then refresh spaces.";
+      assert.equal(notice, sentence, `the select held ${JSON.stringify(held)}`);
+      assert.equal(await page.locator("#notice").isVisible(), true);
+      assert.equal(await page.locator("#connected-panel").isHidden(), true, "nothing is connected");
+      assert.equal(await page.evaluate(() => window.__renderState.setupRequests ?? []).then(rows => rows.length), 0, "no setup was requested");
+      if (selected) {
+        assert.equal(await page.locator("#space option:checked").textContent(), selected, "the list shows the other space");
+        const inNotice = /, so (.+) is selected instead\. /.exec(notice)?.[1];
+        const description = (await page.locator("#connection-description").textContent()).trim();
+        const inStage = /^Connect this computer to (?:your personal space, )?(.+)\. You can add it to other spaces afterwards\.$/.exec(description)?.[1];
+        assert.ok(inNotice && inStage, `both sentences name a space: notice ${JSON.stringify(notice)}, connect stage ${JSON.stringify(description)}`);
+        assert.equal(inNotice, inStage, "the notice and the connect stage name the same space");
+        assert.equal(await page.locator("#connect").isVisible(), true);
+        assert.equal(await page.locator("#connect").isEnabled(), true, "Connect this computer is the one button");
+      } else {
+        assert.equal(held, "", "nothing is selected");
+        assert.equal(await page.locator("#space-panel").isVisible(), true, "the list is offered");
+      }
+    },
+  })),
+  // An account the app manages from the finished list never shows the connect stage, so the selection there is silent too.
+  ...[
+    ["one-other-space", {}],
+    ["only-a-personal-space", { personal: true }],
+  ].map(([name, extra]) => ({
+    name: `linked-space-unavailable-supported-account-${name}`,
+    state: { link: "cotal://connect?idp=https%3A%2F%2Fcloud.cotal.ai%2Fapi%2Fauth&space=sp_missing", accountAfterLogin: { idpUrl: "https://cloud.cotal.ai/api/auth", sub: "account-owner", mode: "account", hostSupport: "supported", spaces: [] }, ...extra },
+    act: async page => { await page.click("#login"); await page.locator("#connected-panel:not([hidden])").waitFor(); },
+    expect: async page => {
+      const notice = (await page.locator("#notice").textContent()).trim();
+      assert.equal(notice, "The requested space is not available to this account. Ask its owner for access, then open the link again.");
+      assert.equal(await page.locator("#notice").isVisible(), true, "the notice is on screen");
+      assert.equal(await page.evaluate(() => window.__renderState.setupRequests ?? []).then(rows => rows.length), 0, "no setup was requested");
+      await page.click("#another-space");
+      await page.locator("#space").waitFor();
+      assert.equal(await page.locator("#space").inputValue(), "", "adding a space never preselects another space");
+      assert.equal(await page.locator("#space option:checked").textContent(), "Choose a space");
+    },
+  })),
   { name: "custom-host", state: {}, act: page => page.click("#other-host") },
   { name: "custom-host-back-to-cloud", state: {}, act: async page => { await page.click("#other-host"); await page.getByRole("button", { name: "Use Cotal Cloud", exact: true }).click(); }, expect: async page => {
     assert.equal(await page.locator("#custom-host").isHidden(), true, "the host field closes");
