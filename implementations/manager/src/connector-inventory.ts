@@ -2,7 +2,7 @@ import { delimiter, isAbsolute } from "node:path";
 import { oneLine, registry, rejectionText } from "@cotal-ai/core";
 import type { Connector } from "@cotal-ai/core";
 import { extensionConnectors, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS } from "@cotal-ai/workspace";
-import { prepareExecutionConnector } from "./execution-connector.js";
+import { prepareExecutionConnector, type ConnectorExecution } from "./execution-connector.js";
 import { resolveHarness } from "./harness-resolution.js";
 import type { ManagerConnectorStatus } from "./manager-service-contract.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -21,6 +21,7 @@ export interface ConnectorInventorySettings {
   installedExtensions: boolean;
   machineSetupCommand?: string;
   expectedConnectorGeneration: string;
+  hostedExecution?: ConnectorExecution;
   /** Read only this OS account's application PATH, never a seat's environment. */
   readApplicationPath?: () => Promise<ApplicationPathRead>;
 }
@@ -106,8 +107,11 @@ export class ConnectorInventory {
     try {
       const cotal = bearerEntryArgv();
       cotal[cotal.length - 1] = logicalExecutionEntry() ?? cotal.at(-1)!;
-      const connector = await this.parts.harnessResolution.resolveConnector("claude");
-      await prepareExecutionConnector(connector, this.settings.expectedConnectorGeneration, cotal, resolvedBinaries);
+      if (this.settings.hostedExecution) await this.settings.hostedExecution.prepareConnector("claude", cotal, resolvedBinaries);
+      else {
+        const connector = await this.parts.harnessResolution.resolveConnector("claude");
+        await prepareExecutionConnector(connector, this.settings.expectedConnectorGeneration, cotal, resolvedBinaries);
+      }
     } catch (error) {
       const detail = oneLine(rejectionText(error).replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 800)).replace(/[.!?]+$/, "");
       return `${CLAUDE_WAKE_FAILED} ${detail}. Correct the cause and run \`${this.settings.machineSetupCommand}\` on this computer`;

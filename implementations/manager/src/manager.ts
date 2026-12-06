@@ -1,4 +1,4 @@
-import type { ExecutionConnector } from "./execution-connector.js";
+import type { ConnectorExecution, ExecutionConnector } from "./execution-connector.js";
 import { UserProvision, userProvisionDeps, type ProvisionUserAgentOpts, type ProvisionedUserAgent, type UserAgentRefusal } from "./user-provision.js";
 import { TurnRelay, goalKey, TURN_ANSWER_RETENTION_MS, type PendingTurn, type OnceRetire, type TurnAcceptance } from "./turn-relay.js";
 import { createHash } from "node:crypto";
@@ -10,11 +10,11 @@ import type { PersonaEndpoint, RunAdmission, FixedOptions, LaunchModes, ControlR
 import {
   createRuntime,
   isCustodialRuntime,
-  materializeSeatRuntime,
+  loadExecutionRuntime,
   requireRuntimeAdopt,
   type AgentHandle,
   type ExecutionRuntime,
-  type Runtime,
+  type RuntimeExecution,
   type RuntimeMode,
 } from "./runtime/index.js";
 import { Retirement, retirementDeps, type TeardownTarget } from "./retirement.js";
@@ -119,6 +119,8 @@ export interface ManagerOptions {
   name?: string;
   /** Spawn backend. `auto` (default) → pty; external runtimes are explicit-only. */
   runtime?: RuntimeMode;
+  /** Private execution owned by the native hosted Manager composition. */
+  hostedExecution?: ConnectorExecution & RuntimeExecution;
   workspaceRoot?: string;
   /** Trusted embedding hook after native identity selection, before endpoint construction.
    *  It receives no key, credential or readiness claim. A rejection aborts this start. */
@@ -580,7 +582,8 @@ export class Manager {
   /** See {@link ManagerOptions.installedExtensions}. */
   protected readonly installedExtensions: boolean;
   // Declared only: no own Runtime slot exists in the none arm.
-  declare private readonly runtime: Runtime;
+  declare private readonly runtime: ExecutionRuntime;
+  private readonly hostedExecution?: ConnectorExecution & RuntimeExecution;
   /** One backend per kind a seat has asked for, beside {@link runtime}. The manager's own runtime
    *  stays the default and is never replaced by a later seat's choice. */
   private readonly runtimes = new Map<string, ExecutionRuntime>();
@@ -854,6 +857,7 @@ export class Manager {
     config.secrets = opts.secretStore ?? workspaceSecretStore(this.config.workspaceRoot);
     if (opts.secretStore) this.credentialRenewal.secretStoreIdentity = injectedSecretStoreIdentity(opts.secretStore);
     this.installedExtensions = opts.installedExtensions ?? false;
+    this.hostedExecution = opts.hostedExecution;
     config.expectedConnectorGeneration = MANAGER_VERSION;
     config.machineSetupCommand = opts.machineSetupCommand;
     config.pooled = opts.pooled === true;
@@ -872,7 +876,7 @@ export class Manager {
         }
       }
     }
-    if (this.config.execution === "runtime") this.runtime = createRuntime(opts.runtime ?? "auto", `cotal-${this.config.space}`);
+    if (this.config.execution === "runtime") this.runtime = this.hostedExecution?.defaultRuntime ?? createRuntime(opts.runtime ?? "auto", `cotal-${this.config.space}`);
     if (opts.pooled && this.config.execution === "runtime" && isCustodialRuntime(this.requiredRuntime))
       throw new Error(`pooled control refuses custodial runtime "${this.requiredRuntime.kind}" before starting agents`);
     config.preserveStopTimeoutMs = opts.preserveStopTimeoutMs ?? PRESERVE_STOP_TIMEOUT_MS;
@@ -908,7 +912,7 @@ export class Manager {
       opts.attachHost ?? "127.0.0.1",
     );
     this.connectorInventory = new ConnectorInventory(
-      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration, readApplicationPath: opts.readApplicationPath },
+      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration, readApplicationPath: opts.readApplicationPath, hostedExecution: this.hostedExecution },
       this.parts,
       (resumeOperation) => this.beginLifecycle(resumeOperation),
     );
@@ -951,16 +955,15 @@ export class Manager {
   }
 
   /** A defensive last barrier, not a substitute Runtime. Entry admission runs before effects. */
-  protected get requiredRuntime(): Runtime {
+  protected get requiredRuntime(): ExecutionRuntime {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
     return this.runtime;
   }
 
   /** Check installed runtime membership before resolving a backend for a new seat. */
   protected async loadSeatRuntime(kind: string | undefined): Promise<void> {
-    const asked = kind?.trim();
-    if (!this.installedExtensions || this.execution === "none" || !asked || asked === "auto" || asked === "pty" || asked === this.runtime.kind) return;
-    await materializeSeatRuntime(asked, this.config.expectedConnectorGeneration);
+    if (this.execution === "none") return;
+    await loadExecutionRuntime({ kind, installed: this.installedExtensions, runtime: this.runtime, hosted: this.hostedExecution, runtimes: this.runtimes, version: this.config.expectedConnectorGeneration });
   }
 
   /** The backend one seat launches, restarts, and is reaped through. An omitted or blank choice is
@@ -977,6 +980,7 @@ export class Manager {
     if (asked === this.runtime.kind) return this.runtime;
     const cached = this.runtimes.get(asked);
     if (cached) return cached;
+    if (this.hostedExecution) throw new Error(`runtime "${asked}" has not been loaded in the hosted Manager executor`);
     const runtime = createRuntime(asked, `cotal-${this.config.space}`);
     if (this.config.pooled && isCustodialRuntime(runtime))
       throw new Error(`pooled control refuses custodial runtime "${runtime.kind}" before starting agents`);
@@ -994,7 +998,7 @@ export class Manager {
   }
 
   /** Reattach this manager's runtime to a durable handle. Refuses by name when adopt is absent. */
-  adoptRuntimeHandle(reference: RuntimeReference): AgentHandle {
+  adoptRuntimeHandle(reference: RuntimeReference): AgentHandle | Promise<AgentHandle> {
     if (this.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
     return requireRuntimeAdopt(this.requiredRuntime, reference);
   }

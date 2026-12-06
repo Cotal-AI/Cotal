@@ -382,6 +382,7 @@ export interface MachineManagerControl {
   readonly receive: (handler: (frame: unknown) => void) => void;
   readonly localWithdrawal?: () => boolean;
   readonly beforeIdentityCreate?: () => void;
+  readonly execution?: HostedExecution;
 }
 
 /** The machine daemon's private composition path can supply its same-user PATH reader. */
@@ -810,6 +811,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       ...(name !== undefined ? { name } : {}),
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
+      ...(control?.execution ? { hostedExecution: control.execution } : {}),
       ...(readApplicationPath ? { readApplicationPath } : {}),
       ...(control ? { machineSetupCommand: v["machine-setup-command"] } : {}),
       ...(typeof v["expected-connector-generation"] === "string" ? { expectedConnectorGeneration: v["expected-connector-generation"] } : {}),
@@ -1355,3 +1357,4 @@ const daemonManager = managerCommands.find((command) => command.name === "__daem
  *  its parser and foreground run unchanged, and a warning naming `cotal manager start` each run. */
 const supervise: Command = { ...deprecatedDaemonEntry(DEPRECATED_MANAGER_ENTRY, daemonManager), hidden: true };
 registry.register(...managerCommands.map((command) => command.name === "seats" || command.name === "reconcile-gate" ? { ...command, hidden: true } : command), supervise, managerGroup, endpointDeregisterAction);
+import type { HostedExecution } from "./hosted-executor.js";

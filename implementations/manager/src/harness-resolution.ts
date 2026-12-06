@@ -2,7 +2,7 @@ import { delimiter, resolve } from "node:path";
 import { catalogChoiceRefusal, connectorServers, readModelCatalog, spawnEnvAllow } from "@cotal-ai/core";
 import type { CommandInput, CotalConfig, FixedOptions, LaunchChoice, LaunchModes, LaunchOpts, ModelCatalog } from "@cotal-ai/core";
 import { preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
-import { resolveExecutionConnector, type ExecutionConnector } from "./execution-connector.js";
+import { resolveExecutionConnector, type ConnectorExecution, type ExecutionConnector } from "./execution-connector.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerConfig } from "./manager-config.js";
@@ -92,6 +92,7 @@ export function resolveHarness(
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface HarnessResolutionDeps {
   installedExtensions: () => Manager["installedExtensions"];
+  hostedExecution: () => ConnectorExecution | undefined;
 }
 
 /** Builds the {@link HarnessResolutionDeps} for a Manager. It reads Manager members by name at each use, so a
@@ -99,6 +100,7 @@ export interface HarnessResolutionDeps {
 export function harnessResolutionDeps(m: Manager): HarnessResolutionDeps {
   return {
     installedExtensions: () => m["installedExtensions"],
+    hostedExecution: () => m["hostedExecution"],
   };
 }
 
@@ -117,7 +119,7 @@ export class HarnessResolution {
   private get installedExtensions() { return this.deps.installedExtensions(); }
 
   resolveConnector(name: string): Promise<ExecutionConnector> {
-    return resolveExecutionConnector(name, this.installedExtensions, this.config.expectedConnectorGeneration);
+    return this.deps.hostedExecution()?.resolveConnector(name) ?? resolveExecutionConnector(name, this.installedExtensions, this.config.expectedConnectorGeneration);
   }
 
   /** The harness binaries a managed launch runs, or the refusal naming what is missing. Spawn, resume,

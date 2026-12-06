@@ -609,6 +609,11 @@ newer release, no update is installed and that release starts its own hold. Auto
 independently hosted Managers with their agents still running. When the service cannot retain a
 Manager, it waits for an empty inventory and holds admission through the update. Running agents
 are not stopped to make room for an update.
+On Linux, a newly started hosted Manager runs its connector and native runtime work in a private
+executor process. The Manager itself keeps the mesh registration and handles requests. If the
+executor cannot start, the hosted Manager reports a startup failure. If the executor dies, the
+Manager exits and the background service can start it again. PTY seats owned by that executor
+can end on such a failure. Existing hosted Managers continue to run until their normal exit.
 An explicit daemon home or a daemon not started by its recorded native service does not install
 automatic updates.
 

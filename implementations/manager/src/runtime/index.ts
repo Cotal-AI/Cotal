@@ -39,6 +39,16 @@ export async function materializeSeatRuntime(asked: string, version: string): Pr
   await materializeFromManifest<RuntimeProvider>({ kind: "runtime", name: asked }, { hint: ref => runtimeInstallHint(ref.name), expectedGeneration: version });
 }
 
+export async function loadExecutionRuntime(options: { kind?: string; installed: boolean; runtime: ExecutionRuntime; hosted?: RuntimeExecution; runtimes: Map<string, ExecutionRuntime>; version: string }): Promise<void> {
+  const { installed, runtime, hosted, runtimes, version } = options;
+  const asked = options.kind?.trim();
+  if (!installed || !asked || asked === "auto" || asked === runtime.kind) return;
+  if (hosted) {
+    const resolved = await hosted.loadRuntime(asked);
+    runtimes.set(resolved.kind, resolved);
+  } else if (asked !== "pty") await materializeSeatRuntime(asked, version);
+}
+
 /** Adopt a durable handle, or refuse by name when this runtime has no adopt method. */
 export function requireRuntimeAdopt(runtime: Runtime, reference: RuntimeReference): AgentHandle;
 export function requireRuntimeAdopt(runtime: ExecutionRuntime, reference: RuntimeReference): AgentHandle | Promise<AgentHandle>;

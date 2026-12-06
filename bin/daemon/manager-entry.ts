@@ -1,7 +1,7 @@
 /** Hosted Managers share the machine's sign-in and have a private local control channel. */
 import { registry, resolveAuthProvider, type Command } from "@cotal-ai/core";
 import { IdpSessionRejectedError, IdpUnreachableError, ManagerAuthorityTransportError, withIdpSessionDir } from "@cotal-ai/auth";
-import { runMachineManager, type ApplicationPathRead } from "@cotal-ai/manager";
+import { runMachineManager, startHostedExecutor, type ApplicationPathRead } from "@cotal-ai/manager";
 import { bindHostedConnectorVersion, CommandFailure } from "@cotal-ai/workspace";
 import { checkDir, daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { ApplicationPathProbeError, discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
@@ -74,7 +74,13 @@ const command: Command = {
     };
     const { "session-directory": _, ...values } = args.values;
     const machineSetup = typeof values.space === "string" ? daemonCommandCopy("setup", home, [["--space", values.space]]) : undefined;
-    try { await withIdpSessionDir(home, () => runMachineManager({ ...args, values: { ...values, "machine-parent": true, "machine-setup-command": machineSetup } }, readApplicationPath, control)); }
+    try {
+      const execution = typeof space === "string" && unit && process.platform === "linux" ? await startHostedExecutor(space, expected).catch(error => {
+        control.send({ kind: "manager-refusal", reason: error.message, code: "start-failed", terminal: true });
+        throw error;
+      }) : undefined;
+      await withIdpSessionDir(home, () => runMachineManager({ ...args, values: { ...values, "machine-parent": true, "machine-setup-command": machineSetup } }, readApplicationPath, { ...control, execution }));
+    }
     finally { unit?.close(); }
   },
 };
