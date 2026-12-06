@@ -107,8 +107,8 @@ export class ReferenceDirect implements ArtifactStoreDirect {
     const durable = (digest: string, id: string) => `${this.durablePrefix(generation)}${hex(digest)}/${token(id, "the upload id")}`;
     return {
       uploadLink: async (uploadId, digest, size) => this.uploadLink(stage(uploadId), digest, size),
-      staged: async (uploadId) => this.head(stage(uploadId)),
-      durable: async (digest, uploadId) => this.head(durable(digest, uploadId)),
+      staged: async (uploadId) => { await this.server.faults.gate?.(); return this.head(stage(uploadId)); },
+      durable: async (digest, uploadId) => { await this.server.faults.gate?.(); return this.head(durable(digest, uploadId)); },
       copy: async (uploadId, digest, etag, guard) => this.copy(stage(uploadId), durable(digest, uploadId), etag, guard),
       rangeLink: async (digest, uploadId, offset, length) => this.rangeLink(durable(digest, uploadId), offset, length),
       removeStaged: async (uploadId, guard) => this.remove(stage(uploadId), guard),

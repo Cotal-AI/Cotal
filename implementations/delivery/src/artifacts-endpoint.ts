@@ -197,6 +197,9 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
           // set's store space.
           const retiring = [previous?.data, previous?.sweeper].filter((c): c is StoreConn => c !== undefined && c !== set.data && c !== set.sweeper);
           return async () => {
+            // The binder calls this after the predecessor's handlers drained; a sweep pass that began on
+            // the replaced set finishes before its store space closes.
+            await stopSweeps.settled();
             closeObjects(previous?.objects);
             for (const conn of retiring) await drainAndClose(conn.nc).catch(() => {});
           };
@@ -253,6 +256,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       verbs.dropStaged();
       const set = installed;
       installed = undefined;
+      await stopSweeps.settled();
       closeObjects(set?.objects);
       if (set) for (const conn of [set.data, set.sweeper]) await drainAndClose(conn.nc).catch(() => {});
     },

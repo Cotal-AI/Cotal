@@ -180,21 +180,21 @@ export async function sweepOnce(deps: SweepDeps): Promise<SweepReport> {
 
 /** Run {@link sweepOnce} every `intervalMs` while `current()` names an installed set and a bound
  *  generation, one sweep at a time. A pass that fails part way is finished by the next one. Returns the
- *  function that stops it. */
+ *  function that stops it, with `settled()`: the pass running now (on whichever set it began with),
+ *  finished. */
 export function startSweeps(opts: {
   intervalMs: number;
   current: () => (Omit<SweepDeps, "emit" | "now"> & { emit: SweepDeps["emit"] }) | undefined;
   log: (line: string) => void;
-}): () => void {
-  let sweeping = false;
+}): (() => void) & { settled: () => Promise<void> } {
+  let pass: Promise<void> | undefined;
   const timer = setInterval(() => {
     const deps = opts.current();
-    if (sweeping || deps === undefined) return;
-    sweeping = true;
-    void sweepOnce(deps)
-      .catch((e: unknown) => opts.log(`! artifacts: the sweep stopped part way (${(e as Error).message}); the next pass finishes it`))
-      .finally(() => { sweeping = false; });
+    if (pass !== undefined || deps === undefined) return;
+    pass = sweepOnce(deps)
+      .then(() => undefined, (e: unknown) => opts.log(`! artifacts: the sweep stopped part way (${(e as Error).message}); the next pass finishes it`))
+      .finally(() => { pass = undefined; });
   }, opts.intervalMs);
   timer.unref?.();
-  return () => clearInterval(timer);
+  return Object.assign(() => clearInterval(timer), { settled: async () => { await pass; } });
 }

@@ -37,6 +37,8 @@ export interface Faults {
   omitChecksum: boolean;
   /** A range is served one byte later than signed. */
   shiftRange: boolean;
+  /** Awaited before a stage or kept-copy read answers: a test pauses a request inside the store. */
+  gate?: () => Promise<void>;
 }
 
 export interface UploadClaims { method: "PUT"; key: string; exp: number; sha256: string; size: number; contentType: string }

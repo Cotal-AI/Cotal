@@ -29,7 +29,7 @@ import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, connectionEvictorCredsKey,
   daemonEndpointKey, deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, readDirectMaterialSnapshot, renewDaemonEndpoint, snapshotMaterialReader,
 } from "@cotal-ai/workspace";
-import { referenceDirectStore, referenceServer, stopReferenceServers, type ReferenceObjectServer } from "@cotal-ai/reference-direct-store";
+import { referenceDirectStore, referenceOpenFacets, referenceServer, stopReferenceServers, type ReferenceObjectServer } from "@cotal-ai/reference-direct-store";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { startDeliveryService, type DeliveryServiceHandle } from "../src/index.js";
 import { directSweep } from "../src/artifact-direct-sweep.js";
@@ -39,7 +39,7 @@ import { DigestLocks } from "../src/artifact-verbs.js";
 import { pickFreePort } from "./_free-port.js";
 import { bindReference } from "./_reference-bind.js";
 
-const EXPECTED_CELLS = 27;
+const EXPECTED_CELLS = 28;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -267,6 +267,28 @@ try {
   const atCopy = await swapped("durable");
   check("possession: the kept copy holds other bytes of the same length with their real SHA-256; commit refuses by name, keeps no pointer, grants no possession",
     atCopy.status === 200 && /copy does not hold the declared bytes/.test(atCopy.out) && atCopy.pointer !== "kept" && /not authorized for that artifact/.test(atCopy.confirm), atCopy);
+
+  // ---- a request paused inside the store while the endpoint is re-adopted ----
+  // The replaced set's store space is closed only after the requests still running on it finish: a
+  // commit held inside the store's stage read finishes on the store it began with.
+  {
+    const bytes = randomBytes(7000);
+    const b = await beginFor(alice, bytes);
+    await fetch(b.upload.url, { method: "PUT", headers: putHeaders(b.upload.headers), body: bytes });
+    let entered!: () => void, release!: () => void;
+    const inside = new Promise<void>((r) => { entered = r; });
+    const opened = new Promise<void>((r) => { release = r; });
+    objectServer.faults.gate = async () => { objectServer.faults.gate = undefined; entered(); await opened; };
+    const committing = commit(alice, b.uploadId);
+    await inside;
+    const facetsBefore = referenceOpenFacets();
+    const renewing = refusal(renewDaemonEndpoint({ auth, servers, space, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!()));
+    await wait(1500);
+    release();
+    const [committed, renewed] = await Promise.all([committing, renewing]);
+    check("a commit paused inside the store while the endpoint is re-adopted finishes on the store it began with, the re-adoption completes, and no store space is left open",
+      committed === "ok" && renewed === "ok" && referenceOpenFacets() === facetsBefore, { committed, renewed, facetsBefore, after: referenceOpenFacets() });
+  }
 
   // ---- revision 2 clients, and the read gate ----
   const r2begin = await refusal(raw(alice, ARTIFACTS_PUT_BEGIN_COMMAND, { name: "x", mediaType: "x/y", size: 10, digest: sha(randomBytes(10)) }));

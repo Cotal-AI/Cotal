@@ -70,8 +70,9 @@ export interface ArtifactStoreSpace {
   /** Present on a store that takes bytes directly. The daemon then reaches the bytes only through this
    *  facet, and the digest-keyed methods above refuse. */
   readonly direct?: ArtifactStoreDirect;
-  /** Release what {@link prove} opened, for a caller that proves once and keeps nothing (the CLI). The
-   *  daemon retires its sets its own way and does not call it. Idempotent. */
+  /** Release what {@link prove} opened. The daemon calls it once nothing uses this space any more: for a
+   *  candidate that is not installed, for a replaced set after its requests and its sweep pass finished,
+   *  and at the endpoint's close. A caller that proves once and keeps nothing calls it too. Idempotent. */
   close?(): void;
 }
 

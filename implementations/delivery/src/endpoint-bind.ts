@@ -357,8 +357,10 @@ export class DaemonEndpointBinder {
     this.unbound = "";
     this.lastRefusal = undefined;
     await this.opts.hold?.("retiring");
-    await retireStores?.().catch(() => { /* a superseded store connection that will not drain is already replaced */ });
+    // The predecessor's handlers drain first, on the stores they began with; only then are those stores
+    // retired, so no request still running loses its store under it.
     if (previous) await this.retire(previous);
+    await retireStores?.().catch(() => { /* a superseded store connection that will not drain is already replaced */ });
     // A quiesce during the retirement awaits ended this generation: what it bound is not serving now.
     if (this.served?.generation !== generation)
       throw new EpEnvelopeError("unavailable", `${endpoint}: the daemon stopped serving its shard while the bind retired its predecessor; nothing is bound`);
