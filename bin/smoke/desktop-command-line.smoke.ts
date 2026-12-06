@@ -1,6 +1,6 @@
 /** The app moves the shell installer's `cotal` launcher onto its own command (one Cotal per computer). */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +23,8 @@ const take = (name: string) => {
 const writeLauncherScript = `${take("shquote")}${take("write_launcher")}write_launcher\n`;
 
 const adoptDefault = (dir: string, app: string, service: Parameters<typeof adoptLauncher>[2]) => adoptLauncher(join(dir, ".local", "bin", "cotal"), app, service);
+const lit = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+const appWrapper = (app: string, kept: string) => `#!/bin/sh\n# Cotal app command\n# Runs the app's command while the app is installed, and the launcher it replaced otherwise.\nif [ -x ${lit(app)} ]; then exec ${lit(app)} "$@"; fi\nexec ${lit(kept)} "$@"\n`;
 const root = mkdtempSync(join(tmpdir(), "dcl-"));
 let cases = 0;
 try {
@@ -54,9 +56,9 @@ try {
     const edited = readFileSync(launcher, "utf8");
     const result = adoptDefault(dir, app, { entry: join(root, "elsewhere", "dist", "cotal.js") });
     assert.equal(result.state, "moved");
-    assert.ok(lstatSync(launcher).isSymbolicLink());
-    assert.equal(readlinkSync(launcher), app);
+    assert.ok(lstatSync(launcher).isFile() && !lstatSync(launcher).isSymbolicLink());
     const kept = (result as { kept: string }).kept;
+    assert.equal(readFileSync(launcher, "utf8"), appWrapper(app, kept), "the launcher is the app's command with a fallback to the kept copy");
     assert.equal(readFileSync(kept, "utf8"), edited, "the replaced launcher is kept, edits and all");
     assert.deepEqual(readdirSync(join(dir, ".local", "bin")).sort(), ["cotal", kept.split("/").pop()!].sort(), "only the kept copy is left beside it");
     assert.deepEqual(adoptDefault(dir, app, undefined), { state: "app" }, "a moved launcher is the app's");
@@ -151,7 +153,7 @@ try {
     const result = adoptInstallerCommands(dir, app, undefined, `${custom}:relative:${join(root, "missing")}:${custom}/:/usr/bin`);
     assert.equal(result.launchers.length, 1);
     assert.equal(result.launchers[0]!.state, "moved");
-    assert.equal(readlinkSync(join(custom, "cotal")), app);
+    assert.equal(readFileSync(join(custom, "cotal"), "utf8"), appWrapper(app, (result.launchers[0] as { kept: string }).kept));
     assert.deepEqual(adoptInstallerCommands(dir, app, undefined, custom), { launchers: [] }, "nothing left to move");
     cases++;
   }
@@ -174,13 +176,88 @@ try {
       if (privileged) console.log("desktop-command-line smoke: running as root, so the unsearchable-folder entries are left out");
       const result = adoptInstallerCommands(dir, app, undefined, `${privileged ? "" : `${join(locked, "bin")}:${locked}/../bin:`}${root}/link/../bin`);
       assert.deepEqual(result.launchers.map(item => item.state === "app" ? "" : item.launcher), [join(root, "deep", "bin", "cotal")]);
-      assert.equal(readlinkSync(join(root, "deep", "bin", "cotal")), app);
+      assert.ok(readFileSync(join(root, "deep", "bin", "cotal"), "utf8").startsWith("#!/bin/sh\n# Cotal app command\n"));
       assert.ok(lstatSync(join(root, "bin", "cotal")).isFile(), "neither a lexically tidied folder nor one the kernel refuses is touched");
     } finally { execFileSync("chmod", ["700", locked]); }
+    cases++;
+  }
+  {
+    // The wrapper runs the app's command while the app is there and the replaced launcher after it is
+    // gone, each through exec, so the command's own exit code and output come through unchanged.
+    const installDir = join(root, "run-share", "cotal");
+    mkdirSync(join(installDir, "bin"), { recursive: true });
+    writeFileSync(join(installDir, "bin", "cotal"), "#!/bin/sh\necho \"shell installation $*\"\nexit 7\n", { mode: 0o755 });
+    mkdirSync(join(installDir, "nodebin"), { recursive: true });
+    writeFileSync(join(installDir, "nodebin", "node"), "#!/bin/sh\n", { mode: 0o755 });
+    const runApp = join(root, "run-app", "bin", "cotal");
+    mkdirSync(join(root, "run-app", "bin"), { recursive: true });
+    writeFileSync(runApp, "#!/bin/sh\necho \"app $*\"\nexit 3\n", { mode: 0o755 });
+    const dir = home("run", installDir);
+    const launcher = join(dir, ".local", "bin", "cotal");
+    assert.equal(adoptDefault(dir, runApp, undefined).state, "moved");
+    const run = () => spawnSync(launcher, ["--version"], { encoding: "utf8" });
+    const present = run();
+    assert.deepEqual([present.status, present.stdout], [3, "app --version\n"], "with the app present its command runs, with its own exit code");
+    rmSync(join(root, "run-app"), { recursive: true });
+    const gone = run();
+    assert.deepEqual([gone.status, gone.stdout], [7, "shell installation --version\n"], "with the app gone the shell installation runs again, with its own exit code");
+    cases++;
+  }
+  {
+    // The app was the first install: there is no launcher to move, so nothing is written and nothing falls back.
+    const dir = home("first");
+    assert.deepEqual(adoptDefault(dir, app, undefined), { state: "app" });
+    assert.deepEqual(readdirSync(join(dir, ".local", "bin")), [], "nothing is created where there was no launcher");
+    cases++;
+  }
+  {
+    // A home an earlier release already moved: a symlink to the app's command with the replaced launcher
+    // kept beside it. The next adoption turns the link into the wrapper and leaves the kept copy as it was.
+    const copy = join(root, "old-share", "cotal");
+    const dir = home("old", copy);
+    const launcher = join(dir, ".local", "bin", "cotal");
+    const original = readFileSync(launcher, "utf8");
+    const keptName = ".cotal-before-app.4242.0123456789ab";
+    const kept = join(dir, ".local", "bin", keptName);
+    writeFileSync(kept, original, { mode: 0o755 });
+    rmSync(launcher);
+    symlinkSync(app, launcher);
+    const result = adoptDefault(dir, app, undefined);
+    assert.deepEqual(result, { state: "moved", launcher, kept });
+    assert.ok(!lstatSync(launcher).isSymbolicLink());
+    assert.equal(readFileSync(launcher, "utf8"), appWrapper(app, kept), "the old symlink form became the wrapper");
+    assert.equal(readFileSync(kept, "utf8"), original, "the kept copy is untouched");
+    assert.deepEqual(readdirSync(join(dir, ".local", "bin")).sort(), ["cotal", keptName].sort(), "nothing else was left behind");
+    assert.deepEqual(adoptDefault(dir, app, undefined), { state: "app" }, "a converted launcher is the app's");
+    cases++;
+  }
+  {
+    // The kept copy of an old symlink is accepted only by its exact shape: two candidates, a kept file that
+    // is not an installer launcher, or a link to some other command all leave the launcher exactly as it is.
+    const copy = join(root, "amb-share", "cotal");
+    const dir = home("ambiguous", copy);
+    const bin = join(dir, ".local", "bin");
+    const launcher = join(bin, "cotal");
+    const original = readFileSync(launcher, "utf8");
+    rmSync(launcher);
+    symlinkSync(app, launcher);
+    writeFileSync(join(bin, ".cotal-before-app.1.aaaaaaaaaaaa"), original);
+    writeFileSync(join(bin, ".cotal-before-app.2.bbbbbbbbbbbb"), original);
+    assert.deepEqual(adoptDefault(dir, app, undefined), { state: "app" }, "two kept launchers: none is chosen");
+    assert.equal(readlinkSync(launcher), app);
+    rmSync(join(bin, ".cotal-before-app.2.bbbbbbbbbbbb"));
+    writeFileSync(join(bin, ".cotal-before-app.1.aaaaaaaaaaaa"), "#!/bin/sh\necho not the installer\n");
+    assert.deepEqual(adoptDefault(dir, app, undefined), { state: "app" }, "a kept file that is not an installer launcher is not used");
+    rmSync(join(bin, ".cotal-before-app.1.aaaaaaaaaaaa"));
+    writeFileSync(join(bin, ".cotal-before-app.1.aaaaaaaaaaaa"), original);
+    rmSync(launcher);
+    symlinkSync(join(root, "elsewhere-cotal"), launcher);
+    assert.deepEqual(adoptDefault(dir, app, undefined), { state: "app" }, "a link to some other command is left alone");
+    assert.equal(readlinkSync(launcher), join(root, "elsewhere-cotal"));
     cases++;
   }
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
-assert.equal(cases, 11);
+assert.equal(cases, 15);
 console.log(`desktop-command-line smoke: ${cases} cases passed`);

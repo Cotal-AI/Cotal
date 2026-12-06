@@ -692,10 +692,19 @@ See the [delivery daemon](delivery-daemon.mdx).
 
 `deliver --spaces` serves several spaces from one delivery process, one lane each, and stands in for
 `--space`. It reads the same manifest file `auth-service --callout-only --spaces` reads, with the
-same refusals. Naming both `--space` and `--spaces` refuses, and so does `--spaces` without
-`--server`, because every lane dials that one broker. `--creds`, `--dev-mint`, `--shard`, `--shards`
-and `deliver pending` refuse with `--spaces`: each lane reads its own space's credential from the
-root, at the location `cotal up` writes it, and runs one shard. The root is `--root <dir>`, or the
+same refusals, and also its version 2 form: one object per space, `{"space": "<s>", "serve":
+["artifacts"]}`, where `serve` is that lane's `--serve`. A version 1 manifest serves no endpoint on any
+lane. Both are read by one parser, so a running host can be moved from one version to the other by
+rewriting the file. A version 2 entry in a version 1 file is refused by name. A lane whose `serve`
+changes is reopened alone; a `serve` that names an endpoint the daemon does not serve refuses that lane
+alone, at its open, as does an artifact store that refuses. A lane that serves `artifacts` resolves its
+store at its open and starts with the endpoint unbound. The host registers nothing itself: the
+endpoint binds once the space's signer holder registers it and asks the lane to adopt its credential,
+and renewals reach the lane the same way, as for `deliver --space --serve artifacts`. Naming both
+`--space` and `--spaces` refuses, and so does `--spaces` without `--server`, because every lane dials
+that one broker. `--creds`, `--dev-mint`, `--shard`, `--shards`, `--serve` and `deliver pending`
+refuse with `--spaces`: each lane reads its own space's credential from the root, at the location
+`cotal up` writes it, runs one shard, and serves what its manifest entry names. The root is `--root <dir>`, or the
 nearest `.cotal/` above the working directory, chosen once at start for every lane.
 
 A lane is the daemon `deliver --space` runs, with the same refusals, credential renewal, lease,

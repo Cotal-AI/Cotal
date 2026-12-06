@@ -43,6 +43,8 @@ await assert.rejects(readDesktopRequest(Readable.from(['{"op":"status"}\n{"op":"
 check("one framed request is decoded", (await readDesktopRequest(Readable.from(['{"op":"status"}\n']))).op === "status");
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+/** Hides /run/user/<uid> from a bridge child, so a configured runtime that cannot be used is refused as on a machine with no per-user directory. */
+const noPerUserRuntime = new URL("fixtures/no-per-user-runtime.mjs", import.meta.url).href;
 const root = mkdtempSync(join(tmpdir(), "cotal-desktop-")); chmodSync(root, 0o700);
 // Restoration-only entries, never a child environment.
 const saved = Object.entries(process.env);
@@ -67,7 +69,7 @@ async function request(value: unknown, opts: { runtime?: boolean | string; daemo
   if (opts.runtime === false) delete env.XDG_RUNTIME_DIR;
   else if (typeof opts.runtime === "string") env.XDG_RUNTIME_DIR = opts.runtime;
   return await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--import", native.preload, "--import", import.meta.resolve("tsx"), join(repo, "bin/cotal.ts"), "daemon", ...(opts.cli ?? ["desktop"]), ...(opts.daemonHome ? ["--daemon-home", opts.daemonHome] : [])], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [...(typeof opts.runtime === "string" ? ["--import", noPerUserRuntime] : []), "--import", native.preload, "--import", import.meta.resolve("tsx"), join(repo, "bin/cotal.ts"), "daemon", ...(opts.cli ?? ["desktop"]), ...(opts.daemonHome ? ["--daemon-home", opts.daemonHome] : [])], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "";
     const deadline = setTimeout(() => { child.kill("SIGKILL"); }, 30_000);
     child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); if (stdout.length > 256 * 1024) child.kill("SIGKILL"); });

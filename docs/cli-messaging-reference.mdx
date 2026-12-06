@@ -167,6 +167,8 @@ or transfer replies to a later chat session.
 The sending principal comes from the selected space's credentials or user login. Its display name
 is the OS login and host, not `COTAL_NAME`. A one-shot sender never registers as a participant.
 The broker and native channel policy still decide which publications are authorized.
+If the selected local stack is stopped, `send` refuses before publishing and prints the same
+runnable restart command as `history` for the recorded project folder.
 
 The transient endpoint never joins the roster and binds no inbox. Direct and role sends read the
 roster without opening the channel registry. Channel sends read both. With the space's recorded

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { mintLifecycleUid } from "@cotal-ai/core";
 import * as auth from "@cotal-ai/auth";
 import {
-  actorLedgerDir, findActorUnified, findInteractiveActor, findManagedActor, grantActor, grantManagedActor,
+  actorLedgerDir, findActorUnified, findInteractiveActor, findManagedActor, grantActor, grantManagedActor, ledgerAuthorizeAgentExchange,
   loadActorLedger, managedActorLedgerDir, revokeManagedActorIf,
   withManagedGrantTransaction, type ManagedGrantTransaction,
 } from "../src/ledger.js";
@@ -238,6 +238,15 @@ try {
     assert.equal(findManagedActor(versionsDir, owner, "worker")?.lifecycleUid, uid);
   });
   putLinked({});
+  // Owner question 6: a linked grant cannot take the legacy exchange path.
+  check("legacy exchange refuses a linked grant after authenticating the actor", () => {
+    const marker = "linked-grant-smoke-marker";
+    putLinked({ tokenHash: auth.hashActorToken(marker) });
+    try {
+      assert.throws(() => ledgerAuthorizeAgentExchange(versionsDir, owner, "linked", marker),
+        /permanent agent link verification is unavailable/);
+    } finally { putLinked({}); }
+  });
   check("version 2 managed lookup preserves its permanent agent and link operation", () => {
     const row = findManagedActor(versionsDir, owner, "linked");
     assert.equal(row?.agentUid, agentUid);

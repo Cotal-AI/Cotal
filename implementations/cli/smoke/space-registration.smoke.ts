@@ -133,10 +133,10 @@ const run = (args: string[], extraEnv: Record<string, string> = {}, cwd = home) 
     child.stderr.on("data", (d) => (stderr += d));
     child.on("close", (status) => done({ status, stdout, stderr }));
   });
-const json = async (args: string[], cwd = home) => {
+const json = async (args: string[], cwd = home, extraEnv: Record<string, string> = {}) => {
   // After a `--` every argument is a name, so --json goes before it.
   const end = args.indexOf("--");
-  const r = await run(end < 0 ? [...args, "--json"] : [...args.slice(0, end), "--json", ...args.slice(end)], {}, cwd);
+  const r = await run(end < 0 ? [...args, "--json"] : [...args.slice(0, end), "--json", ...args.slice(end)], extraEnv, cwd);
   let env: Record<string, any> | undefined;
   try {
     env = JSON.parse(r.stdout);
@@ -1913,18 +1913,23 @@ if (process.platform === "linux") {
       records[0]?.data.code === "TARGET_UNAVAILABLE" && records[0].data.message === stoppedHistory.env?.error?.message &&
       records[0].data.remedy === stoppedHistory.env?.error?.remedy && records[1]?.data.reason === "setup-failed", shown(watch));
   }
+  const noLauncher = { PATH: join(home, "no-global-cli") };
+  const outsideHistory = await json(["history", "news", "--space", "demo"], elsewhere, noLauncher);
+  const restart = outsideHistory.env?.error?.remedy;
+  const command = typeof restart === "string" ? /^start it again with `([^`]+ up --no-manager)` in /.exec(restart)?.[1] : undefined;
   for (const args of [
     ["history", "news", "--server", server],
     ["history", "news", "--server", `${server}/`],
     ["send", "-c", "news", "test", "--server", server],
   ]) {
-    const explicit = await json([...args, "--space", "demo"], elsewhere);
+    const explicit = await json([...args, "--space", "demo"], elsewhere, noLauncher);
     check(`${args.join(" ")} reports the clean stop and restart root just like name-only history`,
-      refused(stoppedHistory, 2, "TARGET_UNAVAILABLE") && refused(explicit, 2, "TARGET_UNAVAILABLE") &&
+      refused(outsideHistory, 2, "TARGET_UNAVAILABLE") && refused(explicit, 2, "TARGET_UNAVAILABLE") &&
       explicit.env?.target?.space === "demo" && explicit.env.target.root === fresh &&
-      explicit.env.error.message === stoppedHistory.env?.error.message && explicit.env.error.remedy === stoppedHistory.env?.error.remedy &&
+      explicit.env.error.message === outsideHistory.env?.error.message && explicit.env.error.remedy === restart &&
       explicit.env.error.message === '"demo" is stopped; its last operation, `cotal down`, completed' &&
-      explicit.env.error.remedy === `start it again with \`cotal up --no-manager\` in ${fresh}`, shown(explicit));
+      command !== undefined && !["cotal", "cotal.cmd", "pnpm cotal"].some(cli => command === `${cli} up --no-manager`) &&
+      restart === `start it again with \`${command}\` in ${fresh}`, { explicit: shown(explicit), history: shown(outsideHistory) });
   }
   const stoppedHistoryOverride = await json(["history", "news", "--space", "demo", "--server", DEAD], elsewhere);
   check("history at a different address still refers to that address, not the stopped stack",

@@ -904,6 +904,8 @@ export function ledgerAuthorizeAgentExchange(
   try { row = readAgentExchangeRow(dir, owner, actor, actorToken); }
   catch { throw deny(); }
   if (!row) throw deny();
+  // Owner question 6: a linked grant cannot take the legacy exchange path.
+  if (row.agentUid !== undefined) throw new Error("permanent agent link verification is unavailable");
   // Post-authentication (the secret matched), so a SPECIFIC refusal is safe on this surface — and
   // required: rechecking the envelope here makes it a STANDING invariant (an operator narrowing or
   // revoking the spawner bites its agents at their next ≤ AGENT_BEARER_TTL_SEC refresh), the same
