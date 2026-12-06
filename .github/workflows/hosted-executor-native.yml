@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 105
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa4151a30e30af803
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
@@ -45,6 +45,7 @@ jobs:
         env:
           CELL: ${{ inputs.cell }}
           HOSTED_EXECUTOR_LOCK_OWNER: hosted-executor-native
+          HOSTED_EXECUTOR_KEEP_CELL: '1'
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -68,11 +69,25 @@ jobs:
           args=("$CELL" --real-systemd --expect-executor)
           if [[ "$CELL" == continuity ]]; then args=(occupied --real-systemd --expect-executor --native-continuity); fi
           if [[ "$CELL" == startup-closure ]]; then args=(idle --real-systemd --expect-executor --startup-closure); fi
+          scratch="$RUNNER_TEMP/native-cell-scratch"
+          evidence="$RUNNER_TEMP/native-cell"
+          mkdir -m 700 "$evidence"
           result=0
-          node --import tsx bin/smoke/hosted-executor-linux-baseline.mjs "$RUNNER_TEMP/fixture/releases" "$RUNNER_TEMP/native-cell" "${args[@]}" || result=$?
+          node --import tsx bin/smoke/hosted-executor-linux-baseline.mjs "$RUNNER_TEMP/fixture/releases" "$scratch" "${args[@]}" || result=$?
+          printf 'source: %s\ncell: %s\nexit: %s\n' "$(git rev-parse HEAD)" "$CELL" "$result" > "$evidence/result.txt"
+          # Only fixture observations belong in the artifact. The scratch tree also holds auth material.
+          for file in seat-events.log claude-wake.json hosted_update_worker.json hosted_update_new.json hosted_update_successor.json; do
+            if [[ -f "$scratch/$file" && ! -L "$scratch/$file" ]]; then cp -- "$scratch/$file" "$evidence/$file"; fi
+          done
+          rm -rf -- "$scratch"
           test ! -e "$HOME/.cotal"
           test ! -e "$HOME/.config/cotal"
           test "$(systemctl --user show -p LoadState --value cotal-daemon.service)" = not-found
           rm -- "$lock/owner"
           rmdir -- "$lock"
           exit "$result"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: hosted-executor-${{ inputs.cell }}
+          path: ${{ runner.temp }}/native-cell/
