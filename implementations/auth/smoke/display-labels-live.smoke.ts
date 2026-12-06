@@ -1,0 +1,179 @@
+/** Run after building. Real device login, built CLI, auth daemon, and broker. */
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { betterAuth } from "better-auth";
+import { memoryAdapter } from "better-auth/adapters/memory";
+import { toNodeHandler } from "better-auth/node";
+import { bearer, deviceAuthorization, jwt } from "better-auth/plugins";
+import { decodeJwt } from "jose";
+import { dialerFor, invokeCommand, registryListingCaller, resolveService, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
+import { userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
+import { establishIdpSession } from "../src/login.js";
+import { loadAuthServiceInfo, loadCalloutAuth } from "../src/store.js";
+import { approveDevice } from "./_device-approval.js";
+
+const suite = createSuite();
+const run = promisify(execFile);
+const temp = mkdtempSync(join(tmpdir(), "cotal-tags-"));
+const root = join(temp, "root"), home = join(temp, "home"), xdg = join(home, "xdg");
+for (const path of [join(root, ".cotal"), home, xdg]) mkdirSync(path, { recursive: true, mode: 0o700 });
+const sandbox = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: xdg });
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
+  COTAL_HOME: home, XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+const bin = join(import.meta.dirname, "../../../bin/dist/cotal.js");
+const server = `nats://127.0.0.1:${await freePort()}`;
+const space = `labels-${process.pid}`;
+const dir = userAuthStateDir(root, space);
+const store = workspaceSecretStore(root);
+const channel = "labels.shared";
+const deadlineMs = 4000;
+const commands = ["label-add", "label-remove", "label-set", "label-list"];
+
+async function cli(...args: string[]) {
+  assertSmokeSandboxDown(sandbox, args, { cwd: root, env });
+  try {
+    const result = await run(process.execPath, [bin, ...args], { cwd: root, env, timeout: 45_000 });
+    return { code: 0, out: result.stdout + result.stderr };
+  } catch (error) {
+    const e = error as { code?: number; stdout?: string; stderr?: string };
+    if (typeof e.code !== "number") throw error;
+    return { code: e.code, out: `${e.stdout ?? ""}${e.stderr ?? ""}` };
+  }
+}
+
+let handler: ReturnType<typeof toNodeHandler>;
+const idp = createServer((req, res) => handler(req, res));
+await new Promise<void>((ready) => idp.listen(0, "127.0.0.1", ready));
+const origin = `http://127.0.0.1:${(idp.address() as AddressInfo).port}`;
+const base = `${origin}/api/auth`;
+const auth = betterAuth({ baseURL: origin, secret: "smoke-only-labels-idp-secret-for-local-test",
+  database: memoryAdapter({ user: [], session: [], account: [], verification: [], jwks: [], deviceCode: [] }),
+  emailAndPassword: { enabled: true },
+  plugins: [jwt({ jwt: { issuer: origin, audience: origin } }), bearer(), deviceAuthorization({ expiresIn: "2m", interval: "1s", validateClient: (id) => id === "cotal-cli" })],
+});
+handler = toNodeHandler(auth);
+
+async function signUp(name: string) {
+  const { headers, response } = await auth.api.signUpEmail({ returnHeaders: true,
+    body: { email: `${name}@example.test`, password: "smoke-only-password", name } });
+  return { sub: response.user.id, cookie: headers.get("set-cookie")!.split(";")[0]! };
+}
+
+async function connectAs(person: Awaited<ReturnType<typeof signUp>>, caller: EpCaller) {
+  const jwtRes = await fetch(`${base}/token`, { headers: { cookie: person.cookie } });
+  assert.equal(jwtRes.status, 200);
+  const { token: idpToken } = await jwtRes.json() as { token: string };
+  const info = loadAuthServiceInfo(dir)!;
+  const exchange = await fetch(`${info.url}/exchange`, {
+    method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` },
+    body: JSON.stringify({ idpToken, actor: caller.actor }),
+  });
+  assert.equal(exchange.status, 200, "the real auth exchange must accept the person");
+  const { token } = await exchange.json() as { token: string };
+  const sentinelCreds = (await loadCalloutAuth(store, space))!.sentinelCreds;
+  const opts = standaloneConnectOpts({ bearer: token, sentinelCreds, tls: false });
+  const nc = await dialerFor(server)({ ...opts, servers: server, reconnect: false });
+  connections.push(nc);
+  const issued = await registryListingCaller(nc, space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
+  assert.ok(issued, "ordinary user-auth listing issuance already exists");
+  const service = await resolveService(nc, space, "auth", caller, { optionalCommands: commands, commands, deadlineMs });
+  return { nc, issued, service, call: (command: string, args: Record<string, unknown>, useIssued = true) =>
+    invokeCommand(nc, space, service, command, args, { deadlineMs, ...(useIssued ? { caller: issued } : {}) }) };
+}
+
+const connections: Awaited<ReturnType<ReturnType<typeof dialerFor>>>[] = [];
+
+async function checkEdits(alpha: Awaited<ReturnType<typeof connectAs>>, beta: Awaited<ReturnType<typeof connectAs>>) {
+  async function check(label: string, call: Promise<Awaited<ReturnType<typeof alpha.call>>>, expected: unknown) {
+    const result = await call.catch((e: unknown) => e);
+    try { assert.deepEqual((result as Awaited<typeof call>).reply?.data, expected); suite.check(label, true); }
+    catch { suite.check(label, false, result); }
+  }
+  await check("direct alpha adds to the CLI's labels", alpha.call("label-add", { channel, tag: "status:old" }),
+    { channel, labelVersion: 2, status: "stored" });
+  await check("direct beta replaces alpha's value", beta.call("label-set", { channel, tag: "status:new" }),
+    { channel, labelVersion: 3, status: "stored" });
+  await check("direct beta removes the CLI's label", beta.call("label-remove", { channel, tag: "triage" }),
+    { channel, labelVersion: 4, status: "stored" });
+  await check("direct alpha lists the shared version", alpha.call("label-list", { channel }),
+    { channel, labelVersion: 4, labels: ["status:new"] });
+  await check("other channel version starts independently", alpha.call("label-add", { channel: "labels.other", tag: "triage" }),
+    { channel: "labels.other", labelVersion: 1, status: "stored" });
+  await check("other channel leaves the original version alone", alpha.call("label-list", { channel }),
+    { channel, labelVersion: 4, labels: ["status:new"] });
+}
+
+async function refused(call: ReturnType<Awaited<ReturnType<typeof connectAs>>["call"]>) {
+  try { return (await call).reply.error?.code === "permission-denied"; }
+  catch (error) { return (error as { code?: string }).code === "permission-denied"; }
+}
+
+try {
+  const open = await cli("up", "--open", "--no-manager", "--server", server, "--space", space);
+  assert.equal(open.code, 0, open.out);
+  const unsupported = await cli("tags", "list", channel, "--space", space, "--json");
+  suite.check("the built CLI names unsupported open mode", unsupported.code === 2 && /display labels/i.test(unsupported.out), unsupported);
+  const down = await cli("down", "--yes");
+  assert.ok(down.code === 0 || down.code === 4, down.out);
+  const up = await cli("up", "--user-auth", "--idp", base, "--detach", "--no-manager", "--server", server, "--space", space);
+  assert.equal(up.code, 0, up.out);
+  const [alpha, beta] = await Promise.all([signUp("alpha"), signUp("beta")]);
+  await establishIdpSession({ dir: home, idpUrl: base, clientId: "cotal-cli", onPrompt: (p) => approveDevice({ base, origin, cookie: alpha.cookie }, p.userCode) });
+  const ownerSecret = (await loadOwnerSecret(store, space))!;
+  const grant = (person: typeof alpha, actor: string, scope: string[], allowSubscribe: string[], lifecycleUid?: string) => {
+    const owner = deriveOwnerForIdpSubject(ownerSecret, origin, person.sub);
+    const row = grantActor(dir, { owner, actor, scope, allowSubscribe, allowPublish: [], ...(lifecycleUid ? { lifecycleUid } : {}) });
+    return { owner, actor, uid: row.lifecycleUid! };
+  };
+  const a = grant(alpha, "cli", [], [">"]);
+  const old = await connectAs(alpha, a);
+  const upgrade = await cli("tags", "list", channel, "--json");
+  suite.check("an older credential is refused with sign-in guidance", upgrade.code === 2 && /sign in again/i.test(upgrade.out), upgrade);
+  grant(alpha, "cli", ["tags"], [">"], a.uid);
+  const add = await cli("tags", "add", `#${channel}`, "triage", "--plain");
+  const list = await cli("tags", "list", channel, "--plain");
+  const duplicate = await cli("tags", "add", channel, "triage", "--json");
+  const json = await cli("tags", "list", channel, "--json");
+  console.log("add:", add.out.trim(), "\nlist:", list.out.trim());
+  suite.check("signed-in built CLI adds", add.code === 0 && add.out.includes(`saved for #${channel} (label version 1)`), add);
+  suite.check("signed-in built CLI lists in plain", list.code === 0 && list.out.includes(`#${channel} (label version 1)`) && /^triage$/m.test(list.out), list);
+  suite.check("built CLI reports a no-op in JSON", duplicate.code === 0 && /"outcome":"no-op"/.test(duplicate.out), duplicate);
+  suite.check("built CLI lists in JSON", json.code === 0 && /"labels":\["triage"\]/.test(json.out), json);
+  suite.check("invalid target and bare set are usage errors", (await cli("tags", "list", "labels.*")).code === 1 && (await cli("tags", "set", channel, "triage")).code === 1);
+  const first = await connectAs(alpha, a);
+  const b = grant(beta, "cli", ["tags"], [">"]);
+  const second = await connectAs(beta, b);
+  const limited = await connectAs(beta, grant(beta, "limited", ["tags"], ["elsewhere"]));
+  const noTags = await connectAs(beta, grant(beta, "no_tags", [], [">"]));
+  await checkEdits(first, second);
+  for (const command of commands) {
+    const args = { channel, ...(command === "label-list" ? {} : { tag: "test:refused" }) };
+    suite.check(`${command}: no tags, despite a live describe and channel access`, await refused(noTags.call(command, args)));
+    suite.check(`${command}: tags without channel read`, await refused(limited.call(command, args)));
+  }
+  suite.check("an already connected credential does not inherit tags", await refused(old.call("label-list", { channel })) && !old.nc.isClosed());
+  suite.check("legacy rail does not acquire label access", await refused(first.call("label-list", { channel }, false)));
+  grant(alpha, "cli", [], [">"], a.uid);
+  suite.check("fresh call is refused after tags withdrawal on the same connection", await refused(first.call("label-list", { channel })) && !first.nc.isClosed());
+  grant(beta, "cli", ["tags"], ["elsewhere"], b.uid);
+  suite.check("fresh call is refused after read withdrawal on the same connection", await refused(second.call("label-add", { channel, tag: "refused" })) && !second.nc.isClosed());
+  grant(beta, "limited", ["tags"], [">"], limited.issued.uid);
+  suite.check("current widening cannot enlarge the original read ceiling", await refused(limited.call("label-list", { channel })));
+} catch (error) {
+  suite.check("display labels live fixture completed", false, error);
+} finally {
+  await Promise.all(connections.map((nc) => nc.close()));
+  const stop = await cli("down", "--yes");
+  await new Promise<void>((done) => idp.close(() => done()));
+  if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
+  else suite.check("fixture shutdown confirmed", false, stop);
+}
+suite.finish();
