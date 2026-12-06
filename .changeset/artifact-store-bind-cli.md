@@ -3,7 +3,6 @@
 "@cotal-ai/core": minor
 "@cotal-ai/workspace": minor
 "@cotal-ai/delivery": minor
-"@cotal-ai/artifact-store-s3": minor
 ---
 
 `cotal artifacts store` shows and changes where a space's artifacts are stored. `bind s3` proves the

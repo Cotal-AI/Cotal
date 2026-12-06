@@ -29,8 +29,7 @@
       "@cotal-ai/connector-codex",
       "@cotal-ai/pi",
       "@cotal-ai/auth",
-      "@cotal-ai/registry",
-      "@cotal-ai/artifact-store-s3"
+      "@cotal-ai/registry"
     ]
   ],
   "linked": [],

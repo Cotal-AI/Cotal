@@ -113,12 +113,20 @@ and the bytes go between the caller and the bucket.
 
 ### Setting it up
 
-Install the store, then bind the space to a bucket from the space's root on the broker host:
+The store's package is not on npm yet. Build it from a Cotal checkout at the same version as your
+`cotal`, add the packed folder as an extension, then bind the space to a bucket from the space's root
+on the broker host:
 
 ```bash
-cotal ext add @cotal-ai/artifact-store-s3
+pnpm install && pnpm --filter @cotal-ai/artifact-store-s3... build
+npm pack extensions/artifact-store-s3 --pack-destination /tmp/s3-store
+mkdir /tmp/s3-store/pkg && tar xzf /tmp/s3-store/*.tgz -C /tmp/s3-store/pkg --strip-components=1
+cotal ext add /tmp/s3-store/pkg
 cotal artifacts store bind s3 --bucket <name> --region <region> --credentials <file>
 ```
+
+An extension added from a folder keeps that source across `cotal update`, so rebuild and add it again
+after updating `cotal`.
 
 Add `--endpoint <origin>` and `--path-style` for a service other than AWS, and `--link-ttl <seconds>`
 for links shorter than 300 seconds. The credentials file is JSON with one key pair per role,

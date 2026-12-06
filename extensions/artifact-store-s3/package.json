@@ -3,6 +3,7 @@
   "description": "Cotal artifact store for any S3-compatible service: artifact bytes go straight between clients and the bucket by short-lived signed link, never through the delivery daemon or the broker.",
   "version": "0.197.1",
   "license": "Apache-2.0",
+  "private": true,
   "repository": {
     "type": "git",
     "url": "https://github.com/Cotal-AI/Cotal.git",
