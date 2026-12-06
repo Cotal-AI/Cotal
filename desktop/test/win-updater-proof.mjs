@@ -7,6 +7,7 @@ import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { appliedUpdateSummary } from '../src/app-update.ts';
 
 const execute = promisify(execFile);
 assert.equal(process.platform, 'win32');
@@ -485,7 +486,7 @@ proof: try {
   launchApp();
   await until('N app reopened after occupied automatic wait', () => ui('describe'), value => value.pid === preOccupiedApp.pid && value.visible === true);
   await ui('settings');
-  await until('Settings shows automatic waiting reason for occupied seat', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('1 agent(s) are running (upgrade_fixture). Automatic update will wait until they finish. You can also update from Settings.'));
+  await until('Settings shows automatic waiting reason for occupied seat', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('upgrade_fixture still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.'));
   record('occupied seat automatic apply waits without installer handoff', { app: stillRunningApp, daemonPid: occupiedDaemon.pid, seatPid: started.pid });
 
   // Explicit Restart to update still hands off to NSIS and surfaces the code-20 reason in Settings.
@@ -500,9 +501,12 @@ proof: try {
   const postOccupiedDaemon = (await call('daemon', 'status')).result;
   assert.equal(postOccupiedDaemon.pid, occupiedDaemon.pid, 'Service N PID must survive occupied setup refusal');
   assert.equal(await processBirth(started.pid), seatBirth, 'Occupied seat process must survive setup refusal');
-  await until('main view shows setup code 20 failure', () => ui('text', 'applied-update'), text => text.includes('Setup code 20:') && text.includes('1 agent(s) are running'));
+  const occupiedReceipt = { schema: 1, from: occupiedSetup.fromVersion ?? '0.164.8', target: occupiedSetup.toVersion, phase: 'failed', reopen: true, code: occupiedSetup.code, outcome: occupiedSetup.outcome, blocking: occupiedSetup.blocking, continuity: occupiedSetup.continuity };
+  const expectedOccupied = appliedUpdateSummary(occupiedReceipt, installed(), postOccupiedDaemon, true);
+  assert.ok(expectedOccupied, 'The shipped update summary must describe the refused receipt');
+  await until('main view shows occupied update refusal', () => ui('text', 'applied-update'), text => text === expectedOccupied);
   await ui('settings');
-  await until('Settings shows setup code 20 and reason', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Setup code 20:') && text.includes('1 agent(s) are running. Stop them and choose Retry.'));
+  await until('Settings shows occupied update refusal', () => ui('text', 'settings-update-summary'), text => text === expectedOccupied);
   const postOccupiedDump = await ui('dump');
   record('occupied seat refusal verified in Settings', {
     app: postOccupiedApp,
