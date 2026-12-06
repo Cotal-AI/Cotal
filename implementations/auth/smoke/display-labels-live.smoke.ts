@@ -13,7 +13,7 @@ import { toNodeHandler } from "better-auth/node";
 import { bearer, deviceAuthorization, jwt } from "better-auth/plugins";
 import { decodeJwt } from "jose";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { createSpaceAuth, dialerFor, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, resolveService, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
+import { chatSubject, createSpaceAuth, dialerFor, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, resolveService, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
 import { authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
@@ -177,6 +177,45 @@ async function checkHistory(expected: readonly EpCaller[]) {
   } finally { await reader.close(); }
 }
 
+async function checkPurge() {
+  const purge = await cli("channel", "remove", channel, "--purge", "--yes", "--plain");
+  suite.check("the built CLI confirms display labels were cleared by purge", purge.code === 0 && /Display labels:\s+cleared/.test(purge.out), purge);
+  const recreated = await cli("channel", "set", channel, "--desc", "After purge", "--plain");
+  assert.equal(recreated.code, 0, recreated.out);
+  const after = await cli("tags", "list", channel, "--json");
+  suite.check("recreating a purged channel shows no pre-purge labels", after.code === 0 && after.out.includes('"labels":[]'), after);
+}
+
+async function checkPartialPurge(caller: EpCaller) {
+  const keys = (await loadServiceKeys(store, space))!;
+  const bucket = `cotal_display_labels_${space}`;
+  const names = ["purge.partial-plain", "purge.partial-json"];
+  const writer = await openAuthorityClient({ server, space, dataAccount: keys.dataAccount, log: console.error,
+    label: "smoke:label-purge-fixture", grants: id => ({ publish: names.flatMap(name => [
+      `$KV.${bucket}.channel.${name}`, chatSubject(space, caller.owner, caller.actor, name),
+    ]), subscribe: [`_INBOX_${id}.>`] }) });
+  try {
+    for (const [index, name] of names.entries()) {
+      const seed = await cli("channel", "set", name, "--desc", "Partial purge fixture", "--plain");
+      assert.equal(seed.code, 0, seed.out);
+      const bytes = new TextEncoder().encode("{}");
+      const history = chatSubject(space, caller.owner, caller.actor, name);
+      await writer.nc.request(history, bytes, { timeout: 3000 });
+      await writer.nc.request(`$KV.${bucket}.channel.${name}`, bytes, { timeout: 3000 });
+      const partial = await cli("channel", "remove", name, "--purge", "--yes", index === 0 ? "--plain" : "--json");
+      if (index === 0) {
+        suite.check("plain purge reports partial when display label cleanup is unconfirmed", partial.code === 4 &&
+          /1 messages removed, but display label cleanup was not confirmed/.test(partial.out), partial);
+      } else {
+        const reply = JSON.parse(partial.out.trim());
+        suite.check("JSON purge identifies the confirmed history and unconfirmed label cleanup", partial.code === 4 && reply.outcome === "partial" &&
+          reply.error?.code === "OPERATION_PARTIAL" && /display label cleanup was not confirmed/.test(reply.error?.message) &&
+          reply.changed?.some((change: { kind: string; purged?: number }) => change.kind === "channel-history" && change.purged === 1), partial);
+      }
+    }
+  } finally { await writer.close(); }
+}
+
 try {
   const open = await cli("up", "--open", "--no-manager", "--server", server, "--space", space);
   assert.equal(open.code, 0, open.out);
@@ -256,6 +295,7 @@ try {
   grant(alpha, "cli", ["admin", "tags"], [">"], a.uid);
   const remove = await cli("channel", "remove", channel, "--yes", "--plain");
   assert.equal(remove.code, 0, remove.out);
+  suite.check("plain removal explicitly says display labels were kept", /Display labels:\s+kept/.test(remove.out), remove);
   const absent = await cli("tags", "list", channel, "--json");
   suite.check("a saved label record does not surface a removed channel", absent.code === 2 && absent.out.includes("TARGET_NOT_FOUND"), absent);
   const recreate = await cli("channel", "set", channel, "--desc", "Recreated channel", "--plain");
@@ -263,6 +303,8 @@ try {
   const restored = await cli("tags", "list", channel, "--json");
   suite.check("plain removal preserves labels and version on name reuse", restored.code === 0 && /"labelVersion":5/.test(restored.out) &&
     /"labels":\["managed","status:new"\]/.test(restored.out), restored);
+  await checkPurge();
+  await checkPartialPurge(a);
   await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check);
 } catch (error) {
   suite.check("display labels live fixture completed", false, error);

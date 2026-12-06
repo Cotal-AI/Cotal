@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { isReachable, mintLifecycleUid, type EpCaller, type IssuedCaller } from "@cotal-ai/core";
+import { clearChannel, isReachable, mintLifecycleUid, type EpCaller, type IssuedCaller } from "@cotal-ai/core";
 import { awaitBrokerReady, createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 import type { DisplayLabelAccess, DisplayLabelAuthority, DisplayLabelBoundary, DisplayLabelOperation,
@@ -139,6 +139,33 @@ async function race({ cell, hook, open }: Fixture, labels: Store, first: EpCalle
   await cell(`race ${second.actor} re-reads and adds without loss`, [await pending, attempts], [result("stored", 2, ["first", "second"]), 2], c,
     [one, row(c, 2, ["first", "second"], add("second"), second)]);
   hook(undefined);
+}
+
+async function purgeFences({ nc, open }: Fixture, labels: Store, servers: string) {
+  const otherSpace = await open("other-space");
+  for (const [channel, initialVersion] of [["purge-labeled", 1], ["purge-never-labeled", 0]] as const) {
+    const t = target(channel);
+    if (initialVersion) assert.deepEqual(await labels.execute(a, t, add("old")), result("stored", 1, ["old"]));
+    assert.deepEqual(await otherSpace.execute(b, t, add("separate")), result("stored", 1, ["separate"]));
+    const gap = hold();
+    const original = nc.request;
+    nc.request = async (subject, data, opts) => {
+      if (subject === `$KV.${BUCKET}.channel.${channel}`) await gap.pause();
+      return original.call(nc, subject, data, opts);
+    };
+    const pending = labels.execute(a, t, add("stale"));
+    try {
+      await gap.expect(pending);
+      await clearChannel({ servers, space: SPACE, channel });
+    } finally { nc.request = original; gap.release(); }
+    const old = await pending;
+    const after = await labels.execute(b, t, list);
+    suite.check(`${channel}: purge fences an already admitted broker write`, old.kind === "conflict" &&
+      isDeepStrictEqual(after, result("listed", initialVersion + 1, [])), { old, after });
+    const separate = await otherSpace.execute(b, t, list);
+    suite.check(`${channel}: purge leaves the same name in another space alone`,
+      isDeepStrictEqual(separate, result("listed", 1, ["separate"])), separate);
+  }
 }
 
 async function setRace({ cell, hook }: Fixture, labels: Store) {
@@ -346,13 +373,14 @@ try {
   await bounds(fx, labels);
   await foreign(fx, labels);
   await unknown(fx, labels);
+  await purgeFences(fx, labels, servers);
 } catch (error) {
   suite.check("display label smoke", false, error);
 } finally {
   await nc?.close();
   await killAndAwaitExit(broker);
   cleanup();
-  const expected = 142;
+  const expected = 146;
   const count = suite.passed() + suite.failed();
   if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
   suite.finish();
