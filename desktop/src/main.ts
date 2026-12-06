@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
+import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -132,6 +132,11 @@ let updateServiceWaitSince: number | undefined;
 let updateWaitStarted: number | undefined;
 let verifiedUpdate: AppUpdateReceipt | undefined;
 function updateProgress(): { text: string; failed?: true; startedAt?: number } | undefined {
+  if (continuityLoss(appliedUpdate)) return;
+  if (appliedUpdate?.phase === "installed" && appliedUpdate !== verifiedUpdate && appVersion === appliedUpdate.target && (appliedUpdate.continuity?.state === "pending" || appliedUpdate.continuity?.state === "unconfirmed")) {
+    if (updateServiceWaitSince !== undefined && Date.now() - updateServiceWaitSince >= 30_000) return { text: "Couldn't restart the background service.", failed: true };
+    return appliedUpdateProgress(appliedUpdate, serviceStatus);
+  }
   const failedConnector = Array.isArray(serviceStatus?.managers) && serviceStatus.managers.find(manager => manager?.hostingIntent !== false && manager?.state === "refused" && manager.startupFailure === "connector-generation-mismatch");
   if (failedConnector) return { text: `Couldn't update agent app connectors for ${failedConnector.space}.`, failed: true };
   const repair = connectorRepairProgress(serviceStatus);
@@ -146,6 +151,8 @@ function updateProgress(): { text: string; failed?: true; startedAt?: number } |
 }
 /** One reading of the status frame for the sidebar word, its dot, and the tray. */
 function readSurface(anyConnected: boolean): SurfaceState {
+  const loss = continuityLoss(appliedUpdate);
+  if (loss && appVersion === appliedUpdate?.target) return { word: "Updated", dot: "problem", title: loss, description: "" };
   const progress = updateProgress();
   if (progress && !progress.failed) return { word: "Updating", dot: "waiting", title: "Cotal is being updated", description: progress.text };
   if (progress?.failed) return { word: "Repair needed", dot: "problem", title: "Cotal couldn't finish updating", description: progress.text };
@@ -406,7 +413,7 @@ function renderSettings(): void {
   el("update-banner").hidden = !noticeAllowed || settingsOpen || !latest || Boolean(updateProgress()) || updateStillClosing(appliedUpdate);
   text("settings-computer", savedComputerName);
   text("settings-versions", `App ${appVersion ?? "Unavailable"} · Service ${daemonVersion}`);
-  const applied = appliedUpdate && appliedUpdate === verifiedUpdate ? `Updated to Cotal ${appliedUpdate.target}.` : appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus);
+  const applied = continuityLoss(appliedUpdate) ?? (appliedUpdate && appliedUpdate === verifiedUpdate ? `Updated to Cotal ${appliedUpdate.target}.` : appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates));
   // While setup is interrupted after it stopped partway, the recovery card says this with its button.
   const onCard = problem === "SETUP_INTERRUPTED" && stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) !== undefined;
   el("applied-update").hidden = !applied || onCard || Boolean(updateProgress());
@@ -450,7 +457,12 @@ function renderSettings(): void {
   if (checking) {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
-  } else if (appUpdaterConfigured()) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
+  } else if (appUpdaterConfigured()) {
+    if (appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""))) {
+      text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates) ?? "");
+      el("settings-update-summary").dataset.updateState = appUpdate!.phase;
+    } else renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
+  }
   else {
     text("settings-update-summary", releaseRow?.summary ?? (updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : ""));
     delete el("settings-update-summary").dataset.updateState;
@@ -899,9 +911,12 @@ function showStage(next: Stage, focus = false): void {
   else updateWaitStarted = undefined;
   const issue = problem === "SETUP_RUNNING" ? undefined : problem === "NOT_ANSWERING" ? problem : surface.word === "Disk full" ? "DISK_FULL" : serviceAvailability === "stopped" && !problem ? "SERVICE_STOPPED" : problem ?? (!setupActive && applicationRefusals.get(selectedSpace()) === "missing" ? "NO_AVAILABLE_CONNECTOR" : !setupActive && upgradeNeeded && !(finished && runningAgents() !== undefined) && (selectedSpace() || computerAccount?.hostSupport === "supported" || watchMode === "refused-unknown-op" || watchMode === "version-mismatch") ? "VERSION_MISMATCH" : undefined);
   const networkLoss = surface.title === CONNECTION_COPY.offline.title || surface.title === CONNECTION_COPY.unreachable.title;
-  const recovery = updating ? updating.failed ? { title: surface.title, description: updating.text, action: "repair", label: "Repair" } : undefined
+  const recovery = continuityLoss(appliedUpdate) ? undefined : updating ? updating.failed ? { title: surface.title, description: updating.text, action: "repair", label: "Repair" } : undefined
     : issue && !networkLoss && !needsSignIn ? (issue === "SETUP_INTERRUPTED" ? stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) : undefined) ?? refusalView(issue, applications) : undefined;
-  if (updating) {
+  if (continuityLoss(appliedUpdate)) {
+    title = surface.title;
+    description = surface.description;
+  } else if (updating) {
     title = surface.title;
     description = surface.description;
     for (const id of ["sign-in-panel", "space-panel", "connect-panel", "setup-progress", "connected-panel", "refresh"]) el(id).hidden = true;
@@ -1598,6 +1613,20 @@ function observeMissingService(error: unknown): void {
     computerAccount = { idpUrl: detailIdp, ...(detailLabel ? { label: detailLabel } : {}), mode: "account", hostSupport: "unknown", spaces: [] };
   }
 }
+
+function observeUpdateServiceGap(error: unknown): boolean {
+  if (appliedUpdate?.phase !== "installed" || appliedUpdate === verifiedUpdate || appVersion !== appliedUpdate.target || continuityLoss(appliedUpdate)) return false;
+  if (!(error instanceof DaemonRefusal) || !["NOT_RUNNING", "SERVICE_STOPPED", "NOT_ANSWERING", "DAEMON_LOST"].includes(error.native ?? error.code)) return false;
+  updateServiceWaitSince ??= Date.now();
+  serviceAvailability = undefined;
+  ready = false;
+  serviceStatus = undefined;
+  clearDetails();
+  notice("");
+  showStage(stage);
+  buttons();
+  return true;
+}
 /** The window already knows a removed service is gone, so the pill says Not set up before the next status read. */
 function markServiceRemoved(): void {
   serviceAvailability = "not-set-up";
@@ -1669,6 +1698,7 @@ function startStatusWatch(): void {
       return;
     }
     if (!busy && !loginActive && !setupActive) {
+      if (observeUpdateServiceGap(error)) return;
       observeMissingService(error);
       ready = false; serviceStatus = undefined; renderSettings();
       if (showServiceWord()) { statusProblem = false; problem = undefined; upgradeNeeded = false; if (!listOpened) stageBeforeService = stage; listOpened = true; showStage("finished"); buttons(); return; }
@@ -1696,6 +1726,7 @@ async function refresh(afterPowerCheck = false): Promise<boolean | void> {
   } catch (error) {
     if (!current()) return;
     if (error instanceof DaemonRefusal && error.code === "SETUP_RUNNING") { problem = "SETUP_RUNNING"; showStage(stage); return; }
+    if (observeUpdateServiceGap(error)) return;
     observeMissingService(error);
     selectionPending = false;
     ready = false; serviceStatus = undefined; renderSettings();
