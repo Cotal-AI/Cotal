@@ -1,21 +1,21 @@
 import assert from "node:assert/strict";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { decide, pin, reply, silent } from "./_channel-tag-decision-fixture.js";
-import { alice, effectFixture, rule } from "./channel-tag-decision-effects.js";
+import type { DecisionCut } from "../src/channel-tag-gates.js";
+import type { TagProfile } from "../src/channel-tag-profiles.js";
+import { decide, pin, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { alice, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
+
+const emptyGuarantee = (cut: DecisionCut) => ({ position: cut.snapshot.revision, native: [], service: null, window: null });
 
 async function neutral(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const denied of [false, true]) {
     const trace: string[] = [];
     // STAND-IN: stable, ordered prerequisite generations. No path is affected in R23.
-    const effects = {
-      generations: () => { trace.push("generations"); return { authority: "a1", sources: "s1", effect: "e1" }; },
-    };
+    const effects = { ...pathAuthority([]),
+      generations: () => { trace.push("generations"); return { authority: "a1", sources: "s1", effect: "e1" }; } };
     const extraEvidence = { gate6: effects, effectiveTags: () => !denied };
-    const guarantee = (cut: Parameters<NonNullable<Parameters<typeof effectFixture>[2]["guarantee"]>>[0]) => ({
-      position: cut.snapshot.revision, native: [], service: null, window: null,
-    });
     const { f, withVisibility } = await effectFixture(broker, account, {
-      rules: [rule("01", { tags: ["team:eng", "missing"] })], guarantee, extraEvidence,
+      rules: [rule("01", { tags: ["team:eng", "missing"] })], guarantee: emptyGuarantee, extraEvidence,
     });
     try {
       const original = await f.register(alice, "7");
@@ -53,6 +53,107 @@ async function neutral(broker: HostedAuthFixture, account: HostedAuthAccount) {
   }
 }
 
+type Right = ReturnType<typeof fact>;
+type Control = { kind: "close" | "hold"; profile: string | null; lineage: string | null; placement: string; generation: string; rights: readonly Right[] };
+type Operation = { space: string; key: string; attempt: string; owner: string; fence: number };
+type Trace = readonly [string, Control?, Operation?];
+
+// STAND-IN: the fixture models intent, ownership, application, and retirement, with foreign or
+// unexplained closures distinct from this operation's. It exposes no decision outcome.
+function pathAuthority(trace: Trace[], options: { fail?: string } = {}) {
+  const installed = new Map<string, Operation>();
+  return {
+    generations: () => { trace.push(["generations"]); return { authority: "a1", sources: "s1", effect: "e1" }; },
+    register: async (operation: Operation, intents: readonly Control[]) => {
+      for (const intent of intents) trace.push(["register", intent, operation]);
+      return true;
+    },
+    acquire: async (operation: Operation, intent: Control) => {
+      trace.push(["acquire", intent, operation]);
+      if (options.fail === intent.placement) return false;
+      installed.set(JSON.stringify(intent), operation);
+      return true;
+    },
+    inspect: (cut: DecisionCut, intent: Control) => {
+      assert.equal(cut.snapshot.head.space.length > 0, true);
+      trace.push(["inspect", intent]);
+      return { generation: intent.generation, owner: installed.get(JSON.stringify(intent)) ?? "absent" as const };
+    },
+    retire: async (operation: Operation, intent: Control, fenced: number) => {
+      trace.push(["retire", intent, operation]);
+      assert.equal(fenced, operation.fence + 1);
+      assert.deepEqual(installed.get(JSON.stringify(intent)), operation);
+      installed.delete(JSON.stringify(intent));
+    },
+  };
+}
+
+function operationOf(f: Fixture, original: Creator, before: Awaited<ReturnType<Fixture["read"]>>): Operation {
+  return { space: before.head.space, key: original.key, attempt: original.attempt, owner: f.authority.owner, fence: before.head.fence };
+}
+
+async function assertNoEdit(f: Fixture, before: Awaited<ReturnType<Fixture["read"]>>, appends: number) {
+  assert.deepEqual((await f.read()).head.policy, before.head.policy, "no policy, tag or revision change");
+  assert.equal((await f.manager.streams.info(f.stream)).state.messages, before.position + appends, "no audit or charge");
+  assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.stream]);
+}
+
+const policyClose = (right: Right): Control => ({ kind: "close", profile: null, lineage: null,
+  placement: "policy-reader", generation: "policy-reader-1", rights: [right] });
+
+async function withdrawal(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const owner = fact(alice), reader = fact(worker);
+  const profile: TagProfile = { id: "old", principal: worker, state: "current", lineage: "old-1", placements: ["native"],
+    ceiling: [reader], accepted: [reader], controlled: true, paths: [{ placement: "native", kind: "native", generation: "g1",
+      controlled: true, downstream: null, rows: [{ fact: reader, subject: "fixture.read.build" }] }] };
+  const close = policyClose(reader);
+  const nativeClose: Control = { kind: "close", profile: "old", lineage: "old-1", placement: "native", generation: "g1", rights: [reader] };
+  for (const variant of ["native", "native-refuses", "mediated"] as const) {
+    const trace: Trace[] = [];
+    const gate6 = pathAuthority(trace, { fail: variant === "native-refuses" ? "native" : undefined });
+    const profiles = variant === "mediated" ? [] : [profile];
+    const controls = variant === "mediated" ? [close] : [close, nativeClose];
+    const { f, withVisibility } = await effectFixture(broker, account, {
+      rules: [rule("01", { tags: [], except: ["team:eng"] })], grants: [grant("owner", owner)], profiles,
+      guarantee: emptyGuarantee, extraEvidence: { gate6 },
+    });
+    try {
+      const original = await f.register(alice, "7");
+      const basis = await pin(f), before = await f.read();
+      const operation = operationOf(f, original, before);
+      const seen = await decide(f, original, basis).catch((error: unknown) => error);
+      const expectedTrace: Trace[] = [["generations"], ...controls.map((control) => ["register", control, operation] as const),
+        ...controls.map((control) => ["acquire", control, operation] as const), ["generations"],
+        ...controls.map((control) => ["inspect", control] as const)];
+      if (variant === "native-refuses") {
+        const terminal = { kind: "stop", reason: "K", phase: "projected", ceiling: "cap-2", revision: "7",
+          at: before.head.now, predecessor: before.position };
+        assert.deepEqual(seen, { kind: "stopped", reason: "K", terminal, application: reply(original.transportId, "K") });
+        assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1, registrations: {
+          [original.key]: { ...before.head.registrations[original.key], terminal },
+        } } });
+        expectedTrace.push(["retire", close, operation]);
+      } else {
+        assert(seen instanceof Error);
+        assert.equal(seen.message, "ChannelTagSaveUnavailable: installed and revalidated registration requires Save");
+        assert.deepEqual(seen.cause, { kind: "may-save", key: original.key, attempt: original.attempt, fence: before.head.fence,
+          at: before.head.now, predecessor: before.position, revision: "7", ceiling: "cap-2", controls, application: silent,
+          analysis: { overlay: { before: null, after: { v: 1, object: { kind: "channel", id: "build" }, tag: "team:eng",
+            writerOwner: alice.id, addedBy: alice, addedAt: null } }, before: withVisibility([owner, reader]), after: withVisibility([owner]),
+          profiles: profiles.map((profile) => ({ ...profile, before: [reader], after: [], gained: [], lost: [reader], held: [], affected: true,
+            outsideBefore: [], outsideAfter: [], compiledGains: [], compiledLosses: [reader], deferredNative: ["native"] })),
+          classification: { kind: "withdrawal-only", gains: [], losses: [reader], addedSupport: [], lostSupport: [], mixedHold: false } },
+          assurance: { kind: "assured", native: [], window: null, outsideWindow: null } });
+        assert.deepEqual(await f.read(), before);
+        assert.equal(f.releases(), 0);
+      }
+      assert.deepEqual(trace, expectedTrace);
+      await assertNoEdit(f, before, Number(variant === "native-refuses"));
+    } finally { await f.close(); }
+  }
+}
+
 export const stagingCells = [
   ["G6 neutral reaches the private Save seam", neutral],
+  ["G6 withdrawal requires installed closes, not native eviction", withdrawal],
 ] as const;

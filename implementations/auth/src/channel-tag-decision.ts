@@ -4,6 +4,7 @@ import { selectTagGates, type ChannelTagDecisionEvidence } from "./channel-tag-g
 import { checkTagGuarantees } from "./channel-tag-guarantee.js";
 import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
 import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, readChannelTagPolicy, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
+import { acquireTagControls, inspectTagControls, tagWithdrawalControls, type TagControl } from "./channel-tag-staging.js";
 import { isAgentId, isPersonId, liveFloor, nonempty, registrationKey, terminalRefusal,
   type ChannelTagEntryStore, type RegistrationHead, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
 import { boundedTagReference, verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
@@ -115,6 +116,9 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace, pr
   const policy = readChannelTagPolicy(head);
   const admission = continuity(head, original.writer);
   let chosen: ReturnType<typeof selectTagGates>;
+  let owned: readonly TagControl[] = [];
+  let staged = false;
+  const operation = { space: head.space, key: original.key, attempt: original.attempt, owner: row.owner, fence: head.fence };
   if (admission !== "continues") {
     chosen = { kind: "stop", phase: "continuity", reason: admission === "lost" ? "A" : "K",
       at: head.now, predecessor: revision, revision: policy.revision };
@@ -125,23 +129,30 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace, pr
       key: original.key, attempt: original.attempt };
     chosen = selectTagGates(policy, cut, evidence, expected, pinned);
     if (chosen !== "unresolved" && chosen.kind === "prepared") {
+      const authority = evidence.gate6!;
+      const { ready, generations, ownerAfter, policyReadGeneration } = chosen;
+      const controls = tagWithdrawalControls(ready.analysis, policyReadGeneration);
+      staged = controls.length > 0;
+      if (staged && !Number.isSafeInteger(head.fence + 1)) return unresolved;
+      const installed = await acquireTagControls(authority, operation, controls);
       const final = await store.read().catch((cause: unknown) => {
         if (cause instanceof ChannelTagStoreUnavailable) return undefined;
         throw cause;
       });
       if (!final || final.revision !== revision || !store.historyProved(final)) return unresolved;
-      const { ready, generations, ownerAfter } = chosen;
       const finalCut = { ...cut, snapshot: final };
-      const current = evidence.gate6!.generations(finalCut);
+      const current = authority.generations(finalCut);
+      const installedProof = inspectTagControls(authority, operation, controls, finalCut);
+      owned = installedProof.owned;
       const { at, predecessor, ceiling } = ready;
       const checks = (["authority", "sources", "effect"] as const).map((key) => ({ before: generations[key], after: current[key] }));
-      if (checks.some(({ before, after }) => boundedTagReference(after) && after !== before)) {
-        chosen = { at, predecessor, revision: ready.revision, kind: "stop", phase: "before-target", reason: "A" };
+      if (installedProof.changed || checks.some(({ before, after }) => boundedTagReference(after) && after !== before)) {
+        chosen = { at, predecessor, revision: ready.revision, kind: "stop", phase: "projected", ceiling, reason: "A" };
       } else {
-        const assurance = checks.some(({ after }) => !boundedTagReference(after)) ? { kind: "stop", reason: "K" } as const
+        const assurance = !installed || installedProof.missing || checks.some(({ after }) => !boundedTagReference(after)) ? { kind: "stop", reason: "K" } as const
           : checkTagGuarantees(ready.analysis, policy.schedules, finalCut, evidence.tagGuarantee!(finalCut), ownerAfter);
         if (assurance.kind === "assured") {
-          const maySave = { ...ready, kind: "may-save", fence: head.fence, assurance, controls: [] } as const;
+          const maySave = { ...ready, kind: "may-save", fence: head.fence, assurance, controls } as const;
           atSaveSeam.add(original);
           throw new Error("ChannelTagSaveUnavailable: installed and revalidated registration requires Save", { cause: maySave });
         }
@@ -150,10 +161,13 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace, pr
     }
   }
   if (chosen === "unresolved") return unresolved;
-  const fence = head.fence + (chosen.phase === "continuity" || chosen.kind === "stop" && chosen.reason === "A" ? 1 : 0);
+  const fence = head.fence + (staged || chosen.phase === "continuity" || chosen.kind === "stop" && chosen.reason === "A" ? 1 : 0);
   if (!Number.isSafeInteger(fence)) return unresolved;
   const result = await appendCut(store, snapshot, { ...head, lastTime: head.now, fence,
     registrations: { ...head.registrations, [original.key]: { ...row, terminal: chosen } } });
+  if (result === "landed") {
+    for (const intent of owned) await evidence.gate6!.retire(operation, intent, fence);
+  }
   if (result === "unavailable" && chosen.phase !== "continuity") return unresolved;
   return { kind: "terminal", basis: revision, chosen, result: result === "landed" ? result : "unknown" };
 }

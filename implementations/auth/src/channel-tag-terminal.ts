@@ -8,7 +8,7 @@ export type ChannelTagTerminal =
   | (Position & { kind: "stop"; phase: "continuity"; reason: "A" | "K" })
   | (Position & { kind: "stop"; phase: "before-target"; reason: "A" | "K" | "P" })
   | (Position & { kind: "stop"; phase: "failed-target"; reason: "F" })
-  | (Projected & { kind: "stop"; reason: "K" | "P" | "S" | "Q" | "Zs" | "Zt" })
+  | (Projected & { kind: "stop"; reason: "A" | "K" | "P" | "S" | "Q" | "Zs" | "Zt" })
   | (Projected & { kind: "stop"; reason: "W"; windowEnd: number })
   | (Projected & { kind: "stop"; reason: "B"; blocker: RuleIdentity })
   | (Projected & { kind: "unchanged" });
@@ -43,7 +43,7 @@ export function verifiedTagTerminal(row: Registration, snapshot: RegistrationSna
       if (terminal.kind !== "stop") return "unknown";
       if (terminal.reason === "W") return exact("ceiling", "reason", "windowEnd") && terminal.revision !== null
         && Number.isSafeInteger(terminal.windowEnd) && terminal.windowEnd > Math.floor(terminal.at / 1000) ? terminal : "unknown";
-      if (terminal.reason !== "B") return exact("ceiling", "reason") && ["K", "P", "S", "Q", "Zs", "Zt"].includes(terminal.reason)
+      if (terminal.reason !== "B") return exact("ceiling", "reason") && ["A", "K", "P", "S", "Q", "Zs", "Zt"].includes(terminal.reason)
         && (["K", "P"].includes(terminal.reason) || terminal.revision !== null) ? terminal : "unknown";
       return exact("ceiling", "reason", "blocker") && terminal.blocker && Object.keys(terminal.blocker).length === 2
         && isRuleId(terminal.blocker.id) && boundedTagReference(terminal.blocker.incarnation) ? terminal : "unknown";

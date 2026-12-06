@@ -43,6 +43,7 @@ export type TagPreparation = { kind: "ready"; at: number; predecessor: number; r
   key: string; attempt: string; ceiling: string; analysis: TagEffectAnalysis; assurance: Assurance; application: { kind: "silent" } };
 type GateResult = ChannelTagTerminal | "unresolved" | {
   kind: "prepared"; ready: TagPreparation; generations: TagPrerequisiteGenerations; ownerAfter: ReadonlySet<string>;
+  policyReadGeneration: string;
 };
 
 function assignmentEdit(cut: DecisionCut, evidence: ChannelTagDecisionEvidence, rows: ChannelTagPolicy["assignments"], owner: PersonId) {
@@ -154,7 +155,8 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
   if (generations && ![generations.authority, generations.sources, generations.effect].every(boundedTagReference)) return stop("K");
   if (!evidence.effectDomain) throw new Error("ChannelTagGate4Unavailable: no whole-policy producer is configured");
   let ownerAfter: ReadonlySet<string> | undefined;
-  const analysis = analyzeChannelTagEffects(policy, cut, evidence, evidence.effectDomain(cut), consultation.parsed, owner,
+  const domain = evidence.effectDomain(cut);
+  const analysis = analyzeChannelTagEffects(policy, cut, evidence, domain, consultation.parsed, owner,
     (facts) => { ownerAfter = facts; });
   if (typeof analysis === "string") return stop("K");
   if (!evidence.tagGuarantee) throw new Error("ChannelTagGate4Unavailable: no guarantee producer is configured", { cause: analysis });
@@ -165,6 +167,7 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
   }
   const ready: TagPreparation = { ...position, revision: policy.revision, kind: "ready", key: cut.key, attempt: cut.attempt,
     ceiling: projection.ceiling, analysis, assurance, application: { kind: "silent" } };
-  if (generations) return { kind: "prepared", ready, generations: { ...generations }, ownerAfter };
+  if (generations) return { kind: "prepared", ready, generations: { ...generations }, ownerAfter,
+    policyReadGeneration: domain!.world!.policyReadPath.generation };
   throw new Error("ChannelTagGate6Unavailable: controlled closes and final revalidation are required", { cause: ready });
 }
