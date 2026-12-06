@@ -2994,6 +2994,23 @@ export const scenarios = [
       }
     },
   })),
+  // An account the app manages from the finished list never shows the connect stage, so the selection there is silent too.
+  ...[
+    ["one-other-space", {}],
+    ["only-a-personal-space", { personal: true }],
+  ].map(([name, extra]) => ({
+    name: `linked-space-unavailable-supported-account-${name}`,
+    state: { link: "cotal://connect?idp=https%3A%2F%2Fcloud.cotal.ai%2Fapi%2Fauth&space=sp_missing", accountAfterLogin: { idpUrl: "https://cloud.cotal.ai/api/auth", sub: "account-owner", mode: "account", hostSupport: "supported", spaces: [] }, ...extra },
+    act: async page => { await page.click("#login"); await page.locator("#connected-panel:not([hidden])").waitFor(); },
+    expect: async page => {
+      const held = await page.locator("#space").inputValue();
+      const shown = (await page.locator("#space option:checked").textContent()).trim();
+      const notice = (await page.locator("#notice").textContent()).trim();
+      assert.equal(notice, `The requested space is not available to this account, so ${shown} is selected instead. Ask the requested space's owner for access, then open the link again.`, `the select held ${JSON.stringify(held)} (${JSON.stringify(shown)})`);
+      assert.equal(await page.locator("#notice").isVisible(), true, "the notice is on screen");
+      assert.equal(await page.evaluate(() => window.__renderState.setupRequests ?? []).then(rows => rows.length), 0, "no setup was requested");
+    },
+  })),
   { name: "custom-host", state: {}, act: page => page.click("#other-host") },
   { name: "custom-host-back-to-cloud", state: {}, act: async page => { await page.click("#other-host"); await page.getByRole("button", { name: "Use Cotal Cloud", exact: true }).click(); }, expect: async page => {
     assert.equal(await page.locator("#custom-host").isHidden(), true, "the host field closes");
