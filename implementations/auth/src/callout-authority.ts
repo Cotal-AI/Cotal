@@ -1,3 +1,4 @@
+import { generationKey, recordParentAdmission } from "./managed-parent-admission.js";
 /**
  * The decisions the auth callout runs for every connect: the connect authority, the native-key
  * issuance recorder and the permission hooks. The full auth service and a callout-only replica
@@ -202,7 +203,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       const verdict = await gate.managerGate(owner, assertLifecycleToken(instanceId, "managerInstanceId"));
       if (verdict !== "candidate") throw new Error(`manager instance ${instanceId} is ${verdict} at the permission mint`);
     },
-    issueUserCaller: async ({ t, connId, mint }) => {
+    issueUserCaller: async ({ t, connId, mint, grantOccurrence }) => {
       refuse();
       const owner = assertDerivedOwnerToken(t.owner);
       const actor = t.act.actor;
@@ -225,6 +226,7 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
             version: 1, ref, sources: [actorLedgerSource(space, owner, actor, uid)], permissions: importNativeSubjectPermissions(perms), expiresAt: t.exp,
           });
           await session.store.release(prepared, async () => {});
+          if (grantOccurrence) recordParentAdmission(dir, space, "generation", generationKey(ref), grantOccurrence);
           await writeAcceptedRow(session.accepted, acceptedToken, ref);
           return perms;
         }

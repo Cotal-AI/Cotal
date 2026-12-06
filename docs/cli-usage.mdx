@@ -88,6 +88,7 @@ space, its Start here section shows `cotal space` to list spaces and `cotal use 
 Every command generates its own help, usage, and shell completion from its declared flags.
 `cotal <command> --help` prints the same help as `cotal help <command>`.
 If `cotal help` receives only an unknown option and suggests no spelling, drop the option to see the command list.
+For an unknown command name, the suggested help listing works even without a global CLI.
 Both forms accept operands after the command or its final subcommand. For example,
 `cotal help docs cli` and `cotal docs cli --help` both show the usage for `docs`.
 `cotal help service status manager` and `cotal service status manager --help` both show the usage
@@ -339,7 +340,8 @@ The version command does not repair the manifest itself.
 | `error` | Present when the outcome is not `ok` or `no-op`: `{code, message, remedy, cause}`. `remedy` is the step to take, present when the refusal names one, and the text report prints it under Next. `cause` keeps an endpoint's own code, outcome and safe detail |
 | `changed` | What a command that did not succeed changed anyway |
 
-Diagnostics stay on stderr. A command with finite JSON output reports a refusal or failure with the
+Diagnostics stay on stderr. If stderr cannot accept a classified text failure report, the CLI keeps
+that failure's exit code and leaves stdout alone. A command with finite JSON output reports a refusal or failure with the
 envelope alone and writes no text report on stderr. If the reader closes stdout early, the command
 keeps its exit code without printing a text report. Other failures to write the envelope send the
 text report to stderr and keep the same exit code. If that write stops partway into a regular file,

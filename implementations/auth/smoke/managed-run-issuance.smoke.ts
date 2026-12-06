@@ -226,7 +226,12 @@ try {
     agentBearerExchangeUrl: service.publicUrl!,
     enrollManagedAgent: async ({ target, spawn }) => {
       const request = remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch, target, spawn);
-      return remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
+      const enrolled = remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
+      if (target.actor === "attested") {
+        const retried = remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
+        assert.equal(retried.lifecycleUid, enrolled.lifecycleUid);
+      }
+      return enrolled;
     },
     runHosting: { ...runHosting, issueOperator: async (args) => {
       if (args.runId === undefined) {
@@ -305,7 +310,25 @@ try {
   await cell(1, async () => {
     const human = await dial("cli");
     const humanCaller = await issuedUserCaller(human.nc, a.space, human.nonce, { owner, actor: "cli", uid: cli.lifecycleUid! });
+    const ordinary = await call(human, humanCaller, "spawn", { name: "attested", agent: "u1-fixture", events: false,
+      persona: { prompt: "Bound helper", allowSubscribe: ["general"], allowPublish: ["general"] } });
+    assert.ok(ordinary.ok, ordinary.error?.message);
+    const edge = findManagedActor(a.stateDir, owner, "attested")?.originalDelegation;
+    assert.equal(edge?.parent.lifecycleUid, humanCaller.uid);
+    assert.deepEqual(edge?.ceiling.allowPublish, ["general"]);
+    assert.equal(edge?.occurrence.kind, "issued-spawn");
     await workflow(human, humanCaller);
+    writeFileSync(join(managerRoot, ".cotal", "agents", "attestedrun.md"),
+      "---\nname: attestedrun\nagent: u1-fixture\nallowPublish: [general]\n---\n");
+    const started = await call(human, humanCaller, "run-start", { source: 'await spawn("attestedrun", { events: false }); await checkpoint("child", "Child ready?");' });
+    assert.ok(started.ok, started.error?.message);
+    const runId = (started.data as { runId: string }).runId;
+    await readyStatus(human, humanCaller, runId, "pending", "/checkpoint:child#0");
+    const runEdge = findManagedActor(a.stateDir, owner, "attestedrun")?.originalDelegation;
+    assert.equal(runEdge?.parent.lifecycleUid, humanCaller.uid);
+    assert.equal(runEdge?.occurrence.kind, "run-admission");
+    assert.ok((await call(human, humanCaller, "run-answer", { runId, stepKey: "/checkpoint:child#0", value: true })).ok);
+    await readyStatus(human, humanCaller, runId, "completed");
   });
   await cell(2, async () => {
     assert.ok(d && caller);

@@ -363,6 +363,7 @@ export async function handleRemoteRunSubmission(args: {
   takeObserved: (subject: string) => Promise<ObservedRunRequest | undefined>;
   /** What the ledger grants a principal now, frozen into the admission as what the run hands on. */
   delegationOf: (owner: string, actor: string) => RunDelegation | undefined;
+  recordParentAdmission?: (admission: RunAdmission, caller: IssuedCaller) => void;
   registeredCommand: (instanceId: string, revision: number, command: string) => Promise<Pick<EpCommandAuthority, "class" | "inputDigest" | "outputDigest">>;
   withStore: <T>(runId: string, submission: { caller: import("@cotal-ai/core").EpCaller; id: string },
     work: (kv: KV, jsm: import("@nats-io/jetstream").JetStreamManager) => Promise<T>) => Promise<T>;
@@ -398,7 +399,7 @@ export async function handleRemoteRunSubmission(args: {
     const admission: RunAdmission = { version: 1, space: r.space, endpoint: args.endpoint, runId, instanceId: r.instanceId,
       caller: c, ceiling: resolved.evidence.permissions, provenance: { kind: "issued", ref, resolvedRevision: resolved.revision }, admittedAt: Date.now(),
       ...(delegation !== undefined ? { delegation } : {}) };
-    return bindAndAdmitRunSubmission({ kv, jsm, admission, submissionId: id, fingerprint: observed.submission!.fingerprint,
+    const result = await bindAndAdmitRunSubmission({ kv, jsm, admission, submissionId: id, fingerprint: observed.submission!.fingerprint,
       processEpoch: r.processEpoch, deadline: { requestEndsAt: observed.submission!.requestEndsAt,
         ...(resolved.evidence.expiresAt !== undefined ? { authorityExpiresAt: resolved.evidence.expiresAt * 1000 } : {}) },
       assertCurrent: async () => {
@@ -406,7 +407,9 @@ export async function handleRemoteRunSubmission(args: {
         const fresh = await args.issued.resolve(ref, args.sourceIsLive);
         if (fresh.revision !== resolved.revision || canonicalJson(fresh.evidence) !== canonicalJson(resolved.evidence))
           throw new EpEnvelopeError("permission-denied", "original keyed admission authority changed; retain its binding");
-      } });
+       } });
+    if (result.winner && result.admission) args.recordParentAdmission?.(result.admission, c);
+    return result;
   });
   return { v: 1, kind: "manager-run-submission", requestId: r.requestId, ...result };
 }
@@ -446,6 +449,7 @@ export async function admitRemoteRun(args: {
   /** What the ledger grants a principal now. The admission freezes it as what the run's spawns may
    *  hand on, so a grant the starter gains later never reaches a helper (SPEC 14.8). */
   delegationOf: (owner: string, actor: string) => RunDelegation | undefined;
+  recordParentAdmission?: (admission: RunAdmission, caller: IssuedCaller) => void;
   admissions: KV;
   now?: () => number;
 }): Promise<RemoteRunAdmissionResult> {
@@ -480,6 +484,7 @@ export async function admitRemoteRun(args: {
   };
   try {
     const revision = await createRunAdmission(args.admissions, admission);
+    args.recordParentAdmission?.(admissionSnapshot(admission), caller);
     return { v: 1, kind: "manager-run-admission", requestId: r.requestId, runId: r.run.runId, revision, admission: admissionSnapshot(admission) };
   } catch (err) {
     if (!(err instanceof EpEnvelopeError) || err.code !== "conflict") throw err;

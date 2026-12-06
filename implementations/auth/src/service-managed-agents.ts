@@ -10,6 +10,11 @@ import type { AuthorityClientOpts } from "./authority-client.js";
 import type { managedRetirementAuthority } from "./service-managed-retirement.js";
 import type { AuthAuthorityPlane } from "./service-plane-types.js";
 import type { OpenAuthAuthorityPlaneOptions } from "./service.js";
+import { assertManagedParentContinuity, assertParentAdmissionCeiling, captureManagedParent, verifyIssuedSpawnDelegation } from "./managed-parent-edge.js";
+import { withIssuerSession, type IssuerSession, type IssuedSourceRef } from "@cotal-ai/core";
+import { readParentAdmission, runParentAdmissionKey } from "./managed-parent-admission.js";
+import { authorizeChildHandoff, childHandoffWasConsumed, consumeChildHandoff } from "./managed-child-handoff.js";
+import type { KV } from "@nats-io/kv";
 
 /** What managedAgentAuthority reads from the authority-plane closure. Each is a closure constant
  *  or parameter bound once before the plane's operations are built, never reassigned. */
@@ -20,6 +25,8 @@ export interface ManagedAgentDeps {
   observeLegacyManagerGate: ReturnType<typeof managerGateReads>["observeLegacyManagerGate"];
   refuseIfFenced: () => void;
   issuerAuth: () => SpaceAuth;
+  composedSourceIsLive: (session: IssuerSession) => (source: IssuedSourceRef) => Promise<boolean>;
+  parentHandoffKv?: KV;
   takeObservedSpawnRequest: (subject: string, enrollment: { actor: string; tokenHash: string }) => Promise<boolean>;
   readRunStarterAdmission: (runId: string) => Promise<Awaited<ReturnType<typeof readRunAdmission>>["admission"]>;
   deprovisionManagedFootprint: (owner: string, actor: string, lifecycleUid: string, memberChannels: string[]) => Promise<void>;
@@ -92,11 +99,50 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
         // the ledger bounds the helper by that caller's grant (SPEC 13.6). A retry of an enrollment
         // whose row stands answers from that row, whose parent was decided when it was written, so
         // it consumes no observation.
-        const spawner = findManagedActor(opts.dir, owner, t.actor)?.tokenHash === t.tokenHash ? undefined : await resolveRemoteSpawner({
+        const existing = findManagedActor(opts.dir, owner, t.actor);
+        const handoffKv = deps.parentHandoffKv;
+        if (existing?.tokenHash !== t.tokenHash && handoffKv && r.spawn &&
+            await childHandoffWasConsumed(handoffKv, space, r.spawn.served)) {
+          throw new EpEnvelopeError("conflict", "The admitted child handoff has already been consumed.");
+        }
+        const spawner = existing?.tokenHash === t.tokenHash ? undefined : await resolveRemoteSpawner({
           request: r, owner, takeObserved: takeObservedSpawnRequest, readAdmission: readRunStarterAdmission,
         });
         const { enabled } = await resolvePluginChannelState(space);
         const allowSubscribe = resolveReadAcl(subscribe, t.allowSubscribe, enabled);
+        const grant = { owner, actor: t.actor, scope: t.capabilities ?? [], allowSubscribe,
+          allowPublish: t.allowPublish ?? [], ...(t.role !== undefined ? { role: t.role } : {}) };
+        const handoffChild = { grant, instanceId: r.instanceId, managerLifecycleUid: r.managerLifecycleUid,
+          enrollmentDigest: t.tokenHash, runId: r.spawn?.runId ?? null };
+        const heldRetry = existing?.tokenHash === t.tokenHash ? existing : undefined;
+        const retryEdge = heldRetry?.originalDelegation;
+        const consumedRetry = heldRetry && r.spawn && handoffKv && await childHandoffWasConsumed(handoffKv, space, r.spawn.served);
+        if ((retryEdge || consumedRetry) && (!r.spawn || !deps.parentHandoffKv ||
+            !await authorizeChildHandoff(deps.parentHandoffKv, space, r.spawn.served, handoffChild))) {
+          throw new EpEnvelopeError("conflict", "The enrollment does not match the admitted child handoff.");
+        }
+        const candidate = spawner?.proof;
+        const association = candidate && (candidate.occurrence.kind === "issued-spawn"
+          ? readParentAdmission(opts.dir, space, "spawn", candidate.occurrence.subject)
+          : readParentAdmission(opts.dir, space, "run", candidate.occurrence.admissionDigest));
+        const candidateProof = association && candidate && association.owner === candidate.caller.owner && association.actor === candidate.caller.actor &&
+          association.lifecycleUid === candidate.caller.uid && association.ceiling
+          ? { ...candidate, grantOccurrence: association.grantOccurrence, ceiling: association.ceiling } : undefined;
+        if (candidateProof) assertParentAdmissionCeiling(candidateProof.caller, candidateProof.ceiling, grant, enabled, assertWithinRunDelegation);
+        const proof = candidateProof && deps.parentHandoffKv && r.spawn && await authorizeChildHandoff(deps.parentHandoffKv, space, r.spawn.served, handoffChild, async () => {
+          if (candidateProof.occurrence.kind === "issued-spawn") {
+            const subject = candidateProof.occurrence.subject;
+            await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, session =>
+              verifyIssuedSpawnDelegation(session.store, deps.composedSourceIsLive(session), space, candidateProof.caller, subject));
+            return true;
+          }
+          if (!spawner?.run) return false;
+          const current = await readRunStarterAdmission(candidateProof.occurrence.runId);
+          return current !== undefined && runParentAdmissionKey(current) === candidateProof.occurrence.admissionDigest;
+        }) ? candidateProof : undefined;
+        if (proof && !await consumeChildHandoff(deps.parentHandoffKv!, space, r.spawn!.served)) {
+          throw new EpEnvelopeError("conflict", "The admitted child handoff has already been consumed.");
+        }
         // ONE synchronous transaction for the read, the decision and the write, so an
         // enrollment in another process (or a provider grant) cannot land between them.
         const decided = withManagedGrantTransaction(opts.dir, (tx) => {
@@ -119,7 +165,10 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
           // A retry walks the held grant again: its spawner chain may have narrowed since the
           // first answer, and provisioning would restore what it took away.
           if (held !== undefined) {
+            if (held.originalDelegation && !proof && held.lifecycleUid !== existing?.lifecycleUid)
+              throw new EpEnvelopeError("conflict", "The attested enrollment changed during the retry.");
             assertWithinSpawnerGrant(opts.dir, held, "spawn", enabled);
+            if (held.originalDelegation) assertManagedParentContinuity(tx.read, space, held.originalDelegation, enabled, assertWithinRunDelegation, opts.dir);
             return { lifecycleUid: held.lifecycleUid!, row: held, wrote: false };
           }
           if (spawner === undefined)
@@ -133,20 +182,16 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
           // A fresh uid is never one a retirement tombstoned, and only the host can make that
           // promise. The grant's envelope walk refuses an over-wide request before any durable exists.
           const lifecycleUid = mintLifecycleUid();
-          const row = tx.grantManaged({
-            owner,
-            actor: t.actor,
-            scope: t.capabilities ?? [],
-            allowSubscribe,
-            allowPublish: t.allowPublish ?? [],
+          const child = {
+            ...grant,
             ...(t.eventPayloads === false || opts.eventPayloadsWithheld === true ? { eventPayloads: false as const } : {}),
-            ...(t.role !== undefined ? { role: t.role } : {}),
             ...(t.label !== undefined ? { label: t.label } : {}),
             parent: spawner.parent,
             lifecycleUid,
             tokenHash: t.tokenHash,
             custody,
-          }, enabled);
+          };
+          const row = tx.grantManaged(child, enabled, proof && captureManagedParent(tx.read, space, child, proof, enabled, assertWithinRunDelegation, opts.dir));
           return { lifecycleUid, row, wrote: true };
         });
         const { lifecycleUid, row } = decided;

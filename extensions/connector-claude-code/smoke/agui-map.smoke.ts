@@ -861,6 +861,35 @@ c("mechanism:a-turn-with-no-work-and-work-after-a-terminal-still-publish-nothing
   const afterPlumbing = unitOf(m.map(worked("after-plumbing")));
   return stray === null && prompt !== null && turnSourceOf(prompt) !== "notification" && after === null && afterPlumbing === null && openRunOf(m) === null;
 })());
+// A PROMPT THE HARNESS FIRED ON A SCHEDULE OPENS A RUN. It has no `origin` and `promptSource:
+// "system"`, as plumbing has; `turnOrigin: "scheduled"` is what tells them apart. Read as plumbing,
+// a session driven by `/loop` published nothing of the turns its schedule began.
+const scheduled = (uuid: string, extra: Partial<ClaudeEntry> = {}): ClaudeEntry => ({
+  type: "user", uuid, timestamp: "2026-12-06T13:41:19.816Z", promptSource: "system", turnOrigin: "scheduled", promptId: `prompt-${uuid}`,
+  message: { content: "the scheduled words" }, ...extra,
+}) as ClaudeEntry;
+c("mechanism:a-scheduled-prompt-opens-an-AUTO-CONTINUATION-run-and-withholds-its-text", (() => {
+  let n = 0;
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0 });
+  const opened = unitOf(m.map(scheduled("s1")));
+  const work = unitOf(m.map(worked("ws1")));
+  return turnSourceOf(opened) === "auto-continuation" && opened!.events.length === 1 && opened!.events[0]!.type === "RUN_STARTED" &&
+    !JSON.stringify(opened!.events).includes("the scheduled words") && openRunOf(m) === opened!.runId &&
+    work !== null && work.runId === opened!.runId && work.events.some((e) => e.type === "TOOL_CALL_START");
+})());
+c("mechanism:a-scheduled-prompt-closes-the-run-before-it-and-plumbing-of-the-same-shape-opens-none", (() => {
+  let n = 0;
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0 });
+  const first = unitOf(m.map(scheduled("s2")));
+  const second = unitOf(m.map(scheduled("s3")));
+  const closesFirst = second !== null && second.events[0]!.type === "RUN_FINISHED" && second.events[1]!.type === "RUN_STARTED" && second.runId !== first!.runId;
+  // The same record without the harness's mark, and with another mark, stays plumbing.
+  const q = createClaudeMapper({ threadId: THREAD, mintRunId: () => "run-q", now: () => 0 });
+  const unmarked = unitOf(q.map(scheduled("p1", { turnOrigin: undefined })));
+  const otherMark = unitOf(q.map(scheduled("p2", { turnOrigin: "system" })));
+  const after = unitOf(q.map(worked("wp")));
+  return closesFirst && unmarked === null && otherMark === null && after === null && openRunOf(q) === null;
+})());
 c("mechanism:a-notification-during-an-open-run-does-not-open-a-second-one", (() => {
   let n = 0;
   const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0 });
@@ -1245,6 +1274,36 @@ c("real:the-drop-path-runs-and-no-record-produces-an-EMPTY-unit", (() => {
   c("seam:forgetOpenRun-keyed-on-the-open-run-clears-it", openRunOf(m) === null);
 }
 
+// STEER (SPEC 13.22). The open run names the prompt whose record opened it, which is the guard the
+// command mod checks, and the mod's `cotal.steer` row is the one plugin row this plane publishes.
+{
+  let n = 0;
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `r-steer-${(n += 1)}`, now: () => 0 });
+  const note = (plugin: string, name: string, data: unknown): ClaudeEntry => ({
+    type: "attachment", uuid: "note-1", timestamp: "2026-08-14T21:00:02.000Z", attachment: { type: "plugin_note" }, pluginRow: { plugin, name, data },
+  });
+  const words = note("cotal", "cotal.steer", { text: "use tabs" });
+  c("steer:with-no-run-open-no-turn-is-named-and-the-owner's-note-maps-to-nothing", m.openTurn() === undefined && m.map(words) === null);
+  unitOf(m.map(OPENER));
+  c("steer:a-run-whose-prompt-record-has-no-id-names-no-turn", openRunOf(m) === "r-steer-1" && m.openTurn() === undefined);
+  unitOf(m.map({ ...OPENER, uuid: "opener-2", promptId: "prompt-2" }));
+  c("steer:the-open-run-names-the-prompt-that-opened-it", JSON.stringify(m.openTurn()) === JSON.stringify({ runId: "r-steer-2", promptId: "prompt-2" }), m.openTurn());
+  const unit = unitOf(m.map(words));
+  const shown = (unit?.events ?? []) as unknown as { type: string; role?: string; delta?: string }[];
+  c("steer:the-owner's-note-is-one-user-message-of-the-open-run,-with-the-words-alone",
+    unit?.runId === "r-steer-2" && shown.map((e) => e.type).join() === "TEXT_MESSAGE_START,TEXT_MESSAGE_CONTENT,TEXT_MESSAGE_END" &&
+    shown[0]?.role === "user" && shown[1]?.delta === "use tabs", shown);
+  c("steer:this-plugin's-other-rows,-another-plugin's-and-a-row-with-no-words-stay-unpublished",
+    m.map(note("cotal", "cotal.message", { text: "from a peer" })) === null && m.map(note("other", "cotal.steer", { text: "x" })) === null &&
+    m.map(note("cotal", "cotal.steer", {})) === null && m.map({ ...words, attachment: { type: "prompt_snapshot" } }) === null);
+  const feedback = m.map({ type: "user", uuid: "hook-1", timestamp: "2026-08-14T21:00:03.000Z", rowSource: "hook", promptId: "prompt-2", message: { content: "Stop hook feedback:\nCotal: your owner sent you a message." } });
+  c("steer:a-hook's-output-begins-no-turn-and-the-run-stays-open", feedback === null && m.openTurn()?.runId === "r-steer-2", feedback);
+  m.forgetOpenRun("r-steer-2");
+  c("steer:a-run-the-emitter-closed-names-no-turn", m.openTurn() === undefined);
+  const resumed = createClaudeMapper({ threadId: THREAD, mintRunId: mint, resumeRunId: "r-held", now: () => 0 });
+  c("steer:a-run-the-log-held-open-names-no-turn", openRunOf(resumed) === "r-held" && resumed.openTurn() === undefined);
+}
+
 // On records alone the session's last run stays open: no record follows it. The `Stop` hook closes
 // it through the emitter holder, which `smoke:claude-run-error` drives against a real broker.
 c("real:the-mapper-ALONE-leaves-the-LAST-run-open-at-EOF", (() => {
@@ -1286,7 +1345,7 @@ c("real:the-mapper-ALONE-leaves-the-LAST-run-open-at-EOF", (() => {
 // otherwise leaves the run green with a smaller number that nobody compares. The PR body leans on
 // this total, so the suite is what holds it.
 if (SESSION.endsWith("session-shape.jsonl")) {
-  const EXPECTED = 60;
+  const EXPECTED = 70;
   c(`fixture:every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 }
 

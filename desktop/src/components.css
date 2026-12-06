@@ -75,6 +75,14 @@
 .space-state[data-testid=approval-pending] { color: var(--amber); }
 .space-state[data-testid=approval-pending] .dot { background: currentColor; }
 #connected-spaces li > .space-actions { justify-self: end; }
+@media (width < 640px) {
+  #connected-spaces li:has(> .space-actions > button + button) {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+}
 #another-space { border-color: var(--ink); background: var(--card); }
 .agent-count { color: var(--dim); font-size: 12px; font-weight: 400; }
 .agent-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 0 8px; }

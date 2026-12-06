@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import {
   acquireLock, assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, checkConversationApprovalPending, checkConversationPendingAnswer,
@@ -8,7 +8,7 @@ import {
   principalKey, provisionAgentDurables, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
   type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection,
 } from "@cotal-ai/core";
-import { checkDiscoveryDocument, checkIdpUrl, codeSpan, discoveryDocumentUrl, pinnedFetch, getSpaceAuth, homeCotalDir, loginRecoveryCommand, oneLine, resolveTargetOrThrow, userAuthStateDir, windowsShellWord, workspaceSecretStore, type ConversationAccount, type ConversationSignOut, type MeshTarget, type UnconfirmedConversation } from "@cotal-ai/workspace";
+import { authDir, checkDiscoveryDocument, checkIdpUrl, codeSpan, discoveryDocumentUrl, pinnedFetch, getSpaceAuth, homeCotalDir, loginRecoveryCommand, oneLine, resolveTargetOrThrow, spaceSegment, userAuthStateDir, windowsShellWord, workspaceSecretStore, type ConversationAccount, type ConversationSignOut, type MeshTarget, type UnconfirmedConversation } from "@cotal-ai/workspace";
 import { CONVERSATION_RESUME_PREFIX, type ConversationResumeProof } from "@cotal-ai/workspace/conversation-resume";
 import {
   agentCapRefusal, checkConversationMaterial, conversationRetirementPhase, discoverConversationAuthority, legacyAgentCapRefusal, legacyNameTakenRefusal, nameTakenRefusal, selectionRefusal, signedInSpace,
@@ -802,9 +802,39 @@ async function retire(dir: string, when?: (record: SavedIdentity) => boolean, ho
           const checked = await checkDiscoveryDocument(response);
           if (checked.ok) {
             const { space, server, tlsRequired, userAuth } = checked.value;
-            const original = { ...target, root: record.root, space, server, tlsRequired,
-              userAuth: { ...target.userAuth, ...userAuth } };
-            if (trust(original) === record.trust) target = original;
+            const mergedUserAuth = { ...target.userAuth, ...userAuth };
+            const mergedOriginal = { ...target, root: record.root, space, server, tlsRequired, userAuth: mergedUserAuth };
+            if (trust(mergedOriginal) === record.trust) {
+              target = mergedOriginal;
+            } else {
+              let canonicalStateDir: string | undefined;
+              try { canonicalStateDir = join(authDir(record.root), spaceSegment(space)); } catch {}
+              const sentinelCandidates: (string | undefined)[] = [];
+              if (target.userAuth?.sentinelCredsPath) {
+                const leaf = basename(target.userAuth.sentinelCredsPath);
+                if (canonicalStateDir) {
+                  sentinelCandidates.push(join(canonicalStateDir, leaf), join(canonicalStateDir, "sentinel.creds"));
+                }
+                if (target.root) {
+                  try { sentinelCandidates.push(resolve(record.root, relative(target.root, target.userAuth.sentinelCredsPath))); } catch {}
+                }
+                sentinelCandidates.push(target.userAuth.sentinelCredsPath);
+              } else if (canonicalStateDir) {
+                sentinelCandidates.push(join(canonicalStateDir, "sentinel.creds"));
+              }
+              sentinelCandidates.push(undefined);
+
+              for (const sentinelPath of new Set(sentinelCandidates)) {
+                const candidateUserAuth = { ...mergedUserAuth };
+                if (sentinelPath !== undefined) candidateUserAuth.sentinelCredsPath = sentinelPath;
+                else delete candidateUserAuth.sentinelCredsPath;
+                const original = { ...target, root: record.root, space, server, tlsRequired, userAuth: candidateUserAuth };
+                if (trust(original) === record.trust) {
+                  target = original;
+                  break;
+                }
+              }
+            }
           }
         }
       } catch { /* Unavailable original pins leave the record set aside, without authenticated recovery. */ }

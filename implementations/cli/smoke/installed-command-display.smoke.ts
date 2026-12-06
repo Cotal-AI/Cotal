@@ -125,6 +125,12 @@ const space = "command-display";
 let attempted = false;
 try {
   suite.check("fixture PATH has no cotal, pnpm, npm or node", ["cotal", "pnpm", "npm", "node"].every((name) => !resolveOnPath(name, env)));
+  const unknown = run(["help", "stauts"], outside);
+  const listHelp = /run `([^`]+)` to list commands/.exec(unknown.output)?.[1];
+  if (unknown.code !== 1 || !unknown.output.includes("did you mean status?") || !listHelp) throw new Error("missing help listing for unknown topic");
+  const copiedHelp = spawnSync("/bin/sh", ["-c", listHelp], { cwd: outside, env, encoding: "utf8", timeout: 60_000 });
+  const expectedHelp = run(["help"], outside);
+  suite.check("the unknown-topic help listing runs without a global CLI", copiedHelp.status === 0 && expectedHelp.code === 0 && copiedHelp.stdout === expectedHelp.stdout);
   const customCache = join(sandbox, "custom-pnpm-cache"), empty = join(sandbox, "empty-project");
   mkdirSync(empty);
   // pnpm 11 links a dlx package from its global virtual store, so the entry names the store, and it

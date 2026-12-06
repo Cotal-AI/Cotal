@@ -39,7 +39,7 @@ import { createClaudeHandle, createWakePolicy, type ClaudeHooks, type WakePolicy
 import { createClaudePrompts, launchedSessionHooks } from "./prompts.js";
 import { CLAUDE_RESOLVED_BIN_ENV, claudeNaming } from "./naming.js";
 import { listClaudeModels } from "./models.js";
-import { createClaudeEventPlane, type ClaudeEventHolder } from "./claude-events.js";
+import { createClaudeEventPlane, type ClaudeEventHolder, type ClaudeEventPlane } from "./claude-events.js";
 import { createAppHost } from "./app-host.js";
 import { readCliRecord } from "./cli-record.js";
 import { openWakeFeed } from "./wake-feed.js";
@@ -313,7 +313,7 @@ async function startSession(
   // directory comes from that session's SessionStart hook instead.
   const warn = (msg: string): void => void process.stderr.write(`[cotal-connector] ${msg}\n`);
   // The command mod's socket opens below, once the session's teardown is in place.
-  const commands = sessionCommands(env, claude, () => agent, warn, () => events !== undefined);
+  const commands = sessionCommands(env, claude, () => agent, warn, () => events !== undefined, () => plane?.openTurn());
   const agent: MeshAgent = new MeshAgent(config, env, {
     withholdProcessCwd: true,
     onceClaimBound: true,
@@ -441,11 +441,13 @@ async function startSession(
 
 /** A session's command mod: the dispatcher its agent serves, and the mod's socket behind it, which
  *  `open` opens for the named Claude Code process. With none named, the dispatcher refuses. */
-function sessionCommands(env: NodeJS.ProcessEnv, claude: Pick<ClaudeHooks, "interrupting">, agent: () => MeshAgent, warn: (msg: string) => void, publishes: () => boolean) {
+function sessionCommands(env: NodeJS.ProcessEnv, claude: Pick<ClaudeHooks, "interrupting">, agent: () => MeshAgent, warn: (msg: string) => void, publishes: () => boolean,
+  openTurn: ClaudeEventPlane["openTurn"]) {
   let feed: CommandFeed | undefined;
   return {
     dispatcher: claudeCommands({
       feed: () => feed, interrupting: () => claude.interrupting(agent()), warn, publishes,
+      steer: { armed: publishes, openTurn },
       imageDir: env[TURN_IMAGES_ENV] || undefined, onStop: (stop) => agent().once("stopping", stop),
       models: {
         catalog: () => listClaudeModels({ resolvedBinaries: { claude: env[CLAUDE_RESOLVED_BIN_ENV]?.trim() || "claude" } }),

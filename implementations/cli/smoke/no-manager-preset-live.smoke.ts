@@ -18,6 +18,7 @@
  */
 import { execFile, spawnSync } from "node:child_process";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
+import { execWords } from "../src/lib/exec-words.js";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -205,10 +206,13 @@ try {
       check("the second project needs the original space to read this Manager",
         unscoped.status === 2 && unscoped.env?.error?.code === "TARGET_UNAVAILABLE" && scoped.status === 0,
         { unscoped: unscoped.status, unscopedCode: unscoped.env?.error?.code, scoped: scoped.status });
-      const censusRetry = /`cotal ps ([^`]+)`/.exec(unpinned.env?.error?.remedy ?? "")?.[1];
-      check("an unpinned absence keeps the original space and does not invent a Manager pin",
-        unpinned.status === 2 && unpinned.env?.error?.code === "TARGET_NOT_FOUND" && censusRetry === `--json --space ${space}`
-        && from(other, "ps", ...censusRetry.split(" ")).status === 0, shown(unpinned));
+      const censusRetry = /run `([^`]+)` to see the agents/.exec(unpinned.env?.error?.remedy ?? "")?.[1];
+      const [file, ...args] = censusRetry ? execWords(censusRetry) : [];
+      const followed = file ? spawnSync(file, args, { cwd: other, env, encoding: "utf8", timeout: 60_000 }) : undefined;
+      const result = followed?.status === 0 ? JSON.parse(followed.stdout) : undefined;
+      check("the full unpinned roster command reads the original space from another project",
+        unpinned.status === 2 && unpinned.env?.error?.code === "TARGET_NOT_FOUND" && !args.includes("--on") &&
+        result?.target?.space === space && result.result.managers.some((row: { instanceId: string; state: string }) => row.instanceId === answered && row.state === "answered"), shown(unpinned));
       for (const [command, lookup] of Object.entries(lookups)) {
         const error = lookup.env?.error;
         const recovery = /`cotal ps ([^`]+)`/.exec(error?.remedy ?? "")?.[1];

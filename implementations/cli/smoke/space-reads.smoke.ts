@@ -143,7 +143,7 @@ function checkConfigScope(live: string): void {
   const empty = json(["space"]);
   check("space --json on an empty registry is one ok envelope with no items", empty.status === 0 && empty.env?.outcome === "ok" && empty.env.target === null && empty.env.result.items.length === 0 && empty.env.result.current === null, shown(empty));
   const human = run(["space"]);
-  check("the empty report says how to start or register a space", human.status === 0 && /No spaces registered\./.test(human.stdout) && /^ {2}cotal setup\s/m.test(human.stdout) && /^ {2}cotal space add <name> --server <url> --root <dir>\s/m.test(human.stdout), shown(human));
+  check("the empty report says how to start or register a space", human.status === 0 && /No spaces registered\./.test(human.stdout) && /^ {2}\S.* setup\s/m.test(human.stdout) && /^ {2}\S.* space add <name> --server <url> --root <dir>\s/m.test(human.stdout), shown(human));
   const none = json(["use"]);
   check("bare use with nothing selected reports no selection", none.status === 0 && none.env?.result.current === null && none.env.target === null, shown(none));
 }
@@ -699,8 +699,8 @@ recordMesh({ space: "gamma", server: CATALOG, root, mode: "user", origin: "catal
   const project = hintProject;
   const other = mkdtempSync(join(home, "hint-other-"));
   const child = mkdtempSync(join(project, "child-"));
-  const localHint = /cotal space create <name>\s+Prepare another local space in this folder/;
-  const otherHint = /cotal space create <name> --root <dir>\s+Prepare another local space in another folder/;
+  const localHint = / space create <name>\s+Prepare another local space in this folder/;
+  const otherHint = / space create <name> --root <dir>\s+Prepare another local space in another folder/;
   const prepared = run(["space", "create", "hint-live"], {}, project);
   check("rig: create prepares the hint's project root", prepared.status === 0, shown(prepared));
   try {
