@@ -1,6 +1,6 @@
 import type { TagProfile } from "../src/channel-tag-profiles.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { alice, bob, worker, child, fact, rule, grant, exercise } from "./channel-tag-decision-effects.js";
+import { alice, bob, worker, child, fact, rule, grant, exercise, assignment } from "./channel-tag-decision-effects.js";
 
 // STAND-IN: the finite inventory attests which other sources are removable, and
 // which concrete authority facts must survive in both worlds for each removal.
@@ -73,7 +73,26 @@ async function attribution(broker: HostedAuthFixture, account: HostedAuthAccount
       outsideBefore: [], outsideAfter: [reader] }] });
 }
 
+// STAND-IN: complete restriction inventory over retained source coordinates and
+// concrete authority facts for each alternative current actor, at the decision cut.
+async function sourceRestrictions(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const owner = fact(alice), reader = fact(worker), stable = [owner, reader];
+  const common = { grants: [grant("owner", owner)], nowBefore: stable, nowAfter: stable,
+    classification: { kind: "support-addition", gains: [], losses: [], addedSupport: [reader], lostSupport: [], mixedHold: false } };
+  await exercise(broker, account, { ...common, rules: [rule("01"), rule("02", { tags: [] })],
+    removals: [{ source: "02", kind: "rule", member: alice.id, requires: [owner] }] });
+  await exercise(broker, account, { ...common, rules: [rule("01"), rule("02", { tags: ["team:ops"] })],
+    assignments: [assignment({ kind: "channel", id: "build" }, "team:ops", alice)],
+    removals: [{ source: JSON.stringify(["channel", "build", "team:ops", alice.id]), kind: "assignment", member: alice.id, requires: [owner] }] });
+  await exercise(broker, account, { ...common, rules: [rule("01"), rule("02", { tags: [] })],
+    removals: [{ source: "02", kind: "rule", member: bob.id, requires: [fact(bob)] },
+      { source: "02", kind: "rule", member: alice.id, requires: [owner] }] });
+  await exercise(broker, account, { ...common, rules: [rule("01")], stop: "K",
+    removals: [{ source: JSON.stringify(["channel", "build", "team:eng", alice.id]), kind: "assignment", member: alice.id, requires: [owner] }] });
+}
+
 export const g4Cells = [
+  ["19 Support: rule and assignment restrictions and alternative actors", sourceRestrictions],
   ["19 Support: common lawful transitions and shared prerequisites", support],
   ["19 Support: outside attribution on unchanged accepted rows", attribution],
   ["20 Profiles: individual offline, obtainable and accepted ceilings", profiles],

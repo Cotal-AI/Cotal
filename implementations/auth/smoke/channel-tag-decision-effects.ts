@@ -29,7 +29,7 @@ export function grant(id: string, row: Fact, requires: Fact[] = []) {
   return JSON.stringify({ v: 1, id, ...row, requires });
 }
 
-function assignment(object: typeof build | typeof worker, tag: string, addedBy: Actor, writerOwner: TagEffectDomain["spaceOwner"] = alice.id, addedAt = 850,
+export function assignment(object: typeof build | typeof worker, tag: string, addedBy: Actor, writerOwner: TagEffectDomain["spaceOwner"] = alice.id, addedAt = 850,
   legacy = false,
 ) {
   return { object, owner: writerOwner, tag, record: JSON.stringify({ v: 1, object, tag,
@@ -42,7 +42,7 @@ type Scenario = {
   assignments?: ReturnType<typeof assignment>[];
   grants?: string[];
   removable?: string[] | null;
-  removals?: { source: string; member: TagEffectDomain["spaceOwner"]; requires: Fact[] }[];
+  removals?: { source: string; kind?: "grant" | "rule" | "assignment"; member: TagEffectDomain["spaceOwner"]; requires: Fact[] }[];
   classification?: unknown;
   sourceOwners?: Record<string, TagEffectDomain["spaceOwner"]>;
   profiles?: readonly TagProfile[] | null;

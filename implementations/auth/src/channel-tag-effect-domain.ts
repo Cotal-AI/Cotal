@@ -9,7 +9,7 @@ const supportedActions = ["read", "post", "access", "tags", "discover"] as const
 export type TagAction = typeof supportedActions[number];
 export type TagFact = { principal: TagActor; channel: string; action: TagAction };
 export type TagPrincipal = { actor: TagActor; owner: PersonId; live: boolean; parent: TagActor | null };
-export type TagSourceRemoval = { source: string; member: PersonId; requires?: readonly TagFact[] };
+export type TagSourceRemoval = { source: string; kind?: "grant" | "rule" | "assignment"; member: PersonId; requires?: readonly TagFact[] };
 
 /** STAND-IN: complete finite policy, identity, scope, profile ceiling and non-read withdrawal evidence. */
 export type TagEffectDomain = {
@@ -20,7 +20,7 @@ export type TagEffectDomain = {
   actions: readonly TagAction[];
   ceilings: readonly TagFact[];
   mode: "subject-only" | "OWNER CHOICE 6" | "unproved";
-  // Complete common withdrawals in this fragment: the named member can unconditionally remove this other grant in both views.
+  // Complete supported restrictions, with alternative current members and concrete prerequisites.
   // Null means the fragment's completeness or authorization is unproved; empty means all sources are fixed.
   removals: readonly TagSourceRemoval[] | null;
   sourceOwners?: Readonly<Record<string, PersonId>>;

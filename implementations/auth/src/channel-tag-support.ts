@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { actorKey, readTagFact, tagFactKey, type ProvedTagDomain, type TagFact } from "./channel-tag-effect-domain.js";
-import type { EffectGrant } from "./channel-tag-fixed-point.js";
+import { assignmentSource, restrictionKey, type EffectAssignment, type EffectGrant, type EffectRule } from "./channel-tag-fixed-point.js";
 import { isPersonId, nonempty } from "./channel-tag-store.js";
 
 type Closure = (removed: ReadonlySet<string>) => ReadonlySet<string>;
@@ -9,14 +9,23 @@ export type TagClassification = {
   gains: TagFact[]; losses: TagFact[]; addedSupport: TagFact[]; lostSupport: TagFact[]; mixedHold: boolean;
 };
 
-function readRemovals(domain: ProvedTagDomain, grants: readonly EffectGrant[]) {
-  if (!Array.isArray(domain.removals) || domain.removals.length > 8) return undefined;
-  const sources = new Map<string, { id: string; requires: string[] }>();
+function readRemovals(domain: ProvedTagDomain, grants: readonly EffectGrant[], rules: readonly EffectRule[],
+  assignments: readonly EffectAssignment[], edited: string,
+) {
+  if (!Array.isArray(domain.removals) || domain.removals.length > 128) return undefined;
+  const sources = new Map<string, { id: string; actors: Map<string, string[]> }>();
   for (const removal of domain.removals) {
-    if (!removal || !nonempty(removal.source) || !isPersonId(removal.member) || sources.has(removal.source)
+    if (!removal || !nonempty(removal.source) || !isPersonId(removal.member)
       || !domain.principals.get(actorKey({ kind: "person", id: removal.member }))?.live) return undefined;
+    const kind = removal.kind ?? "grant";
     const grant = grants.find(({ id }) => id === removal.source);
-    if (!grant || (grant.baseline && !isDeepStrictEqual(removal.member, domain.spaceOwner))) return undefined;
+    if (kind === "grant") {
+      if (!grant || (grant.baseline && !isDeepStrictEqual(removal.member, domain.spaceOwner))) return undefined;
+    } else if (kind === "rule") {
+      if (!rules.some(({ id }) => id === removal.source)) return undefined;
+    } else if (kind === "assignment") {
+      if (removal.source === edited || !assignments.some((row) => assignmentSource(row) === removal.source)) return undefined;
+    } else return undefined;
     const requires: string[] = [];
     if (removal.requires !== undefined) {
       if (!Array.isArray(removal.requires) || removal.requires.length > domain.keys.size) return undefined;
@@ -26,15 +35,22 @@ function readRemovals(domain: ProvedTagDomain, grants: readonly EffectGrant[]) {
         requires.push(tagFactKey(fact));
       }
     }
-    sources.set(removal.source, { id: removal.source, requires });
+    const id = restrictionKey(kind, removal.source);
+    const source = sources.get(id) ?? { id, actors: new Map<string, string[]>() };
+    const member = JSON.stringify(removal.member);
+    if (source.actors.has(member) || source.actors.size >= 16) return undefined;
+    source.actors.set(member, requires);
+    sources.set(id, source);
+    if (sources.size > 8) return undefined;
   }
   return [...sources.values()];
 }
 
-export function compareTagSupport(domain: ProvedTagDomain, grants: readonly EffectGrant[], before: Closure, after: Closure,
+export function compareTagSupport(domain: ProvedTagDomain, grants: readonly EffectGrant[], rules: readonly EffectRule[], assignments: readonly EffectAssignment[], edited: string,
+  before: Closure, after: Closure,
   initialLeft: ReadonlySet<string>, initialRight: ReadonlySet<string>,
 ): TagClassification | "non-read-support-unproved" | "non-read-support-changed" {
-  const sources = readRemovals(domain, grants);
+  const sources = readRemovals(domain, grants, rules, assignments, edited);
   if (!sources) return "non-read-support-unproved";
   const added = new Set<string>(), lost = new Set<string>();
   const queue = [0], visited = new Set(queue);
@@ -51,7 +67,7 @@ export function compareTagSupport(domain: ProvedTagDomain, grants: readonly Effe
     }
     for (const [bit, source] of sources.entries()) {
       const next = mask | (1 << bit);
-      if (visited.has(next) || !source.requires.every((key) => left.has(key) && right.has(key))) continue;
+      if (visited.has(next) || ![...source.actors.values()].some((requires) => requires.every((key) => left.has(key) && right.has(key)))) continue;
       visited.add(next);
       queue.push(next);
     }

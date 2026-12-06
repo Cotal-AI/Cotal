@@ -6,6 +6,8 @@ import type { PersonId } from "./channel-tag-store.js";
 export type EffectAssignment = { object: { kind: "channel" | "agent"; id: string }; owner: PersonId;
   tag: string; writer: TagActor };
 export type EffectGrant = { id: string; fact: TagFact; requires: readonly TagFact[]; baseline: boolean };
+export const assignmentSource = (row: EffectAssignment) => JSON.stringify([row.object.kind, row.object.id, row.tag, row.owner]);
+export const restrictionKey = (kind: "grant" | "rule" | "assignment", source: string) => JSON.stringify([kind, source]);
 export type EffectRule = TagRule & { who: NonNullable<TagRule["who"]>; author: TagActor };
 type Application = { rule: EffectRule; fact: TagFact; key: string };
 
@@ -67,7 +69,8 @@ function ruleGrants(domain: ProvedTagDomain, { rule, fact }: Application, assign
 export function tagFixedPoint(domain: ProvedTagDomain, rules: readonly EffectRule[], seeds: readonly EffectGrant[],
   assignments: readonly EffectAssignment[], removed: ReadonlySet<string>, ownerOnly?: PersonId,
 ) {
-  const applicable = applications(domain, rules);
+  const applicable = applications(domain, rules.filter(({ id }) => !removed.has(restrictionKey("rule", id))));
+  assignments = assignments.filter((row) => !removed.has(restrictionKey("assignment", assignmentSource(row))));
   const forbidden = forbiddenFacts(domain, applicable.filter(({ rule }) => rule.forbid), assignments);
   const unblocked = (key: string) => domain.ceilings.has(key) && !forbidden.has(key);
   const facts = new Set<string>();
@@ -79,7 +82,7 @@ export function tagFixedPoint(domain: ProvedTagDomain, rules: readonly EffectRul
   };
   const grants = applicable.filter(({ rule, key }) => !rule.forbid && unblocked(key)
     && (ownerOnly === undefined || isDeepStrictEqual(domain.principals.get(actorKey(rule.author))!.owner, ownerOnly)));
-  const seedGrants = seeds.filter(({ id, fact }) => !removed.has(id) && unblocked(tagFactKey(fact)));
+  const seedGrants = seeds.filter(({ id, fact }) => !removed.has(restrictionKey("grant", id)) && unblocked(tagFactKey(fact)));
   // Forbids, exceptions and ceilings are fixed for this view. Only positive dependencies remain.
   // Every nonfinal sweep adds a previously absent coordinate of the closed domain.
   for (let sweep = 0; sweep <= domain.facts.length; sweep++) {

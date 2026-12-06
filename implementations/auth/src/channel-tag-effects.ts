@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { actorKey, readTagDomain, readTagFact, tagFactKey, type ProvedTagDomain, type TagEffectDomain, type TagFact } from "./channel-tag-effect-domain.js";
 import { closeTagProfiles } from "./channel-tag-profiles.js";
 import { compareTagSupport, type TagClassification } from "./channel-tag-support.js";
-import { tagFixedPoint, type EffectAssignment, type EffectGrant, type EffectRule } from "./channel-tag-fixed-point.js";
+import { assignmentSource, tagFixedPoint, type EffectAssignment, type EffectGrant, type EffectRule } from "./channel-tag-fixed-point.js";
 import type { ChannelTagDecisionEvidence, DecisionCut } from "./channel-tag-gates.js";
 import { isTagActor, withinTagRuleReach, type TagActor, type TagRule } from "./channel-tag-match.js";
 import { rowObject, type AssignmentRecord, type ChannelTagPolicy } from "./channel-tag-policy.js";
@@ -104,7 +104,7 @@ export function analyzeChannelTagEffects(policy: ChannelTagPolicy, cut: Decision
   const left = before(new Set()), right = after(new Set());
   const nonRead = domain.facts.filter(({ action }) => action !== "read").map(tagFactKey);
   if (nonRead.some((key) => left.has(key) !== right.has(key))) return "non-read-effect";
-  const classification = compareTagSupport(domain, grants, before, after, left, right);
+  const classification = compareTagSupport(domain, grants, parsed, assignments, assignmentSource({ object, owner, tag: cut.tag, writer: addedBy }), before, after, left, right);
   if (typeof classification === "string") return classification;
   const sourceOwners = domainInput!.sourceOwners;
   if (!sourceOwners || Object.keys(sourceOwners).length !== grants.length || grants.some(({ id }) => !Object.hasOwn(sourceOwners, id)
