@@ -328,10 +328,18 @@ mod configured {
             let _ = fs::remove_file(std::path::PathBuf::from(local).join("CotalSetup").join("result.json"));
         }
     }
+    // Enable only once the installer and service supply verified retained admission.
+    #[cfg(target_os = "windows")]
+    const ALLOW_AUTOMATIC_RETAINED_HANDOFF: bool = false;
+
     #[cfg(target_os = "windows")]
     async fn windows_active_agents(app: &AppHandle) -> Result<Option<String>, String> {
         let slots = app.state::<RequestSlots>();
         let frame = crate::app::run_request(app, &slots, DesktopRequest::Status {}, None).await?;
+        // Stock status alone is not retained admission. Until the native preflight is
+        // available, this switch cannot authorize skipping the existing check.
+        #[cfg(target_os = "windows")]
+        let _ = ALLOW_AUTOMATIC_RETAINED_HANDOFF;
         crate::update_receipt::active_agents_reason(&frame)
     }
     pub fn reopen(app: &AppHandle) -> Result<Option<bool>, String> {
@@ -469,7 +477,7 @@ mod configured {
                 Ok::<_, String>((pending.update.clone().ok_or("The verified update is unavailable.")?, pending.bytes.take().ok_or("The verified download is unavailable.")?))
             })??;
             crate::app::stop_watch(&app);
-            let mut receipt = Receipt { schema: 1, from: app.package_info().version.to_string(), target: update.version.clone(), phase: "installing".into(), reopen: explicit || activity.take_show_request()?, relaunch_pending: true, reason: None };
+            let mut receipt = Receipt { schema: 1, from: app.package_info().version.to_string(), target: update.version.clone(), phase: "installing".into(), reopen: explicit || activity.take_show_request()?, relaunch_pending: true, reason: None, code: None, outcome: None, blocking: None, continuity: None };
             #[cfg(target_os = "windows")]
             let update = {
                 let quit = activity.finish()?;
