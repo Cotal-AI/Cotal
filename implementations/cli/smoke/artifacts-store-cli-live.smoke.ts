@@ -50,7 +50,10 @@ const home = join(base, "home"), mesh = join(base, "mesh"), keys = join(base, "k
 for (const p of [home, mesh, keys, join(mesh, ".cotal"), join(home, "xdg"), join(home, "runtime"), join(home, "machine"), join(base, "pack"), join(base, "vgw", "data"), join(base, "vgw", "meta")])
   mkdirSync(p, { recursive: true, mode: 0o700 });
 const sandbox = recordSmokeSandbox({ root: mesh, cotalHome: join(home, "machine"), xdgConfigHome: join(home, "xdg") });
-const env = { ...cleanEnv, HOME: home, COTAL_HOME: join(home, "machine"), XDG_CONFIG_HOME: join(home, "xdg"), XDG_RUNTIME_DIR: join(home, "runtime"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), XDG_STATE_HOME: join(home, "state"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", npm_config_cache: join(base, "npm-cache") };
+const env = { ...cleanEnv, HOME: home, COTAL_HOME: join(home, "machine"), XDG_CONFIG_HOME: join(home, "xdg"), XDG_RUNTIME_DIR: join(home, "runtime"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), XDG_STATE_HOME: join(home, "state"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", npm_config_cache: join(base, "npm-cache"), COTAL_TELEMETRY: "off", DO_NOT_TRACK: "1" };
+// No run of this suite reports usage: not the CLI it spawns, nor the agents it runs in this process.
+process.env.COTAL_TELEMETRY = "off";
+process.env.DO_NOT_TRACK = "1";
 process.env.COTAL_HOME = env.COTAL_HOME;
 process.env.XDG_CONFIG_HOME = env.XDG_CONFIG_HOME;
 process.env.HOME = env.HOME;
