@@ -223,6 +223,33 @@ async function proveResumeService() {
   await proveResumeGuards();
   writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, rerun, native }, null, 2));
 }
+const idleManagerProof = process.env.WIN_UPDATER_IDLE_MANAGER === '1';
+async function managerTaskProcesses() {
+  const script = "@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*manager-custodian*' } | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine) | ConvertTo-Json -Compress";
+  const rows = JSON.parse(await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script]));
+  return Array.isArray(rows) ? rows : [rows];
+}
+async function proveIdleManagerUpdate(previous, processBirth) {
+  await until('idle Manager and no agents before update', () => call('daemon', 'status'), reply => reply.ok && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.pid === previous.pid) && reply.result.agents?.length > 0 && reply.result.agents.every(row => row.state === 'read' && row.agents.length === 0));
+  const birth = await processBirth(previous.pid);
+  assert.ok(birth);
+  const tasks = (await managerTaskProcesses()).filter(row => row.ExecutablePath?.toLowerCase().startsWith(`${installDir.toLowerCase()}\\daemon\\mr\\`));
+  assert.ok(tasks.length, 'Expected a real retained Manager custodian under the default installation root');
+  const taskLifetimes = await Promise.all(tasks.map(async row => ({ ...row, birth: await processBirth(row.ProcessId) })));
+  for (const row of taskLifetimes) assert.ok(row.birth);
+  record('idle Manager before update', { manager: previous, birth, taskLifetimes });
+  await ui('click', 'restart-update');
+  await until('idle Manager update downloaded and verified', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+  await ui('click', 'restart-update');
+  const setup = await until('idle Manager update setup returned', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && typeof value.code === 'number');
+  record('idle Manager setup result and lifetime', { setup, managerBirth: await processBirth(previous.pid), tasks: await managerTaskProcesses() });
+  assert.equal(setup.code, 0, `Update with idle Manager must succeed: ${JSON.stringify(setup)}`);
+  assert.equal(installed(), '0.164.9');
+  await until('updated service sees same idle Manager', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.state === 'ready' && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.instanceId === previous.instanceId && item.pid === previous.pid));
+  assert.equal(await processBirth(previous.pid), birth);
+  for (const row of taskLifetimes) assert.equal(await processBirth(row.ProcessId), row.birth);
+  writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, idleManager: previous, setup }, null, 2));
+}
 proof: try {
   assert.equal(existsSync(installDir), false, 'Hosted app destination must be absent');
   await run(join(root, 'N-setup.exe'), ['/S']);
@@ -291,6 +318,13 @@ proof: try {
   await until('visible candidate remains uninstalled', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
   assert.equal(installed(), '0.164.8');
   assert.equal(requests.filter(item => item.path === '/update.exe').length, 0, 'A visible app does not download automatically');
+  if (idleManagerProof) {
+    const status = await call('daemon', 'status');
+    const idle = status.result.managers.find(item => item.space === fixture.space);
+    assert.ok(idle?.pid && idle.instanceId);
+    await proveIdleManagerUpdate(idle, processBirth);
+    break proof;
+  }
 
   assert.equal((await run(node, [cli, 'update', '--auto', 'off'])).includes('Automatic updates: off'), true);
   await quitApp('N app exited');

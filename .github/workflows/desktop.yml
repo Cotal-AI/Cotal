@@ -25,6 +25,10 @@ on:
         description: 'Interrupt Windows setup before service enable and verify rerun restores service'
         type: boolean
         default: false
+      updater_windows_idle_manager:
+        description: 'Verify Windows setup preserves an idle hosted Manager through update'
+        type: boolean
+        default: false
       updater_fixture_head:
         description: 'Immutable reviewed source head containing the shared real-seat fixture'
         type: string
@@ -84,7 +88,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   render:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_windows_resume_service'
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager'
     runs-on: ubuntu-24.04
     # The render suite takes 10 to 25 minutes on a hosted runner, depending on the runner, and grows with
     # every case. At 25 the job was cancelled with every case so far passing.
@@ -117,7 +121,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   native-build:
-    if: '!inputs.updater_windows_resume_service'
+    if: '!inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager'
     strategy:
       fail-fast: false
       matrix:
@@ -670,7 +674,7 @@ jobs:
       mode: ${{ matrix.mode }}
       fixture_head: ${{ inputs.updater_fixture_head }}
   updater-windows:
-    if: inputs.updater_apply || inputs.updater_windows_resume_service
+    if: inputs.updater_apply || inputs.updater_windows_resume_service || inputs.updater_windows_idle_manager
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -713,6 +717,7 @@ jobs:
         run: pnpm exec tsx desktop/test/win-updater-proof.mjs
         env:
           WIN_UPDATER_RESUME_SERVICE: ${{ inputs.updater_windows_resume_service && '1' || '0' }}
+          WIN_UPDATER_IDLE_MANAGER: ${{ inputs.updater_windows_idle_manager && '1' || '0' }}
       - name: Upload Windows native updater acceptance evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
