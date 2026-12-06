@@ -621,7 +621,7 @@ def exercise_browser(result):
                     reported[label] = run_check(handoff, app, desktop, image, label, event, color, result)
             except Exception as error:
                 traceback.print_exc()
-                    reported[label] = unavailable(str(error))
+                reported[label] = unavailable(str(error))
 
 
 def paint_sample(sample):
