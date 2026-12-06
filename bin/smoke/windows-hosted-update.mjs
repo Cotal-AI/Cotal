@@ -1,6 +1,6 @@
 /** Run only on a disposable Windows runner. The source and target are real npm installations. */
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, toNamespacedPath } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -75,6 +75,13 @@ const tokenFacts = async () => {
   const { stdout } = await exec('whoami.exe', ['/groups', '/fo', 'csv', '/nh'], { windowsHide: true });
   return { user: native.userSid(), elevated: stdout.includes(HIGH_INTEGRITY) };
 };
+// Read only. The access list icacls prints for a folder, one line per entry, with the folder's own path hidden.
+const readAcl = folder => {
+  try {
+    return execFileSync(join(process.env.SystemRoot, 'System32', 'icacls.exe'), [folder], { encoding: 'utf8', windowsHide: true })
+      .split(/\r?\n/).map(line => line.split(folder).join('<folder>').trim()).filter(line => line && !/^Successfully processed/i.test(line));
+  } catch (error) { return `unreadable: ${String(error.message).slice(0, 120)}`; }
+};
 // Read only. Polls the config folder while the update runs and records the owner of each update snapshot folder the
 // moment it appears, as the system reports it, so who made the folder is measured and not inferred.
 const watchSnapshotOwners = () => {
@@ -86,7 +93,8 @@ const watchSnapshotOwners = () => {
       for (const name of readdirSync(config)) {
         if (!/^\.update-snapshot-/.test(name) || names.has(name)) continue;
         names.add(name);
-        seen.push({ owner: native.securityInfo(toNamespacedPath(join(config, name))).owner, at: new Date().toISOString() });
+        const folder = join(config, name);
+        seen.push({ owner: native.securityInfo(toNamespacedPath(folder)).owner, acl: readAcl(folder), at: new Date().toISOString() });
       }
     } catch { /* The folder may not exist yet, or may be going away. */ }
   };
