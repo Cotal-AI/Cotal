@@ -367,11 +367,11 @@ async function observeUpdate(before) {
     } else {
       const now = Date.now();
       write(join(cotalHome, 'update-check.json'), {v: 1, latest: B, checkedAt: now, attemptedAt: now, firstSeenAt: now - 3_601_000});
+      if (startupClosure) { await observeStartupClosure(before, attempt); return; }
       write(attempt, {version: B, next: 0, result: 'fixture due', failures: 0});
       const scheduled = await until(() => read(attempt), row => row.result !== 'fixture due');
       console.log(cell, 'SCHEDULER', JSON.stringify({result:scheduled.result,at:Date.now()}));
     }
-    if (startupClosure) { await observeStartupClosure(before, attempt); return; }
     service = await until(async () => {
       const row = await status();
       const observedAt = Date.now();
@@ -451,15 +451,23 @@ process.exitCode=2;`, {mode: 0o700, flag: 'wx'});
 
 async function observeStartupClosure(before, attempt) {
   const recovery = join(cotalHome, 'update-recovery.json');
-  const active = row => row.phase === 'verified-ready' && row.installed === B && liveUpdateClosureOwner(row);
-  const updater = await until(() => read(recovery), active, 420_000, 25);
   assert.equal((await seats()).length, 0, 'startup-closure may signal only an empty Manager');
-  assert(active(read(recovery)), 'the updater released the closure before this cell could force a fresh start');
+  const trace = startupTrace(recovery, attempt);
+  trace();
+  write(attempt, {version: B, next: 0, result: 'fixture due', failures: 0});
+  let updater;
+  await until(() => {
+    const row = trace();
+    if (row?.phase !== 'verified-ready' || row.installed !== B || !liveUpdateClosureOwner(row)) return false;
+    updater = row;
+    return true;
+  }, Boolean, 420_000, 25);
+  assert(liveUpdateClosureOwner(updater), 'the updater released the closure before this cell could force a fresh start');
   const marker = exposeClaudeStub();
   assert.equal(processBirth(before.manager.pid), before.manager.start);
   process.kill(before.manager.pid, 'SIGTERM');
   console.log(cell, 'VERIFIED CLOSURE AT IDLE FRONT EXIT', JSON.stringify({updaterPid: updater.owner.pid, front: before.manager.pid}));
-  const after = await until(status, row => row.version === B && row.managers.some(mgr => mgr.space === space && mgr.pid && mgr.pid !== before.manager.pid), 90_000, 200);
+  const after = await until(async () => { trace(); return status(); }, row => row.version === B && row.managers.some(mgr => mgr.space === space && mgr.pid && mgr.pid !== before.manager.pid), 90_000, 200);
   const replacement = after.managers.find(mgr => mgr.space === space);
   identity(replacement.pid);
   assert.equal(replacement.managerVersion, B);
@@ -473,6 +481,33 @@ async function observeStartupClosure(before, attempt) {
   assert.equal(readyState.version, B);
   await until(() => read(attempt), row => row.result === `updated to ${B}`, 120_000);
   console.log(cell, 'CLOSURE STARTUP READY', JSON.stringify({updaterPid: updater.owner.pid, managerPid: replacement.pid, wake: read(marker)}));
+}
+
+function startupTrace(recovery, attempt) {
+  const file = join(work, 'startup-closure.log');
+  let previous;
+  const note = fields => {
+    const snapshot = JSON.stringify(fields);
+    if (snapshot === previous) return;
+    previous = snapshot;
+    const line = JSON.stringify({at: Date.now(), journal: recovery, ...fields});
+    console.log(cell, 'CLOSURE TRACE', line);
+    appendFileSync(file, `${line}\n`, {mode: 0o600});
+  };
+  return () => {
+    let row, journalState, attemptState;
+    try { row = read(recovery); journalState = row === null ? 'cleared' : 'present'; }
+    catch (error) { journalState = error.code === 'ENOENT' ? 'missing' : 'unreadable'; }
+    try {
+      const {result, next, failures} = read(attempt);
+      // Only expose known scheduler states; arbitrary failure text is not evidence here.
+      const state = /^(?:updated|updating) to [\d.]+$/.test(result) || ['fixture held', 'fixture due', 'not checked'].includes(result) ? result : 'other';
+      attemptState = {state, next, failures};
+    } catch (error) { attemptState = error.code === 'ENOENT' ? 'missing' : 'unreadable'; }
+    note({journalState, phase: row?.phase, installed: row?.installed, target: row?.target, recordedAt: row?.recordedAt,
+      ownerPid: row?.owner?.pid, ownerBirth: row?.owner?.start, closureLive: Boolean(row && liveUpdateClosureOwner(row)), attemptState});
+    return row;
+  };
 }
 
 async function openTerminal() {
