@@ -9,10 +9,6 @@ import { registryListingCaller } from "./registry-client.js";
 
 export const DISPLAY_LABEL_UPGRADE = "Update the auth service and check your tags grant, then sign in again or restart your managed agent.";
 
-export function validDisplayLabel(label: unknown): label is string {
-  return typeof label === "string" && /^[a-z0-9][a-z0-9_-]{0,63}(?::[a-z0-9][a-z0-9_-]{0,63})?$/.test(label);
-}
-
 /** Prepare a single bound call on the ordinary user credential's accepted generation. */
 export async function resolveDisplayLabelCall(nc: NatsConnection, space: string, credential: { bearer: string; connId: string; caller: EpCaller },
   action: keyof typeof DISPLAY_LABEL_COMMANDS, deadlineMs = 10_000) {

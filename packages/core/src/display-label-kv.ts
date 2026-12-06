@@ -1,8 +1,11 @@
 import { DiscardPolicy, jetstreamManager, PubHeaders } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { isCasLoss, isStreamNotFound, spaceStreamCreationBase, token } from "@cotal-ai/core";
-import { decodeDisplayLabelRecord, type DisplayLabelRecord } from "./display-label-record.js";
+import { isCasLoss } from "./endpoint-records.js";
+import { isStreamNotFound } from "./jetstream-missing.js";
+import { spaceStreamCreationBase } from "./space-resource-creation.js";
+import { token } from "./subject-grammar.js";
+import { decodeDisplayLabelRecord, DISPLAY_LABEL_KIND, type DisplayLabelRecord } from "./display-label-record.js";
 
 const MAX_WIRE_BYTES = 16_384;
 const STREAM_MESSAGE_TOO_LARGE = 10054;
@@ -14,7 +17,7 @@ type Store = {
   maxWireBytes(): number;
 };
 
-export async function openDisplayLabelBucket(nc: NatsConnection, space: string): Promise<Store> {
+export async function openDisplayLabelBucket(nc: NatsConnection, space: string, create: boolean): Promise<Store> {
   if (typeof space !== "string" || space.length === 0 || token(space) !== space)
     throw new Error("display labels: invalid-space");
   const bucket = displayLabelBucket(space);
@@ -26,7 +29,7 @@ export async function openDisplayLabelBucket(nc: NatsConnection, space: string):
   };
   const jsm = await jetstreamManager(nc);
   const existing = await jsm.streams.info(name).catch(error => {
-    if (!isStreamNotFound(error)) throw error;
+    if (!create || !isStreamNotFound(error)) throw error;
     return undefined;
   });
   const { config } = existing ?? await jsm.streams.add(expected);
@@ -52,12 +55,14 @@ export async function openDisplayLabelBucket(nc: NatsConnection, space: string):
 
 export async function readDisplayLabels(store: Store, space: string, channel: string) {
   const entry = await store.kv.get(`channel.${channel}`);
-  if (!entry) return { revision: 0, version: 0, labels: [] as string[] };
+  if (!entry) return { revision: 0, version: 0, generation: 0, labels: [] as string[] };
   if (entry.operation !== "PUT" || !Number.isSafeInteger(entry.revision) || entry.revision < 1) return "invalid-label-record";
   let value: unknown;
   try { value = entry.json(); } catch { return "invalid-label-record"; }
   const record = decodeDisplayLabelRecord(value, space, channel);
-  return typeof record === "string" ? record : { revision: entry.revision, version: record.version, labels: record.labels };
+  return typeof record === "string" ? record : {
+    revision: entry.revision, version: record.version, generation: record.generation ?? 0, labels: record.labels,
+  };
 }
 
 export async function writeDisplayLabels(store: Store, record: DisplayLabelRecord, revision: number): Promise<"stored" | "conflict" | "unknown" | "label-byte-limit"> {
@@ -73,4 +78,25 @@ export async function writeDisplayLabels(store: Store, record: DisplayLabelRecor
     if ((error as { code?: unknown })?.code === STREAM_MESSAGE_TOO_LARGE) return "label-byte-limit";
     return "unknown";
   }
+}
+
+/** Record an empty generation even if the channel has never carried labels. */
+export async function clearDisplayLabels(nc: NatsConnection, space: string, channel: string, required: boolean): Promise<"cleared" | "not-present"> {
+  const store = await openDisplayLabelBucket(nc, space, false).catch(error => {
+    if (required || !isStreamNotFound(error)) throw error;
+    return undefined;
+  });
+  if (!store) return "not-present";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const before = await readDisplayLabels(store, space, channel);
+    if (typeof before === "string") throw new Error(`display label purge: ${before}`);
+    if (before.version === Number.MAX_SAFE_INTEGER) throw new Error("display label purge: label-version-limit");
+    const version = before.version + 1;
+    const outcome = await writeDisplayLabels(store, {
+      kind: DISPLAY_LABEL_KIND, v: 1, space, channel, version, generation: version, labels: [], audit: { operation: "purge" },
+    }, before.revision);
+    if (outcome === "stored") return "cleared";
+    if (outcome !== "conflict") throw new Error(`display label purge: ${outcome}`);
+  }
+  throw new Error("display label purge: concurrent edits prevented cleanup");
 }

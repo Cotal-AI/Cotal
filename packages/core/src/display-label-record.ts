@@ -1,5 +1,6 @@
-import { assertValidChannel, callerRailTokens, isConcreteChannel, isIssuedCaller, validDisplayLabel, type EpCaller } from "@cotal-ai/core";
-export { validDisplayLabel };
+import { callerRailTokens, isIssuedCaller, type EpCaller } from "./endpoint-subjects.js";
+import { assertValidChannel, isConcreteChannel } from "./subject-grammar.js";
+import { validDisplayLabel } from "./display-label-contract.js";
 
 export const DISPLAY_LABEL_KIND = "channel-display-labels";
 export const DISPLAY_LABEL_LIMIT = 64;
@@ -14,8 +15,10 @@ export type DisplayLabelRecord = {
   space: string;
   channel: string;
   version: number;
+  /** The version of the most recent purge. Older records omit this field. */
+  generation?: number;
   labels: string[];
-  audit: { operation: DisplayLabelEdit["kind"]; tag: string; principal: AuditPrincipal };
+  audit: { operation: DisplayLabelEdit["kind"]; tag: string; principal: AuditPrincipal } | { operation: "purge" };
 };
 
 export function displayLabelChannel(target: DisplayLabelTarget): string | undefined {
@@ -44,8 +47,10 @@ function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-function validAudit(value: unknown, labels: string[]): boolean {
+function validAudit(value: unknown, labels: string[], version: number, generation: number): boolean {
   const audit = object(value);
+  if (audit?.operation === "purge") return Object.keys(audit).length === 1 && labels.length === 0 && generation === version;
+  if (generation === version) return false;
   if (!audit || Object.keys(audit).length !== 3 || !validDisplayLabel(audit.tag)) return false;
   const { operation, tag } = audit;
   if (operation === "remove") {
@@ -70,9 +75,12 @@ export function decodeDisplayLabelRecord(value: unknown, space: string, channel:
   if (!record) return "invalid-label-record";
   if (typeof record.kind === "string" && record.kind !== DISPLAY_LABEL_KIND) return "foreign-record-kind";
   const { kind, v, version, labels } = record;
-  if (kind !== DISPLAY_LABEL_KIND || v !== 1 || Object.keys(record).length !== 7 || record.space !== space || record.channel !== channel ||
+  const hasGeneration = Object.hasOwn(record, "generation");
+  const generation = hasGeneration ? record.generation : 0;
+  if (kind !== DISPLAY_LABEL_KIND || v !== 1 || Object.keys(record).length !== (hasGeneration ? 8 : 7) || record.space !== space || record.channel !== channel ||
     typeof version !== "number" || !Number.isSafeInteger(version) || version < 1 || !Array.isArray(labels) ||
+    typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < (hasGeneration ? 1 : 0) || generation > version ||
     labels.length > DISPLAY_LABEL_LIMIT || !labels.every(validDisplayLabel) ||
-    !labels.every((label, index) => index === 0 || labels[index - 1] < label) || !validAudit(record.audit, labels)) return "invalid-label-record";
+    !labels.every((label, index) => index === 0 || labels[index - 1] < label) || !validAudit(record.audit, labels, version, generation)) return "invalid-label-record";
   return record as DisplayLabelRecord;
 }

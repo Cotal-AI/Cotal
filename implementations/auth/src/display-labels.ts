@@ -1,8 +1,7 @@
-import { channelInAllow, type EpCaller } from "@cotal-ai/core";
+import { channelInAllow, DISPLAY_LABEL_KIND, DISPLAY_LABEL_LIMIT, displayLabelCaller, displayLabelChannel, nextLabels,
+  openDisplayLabelBucket, readDisplayLabels, validDisplayLabel, writeDisplayLabels,
+  type DisplayLabelEdit, type DisplayLabelTarget, type EpCaller } from "@cotal-ai/core";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { openDisplayLabelBucket, readDisplayLabels, writeDisplayLabels } from "./display-label-kv.js";
-import { DISPLAY_LABEL_KIND, DISPLAY_LABEL_LIMIT, displayLabelCaller, displayLabelChannel, nextLabels, validDisplayLabel,
-  type DisplayLabelEdit, type DisplayLabelTarget } from "./display-label-record.js";
 
 export type DisplayLabelOperation = DisplayLabelEdit | { kind: "list" };
 export type DisplayLabelBoundary = Readonly<{ space: string; caller: Readonly<EpCaller>; channel: string;
@@ -51,7 +50,7 @@ function authorizeBoundary<T, R>(authority: DisplayLabelAuthority, request: Omit
 }
 
 export async function openDisplayLabels(nc: NatsConnection, space: string, defaultAuthority?: DisplayLabelAuthority) {
-  const store = await openDisplayLabelBucket(nc, space);
+  const store = await openDisplayLabelBucket(nc, space, true);
   return {
     async execute(caller: EpCaller, target: DisplayLabelTarget, operation: DisplayLabelOperation, authority = defaultAuthority): Promise<DisplayLabelResult> {
       if (!authority) throw new Error("display labels: missing authority");
@@ -73,11 +72,14 @@ export async function openDisplayLabels(nc: NatsConnection, space: string, defau
         const outcome = result.kind === "stored" ? "executed" : result.kind === "unknown" ? "unknown" : "not-executed";
         return authorizeBoundary(authority, { ...request, outcome }, "release", () => result, refused);
       };
+      let generation: number | undefined;
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
         const before = await authorizeBoundary(authority, request, "inspect", () => readDisplayLabels(store, space, channel), denied);
         if (typeof before === "string") return release(refused(before));
         if ("refused" in before) return refused(before.refused);
         if (op.kind === "list") return release({ kind: "listed", version: before.version, labels: before.labels });
+        generation ??= before.generation;
+        if (before.generation !== generation) return release({ kind: "conflict" });
         const labels = nextLabels(before.labels, op);
         if (labels.length === before.labels.length && labels.every((label, i) => label === before.labels[i]))
           return release({ kind: "unchanged", version: before.version, labels });
@@ -85,7 +87,7 @@ export async function openDisplayLabels(nc: NatsConnection, space: string, defau
         if (before.version === Number.MAX_SAFE_INTEGER) return release(refused("label-version-limit"));
         const version = before.version + 1;
         const outcome = await authorizeBoundary(authority, request, "commit", (kind) => writeDisplayLabels(store,
-          { kind: DISPLAY_LABEL_KIND, v: 1, space, channel, version, labels,
+          { kind: DISPLAY_LABEL_KIND, v: 1, space, channel, version, labels, ...(generation ? { generation } : {}),
             audit: { operation: op.kind, tag: op.tag, principal: kind ? { ...principal, kind } : principal } }, before.revision), denied);
         if (typeof outcome !== "string") return refused(outcome.refused);
         if (outcome === "conflict") continue;

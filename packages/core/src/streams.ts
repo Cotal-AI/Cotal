@@ -24,6 +24,7 @@ import {
   chatStream,
   chatSubject,
   chatWildcard,
+  assertValidChannel,
   isConcreteChannel,
   dmStream,
   dmDurable,
@@ -66,6 +67,7 @@ import {
   type StoredHistoryLimitStream,
 } from "./backup-config.js";
 import { connectOperation, standaloneConnectOpts } from "./standalone-connect.js";
+import { clearDisplayLabels } from "./display-label-kv.js";
 
 export { standaloneConnectOpts, type StandaloneAuth } from "./standalone-connect.js";
 export {
@@ -1075,6 +1077,13 @@ export class ChannelRegistryRemovalFailed extends Error {
   }
 }
 
+/** The history and registry steps finished, but the display label fence was not confirmed. */
+export class ChannelLabelCleanupUnconfirmed extends Error {
+  constructor(readonly channel: string, readonly purged: number, readonly removed: boolean, cause: unknown) {
+    super(`The purge reported ${purged} messages removed, but display label cleanup was not confirmed.`, { cause });
+  }
+}
+
 /** Delete one channel and its content: purge every retained message on the channel (across
  *  all senders, via the `*` sender slot) from the chat stream, then drop the channel's
  *  registry config so it stops surfacing as an empty channel. Needs PURGE rights and the
@@ -1083,7 +1092,9 @@ export class ChannelRegistryRemovalFailed extends Error {
  *  has no retained messages, so the purge count is 0 and the registry entry is still removed.
  *  A missing channel registry bucket/key is a no-op. Any other
  *  failure of the registry step throws {@link ChannelRegistryRemovalFailed}, because the purge has
- *  already happened. `removed` says whether this call deleted the channel's registry entry. */
+ *  already happened. `removed` says whether this call deleted the channel's registry entry.
+ *  An ordinary channel's display labels are fenced after both steps; a user-auth purge requires
+ *  the label bucket, and unconfirmed cleanup throws {@link ChannelLabelCleanupUnconfirmed}. */
 export async function clearChannel(opts: {
   servers: string;
   space: string;
@@ -1095,8 +1106,8 @@ export async function clearChannel(opts: {
   /** User mode: a `channel-purger`-view bearer + the space's sentinel creds (instead of a creds file). */
   bearer?: string;
   sentinelCreds?: string;
-}): Promise<{ channel: string; purged: number; removed: boolean }> {
-  if (!isConcreteChannel(opts.channel))
+}): Promise<{ channel: string; purged: number; removed: boolean; displayLabels: "cleared" | "not-present" }> {
+  if (!isConcreteChannel(assertValidChannel(opts.channel)))
     throw new Error(`"${opts.channel}" is a wildcard, not a deletable channel`);
   const route = opts.pluginChannels ? channelRoute(opts.space, "*", "*", opts.channel, "isolated") : undefined;
   const nc = await connectOperation(opts.servers, opts);
@@ -1105,14 +1116,17 @@ export async function clearChannel(opts: {
     if (route?.rail.kind === PLUGIN_CHANNEL_ROOT) {
       const purged = await purgePluginHistoryFilter(jsm, opts.space, route.subject);
       // Plugin names are not stored in the ordinary registry. Leave any legacy card untouched.
-      return { channel: opts.channel, purged, removed: false };
+      return { channel: opts.channel, purged, removed: false, displayLabels: "not-present" };
     }
     // A missing chat stream holds no retained messages. The registry entry is still removed.
     let purged = 0;
     try {
-      ({ purged } = await jsm.streams.purge(chatStream(opts.space), {
+      const reply = await jsm.streams.purge(chatStream(opts.space), {
         filter: chatSubject(opts.space, "*", "*", opts.channel),
-      }));
+      });
+      if (reply.success !== true || !Number.isSafeInteger(reply.purged) || reply.purged < 0)
+        throw new Error(`unconfirmed history purge on ${chatStream(opts.space)}`);
+      purged = reply.purged;
     } catch (error) {
       if (!isStreamNotFound(error)) throw error;
     }
@@ -1128,7 +1142,9 @@ export async function clearChannel(opts: {
       // channel listed, so it must not read as a removal that found nothing to remove.
       if (!isStreamNotFound(e)) throw new ChannelRegistryRemovalFailed(opts.channel, purged, e);
     }
-    return { channel: opts.channel, purged, removed };
+    const displayLabels = await clearDisplayLabels(nc, opts.space, opts.channel, opts.bearer !== undefined)
+      .catch(error => { throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error); });
+    return { channel: opts.channel, purged, removed, displayLabels };
   } finally {
     await drainAndClose(nc);
   }

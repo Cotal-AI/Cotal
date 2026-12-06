@@ -1,5 +1,5 @@
 import { assertInboxConnId, channelBucket, chatStream, chatSubject, DEV_OWNER, DISPLAY_LABEL_COMMANDS, EpEnvelopeError,
-  isStreamNotFound, mintLifecycleUid, newIdentity, principalKey, recordsBucket, registerServingInstance,
+  displayLabelBucket, isStreamNotFound, mintLifecycleUid, newIdentity, principalKey, recordsBucket, registerServingInstance,
   subjectMatches, validateChannelConfig, type EpServeContext, type SecretStore } from "@cotal-ai/core";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
@@ -9,7 +9,6 @@ import { openAuthorityClient, registrationExecutorGrants } from "./authority-cli
 import { AUTH_SERVICE_ENDPOINT, authClusterArtifacts, authContractArtifactValues } from "./auth-service-contract.js";
 import type { AuthServiceHandlers } from "./auth-service-contract.js";
 import { labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
-import { displayLabelBucket } from "./display-label-kv.js";
 import { openDisplayLabels, type DisplayLabelAuthority } from "./display-labels.js";
 import { registerSelfAuthorizedInstance } from "./service-registration.js";
 import { claimAuthInstanceIdentity } from "./store.js";

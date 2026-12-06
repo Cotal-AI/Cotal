@@ -2,6 +2,7 @@
 // provision-permissions.ts. Each returns one profile's NATS permission object. provision-permissions.ts
 // re-exports the ones other modules import, so their import paths are unchanged.
 import { spaceDeletionStreams } from "./space-deletion-targets.js";
+import { displayLabelBucket } from "./display-label-kv.js";
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
 import { spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, presenceAsleepKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant, isTransferStream } from "./subjects.js";
 import { epCallerGrantRows, epServeGrantRows, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, type EpCapability } from "./endpoint-grants.js";
@@ -451,6 +452,7 @@ export function channelWriterPermissions(space: string, pr: MintPrincipal): Reco
  *  READ side runs on the separate read-only `admin` cred. = channel-writer + the scoped CHAT purge. */
 export function channelPurgerPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
   const CHKV = `KV_${channelBucket(space)}`;
+  const labels = displayLabelBucket(space);
   // `clearChannel` only kvm.OPENs the (already-created) bucket, key-deletes, and purges — it never
   // kvm.creates, so — unlike channel-writer's set/default back-compat path — this cred gets NO
   // `STREAM.CREATE`. Compose the shared channel-KV read + delete verbs + the scoped CHAT purge explicitly.
@@ -463,6 +465,9 @@ export function channelPurgerPermissions(space: string, pr: MintPrincipal): Reco
         `$JS.API.STREAM.MSG.GET.${CHKV}`, // read-before-delete
         `$JS.API.DIRECT.GET.${CHKV}.>`,
         `$JS.API.STREAM.PURGE.${chatStream(space)}`, // drop the channel's chat messages
+        `$JS.API.STREAM.INFO.KV_${labels}`, // verify the label bucket without creating it
+        `$JS.API.STREAM.MSG.GET.KV_${labels}`, // leader read for the purge's revision CAS
+        `$KV.${labels}.channel.>`, // append a channel-local empty generation
       ],
     },
     sub: { allow: [`_INBOX_${pr.connId}.>`] },

@@ -26,3 +26,7 @@ export const displayLabelRows = (Object.keys(DISPLAY_LABEL_COMMANDS) as Array<ke
 export type DisplayLabelCommand = typeof DISPLAY_LABEL_COMMANDS[keyof typeof DISPLAY_LABEL_COMMANDS];
 
 export const DISPLAY_LABEL_CONTRACTS = serviceContractTable(displayLabelRows).contracts;
+
+export function validDisplayLabel(label: unknown): label is string {
+  return typeof label === "string" && /^[a-z0-9][a-z0-9_-]{0,63}(?::[a-z0-9][a-z0-9_-]{0,63})?$/.test(label);
+}
