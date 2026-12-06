@@ -227,24 +227,7 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     stage,
     holders: () => holdersAnswer(ctx, store, installed?.sweepKv, () => open("artifact-sweeper", ARTIFACT_SWEEPER_CREDS_KIND)),
     serveExtras: () => proofFailedOf(store, installed?.objects, direct),
-    // Every contract command has its handler (SPEC 13.9). Building them installs nothing (E19).
-    defs: (scope) => {
-      const handlers: Record<string, EpCommandDef["handler"]> = {
-        [ARTIFACTS_LIST_COMMAND]: (sctx) => fenceRefusals(scope, () => list(scope)(sctx)),
-        [ARTIFACTS_PUT_BEGIN_COMMAND]: verbs.putBegin(scope),
-        [ARTIFACTS_PUT_CHUNK_COMMAND]: verbs.putChunk(scope),
-        [ARTIFACTS_PUT_COMMIT_COMMAND]: verbs.putCommit(scope),
-        [ARTIFACTS_FETCH_BEGIN_COMMAND]: verbs.fetchBegin(scope),
-        [ARTIFACTS_FETCH_CHUNK_COMMAND]: verbs.fetchChunk(scope),
-        [ARTIFACTS_CONFIRM_ATTACH_COMMAND]: verbs.confirmAttach(scope),
-        [ARTIFACTS_PIN_COMMAND]: verbs.pin(scope),
-      };
-      return ARTIFACTS_COMMANDS.map((command) => {
-        const handler = handlers[command];
-        if (handler === undefined) throw new Error(`${ARTIFACTS_ENDPOINT}: no handler for contract command ${command}`);
-        return { command, contract: ARTIFACTS_CONTRACTS[command]!, handler };
-      });
-    },
+    defs: (scope) => artifactsCommandDefs(scope, verbs, list),
     nativeConnections: () => [
       ...(installed ? [{ label: "artifact-data", binding: installed.data.native.binding() }] : []),
       ...(installed ? [{ label: "artifact-sweeper", binding: installed.sweeper.native.binding() }] : []),
@@ -261,6 +244,30 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       if (set) for (const conn of [set.data, set.sweeper]) await drainAndClose(conn.nc).catch(() => {});
     },
   };
+}
+
+/** The served endpoint's command definitions for one bound generation. Every contract command has its
+ *  handler (SPEC 13.9). Building them installs nothing (E19). */
+function artifactsCommandDefs(
+  scope: ServeScope,
+  verbs: ArtifactVerbs,
+  list: ReturnType<typeof listHandler>,
+): EpCommandDef[] {
+  const handlers: Record<string, EpCommandDef["handler"]> = {
+    [ARTIFACTS_LIST_COMMAND]: (sctx) => fenceRefusals(scope, () => list(scope)(sctx)),
+    [ARTIFACTS_PUT_BEGIN_COMMAND]: verbs.putBegin(scope),
+    [ARTIFACTS_PUT_CHUNK_COMMAND]: verbs.putChunk(scope),
+    [ARTIFACTS_PUT_COMMIT_COMMAND]: verbs.putCommit(scope),
+    [ARTIFACTS_FETCH_BEGIN_COMMAND]: verbs.fetchBegin(scope),
+    [ARTIFACTS_FETCH_CHUNK_COMMAND]: verbs.fetchChunk(scope),
+    [ARTIFACTS_CONFIRM_ATTACH_COMMAND]: verbs.confirmAttach(scope),
+    [ARTIFACTS_PIN_COMMAND]: verbs.pin(scope),
+  };
+  return ARTIFACTS_COMMANDS.map((command) => {
+    const handler = handlers[command];
+    if (handler === undefined) throw new Error(`${ARTIFACTS_ENDPOINT}: no handler for contract command ${command}`);
+    return { command, contract: ARTIFACTS_CONTRACTS[command]!, handler };
+  });
 }
 
 /** The `list` handler: read gate first, then a filtered scan of the channel's attachment rows on the
