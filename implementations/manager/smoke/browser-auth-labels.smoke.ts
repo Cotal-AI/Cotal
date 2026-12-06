@@ -125,18 +125,37 @@ async function driveBrowser(browser: string, script: string, config: { space: st
   })().catch(error => { res.destroy(); reject(error); }));
   const url = await listen(page);
   const profile = mkdtempSync(join(tmpdir(), "browser-auth-labels-"));
+  const ownProcessGroup = process.platform !== "win32";
   const chrome = spawn(browser, ["--headless", "--no-sandbox", "--disable-gpu", "--disable-extensions", `--user-data-dir=${profile}`, url],
-    { stdio: ["ignore", "ignore", "pipe"] });
+    { detached: ownProcessGroup, stdio: ["ignore", "ignore", "pipe"], windowsHide: true,
+      env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))) });
   let diagnostics = "";
   chrome.stderr.on("data", chunk => { diagnostics = (diagnostics + chunk).slice(-4096); });
+  const stop = (signal: NodeJS.Signals) => {
+    if (chrome.pid === undefined) return;
+    if (!ownProcessGroup) { chrome.kill(signal); return; }
+    try { process.kill(-chrome.pid, signal); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  };
+  const onExit = () => stop("SIGKILL");
+  process.once("exit", onExit);
   chrome.once("error", reject);
   chrome.once("exit", code => reject(new Error(`browser exited ${code}: ${diagnostics}`)));
   const timer = setTimeout(() => reject(new Error(`browser did not post results: ${diagnostics}`)), 60_000);
   try { return await promise; }
   finally {
     clearTimeout(timer);
-    try { if (chrome.pid !== undefined && chrome.exitCode === null && chrome.signalCode === null) await killAndAwaitExit(chrome, "SIGKILL"); }
-    finally { await close(page); rmSync(profile, { recursive: true, force: true }); }
+    try {
+      // Some browser executables are wrappers. Stop their children before removing the profile.
+      stop("SIGTERM");
+      if (chrome.pid !== undefined) await killAndAwaitExit(chrome);
+      stop("SIGKILL");
+    } finally {
+      process.removeListener("exit", onExit);
+      page.closeAllConnections();
+      await close(page);
+      rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   }
 }
 
