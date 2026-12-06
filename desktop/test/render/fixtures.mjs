@@ -3042,12 +3042,14 @@ export const scenarios = [
     state: { link: "cotal://connect?idp=https%3A%2F%2Fcloud.cotal.ai%2Fapi%2Fauth&space=sp_missing", accountAfterLogin: { idpUrl: "https://cloud.cotal.ai/api/auth", sub: "account-owner", mode: "account", hostSupport: "supported", spaces: [] }, ...extra },
     act: async page => { await page.click("#login"); await page.locator("#connected-panel:not([hidden])").waitFor(); },
     expect: async page => {
-      const held = await page.locator("#space").inputValue();
-      const shown = (await page.locator("#space option:checked").textContent()).trim();
       const notice = (await page.locator("#notice").textContent()).trim();
-      assert.equal(notice, `The requested space is not available to this account, so ${shown} is selected instead. Ask the requested space's owner for access, then open the link again.`, `the select held ${JSON.stringify(held)} (${JSON.stringify(shown)})`);
+      assert.equal(notice, "The requested space is not available to this account. Ask its owner for access, then open the link again.");
       assert.equal(await page.locator("#notice").isVisible(), true, "the notice is on screen");
       assert.equal(await page.evaluate(() => window.__renderState.setupRequests ?? []).then(rows => rows.length), 0, "no setup was requested");
+      await page.click("#another-space");
+      await page.locator("#space").waitFor();
+      assert.equal(await page.locator("#space").inputValue(), "", "adding a space never preselects another space");
+      assert.equal(await page.locator("#space option:checked").textContent(), "Choose a space");
     },
   })),
   { name: "custom-host", state: {}, act: page => page.click("#other-host") },
