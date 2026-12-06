@@ -177,4 +177,4 @@ try {
 
 console.log(`\ndelete-space-auth.smoke: ${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });
-if (failed > 0 || passed !== 4) process.exitCode = 1;
+if (failed > 0 || passed !== 5) process.exitCode = 1;
