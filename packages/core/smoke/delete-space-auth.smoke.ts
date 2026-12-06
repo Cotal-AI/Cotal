@@ -22,7 +22,7 @@ import { JetStreamApiCodes, JetStreamApiError, jetstream, jetstreamManager } fro
 import {
   canonicalBackupStreamConfig, createSpaceAuth, deleteSpace, isReachable, isStreamNotFound, mintCreds, mintLifecycleUid, newIdentity,
   pluginFanoutDurableConfig, serverConfig, setupSpaceStreams,
-  spaceDeletionStreams, standaloneConnectOpts,
+  displayLabelBucket, openDisplayLabelBucket, readDisplayLabels, spaceDeletionStreams, standaloneConnectOpts, writeDisplayLabels,
 } from "../src/index.js";
 import { PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, pluginChannelStream, pluginChannelSubject } from "../src/plugin-channel-route.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -111,6 +111,33 @@ async function pluginTeardown(): Promise<void> {
   } finally { await nc.close(); }
 }
 
+async function displayLabelTeardown(): Promise<void> {
+  const other = `${space}_other`;
+  const streams = [space, other].map(name => `KV_${displayLabelBucket(name)}`);
+  const channel = "same.channel";
+  const nc = await openSigned(servers, auth, "label_teardown_fixture", {
+    pub: { allow: ["$JS.API.INFO", ...streams.flatMap(name => [
+      `$JS.API.STREAM.CREATE.${name}`, `$JS.API.STREAM.INFO.${name}`, `$JS.API.STREAM.MSG.GET.${name}`,
+    ]), ...[space, other].map(name => `$KV.${displayLabelBucket(name)}.channel.${channel}`)] },
+    sub: { allow: ["_INBOX_label_teardown_fixture.>"] },
+  });
+  try {
+    const principal = { kind: "person" as const, owner: `u_${"a".repeat(26)}`, actor: "cli", uid: mintLifecycleUid() };
+    for (const name of [space, other]) {
+      const store = await openDisplayLabelBucket(nc, name, true);
+      assert.equal(await writeDisplayLabels(store, { kind: "channel-display-labels", v: 1, space: name,
+        channel, version: 1, labels: [name], audit: { operation: "add", tag: name, principal } }, 0), "stored");
+    }
+    await deleteSpace({ servers, auth, space });
+    const jsm = await jetstreamManager(nc);
+    await assert.rejects(() => jsm.streams.info(streams[0]!), isStreamNotFound);
+    assert.equal((await jsm.streams.info(streams[1]!)).state.messages, 1);
+    await setupSpaceStreams({ servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
+    const fresh = await openDisplayLabelBucket(nc, space, true);
+    assert.deepEqual(await readDisplayLabels(fresh, space, channel), { revision: 0, version: 0, generation: 0, labels: [] });
+  } finally { await nc.close(); }
+}
+
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
   await setupSpaceStreams({ servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
@@ -142,6 +169,7 @@ try {
     await deleteSpace({ servers, auth, space });
   });
   await check("authenticated teardown remints for only the observed plugin history and removes it, not another space's history", pluginTeardown);
+  await check("authenticated teardown removes the display label bucket; the same space name starts empty", displayLabelTeardown);
 } finally {
   await killAndAwaitExit(broker);
   releaseBroker();
