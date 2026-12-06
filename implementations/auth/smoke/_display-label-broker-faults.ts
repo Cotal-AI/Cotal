@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { setTimeout as timeout } from "node:timers/promises";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
+import { decodeJwt } from "jose";
 import { dialerFor, mintCreds, mintLifecycleUid, newIdentity, resolveDisplayLabelCall,
   setupSpaceStreams, standaloneConnectOpts, channelBucket, type EpCaller } from "@cotal-ai/core";
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, startAuthService } from "../src/index.js";
