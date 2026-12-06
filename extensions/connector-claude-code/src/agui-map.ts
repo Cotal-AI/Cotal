@@ -224,6 +224,13 @@ const ABSENT_ORIGIN_RULE: Record<string, "sdk" | "human" | null> = {
   system: null,
 };
 
+/** What began a run, and whether the plane may carry the prompt's own text. */
+interface Opening {
+  turnSource: "human" | "channel" | "sdk" | "auto-continuation" | "unknown";
+  /** False for words this principal did not author, or whose author this mapper cannot name. */
+  body: boolean;
+}
+
 /**
  * Run-opening and attribution, read off whichever of the two tables above applies.
  *
@@ -235,34 +242,48 @@ const ABSENT_ORIGIN_RULE: Record<string, "sdk" | "human" | null> = {
  * interactive session. A session gate opens no run for it: a silent zero manufactured by the fix
  * for silent zeros. Asserted by `mechanism:an-sdk-prompt-opens-a-run-REGARDLESS-of-entrypoint`,
  * because a comment claiming a rule's absence is otherwise a test nobody wrote.
+ *
+ * **A VALUE IN NEITHER TABLE OPENS A RUN OF `"unknown"` SOURCE AND IS REPORTED.** It used to throw,
+ * and the throw stopped the plane at that record for good: MEASURED on 2.1.333, one prompt a session
+ * mod submitted (origin `{kind: "plugin", name: <the mod>}`) left the next 2,811 records of that
+ * session unpublished, and every restart met the same record and stopped again. `"unknown"` claims
+ * no author, so it is not the confident wrong attribution the tables exist to prevent; the
+ * prompt's text is withheld for the same reason, and `unmeasured` names the value and its table.
  */
-const runOpeningAttribution = (entry: ClaudeEntry): "human" | "channel" | "sdk" | "auto-continuation" | null => {
+const runOpeningAttribution = (entry: ClaudeEntry, unmeasured: (what: string) => void): Opening | null => {
   const kind = entry.origin?.kind;
-  // Native wake and inline prompts use the plugin's own attribution, not a human's.
-  // Match the same origin as native-wake.js so their bodies stay off the event channel. The plugin
-  // submits as the user only an owner's `turn` (hooks/commands.js): the owner's own words, recorded
-  // on 2.1.330 as origin {kind: "plugin", name: "cotal", asUser: true} with promptSource "system".
-  if (kind === "plugin" && entry.origin?.name === "cotal") return entry.origin.asUser ? "human" : "channel";
+  if (kind === "plugin") {
+    // Native wake and inline prompts use the plugin's own attribution, not a human's.
+    // Match the same origin as native-wake.js so their bodies stay off the event channel. The plugin
+    // submits as the user only an owner's `turn` (hooks/commands.js): the owner's own words, recorded
+    // on 2.1.330 as origin {kind: "plugin", name: "cotal", asUser: true} with promptSource "system".
+    if (entry.origin?.name === "cotal") return entry.origin.asUser ? { turnSource: "human", body: true } : { turnSource: "channel", body: false };
+    // ANOTHER PLUGIN'S PROMPT IS A TURN. MEASURED on 2.1.333: a session mod that calls
+    // `$.prompt.submit` is recorded as origin {kind: "plugin", name: <the mod>}, 4 occurrences in one
+    // session, each followed by the agent's work. This mapper used to refuse the kind, and the
+    // refusal stopped the plane at that record for good: every later turn of the session went
+    // unpublished. With `asUser` the plugin says the words are the person's; without it the prompt
+    // is a program's, as an SDK prompt is, and its text is withheld because its author is not known.
+    return entry.origin?.asUser ? { turnSource: "human", body: true } : { turnSource: "sdk", body: false };
+  }
   if (kind === undefined) {
     // ABSENT origin. Not an error — absence is a known shape — and not a blanket refusal either,
     // because a headless prompt has no `origin` and IS a turn.
     const ps = entry.promptSource;
     if (ps === undefined) return null;
-    if (!(ps in ABSENT_ORIGIN_RULE))
-      throw new Error(
-        `agui-map: origin-less entry ${entry.uuid ?? "<no uuid>"} carries promptSource ` +
-          `${JSON.stringify(ps)}, which this mapper has never measured. Refusing to decide whether it ` +
-          `begins a run. Add it to ABSENT_ORIGIN_RULE deliberately, with a measurement.`,
-      );
-    return ABSENT_ORIGIN_RULE[ps]!;
+    if (!(ps in ABSENT_ORIGIN_RULE)) {
+      unmeasured(`promptSource ${JSON.stringify(ps)} with no origin (ABSENT_ORIGIN_RULE)`);
+      return { turnSource: "unknown", body: false };
+    }
+    const source = ABSENT_ORIGIN_RULE[ps]!;
+    return source === null ? null : { turnSource: source, body: true };
   }
-  if (!(kind in ORIGIN_RULE))
-    throw new Error(
-      `agui-map: unrecognised origin.kind ${JSON.stringify(kind)} on entry ${entry.uuid ?? "<no uuid>"} — ` +
-        `refusing to decide whether it begins a run, or to attribute one to a provenance this mapper ` +
-        `has never seen. Add it to ORIGIN_RULE deliberately, with a measurement.`,
-    );
-  return ORIGIN_RULE[kind]!;
+  if (!(kind in ORIGIN_RULE)) {
+    unmeasured(`origin.kind ${JSON.stringify(kind)} (ORIGIN_RULE)`);
+    return { turnSource: "unknown", body: false };
+  }
+  const source = ORIGIN_RULE[kind]!;
+  return source === null ? null : { turnSource: source, body: source !== "channel" };
 };
 
 /**
@@ -347,6 +368,12 @@ interface ClaudeMapperOptions {
   /** Streamed reply text: the numbering that ties a saved text block to what streamed under it, and
    *  the parts open on the wire. Without it, every text block maps whole from its saved entry. */
   stream?: ClaudeStreamState;
+  /**
+   * Told each time a prompt carries a provenance neither table lists, with the value and the table
+   * it belongs in. The run still opens, as `turnSource: "unknown"` with its text withheld, so the
+   * session's work stays published; this is where the connector says which value to measure.
+   */
+  onUnmeasured?: (what: string) => void;
 }
 
 /** What {@link createClaudeMapper} returns: the mapper plus the report of a run the emitter closed. */
@@ -391,6 +418,35 @@ function resultContent(raw: unknown): string {
 export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
   const now = opts.now ?? (() => Date.now());
   let open: string | null = opts.resumeRunId ?? null;
+  // A task notification began the turn in progress and no run was open: the turn's first work opens
+  // its run.
+  let notified = false;
+  const unmeasured = opts.onUnmeasured ?? (() => undefined);
+
+  /**
+   * The unit for work the agent did: under the open run, or under a run this opens when a task
+   * notification began the turn in progress. Such a turn used to publish nothing: a session woken
+   * by its own finished background task worked unseen until the next prompt. MEASURED on one
+   * session of 2.1.333: 706 `task-notification` records in the corpus above, and here each is
+   * followed by the agent's tool calls and reply. The run opens at the first work rather than at
+   * the notification, so a notification the agent does nothing with still publishes nothing, and
+   * the notification's own text is never carried. Other work with no run open still maps to
+   * nothing and advances the cursor alone: the head a resumed session replays belongs to runs that
+   * ended in an earlier session, and a record after its turn's terminal belongs to a run the wire
+   * has closed.
+   */
+  const work = (events: AguiEvent[], ts: number, arrivalMeta: { tsSource: "arrival" } | undefined): { runId: string; events: AguiEvent[] } | null => {
+    if (events.length === 0) return null;
+    if (open !== null) return { runId: open, events };
+    if (!notified) return null;
+    const runId = opts.mintRunId();
+    open = runId;
+    notified = false;
+    return {
+      runId,
+      events: [runStarted({ threadId: opts.threadId, runId, timestamp: ts, cotal: { runIdSource: "connector", turnSource: "notification", ...arrivalMeta } }), ...events],
+    };
+  };
 
   const map: RecordMapper<ClaudeEntry> = (entry) => {
     const { ts, arrival } = stampOf(entry, now);
@@ -458,7 +514,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
             }),
           );
         });
-        return events.length > 0 && open !== null ? { runId: open, events } : null;
+        return work(events, ts, arrivalMeta);
       }
 
       // The prompt body. A string entry is its own body; an array entry with no tool results is a
@@ -496,15 +552,21 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       // harness plumbing. `promptSource` is corroboration; it is not the gate.
       //
       // Anything not enumerated FAILS LOUD — including a value a future harness adds.
-      const turnSource = runOpeningAttribution(entry);
+      const opening = runOpeningAttribution(entry, unmeasured);
       // A turn that opens no run is still a turn the harness ends with a terminal: reported as one,
       // so the emitter counts it when it pairs terminals held through an outage with the turns the
       // source shows, and the terminal of such a turn does not land on the next run that opens.
-      if (turnSource === null) return { turn: true as const };
+      // The first work of a turn a task notification began opens its run (see `work`).
+      if (opening === null) {
+        notified = open === null && entry.origin?.kind === "task-notification";
+        return { turn: true as const };
+      }
+      const { turnSource } = opening;
 
       const prior = open;
       const runId = opts.mintRunId();
       open = runId;
+      notified = false;
       const messageId = `${uuid}#0`;
 
       /**
@@ -528,7 +590,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
        * Deliberately NOT a redaction marker: a fixed placeholder would invent vocabulary §3.1 does
        * not define, and a placeholder string is one edit away from being a real delta again.
        */
-      const selfAuthored = turnSource !== "channel";
+      const selfAuthored = opening.body;
       // An attachment-only prompt has no text to carry. The run still opens, because a turn still
       // began, but an empty `TEXT_MESSAGE_CONTENT` would assert the person said nothing rather than
       // that they sent something this plane does not carry.
@@ -561,7 +623,6 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
     }
 
     if (entry.type !== "assistant" || !Array.isArray(entry.message?.content)) return null;
-    const runId = open;
 
     entry.message.content.forEach((b, i) => {
       const messageId = `${uuid}#${i}`;
@@ -606,11 +667,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       }
     });
 
-    if (events.length === 0) return null;
-    // With no run open there is no `runId` to name. Emitting under a minted one would invent a run
-    // the source never started; the honest unit names the run it belongs to, and when there is
-    // none the record maps to nothing and advances the cursor alone (`[P7]`).
-    return runId === null ? null : { runId, events };
+    return work(events, ts, arrivalMeta);
   };
 
   const forgetOpenRun = (runId: string): void => {
