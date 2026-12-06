@@ -1,7 +1,7 @@
 /** Settings copy for what the background service is running, and for Restart and Remove.
  *  A failure is one sentence and one button. */
 import { DaemonRefusal, forTerminal, type Request } from "./model";
-import { hasPressedControl, progressCopy, showActionProgress } from "./action-progress";
+import { progressCopy } from "./action-progress";
 
 export interface ServiceLine {
   readonly id: string;
@@ -282,7 +282,7 @@ export function renderServiceManagement(settingsOpen: boolean): void {
   if (!document.getElementById("service-portrait")) return;
   if (!settingsOpen) { shown = false; review = undefined; return; }
   paint();
-  if (!shown && !loading) void (hasPressedControl() ? showActionProgress(progressCopy.readService, load) : load());
+  if (!shown && !loading) void load();
 }
 
 /** A space row has no agent census of its own. Ask the service to name the current agents. */

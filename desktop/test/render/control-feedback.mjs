@@ -31,11 +31,15 @@ async function openScreen(browser, address, scenario) {
 
 function availableControls(selectors) {
   return [...document.querySelectorAll(selectors)].flatMap((element, index) => {
-    if (!element.getClientRects().length || element.matches(':disabled, [aria-disabled="true"], [role="tab"][aria-selected="true"]') || getComputedStyle(element).visibility === "hidden") return [];
+    if (!element.getClientRects().length || element.matches(':disabled, [aria-disabled="true"], [role="tab"][aria-selected="true"]') || getComputedStyle(element).visibility === "hidden" || element.closest("details:not([open]) > :not(summary)")) return [];
     const option = element instanceof HTMLSelectElement ? [...element.options].findIndex(item => item.value && !item.disabled && !item.selected) : undefined;
     if (option === -1) return [];
-    const name = element.getAttribute("aria-label") || element.textContent.trim() || element.id || element.localName;
-    return [{ index, id: element.id, name, option }];
+    const ariaLabel = element.getAttribute("aria-label");
+    const name = ariaLabel || element.textContent.trim() || element.id || element.localName;
+    const row = element.closest("[data-space], [data-app], [data-key]");
+    const scope = row && ["data-space", "data-app", "data-key"].find(attribute => row.hasAttribute(attribute));
+    const stable = element.id ? `#${CSS.escape(element.id)}` : ariaLabel ? `${scope ? `[${scope}="${CSS.escape(row.getAttribute(scope))}"] ` : ""}${element.localName}[aria-label="${CSS.escape(ariaLabel)}"]` : undefined;
+    return [{ index, id: element.id, name, option, stable, otherSpace: !!element.closest("#other-spaces-list") }];
   });
 }
 
@@ -74,7 +78,7 @@ function observePress(control) {
       const indicator = current?.matches("select") ? status[0] : current ?? status[0];
       const switchMark = indicator?.matches('.switch input') ? indicator.nextElementSibling : null;
       const spinner = indicator && (getComputedStyle(indicator, "::after").animationName === "spin" || (switchMark && getComputedStyle(switchMark, "::before").animationName === "spin") || [...indicator.querySelectorAll(".icon-spinner")].some(visible));
-      resolve({ changed: before !== snapshot() || control instanceof HTMLInputElement && control.checked !== checked, pane: pane?.id, label, currentLabel: (current ?? control).textContent.trim(), busy: current?.getAttribute("aria-busy") === "true", controlVisible: !!current, status: status.length, spinner });
+      resolve({ changed: before !== snapshot() || control instanceof HTMLInputElement && control.checked !== checked, pane: pane?.id, selected: control.getAttribute("aria-selected") === "true", label, currentLabel: (current ?? control).textContent.trim(), busy: current?.getAttribute("aria-busy") === "true", controlVisible: !!current, status: status.length, spinner });
     }));
   };
   for (const event of ["click", "change"]) control.addEventListener(event, capture, { capture: true, once: true });
@@ -86,18 +90,30 @@ function observePress(control) {
 }
 
 async function auditControl(page, target) {
-  const control = page.locator(selectors).nth(target.index);
+  if (target.otherSpace) await page.locator("#other-spaces").evaluate(details => { details.open = true; });
   const current = await page.evaluate(availableControls, selectors);
-  assert.deepEqual(current.find(item => item.index === target.index), target, "control changed while recreating fixture");
+  const found = current.find(item => target.stable ? item.stable === target.stable : item.index === target.index && item.name === target.name);
+  assert.ok(found, "control missing after recreating fixture");
+  const control = target.stable ? page.locator(`${target.stable}:visible`) : page.locator(selectors).nth(found.index);
+  if (target.name === "Save" || target.id === "login") {
+    const form = control.locator("xpath=ancestor::form");
+    const name = form.locator("#computer-name-input");
+    if (await name.count() && !(await name.inputValue()).trim()) await name.fill("Studio computer");
+    const provider = form.locator("#provider:visible");
+    if (await provider.count() && !(await provider.inputValue()).trim()) await provider.fill("https://cotal.cloud/api/auth");
+  }
   await control.evaluate(observePress);
   page.on("dialog", dialog => dialog.type() === "confirm" ? void dialog.accept() : void dialog.dismiss());
-  if (target.option !== undefined) await control.selectOption({ index: target.option });
-  else await control.click(); // Native activation also submits forms and changes switches.
+  if (found.option !== undefined) await control.selectOption({ index: found.option, timeout: 5000 });
+  else await control.click({ timeout: 5000 }); // Native activation also submits forms and changes switches.
   const { frame, calls } = await page.evaluate(() => window.__controlFeedback());
   assert.ok(frame, "the control did not receive a click or change event");
+  if (calls.length) held++;
   if (target.id === "connection-status" && frame.pane !== "connection-view") return "sidebar status did not open Home";
+  const tabPane = { "view-connection": "connection-view", "view-apps": "apps-panel", "view-settings": "settings-panel" }[target.id];
+  // Opening a pane is the action. Its inventory/portrait reads can still be pending.
+  if (tabPane) return frame.pane === tabPane && frame.selected ? undefined : "tab did not open its pane in the first frame";
   if (calls.length) {
-    held++;
     if (calls.every(name => name === "clipboard") && ["copy-code", "copy-link"].includes(target.id)) return frame.currentLabel === "Copied" ? undefined : "copy did not say Copied in the first frame";
     if (calls.every(name => name === "dismiss_presence_offer")) return !frame.controlVisible && frame.changed ? undefined : "dismissed offer stayed visible in the first frame";
     if (!frame.spinner || frame.status !== 1 || frame.controlVisible && (!frame.busy || frame.currentLabel !== frame.label)) {
@@ -118,7 +134,14 @@ try {
     let controls;
     try {
       const screen = await openScreen(browser, address, scenario);
-      try { controls = await screen.evaluate(availableControls, selectors); }
+      try {
+        controls = await screen.evaluate(availableControls, selectors);
+        const other = screen.locator("#other-spaces:visible");
+        if (await other.count() && !controls.some(control => control.otherSpace)) {
+          await other.evaluate(details => { details.open = true; });
+          controls.push(...(await screen.evaluate(availableControls, selectors)).filter(control => control.otherSpace));
+        }
+      }
       finally { await screen.close(); }
     } catch (error) {
       failures.push(`${scenario.name}: fixture setup: ${error.message}`);

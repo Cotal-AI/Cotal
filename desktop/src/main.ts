@@ -1861,7 +1861,6 @@ async function startStoppedService(): Promise<void> {
     return undefined;
   });
   if (result?.state === "start-requested") {
-    serviceAvailability = undefined;
     refreshAfterAction = !watchActive;
     return;
   }
@@ -2112,9 +2111,9 @@ function selectView(id: typeof viewTabs[number]): void {
   settingsOpen = id === "view-settings";
   renderSettings();
   if (changed) document.querySelector("main")!.scrollTop = 0;
-  if (appsOpen && !agentApps.busy) void (changed && hasPressedControl() ? showActionProgress(progressCopy.readApps, () => agentApps.load()) : agentApps.load());
-  if (changed && id === "view-connection" && !busy && (problem === "NO_AVAILABLE_CONNECTOR" || applicationRefusals.has(selectedSpace()))) void (hasPressedControl() ? showActionProgress(progressCopy.checkConnection, refresh) : refresh());
-  if (settingsOpen && appUpdaterConfigured()) void (changed && hasPressedControl() ? showActionProgress(progressCopy.readService, readUpdatePolicy) : readUpdatePolicy()).then(renderSettings);
+  if (appsOpen && !agentApps.busy) void agentApps.load();
+  if (changed && id === "view-connection" && !busy && (problem === "NO_AVAILABLE_CONNECTOR" || applicationRefusals.has(selectedSpace()))) void refresh();
+  if (settingsOpen && appUpdaterConfigured()) void readUpdatePolicy().then(renderSettings);
 }
 async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<void> {
   if (busy || loginActive || setupActive || appApplyRunning || servicePowerUnknown === "stop" || !lines && serviceStatus?.state !== "ready") return;
