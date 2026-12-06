@@ -50,11 +50,14 @@ function standIn() {
 
 async function history(jsm: JetStreamManager, channel: string, bucket = BUCKET): Promise<unknown[]> {
   const rows: unknown[] = [];
+  const next_by_subj = `$KV.${bucket}.channel.${channel}`;
   let seq = 1;
   for (;;) {
-    const m = await jsm.streams.getMessage(`KV_${bucket}`, { next_by_subj: `$KV.${bucket}.channel.${channel}`, seq });
+    // The broker accepts next_by_subj with seq; this client version's MsgRequest omits the filter.
+    const request = { seq, next_by_subj };
+    const m = await jsm.streams.getMessage(`KV_${bucket}`, request);
     if (!m) return rows;
-    assert.equal(m.subject, `$KV.${bucket}.channel.${channel}`);
+    assert.equal(m.subject, next_by_subj);
     rows.push(m.header?.get("KV-Operation") === "DEL" ? { marker: "DEL" } : m.json());
     seq = m.seq + 1;
   }
