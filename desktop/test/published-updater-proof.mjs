@@ -111,6 +111,24 @@ async function holdReplacementService(oldPid, seconds, isOver) {
 // Runs of window readings whose sidebar word is not "Connected". A reading's time is when it finished. The wait the
 // app counts begins at its own first failed status request, which the window does not show, so a run is a bound:
 // at least first-to-last not-Connected reading, at most last Connected reading before to first one after.
+// Every change of the sidebar word or of its title, in order, with the time of the first reading that showed it. A reading that
+// could not read the window is its own state, so the end of a stretch with no word is visible too.
+function windowChanges(samples) {
+  const state = sample => {
+    const value = sample.value ?? {};
+    if (value.error) return { word: 'read failed', title: null };
+    return { word: value.word ?? 'no word', title: value.title ?? null };
+  };
+  const changes = [];
+  let last;
+  for (const sample of samples) {
+    const now = state(sample);
+    if (last && last.word === now.word && last.title === now.title) continue;
+    changes.push({ at: sample.at, ...(last ? { afterMs: Date.parse(sample.at) - Date.parse(changes.at(-1).at) } : {}), word: now.word, title: now.title, ...(sample.value?.titleSource ? { titleFrom: sample.value.titleSource } : {}) });
+    last = now;
+  }
+  return changes;
+}
 function windowRuns(samples) {
   const bad = sample => sample.value?.word !== 'Connected';
   const runs = [];
@@ -221,7 +239,8 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, wat
   const longest = runs.reduce((worst, run) => (run.atMostMs ?? 0) > (worst?.atMostMs ?? 0) ? run : worst, undefined);
   const readingIntervals = windowSamples.slice(1).map((sample, index) => Date.parse(sample.at) - Date.parse(windowSamples[index].at));
   const windowView = { readings: windowSamples.length, longestPauseBetweenReadingsMs: readingIntervals.length ? Math.max(...readingIntervals) : null,
-    notConnectedRuns: runs, longestNotConnected: longest ?? null, wordsSeen: [...new Set(windowSamples.map(sample => sample.value?.word ?? (sample.value?.error ? 'read failed' : 'no word')))], limitMs: 30_000 };
+    notConnectedRuns: runs, longestNotConnected: longest ?? null, changes: windowChanges(windowSamples),
+    titleReadable: windowSamples.some(sample => typeof sample.value?.title === 'string'), wordsSeen: [...new Set(windowSamples.map(sample => sample.value?.word ?? (sample.value?.error ? 'read failed' : 'no word')))], limitMs: 30_000 };
   // What a status request saw while the replacement service was held: a missing socket and a socket nobody answers are different errors.
   const duringHold = hold?.held ? serviceSamples.filter(sample => sample.at >= hold.stoppedAt && sample.at <= hold.releasedAt) : [];
   const statusDuringHold = { requests: duringHold.length, answered: duringHold.filter(sample => sample.value?.ok).length,

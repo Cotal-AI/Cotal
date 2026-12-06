@@ -134,8 +134,17 @@ case "surface":
     }
     walk(app, 0)
     var word: Any = NSNull()
-    if let found = button { word = text(found) }
-    output(["pid": pid, "visible": visible(), "word": word])
+    var title: Any = NSNull()
+    var titleSource: Any = NSNull()
+    if let found = button {
+        word = text(found)
+        // The tooltip is the word and the computer name. Which accessibility attribute carries it is not known from the recorded
+        // dumps, so each is tried in turn and the one that answered is reported.
+        for name in ["AXHelp", "AXDescription", "AXTitle"] {
+            if let value = attribute(found, name) as? String, !value.isEmpty, value != (word as? String) { title = value; titleSource = name; break }
+        }
+    }
+    output(["pid": pid, "visible": visible(), "word": word, "title": title, "titleSource": titleSource])
 case "dump":
     output(["pid": pid, "nodes": nodes(app).map { ["id": attribute($0, "AXDOMIdentifier") as? String ?? "", "text": text($0), "role": attribute($0, "AXRole") as? String ?? ""] }])
 default: fail("unsupported operation")
