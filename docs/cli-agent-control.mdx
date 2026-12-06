@@ -113,6 +113,8 @@ it through a `--server` other than the broker its registration records, it canno
 stack runs. The Next then says to start the space's manager where its stack runs and names no local
 command.
 
+If a manually registered broker does not answer, `ps` keeps its registration. If you want to unregister it, the suggested `space forget` command runs from the current folder even when `cotal` is not on `PATH`.
+
 When a recorded local stack is stopped, `ps` refuses with exit 2. If the broker store is not
 writable, `ps` reports `PERMISSION_DENIED` and names the store and how to repair it, including when
 `--server` names the saved broker. A different `--server` does not use the local store to diagnose
