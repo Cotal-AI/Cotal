@@ -2,8 +2,9 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSyn
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
-import { CommandFailure, connectorConfigDir, homeCotalDir, isCommandFailure, loadExtensionsManifest, prepareConnectorConfigForUpdate, protectedLocalDirectory, repairConnectorSelection, restoreConnectorManifestAccessForUpdate, type UnreadableConnectorSelection } from "@cotal-ai/workspace";
+import { CommandFailure, connectorConfigDir, ownerRefusalOf, homeCotalDir, isCommandFailure, loadExtensionsManifest, prepareConnectorConfigForUpdate, protectedLocalDirectory, repairConnectorSelection, restoreConnectorManifestAccessForUpdate, type UnreadableConnectorSelection } from "@cotal-ai/workspace";
 import { reclaimAbandonedExtensionStages, recoverExtensionPromotion } from "./extension-stage.js";
+import { wordOwnerRefusal } from "./update-owner-repair.js";
 
 /** First-use setup is pending only when there is no sign of earlier connector setup. */
 export function connectorBootstrapPending(): boolean {
@@ -108,6 +109,8 @@ export function connectorConfigPreflightFailure(error: unknown, changed: boolean
     });
   }
   const detail = error instanceof Error ? error.message : String(error);
+  const sentence = wordOwnerRefusal(error);
+  if (sentence !== undefined) return new CommandFailure("refused", "PERMISSION_DENIED", sentence, { target: { path: ownerRefusalOf(error)!.folder }, ...(changed ? {} : { native: { outcome: "not-executed" } }) });
   return new CommandFailure("refused", "PERMISSION_DENIED", `Cannot prepare the Cotal connector configuration: ${detail}. No CLI update was staged.`, {
     ...(changed ? {} : { native: { outcome: "not-executed" } }),
     remedy: "Correct the reported connector configuration problem, then run `cotal update --self` again.",

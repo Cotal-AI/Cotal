@@ -414,6 +414,7 @@ function identity(verifiedVersion?: string): { entry: string; version: string; p
   const key = process.platform === "win32" ? windowsRetentionKey(entry) : retentionKey(entry);
   return { entry, version, path: join(globalConfigDir(), "installs", key, "sets", version) };
 }
+export { identity as retentionIdentity };
 function ownedDirectory(path: string): void {
   const stat = lstatSync(path);
   if (stat.isDirectory() && !stat.isSymbolicLink()) {

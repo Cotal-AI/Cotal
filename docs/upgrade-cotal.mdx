@@ -627,6 +627,14 @@ installation and finishes reconciliation before looking for another release. The
 can reconcile without a registry. If the command cannot finish, it reports the pending work and
 keeps the recovery record for the next retry.
 
+On Windows, a Cotal folder that an elevated terminal made belongs to the Administrators group, and the
+update cannot use it. When Administrators or SYSTEM own a folder the update is about to use, and no other
+account can write to it, `cotal update --self` makes your account its owner and prints a line for it. It changes
+the owner only, never the access list, and never asks for elevation. A folder owned by another account, or one
+another account can write to, is left alone, and the update stops with a message that one of Cotal's folders
+belongs to another account on this computer. The changes are also recorded in `update-owner-repairs.jsonl` in
+the Cotal home.
+
 If you changed config folders after the target was selected, a retry can reconcile the verified
 installation in the current folder. A fresh folder may need registry access for connector
 dependencies. The updater retains the unusable recovery records and leaves the snapshot in the
