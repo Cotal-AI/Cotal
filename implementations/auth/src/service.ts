@@ -911,31 +911,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   // carries its caller and a per-call nonce, so it enrolls one helper: the first enrollment that
   // names it takes it for its helper and token digest, and only a retry of that enrollment, naming
   // the same helper under the same digest inside the window, is answered again.
-  const observedSpawnRequests = new Map<string, { expires: number; takenBy?: { actor: string; tokenHash: string } }>();
-  for (const subject of servedSpawnRequestSubjects(space))
-    remoteIssuer.nc.subscribe(subject, {
-      callback: (_err, msg) => {
-        const now = Date.now();
-        for (const [seen, { expires }] of observedSpawnRequests) {
-          if (expires > now) break;
-          observedSpawnRequests.delete(seen);
-        }
-        // A subject seen again keeps its first window and its taker.
-        if (!observedSpawnRequests.has(msg.subject)) {
-          const parsed = parseEpSubject(msg.subject);
-          if (parsed?.plane === "request" && isIssuedCaller(parsed.caller))
-            recordIssuedParentAdmission(opts.dir, space, "spawn", msg.subject, parsed.caller);
-          observedSpawnRequests.set(msg.subject, { expires: now + OBSERVED_RUN_REQUEST_WINDOW_MS });
-        }
-      },
-    });
-  const takeObservedSpawnRequest = async (subject: string, enrollment: { actor: string; tokenHash: string }): Promise<boolean> => {
-    await remoteIssuer.nc.flush();
-    const observed = observedSpawnRequests.get(subject);
-    if (observed === undefined || observed.expires <= Date.now()) return false;
-    observed.takenBy ??= { actor: enrollment.actor, tokenHash: enrollment.tokenHash };
-    return observed.takenBy.actor === enrollment.actor && observed.takenBy.tokenHash === enrollment.tokenHash;
-  };
+  const takeObservedSpawnRequest = observeHostedSpawnRequests(remoteIssuer.nc, opts.dir, space);
   // A run's starter, read from its admission; a revoked run enrolls no helper.
   const readRunStarterAdmission = async (runId: string) => {
     const view = await readRunAdmission(recordsJsm, space, "manager", runId);
@@ -1373,6 +1349,32 @@ export async function handle(req: IncomingMessage, res: ServerResponse, ctx: Han
   } catch (e) {
     sendRequestError(res, e);
   }
+}
+
+function observeHostedSpawnRequests(nc: AuthorityClient["nc"], dir: string, space: string) {
+  const observed = new Map<string, { expires: number; takenBy?: { actor: string; tokenHash: string } }>();
+  for (const subject of servedSpawnRequestSubjects(space)) {
+    nc.subscribe(subject, { callback: (_error, msg) => {
+      const now = Date.now();
+      for (const [seen, { expires }] of observed) {
+        if (expires > now) break;
+        observed.delete(seen);
+      }
+      // Re-observing a subject keeps its original window and taker.
+      if (observed.has(msg.subject)) return;
+      const parsed = parseEpSubject(msg.subject);
+      if (parsed?.plane === "request" && isIssuedCaller(parsed.caller))
+        recordIssuedParentAdmission(dir, space, "spawn", msg.subject, parsed.caller);
+      observed.set(msg.subject, { expires: now + OBSERVED_RUN_REQUEST_WINDOW_MS });
+    } });
+  }
+  return async (subject: string, enrollment: { actor: string; tokenHash: string }): Promise<boolean> => {
+    await nc.flush();
+    const request = observed.get(subject);
+    if (request === undefined || request.expires <= Date.now()) return false;
+    request.takenBy ??= { actor: enrollment.actor, tokenHash: enrollment.tokenHash };
+    return request.takenBy.actor === enrollment.actor && request.takenBy.tokenHash === enrollment.tokenHash;
+  };
 }
 
 /** Compose the user bundle the public face serves at /.well-known/cotal-mesh. ONE producer,

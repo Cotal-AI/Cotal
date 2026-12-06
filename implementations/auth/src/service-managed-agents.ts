@@ -40,7 +40,7 @@ export interface ManagedAgentDeps {
 /** The plane's managed-agent operations (retained validation, enrollment and its verification,
  *  prepare-retirement verification and the runtime check), over the closure's deps. */
 export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorityPlane, "validateRetainedAgent" | "verifyManagedAgentEnrollment" | "verifyManagedAgentPrepareRetirement" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "verifyManagedAgentRuntime"> {
-  const { server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, resolvePluginChannelState } = deps;
+  const { space, dataAccount, observeLegacyManagerGate, refuseIfFenced, takeObservedSpawnRequest, readRunStarterAdmission, managedRetirement, opts, resolvePluginChannelState } = deps;
   return {
     validateRetainedAgent: async (holder) => {
       refuseIfFenced();
@@ -84,14 +84,30 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
         observeManagerGate: observeLegacyManagerGate,
       });
     },
-    enrollManagedAgent: async ({ owner, scope, request, sentinelCreds, agentBearerExchangeUrl }) => {
+    enrollManagedAgent: args => enrollManagedAgent(deps, args),
+    prepareManagedAgentRetirement: managedRetirement.prepareManagedAgentRetirement,
+    verifyManagedAgentRuntime: async ({ owner, request }) => {
       refuseIfFenced();
-      const r = await authorizeRemoteManagedAgentEnrollment({ owner, scope, proofSecret: dataAccount.signingSeed, space, request, observeManagerGate: observeLegacyManagerGate });
-      const t = r.target;
-      const subscribe = t.subscribe ?? [];
-      // An omitted or empty read list reads the subscribe set, so the bound, the row and the
-      // footprint all take the read set it resolves to.
-      const { lifecycleUid, row, allowSubscribe } = await serializedForAlias(opts.dir, owner, t.actor, async () => {
+      const args = { owner, dir: opts.dir, proofSecret: dataAccount.signingSeed, space, request, observeManagerGate: observeLegacyManagerGate };
+      return request.kind === "manager-managed-agent-runtime-status"
+        ? authorizeRemoteManagedAgentRuntimeStatus({ ...args, request })
+        : authorizeRemoteManagedAgentRuntimeCreate({ ...args, request });
+    },
+  };
+}
+
+async function enrollManagedAgent(deps: ManagedAgentDeps,
+  { owner, scope, request, sentinelCreds, agentBearerExchangeUrl }: Parameters<AuthAuthorityPlane["enrollManagedAgent"]>[0],
+): ReturnType<AuthAuthorityPlane["enrollManagedAgent"]> {
+  const { space, dataAccount, observeLegacyManagerGate, refuseIfFenced, takeObservedSpawnRequest,
+    readRunStarterAdmission, deprovisionManagedFootprint, serializedForAlias, opts, resolvePluginChannelState } = deps;
+  refuseIfFenced();
+  const r = await authorizeRemoteManagedAgentEnrollment({ owner, scope, proofSecret: dataAccount.signingSeed, space, request, observeManagerGate: observeLegacyManagerGate });
+  const t = r.target;
+  const subscribe = t.subscribe ?? [];
+  // An omitted or empty read list reads the subscribe set, so the bound, the row and the
+  // footprint all take the read set it resolves to.
+  const { lifecycleUid, row, allowSubscribe } = await serializedForAlias(opts.dir, owner, t.actor, async () => {
         // The custody this enrollment attests: the instance the authorized request names, checked
         // against its current registration above. Never a field of the participant's target.
         const custody = { kind: "remote-manager" as const, instanceId: r.instanceId };
@@ -129,29 +145,7 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
             !await authorizeChildHandoff(deps.parentHandoffKv, space, r.spawn.served, handoffChild))) {
           throw new EpEnvelopeError("conflict", "The enrollment does not match the admitted child handoff.");
         }
-        const candidate = spawner?.proof;
-        const association = candidate && (candidate.occurrence.kind === "issued-spawn"
-          ? readParentAdmission(opts.dir, space, "spawn", candidate.occurrence.subject)
-          : readParentAdmission(opts.dir, space, "run", candidate.occurrence.admissionDigest));
-        const candidateProof = association && candidate && association.owner === candidate.caller.owner && association.actor === candidate.caller.actor &&
-          association.lifecycleUid === candidate.caller.uid && association.ceiling &&
-          captureGrantOccurrence(opts.dir, candidate.caller)?.grantOccurrence === association.grantOccurrence
-          ? { ...candidate, grantOccurrence: association.grantOccurrence, ceiling: association.ceiling } : undefined;
-        if (candidateProof) assertParentAdmissionCeiling(candidateProof.caller, candidateProof.ceiling, grant, enabled, assertWithinRunDelegation);
-        const proof = candidateProof && deps.parentHandoffKv && r.spawn && await authorizeChildHandoff(deps.parentHandoffKv, space, r.spawn.served, handoffChild, async () => {
-          if (candidateProof.occurrence.kind === "issued-spawn") {
-            const subject = candidateProof.occurrence.subject;
-            await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, session =>
-              verifyIssuedSpawnDelegation(session.store, deps.composedSourceIsLive(session), space, candidateProof.caller, subject));
-            return true;
-          }
-          if (!spawner?.run) return false;
-          const current = await readRunStarterAdmission(candidateProof.occurrence.runId);
-          return current !== undefined && runParentAdmissionKey(current) === candidateProof.occurrence.admissionDigest;
-        }) ? candidateProof : undefined;
-        if (proof && !await consumeChildHandoff(deps.parentHandoffKv!, space, r.spawn!.served)) {
-          throw new EpEnvelopeError("conflict", "The admitted child handoff has already been consumed.");
-        }
+        const proof = await authorizeHostedParent(deps, r.spawn?.served, handoffChild, spawner, grant, enabled);
         // ONE synchronous transaction for the read, the decision and the write, so an
         // enrollment in another process (or a provider grant) cannot land between them.
         const decided = withManagedGrantTransaction(opts.dir, (tx) => {
@@ -205,25 +199,8 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
         });
         const { lifecycleUid, row } = decided;
         try {
-          const identity = newIdentity();
-          const provisioner = new CotalEndpoint({
-            space,
-            servers: server,
-            onConnection: (nc) => onConnection?.(nc, `cotal:provisioner:${space}`),
-            channels: [],
-            creds: await mintCreds(issuerAuth(), identity, "provisioner"),
-            card: { id: identity.id, name: "provisioner", role: "provisioner", kind: "endpoint" },
-            registerPresence: false,
-            watchPresence: false,
-            watchChannels: false,
-            consume: false,
-          });
-          await provisioner.start();
-          try {
-            await provisionAgentDurables(provisioner, { owner, actor: t.actor, lifecycleUid }, { subscribe, allowSubscribe, role: row.role, pluginChannelsEnabled: enabled });
-          } finally {
-            await provisioner.stop();
-          }
+           await provisionManagedAgent(deps, { owner, actor: t.actor, lifecycleUid },
+             { subscribe, allowSubscribe, role: row.role, pluginChannelsEnabled: enabled });
         } catch (e) {
           // A retried enrollment's first answer may already have reached the participant, so its
           // grant stays. A grant this call wrote gave the participant no uid, so it can never be
@@ -237,43 +214,81 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
           throw e;
         }
         return { lifecycleUid, row, allowSubscribe };
-      });
-      return {
-        v: 1,
-        kind: "manager-managed-agent-enrollment",
-        space,
-        owner,
-        actor: r.actor,
-        instanceId: r.instanceId,
-        managerLifecycleUid: r.managerLifecycleUid,
-        requestId: r.requestId,
-        registrationProof: r.registrationProof,
-        serveEpoch: r.serveEpoch,
-        material: {
-          owner,
-          actor: t.actor,
-          lifecycleUid,
-          sentinelCreds,
-          subscribe,
-          allowSubscribe,
-          allowPublish: row.allowPublish,
-          agentBearerExchangeUrl,
-        },
-      };
-    },
-    prepareManagedAgentRetirement: managedRetirement.prepareManagedAgentRetirement,
-    verifyManagedAgentRuntime: async ({ owner, request }) => {
-      refuseIfFenced();
-      const args = {
-        owner,
-        dir: opts.dir,
-        proofSecret: dataAccount.signingSeed,
-        space,
-        observeManagerGate: observeLegacyManagerGate,
-      };
-      return request.kind === "manager-managed-agent-runtime-status"
-        ? authorizeRemoteManagedAgentRuntimeStatus({ ...args, request })
-        : authorizeRemoteManagedAgentRuntimeCreate({ ...args, request });
+  });
+  return {
+    v: 1,
+    kind: "manager-managed-agent-enrollment",
+    space,
+    owner,
+    actor: r.actor,
+    instanceId: r.instanceId,
+    managerLifecycleUid: r.managerLifecycleUid,
+    requestId: r.requestId,
+    registrationProof: r.registrationProof,
+    serveEpoch: r.serveEpoch,
+    material: {
+      owner,
+      actor: t.actor,
+      lifecycleUid,
+      sentinelCreds,
+      subscribe,
+      allowSubscribe,
+      allowPublish: row.allowPublish,
+      agentBearerExchangeUrl,
     },
   };
+}
+
+async function authorizeHostedParent(deps: ManagedAgentDeps, served: string | undefined, handoffChild: unknown,
+  spawner: Awaited<ReturnType<typeof resolveRemoteSpawner>> | undefined,
+  grant: Parameters<typeof assertParentAdmissionCeiling>[2], enabled: boolean) {
+  const { opts: { dir }, space, server, issuerAuth, parentHandoffKv } = deps;
+  const candidate = spawner?.proof;
+  if (!candidate || !parentHandoffKv || !served) return undefined;
+  const association = candidate.occurrence.kind === "issued-spawn"
+    ? readParentAdmission(dir, space, "spawn", candidate.occurrence.subject)
+    : readParentAdmission(dir, space, "run", candidate.occurrence.admissionDigest);
+  if (!association?.ceiling || association.owner !== candidate.caller.owner || association.actor !== candidate.caller.actor ||
+      association.lifecycleUid !== candidate.caller.uid ||
+      captureGrantOccurrence(dir, candidate.caller)?.grantOccurrence !== association.grantOccurrence) return undefined;
+  const proof = { ...candidate, grantOccurrence: association.grantOccurrence };
+  assertParentAdmissionCeiling(proof.caller, association.ceiling, grant, enabled, assertWithinRunDelegation);
+  const admitted = await authorizeChildHandoff(parentHandoffKv, space, served, handoffChild, async () => {
+    if (proof.occurrence.kind === "issued-spawn") {
+      const subject = proof.occurrence.subject;
+      await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, session =>
+        verifyIssuedSpawnDelegation(session.store, deps.composedSourceIsLive(session), space, proof.caller, subject));
+      return true;
+    }
+    if (!spawner?.run) return false;
+    const current = await deps.readRunStarterAdmission(proof.occurrence.runId);
+    return current !== undefined && runParentAdmissionKey(current) === proof.occurrence.admissionDigest;
+  });
+  if (!admitted) return undefined;
+  if (!await consumeChildHandoff(parentHandoffKv, space, served))
+    throw new EpEnvelopeError("conflict", "The admitted child handoff has already been consumed.");
+  return proof;
+}
+
+async function provisionManagedAgent({ space, server, onConnection, issuerAuth }: ManagedAgentDeps,
+  agent: Parameters<typeof provisionAgentDurables>[1], grant: Parameters<typeof provisionAgentDurables>[2]): Promise<void> {
+  const identity = newIdentity();
+  const provisioner = new CotalEndpoint({
+    space,
+    servers: server,
+    onConnection: nc => onConnection?.(nc, `cotal:provisioner:${space}`),
+    channels: [],
+    creds: await mintCreds(issuerAuth(), identity, "provisioner"),
+    card: { id: identity.id, name: "provisioner", role: "provisioner", kind: "endpoint" },
+    registerPresence: false,
+    watchPresence: false,
+    watchChannels: false,
+    consume: false,
+  });
+  await provisioner.start();
+  try {
+    await provisionAgentDurables(provisioner, agent, grant);
+  } finally {
+    await provisioner.stop();
+  }
 }

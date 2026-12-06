@@ -73,8 +73,14 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
       tokenHash: "a".repeat(64), custody: { kind: "remote-manager" as const, instanceId: "a".repeat(26) } };
     nc.publish(subject);
     await nc.flush();
-    const request = { space, instanceId: child.custody.instanceId, target: child,
-      ...(proven ? { spawn: { served: subject } } : { actor: parent.actor }) } as RemoteManagedAgentEnrollmentRequest;
+    const request: RemoteManagedAgentEnrollmentRequest = {
+      v: 1, kind: "manager-managed-agent-enrollment", space, actor: parent.actor,
+      instanceId: child.custody.instanceId, managerLifecycleUid: mintLifecycleUid(), requestId: mintLifecycleUid(),
+      registrationProof: `sha256:${"a".repeat(64)}`, serveEpoch: 1,
+      identities: { supervisor: { id: "fixture-supervisor" }, executor: { id: "fixture-executor" },
+        serve: { id: "fixture-serve" }, goalWriter: { id: "fixture-goals" }, sessionLedger: { id: "fixture-sessions" } },
+      target: { actor, tokenHash: child.tokenHash }, ...(proven ? { spawn: { served: subject } } : {}),
+    };
     const spawner = await resolveRemoteSpawner({ request, owner, takeObserved: async key => observed.delete(key), readAdmission: async () => undefined });
     const verified = spawner.proof && await verifyIssuedSpawnDelegation(issued, async source => ledgerActorSourceIsLive(dir)(source),
       space, spawner.proof.caller, subject);
