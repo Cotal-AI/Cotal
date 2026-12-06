@@ -54,13 +54,50 @@ async function until(name, observe, accept, timeout = 180_000) {
   throw new Error(`${name} did not complete: ${JSON.stringify(last)}`);
 }
 const ps = windows ? join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe') : '';
+const driver = join(repo, 'desktop/test', windows ? 'win-updater-driver.ps1' : 'mac-updater-driver.swift');
 async function ui(operation, ...args) {
-  const driver = join(repo, 'desktop/test', windows ? 'win-updater-driver.ps1' : 'mac-updater-driver.swift');
   const raw = windows
     ? await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', driver, '-AppPath', executable, '-Operation', operation, ...(args.length ? ['-TargetId', args[0]] : [])])
     : await run('/usr/bin/swift', [driver, app, operation, ...args]);
   const result = JSON.parse(raw);
   return windows && operation === 'text' ? result.text : result;
+}
+// The sidebar word, read often. A macOS reader compiled once answers in a fraction of a second; the interpreter
+// recompiles the driver on every call, which is what made the earlier window samples seconds apart.
+let readSurface;
+async function openSurfaceReader() {
+  if (windows) return async () => { const dump = await ui('dump'); return { visible: dump.visible, word: dump.nodes?.find(node => node.id === 'connection-status')?.text ?? null }; };
+  const binary = join(scratch, 'mac-updater-surface');
+  let reader = ['/usr/bin/swift', driver, app, 'surface'];
+  try {
+    await run('/usr/bin/swiftc', ['-O', driver, '-o', binary], { timeout: 300_000 });
+    reader = [binary, app, 'surface'];
+    const probe = JSON.parse(await run(reader[0], reader.slice(1)));
+    assert.ok(probe.visible && typeof probe.word === 'string', `the compiled window reader cannot read the sidebar word: ${JSON.stringify(probe)}`);
+    record('window reader compiled', { binary, firstReading: probe });
+  } catch (error) {
+    reader = ['/usr/bin/swift', driver, app, 'surface'];
+    record('window reader runs interpreted', { message: readable(error.message).slice(0, 600) });
+  }
+  return async () => JSON.parse(await run(reader[0], reader.slice(1)));
+}
+// Runs of window readings whose sidebar word is not "Connected". A reading's time is when it finished. The wait the
+// app counts begins at its own first failed status request, which the window does not show, so a run is a bound:
+// at least first-to-last not-Connected reading, at most last Connected reading before to first one after.
+function windowRuns(samples) {
+  const bad = sample => sample.value?.word !== 'Connected';
+  const runs = [];
+  for (let index = 0; index < samples.length; index++) {
+    if (!bad(samples[index])) continue;
+    let last = index;
+    while (last + 1 < samples.length && bad(samples[last + 1])) last++;
+    const before = samples[index - 1], after = samples[last + 1];
+    const first = Date.parse(samples[index].at), end = Date.parse(samples[last].at);
+    runs.push({ words: [...new Set(samples.slice(index, last + 1).map(sample => sample.value?.word ?? (sample.value?.error ? `read failed: ${String(sample.value.error).slice(0, 80)}` : 'no word')))], readings: last - index + 1,
+      atLeastMs: end - first, atMostMs: before && after ? Date.parse(after.at) - Date.parse(before.at) : null, from: samples[index].at, to: samples[last].at });
+    index = last;
+  }
+  return runs;
 }
 const installed = () => JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version;
 // A failed PowerShell helper reports its whole command line, and the script travels as base64: keep the readable part.
@@ -102,6 +139,7 @@ const setupResult = () => {
 };
 
 async function observeUpdate({ before, row, originalAgent, identities, peer, first }) {
+  readSurface = await openSurfaceReader();
   const serviceSamples = [{ at: new Date().toISOString(), value: before }], agentSamples = [], windowSamples = [];
   let done = false;
   const safe = async fn => { try { return await fn(); } catch (error) { return { error: error.message }; } };
@@ -119,7 +157,7 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, fir
       const text = `hosted-update:${Date.now()}`;
       return { answered: await peer.exchangeMessage(originalAgent.id, text) === `${started.pid}:${text}` };
     }, 350),
-    monitor(windowSamples, () => ui('dump'), 1000),
+    monitor(windowSamples, () => readSurface(), 250),
   ];
   let setup, version, pressError;
   try {
@@ -143,8 +181,13 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, fir
   const afterIds = await Promise.all([after.result?.pid, afterRow?.pid, started.pid].map(async pid => ({ pid, birth: pid ? await safe(() => processBirth(pid)) : null })));
   const lastOld = serviceSamples.filter(sample => sample.value.ok && sample.value.result?.pid === identities[0].pid).at(-1)?.at;
   const firstNew = serviceSamples.find(sample => sample.value.ok && sample.value.result?.pid !== identities[0].pid)?.at;
-  const repairSeen = windowSamples.some(sample => JSON.stringify(sample.value).includes("Couldn't restart the background service."));
-  const gap = { lastOldAnswer: lastOld ?? null, firstNewAnswer: firstNew ?? null, milliseconds: lastOld && firstNew ? Date.parse(firstNew) - Date.parse(lastOld) : null, repairSeen };
+  const repairSeen = windowSamples.some(sample => sample.value?.word === 'Repair needed');
+  const runs = windowRuns(windowSamples);
+  const longest = runs.reduce((worst, run) => (run.atMostMs ?? 0) > (worst?.atMostMs ?? 0) ? run : worst, undefined);
+  const readingIntervals = windowSamples.slice(1).map((sample, index) => Date.parse(sample.at) - Date.parse(windowSamples[index].at));
+  const windowView = { readings: windowSamples.length, longestPauseBetweenReadingsMs: readingIntervals.length ? Math.max(...readingIntervals) : null,
+    notConnectedRuns: runs, longestNotConnected: longest ?? null, wordsSeen: [...new Set(windowSamples.map(sample => sample.value?.word ?? (sample.value?.error ? 'read failed' : 'no word')))], limitMs: 30_000 };
+  const gap = { lastOldAnswer: lastOld ?? null, firstNewAnswer: firstNew ?? null, milliseconds: lastOld && firstNew ? Date.parse(firstNew) - Date.parse(lastOld) : null, repairSeen, windowView };
   record('service answer gap', gap);
   console.log(`PUBLISHED_UPDATE_SERVICE_GAP: ${JSON.stringify(gap)}`);
   const finalApp = await safe(() => ui('describe'));

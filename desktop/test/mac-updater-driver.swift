@@ -123,6 +123,19 @@ case "settings":
     guard AXUIElementPerformAction(items[0], kAXPressAction as CFString) == .success else { fail("native menu action failed") }
     output(["operation": "settings", "pid": pid, "extra": extraAction, "menuItem": ["method": "press", "pid": pid, "role": "AXMenuItem", "title": text(items[0])]])
 case "quit": guard running.terminate() else { fail("native terminate request refused") }; output(true)
+case "surface":
+    // The sidebar word is the text of the connection-status button. One walk that stops at that button, where a full dump
+    // walks the whole window.
+    var button: AXUIElement?
+    func walk(_ element: AXUIElement, _ depth: Int) {
+        if depth > 40 || button != nil { return }
+        if (attribute(element, "AXDOMIdentifier") as? String) == "connection-status" { button = element; return }
+        for child in children(element) { walk(child, depth + 1); if button != nil { return } }
+    }
+    walk(app, 0)
+    var word: Any = NSNull()
+    if let found = button { word = text(found) }
+    output(["pid": pid, "visible": visible(), "word": word])
 case "dump":
     output(["pid": pid, "nodes": nodes(app).map { ["id": attribute($0, "AXDOMIdentifier") as? String ?? "", "text": text($0), "role": attribute($0, "AXRole") as? String ?? ""] }])
 default: fail("unsupported operation")
