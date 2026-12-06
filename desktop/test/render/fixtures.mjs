@@ -79,6 +79,7 @@ export function nativeStub(scenario) {
       if (command.startsWith("plugin:")) return null;
       if (command !== "daemon_request") throw new Error(`Unexpected native command: ${command}`);
       const request = args.request; let index = 0;
+      (state.daemonOps ??= []).push(request.op);
       // run_request refuses every request while setup is interrupted or running, before it starts a bridge (app.rs).
       if (["SETUP_INTERRUPTED", "SETUP_RUNNING"].includes(state.statusRefusal?.code)) return fail(state.statusRefusal.code, state.statusRefusal.message);
       if (request.op === "status" && state.powerRequests?.length) state.powerStatusReads = (state.powerStatusReads ?? 0) + 1;
@@ -1057,7 +1058,10 @@ export const scenarios = [
   }),
   (() => {
     // The plan was read just before an update handed the service over, and Repair was pressed during it: the apply is
-    // refused before any step runs. The person reads why, and that nothing changed, in the dialog itself, with one way on.
+    // refused before any step ran. The person reads that the update is finishing and that Repair changed nothing, with
+    // one way on that reads the service again. The sidebar says Updating, not Repair needed.
+    const title = "Cotal is being updated";
+    const description = "Cotal is finishing an update and restarts the background service itself, so Repair changed nothing. Check again once the update is done.";
     const waiting = "Cotal is finishing an update and restarts the background service itself. Repair leaves the service alone until the update is done.";
     const fix = { step: "service-running", outcome: "fix", found: "The background service is not running.", change: "Start the background service." };
     return { name: "repair-refused-during-update-handover", state: {
@@ -1070,12 +1074,24 @@ export const scenarios = [
       await page.waitForFunction(() => (window.__renderState.repairApplies ?? []).length === 1);
       await page.waitForFunction(() => document.querySelector("#repair-panel").hidden);
     }, expect: async page => {
-      const shown = await page.locator("#connection-title, #connection-description, #recovery-panel").evaluateAll(nodes => nodes.filter(node => node.offsetParent !== null).map(node => node.textContent).join("\n"));
-      assert.ok(shown.includes(waiting), `the sentence is read outside Details: ${shown}`);
-      assert.ok(shown.includes("Nothing was changed."), "the person is told nothing changed");
-      assert.doesNotMatch(shown, /LIFECYCLE_BLOCKED|HANDOVER_PENDING/, "no raw code in the dialog");
-      assert.equal(await page.locator("#recovery-panel button:visible, #recovery-panel a:visible").count(), 1, "one way on");
-      assert.equal(await page.evaluate(() => window.__renderState.repairApplies.length), 1, "nothing is applied again");
+      assert.equal(await page.locator("#connection-title").textContent(), title);
+      assert.equal(await page.locator("#connection-description").textContent(), description);
+      const recover = page.locator("#recovery-panel").getByRole("button");
+      assert.deepEqual(await recover.allTextContents(), ["Check again"], "one way on");
+      assert.equal(await page.locator("#recovery-panel").getByRole("button", { name: "Repair", exact: true }).count(), 0, "no Repair button in this view");
+      assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Repair needed", "the refusal does not turn the sidebar to Repair needed");
+      assert.doesNotMatch(await page.locator("#connection-title, #connection-description, #recovery-panel").evaluateAll(nodes => nodes.map(node => node.textContent).join("\n")), /LIFECYCLE_BLOCKED|HANDOVER_PENDING/, "no raw code outside Details");
+      const details = await page.locator("#refusal-detail").textContent();
+      assert.match(details, /HANDOVER_PENDING/, "Details keep the raw line");
+      assert.ok(details.includes(waiting), "Details keep the service's own text");
+      const before = await page.evaluate(() => ({ ops: [...window.__renderState.daemonOps], applies: window.__renderState.repairApplies.length, plans: window.__renderState.repairPlans }));
+      await recover.first().click();
+      await page.waitForFunction(count => window.__renderState.daemonOps.filter(op => op === "status").length > count, before.ops.filter(op => op === "status").length);
+      const after = await page.evaluate(() => ({ ops: [...window.__renderState.daemonOps], applies: window.__renderState.repairApplies.length, plans: window.__renderState.repairPlans }));
+      assert.ok(after.ops.slice(before.ops.length).includes("status"), "Check again sends a status read");
+      assert.equal(after.ops.slice(before.ops.length).filter(op => op === "repair-plan" || op === "repair-apply").length, 0, "Check again sends no repair request");
+      assert.equal(after.applies, before.applies);
+      assert.equal(after.plans, before.plans);
     } };
   })(),
   (() => {
