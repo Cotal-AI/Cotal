@@ -42,7 +42,8 @@ type Scenario = {
   assignments?: ReturnType<typeof assignment>[];
   grants?: string[];
   removable?: string[] | null;
-  removals?: { source: string; kind?: "grant" | "rule" | "assignment"; member: TagEffectDomain["spaceOwner"]; requires: Fact[] }[];
+  removals?: { source: string; kind?: "grant" | "rule" | "assignment"; member: TagEffectDomain["spaceOwner"]; requires: Fact[];
+    restriction?: "whole" | "narrowing-unproved" }[];
   classification?: unknown;
   sourceOwners?: Record<string, TagEffectDomain["spaceOwner"]>;
   profiles?: readonly TagProfile[] | null;

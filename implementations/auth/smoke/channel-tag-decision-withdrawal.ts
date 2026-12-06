@@ -114,7 +114,38 @@ async function nativePaths(broker: HostedAuthFixture, account: HostedAuthAccount
   await exercise(broker, account, { ...common, profiles: [{ ...profile, paths: [{ ...profile.paths[0], kind: "mediated", controlled: null }] }], stop: "K" });
 }
 
+async function unsupportedNarrowing(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const owner = fact(alice), reader = fact(worker);
+  await exercise(broker, account, { rules: [rule("01")], grants: [grant("owner", owner), grant("outside", reader)],
+    removals: [{ source: "outside", member: bob.id, requires: [], restriction: "narrowing-unproved" }], stop: "K" });
+}
+
+async function unsupportedPath(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const owner = fact(alice), reader = fact(worker);
+  const path = { placement: "native", kind: "native", generation: "g1", controlled: true, downstream: true,
+    rows: [{ fact: reader, subject: "fixture.read.build" }] } as const;
+  const profile = { id: "native", principal: worker, state: "current", lineage: "native-1", placements: ["native"], ceiling: [reader],
+    accepted: [reader], controlled: true, paths: [path], acceptedBlock: { lineage: "native-1", profile: "native",
+      bytes: JSON.stringify({ sub: { allow: ["fixture.read.>"] }, pub: { allow: ["fixture.fixed"] } }) } } as const;
+  await exercise(broker, account, { rules: [rule("01")], grants: [grant("owner", owner)], profiles: [profile], stop: "K" });
+}
+
+async function unsupportedMixedBytes(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const owner = fact(alice), reader = fact(worker), gain = fact(child);
+  const path = { placement: "native", kind: "native", generation: "g1", controlled: true, downstream: true } as const;
+  const lossProfile = { id: "native", principal: worker, state: "current", lineage: "native-1", placements: ["native"], ceiling: [reader],
+    accepted: [reader], controlled: true, paths: [{ ...path, rows: [{ fact: reader, subject: "fixture.read.build" }] }],
+    acceptedBlock: { lineage: "native-1", profile: "native", bytes: '{"sub":{"allow":["fixture.read.build"]},"sub":{"allow":["fixture.read.build"]}}' } } as const;
+  const gainProfile = { id: "new", principal: child, state: "obtainable", lineage: null, placements: ["native"], ceiling: [gain],
+    accepted: [], controlled: true, paths: [{ ...path, rows: [{ fact: gain, subject: "fixture.new.build" }] }], acceptedBlock: null } as const;
+  await exercise(broker, account, { rules: [rule("01", { tags: [], except: ["team:eng"] }), rule("02", { who: child })],
+    childOwner: alice.id, grants: [grant("owner", owner)], profiles: [lossProfile, gainProfile], stop: "K" });
+}
+
 export const g4Cells = [
+  ["G5 A: omitted narrowing equivalence", unsupportedNarrowing],
+  ["G5 A: unproved pattern path partition", unsupportedPath],
+  ["G5 A: mixed ambiguous exact accepted rows", unsupportedMixedBytes],
   ["20–21 Native block and controlled versus downstream paths", nativePaths],
   ["19 Support: rule and assignment restrictions and alternative actors", sourceRestrictions],
   ["19 Support: common lawful transitions and shared prerequisites", support],

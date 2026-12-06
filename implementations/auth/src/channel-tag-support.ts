@@ -15,7 +15,8 @@ function readRemovals(domain: ProvedTagDomain, grants: readonly EffectGrant[], r
   if (!Array.isArray(domain.removals) || domain.removals.length > 128) return undefined;
   const sources = new Map<string, { id: string; actors: Map<string, string[]> }>();
   for (const removal of domain.removals) {
-    if (!removal || !nonempty(removal.source) || !isPersonId(removal.member)
+    if (!removal || (removal.restriction !== undefined && removal.restriction !== "whole")
+      || !nonempty(removal.source) || !isPersonId(removal.member)
       || !domain.principals.get(actorKey({ kind: "person", id: removal.member }))?.live) return undefined;
     const kind = removal.kind ?? "grant";
     const grant = grants.find(({ id }) => id === removal.source);

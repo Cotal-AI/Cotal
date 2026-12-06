@@ -1,5 +1,6 @@
 import { importNativeSubjectPermissions, issuedPermitsSubject } from "@cotal-ai/core";
 import { tagFactKey, type TagFact } from "./channel-tag-effect-domain.js";
+import { isChannelTagName } from "./channel-tag-input.js";
 import type { TagProfile } from "./channel-tag-profiles.js";
 import type { TagClassification } from "./channel-tag-support.js";
 import { boundedTagReference } from "./channel-tag-terminal.js";
@@ -9,6 +10,21 @@ export type TagPath = { placement: string; kind: "native" | "mediated"; generati
   downstream: boolean | null; rows: readonly { fact: TagFact; subject: string }[] };
 export type TagAcceptedBlock = { lineage: string; profile: string; bytes: string };
 
+export function readConcreteTagPermissions(bytes: string) {
+  if (typeof bytes !== "string" || Buffer.byteLength(bytes) > 65536) return undefined;
+  try {
+    const raw: unknown = JSON.parse(bytes);
+    // The private fragment uses the issuer's compact encoding, which also excludes duplicate keys.
+    if (JSON.stringify(raw) !== bytes) return undefined;
+    const permissions = importNativeSubjectPermissions(raw);
+    for (const { allow, deny } of [permissions.publish, permissions.subscribe]) {
+      if (allow.mode !== "patterns" || allow.patterns.length > 256 || deny.length > 256
+        || ![...allow.patterns, ...deny].every(isChannelTagName)) return undefined;
+    }
+    return permissions;
+  } catch { return undefined; }
+}
+
 export function closeTagPaths(profile: TagProfile, classification: TagClassification, ceiling: Set<string>, accepted: Set<string>,
   gained: TagFact[], lost: TagFact[],
 ) {
@@ -16,10 +32,9 @@ export function closeTagPaths(profile: TagProfile, classification: TagClassifica
   if (!Array.isArray(paths) || paths.length === 0 || paths.length > 16 || acceptedBlock === undefined) return undefined;
   let permissions;
   if (acceptedBlock !== null) {
-    if (acceptedBlock.profile !== profile.id || acceptedBlock.lineage !== profile.lineage || typeof acceptedBlock.bytes !== "string"
-      || Buffer.byteLength(acceptedBlock.bytes) > 65536) return undefined;
-    try { permissions = importNativeSubjectPermissions(JSON.parse(acceptedBlock.bytes)); }
-    catch { return undefined; }
+    if (acceptedBlock.profile !== profile.id || acceptedBlock.lineage !== profile.lineage) return undefined;
+    permissions = readConcreteTagPermissions(acceptedBlock.bytes);
+    if (!permissions) return undefined;
   } else if (accepted.size) return undefined;
   const placements = new Set<string>(), native = new Set<string>(), deferredNative: string[] = [];
   const coveredAccepted = new Set<string>();
@@ -27,20 +42,21 @@ export function closeTagPaths(profile: TagProfile, classification: TagClassifica
     if (!path || !profile.placements.includes(path.placement) || placements.has(path.placement) || !boundedTagReference(path.generation)
       || !["native", "mediated"].includes(path.kind) || !Array.isArray(path.rows) || path.rows.length > 256) return undefined;
     placements.add(path.placement);
-    const covered = new Set<string>();
+    const covered = new Set<string>(), subjects = new Set<string>();
     for (const row of path.rows) {
-      if (!row?.fact || row.fact.action !== "read" || typeof row.subject !== "string" || row.subject.length > 4096) return undefined;
+      if (!row?.fact || row.fact.action !== "read" || !isChannelTagName(row.subject) || subjects.has(row.subject)) return undefined;
       const key = tagFactKey(row.fact);
-      if (!ceiling.has(key)) return undefined;
+      if (!ceiling.has(key) || covered.has(key)) return undefined;
       covered.add(key);
+      subjects.add(row.subject);
       if (path.kind === "native") {
         native.add(key);
-        try { if (permissions && issuedPermitsSubject(permissions.subscribe, row.subject)) coveredAccepted.add(key); }
-        catch { return undefined; }
+        if (permissions && issuedPermitsSubject(permissions.subscribe, row.subject)) coveredAccepted.add(key);
       } else if (accepted.has(key)) coveredAccepted.add(key);
     }
     if ([...ceiling].some((key) => !covered.has(key))) return undefined;
-    if ((lost.length || classification.mixedHold && gained.length) && path.controlled !== true) return undefined;
+    const holdsGain = classification.mixedHold && (gained.length || classification.addedSupport.some((fact) => covered.has(tagFactKey(fact))));
+    if ((lost.length || holdsGain) && path.controlled !== true) return undefined;
     if (path.kind === "native" && (gained.length || lost.length) && path.downstream !== true) {
       if (classification.kind !== "withdrawal-only") return undefined;
       deferredNative.push(path.placement);
