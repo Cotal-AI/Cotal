@@ -50,7 +50,7 @@
 import { Kvm } from "@nats-io/kv";
 import {
   AUTH_ENDPOINT,
-  DISPLAY_LABEL_COMMANDS, EP_CMD_RETIRE_LIFECYCLE,
+  displayLabelRows, EP_CMD_RETIRE_LIFECYCLE,
   EpEnvelopeError,
   epAuthBucket,
   epServeGrantRows,
@@ -84,7 +84,7 @@ export function authAdminListenerGrants(
     endpoint: AUTH_ENDPOINT,
     instanceId: responder.instanceId,
     epoch: responder.epoch,
-    ephemeralCommands: [EP_CMD_RETIRE_LIFECYCLE, ...Object.values(DISPLAY_LABEL_COMMANDS)],
+    ephemeralCommands: [EP_CMD_RETIRE_LIFECYCLE, ...displayLabelRows.map(row => row.name)],
   });
   return {
     publish: [

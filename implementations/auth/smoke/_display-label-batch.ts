@@ -41,6 +41,8 @@ async function seed(f: Fixture, caller: EpCaller) {
     label: "smoke:label-batch-fixture", grants: inbox => ({ publish: [phantomSubject, visibleHistory,
       ...[...hidden, brokenName].flatMap(name => [registryKey(name), labelKey(name)])], subscribe: [`_INBOX_${inbox}.>`] }) });
   const labels = Array.from({ length: 64 }, (_, index) => `${String(index).padStart(2, "0")}${"a".repeat(62)}:${"b".repeat(64)}`);
+  assert.ok(Buffer.byteLength(JSON.stringify(labels)) * hidden.length > client.nc.info!.max_payload,
+    "hidden label values alone must exceed the actual broker ceiling");
   const put = async (subject: string, data: unknown) => client.nc.request(subject, new TextEncoder().encode(JSON.stringify(data)), { timeout: 3000 });
   try {
     for (const channel of [...hidden, brokenName]) {
