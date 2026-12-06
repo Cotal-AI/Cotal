@@ -1,10 +1,10 @@
 // The per-profile permission builders `permissionsFor` composes, moved verbatim from
 // provision-permissions.ts. Each returns one profile's NATS permission object. provision-permissions.ts
 // re-exports the ones other modules import, so their import paths are unchanged.
-import { spaceDeletionStreams } from "./space-deletion-targets.js";
+import { isOptionalSpaceDeletionStream, spaceDeletionStreams } from "./space-deletion-targets.js";
 import { displayLabelBucket } from "./display-label-kv.js";
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
-import { spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, presenceAsleepKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant, isTransferStream } from "./subjects.js";
+import { spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, presenceAsleepKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant } from "./subjects.js";
 import { epCallerGrantRows, epServeGrantRows, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, type EpCapability } from "./endpoint-grants.js";
 import { assertServeGrantMintable } from "./endpoint-service.js";
 import { effectsBindGrants, poolOwnerBindGrants, epAuthBucket, epcStreamName } from "./endpoint-binding.js";
@@ -15,7 +15,7 @@ import { REGISTRY_ENDPOINTS_GRANT } from "./registry-contract.js";
 import { recordsBucket, recordSpecKey, recordStatusKey, recordAtomicKey, RECORD_KINDS, GOVERN_HEAD } from "./endpoint-records.js";
 import { epgateKey, epcredFamilyPrefix, eprepairKey } from "./lifecycle-state.js";
 import { snapshotAckGrant } from "./backup.js";
-import { legacyPluginChannelFilters, pluginChannelStream, PLUGIN_CHANNEL_ROOT, type ChannelRoute } from "./plugin-channel-route.js";
+import { legacyPluginChannelFilters, PLUGIN_CHANNEL_ROOT, type ChannelRoute } from "./plugin-channel-route.js";
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
 
 /** Fence the legacy reserved subjects and exact legacy history reads in routed spaces. */
@@ -494,9 +494,9 @@ export function teardownPermissions(space: string, pr: MintPrincipal, transferSt
   const MSHIP = `KV_${membershipBucket(space)}`;
   const RECORDS = `KV_${recordsBucket(space)}`;
   // The deletion path and the exact per-stream grants use one target list. Reject any caller-
-  // supplied name unless it is a transfer bucket or the exact plugin history stream of this space.
+  // supplied name unless it is an optional deletion target of this space.
   for (const name of transferStreams)
-    if (name !== pluginChannelStream(space) && !isTransferStream(space, name)) throw new Error(`permissionsFor: teardown transferStreams names ${JSON.stringify(name)}, not one of ${space}'s transfer streams`);
+    if (!isOptionalSpaceDeletionStream(space, name)) throw new Error(`permissionsFor: teardown transferStreams names ${JSON.stringify(name)}, not an optional deletion target of ${space}`);
   const del = spaceDeletionStreams(space, transferStreams)
     .flatMap((s) => [`$JS.API.STREAM.INFO.${s}`, `$JS.API.STREAM.DELETE.${s}`]);
   return {

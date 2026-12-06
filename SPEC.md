@@ -6090,7 +6090,7 @@ An issued credential without that row has no listing generation either. A client
 credential whose `endpoints` request publish the broker refuses as having no listing binding.
 
 For channel display labels (§13.24), an ordinary user-auth credential with `tags` also holds the
-four `auth` label request rows on that listing generation. The generation binds the exact actor
+five `auth` label request rows on that listing generation. The generation binds the exact actor
 grant and root credential. Reuse requires matching sources as well as an identical ceiling.
 Static credentials and elevated user-auth views do not receive the label request rows.
 
@@ -8195,6 +8195,7 @@ label limit. Display label records do not expire. A channel removed without purg
 again under the same name shows its labels. A channel purge clears its labels and prevents a write
 admitted before the purge from restoring them, even if its label set was already empty. A purge with
 unconfirmed label cleanup MUST report that uncertainty. Neither operation modifies access assignments.
+Deleting a space removes its display label store, including its purge fences.
 
 The ordinary user-auth callout grants the five request subjects on the credential's issued
 listing generation (§13.15) when its signed scope includes `tags`. The handler checks that the

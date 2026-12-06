@@ -41,6 +41,7 @@ On a user-auth mesh, [display labels](cli-messaging-reference.mdx#tags) help gro
 No access rule reads a display label. Editing or listing labels requires the `tags` permission and
 channel read access. Display label records do not expire. Recreating an unpurged channel under the
 same name shows its saved labels. `cotal channel remove --purge` clears its display labels.
+Deleting a space removes its display label store.
 
 `general` has no special status. A subscription to it must be explicit.
 The default persona seeded by `cotal setup` starts with `subscribe: []`, `allowSubscribe: [">"]`, and `allowPublish: [">"]`.
