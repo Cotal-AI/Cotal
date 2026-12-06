@@ -434,6 +434,45 @@ async function restartAfterFailure(before, unit) {
   after = await statusNow();
   note('restartAfterFailure', { how: 'terminated the service and the agent host by identity, then schtasks /End and /Run on the service task', ending, task, after });
   await noteConptyHolders('restartConptyHolders');
+  try { await agentStartAfterRestart(after); } catch (error) { note('agentStartAfterRestartError', scrub(error.message).slice(0, 300)); }
+}
+
+// Read only. The owner of the config folder, of each connector set folder under it (installs/<key>/sets/<version>) and of that
+// set's selection file, by name relative to the config folder, so a set an earlier release made can be told from the folders
+// above it. Paths are hidden; the install key is kept because it is a digest, not a path.
+const setOwners = () => {
+  const config = globalConfigDir();
+  const ownerOf = path => { try { return existsSync(path) ? native.securityInfo(toNamespacedPath(path)).owner : null; } catch (error) { return `unreadable: ${String(error.message).slice(0, 80)}`; } };
+  const rows = { config: ownerOf(config), sets: [] };
+  try {
+    const installs = join(config, 'installs');
+    for (const key of existsSync(installs) ? readdirSync(installs) : []) {
+      const sets = join(installs, key, 'sets');
+      for (const version of existsSync(sets) ? readdirSync(sets) : []) {
+        const set = join(sets, version);
+        rows.sets.push({ set: `installs/${key}/sets/${version}`, owner: ownerOf(set), selection: ownerOf(join(set, 'selection.json')) });
+      }
+    }
+  } catch (error) { rows.error = String(error.message).slice(0, 120); }
+  return rows;
+};
+// Read only apart from the one agent it starts. After the restart, ask the agent host for one more fixture agent, the way the
+// proof started the first, and record what comes back whole with paths and addresses hidden, with the set owners before and
+// after. This is the agent start a retained connector set can refuse (connector-retention.ts, retainConnectorSeat). It runs in
+// its own try, so a failure here is recorded and cannot replace the probe's own error.
+async function agentStartAfterRestart(after) {
+  const instance = after?.managers?.find(row => row.space === fixture.space)?.instanceId;
+  const record = { instance: instance ? 'present' : 'none', ownersBefore: setOwners() };
+  try {
+    if (!after?.answers) record.skipped = 'the service did not answer after the restart';
+    else if (!instance) record.skipped = 'no agent host for the fixture space after the restart';
+    else {
+      try { record.started = JSON.parse(scrub(JSON.stringify(await seat.spawn(instance)))); }
+      catch (error) { record.refused = scrub(error.message).slice(0, 1500); }
+    }
+  } catch (error) { record.error = scrub(error.message).slice(0, 300); }
+  record.ownersAfter = setOwners();
+  note('agentStartAfterRestart', record);
 }
 
 async function reAdoptAfterCrash(before) {
