@@ -2,7 +2,8 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, unlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setFlagsFromString } from "node:v8";
@@ -57,6 +58,8 @@ export interface ExecutionDescriptor {
   bindings?: ExecutionBinding[];
   launch?: { entry: string; path: string; dev: string; ino: string; birth: string; ctime: string };
   generation: { id: string; version: string; inventorySha256: string };
+  /** The retained generation this one replaced. Absent when it replaced the installed tree. */
+  previous?: { id: string; version: string; inventorySha256: string };
 }
 export interface ExecutionInventoryEntry { path: string; sha256?: string; link?: string }
 export const executionDescriptorName = ".cotal-execution.json";
@@ -154,7 +157,8 @@ export function executionInventory(root: string, installedSource = false): Execu
   const check = (path: string): void => {
     if (installedSource) {
       const info = lstatSync(path);
-      if (info.uid === process.getuid?.() && (info.mode & 0o002) === 0 && process.getgroups?.().includes(info.gid)) return;
+      if (typeof process.getuid === "function" && info.uid === process.getuid() && (info.mode & 0o002) === 0 &&
+          typeof process.getgroups === "function" && process.getgroups().includes(info.gid)) return;
     }
     protectedExecutionEntry(path);
   };
@@ -234,10 +238,16 @@ export function observeExecutionVersion(root: string): string {
   return meta.version;
 }
 
-function executionProgram(root: string, verifyInventory: boolean): { root: string; entry: string; retained: boolean } {
+function executionProgram(root: string, verifyInventory: boolean, warn?: (message: string) => void): { root: string; entry: string; retained: boolean } {
   const installed = realpathSync.native(root), descriptorPath = executionDescriptorPath(installed);
   const initial = () => ({ root: installed, entry: import.meta.url.endsWith(".ts") && installed === realpathSync.native(dirname(fileURLToPath(import.meta.url)))
     ? join(installed, "cotal-program.ts") : join(installed, "dist", "cotal-program.js"), retained: false });
+  const published = () => PUBLISHED.test(readFileSync(join(installed, "dist", "cotal.js"), "utf8"));
+  const superseded = (reason: string) => {
+    if (published()) throw new Error(`cannot select the published Cotal program: ${reason}`);
+    if (warn) warn(`Ignoring the retained Cotal selection because ${reason}. Running the package manager's installed program.`);
+    return initial();
+  };
   if (existsSync(join(installed, "desktop-runtime.json"))) {
     if (existsSync(descriptorPath) || existsSync(executionStore(installed)))
       throw new Error("retained execution generations are unavailable on the desktop runtime");
@@ -248,10 +258,16 @@ function executionProgram(root: string, verifyInventory: boolean): { root: strin
   try { value = executionRecord(descriptorPath); }
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return initial();
+    if (code === "ENOENT") {
+      if (published()) throw new Error(`cannot select the published Cotal program: the selection file is missing at ${descriptorPath}`);
+      return initial();
+    }
     // Another account's store that this account cannot read. A bootstrap the package manager
     // installed carries no publication line, and no descriptor selects a generation for it.
-    if ((code === "EACCES" || code === "EPERM") && !PUBLISHED.test(readFileSync(join(installed, "dist", "cotal.js"), "utf8"))) return initial();
+    if ((code === "EACCES" || code === "EPERM") && !published()) {
+      if (warn) warn(`Cannot read the retained Cotal selection at ${descriptorPath} (${code}). Running the package manager's installed program.`);
+      return initial();
+    }
     throw error;
   }
   const descriptor = object(value), binding = object(descriptor.binding), current = executionBinding(installed);
@@ -269,28 +285,41 @@ function executionProgram(root: string, verifyInventory: boolean): { root: strin
             launch.path !== join(installed, "package.json")) {
           const route = lstatSync(launch.path as string, { bigint: true });
           if (String(route.dev) !== launch.dev || String(route.ino) !== launch.ino ||
-              String(route.birthtimeNs) !== launch.birth || String(route.ctimeNs) !== launch.ctime) return initial();
+              String(route.birthtimeNs) !== launch.birth || String(route.ctimeNs) !== launch.ctime) return superseded("its recorded launch route changed");
         }
         throw error;
       }
       if (currentLaunch.entry !== launch.entry || currentLaunch.path !== launch.path || currentLaunch.dev !== launch.dev ||
-          currentLaunch.ino !== launch.ino || currentLaunch.birth !== launch.birth) return initial();
+          currentLaunch.ino !== launch.ino || currentLaunch.birth !== launch.birth) return superseded("its recorded launch route changed");
       // ctime can change on an unchanged npm manifest. Keep it for the symlinked launch route.
-      if (currentLaunch.path !== join(installed, "package.json") && currentLaunch.ctime !== launch.ctime) return initial();
-    } catch (error) { if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code || "")) return initial(); throw error; }
+      if (currentLaunch.path !== join(installed, "package.json") && currentLaunch.ctime !== launch.ctime) return superseded("its recorded launch route changed");
+    } catch (error) { if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code || "")) return superseded("its recorded launch route is missing"); throw error; }
   }
   const matches = (candidate: Record<string, unknown>): boolean => candidate.name === current.name && candidate.version === current.version && candidate.bootstrapSha256 === current.bootstrapSha256;
   if (descriptor.bindings !== undefined && (!Array.isArray(descriptor.bindings) || descriptor.bindings.length > 4 ||
       descriptor.bindings.some(value => { const item = object(value); return item.name !== "cotal-ai" || typeof item.version !== "string" || !item.version || typeof item.bootstrapSha256 !== "string" || !HASH.test(item.bootstrapSha256); })))
     throw new Error("invalid execution transition bindings");
   const transition = descriptor.bindings as Record<string, unknown>[] | undefined;
-  if (!matches(binding) && (!transition || !transition.some(matches))) return initial();
+  if (!matches(binding) && (!transition || !transition.some(matches))) return superseded("it does not match the installed bootstrap and package manifest");
   if (descriptor.v !== 1) throw new Error(`unsupported execution descriptor version ${String(descriptor.v)}`);
   if (process.platform === "win32") throw new Error("retained execution generations are unavailable on Windows");
   const generation = object(descriptor.generation);
   if (typeof generation.id !== "string" || !ID.test(generation.id) || typeof generation.version !== "string" ||
       typeof generation.inventorySha256 !== "string" || !HASH.test(generation.inventorySha256)) throw new Error("invalid retained execution identity");
   for (const path of [installed, dirname(installed), dirname(dirname(installed)), dirname(dirname(dirname(installed)))]) executionLocation(path);
+  if (leftGeneration(installed, generation.id)) {
+    // The fallback was verified when it was decided. A selection never throws because the store changed since,
+    // such as the next release being staged beside it.
+    try { return previousProgram(installed, descriptor, verifyInventory, false); }
+    catch { /* the generation that did not start is selected, as it was before the fallback */ }
+  }
+  return retainedProgram(installed, { id: generation.id, version: generation.version, inventorySha256: generation.inventorySha256 }, verifyInventory);
+}
+
+type ExecutionProgram = { root: string; entry: string; retained: boolean };
+type GenerationIdentity = { id: string; version: string; inventorySha256: string };
+
+function retainedProgram(installed: string, generation: GenerationIdentity, verifyInventory: boolean): ExecutionProgram {
   const store = executionStore(installed), container = join(store, generation.id), selected = join(container, "cotal-ai");
   for (const path of [store, container, selected]) {
     const info = lstatSync(path);
@@ -306,6 +335,50 @@ function executionProgram(root: string, verifyInventory: boolean): { root: strin
   const meta = object(JSON.parse(readFileSync(join(canonicalSelected, "package.json"), "utf8")));
   if (meta.name !== "cotal-ai" || meta.version !== generation.version) throw new Error("retained execution manifest differs");
   return { root: canonicalSelected, entry: join(canonicalSelected, "dist", "cotal-program.js"), retained: true };
+}
+
+/** A generation whose own starts failed is marked left, by id: a later publication names another id, so a
+ *  stale mark never applies to it and nothing has to be deleted or compared under a lock. */
+function leftGenerationPath(installed: string, id: string): string {
+  return join(executionStore(installed), `.left-${id}.json`);
+}
+
+export function leftGeneration(installed: string, id: string): boolean {
+  try { return object(executionRecord(leftGenerationPath(installed, id))).generation === id; }
+  catch { return false; }
+}
+
+/** What a new publication replaces: the selected generation, or what that one fell back to when its own
+ *  starts failed. A generation that did not start is never recorded as the one to go back to. */
+export function replacedGeneration(installed: string, descriptor: ExecutionDescriptor | null): GenerationIdentity | undefined {
+  if (!descriptor) return undefined;
+  return leftGeneration(installed, descriptor.generation.id) ? descriptor.previous : descriptor.generation;
+}
+
+/** What the descriptor's generation replaced, verified like any selection: the recorded retained
+ *  generation, or on the first retained update the installed tree, which publication leaves in place.
+ *  Without a recorded one, `counted` requires that no other generation exists, so that the installed
+ *  tree is not mistaken for the release before an earlier retained one. */
+function previousProgram(installed: string, descriptor: Record<string, unknown>, verifyInventory: boolean, counted: boolean): ExecutionProgram {
+  const generation = object(descriptor.generation);
+  if (descriptor.previous !== undefined) {
+    const previous = object(descriptor.previous);
+    if (typeof previous.id !== "string" || !ID.test(previous.id) || typeof previous.version !== "string" || typeof previous.inventorySha256 !== "string" || !HASH.test(previous.inventorySha256))
+      throw new Error("invalid previous execution identity");
+    return retainedProgram(installed, { id: previous.id, version: previous.version, inventorySha256: previous.inventorySha256 }, verifyInventory);
+  }
+  if (counted) {
+    const generations = readdirSync(executionStore(installed)).filter(name => ID.test(name) && !leftGeneration(installed, name));
+    if (generations.length !== 1 || generations[0] !== generation.id) throw new Error("no previous generation is recorded for this one");
+  }
+  const binding = object(descriptor.binding);
+  const meta = object(JSON.parse(readFileSync(join(installed, "package.json"), "utf8")));
+  const entry = join(installed, "dist", "cotal-program.js");
+  if (meta.name !== "cotal-ai" || meta.version !== binding.version || meta.version === generation.version)
+    throw new Error("the installed version is not the one this update replaced");
+  protectedExecutionEntry(entry);
+  if (!lstatSync(entry).isFile()) throw new Error("the installed program is not a file");
+  return { root: installed, entry, retained: false };
 }
 
 const executionStarted = Symbol.for("cotal.execution.started");
@@ -361,6 +434,173 @@ function refuseDoomedStagedCheck(root: string): boolean {
   return true;
 }
 
+/** What the native daemon's starts of one retained generation have done so far. Plain ES2019 and node
+ *  built-ins only, like the rest of this file: it must run on the Node versions it refuses. */
+interface ExecutionStartRecord {
+  v: 1; generation: string; version: string; failed: number;
+  pid: number; start: string; state: "started" | "exited" | "confirmed"; code?: number;
+}
+
+/** An unconfirmed generation is left after this many starts in a row in which its own process recorded a
+ *  nonzero exit. A start that was stopped from outside (systemd's timeout, a kill, an out-of-memory
+ *  stop) writes nothing, so it is neither counted nor does it reset the count. */
+const FAILED_STARTS = 3;
+
+function processToken(pid: number): string {
+  try {
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] || "";
+    }
+    return execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch { return ""; }
+}
+
+/** One daemon's starts are counted apart from another daemon home's on the same installation. */
+function daemonHomeKey(): string {
+  const at = process.argv.indexOf("--daemon-home");
+  return at >= 0 && process.argv[at + 1] ? process.argv[at + 1]! : "";
+}
+
+function startRecordPath(installed: string): string {
+  return join(executionStore(installed), `.start-${executionSha256(`${installed}\n${daemonHomeKey()}`)}.json`);
+}
+
+/** A generation that any daemon's owner has confirmed starts on this machine, so no other home's failures
+ *  can leave it: they belong to that home. One small file per installation and generation. */
+function confirmedPath(installed: string, id: string): string {
+  return join(executionStore(installed), `.confirmed-${id}.json`);
+}
+
+function generationConfirmed(installed: string, id: string): boolean {
+  try { return object(executionRecord(confirmedPath(installed, id))).generation === id; }
+  catch { return false; }
+}
+
+function readStartRecord(path: string): ExecutionStartRecord | undefined {
+  try {
+    const value = object(executionRecord(path));
+    if (value.v !== 1 || typeof value.generation !== "string" || typeof value.version !== "string" || typeof value.pid !== "number" ||
+        typeof value.start !== "string" || typeof value.failed !== "number" || !["started", "exited", "confirmed"].includes(value.state as string)) return undefined;
+    return value as unknown as ExecutionStartRecord;
+  } catch { return undefined; }
+}
+
+function writeJsonPrivately(path: string, value: unknown): void {
+  const temporary = `${path}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, `${JSON.stringify(value)}\n`, { mode: 0o600 });
+  fs.renameSync(temporary, path);
+}
+
+/** Only the native daemon owner is counted, and only it can confirm a generation. */
+function nativeOwnerStart(): boolean {
+  return (process.platform === "linux" || process.platform === "darwin") && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" &&
+    !process.env.COTAL_DAEMON_WORKER_UNIT && process.argv[2] === "daemon" && process.argv[3] === "serve";
+}
+
+function cotalHomeDirectory(): string {
+  return process.env.COTAL_HOME || join(homedir(), ".cotal");
+}
+
+function readJsonOrEmpty(path: string): Record<string, unknown> {
+  try { return object(JSON.parse(readFileSync(path, "utf8"))); }
+  catch { return {}; }
+}
+
+/** failures 2 is the cap the automatic update already honours, so the same version is not installed
+ *  again by itself. The record keeps every field it had, except a wait for agents, which this outcome ends. */
+function recordFallback(failed: string, previous: string | undefined, reason: string): void {
+  const home = cotalHomeDirectory(), path = join(home, "update-attempt.json");
+  const now = Date.now();
+  const existing = readJsonOrEmpty(path);
+  delete existing.deferred;
+  const automatic = readJsonOrEmpty(join(home, "update-settings.json")).auto !== false;
+  const back = `Cotal ${failed} did not start, so Cotal went back to ${previous}. `;
+  const result = previous === undefined ? `Cotal ${failed} did not start, and Cotal could not go back: ${reason}.`
+    : back + (automatic ? `It will not install ${failed} again by itself; a newer version will be taken when there is one.`
+      : `Run \`cotal update --self\` to try ${failed} again, or wait for a newer version.`);
+  writeJsonPrivately(path, {
+    ...existing, version: failed, failures: 2, next: now + 86400000, result,
+    fallback: { version: failed, ...(previous === undefined ? {} : { to: previous }), reason, at: new Date(now).toISOString() },
+  });
+}
+
+const exitWatched = Symbol.for("cotal.execution.exit.watched");
+
+/** Write this process's exit into its own start record, unless it confirmed first. The process image
+ *  can be replaced by the retained runtime, which drops handlers, so the owner registers this again. */
+export function watchExecutionStart(root: string): void {
+  if (Reflect.get(globalThis, exitWatched) || (process.platform !== "linux" && process.platform !== "darwin")) return;
+  const path = startRecordPath(realpathSync.native(root)), record = readStartRecord(path);
+  if (!record || record.pid !== process.pid || record.state !== "started") return;
+  Object.defineProperty(globalThis, exitWatched, { value: true });
+  process.on("exit", (code: number) => {
+    try {
+      const current = readStartRecord(path);
+      if (current && current.pid === process.pid && current.state === "started") writeJsonPrivately(path, { ...current, state: "exited", code: code === undefined ? 1 : code });
+    } catch { /* an exit that cannot be recorded is not counted */ }
+  });
+}
+
+/** Run what the generation replaced, once, and say so everywhere the person looks. Nothing is switched
+ *  unless that previous program verifies. */
+function leaveGeneration(installed: string, descriptor: ExecutionDescriptor, current: ExecutionStartRecord, selected: ExecutionProgram): ExecutionProgram {
+  const reason = `${current.failed} starts in a row ended with an error before the daemon answered`;
+  let previous: ExecutionProgram;
+  try { previous = previousProgram(installed, descriptor as unknown as Record<string, unknown>, true, true); }
+  catch (error) {
+    const why = error instanceof Error ? error.message : String(error);
+    recordFallback(current.version, undefined, why);
+    process.stderr.write(`cotal-ai ${current.version} did not start and cannot be left: ${why}\n`);
+    return selected;
+  }
+  const version = object(JSON.parse(readFileSync(join(previous.root, "package.json"), "utf8"))).version as string;
+  // Another home's owner may have confirmed it while this one was deciding: then this failure is this home's.
+  if (generationConfirmed(installed, descriptor.generation.id)) return selected;
+  writeJsonPrivately(leftGenerationPath(installed, descriptor.generation.id), { v: 1, generation: descriptor.generation.id, version: current.version, to: version, reason, at: new Date().toISOString() });
+  recordFallback(current.version, version, reason);
+  process.stderr.write(`cotal-ai ${current.version} did not start ${current.failed} times; running ${version} again\n`);
+  return previous;
+}
+
+/** Count this start of an unconfirmed retained generation, and leave the generation once its own process
+ *  has recorded enough failed starts in a row. A confirmed generation is never counted. */
+function guardExecutionStart(root: string, selected: { root: string; entry: string; retained: boolean }): { root: string; entry: string; retained: boolean } {
+  if (!selected.retained || !nativeOwnerStart()) return selected;
+  try {
+    const installed = realpathSync.native(root), descriptorPath = executionDescriptorPath(installed);
+    const descriptor = executionRecord(descriptorPath) as ExecutionDescriptor, path = startRecordPath(installed);
+    if (leftGeneration(installed, descriptor.generation.id) || generationConfirmed(installed, descriptor.generation.id)) return selected;
+    const prior = readStartRecord(path);
+    const current: ExecutionStartRecord = { v: 1, generation: descriptor.generation.id, version: descriptor.generation.version, failed: 0, pid: process.pid, start: processToken(process.pid), state: "started" };
+    if (prior && prior.generation === current.generation) {
+      if (prior.state === "confirmed") return selected;
+      if (prior.pid !== process.pid && prior.start !== "" && processToken(prior.pid) === prior.start) return selected;
+      // Only a nonzero exit counts. A start that was stopped from outside, or that exited cleanly before it
+      // answered, neither counts nor resets the failures already recorded.
+      current.failed = prior.failed + (prior.state === "exited" && prior.code !== 0 ? 1 : 0);
+    }
+    if (current.failed < FAILED_STARTS) {
+      writeJsonPrivately(path, current);
+      watchExecutionStart(root);
+      return selected;
+    }
+    return leaveGeneration(installed, descriptor, current, selected);
+  } catch (error) {
+    process.stderr.write(`the start guard is not active: ${error instanceof Error ? error.message : String(error)}\n`);
+    return selected;
+  }
+}
+
+/** The owner has answered: this generation starts, and its record never counts again. */
+export function confirmExecutionStart(root: string): void {
+  if (process.platform !== "linux" && process.platform !== "darwin") return;
+  const installed = realpathSync.native(root), path = startRecordPath(installed), record = readStartRecord(path);
+  if (!record || record.pid !== process.pid || record.state === "confirmed") return;
+  writeJsonPrivately(confirmedPath(installed, record.generation), { v: 1, generation: record.generation, version: record.version, at: new Date().toISOString() });
+  writeJsonPrivately(path, { ...record, state: "confirmed", failed: 0 });
+}
+
 /** Explicit CLI delegation for a wrapper that imports the bootstrap rather than launching it. */
 export function startExecutionProgram(): void {
   if (Reflect.get(globalThis, executionStarted)) return;
@@ -369,12 +609,13 @@ export function startExecutionProgram(): void {
   let selected: ReturnType<typeof selectExecutionProgram> | undefined;
   const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), import.meta.url.endsWith(".ts") ? "." : "..");
   if (startedHere() && refuseDoomedStagedCheck(realpathSync.native(packageRoot))) return;
-  try { selected = selectExecutionProgram(packageRoot); }
+  try { selected = executionProgram(packageRoot, true, message => process.stderr.write(`${message}\n`)); }
   catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}; reinstall with npm install -g cotal-ai@latest\n`);
     process.exitCode = 1;
   }
   if (selected) {
+    selected = guardExecutionStart(packageRoot, selected);
     const direct = startedHere();
     if (!import.meta.url.endsWith(".ts")) {
       const logicalEntry = realpathSync.native(fileURLToPath(import.meta.url));
@@ -383,6 +624,9 @@ export function startExecutionProgram(): void {
       Object.defineProperty(globalThis, Symbol.for("cotal.execution.identity"), {
         value: Object.freeze({ logicalEntry, launchEntry, loadedEntry }),
         configurable: false, writable: false,
+      });
+      Object.defineProperty(globalThis, Symbol.for("cotal.execution.loaded.version"), {
+        value: JSON.parse(readFileSync(join(selected.root, "package.json"), "utf8")).version,
       });
     }
     if (selected.retained || !direct) process.argv[1] = join(selected.root, "dist", "cotal.js");

@@ -19,7 +19,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { performance } from "node:perf_hooks";
-import { AGENT_LIFECYCLE_HELD, mintLifecycleUid } from "@cotal-ai/core";
+import { acquireLock, AGENT_LIFECYCLE_HELD, mintLifecycleUid } from "@cotal-ai/core";
 import { exportJWK, generateKeyPair, jwtVerify } from "jose";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
@@ -544,12 +544,21 @@ console.log("C2) advertised space catalog cache");
   check("a stale snapshot makes one conditional request and accepts 304 only with prior bytes",
     refresh[0]?.state === "not-modified" && tokenRequests === staleTokenBase && catalogRequests === staleCatalogBase + 1 && conditional >= 1, refresh);
   makeStale();
+  const holder = acquireLock(join(catalogDir, "space-catalogs.lock"));
+  // The holder can release only if the waiting preparation lets the event loop run.
+  const released = new Promise<void>((resolve) => setImmediate(() => {
+    holder.release();
+    resolve();
+  }));
   const beforeConcurrent = catalogRequests;
-  await Promise.all([
+  const [firstWaiting, secondWaiting] = await Promise.all([
     prepareIdpSpaceCatalogs({ dir: catalogDir, idpUrl: catalogIdp, validate, apply }),
     prepareIdpSpaceCatalogs({ dir: catalogDir, idpUrl: catalogIdp, validate, apply }),
+    released,
   ]);
-  check("two concurrent preparations coalesce behind the account lock", catalogRequests === beforeConcurrent + 1, catalogRequests);
+  check("two preparations wait without blocking the lock holder and make one catalog request",
+    firstWaiting[0]?.state === "not-modified" && secondWaiting[0]?.state === "not-modified" && catalogRequests === beforeConcurrent + 1,
+    catalogRequests);
   // An application that never finished. The provider commits a fetched candidate as `applied: false`
   // before the consumer's first registry write and marks it applied after the last, so a process
   // that dies or is paused mid-way leaves exactly this cache. The next preparation must apply that
@@ -1144,9 +1153,19 @@ console.log("E) hostile-IdP responses");
   // so revokeIdpSession must throw loudly — this is the signal `cotal logout` keys off to KEEP the
   // local session for a retry rather than silently dropping the handle.
   let signOuts = 0;
-  const so = createServer((_req, res) => { signOuts++; res.writeHead(503, { "content-type": "application/json" }).end("{}"); });
+  let redirect = false;
+  let maintenance = 0;
+  const so = createServer((req, res) => {
+    if (req.url === "/maintenance") { maintenance++; res.writeHead(200).end("Maintenance"); return; }
+    if (redirect) { res.writeHead(302, { location: "/maintenance" }).end(); return; }
+    signOuts++; res.writeHead(503, { "content-type": "application/json" }).end("{}");
+  });
   await new Promise<void>((r) => so.listen(0, "127.0.0.1", r));
   const soBase = `http://127.0.0.1:${(so.address() as AddressInfo).port}/api/auth`;
+  redirect = true;
+  await rejects("sign-out refuses a redirect to a successful response", () => revokeIdpSession(soBase, "sess"), "HTTP 302");
+  check("the redirect target received nothing", maintenance === 0);
+  redirect = false;
   await rejects("a non-401 sign-out failure is a loud throw (server-side session may still be alive)",
     () => revokeIdpSession(soBase, "sess"), "may still be alive");
   // The command keeps the login on that failure and names `--local`, which clears it here without

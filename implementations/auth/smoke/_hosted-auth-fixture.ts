@@ -49,7 +49,7 @@ export interface HostedAuthFixture {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export async function startHostedAuthFixture(label: string, count = 2, opts: { websocket?: boolean; maxPayload?: number; clusterPort?: number; clusterName?: string; fullResolver?: boolean; keepFiles?: boolean } = {}): Promise<HostedAuthFixture> {
+export async function startHostedAuthFixture(label: string, count = 2, opts: { websocket?: boolean; maxPayload?: number; clusterPort?: number; clusterName?: string; fullResolver?: boolean; keepFiles?: boolean; idpUrl?: string } = {}): Promise<HostedAuthFixture> {
   const port = await pickFreePort();
   const wsPort = opts.websocket ? await pickFreePort() : undefined;
   const servers = `nats://127.0.0.1:${port}`;
@@ -69,7 +69,7 @@ export async function startHostedAuthFixture(label: string, count = 2, opts: { w
     await saveServiceKeys(store, space, { dataAccount: { pub: auth.account.pub, signingSeed: auth.account.signingSeed! } });
     const stateDir = join(dir, `state-${i}`);
     mkdirSync(stateDir, { recursive: true });
-    ensurePinnedIdp(stateDir, "http://127.0.0.1:1/api/auth");
+    ensurePinnedIdp(stateDir, opts.idpUrl ?? "http://127.0.0.1:1/api/auth");
     calloutAccounts.push({ pub: callout.account.pub, jwt: callout.account.jwt });
     accounts.push({ space, accountPublicKey: auth.account.pub, store, stateDir, sentinelCreds: callout.sentinelCreds, auth });
   }

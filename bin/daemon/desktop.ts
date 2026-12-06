@@ -1,11 +1,11 @@
 /** The desktop shell's bounded stdio adapter. It holds no login session or broker credentials. */
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
 import { arch, homedir, platform, release, totalmem } from "node:os";
 import type { Readable, Writable } from "node:stream";
-import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMeshRegistry, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
@@ -44,9 +44,9 @@ export type DesktopRequest =
   | { readonly op: "login"; readonly idp: string }
   | { readonly op: "logout"; readonly idp: string; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean }
   | { readonly op: "setup"; readonly space: string; readonly idp: string }
-  | { readonly op: "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status"; readonly space: string }
-  | { readonly op: "repair-plan" }
-  | { readonly op: "repair-apply"; readonly digest: string; readonly consent: readonly RepairConsent[] }
+  | { readonly op: "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" | "manager-start"; readonly space: string }
+  | { readonly op: "repair-plan"; readonly space?: string }
+  | { readonly op: "repair-apply"; readonly digest: string; readonly consent: readonly RepairConsent[]; readonly space?: string }
   | AgentAppRequest;
 
 /** No renderer-supplied command, path, credentials or arbitrary arguments cross this boundary. */
@@ -58,18 +58,24 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     return { op: o.op, space: o.space, lifecycleUid: o.lifecycleUid };
   }
   if (o.op === "repair-plan") {
-    if (Object.keys(o).some(key => key !== "op")) throw new Error("unknown operation or field");
-    return { op: "repair-plan" };
+    if (Object.keys(o).some(key => !["op", "space"].includes(key)) || (o.space !== undefined && !isDaemonSpaceName(o.space))) throw new Error("invalid repair scope");
+    return { op: "repair-plan", ...(o.space !== undefined ? { space: o.space } : {}) };
   }
   if (o.op === "repair-apply") {
-    if (Object.keys(o).some(key => !["op", "digest", "consent"].includes(key)) || typeof o.digest !== "string" || !/^[0-9a-f]{64}$/.test(o.digest)
+    if (Object.keys(o).some(key => !["op", "digest", "consent", "space"].includes(key)) || (o.space !== undefined && !isDaemonSpaceName(o.space)) || typeof o.digest !== "string" || !/^[0-9a-f]{64}$/.test(o.digest)
       || !Array.isArray(o.consent) || o.consent.length > REPAIR_CONSENTS.length || !o.consent.every(item => (REPAIR_CONSENTS as readonly unknown[]).includes(item))) throw new Error("invalid repair approval");
-    return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])] };
+    return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])], ...(o.space !== undefined ? { space: o.space } : {}) };
+  }
+  if (o.op === "agent-app-install") {
+    if (Object.keys(o).some(key => !["op", "name", "replace"].includes(key))) throw new Error("unknown operation or field");
+    if (typeof o.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(o.name)) throw new Error("invalid application name");
+    if (o.replace !== undefined && (o.replace !== true || o.name !== "codex")) throw new Error("invalid Codex replacement consent");
+    return { op: o.op, name: o.name, ...(o.replace === true ? { replace: true } : {}) };
   }
   const simple = ["about", "command-line", "status", "status-watch", "install", "log", "service", "update-latest", "start"].includes(String(o.op));
-  const scoped = ["connect-check", "register", "service-connect", "service-disconnect", "service-status"].includes(String(o.op));
+  const scoped = ["connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "manager-start"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
-  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
+  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-sign-in" ? ["op", "name"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
   if (o.op === "update-release") {
     if (typeof o.version !== "string" || !/^\d+\.\d+\.\d+$/.test(o.version)) throw new Error("invalid release version");
@@ -93,7 +99,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (o.refresh !== undefined && typeof o.refresh !== "boolean") throw new Error("invalid refresh");
     return { op: "agent-apps", ...(o.refresh ? { refresh: true } : {}) };
   }
-  if (o.op === "agent-app-install" || o.op === "agent-app-sign-in") {
+  if (o.op === "agent-app-sign-in") {
     if (typeof o.name !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(o.name)) throw new Error("invalid application name");
     return { op: o.op, name: o.name };
   }
@@ -105,7 +111,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   if (simple) return { op: o.op as "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "update-latest" | "start" };
   if (scoped) {
     if (!isDaemonSpaceName(o.space)) throw new Error("invalid space");
-    return { op: o.op as "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status", space: o.space };
+    return { op: o.op as "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" | "manager-start", space: o.space };
   }
   if (o.op === "spaces") {
     if (o.refresh !== undefined && typeof o.refresh !== "boolean") throw new Error("invalid refresh");
@@ -165,7 +171,7 @@ function intentionalStop(target: ReturnType<DesktopBridgeOptions["resolveTarget"
 }
 
 /** Read only a startup refusal line written during this install attempt, never an earlier launch's log. */
-function attemptStartupRefusal(state: string, attemptStartedAt: number): string | undefined {
+function attemptStartupRefusal(state: string, attemptStartedAt: number): { message: string; reason?: "SOCKET_IN_USE" } | undefined {
   let bytes: Buffer | undefined;
   try { bytes = readLocalRecordSource(nativeDaemonLog(state), nativeDaemonLogBytes, true); }
   catch { return undefined; }
@@ -183,12 +189,13 @@ function attemptStartupRefusal(state: string, attemptStartedAt: number): string 
     launchIndex = Number.isFinite(launchedAt) && launchedAt >= attemptStartedAt ? i : -1;
   }
   if (launchIndex < 0) return undefined;
-  let refusal: string | undefined;
+  let refusal: { message: string; reason?: "SOCKET_IN_USE" } | undefined;
   for (let i = launchIndex + 1; i < lines.length; i++) {
     const line = lines[i]!;
+    if (refusal && line === "daemon startup refusal code: SOCKET_IN_USE") refusal.reason = "SOCKET_IN_USE";
     if (!line.startsWith("daemon startup refused:")) continue;
     const reason = line.slice("daemon startup refused:".length).trim().slice(0, 500);
-    if (reason) refusal = reason;
+    if (reason) refusal = { message: reason };
   }
   return refusal;
 }
@@ -309,7 +316,7 @@ function stripDesktopSensitiveText(text: string): string {
     .trim();
 }
 
-export function sanitizeDesktopLogoutResult(raw: unknown): Record<string, unknown> {
+export function sanitizeDesktopLogoutResult(raw: unknown, memberSpaces?: ReadonlySet<string>): Record<string, unknown> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { kind: "logout" };
   const r = raw as Record<string, unknown>;
   const disconnectedSpaces = Array.isArray(r.disconnectedSpaces)
@@ -326,7 +333,9 @@ export function sanitizeDesktopLogoutResult(raw: unknown): Record<string, unknow
       ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
     };
   }
-  const unconfirmedCount = Array.isArray(r.unconfirmedConversations) ? r.unconfirmedConversations.length : 0;
+  const unconfirmed: unknown[] = Array.isArray(r.unconfirmedConversations) ? r.unconfirmedConversations : [];
+  const allMemberSpaces = unconfirmed.length > 0 && memberSpaces
+    && unconfirmed.every(item => item && typeof item === "object" && "space" in item && typeof item.space === "string" && memberSpaces.has(item.space));
   return {
     kind: "logout",
     ...(typeof r.serverRevoked === "boolean" || r.serverRevoked === null ? { serverRevoked: r.serverRevoked } : {}),
@@ -334,8 +343,20 @@ export function sanitizeDesktopLogoutResult(raw: unknown): Record<string, unknow
     removedRegistrations: removedRegistrations ?? [],
     ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
     ...(r.conversationCheck === "unavailable" ? { conversationCheck: "unavailable" } : {}),
-    ...(unconfirmedCount > 0 ? { unconfirmedConversationCount: unconfirmedCount } : {}),
+    ...(unconfirmed.length ? { unconfirmedConversationCount: unconfirmed.length } : {}),
+    ...(allMemberSpaces ? { unconfirmedConversationsAllMemberSpaces: true } : {}),
   };
+}
+
+function logoutMemberSpaces(home: string, idp: string): ReadonlySet<string> {
+  try {
+    const normalized = normalizeIdpUrl(idp);
+    const sub = loadIdpSession(home, normalized)?.sub;
+    if (!sub) return new Set();
+    const owner = createHash("sha256").update(`${new URL(normalized).origin}\0${sub}`).digest("hex");
+    return new Set(readMeshRegistry().entries.filter(entry => entry.catalogOwner === owner && entry.catalogRole === "member"
+      && entry.userAuth && normalizeIdpUrl(entry.userAuth.idp.url) === normalized).map(entry => entry.space));
+  } catch { return new Set(); }
 }
 
 export function sanitizeDesktopLogoutError(
@@ -471,6 +492,7 @@ async function desktopLogout(
   home: string | undefined,
   version: string,
 ): Promise<unknown> {
+  const memberSpaces = home === undefined || home === homeCotalDir() ? logoutMemberSpaces(homeCotalDir(), req.idp) : undefined;
   let status: Awaited<ReturnType<typeof queryDaemon>>;
   try {
     status = await queryDaemon(client);
@@ -488,7 +510,7 @@ async function desktopLogout(
         localOnly: req.localOnly,
       });
       return outcome.ok
-        ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(outcome.result) }
+        ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(outcome.result, memberSpaces) }
         : { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(outcome.error) };
     }
     throw mapped;
@@ -503,7 +525,7 @@ async function desktopLogout(
     return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
   }
   return "result" in reply
-    ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(reply.result) }
+    ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(reply.result, memberSpaces) }
     : { ...reply, event: "result" };
 }
 
@@ -758,7 +780,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     if (req.op === "service" || req.op === "restart" || req.op === "remove-service") { emit({ v: 1, event: "result", ok: true, result: await manageDesktopService(req, paths, home, opts) }); return; }
     if (req.op === "stop" || req.op === "start") { emit({ v: 1, event: "result", ok: true, result: await servicePower(req, paths, home, opts) }); return; }
     if (req.op === "repair-plan" || req.op === "repair-apply") {
-      const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
+      const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, onlyHostedRegistrations: true, repairSpace: req.space, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
       emit({ v: 1, event: "result", ok: true, result: req.op === "repair-plan" ? await planRepair(repair) : await applyRepair({ ...repair, digest: req.digest, consent: req.consent }) });
       return;
     }
@@ -858,10 +880,16 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const stoppedByYou = stoppedService && (req.op === "status" || req.op === "status-watch") && target !== undefined && intentionalStop(target);
     const stoppedAccount = stoppedService && (req.op === "status" || req.op === "status-watch") ? stoppedServiceAccountDetail(target?.home) : undefined;
     const notAnswering = e instanceof CommandFailure && (req.op === "setup" || req.op === "install") && e.code === "DEPENDENCY_UNAVAILABLE" && e.native?.code === "NOT_ANSWERING";
+    const endpointConflict = (req.op === "setup" || req.op === "install") && e instanceof EndpointRefusal && ["SOCKET_WRONG_OWNER", "PEER_UID_MISMATCH", "PEER_NOT_LOCK_OWNER"].includes(e.code);
+    if (endpointConflict) {
+      emit({ v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: e.message, native: { code: "SOCKET_IN_USE" }, remedy: "choose Repair." } });
+      return;
+    }
     const refusal = notAnswering && target && startedAt !== undefined ? attemptStartupRefusal(target.paths.state, startedAt) : undefined;
     const rawWait = notAnswering && e.native?.detail && typeof e.native.detail === "object" ? (e.native.detail as { waitSeconds?: unknown }).waitSeconds : undefined;
     const waitSeconds = typeof rawWait === "number" && Number.isInteger(rawWait) && rawWait > 0 ? rawWait : undefined;
-    const baseMessage = notAnswering ? `Cotal asked the background service on this computer to start, and it ${waitSeconds !== undefined ? `did not answer within ${waitSeconds} seconds.` : "has not answered."}${refusal ? ` It refused to start: ${refusal}` : ""}`
+    const native = refusal?.reason ? { code: "NOT_ANSWERING", detail: { waitSeconds, startupReason: refusal.reason } } : e instanceof CommandFailure ? e.native : undefined;
+    const baseMessage = notAnswering ? `Cotal asked the background service on this computer to start, and it ${waitSeconds !== undefined ? `did not answer within ${waitSeconds} seconds.` : "has not answered."}${refusal ? ` It refused to start: ${refusal.message}` : ""}`
       : e instanceof CommandFailure && (e.code === "CONFLICT" || req.op === "setup" || req.op === "install" || req.op === "remove-service" || req.op === "restart" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? e.message
       : e instanceof CommandFailure && req.op === "update-settings" && e.native?.code === "OPERATION_FAILED" ? e.message
       : code === "NOT_RUNNING" ? (stoppedByYou
@@ -878,7 +906,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.`
       : baseMessage;
     emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : {}),
-      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native: e.native } : {}),
+      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native } : {}),
     } });
   }
 }
@@ -893,7 +921,7 @@ export async function exchangeDesktopRequest(
     const id = randomUUID().replaceAll("-", "");
     sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, ...request }));
     // Service connection includes the same cold-readiness exchange as the ordinary CLI client.
-    const reply = JSON.parse(await readLine(sock, 160_000)) as DaemonResponse;
+    const reply = JSON.parse(await readLine(sock, request.op === "manager-start" ? 730_000 : 160_000)) as DaemonResponse;
     if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || "event" in reply) throw new Error("mismatched daemon reply");
     return reply;
   } finally { sock.destroy(); }

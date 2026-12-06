@@ -19,6 +19,10 @@ export interface UpdateParticipantContext {
   project: string;
   cotalHome: string;
   report: Record<string, unknown>;
+  label?: string;
+  sessionHome?: string;
+  participantRoute?: (broker: string) => Promise<{ url: string; close: () => Promise<void> }>;
+  prepareRecords?: (context: { server: string; space: string; auth: Parameters<typeof mintCreds>[0]; owner: string }) => Promise<void>;
   observeHostedManager?: (reader: CotalEndpoint, peer: CotalEndpoint, watchLease: WatchLease) => void;
 }
 
@@ -51,6 +55,7 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
   let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
   let reader: CotalEndpoint | undefined;
   let peer: CotalEndpoint | undefined;
+  let route: Awaited<ReturnType<NonNullable<UpdateParticipantContext["participantRoute"]>>> | undefined;
   let tokenReads = 0;
   const close = async () => {
     report.participant = { ...report.participant as object, tokenReads, localManagerStarted: false };
@@ -59,7 +64,7 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
       if (server?.listening) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     };
     for (const step of [() => reader?.stop(), () => peer?.stop(), () => service?.close(), () => delivery?.stop(),
-      () => closeServer(exchange), () => closeServer(idp), () => fixture?.close()]) {
+      () => closeServer(exchange), () => closeServer(idp), () => route?.close(), () => fixture?.close()]) {
       try { await step(); } catch (error) { errors.push(error); }
     }
     for (const key of pathKeys) {
@@ -69,7 +74,7 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     if (errors.length) throw new AggregateError(errors, "update participant cleanup failed");
   };
   try {
-    fixture = await startHostedAuthFixture("update-participant", 1);
+    fixture = await startHostedAuthFixture(context.label ?? "update-participant", 1);
     const account = fixture.accounts[0]!;
     const key = await generateKeyPair("EdDSA");
     const jwk = { ...await exportJWK(key.publicKey), kid: "update-participant-idp" };
@@ -98,6 +103,7 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     grantActor(account.stateDir, { owner, actor: "cli", lifecycleUid: cliLifecycle, scope: ["admin", "spawn", "supervise"], allowSubscribe: [">"], allowPublish: [">"] });
     const provisioner = await mintCreds(account.auth, newIdentity(), "provisioner");
     await setupSpaceStreams({ servers: fixture.servers, space: account.space, creds: provisioner });
+    route = await context.participantRoute?.(fixture.servers);
     delivery = await bootDeliveryDaemon({ space: account.space, servers: fixture.servers, auth: account.auth, reloadStoreIdentity: account.store.identity });
     report.deliveryFixture = { kind: "real delivery-admin and Plane-3 endpoint", ready: true };
     // This test broker is plaintext on loopback. Its own discovery must say so, while the
@@ -118,7 +124,7 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
           assert(fetched.ok, "fixture discovery upstream must answer");
           const bundle = await fetched.json() as { userAuth: { endpoints: Record<string, unknown> } };
           response.writeHead(200, { "content-type": "application/json" });
-          response.end(JSON.stringify({ ...bundle, tlsRequired: false, userAuth: { ...bundle.userAuth, endpoints: { ...bundle.userAuth.endpoints, url: exchangeUrl, managerAuthorityUrl: `${exchangeUrl}/manager-service-authority` } } }));
+          response.end(JSON.stringify({ ...bundle, ...(route ? { server: route.url } : {}), tlsRequired: false, userAuth: { ...bundle.userAuth, endpoints: { ...bundle.userAuth.endpoints, url: exchangeUrl, managerAuthorityUrl: `${exchangeUrl}/manager-service-authority` } } }));
         } catch { response.writeHead(502); response.end(); }
         return;
       }
@@ -143,13 +149,14 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     writeFileSync(sentinel, bundle.sentinelCreds, { mode: 0o600 });
     recordMesh({ space: bundle.space, server: bundle.server, tlsRequired: bundle.tlsRequired, root: project, mode: "user", origin: "manual", ts: new Date().toISOString(), userAuth: { ...bundle.userAuth, remote: true, sentinelCredsPath: sentinel } });
     await refreshRegistrationPolicy({ space: bundle.space });
-    saveIdpSession(cotalHome, `${origin}/api/auth`, { token: session, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "human" });
+    saveIdpSession(context.sessionHome ?? cotalHome, `${origin}/api/auth`, { token: session, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "human" });
     setCurrent(account.space);
     assert.equal((await service.readiness()).state, "ready", "real auth service is ready");
     const selected = findMesh(getCurrent()!);
     assert.equal(selected?.space, account.space, "participant is selected");
     assert.equal(selected?.userAuth?.remote, true, "selected participant uses remote user sign-in");
     report.participant = { space: account.space, server: fixture.servers, owner, idp: `${origin}/api/auth`, remote: true, selected: true, localManagerStarted: false };
+    await context.prepareRecords?.({ server: fixture.servers, space: account.space, auth: account.auth, owner });
     if (observeHostedManager) {
       const writer = new CotalEndpoint({ space: account.space, servers: fixture.servers, creds: provisioner, channels: [],
         consume: false, registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "update-provisioner", kind: "endpoint" } });

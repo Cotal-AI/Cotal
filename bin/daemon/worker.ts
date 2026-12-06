@@ -6,7 +6,9 @@ import { DAEMON_WORKER_PROTOCOLS, negotiateDaemonWorkerProtocol, type WorkerConn
 import type { ConnectCheckResult, DaemonResponse, DaemonStatus, HostedManager, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator } from "./login.js";
 import { connectCheck } from "./connect.js";
-import type { ServiceConnections } from "./service.js";
+import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
+import { serviceIdentityRepairSpaces } from "./service-records.js";
+import { hasCheckableServiceRegistration } from "./register.js";
 import { CommandFailure, isCommandFailure, isConnectRefusal, isDiskFull, isMeshRegistryError, meshesDir, oneLine, shellPath, spaceSegment } from "@cotal-ai/workspace";
 import { desktopSpaces } from "./desktop-state.js";
 import { withIdpSessionDir } from "@cotal-ai/auth";
@@ -87,7 +89,7 @@ async function answerAgentApp(req: AgentAppRequest & { id: string; appVersion: s
 }
 
 type IdentityRequest = Extract<WorkerRequest, { op: "login-start" | "login-cancel" | "logout" }>;
-type ServiceRequest = Extract<WorkerRequest, { op: "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status" }>;
+type ServiceRequest = Extract<WorkerRequest, { op: "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" }>;
 type RunManagerResult = (run: () => ManagerResult | Promise<ManagerResult>) => void;
 
 type WorkerRequestDependencies = {
@@ -170,8 +172,14 @@ function serviceRequests({ machineHome, services, diskFull, counters, notifyStat
         }));
       return;
     }
-    if (req.op === "register") {
-      replyTask(withIdpSessionDir(machineHome, () => services.register(req.space)).catch((error: unknown): RegisterResult => {
+    if (req.op === "register" || req.op === "register-again") {
+      const register = () => withIdpSessionDir(machineHome, () => {
+        if (req.op === "register-again") return reconciler.askAgain(req.space);
+        if (req.repair && reconciler.view().some(row => row.space === req.space && (row.observed === "removed on this computer" || (!row.desired && account.status().mode === "account"))))
+          return Promise.resolve<RegisterResult>({ outcome: "refused", space: req.space, message: "This space stays disconnected from this computer." });
+        return services.register(req.space, req.repair);
+      });
+      replyTask((req.op === "register" && req.repair ? reconciler.serial(register) : register()).catch((error: unknown): RegisterResult => {
           observeRequest(error, req.space);
           return { outcome: "refused", space: req.space, message: isDiskFull(error) ? diskFullRefusal(req.op).message : "the daemon could not complete the registration request; nothing is connected" };
         })
@@ -216,11 +224,12 @@ function workerRequests(deps: WorkerRequestDependencies) {
       managerResult(() => req.op === "manager-start" ? reconciler.serial(() => {
         clearCompletedLocalWithdrawal(machineHome, req.space);
         return managers.start(req.space);
-      }) : req.op === "manager-repair-cleanup" ? managers.repairCleanup(req.space) : managers.refresh(req.space));
+      }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
+        : req.afterRemoval ? reconciler.settled().then(() => managers.status(req.space)) : managers.refresh(req.space));
       return;
     }
     if (req.op === "managers-stop" || req.op === "connectors-repair") {
-      managerResult(async () => { if (req.op === "connectors-repair") await (req.spaces ? managers.repairConnectorsFor(req.spaces) : managers.repairConnectors()); else await Promise.all(managers.all().map((manager) => managers.disconnect(manager.space))); return status(); });
+      managerResult(async () => { if (req.op === "connectors-repair") await (req.spaces ? managers.repairConnectorsFor(req.spaces) : managers.repairConnectors()); else await reconciler.serial(async () => { await Promise.all(managers.all().map((manager) => managers.disconnect(manager.space))); }); return status(); });
       return;
     }
     if (req.op === "managers-prepare-restart" || req.op === "managers-abort-restart") {
@@ -288,7 +297,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
         : (req.op === "agent-stop" ? managers.stopAgent(req.space, req.lifecycleUid) : account.intent(req.space, req.enabled)).then(() => status()));
       return;
     }
-    if (req.op === "connect-check" || req.op === "register" || req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-status") {
+    if (req.op === "connect-check" || req.op === "register" || req.op === "register-again" || req.op === "service-connect" || req.op === "service-disconnect" || req.op === "service-status") {
       handleService(req, write, replyTask, managerResult);
       return;
     }
@@ -318,7 +327,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
   };
   const login = opts.login ?? createLoginCoordinator({ sessionDir: machineHome });
   const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined, control);
-  const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull);
+  const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull, notifyStatusWatchers);
   const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
   const startedAt = new Date();
   let generation: DaemonStatus["generation"];
@@ -326,7 +335,9 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     diskFull: diskFull.full(), update: opts.updateStatus, version: opts.version, startedAt, generation,
     vitals: account.vitals(), vitalsError: account.vitalsError(), computer: account.name(), computerNameWarning: account.nameWarning(),
     managers: managers.all(), account: account.status(),
-  }), ...(opts.independentManagerUnits ? { hostedHandoff: true as const } : {}) });
+  }), ...serviceReconnectStatus(services), serviceIdentityRepair: serviceIdentityRepairSpaces(machineHome).filter(row => hasCheckableServiceRegistration(row.space, machineHome)).map(row => ({ ...row,
+    ...(services.status(row.space).registrationRepairUnconfirmed ? { unconfirmed: true as const } : {}),
+  })), ...(opts.runtimeNotice ? { runtimeNotice: opts.runtimeNotice } : opts.independentManagerUnits ? { hostedHandoff: true as const } : {}) });
   const snapshotStatus = async (cachedAgents: boolean): Promise<DaemonStatus> => {
     const [agents] = await Promise.all([managers.agents(cachedAgents), cachedAgents ? undefined : managers.refreshConnectors()]);
     const result = { ...status(), agents };
@@ -341,12 +352,12 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
 
   let attached: Promise<void>;
   let resumed: Promise<void>;
-  function start(isClosed: () => boolean, resumeServices: () => Promise<void>): void {
+  function start(isClosed: () => boolean, resumeServices: (progress?: (completed: number, total: number) => void) => Promise<void>): void {
     attached ??= managers.attachUnits();
     resumed = attached.then(() => account.start()).then(() => reconciler.serial(async () => {
       if (isClosed()) return;
       await Promise.all([
-        (remoteWithdrawals ? managers.resume(remoteWithdrawals) : withdrawals().then(groups => managers.resume(groups)))
+        (remoteWithdrawals ? Promise.resolve(remoteWithdrawals) : withdrawals()).then(groups => managers.resume(groups, reconciler.attemptedRemoval))
           .catch(() => { log("daemon: hosted Manager records could not be resumed; inspect daemon status and the hosting records"); }),
         resumeServices(),
       ]);

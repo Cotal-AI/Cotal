@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { reapSmokeBrokers, reportReaped } from "./reap-smoke-brokers.mjs";
 import { reapRunCustodians, reportCustodians } from "./reap-seat-custodians.mjs";
 import { hasPostTallyAssertions, parseSentinel } from "./sentinel.mjs";
+import { smokeTelemetryEnv } from "../../packages/smoke-kit/src/telemetry-env.mjs";
 
 const COHORT = new Map([
   ["pnpm smoke:attach-stdin", "tsx implementations/manager/smoke/attach-stdin.smoke.ts"],
@@ -46,7 +47,7 @@ function spawnWithState(bin, args, state) {
   const previous = Object.fromEntries(Object.keys(state).map((key) => [key, process.env[key]]));
   try {
     for (const [key, value] of Object.entries(state)) process.env[key] = value;
-    return spawn(bin, args, { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    return spawn(bin, args, { detached: true, stdio: ["ignore", "pipe", "pipe"], env: smokeTelemetryEnv() });
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];

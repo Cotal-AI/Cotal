@@ -12,12 +12,16 @@ process.env.COTAL_HOME=home;
 process.env.npm_config_registry="http://127.0.0.1:1";
 const victim=join(home,"owned-target");writeFileSync(victim,"preserve-me");
 symlinkSync(victim,join(home,"update-attempt.log"));
-writeFileSync(join(home,"update-attempt.json"),JSON.stringify({version:"99.0.0",failures:0,result:"due",next:0}));
+const timing={startedAt:1,totalMs:2,exitCode:0,stepsMs:{latest:2}};
+writeFileSync(join(home,"update-attempt.json"),JSON.stringify({version:"98.0.0",failures:0,result:"due",next:0,lastAttemptTiming:timing}));
 writeFileSync(join(home,"update-check.json"),JSON.stringify({v:1,latest:"99.0.0",attemptedAt:Date.now(),checkedAt:Date.now(),firstSeenAt:Date.now()-3601000}));
-const updater=automaticUpdates({version:"1.0.0",eligible:()=>true,prepare:async()=>{},abort:async()=>{},report:()=>{}});
+const updater=automaticUpdates({version:"1.0.0",testDetachedUpdater:true,eligible:()=>true,prepare:async()=>{},abort:async()=>{},report:()=>{}});
 try {
  await new Promise(resolve=>setTimeout(resolve,31000));
  assert.equal(readFileSync(victim,"utf8"),"preserve-me","updater must refuse a symlink log without overwriting its target");
+ const observed=JSON.parse(readFileSync(join(home,"update-attempt.json"),"utf8"));
+ assert.equal(observed.version,"99.0.0","the daemon observed the newer release");
+ assert.deepEqual(observed.lastAttemptTiming,timing,"observing a new release keeps the last attempt's timing");
 } finally { await updater.close(); }
 // A daemon loaded from a retained generation starts the updater at the installed entry, and an
 // updater that ends without recording an outcome is counted and reported.
@@ -38,7 +42,7 @@ rmSync(join(home, "update-attempt.log"));
 writeFileSync(join(home,"update-attempt.json"),JSON.stringify({version:"99.0.0",failures:0,result:"due",next:0}));
 let eligibility: true | "pending" = "pending";
 let preparations = 0;
-const staged = automaticUpdates({version:"1.0.0",eligible:()=>eligibility,prepare:async()=>{ preparations++; },abort:async()=>{},report:()=>{}});
+const staged = automaticUpdates({version:"1.0.0",testDetachedUpdater:true,eligible:()=>eligibility,prepare:async()=>{ preparations++; },abort:async()=>{},report:()=>{}});
 try {
  assert.equal(staged.status().automatic, true, "a due update is reported as enabled while verification runs");
  await new Promise(resolve=>setTimeout(resolve,31000));

@@ -1,7 +1,8 @@
 import { delimiter, isAbsolute } from "node:path";
 import { oneLine, registry, rejectionText } from "@cotal-ai/core";
-import type { Connector, ConnectorSetupProvider } from "@cotal-ai/core";
-import { extensionConnectors, loadExtensionsManifest, logicalExecutionEntry, materializeFromManifest, OFFICIAL_CONNECTORS } from "@cotal-ai/workspace";
+import type { Connector } from "@cotal-ai/core";
+import { extensionConnectors, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS } from "@cotal-ai/workspace";
+import { prepareExecutionConnector } from "./execution-connector.js";
 import { resolveHarness } from "./harness-resolution.js";
 import type { ManagerConnectorStatus } from "./manager-service-contract.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -82,14 +83,16 @@ export class ConnectorInventory {
       requires, needsClaudeWake: !!this.settings.machineSetupCommand && name === "claude" && pkg === OFFICIAL_CONNECTORS.claude,
     }]));
     for (const { name, requires, eventPlane, prompts = false, askPermissions = false, reasoningEvents = false } of declared) {
-      const { binaries, reason: missing } = this.resolveApplication(name, requires, undefined, this.applicationEnv());
+      const { binaries, reason: missing, selectedCodex } = this.resolveApplication(name, requires, undefined, this.applicationEnv());
       const reason = missing ?? (this.connectorRequirements.get(name)?.needsClaudeWake ? await this.prepareClaudeWake(binaries) : undefined);
       const facts = { binaries, eventPlane, prompts, askPermissions, reasoningEvents };
       if (reason) {
         rows.push({ agent: name, state: "unavailable", ...facts, reason });
         this.bootNotes.push(`! manager boot: connector ${name} unavailable - ${reason}`);
       } else {
-        this.pinnedBinaries.set(name, { ...binaries });
+        const pinned = { ...binaries };
+        if (selectedCodex) delete pinned.codex;
+        this.pinnedBinaries.set(name, pinned);
         rows.push({ agent: name, state: "available", ...facts });
       }
     }
@@ -101,13 +104,10 @@ export class ConnectorInventory {
   /** Install and verify the hosted Claude wake channel, or report the cause and remedy. */
   private async prepareClaudeWake(resolvedBinaries: Readonly<Record<string, string>>): Promise<string | undefined> {
     try {
-      const connector = await this.parts.harnessResolution.resolveConnector("claude");
-      if (!connector.setup) throw new Error("Claude connector has no setup provider");
-      const provider = await materializeFromManifest<ConnectorSetupProvider>(connector.setup, { expectedGeneration: this.settings.expectedConnectorGeneration });
-      if (!provider.connector) throw new Error("Claude connector has no install action");
       const cotal = bearerEntryArgv();
       cotal[cotal.length - 1] = logicalExecutionEntry() ?? cotal.at(-1)!;
-      await provider.connector.run({ cotal, machineHost: true, resolvedBinaries });
+      const connector = await this.parts.harnessResolution.resolveConnector("claude");
+      await prepareExecutionConnector(connector, this.settings.expectedConnectorGeneration, cotal, resolvedBinaries);
     } catch (error) {
       const detail = oneLine(rejectionText(error).replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 800)).replace(/[.!?]+$/, "");
       return `${CLAUDE_WAKE_FAILED} ${detail}. Correct the cause and run \`${this.settings.machineSetupCommand}\` on this computer`;
@@ -168,8 +168,13 @@ export class ConnectorInventory {
       if (row.state === "available") {
         const pinned = this.pinnedBinaries.get(row.agent) ?? { ...row.binaries };
         this.pinnedBinaries.set(row.agent, pinned);
-        const requires = requirements?.requires ?? Object.keys(pinned);
-        const { binaries, reason } = this.resolveApplication(row.agent, requires, pinned, env);
+        const requires = requirements?.requires ?? Object.keys(row.binaries);
+        const { binaries, reason, selectedCodex } = this.resolveApplication(row.agent, requires, pinned, env);
+        if (!reason && row.agent === "codex" && process.platform === "win32") {
+          const next = { ...binaries };
+          if (selectedCodex) delete next.codex;
+          this.pinnedBinaries.set(row.agent, next);
+        }
         row.binaries = binaries;
         if (reason) {
           row.state = "unavailable";
@@ -184,7 +189,7 @@ export class ConnectorInventory {
         continue;
       }
       const pinned = this.pinnedBinaries.get(row.agent);
-      const { binaries, reason } = this.resolveApplication(row.agent, requirements.requires, pinned, env);
+      const { binaries, reason, selectedCodex } = this.resolveApplication(row.agent, requirements.requires, pinned, env);
       if (reason) {
         row.binaries = binaries;
         row.reason = reason;
@@ -206,7 +211,9 @@ export class ConnectorInventory {
         }).finally(() => { this.claudeWakeRecheck = undefined; release(); });
         void pending.catch((error) => console.error(`! manager: Claude recheck failed: ${rejectionText(error)}`));
       } else {
-        this.pinnedBinaries.set(row.agent, { ...binaries });
+        const next = { ...binaries };
+        if (selectedCodex) delete next.codex;
+        this.pinnedBinaries.set(row.agent, next);
         row.binaries = binaries;
         row.state = "available";
         delete row.reason;

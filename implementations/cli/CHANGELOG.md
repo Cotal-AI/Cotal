@@ -1,5 +1,62 @@
 # @cotal-ai/cli
 
+## 0.197.1
+
+### Patch Changes
+
+- 31d0d96: Linux automatic updates report a timeout after 30 minutes without interrupting the running service. The next scheduled attempt can recover once systemd confirms that the updater and its descendants have stopped.
+- Updated dependencies [31d0d96]
+  - @cotal-ai/workspace@0.197.1
+  - @cotal-ai/core@0.197.1
+  - @cotal-ai/owner-session@0.197.1
+  - @cotal-ai/seat@0.197.1
+
+## 0.197.0
+
+### Patch Changes
+
+- 7f8807b: Cotal labels connector inventory that still needs reconciliation after an update. On macOS and Linux, commands that load retained extensions require the current connector set and report why it cannot be selected or kept.
+- be11a6c: `cotal update` follows the background service through deferred activation so a retired Manager registration cannot make a successful update report failure.
+- 59db75b: Browser Use is not published in this release. The CLI no longer suggests installing the unpublished extension when it sees the `browser-use` command.
+- fd2b793: Cotal reconciles a missing connector selection before starting a hosted Manager on Linux or macOS. The installed CLI checks its connector selection even when the shared seed stamp names the installed release. When npm cannot reach the registry during connector reconciliation, Cotal reports the registry problem and tells you how to retry the update.
+- 713023c: Cotal can refresh Claude Code integrations after repairing a single connector during an update, without trying to read from the removed staging directory.
+- 84272a4: On Linux, `cotal update` can finish while an unrelated Manager with a missing launch path keeps running. The update checks for shared state before skipping that process and gives a process-specific stop command when custody is still uncertain.
+- 9240325: On Windows, you can now choose **Update Codex** in Agent apps when an older standalone Codex blocks installation. The row names the folder, shows progress while the installer runs, and tells you when Codex is installed or what to do next.
+  
+  The installer checks your current Windows Path for an npm- or Bun-managed copy, and progress tells you when it keeps one. Cotal uses the verified executable for agent apps and plugin refreshes even when terminals find a different copy first. If an update fails, Agent apps keeps the folder visible and shows the next action. When it offers Check again, it reads the current status without retrying the update. If the installer already replaced Codex and verification is pending, Try again verifies and records the new copy from the original standalone installation without running the installer again.
+- Updated dependencies [7f8807b]
+- Updated dependencies [fd2b793]
+- Updated dependencies [40c86bb]
+- Updated dependencies [1b4c40a]
+- Updated dependencies [9240325]
+  - @cotal-ai/workspace@0.197.0
+  - @cotal-ai/core@0.197.0
+  - @cotal-ai/owner-session@0.197.0
+  - @cotal-ai/seat@0.197.0
+
+## 0.196.0
+
+### Patch Changes
+
+- 6937d89: Agents can drive hosted Browser Use browsers through a registered endpoint while a person watches the live view, with the new `@cotal-ai/browser-use` extension. `cotal browser-use serve --key-file <path> --endpoint <name>` serves `run`, `status`, `stop-run` and `close` under the `browser-use.drive` capability and `watch` under `browser-use.watch`, so an owner grants them separately. Only the caller that opened a session can use it. A session whose caller stops calling is closed and its browser stopped, and shutdown stops every browser the server opened. Before the extension is added, `cotal browser-use` names the package that provides it.
+- d094b0c: Read all accessible channel history when a fixed credential grants named channel reads but not a combined read. The CLI reports a partial result when it leaves out channels.
+- 5b11c07: Linux background service updates keep local status watches and machine endpoint connections open. The service keeps those connections while systemd replaces its worker. An update from 0.192.0 or 0.193.1 keeps the machine registration and re-establishes the connections once.
+- 9ce7848: Native chat connections check the signed-in account's space list before reporting that a newly added space is missing. Finding a space does not approve the connection.
+- 025ae27: Extension commands work on the first invocation after automatic connector reconciliation. Cotal parses the arguments against the command that reconciliation loaded and identifies its installed package correctly.
+- Updated dependencies [e416666]
+- Updated dependencies [2f42199]
+- Updated dependencies [d094b0c]
+- Updated dependencies [5b11c07]
+- Updated dependencies [241fb0c]
+- Updated dependencies [b93a11e]
+- Updated dependencies [025ae27]
+- Updated dependencies [16079b6]
+- Updated dependencies [b16c75e]
+  - @cotal-ai/core@0.196.0
+  - @cotal-ai/workspace@0.196.0
+  - @cotal-ai/seat@0.196.0
+  - @cotal-ai/owner-session@0.196.0
+
 ## 0.195.0
 
 ### Patch Changes

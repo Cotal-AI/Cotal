@@ -20,6 +20,7 @@ import {
   extensionProvides,
   extensionReinstallAdvice,
   importInstalledExtension,
+  installedProviderPackage,
   installedExtensionPackage,
   isBundledDesktopRuntime,
   isReleaseExtension,
@@ -178,12 +179,13 @@ export function isExtensionStub(cmd: Command): boolean {
 export function overlayExtensions(reg: Registry, warn = (message: string) => console.error(c.red(message))): Command[] {
   const commands = [...reg.all<Command>("command")];
   const owner = new Map<string, string>(); // command name or alias → "" for a builtin, else the owning ext pkg
-  for (const cm of commands) for (const word of [cm.name, ...(cm.aliases ?? [])]) owner.set(word, "");
+  for (const cm of commands) for (const word of [cm.name, ...(cm.aliases ?? [])]) owner.set(word, installedProviderPackage(cm) ?? "");
   for (const ext of loadExtensionsManifest().extensions) {
     for (const cached of ext.commands) {
       const words = [cached.name, ...(cached.aliases ?? [])];
       const clash = words.find((word) => owner.has(word));
       const holder = clash === undefined ? undefined : owner.get(clash);
+      if (holder === ext.pkg) continue; // That package already supplied the live command.
       if (holder !== undefined) {
         // add() refuses fresh collisions, so this install predates the clash: a base upgrade
         // shipped the name (builtin case), or the sibling was added under an older base that
@@ -225,8 +227,6 @@ export class ExtensionVersionSkew extends Error {
 export async function materializeExtensionCommand(stub: Command): Promise<Command> {
   const pkg = (stub as Command & { extension?: string }).extension;
   if (!pkg) return stub; // not a stub — already live
-  // Pin the connector copy before reading the manifest this command imports from (see pinConnectorConfig).
-  pinConnectorConfig();
   const ext = loadExtensionsManifest().extensions.find((e) => e.pkg === pkg);
   if (!ext) throw new Error(`extension ${pkg} vanished from the manifest - \`cotal ext add\` it again`);
   if (isReleaseExtension(ext) && ext.version !== cliVersion()) {
@@ -239,7 +239,13 @@ export async function materializeExtensionCommand(stub: Command): Promise<Comman
       seeded ? ["ext", "seed"] : ["update", "--self"],
     );
   }
-  await importInstalledExtension(ext, { kind: "command", name: stub.name }); // throws if the import doesn't advertise the stubbed command
+  // The dispatch seed gate already had its chance to reconcile. Pin before import, then verify the
+  // same manifest entry still holds so a publication racing this check can't change the package.
+  pinConnectorConfig();
+  const pinned = loadExtensionsManifest().extensions.find((entry) => entry.pkg === pkg);
+  if (!pinned || pinned.version !== ext.version || pinned.spec !== ext.spec || pinned.source !== ext.source)
+    throw new Error(`extension ${pkg} changed while its connector set was being selected; retry the command`);
+  await importInstalledExtension(pinned, { kind: "command", name: stub.name });
   return registry.resolve<Command>("command", stub.name);
 }
 
@@ -254,6 +260,7 @@ export async function materializeExtension<T extends Extension = Extension>(ref:
   const skew = seededVersionSkew(ref);
   if (skew) throw new Error(skew);
   return materializeFromManifest<T>(ref, {
+    expectedGeneration: cliVersion(),
     hint: (r) =>
       r.kind === "runtime"
         ? runtimeInstallHint(r.name)

@@ -1,4 +1,4 @@
-import { executionIdentity, homeCotalDir } from "@cotal-ai/workspace";
+import { homeCotalDir } from "@cotal-ai/workspace";
 import { automaticUpdates } from "./auto-update.js";
 import { watchDaemonGeneration } from "./generation.js";
 import { HostedWorkflowsActive } from "./manager-children.js";
@@ -23,7 +23,7 @@ export async function runNativeDaemonWorker(paths: DaemonPaths, home: string | u
           try { await worker.generationSeats(); }
           catch (error) { if (error instanceof HostedWorkflowsActive) return error.message; throw error; }
         };
-        updates = automaticUpdates({ version, node: executionIdentity()?.daemonRuntimeNode, eligible: () => home === undefined && owned, prepare: async () => {}, workflowWait, abort: async () => {}, report: log }, observeDiskFull);
+        updates = automaticUpdates({ version, rollingWorker: true, eligible: () => home === undefined && owned, prepare: async () => {}, workflowWait, abort: async () => {}, report: log }, observeDiskFull);
         stopWatching = watchDaemonGeneration(version, async next => {
           if (!await verifyOwner()) throw new Error("no verified native launch marker; automatic activation is unavailable");
           if (updates?.updating() && !automaticUpdateOutsideDaemon()) throw new Error("this daemon's update is still finishing");

@@ -13,7 +13,8 @@
  * and `standalone.ts` (a user's own gateway spawns the bundled sidecar itself). Whoever spawns the
  * sidecar sets the three socket/file env vars; we throw if any is missing (no silent fallback).
  */
-import { writeFileSync } from "node:fs";
+import { realpathSync, writeFileSync } from "node:fs";
+import { processRuntime } from "@cotal-ai/core";
 import {
   configFromEnv,
   controlFromEnv,
@@ -28,6 +29,7 @@ import { gatewayIdle, hermesHookHandle } from "./hermes-hooks.js";
 import { startBridgeServer, type BridgeServer, type ListenBridgePipe } from "./bridge.js";
 import { drainWhileIdle, hermesCommands } from "./commands.js";
 import { startHermesEvents, type HermesEvents } from "./events.js";
+import { hermesForkSource } from "./fork-source.js";
 import { hermesNative } from "./native.js";
 import { hermesToolDescriptors } from "./tool-schema.js";
 
@@ -83,10 +85,16 @@ export function startSidecar(windows?: { onShutdown(): void; listenPipe: ListenB
 
   // Managed listener: own the endpoint (fatal bind) and prove every connection through the exchange.
   // Every hook event is also a wake for the event plane's reader: the journal is the data.
+  // The Manager's live fork reads the operator session through the plugin (src/fork-source.ts).
+  const onForkSource = process.platform === "linux" ? hermesForkSource({
+    directory: realpathSync(process.cwd()),
+    exportSession: async (directory, signal) => bridge?.ask("fork_source", { directory }, signal),
+    runtimeId: () => processRuntime(config.lifecycleUid).id,
+  }) : undefined;
   const controlServer = startControlServer(agent, control, (a, ev) => {
     if (journal) events?.holder.flush(journal);
     return hermesHookHandle(a, ev);
-  }, { fatalBind: true, onShutdown: windows?.onShutdown });
+  }, { fatalBind: true, onShutdown: windows?.onShutdown, ...(onForkSource && { onForkSource }) });
   const drain = drainWhileIdle(agent, () => bridge);
   agent.on("command", drain);
   const onIdle = (): void => {

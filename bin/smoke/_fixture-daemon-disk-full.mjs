@@ -5,6 +5,7 @@ import { connect } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { smokeTelemetryOff } from "../../packages/smoke-kit/src/telemetry-env.mjs";
 
 assert.equal(process.pid, 1, "the fixture must own its disposable PID namespace");
 const disk = process.argv[2];
@@ -12,7 +13,7 @@ const home = join(disk, "home");
 Object.assign(process.env, {
   HOME: home, COTAL_HOME: home, TMPDIR: join(disk, "tmp"),
   XDG_RUNTIME_DIR: join(disk, "run"), XDG_CONFIG_HOME: join(disk, "config"),
-  COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off",
+  COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff,
 });
 for (const key of ["TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"]) mkdirSync(process.env[key], { mode: 0o700 });
 process.chdir(home);
@@ -267,6 +268,8 @@ async function accountCleanupCell() {
   const { writeManagerCleanup, managerCleanupFile } = await import("../dist/daemon/manager-cleanup.js");
   const { workspaceSecretStore } = await import("@cotal-ai/workspace");
   const space = "disk-full-cleanup", ownerKey = "private-fixture-owner";
+  const issuer = "https://idp.example.invalid";
+  const identity = { idpUrl: `${issuer}/api/auth`, issuer, sub: "disk-full-owner" };
   const saved = join(records, "account-spaces.json");
   writeFileSync(saved, JSON.stringify({ v: 1, spaces: { [space]: { owner: ownerKey, id: "fixture-binding", revision: 1 } } }), { mode: 0o600, flag: "wx" });
   writeManagerCleanup(home, { version: 1, space, provider: "fixture", root: home, storeIdentity: workspaceSecretStore(home).identity, instanceId: "cotalfixtureinstance00000000", phase: "hosted" });
@@ -278,7 +281,7 @@ async function accountCleanupCell() {
   const account = createAccountReconciler(home, services, managers, state.observe);
   const inodes = exhaustInodes();
   try {
-    await account.apply({ ownerKey }, { spaces: [] }, 2, {});
+    await account.apply({ ...identity, ownerKey }, { v: 1, account: identity, spaces: [] }, 2, {});
     assert.match(account.view().find(row => row.space === space).lastRefusal, /disconnect refused/);
     assert.ok(observed.some(({ error, folder }) => error.code === "ENOSPC" && folder === dirname(cleanup)), "Manager cleanup observes the actual refused write before account code catches it");
     assert.equal(state.full(), true);

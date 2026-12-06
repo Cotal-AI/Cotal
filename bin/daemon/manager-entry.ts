@@ -2,14 +2,13 @@
 import { registry, resolveAuthProvider, type Command } from "@cotal-ai/core";
 import { IdpSessionRejectedError, IdpUnreachableError, ManagerAuthorityTransportError, withIdpSessionDir } from "@cotal-ai/auth";
 import { runMachineManager, type ApplicationPathRead } from "@cotal-ai/manager";
-import { CommandFailure } from "@cotal-ai/workspace";
+import { bindHostedConnectorVersion, CommandFailure } from "@cotal-ai/workspace";
 import { checkDir, daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { ApplicationPathProbeError, discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
-import { bindManagerCleanup } from "./manager-cleanup.js";
+import { bindManagerCleanup, readManagerCleanup, STALE_MANAGER_CLEANUP } from "./manager-cleanup.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { managerStartupCode } from "./manager-start-failure.js";
 import { serveManagerUnit } from "./manager-unit.js";
-import { logManagerUnit } from "./manager-unit-log.js";
 import { matchesManagerInvocation, readManagerWithdrawal } from "./manager-withdrawal.js";
 
 // Reports are observational. Teardown still obtains authority directly after its parent leaves.
@@ -42,6 +41,7 @@ const command: Command = {
     catch (error) { report({ kind: "manager-start-failure", code: managerStartupCode(error) }); throw error; }
     const expected = args.values["expected-connector-generation"];
     if (typeof expected !== "string" || !expected.trim()) throw new CommandFailure("refused", "USAGE_INVALID", "the machine Manager requires its daemon's captured connector generation");
+    bindHostedConnectorVersion(expected);
     const provider = resolveAuthProvider();
     const authority = provider.managerServiceAuthority;
     if (!authority) throw new CommandFailure("refused", "UNSUPPORTED", "the auth provider does not support hosted Manager authority");
@@ -49,12 +49,15 @@ const command: Command = {
       args.values["explicit-daemon-home"] === true ? daemonPathsFor(home) : daemonPaths(process.env, home), expected, supervised) : undefined;
     const channel = unit ?? { send: report, receive: (handler: (frame: unknown) => void) => { process.on("message", handler); } };
     const space = args.values.space;
-    const control = { ...channel, localWithdrawal: () => {
+    const control = { ...channel, beforeIdentityCreate: () => {
+      if (typeof space !== "string" || !readManagerCleanup(home, space)?.instanceId) return;
+      channel.send({ kind: "manager-refusal", reason: STALE_MANAGER_CLEANUP, terminal: true, code: "manager-cleanup-repair-required" });
+      throw new Error(STALE_MANAGER_CLEANUP);
+    }, localWithdrawal: () => {
       const target = unit?.withdrawalTarget();
       const row = target && typeof space === "string" ? readManagerWithdrawal(home, space) : undefined;
       return !!(row?.local && !row.completed && target && matchesManagerInvocation(row, target));
     } };
-    if (unit) logManagerUnit(process.cwd());
     provider.managerServiceAuthority = async (request) => {
       bindManagerCleanup(home, request.request.space, request.request.instanceId);
       control.send({ kind: "manager-instance", instanceId: request.request.instanceId });

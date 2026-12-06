@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { acquireLock, createSpaceAuth } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, authDir, CommandFailure, maintenancePaths, recordEnvironmentOptOut, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, authDir, CommandFailure, ConnectRefusal, maintenancePaths, MeshTargetError, recordEnvironmentOptOut, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
@@ -295,11 +295,13 @@ if (process.platform === "linux") {
     const after = lstatSync(path, { throwIfNoEntry: false });
     const error = r.envelope?.error as Body | undefined;
     const event = r.sent.find(row => row.event === "command");
-    check("daemon serve refuses an unmatched socket without touching its listener or hiding local recovery",
+    check("daemon serve refuses an unrecorded socket after one probe, preserving it and reporting local recovery",
       r.status === 2 && error?.code === "CONFLICT" && typeof error.message === "string" && error.message.includes(path) &&
-      error.message.includes("lock record names no socket to compare it with") && typeof error.remedy === "string" &&
-      error.remedy.includes("inspect the socket at the reported path") && connections === 0 && after?.isSocket() === true &&
-      after.dev === before.dev && after.ino === before.ino && after.mode === before.mode && after.uid === before.uid, shown(r));
+      error.message.includes("a connect to it was answered") && (error.cause as Body | undefined)?.code === "ALREADY_RUNNING" &&
+      typeof error.remedy === "string" && error.remedy.startsWith("find that process with `ss -xlp` or `fuser ") &&
+      error.remedy.includes(path) && error.remedy.endsWith("and stop it; then run `cotal daemon serve` again") &&
+      connections === 1 && after?.isSocket() === true && after.dev === before.dev && after.ino === before.ino &&
+      after.mode === before.mode && after.uid === before.uid, { ...shown(r), connections, remedy: error?.remedy });
     check("daemon serve reports an occupied endpoint without sending its socket path, UID or stack",
       event?.command === "daemon" && event.subcommand === "serve" && event.outcome === "refused" && event.exitCode === 2 &&
       event.errorCode === "CONFLICT" && event.errorMessage === "the selected daemon endpoint was already occupied" &&
@@ -1123,6 +1125,28 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const text = telemetryErrorText("up", failure);
   check("a legacy membership refusal keeps the space in its local target but out of the reported diagnostic",
     JSON.stringify(failure.target) === JSON.stringify({ space }) && text.message?.includes("legacy File-backed membership store") === true && !JSON.stringify(text).includes(space));
+}
+
+{
+  // `models` and `ps` report the bare target error; `who` reports it inside a connection error.
+  const candidates = ["fixture-space-alpha (~/fixture-root-alpha)", "fixture-space-beta (~/fixture-root-beta)"];
+  const bare = new MeshTargetError("ambiguous-target", `multiple meshes running: ${candidates.join(", ")}`, { available: candidates, spaces: ["fixture-space-alpha", "fixture-space-beta"] });
+  const wrapped = new ConnectRefusal(`✗ ${bare.message}`, undefined, { cause: bare, code: "TARGET_AMBIGUOUS" });
+  for (const [shape, error] of [["bare", bare], ["connection", wrapped]] as const) {
+    const sent = telemetryErrorText("ps", error);
+    check(`an ambiguous ${shape} target keeps the candidate spaces and roots out of telemetry`,
+      sent.message === "several recorded spaces matched and none was selected" && sent.stack === null && !JSON.stringify(sent).includes("fixture-"));
+  }
+}
+
+if (process.platform !== "win32") {
+  const s = sandbox(), name = "fixture-feedback-key", key = join(s.home, name);
+  writeFileSync(key, "fixture\n");
+  chmodSync(key, 0o644);
+  const r = await s.run(["feedback", "fixture report", "--key-file", key, "--url", url]), event = r.sent.find(row => row.event === "command");
+  check("a credential file directly under the home keeps its name out of telemetry", r.status === 2 && `${r.stdout}${r.stderr}`.includes(name) &&
+    event?.errorCode === "PERMISSION_DENIED" && event.errorMessage === "the referenced credential <path> must be an owned private regular file; its bytes were not read" &&
+    !JSON.stringify(r.sent).includes(name), shown(r));
 }
 
 {

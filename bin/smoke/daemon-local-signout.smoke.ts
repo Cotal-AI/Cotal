@@ -1,7 +1,7 @@
 /** Local-only sign-out through the public Desktop bridge and the daemon socket. */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,6 @@ import { registry } from "@cotal-ai/core";
 import { peerCredentials } from "@cotal-ai/seat";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { meshFile, recordMesh, spaceKey, spaceSegment, type ConversationSignOut } from "@cotal-ai/workspace";
-import { conversationAccountKey } from "../../implementations/auth/src/login.js";
 import { runDesktopBridge } from "../daemon/desktop.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
@@ -42,7 +41,7 @@ function fixture() {
   for (const dir of [home, runtime, config]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
   process.env.COTAL_HOME = home;
-  Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, DO_NOT_TRACK: "1" });
+  Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off" });
   const address = provider.address();
   assert(address && typeof address !== "string");
   const idp = `http://127.0.0.1:${address.port}/api/auth`;
@@ -58,8 +57,8 @@ function fixture() {
       input: Readable.from([`${JSON.stringify({ op: "logout", idp, ...options })}\n`]), output });
     return JSON.parse(text.trim().split("\n").at(-1)!) as {
       ok: boolean;
-      result?: { serverRevoked?: boolean; disconnectedSpaces?: string[]; localLoginCleared?: boolean };
-      error?: { code?: string; message?: string; detail?: { file?: string; fix?: string; stateChanged?: boolean } };
+      result?: { serverRevoked?: boolean; disconnectedSpaces?: string[]; removedRegistrations?: string[]; localLoginCleared?: boolean; conversationCheck?: "unavailable" };
+      error?: { code?: string; message?: string; detail?: { file?: string; fix?: string; stateChanged?: boolean; disconnectedSpaces?: string[] } };
     };
   }
   function space(name: string, url: string, session: typeof own) {
@@ -169,7 +168,7 @@ try {
     } finally { await daemon.close(); }
   });
 
-  await check("retire-own-conversations", async f => {
+  await check("local-signout-leaves-conversations-at-their-authorities", async f => {
     const seen: unknown[] = [];
     const hook: ConversationSignOut = { kind: "conversation-sign-out", name: "local-signout-smoke", async retire(input) { seen.push(input); return []; } };
     registry.register(hook);
@@ -177,16 +176,54 @@ try {
     writeFileSync(join(dir, "manager-cleanup.json"), "{damaged", { mode: 0o600 });
     const daemon = await f.start();
     try {
-      expectLocalSignout(await f.request(localOnly));
-      assert.deepEqual(seen, [{ dir: f.home, idp: f.idp, accountKey: conversationAccountKey(f.idp, own.sub) }]);
+      const reply = await f.request(localOnly);
+      expectLocalSignout(reply);
+      assert.deepEqual(seen, [], "local sign-out must not attempt conversation retirement");
+      assert.equal(reply.result?.conversationCheck, "unavailable");
     } finally { registry.unregister(hook.kind, hook.name); await daemon.close(); }
+  });
+
+  await check("preserve-damaged-identity-during-disconnect", async f => {
+    const space = "damaged-identity-space";
+    const dir = f.space(space, f.idp, own);
+    const daemonDir = join(f.home, "daemon");
+    const catalog = join(daemonDir, "account-spaces.json");
+    const marker = join(dir, "service-connect.json");
+    const identity = join(dir, "service-identity.json");
+    const sentinel = Buffer.from([0, 255, 42]);
+    writeFileSync(marker, JSON.stringify({ v: 1, space }), { mode: 0o600 });
+    mkdirSync(identity, { mode: 0o700 });
+    writeFileSync(join(identity, "sentinel"), sentinel, { mode: 0o600 });
+    const daemon = await f.start();
+    try {
+      writeFileSync(catalog, "{damaged", { mode: 0o600 });
+      const before = readdirSync(daemonDir).sort();
+      const reply = await f.request(localOnly);
+      expectLocalSignout(reply);
+      assert.deepEqual(reply.result?.disconnectedSpaces, [space]);
+      assert.deepEqual(reply.result?.removedRegistrations, [space]);
+      assert.equal(loadIdpSession(f.home, f.idp), undefined);
+      assert.deepEqual(loadIdpSession(f.home, f.otherIdp), other);
+      assert(!existsSync(meshFile(space)));
+      assert(!existsSync(marker));
+      assert(!existsSync(identity));
+      const [saved, ...extra] = readdirSync(dir);
+      assert.match(saved ?? "", /^\.damaged-service-identity-/);
+      assert.deepEqual(extra, []);
+      const privateDir = join(dir, saved!);
+      assert.equal(statSync(privateDir).mode & 0o777, 0o700);
+      assert.deepEqual(readFileSync(join(privateDir, "service-identity.json", "sentinel")), sentinel);
+      assert.deepEqual(readdirSync(daemonDir).sort(), before);
+      assert.equal(readFileSync(catalog, "utf8"), "{damaged");
+    } finally { await daemon.close(); }
   });
 
   await check("report-partial-disconnect", async f => {
     const dir = f.space("partial-space", f.idp, own);
     const marker = join(dir, "service-connect.json");
     writeFileSync(marker, JSON.stringify({ v: 1, space: "partial-space" }), { mode: 0o600 });
-    mkdirSync(join(dir, "service-identity.json"), { mode: 0o700 });
+    const obstructed = join(dir, "register-request.json");
+    mkdirSync(obstructed, { mode: 0o700 });
     const daemon = await f.start();
     try {
       writeFileSync(join(f.home, "daemon", "account-spaces.json"), "{damaged", { mode: 0o600 });
@@ -194,8 +231,10 @@ try {
       assert.equal(reply.ok, false, "a failed cleanup must not be reported as success");
       assert.equal(reply.error?.code, "OPERATION_PARTIAL");
       assert.match(reply.error?.message ?? "", /partial-space/);
+      assert.deepEqual(reply.error?.detail?.disconnectedSpaces, ["partial-space"], "exactly one space was affected");
       assert.doesNotMatch(reply.error?.message ?? "", /nothing was changed/i);
       assert(!existsSync(marker), "the reconnect intent was already removed");
+      assert(statSync(obstructed).isDirectory(), "the obstructed request stays in place");
       assert.deepEqual(loadIdpSession(f.home, f.idp), own, "failed disconnect must keep the login");
     } finally { await daemon.close(); }
   });

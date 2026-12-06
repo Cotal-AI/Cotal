@@ -8,7 +8,7 @@ import { renameSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { ensureDirNoSymlink, type ChannelConfig, type ChannelRegistryFile, type Connector, type MeshLaunchAgent, type MeshLaunchSpec } from "@cotal-ai/core";
-import { resolveOnPath } from "@cotal-ai/workspace";
+import { preferredWindowsCodex, resolveOnPath } from "@cotal-ai/workspace";
 import { materializeExtension } from "../../ext-loader.js";
 import type { PreparedManifest } from "./preflight.js";
 import type { PreparedAgent } from "./prepare.js";
@@ -137,7 +137,8 @@ export async function preflightConnectors(prepared: PreparedManifest): Promise<s
       problems.push((e as Error).message);
       continue;
     }
-    const missing = (connector.requires ?? []).filter((bin) => !resolveOnPath(bin));
+    const codex = connector.name === "codex" ? preferredWindowsCodex() : undefined;
+    const missing = (connector.requires ?? []).filter((bin) => !resolveOnPath(bin === "codex" && codex ? codex : bin));
     if (missing.length) problems.push(`${type} needs ${missing.join(", ")} on PATH`);
     const variantUsers = prepared.agents.filter((a) => a.agentType === type && a.variant);
     if (variantUsers.length && !connector.supportsModelVariant)

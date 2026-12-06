@@ -4,6 +4,7 @@ import { statSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { endpointToken, spacePrefix } from "@cotal-ai/core";
+import { smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { openVerified, queryDaemon } from "../../daemon/client.js";
 import type { DaemonPaths } from "../../daemon/endpoint.js";
 import { encode, type DaemonResponse } from "../../daemon/protocol.js";
@@ -111,7 +112,7 @@ export async function probeVerifiedClient(paths: DaemonPaths) {
 }
 
 export function watchDesktopUpdate(node: string, entry: string, cwd: string, env: NodeJS.ProcessEnv) {
-  const bridge = spawn(node, [entry, "daemon", "desktop"], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  const bridge = spawn(node, [entry, "daemon", "desktop"], { cwd, env: smokeTelemetryEnv(env), stdio: ["pipe", "pipe", "pipe"] });
   let terminated = false;
   let stderr = "";
   let terminalFrame = "";

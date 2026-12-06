@@ -722,19 +722,23 @@ try {
   const seatB = await mixedManager.startAgent({ name: "census-b", agent: "ps-census-stub", cwd: repoRoot, events: false });
   check("both real managers started a seat", seatA.ok === true && seatB.ok === true, { seatA, seatB });
   const observed = new Set<string>();
-  for (let attempt = 0; attempt < 20 && observed.size < 2; attempt++) {
+  const invalidAttempts: { attempt: number; status: number | null; out: string }[] = [];
+  let attempts = 0;
+  for (; attempts < 20 && observed.size < 2; attempts++) {
     const result = await cotal(["ps", "--space", space], root1);
     mustHaveRun(result, "mixed-contract ps");
     const out = strip(result.out);
     const listed = out.includes("census-a") ? "census-a" : out.includes("census-b") ? "census-b" : "none";
     observed.add(listed);
-    check(`partial census attempt ${attempt + 1} refuses success, keeps one row, and reports the two digest pairs once`,
-      result.status !== 0 && listed !== "none" && !out.includes(listed === "census-a" ? "census-b" : "census-a") &&
+    const valid = result.status !== 0 && listed !== "none" && !out.includes(listed === "census-a" ? "census-b" : "census-a") &&
       /Incomplete manager census/.test(out) && /Managers in this space serve different ps contracts/.test(out) &&
-      !/SPEC 13\.7/.test(out) && (out.match(/requested input\/output sha256:[a-f0-9]{64} \/ sha256:[a-f0-9]{64}; served input\/output sha256:[a-f0-9]{64} \/ sha256:[a-f0-9]{64}/g) ?? []).length === 1,
-      { status: result.status, out });
+      !/SPEC 13\.7/.test(out) && (out.match(/requested input\/output sha256:[a-f0-9]{64} \/ sha256:[a-f0-9]{64}; served input\/output sha256:[a-f0-9]{64} \/ sha256:[a-f0-9]{64}/g) ?? []).length === 1;
+    if (!valid) invalidAttempts.push({ attempt: attempts + 1, status: result.status, out });
   }
-  check("both describe orderings were observed", observed.has("census-a") && observed.has("census-b"), [...observed]);
+  console.log(`  mixed-contract ps attempts: ${attempts}`);
+  check("both describe orderings refuse success, keep one row, and report the two digest pairs once",
+    observed.has("census-a") && observed.has("census-b") && invalidAttempts.length === 0,
+    { observed: [...observed], invalidAttempts });
   // The same census as one document: the rows that were read, a warning naming the instance whose
   // contract differs, and a partial outcome that exits 4 instead of a complete-looking list.
   const partialJson = await cotal(["ps", "--json", "--space", space], root1);
@@ -1145,7 +1149,6 @@ try {
       gapEnv.result.managerInstanceId === IID7 && gapEnv.target?.managerEpoch === epochBefore && epoch7() === epochBefore,
     { status: gap.status, stdout: gap.stdout.slice(-1200) });
 
-  console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 } finally {
   await m1?.stop({ withAgents: true }).catch(() => {});
   await m2?.stop({ withAgents: true }).catch(() => {});
@@ -1156,4 +1159,10 @@ try {
   rmSync(dir, { recursive: true, force: true });
   releaseBroker(); // last: ownership is held until this teardown has actually finished
 }
+const EXPECTED_CELLS = 110;
+if (pass + fail !== EXPECTED_CELLS) {
+  console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
+  fail += 1;
+}
+console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

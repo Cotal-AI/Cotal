@@ -102,13 +102,13 @@ export async function connectCheckViaDaemon(opts: Pick<QueryOptions, "paths" | "
 }
 
 /** Ask the daemon to submit its own service registration for `space` and report the space's answer. */
-export async function registerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid"> & { readonly space: string }): Promise<
+export async function registerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid"> & { readonly space: string; readonly repair?: true }): Promise<
   { readonly ok: true; readonly result: RegisterResult } | { readonly ok: false; readonly code: string; readonly message: string }> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });
   try {
-    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id: randomUUID().replaceAll("-", ""), op: "register", space: opts.space }));
+    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id: randomUUID().replaceAll("-", ""), op: "register", space: opts.space, ...(opts.repair ? { repair: true } : {}) }));
     // Cold readiness has two reads, followed by the stock register call (30 s each).
-    const reply = JSON.parse(await readLine(sock, 95_000)) as DaemonResponse;
+    const reply = JSON.parse(await readLine(sock, opts.repair ? 195_000 : 95_000)) as DaemonResponse;
     if (!reply.ok) return { ok: false, code: reply.error.code, message: reply.error.message };
     if ("event" in reply || !("outcome" in reply.result) || !("space" in reply.result)) return { ok: false, code: "BAD_REPLY", message: "the daemon answered the registration with something else" };
     return { ok: true, result: reply.result as RegisterResult };
@@ -122,7 +122,7 @@ export interface ClientCounters {
 }
 
 /** Send a bounded machine-control request after authenticating the daemon's live process. */
-export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "timeoutMs">, request: { op: "manager-start" | "manager-status" | "manager-repair-cleanup"; space: string } | { op: "managers-stop" | "managers-abort-restart" } | { op: "managers-prepare-restart"; checkWorkflowsOnly?: true; holdWorkflowsOnly?: true; checkHostedHandoff?: true } | { op: "connectors-repair"; spaces?: readonly string[] }): Promise<HostedManager | DaemonStatus> {
+export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "timeoutMs">, request: { op: "manager-start"; space: string } | { op: "manager-status"; space: string; afterRemoval?: true } | { op: "manager-repair-cleanup"; space: string; withdrawnOnly?: true } | { op: "managers-stop" | "managers-abort-restart" } | { op: "managers-prepare-restart"; checkWorkflowsOnly?: true; holdWorkflowsOnly?: true; checkHostedHandoff?: true } | { op: "connectors-repair"; spaces?: readonly string[] }): Promise<HostedManager | DaemonStatus> {
   const sock = await openVerified(opts);
   try {
     const id = randomUUID().replaceAll("-", "");

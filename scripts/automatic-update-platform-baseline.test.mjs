@@ -4,6 +4,24 @@ import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import * as baseline from './automatic-update-platform-baseline.mjs';
 import { ServerResponse } from 'node:http';
+import { hostedConsentSeatRetained, retainsHostedConsentSeat } from './hosted-consent-seat.mjs';
+
+test('hosted stop consent preserves the lifecycle for retaining Linux releases', () => {
+  assert.equal(retainsHostedConsentSeat('0.164.10'), false);
+  assert.equal(retainsHostedConsentSeat('0.193.1'), false);
+  assert.equal(retainsHostedConsentSeat('0.194.0'), true);
+  assert.equal(retainsHostedConsentSeat('0.197.1'), true);
+  const seat = {name: 'upgrade_proof_worker', id: 'owner.worker', lifecycleUid: 'original', status: 'running'};
+  const inventory = (instanceId, current) => JSON.stringify({result: {kind: 'seats', items: [current], managers: [{instanceId, state: 'answered'}]}});
+  const report = {agentBefore: inventory('previous', seat), managerHost: {space: 'space', after: {exit: 0, stdout: inventory('successor', seat)}, statusAfter: {exit: 0, stdout: JSON.stringify({result: {managers: [{space: 'space', state: 'answering', instanceId: 'successor'}]}})}}};
+  assert(hostedConsentSeatRetained(report));
+  for (const current of [{...seat, lifecycleUid: 'different'}, {...seat, id: 'other.worker'}, {...seat, status: 'exited'}]) {
+    report.managerHost.after.stdout = inventory('successor', current);
+    assert.equal(hostedConsentSeatRetained(report), false);
+  }
+  report.managerHost.after.stdout = inventory('wrong-manager', seat);
+  assert.equal(hostedConsentSeatRetained(report), false);
+});
 
 test('historical source bootstrap cutoff is isolated from the upgrade environment', () => {
   const env = { PATH: '/node', npm_config_before: 'old', NPM_CONFIG_BEFORE: 'other' };
@@ -73,8 +91,11 @@ test('earlier extension inventory checks the original manifest and recorded pack
 
 test('driver reobserves roots at update and manual npm boundaries and requires earlier-prefix safety for refusals', () => {
   const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
-  for (const label of ['extension root before update', 'extension root after update', 'bare manual npm extension root', 'offline manual npm extension root', 'reconciled manual npm extension root', 'scheduled manual npm extension root observation', 'scheduled manual npm final extension root']) {
+  for (const label of ['extension root before update', 'extension root after update', 'bare manual npm extension root', 'offline manual npm extension root', 'native manual npm extension root before install', 'native manual npm extension root at daemon readiness', 'scheduled manual npm extension root observation', 'scheduled manual npm final extension root']) {
     assert(driver.includes(`await observeExtensions('${label}')`), label);
+  }
+  for (const label of ['isolated manual npm stale extension root', 'reconciled manual npm extension root']) {
+    assert(driver.includes(`await observe('${label}')`), label);
   }
   assert(driver.includes("check('earlier extension prefix unchanged'"));
   assert(driver.includes('extensionSourceInventory(extensionsBefore.root, report.extensionsBefore)'));
@@ -278,7 +299,7 @@ test('documented hosted Manager command and container cleanup are extracted with
   assert(source.includes("['daemon', 'status', '--space', report.managerHost.space, '--json']"));
   assert(source.includes("['ps', '--on', current.instanceId, '--space', report.managerHost.space, '--json']"));
   assert(source.includes("const home = hosted && (state === 'daemon' || daemonHostedManager) ? homedir()"));
-  assert(source.includes("if (!(hosted && (state === 'daemon' || daemonHostedManager))) Object.assign"));
+  assert(source.includes("if (!(hosted && (state === 'daemon' || daemonHostedManager))) Object.assign(env, { COTAL_HOME: join(home, '.cotal'), ...(windowsCell ? {} : { XDG_CONFIG_HOME: join(home, 'config') }), XDG_DATA_HOME: join(home, '.local/share'), XDG_CACHE_HOME: join(home, '.cache'), XDG_STATE_HOME: join(home, '.state'), XDG_RUNTIME_DIR: join(home, 'runtime'), LOCALAPPDATA: join(home, 'AppData/Local'), APPDATA: join(home, 'AppData/Roaming') })"));
   assert(source.includes("if (daemonHostedManager || options['dead-updater'] === 'true' || options['other-home-auth'] === 'true') Object.assign(env, { COTAL_HOME: join(home, '.cotal'), XDG_CONFIG_HOME: join(home, '.config') })"));
   assert(source.includes('const deadline = Date.now() + 60000;'));
   assert(source.includes('JSON.stringify(observed)'));
@@ -439,6 +460,7 @@ test('source-root refuses non-repositories and untracked product inputs', () => 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { create } from 'tar';
 import { parse as parseYaml } from 'yaml';
 
@@ -560,7 +582,7 @@ test('workflow bounds diagnostics and cancels only the replaced head of a pull r
     if (done.has(name)) return;
     const job = workflow.jobs[name];
     assert(job, `unknown dependency ${name}`);
-    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 53 : 6), `${name} exceeds its matrix bound`);
+    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 56 : 6), `${name} exceeds its matrix bound`);
     if (!['priority', 'scheduler-proof', 'installer-proof', 'transition-native', 'mac-controls-proof', 'windows-baseline', 'next-release-macos', 'windows-job-facts', 'select'].includes(name)) assert(job.needs, `${name} bypasses priority ordering`);
     visiting.add(name);
     for (const dependency of [job.needs ?? []].flat()) visit(dependency);
@@ -977,4 +999,73 @@ test('composition cleanup is the callback returning, not the sentence a cell rep
   }
   assert.equal(baseline.compositionCleanupConfirmed({ compositionCleanup: undefined, returned: false }), true);
   assert.equal(baseline.compositionCleanupConfirmed({ compositionCleanup: true, returned: false, sentence: outcomes[0] }), false);
+});
+
+test('a skipped cell exits zero only with a reason, is named first in the rendered summary, and is not an unexpected failure', async () => {
+  const { summarize, cellExitCode } = await import('./automatic-update-platform-baseline.mjs');
+  const reason = 'drive root D:\\ owned by S-1-5-32-544; refusal case not applicable';
+  assert.equal(cellExitCode({ result: 'skipped', skipReason: reason, cleanupSafety: { passed: true } }), 0);
+  for (const skipReason of [undefined, '', '  ']) assert.equal(cellExitCode({ result: 'skipped', skipReason, cleanupSafety: { passed: true } }), 1);
+  assert.equal(cellExitCode({ result: 'skipped', skipReason: reason, cleanupSafety: { passed: false } }), 1);
+  const root = mkdtempSync(join(tmpdir(), 'skip-summary-'));
+  writeFileSync(join(root, 'ran.json'), JSON.stringify({ id: 'ran', tier: 'published', result: 'passed', target: '0.197.0' }));
+  writeFileSync(join(root, 'skipped.json'), JSON.stringify({ id: 'win32-skipped', tier: 'published', result: 'skipped', skipReason: reason, target: '0.197.0', cleanupSafety: { passed: true } }));
+  const summary = summarize(root);
+  assert.deepEqual(summary.counts, { passed: 1, skipped: 1 });
+  assert.equal(summary.unexpectedFailures, 0);
+  const lines = readFileSync(join(root, 'summary.md'), 'utf8').split('\n');
+  assert.equal(lines[0], '1 of 2 cells skipped:');
+  assert.equal(lines[1], 'SKIPPED win32-skipped: ' + reason);
+  assert.ok(lines.some(line => line.includes('win32-skipped') && line.includes(reason)));
+});
+
+test('every Windows npm cell records the prefix leftovers after its update without grading them', () => {
+  const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const start = driver.indexOf("if (process.platform === 'win32' && layout === 'npm') {");
+  const block = driver.slice(start, driver.indexOf('report.sourceInventoryAfterAction', start));
+  assert.ok(start > driver.indexOf("await observeExtensions('extension root after update')"), 'read after the update');
+  assert.match(block, /report\.windowsPrefixLeftovers = prefixLeftovers\(prefix\)/);
+  assert.match(block, /catch \(error\) \{ report\.windowsPrefixLeftovers = \{ unreadable: error\.message \}/);
+  assert.ok(!block.includes('check('), 'an observation, never an assertion');
+});
+
+test('the rollback cell wiring in the driver uses only names the driver declares or imports', async () => {
+  const ts = (await import('typescript')).default;
+  const files = ['automatic-update-platform-baseline.mjs', 'windows-rollback-cell.mjs'].map(name => fileURLToPath(new URL(`./${name}`, import.meta.url)));
+  const program = ts.createProgram(files, { allowJs: true, checkJs: true, noEmit: true, module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext, target: ts.ScriptTarget.ES2022, skipLibCheck: true, types: ['node'] });
+  // 2304, 2552 and 2551 are an undeclared name, which `node --check` accepts and a Windows run reports as a ReferenceError.
+  const undeclared = ts.getPreEmitDiagnostics(program).filter(d => [2304, 2551, 2552].includes(d.code) && files.includes(d.file?.fileName))
+    .map(d => `${d.file.fileName.split('/').pop()}:${d.file.getLineAndCharacterOfPosition(d.start).line + 1} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`);
+  assert.deepEqual(undeclared, []);
+});
+
+test('the sampler the driver starts for the rollback cell takes a tick against the real recovery reader', async () => {
+  const { startMappingSampler, recoveryRecord } = await import('./windows-rollback-cell.mjs');
+  const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const call = /rollbackSampler = startMappingSampler\(prefix, undefined, (\(\) => [^;]+)\);/.exec(driver);
+  assert.ok(call, 'the driver starts the sampler with a phase reader');
+  const home = mkdtempSync(join(tmpdir(), 'sampler-driver-'));
+  try {
+    writeFileSync(join(home, 'update-recovery.json'), JSON.stringify({ v: 1, phase: 'restoring' }));
+    // Evaluate the driver's own phase expression, with the names the driver has in scope at that line.
+    const phase = new Function('recoveryRecord', 'cotalHome', `return (${call[1]});`)(recoveryRecord, home);
+    assert.equal(phase(), 'restoring');
+    const sampler = startMappingSampler(home, async () => { await new Promise(done => setTimeout(done, 5)); return []; }, phase);
+    await new Promise(done => setTimeout(done, 40));
+    const { restoreWindow, failures } = await sampler.stop();
+    assert.ok(restoreWindow.from, 'the tick read the recovery record and saw the restore');
+    assert.deepEqual(failures, []);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('the ACL rollback mode makes its folder before the update call and never reads the drive root', () => {
+  const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const make = driver.indexOf('report.windowsRollback.forced = forceUnsafeRetentionFolder(config)');
+  const call = driver.indexOf("await cotal('upgrade under test'", make);
+  assert.ok(make > 0 && call > make, 'the folder is made before the update call');
+  assert.ok(driver.includes("if (windowsRollbackAcl) report.windowsRollback = {};\n    else if (windowsRollback) {"), 'the drive root is read only outside ACL mode');
+  assert.ok(driver.includes("['true', 'acl'].includes(options['windows-rollback'])"), 'the option accepts only true or acl');
+  assert.ok(driver.includes("(!windowsRollback || windowsRollbackAcl)"), 'the ACL cell uses the profile placement, so the runner drive cannot refuse first');
+  const workflowText = readFileSync(new URL('../.github/workflows/automatic-update-platforms.yml', import.meta.url), 'utf8');
+  assert.ok(workflowText.includes("args.push('--windows-rollback', 'acl')"), 'the workflow passes acl for the ACL cell');
 });

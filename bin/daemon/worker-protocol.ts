@@ -15,6 +15,7 @@ export interface WorkerConnection {
 }
 
 export const DAEMON_WORKER_CALL_TIMEOUT_MS = 90_000;
+export const AGENT_APP_SIGN_IN_TIMEOUT_MS = 10 * 60_000;
 
 export interface WorkerLaunchTicket {
   readonly unit: string;

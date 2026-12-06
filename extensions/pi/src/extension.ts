@@ -1,7 +1,7 @@
 import { basename, dirname, join } from "node:path";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { mkSecretDir, processRuntime, writeSecretFileAtomic } from "@cotal-ai/core";
 import {
   MeshAgent,
   configFromEnv,
@@ -27,6 +27,8 @@ import { piCommandDispatcher, piRunsCommands, piSwitchesModels, type PiCommandHo
 import { listPiModelChoices, piModelCatalogVersion } from "./model-choices.js";
 import { piNativeControls } from "./native-controls.js";
 import { savedProjectTrust } from "./trust.js";
+import { piForkSource } from "./fork-source.js";
+import { runsQualifiedPi } from "./saved-sessions.js";
 
 const CUSTOM_TYPE = "cotal-inbox";
 const RUNTIMES = Symbol.for("cotal.pi.runtimes");
@@ -146,7 +148,10 @@ function cleanPersonaFile(runtime: PiRuntime): void {
 
 function createRuntime(
   config: AgentConfig, control: ReturnType<typeof controlFromEnv>, piVersion: string,
-  custody?: { id: string; cwd: string }, waking = false,
+  custody?: { id: string; cwd: string },
+  /** The directory a supervised launch started this seat in; only such a seat serves a live fork. */
+  supervisedCwd?: string,
+  waking = false,
 ): PiRuntime {
   let runtime: PiRuntime | undefined;
   // The seat's one session setting, asking before tools (options.ts), held across reloads.
@@ -212,6 +217,13 @@ function createRuntime(
           return { ok: true, sessionId, ...(sessionFile ? { sessionFile } : {}) };
         },
         onUnquiesce: () => driver.unquiesce(),
+        // A live seat can be forked into a new one through the Manager (fork-source.ts).
+        ...(process.platform === "linux" && supervisedCwd && runsQualifiedPi() && { onForkSource: piForkSource({
+          directory: supervisedCwd,
+          sessionFile: () => runtime?.session?.sessionManager.getSessionFile()?.trim() || undefined,
+          idle: () => driver.forkIdle,
+          runtimeId: () => processRuntime(config.lifecycleUid).id,
+        }) }),
       },
     );
   }
@@ -263,7 +275,7 @@ export default async function cotalMesh(pi: ExtensionAPI): Promise<void> {
     const { VERSION } = await import("@earendil-works/pi-coding-agent");
     const custody = config.lifecycleUid && control && expectedSessionId && supervisedCwd
       ? { id: expectedSessionId, cwd: supervisedCwd } : undefined;
-    runtime = createRuntime(config, control, VERSION, custody, waking);
+    runtime = createRuntime(config, control, VERSION, custody, supervisedCwd, waking);
     runtimes.set(key, runtime);
   }
   if (eventsEnabled) {

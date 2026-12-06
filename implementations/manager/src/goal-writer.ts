@@ -257,16 +257,25 @@ export class GoalWriter {
       // Single-manager: EVERY inherited entry belongs to a DEAD predecessor (only one manager
       // at a time), so all are reconciled. The `iid` field is the hook the multi-instance sweep
       // filters on (skip a goal whose accepting `iid` is a still-LIVE sibling — never settle its goal).
+      let examined = 0;
+      let lastProgressAt = -Infinity;
       for (const entry of entries) {
         const key = goalKey(entry.ref);
-        if (this.goalAcceptances.has(key) || this.turnRelay.hasAcceptance(key)) continue; // never settle a goal THIS incarnation drives
         try {
+          if (this.goalAcceptances.has(key) || this.turnRelay.hasAcceptance(key)) continue; // never settle a goal THIS incarnation drives
           // A note marks a TURN entry: its relay is rebuilt (the hold is its bounded ending), never
           // settled uncertain — the spawn arm's readiness window is the wrong ending for a relay.
           if (entry.note !== undefined) await this.adoptTurnGoal(entry);
           else await this.reconcileOneGoal(entry.ref, entry.iid);
         }
         catch (e) { console.error(`! goal reconcile for ${entry.ref.goalId}: ${rejectionText(e)}`); }
+        finally {
+          const now = performance.now();
+          if (++examined === entries.length || now - lastProgressAt >= 5000) {
+            console.error(`manager startup: examined ${examined} of ${entries.length} predecessor goals`);
+            lastProgressAt = now;
+          }
+        }
       }
       if (entries.length) console.error(`goal-index boot reconcile: swept ${entries.length} inherited goal(s)`);
     } catch (e) {

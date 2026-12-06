@@ -75,7 +75,10 @@ It does not run startup files to check their effect. If it finds matching lines 
 a startup file, it prints the export command to use if your shell cannot find `cotal`.
 The installer's files are not writable by other users.
 
-On macOS, if the Cotal app is installed, the shell installer uses the command bundled with the app.
+On macOS and Linux, if the Cotal app is installed, the shell installer points its launcher at
+the command bundled with the app. Set `COTAL_BIN_DIR` to choose a different launcher directory.
+The app supplies and updates Cotal. The installer leaves shell configuration alone and refuses to
+replace an unrelated or edited launcher file or install a different version alongside the app.
 If you installed the shell command first, opening the app points the installer’s launcher at the app and keeps the original launcher beside it.
 If the background service still runs from the shell installation, the launcher stays where it is.
 
@@ -93,7 +96,7 @@ On Linux, use a glibc distribution to start the built-in PTY manager. The defaul
 uses that manager. Alpine and other musl distributions cannot start it.
 
 If you already have Node.js 22.10 or newer, install as your own user, without sudo.
-On older Node.js versions, the npm postinstall check stops the installation and reports the running and required versions.
+With install scripts enabled, the npm postinstall check stops installation on older Node.js versions and reports the running and required versions.
 Install a supported Node.js and retry, or use the [shell installer](#use-the-shell-installer) on macOS or Linux.
 The npm global prefix must be writable by your user, and its executable directory must be on PATH.
 On macOS or Linux with distribution Node, the default prefix may be root-owned.
@@ -115,6 +118,8 @@ On macOS or Linux, if your existing npm prefix is already user-writable and its 
 ```bash
 npm install -g cotal-ai
 ```
+
+By default, npm 12 skips Cotal's install scripts. Cotal still installs and uses the Node.js on PATH. On Linux and macOS, `npm install -g cotal-ai --allow-scripts=cotal-ai` enables Cotal's scripts and adds a launcher that keeps the Node.js used for installation as a fallback.
 
 On Linux and macOS, a global npm install with lifecycle scripts enabled records the Node executable used to install Cotal.
 The `bin/cotal` link in the npm prefix points to a shell launcher. It prefers a supported Node on PATH.
@@ -234,6 +239,7 @@ Open a new shell first if `~/.local/bin` was just added to `PATH`. `cotal daemon
 Reinstalling over retained daemon records reconciles the owned service before reporting success.
 On Linux, if its old Node runtime was removed with the shell installation, the installer binds the unchanged service to the Node it selected for the same CLI entry.
 It does not adopt a service from another installation or overwrite an edited unit.
+New and repaired Linux background services keep a verified private copy of Node.js. The service uses that copy to start even if the Node.js executable used to install it is removed.
 If the destination launcher belongs to a different npm installation and a daemon service is recorded, both `--dry-run` and a normal shell install stop before making changes.
 Keep the npm installation and run `cotal update --self`, or stop your spaces and run `cotal daemon uninstall` from the installation that owns the service before switching.
 

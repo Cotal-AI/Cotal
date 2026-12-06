@@ -344,9 +344,17 @@ test('the app ends its bridges with it on Windows', () => {
   const app = readText('../src/app.rs');
   const spawn = app.indexOf('.args([entry.to_string_lossy().as_ref(), "daemon", "desktop"])');
   const adopt = app.indexOf('bridge_job::adopt(watch_pid);', spawn);
+  const installer = app.indexOf('bridge_job::installer(watch_pid)', spawn);
   assert.ok(spawn > 0 && adopt > spawn && adopt < app.indexOf('child.write(&input)', spawn));
+  assert.ok(installer > spawn && installer < app.indexOf('child.write(&input)', spawn));
+  assert.match(app.slice(spawn, installer), /let _installer_job = \{[\s\S]*let Some\(job\) = $/);
+  assert.match(app.slice(installer, adopt), /child\.kill\(\)[\s\S]*return Ok\(serde_json::json!\([\s\S]*"ok":false[\s\S]*"message":"Cotal couldn’t start a Windows process group for the Codex installer\. Choose Check again\."[\s\S]*"native":\{"code":"CODEX_REPLACE_FAILED","detail":\{"recovery":"check-again"\}\}[\s\S]*Some\(job\)/);
   const job = app.slice(app.indexOf('mod bridge_job'), app.indexOf('pub(crate) fn stop_watch'));
-  assert.match(job, /JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE \| JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK/);
+  assert.match(job, /LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE/);
+  assert.match(job, /if allow_breakaway \{[^}]*JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK/);
+  assert.match(job, /BRIDGE_JOB\.get_or_init\(\|\| new_job\(true\)\)/);
+  assert.match(job, /fn installer[^\n]*\n\s*let job = new_job\(false\)/);
+  assert.match(job, /impl Drop for Job[\s\S]*CloseHandle\(self\.0\)/);
   assert.match(job, /OnceLock/);
 });
 test('drain may end only the app window\'s own bridge children, never the service, a Manager, an agent or anything else', () => {

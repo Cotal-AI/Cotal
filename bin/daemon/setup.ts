@@ -22,6 +22,7 @@ import { EndpointRefusal } from "./endpoint.js";
 import { loginBeforeInstall, loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { exchangeDesktopRequest } from "./desktop.js";
+import { reportWhileWaiting } from "./setup-wait.js";
 import type { PeerPid, PeerUid } from "./endpoint.js";
 import type { HostedManager, LoginPrompt, LoginResult, RegisterResult, ServiceConnectionState } from "./protocol.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, planInstall, planUninstall, planInstalledPathRefresh, startInstalled, restartInstalled, unitReceiptFile } from "./install.js";
@@ -390,7 +391,8 @@ export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSe
 
 /** Sign in when needed. Keep a failed prerequisite for the independent Manager's service report. */
 async function ensureSignedIn(opts: SetupOptions, steps: SetupStep[]): Promise<RegisterResult | undefined> {
-  const check = await connectCheckViaDaemon({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, space: opts.space });
+  const check = await reportWhileWaiting(opts.report, "sign-in", "still waiting for the sign-in provider",
+    () => connectCheckViaDaemon({ paths: opts.paths, peerUid: opts.peerUid, peerPid: opts.peerPid, space: opts.space }));
   if (!check.ok) throw new CommandFailure("refused", "USAGE_INVALID", `the daemon refused the connection check: ${check.code} ${check.message}`, { native: { code: check.code } });
   if (check.result.outcome === "not-user-auth") {
     throw new CommandFailure("refused", "UNSUPPORTED", NON_USER_AUTH_MESSAGE, { remedy: NON_USER_AUTH_REMEDY, native: { code: "NOT_USER_AUTH" } });
@@ -462,6 +464,12 @@ async function requestRegistration(opts: SetupOptions, steps: SetupStep[]): Prom
 
 /** Report one registration result, including a prerequisite that prevented any request. */
 function registrationResult(opts: SetupOptions, steps: SetupStep[], r: RegisterResult): RegisterResult {
+  if (r.outcome === "local-state-error" && r.reason) {
+    const step: SetupStep = { step: "register", outcome: "failed", detail: r.message };
+    steps.push(step);
+    opts.report(`register: ${r.message}`, step);
+    throw new CommandFailure("refused", "CONFLICT", r.message, { native: { code: r.reason.toUpperCase().replaceAll("-", "_") } });
+  }
   if (!opts.noManager) {
     steps.push({ step: "register", outcome: r.outcome, detail: r.message });
     opts.report(`register: ${r.outcome}; ${r.message}`, steps.at(-1));
@@ -482,7 +490,7 @@ function registrationResult(opts: SetupOptions, steps: SetupStep[], r: RegisterR
 }
 
 /** States that will not become `connected` however long anyone waits. */
-const TERMINAL = new Set<ServiceConnectionState>(["refused", "ended", "account-mismatch", "conflict", "unsupported", "not-registered", "not-requested", "not-signed-in", "local-state-error", "credential-expired"]);
+const TERMINAL = new Set<ServiceConnectionState>(["refused", "ended", "account-mismatch", "conflict", "unsupported", "not-registered", "not-requested", "not-signed-in", "local-state-error", "reconnect-not-saved", "credential-expired"]);
 
 /**
  * Connect, retrying while the space is still waiting for its owner. Only an answer that cannot
@@ -511,6 +519,12 @@ async function connectWhenApproved(opts: SetupOptions, steps: SetupStep[]): Prom
   }
 }
 
+/** Ask the daemon to refresh this account's space catalogs, saying so before and while the provider takes its time. */
+function refreshSpaces(opts: SetupOptions) {
+  opts.report("discover: asking the sign-in provider for your spaces", { step: "discover", outcome: "running", detail: "Asking the sign-in provider for your spaces." });
+  return reportWhileWaiting(opts.report, "discover", "still waiting for the sign-in provider", () => exchangeDesktopRequest(opts, { op: "spaces", refresh: true }));
+}
+
 /** Run setup through an answering Manager, or a connected machine service with the opt-out. */
 export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   // As in connect-check, a stopped local stack is recorded as prepared, not registered.
@@ -532,7 +546,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     }
   }
   if (!opts.noManager) {
-    let discovered = await exchangeDesktopRequest(opts, { op: "spaces", refresh: true });
+    let discovered = await refreshSpaces(opts);
     const hasSpace = () => discovered.ok && !("event" in discovered) && "spaces" in discovered.result && discovered.result.spaces.some((entry) => entry.space === opts.space);
     const signedInToProvider = () => discovered.ok && !("event" in discovered) && "signedInProviders" in discovered.result && discovered.result.signedInProviders?.includes(opts.idp ?? "");
     if (!hasSpace() && discovered.ok) {
@@ -587,10 +601,10 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     const intent = await exchangeDesktopRequest(opts, { op: "space-intent", space: opts.space, enabled: true });
     if (!intent.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", intent.error.message);
     opts.report("connect: starting the agent host", { step: "connect", outcome: "running", detail: "Starting the agent host." });
-    let manager = await ensureHostedManager(opts.space, {
+    let manager = await reportWhileWaiting(opts.report, "connect", "still starting the agent host", () => ensureHostedManager(opts.space, {
       refresh: async space => await managerViaDaemon(opts, { op: "manager-status", space }) as HostedManager,
       start: async space => await managerViaDaemon(opts, { op: "manager-start", space }) as HostedManager,
-    });
+    }));
     const inspectedExisting = manager.state === "answering";
     let refreshed = false;
     const newlyResolvable = hasNewApplications(manager);

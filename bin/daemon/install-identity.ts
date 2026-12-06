@@ -17,11 +17,18 @@ export function recordedSourceMarked(receipt: UnitReceipt, mechanism: ServiceMec
 }
 
 /** Compare the verified source's executable and entry with the caller's immutable launch coordinates. */
-export function recordedSourceIdentity(receipt: UnitReceipt, mechanism: ServiceMechanism, expected: readonly string[] | (() => readonly string[])): { same: boolean; installed: string; installedEntry: string; current: string } {
+export function recordedSourceIdentity(receipt: UnitReceipt, mechanism: ServiceMechanism, expected: readonly string[] | (() => readonly string[]), matchingServiceNode?: (executable: string) => boolean): { same: boolean; installed: string; installedEntry: string; current: string } {
   const installed = recordedServiceProgram(readFileSync(receipt.unitPath), mechanism);
   const args = typeof expected === "function" ? expected() : expected;
   const daemon = args.indexOf("daemon");
   const current = { executable: args[0], entry: daemon >= 2 ? args[daemon - 1]! : args[0]! };
+  if (process.platform === "linux" && mechanism === "systemd-user" && matchingServiceNode) {
+    try {
+      if (matchingServiceNode(installed.executable)) current.executable = installed.executable;
+    } catch (error) {
+      throw new CommandFailure("refused", "CONFLICT", error instanceof Error ? error.message : String(error));
+    }
+  }
   const canonical = (path: string) => { try { return realpathSync(path); } catch { return path; } };
   return { same: canonical(installed.executable) === canonical(current.executable!) && canonical(installed.entry) === canonical(current.entry), installed: `${installed.executable} ${installed.entry}`, installedEntry: installed.entry, current: `${current.executable} ${current.entry}` };
 }

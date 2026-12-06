@@ -67,6 +67,22 @@ try {
   try {
     await once(child, "spawn");
     const pid = child.pid!;
+    await cell("a fresh Windows process pins the previous connector selection before reconciliation", () => {
+      const previousConfig = process.env.XDG_CONFIG_HOME!;
+      process.env.XDG_CONFIG_HOME = join(root, "previous-pin");
+      try {
+        const key = createHash("sha256").update(entry).digest("hex").slice(0, 24);
+        const sets = join(process.env.XDG_CONFIG_HOME, "cotal", "installs", key, "sets");
+        const prior = join(sets, "0.9.0", "cotal");
+        mkdirSync(join(prior, "extensions"), { recursive: true, mode: 0o700 });
+        writeFileSync(join(sets, "current.json"), JSON.stringify({ v: 1, entry, version: "0.9.0", root: prior }));
+        assert.deepEqual(workspace.connectorInventoryOrigin(), { version: "0.9.0", target: "1.0.0" });
+        assert.equal(workspace.pinConnectorConfig(), prior);
+        assert.equal(workspace.connectorConfigDir(), prior);
+        const holder = join(dirname(prior), "holders");
+        assert.ok(readdirSync(holder).some(file => JSON.parse(readFileSync(join(holder, file), "utf8")).root === prior));
+      } finally { process.env.XDG_CONFIG_HOME = previousConfig; }
+    });
     await cell("W14 legacy Windows selections migrate without moving a held root", () => {
       const previousConfig = process.env.XDG_CONFIG_HOME!;
       process.env.XDG_CONFIG_HOME = join(root, "migration");

@@ -18,6 +18,7 @@ if (process.argv[2] === "agent-bearer") {
 }
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { setTimeout as deadline } from "node:timers/promises";
 import { join } from "node:path";
 import { mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
@@ -80,6 +81,7 @@ const names = [
   "U1 the verify door refuses a served spawn whose subscribe set reads past its caller",
   "U1 a retried enrollment whose grant records no read set is refused before its subscribe set becomes the read",
   "U1 a no-read enrollment retried with a subscribe set is refused before that set becomes the read",
+  "U1 the signerless Manager becomes ready while its run inventory credential is pending",
 ];
 let pass = 0, fail = 0;
 async function cell(index: number, fn: () => Promise<void>) {
@@ -193,6 +195,13 @@ try {
   const standing = remote.remoteStandingBundleRenewal({ state, owner, registrationProof: proof, supervisorCreds, call: authority });
   const managerRoot = join(fx.dir, "manager-root");
   mkdirSync(join(managerRoot, ".cotal", "agents"), { recursive: true });
+  let markInventoryRequested!: () => void;
+  let releaseInventory!: () => void;
+  const inventoryRequested = new Promise<void>((resolve) => { markInventoryRequested = resolve; });
+  const inventoryReleased = new Promise<void>((resolve) => { releaseInventory = resolve; });
+  const runHosting = remote.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: a.accountPublicKey, processEpoch: registered.processEpoch,
+    requestRunAdmission: (request) => post<RemoteRunAdmissionResult>("/manager-service-authority", { idpToken, request }),
+    requestRunAttempt: (request) => post<RemoteRunAttemptResult>("/manager-service-authority", { idpToken, request }), call: authority });
   manager = new Manager({ space: a.space, servers: fx.servers, workspaceRoot: managerRoot, runtime: "u1-fixture", remoteAuthority: {
     ...standing, owner, actors: prepared.actors, instanceId: state.instanceId, lifecycleUid: state.lifecycleUid,
     identities: state.identities, supervisorCreds,
@@ -219,11 +228,24 @@ try {
       const request = remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch, target, spawn);
       return remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
     },
-    runHosting: remote.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: a.accountPublicKey, processEpoch: registered.processEpoch,
-      requestRunAdmission: (request) => post<RemoteRunAdmissionResult>("/manager-service-authority", { idpToken, request }),
-      requestRunAttempt: (request) => post<RemoteRunAttemptResult>("/manager-service-authority", { idpToken, request }), call: authority }),
+    runHosting: { ...runHosting, issueOperator: async (args) => {
+      if (args.runId === undefined) {
+        markInventoryRequested();
+        await inventoryReleased;
+      }
+      return runHosting.issueOperator(args);
+    } },
   } });
-  await manager.start();
+  const ready = manager.start();
+  void ready.catch(() => {});
+  await cell(28, async () => {
+    try {
+      await Promise.race([Promise.all([inventoryRequested, ready]), deadline(15_000, undefined, { ref: false }).then(() => {
+        throw new Error("signerless Manager did not become ready with inventory issuance held");
+      })]);
+    } finally { releaseInventory(); }
+  });
+  await ready;
   const call = async (d: Awaited<ReturnType<typeof dial>>, caller: EpCaller, command: string, args?: Record<string, unknown>): Promise<EndpointReply> => {
     const target = await resolveService(d.nc, a.space, "manager", caller, { instanceId: state.instanceId, deadlineMs: 10000 });
     return (await invokeCommand(d.nc, a.space, target, command, args, { deadlineMs: 30000, currentEpoch: async () => 0,

@@ -381,6 +381,7 @@ export interface MachineManagerControl {
   readonly send: (frame: object) => void;
   readonly receive: (handler: (frame: unknown) => void) => void;
   readonly localWithdrawal?: () => boolean;
+  readonly beforeIdentityCreate?: () => void;
 }
 
 /** The machine daemon's private composition path can supply its same-user PATH reader. */
@@ -448,7 +449,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   if (target.remoteUser) {
     try {
       const root = managerRoot;
-      const state = loadOrCreateRemoteManagerIdentity(root, space);
+      const state = loadOrCreateRemoteManagerIdentity(root, space, control?.beforeIdentityCreate);
       const provider = resolveAuthProvider();
       // Every provider call shares this one context: a call that resolved the root again could land on
       // a different `.cotal/` than the one the identity above was loaded from.

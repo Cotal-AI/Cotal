@@ -26,6 +26,7 @@ export {
 export { checkSelection, defaultJobs, runFiles, type FileResult, type RunFilesOptions } from "./run-files.js";
 export { PortInUseError, freePort, listenOn, onFreePort } from "./free-port.js";
 export { openTelemetryIntake } from "./telemetry-intake.js";
+export { assertSmokeTelemetryOff, smokeTelemetryEnv, smokeTelemetryOff } from "./telemetry-env.mjs";
 export { withDeadline } from "./deadline.js";
 export { memorySubjectFrontier, type MemorySubjectFrontier } from "./subject-frontier.js";
 export { brokerHeap, heapSnapshotTop, procMem, type BrokerHeap, type BrokerPart, type HeapRow, type ProcMem } from "./memory-profile.js";

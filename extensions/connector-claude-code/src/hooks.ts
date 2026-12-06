@@ -758,14 +758,11 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     for (const id of ids) unconfirmed.delete(id);
     try {
       const committed = agent.drainInboxDeliveries(ids);
+      if (committed.failedAckKeys?.length) markUnconfirmed(committed.failedAckKeys);
       if (committed.items.length)
         lastDelivery = { count: committed.items.length, event: ev.hook_event_name ?? "" };
     } catch {
-      // The ack itself failed — a JetStream ack publishes, so a closed connection throws. Whatever
-      // did not ack is also not marked handled, so JetStream redelivers it and nothing is lost. But
-      // it WAS shown, so re-flag the batch: the repeat arrives labelled instead of looking fresh.
-      // Imprecise on purpose — a mid-batch throw may have acked a prefix we cannot identify from
-      // here, so ids already committed linger as stale labels until the cap clears them.
+      // If the drain could not report individual outcomes, any replay may have been shown already.
       markUnconfirmed(ids);
     }
   };

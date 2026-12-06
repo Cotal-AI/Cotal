@@ -9,6 +9,7 @@ import { openVerified, recoverServiceLifetime } from "./client.js";
 import { processBirth } from "./lifetime.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
+import { matchingLinuxServiceNode } from "./service-node.js";
 import { nativeRun } from "./install-native-run.js";
 import { readReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
 import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, sourceDigest, type ServiceRepairIntent } from "./service-repair.js";
@@ -456,7 +457,7 @@ export function reconcileInstalledSystemdOomPolicy(paths: Pick<DaemonPaths, "sta
     let argv: string[];
     try {
       argv = daemonServeArgv(daemonHome);
-      sameInstall = recordedSourceIdentity(receipt, "systemd-user", () => argv).same;
+      sameInstall = recordedSourceIdentity(receipt, "systemd-user", () => argv, executable => matchingLinuxServiceNode(paths.state, executable)).same;
     } catch { return skip(receipt.unit, "the recorded installation could not be verified"); }
     if (!sameInstall) return needsUpgrade ? skip(receipt.unit, "the service belongs to another Cotal installation") : false;
     let env: NodeJS.ProcessEnv;

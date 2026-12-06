@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSy
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { smokeTelemetryEnv } from "../../packages/smoke-kit/src/telemetry-env.mjs";
 
 const disposableLinux = process.platform === "linux" && process.env.COTAL_TEST_DISPOSABLE_USER_SERVICE === "1";
 if (process.env.COTAL_TEST_REAL_SERVICE !== "1" || (!disposableLinux && (process.env.GITHUB_ACTIONS !== "true"
@@ -52,6 +53,7 @@ function check(name, condition) {
 
 function call(verb, ...flags) {
   const child = spawnSync(process.execPath, [cli, "daemon", verb, "--daemon-home", home, "--json", ...flags], {
+    env: smokeTelemetryEnv(),
     encoding: "utf8", timeout: 120_000, maxBuffer: 256 * 1024, windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -78,6 +80,7 @@ function ok(verb, ...flags) {
 
 function desktop(op) {
   const child = spawnSync(process.execPath, [cli, "daemon", "desktop", "--daemon-home", home], {
+    env: smokeTelemetryEnv(),
     encoding: "utf8", timeout: 300_000, maxBuffer: 256 * 1024, windowsHide: true,
     input: `${JSON.stringify(op)}\n`,
   });
@@ -209,6 +212,7 @@ try {
   if (process.platform === "win32" || (process.platform === "darwin" && process.env.COTAL_TEST_RECEIPT_RECOVERY === "1")) await checkCorruptReceiptRecovery(first);
   // The app's Background service log reads the file the native supervisor writes; drive the shipped reader.
   const logRead = spawnSync(process.execPath, [cli, "daemon", "desktop", "--daemon-home", home], {
+    env: smokeTelemetryEnv(),
     encoding: "utf8", timeout: 60_000, maxBuffer: 256 * 1024, windowsHide: true, input: `${JSON.stringify({ op: "log" })}\n`,
   });
   const logFrame = JSON.parse((logRead.stdout ?? "").trim().split("\n").at(-1) || "{}");

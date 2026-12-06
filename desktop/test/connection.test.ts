@@ -29,12 +29,14 @@ test("launch readiness, connector recovery and polling follow the selected space
   let rejectHeld = false;
   const callbacks = new Map<number, (frame: unknown) => void>();
   let callback = 0;
+  const nativeSetTimeout = win.setTimeout.bind(win);
+  const nativeClearTimeout = win.clearTimeout.bind(win);
   win.setTimeout = (fn: () => Promise<void>, ms: number) => {
-    assert.equal(ms, 60_000);
+    if (ms !== 60_000) return nativeSetTimeout(fn, ms);
     tick = fn;
-    return 1;
+    return -1;
   };
-  win.clearTimeout = () => { tick = undefined; };
+  win.clearTimeout = (id: number) => { if (id === -1) tick = undefined; else nativeClearTimeout(id); };
   win.isTauri = true;
   win.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
   win.__TAURI_INTERNALS__ = {
@@ -46,6 +48,7 @@ test("launch readiness, connector recovery and polling follow the selected space
       if (cmd === "desktop_presence") return { loginEnabled: false, relocationOffer: false, pinOffer: false, pinMessage: "" };
       if (cmd === "set_connection_state") return;
       if (cmd === "app_update_receipt") return undefined;
+      if (cmd === "prepare_command_line") return null;
       if (cmd === "app_update_check") return { phase: "unconfigured" };
       if (cmd === "open_browser") { browserUrls.push(args.url!); return; }
       assert.equal(cmd, "daemon_request");
@@ -269,6 +272,7 @@ test("status-watch pushes updates without polling and VERSION_MISMATCH recovers 
         if (cmd === "desktop_presence") return { loginEnabled: true, relocationOffer: false, pinOffer: false, pinMessage: "" };
         if (cmd === "set_connection_state" || cmd === "set_update_notice") return;
         if (cmd === "app_update_receipt") return undefined;
+        if (cmd === "prepare_command_line") return null;
         if (cmd === "app_update_check" || cmd === "app_update_apply") return { phase: "unconfigured" };
         assert.equal(cmd, "daemon_request");
         const req = args.request!;
@@ -372,6 +376,7 @@ test("status-watch pushes updates without polling and VERSION_MISMATCH recovers 
         if (cmd === "desktop_presence") return { loginEnabled: true, relocationOffer: false, pinOffer: false, pinMessage: "" };
         if (cmd === "set_connection_state" || cmd === "set_update_notice") return;
         if (cmd === "app_update_receipt") return undefined;
+        if (cmd === "prepare_command_line") return null;
         if (cmd === "app_update_check" || cmd === "app_update_apply") return { phase: "unconfigured" };
         assert.equal(cmd, "daemon_request");
         const req = args.request!;

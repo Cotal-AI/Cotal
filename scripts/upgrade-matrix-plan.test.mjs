@@ -20,7 +20,7 @@ test("registry predecessor excludes target, newer versions, prereleases and malf
   assert.throws(() => publishedPredecessor({ versions: {} }, "0.164.8"), /no published stable source/);
   assert.throws(() => publishedPredecessor({ versions: { "0.164.7": { version: "0.164.6" } } }, "0.164.8"), /version mismatch/);
   const plan = planPhase(pr(), { ...context, sourceVersion: "0.164.7", packageManifest: { version: "0.164.8" } });
-  assert(boundedCells(plan).filter(cell => !["candidate-next-two-homes", "candidate-next-daemon-self", "candidate-next-stopped-daemon-self", "candidate-next-disabled-daemon-self", "candidate-next-stopped-desktop-self", "candidate-next-foreign-config-recovery"].includes(cell.scenario) && !cell.followOnAction && !cell.chain && !cell.deadUpdater && !cell.otherHomeAuth && !cell.pinnedTrustSource).every(cell => cell.sourceVersion === "0.164.7"));
+  assert(boundedCells(plan).filter(cell => !["candidate-next-two-homes", "candidate-next-daemon-self", "candidate-next-stopped-daemon-self", "candidate-next-disabled-daemon-self", "candidate-next-stopped-desktop-self", "candidate-next-foreign-config-recovery"].includes(cell.scenario) && !cell.followOnAction && !cell.chain && !cell.deadUpdater && !cell.otherHomeAuth && !cell.pinnedTrustSource && !cell.windowsRollback).every(cell => cell.sourceVersion === "0.164.7"));
   assert.throws(() => planPhase(pr(), { ...context, sourceVersion: undefined }), /frozen published/);
 });
 
@@ -107,23 +107,41 @@ const requiredIDs = [
   "linux-npm-interrupted-snapshot-copy",
   "linux-npm-project-trust-migration", "darwin-npm-project-trust-migration", "win32-npm-project-trust-migration",
   "linux-npm-project-trust-migration-0.182.1", "darwin-npm-project-trust-migration-0.182.1", "win32-npm-project-trust-migration-0.182.1",
+  "win32-npm-windows-rollback-0.182.1", "win32-npm-windows-rollback-acl-0.182.1",
   "linux-npm-daemon-self", "darwin-npm-daemon-self", "win32-npm-daemon-self",
   "linux-installer-daemon-self", "darwin-installer-daemon-self",
 ];
+test("the aged Linux cell uses a pinned published source for either target phase", () => {
+  for (const phase of ["published", "candidate"]) {
+    const plan = dispatch({ phase, targetVersion: "0.195.0" });
+    const cells = boundedCells(plan);
+    const [aged] = cells.filter(cell => cell.scenario === "aged-state");
+    assert.equal(aged.id, "linux-npm-aged-state");
+    assert.equal(aged.sourceVersion, "0.192.0");
+    assert.equal(aged.targetVersion, "0.195.0");
+    assert.equal(aged.required, true);
+    for (const name of ["aged-scheduler", "aged-history", "aged-native-service", "aged-manager-stability", "aged-connector-generation", "aged-seat"]) {
+      assert(aged.requiredAssertions.includes(name));
+      const results = goodResults(cells);
+      delete results.find(cell => cell.id === aged.id).assertions[name];
+      assert.equal(verifyResults(cells, results).acceptance, false);
+    }
+  }
+});
 test("bounded enumeration is deterministic: 29 ordinary + 2 two-home + 3 fresh next + 3 stopped-daemon next + 2 disabled-daemon next + 1 stopped-desktop next + 6 follow-on + 3 pinned chains + 2 killed-updater recovery cells + 1 other-home auth cell + 1 candidate-source recovery cell", () => {
   const plan = dispatch();
   const cells = boundedCells(plan);
   assert.deepEqual(cells.filter(c => c.required).map(c => c.id), candidateIDs);
   assert.deepEqual(boundedCells(plan), cells);
-  assert.equal(cells.length, 56);
+  assert.equal(cells.length, 58);
   assert.equal(new Set(cells.map(c => c.id)).size, cells.length);
   for (const cell of cells) {
     assert.equal(cell.sourceSHA, sourceSHA);
-    assert.equal(cell.sourceVersion, cell.chain ? "0.164.10" : cell.pinnedTrustSource ? "0.182.1" : (["candidate-next-two-homes", "candidate-next-daemon-self", "candidate-next-stopped-daemon-self", "candidate-next-disabled-daemon-self", "candidate-next-stopped-desktop-self", "candidate-next-foreign-config-recovery"].includes(cell.scenario) || cell.followOnAction || cell.deadUpdater || cell.otherHomeAuth) ? "0.164.7" : "0.164.6");
+    assert.equal(cell.sourceVersion, cell.chain ? "0.164.10" : cell.pinnedTrustSource || cell.windowsRollback ? "0.182.1" : (["candidate-next-two-homes", "candidate-next-daemon-self", "candidate-next-stopped-daemon-self", "candidate-next-disabled-daemon-self", "candidate-next-stopped-desktop-self", "candidate-next-foreign-config-recovery"].includes(cell.scenario) || cell.followOnAction || cell.deadUpdater || cell.otherHomeAuth) ? "0.164.7" : "0.164.6");
     assert.equal(cell.targetVersion, (["candidate-next-two-homes", "candidate-next-daemon-self", "candidate-next-stopped-daemon-self", "candidate-next-disabled-daemon-self", "candidate-next-stopped-desktop-self", "candidate-next-foreign-config-recovery"].includes(cell.scenario) || cell.followOnAction || cell.deadUpdater || cell.otherHomeAuth) ? "0.164.1007" : "0.164.7");
     if (cell.followOnAction) assert.equal(cell.finalTargetVersion, "0.164.2007");
     assert.equal(cell.runner, { linux: "ubuntu-24.04", darwin: "macos-15", win32: "windows-2022" }[cell.platform]);
-    if (cell.required) for (const assertion of ["status-healthy", "no-recovery", "no-manual-intervention"]) assert.ok(cell.requiredAssertions.includes(assertion));
+    if (cell.required) for (const assertion of cell.windowsRollback ? ["windows-rollback"] : ["status-healthy", "no-recovery", "no-manual-intervention"]) assert.ok(cell.requiredAssertions.includes(assertion));
     if (!cell.required) assert.ok(cell.reason);
     if (cell.channel === "installer" && cell.scenario !== "daemon-self" && !cell.followOnAction) { assert.equal(cell.targetSource, "https://get.cotal.ai"); assert.equal(cell.installerOverride, false); }
   }
@@ -148,7 +166,7 @@ test("killed-updater recovery adds only two POSIX target-owned cells with mandat
     const cells = boundedCells(plan);
     const added = cells.filter(cell => cell.deadUpdater);
     assert.deepEqual(added.map(cell => cell.id), deadUpdaterIDs);
-    assert.equal(cells.filter(cell => cell.required && !cell.deadUpdater && !cell.otherHomeAuth).length, 50);
+    assert.equal(cells.filter(cell => cell.required && !cell.deadUpdater && !cell.otherHomeAuth).length, 52);
     for (const cell of added) {
       assert.equal(cell.sourceVersion, "0.165.0");
       assert.equal(cell.targetVersion, "0.165.1000");
@@ -167,11 +185,11 @@ test("killed-updater recovery adds only two POSIX target-owned cells with mandat
 const twoHomeIDs = ["linux", "darwin"].map(platform => `${platform}-npm-candidate-next-two-homes`);
 const candidateIDs = [...requiredIDs, ...twoHomeIDs, ...nextIDs, ...stoppedNextIDs, ...disabledNextIDs, ...stoppedDesktopNextIDs, ...followOnIDs, ...chainIDs, ...deadUpdaterIDs, "linux-npm-candidate-next-other-home-auth", "linux-npm-candidate-next-foreign-config-recovery"];
 
-test("both phases retain 53 required cells with permanently pinned chains, stopped/disabled/desktop manual-repair cells, follow-on cells, and conditional ordinary chains", () => {
+test("both phases retain 54 required cells with permanently pinned chains, stopped/disabled/desktop manual-repair cells, follow-on cells, and conditional ordinary chains", () => {
   for (const phase of ["candidate", "published"]) for (const sourceVersion of ["0.164.9", "0.164.10", "0.164.11"]) {
     const plan = planRelease({ eventName: "workflow_dispatch", inputs: { phase, sourceSHA, targetVersion: "0.164.12" } }, { sourceVersion });
     assert.deepEqual(plan.expectedIDs, candidateIDs);
-    assert.equal(plan.matrix.include.length, 53);
+    assert.equal(plan.matrix.include.length, 55);
     for (const cell of plan.cells) assert.equal(new Set(cell.requiredAssertions).size, cell.requiredAssertions.length);
     const recovery = plan.matrix.include.find(c => c.id === "linux-npm-candidate-next-foreign-config-recovery");
     const publishedSourceRecovery = plan.matrix.include.find(c => c.id === "linux-npm-foreign-config-recovery");
@@ -182,7 +200,7 @@ test("both phases retain 53 required cells with permanently pinned chains, stopp
     assert.equal(recovery.targetSourceSHA, sourceSHA);
     assert.deepEqual(new Set(recovery.requiredAssertions), new Set([...publishedSourceRecovery.requiredAssertions, "candidate-source-identity", "candidate-next-target", "next-hop-success"]));
     const ordinary = plan.cells.filter(c => requiredIDs.includes(c.id));
-    assert.equal(ordinary.length, 29);
+    assert.equal(ordinary.length, 31);
     const self = ordinary.filter(c => c.scenario === "daemon-self");
     assert.equal(self.length, 5);
     for (const cell of ordinary) assert.equal(cell.chain === true, sourceVersion === "0.164.10" && (cell.scenario === "daemon-self" || cell.id === "linux-npm-agent-stop-consent"));
@@ -225,7 +243,10 @@ test("both phases retain 53 required cells with permanently pinned chains, stopp
       assert.equal(cell.finalTargetVersion, "0.164.2012");
       assert.equal(cell.sourceKind, phase === "published" ? "npm-exact-A" : "packed-candidate-A");
       assert.equal(cell.targetSource, "packed-follow-on-C");
-      for (const assertion of ["intermediate-whole-machine", "follow-on-target", "follow-on-success", "independent-final-state", ...(cell.followOnAction === "npm" ? ["bare-manual-npm-observation"] : []), ...(cell.channel === "installer" ? ["installer-source-receipt"] : [])]) {
+      const manualNpm = cell.followOnAction === "npm";
+      assert.equal(cell.requiredAssertions.includes("bare-manual-npm-observation"), manualNpm);
+      if (manualNpm) assert.ok(["linux", "darwin"].includes(cell.platform));
+      for (const assertion of ["intermediate-whole-machine", "follow-on-target", "follow-on-success", "independent-final-state", ...(manualNpm ? ["bare-manual-npm-observation"] : []), ...(cell.channel === "installer" ? ["installer-source-receipt"] : [])]) {
         assert.ok(cell.requiredAssertions.includes(assertion));
         const results = goodResults(plan.cells);
         delete results.find(r => r.id === cell.id).assertions[assertion];
@@ -239,7 +260,7 @@ test("both phases retain 53 required cells with permanently pinned chains, stopp
 test("source 0.164.10 hosted consent chains require restored Manager and all existing chain evidence", () => {
   for (const phase of ["candidate", "published"]) {
     const plan = planRelease({ eventName: "workflow_dispatch", inputs: { phase, sourceSHA, targetVersion: "0.164.12" } }, { sourceVersion: "0.164.10" });
-    assert.equal(plan.matrix.include.length, 53);
+    assert.equal(plan.matrix.include.length, 55);
     assert.deepEqual(plan.expectedIDs, candidateIDs);
     const cell = plan.cells.find(c => c.id === "linux-npm-agent-stop-consent");
     assert.equal(cell.platform, "linux");
@@ -280,7 +301,7 @@ test("synthetic next and follow-on versions deterministically add 1000 and 2000 
 test("candidate next-hop owns C to synthetic B at frozen H, separate from optional candidate A", () => {
   const plan = planRelease(pr(), context);
   assert.deepEqual(plan.expectedIDs, candidateIDs);
-  assert.equal(plan.matrix.include.length, 53);
+  assert.equal(plan.matrix.include.length, 55);
   assert.deepEqual(plan.matrix, jobsMatrix(plan.cells));
   const next = plan.cells.filter(c => c.scenario === "candidate-next-daemon-self");
   assert.deepEqual(next.map(c => c.id), nextIDs);
@@ -319,14 +340,14 @@ test("candidate next-hop owns C to synthetic B at frozen H, separate from option
   assert.equal(plan.cells.find(c => c.scenario === "candidate-a").required, false);
   const published = planRelease(run(), publishContext);
   assert.deepEqual(published.expectedIDs, candidateIDs);
-  assert.equal(published.matrix.include.length, 53);
+  assert.equal(published.matrix.include.length, 55);
   assert.ok(published.cells.filter(c => nextIDs.includes(c.id) || stoppedNextIDs.includes(c.id) || disabledNextIDs.includes(c.id) || stoppedDesktopNextIDs.includes(c.id)).every(c => c.sourceKind === "npm-exact-A"));
   assert.deepEqual(plan.cells.map(c => c.id), published.cells.map(c => c.id));
 });
 
 test("candidate uses packed target and receipt-pinned installer artifact, candidate A optional", () => {
   const cells = boundedCells(dispatch({ phase: "candidate" }));
-  assert.equal(cells.filter(c => c.required).length, 53);
+  assert.equal(cells.filter(c => c.required).length, 55);
   assert.ok(cells.filter(c => c.required && c.channel === "npm" && !["candidate-next-two-homes", "candidate-next-daemon-self", "candidate-next-stopped-daemon-self", "candidate-next-disabled-daemon-self", "candidate-next-stopped-desktop-self", "candidate-next-foreign-config-recovery"].includes(c.scenario) && !c.followOnAction && !c.deadUpdater && !c.otherHomeAuth).every(c => c.targetSource === "packed-target"));
   const installers = cells.filter(c => c.channel === "installer" && c.scenario === "configured-rerun");
   const schedulers = cells.filter(c => c.required && c.scenario === "daemon-scheduler");
@@ -385,7 +406,7 @@ test("aggregator maps all required assertions, missing cells/assertions and fail
   const results = goodResults(cells);
   const report = verifyResults(cells, results);
   assert.equal(report.acceptance, true);
-  assert.equal(report.passed.length, 53);
+  assert.equal(report.passed.length, 55);
   assert.equal(report.excluded.length, 3);
   assert.equal(verifyResults(cells, results.slice(1)).acceptance, false);
   const missing = structuredClone(results);
@@ -403,7 +424,7 @@ test("aggregator maps all required assertions, missing cells/assertions and fail
 test("workflow wrapper accepts snake-case dispatch fields and exposes exact expected IDs", () => {
   const plan = planRelease({ eventName: "workflow_dispatch", inputs: { phase: "candidate", source_sha: sourceSHA, target_version: "0.164.7", profile: "bounded" } }, { sourceVersion: "0.164.6" });
   assert.deepEqual(plan.expectedIDs, candidateIDs);
-  assert.equal(plan.matrix.include.length, 53);
+  assert.equal(plan.matrix.include.length, 55);
   const results = goodResults(plan.cells);
   assert.equal(verifyResults(plan.cells, results).acceptance, true);
   delete results.find(r => r.id === "linux-installer-configured-rerun").assertions["installer-source-receipt"];
@@ -413,7 +434,7 @@ test("workflow wrapper accepts snake-case dispatch fields and exposes exact expe
 test("newer minor releases are valid and Linux isolation cells require their own evidence in both phases", () => {
   for (const phase of ["candidate", "published"]) {
     const cells = boundedCells(dispatch({ phase, targetVersion: "0.165.0" }));
-    assert.equal(cells.filter(c => c.required).length, 53);
+    assert.equal(cells.filter(c => c.required).length, 55);
     for (const [id, assertion, sourceVersion] of [["linux-npm-foreign-config-recovery", "foreign-snapshot-retained", "0.164.6"], ["linux-npm-container-manager", "container-manager-preserved", "0.164.6"], ["linux-npm-interrupted-snapshot-copy", "interrupted-snapshot-reclaimed", "0.164.6"], ["linux-npm-project-trust-migration", "project-trust-migrated", "0.164.6"], ["darwin-npm-project-trust-migration", "project-trust-migrated", "0.164.6"], ["win32-npm-project-trust-migration", "project-trust-migrated", "0.164.6"], ["linux-npm-project-trust-migration-0.182.1", "project-trust-migrated", "0.182.1"], ["darwin-npm-project-trust-migration-0.182.1", "project-trust-migrated", "0.182.1"], ["win32-npm-project-trust-migration-0.182.1", "project-trust-migrated", "0.182.1"]]) {
       const cell = cells.find(c => c.id === id);
       assert.equal(cell.sourceVersion, sourceVersion);
@@ -434,4 +455,56 @@ test("duplicate coordinates and missing assertion/exclusion contracts are reject
   assert.throws(() => verifyResults(badContract, results), /missing required assertion/);
   const badExclusion = structuredClone(cells); badExclusion.find(c => !c.required).reason = "";
   assert.throws(() => verifyResults(badExclusion, results), /exclusion needs a reason/);
+});
+
+test("a skipped cell is counted by name and reason, does not fail acceptance, and is never a full upgrade acceptance", () => {
+  const cells = boundedCells(dispatch());
+  const skippable = cells.filter(c => c.mayReportSkip);
+  assert.deepEqual(skippable.map(c => c.id), ["win32-npm-windows-rollback-0.182.1"]);
+  const results = goodResults(cells).map(r => r.id === skippable[0].id ? { id: r.id, status: "skipped", skipReason: "drive root D:\\ owned by S-1-5-32-544; refusal case not applicable", assertions: {} } : r);
+  const verdict = verifyResults(cells, results);
+  assert.equal(verdict.acceptance, true);
+  assert.equal(verdict.upgradeAcceptance, false);
+  assert.deepEqual(verdict.skipped, [{ id: skippable[0].id, reason: "drive root D:\\ owned by S-1-5-32-544; refusal case not applicable" }]);
+  assert.equal(verdict.passed.length, verdict.requiredCount - 1);
+  assert.equal(verifyResults(cells, goodResults(cells)).skipped.length, 0);
+});
+
+test("a skip next to a failing cell is still a failure, and only the cell that may skip can skip", () => {
+  const cells = boundedCells(dispatch());
+  const skip = id => ({ id, status: "skipped", skipReason: "not applicable", assertions: {} });
+  const results = goodResults(cells).map(r => r.id === "win32-npm-windows-rollback-0.182.1" ? skip(r.id) : r.id === "linux-npm-fresh" ? { ...r, status: "failed" } : r);
+  const verdict = verifyResults(cells, results);
+  assert.equal(verdict.acceptance, false);
+  assert.equal(verdict.skipped.length, 1);
+  assert.deepEqual(verdict.failures, ["linux-npm-fresh: missing or non-passing result"]);
+  const other = verifyResults(cells, goodResults(cells).map(r => r.id === "linux-npm-fresh" ? skip(r.id) : r));
+  assert.equal(other.acceptance, false);
+  assert.deepEqual(other.failures, ["linux-npm-fresh: this cell cannot be skipped"]);
+  assert.equal(other.skipped.length, 0);
+});
+
+test("a cell that reports a skip without a reason is a failure", () => {
+  const cells = boundedCells(dispatch());
+  for (const skipReason of [undefined, "", "   ", 7]) {
+    const results = goodResults(cells).map(r => r.id === "win32-npm-windows-rollback-0.182.1" ? { id: r.id, status: "skipped", skipReason, assertions: {} } : r);
+    const verdict = verifyResults(cells, results);
+    assert.equal(verdict.acceptance, false);
+    assert.deepEqual(verdict.failures, ["win32-npm-windows-rollback-0.182.1: skipped without a reason"]);
+    assert.equal(verdict.skipped.length, 0);
+  }
+});
+
+test("the ACL rollback cell is required, pinned to 0.182.1, never skips, and has its own marker", () => {
+  const cells = boundedCells(dispatch());
+  const acl = cells.find(cell => cell.id === "win32-npm-windows-rollback-acl-0.182.1");
+  assert.ok(acl && acl.required);
+  assert.equal(acl.sourceVersion, "0.182.1");
+  assert.equal(acl.platform, "win32");
+  assert.equal(acl.windowsRollback, true);
+  assert.equal(acl.windowsRollbackAcl, true);
+  assert.equal(acl.mayReportSkip, undefined, "the cell makes its own refusal, so it has nothing to skip");
+  assert.deepEqual(acl.requiredAssertions, ["windows-rollback"]);
+  const results = goodResults(cells).map(r => r.id === acl.id ? { id: r.id, status: "skipped", skipReason: "not applicable", assertions: {} } : r);
+  assert.deepEqual(verifyResults(cells, results).failures, [`${acl.id}: this cell cannot be skipped`]);
 });

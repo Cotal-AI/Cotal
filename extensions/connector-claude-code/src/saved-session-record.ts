@@ -105,6 +105,12 @@ async function withClaudeRecord<T>(store: ClaudeLocalStore, cwd: string, session
   }
 }
 
+/** A complete transcript of exactly this session and folder: at least one main-chain message, and
+ *  no message that names another session or folder. */
+export function exactClaudeTranscript(text: string, cwd: string, sessionId: string): boolean {
+  try { return exactClaudeRows(text, cwd, sessionId, true); } catch { return false; }
+}
+
 /** The full history snapshot also rejects every message carrying a mismatched session or folder. */
 function exactClaudeRows(text: string, cwd: string, sessionId: string, full: boolean): boolean {
   let exact = false;
@@ -137,6 +143,28 @@ export async function claudeRecordSnapshot(store: ClaudeLocalStore, cwd: string,
     return bytes;
   });
   return record && { revision: record.revision, bytes: record.value };
+}
+
+/** Does the last custom title in the record's tail equal `title`? Claude appends a `custom-title`
+ *  entry when a session is renamed, so a rename just made is in the tail. The title is compared here
+ *  and never returned: native title text stays inside this process. */
+export async function claudeRecordTitled(store: ClaudeLocalStore, cwd: string, sessionId: string, title: string): Promise<boolean> {
+  const record = await withClaudeRecord(store, cwd, sessionId, async (file, size) => {
+    const length = Number(size < BigInt(PREFIX_BYTES) ? size : BigInt(PREFIX_BYTES));
+    const buffer = Buffer.allocUnsafe(length);
+    const { bytesRead } = await file.read(buffer, 0, length, Number(size) - length);
+    const lines = buffer.toString("utf8", 0, bytesRead).split("\n");
+    if (length < Number(size)) lines.shift();
+    let last: unknown;
+    for (const line of lines) {
+      if (!line) continue;
+      let entry: { type?: unknown; sessionId?: unknown; customTitle?: unknown };
+      try { entry = JSON.parse(line) as typeof entry; } catch { continue; }
+      if (entry.type === "custom-title" && entry.sessionId === sessionId) last = entry.customTitle;
+    }
+    return last === title;
+  });
+  return record?.value === true;
 }
 
 /** A launch is synchronous. Read the bounded approved record through one descriptor, never by

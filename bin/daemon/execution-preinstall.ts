@@ -8,7 +8,7 @@ import { installedDaemonIdentity, preflightInstalledDaemon } from "./install.js"
 import { observeUpdateDaemon, sameUpdateDaemon } from "./update-lifetime.js";
 import { processBirth } from "./lifetime.js";
 import { withStartupReceiptForUpdate } from "./startup-recovery.js";
-import { usesHostedGenerationWatcher, waitForHostedHandoff, waitForLegacySeats } from "./update-watcher-admission.js";
+import { linuxUpdateStopConsent, usesHostedGenerationWatcher, waitForHostedHandoff, waitForLegacySeats } from "./update-watcher-admission.js";
 
 export interface ExecutionPreinstallRequest {
   readonly v: 1;
@@ -16,6 +16,7 @@ export interface ExecutionPreinstallRequest {
   readonly installedEntry: string;
   readonly daemonArgv: readonly string[];
   readonly retainHosted?: true;
+  readonly stopAgents?: true;
   readonly flags: Record<string, unknown>;
 }
 
@@ -72,7 +73,7 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
           occupied += count as number;
           // The watching daemon checks live occupancy
           // again before restart, so an exact agent list cannot affect this admission.
-          if (count === 0 || usesHostedGenerationWatcher()) return;
+          if (count === 0 || usesHostedGenerationWatcher() && !linuxUpdateStopConsent(request.stopAgents)) return;
           const rows = await askManager(client, manager.space, target.server, "ps", undefined, target.auth, "owner", 3000, { instanceId });
           const agents = rows.data as { name: string; id: string; lifecycleUid: string }[];
           if (!rows.ok || !Array.isArray(agents) || agents.length !== count || agents.some(agent => !agent || [agent.name, agent.id, agent.lifecycleUid].some(value => typeof value !== "string" || !value))) throw new Error(`Manager ${manager.space} exact work inventory is unavailable`);
@@ -80,7 +81,7 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
         });
       }
       admission = occupied === 0 ? { disposition: "restart-empty", occupied: 0, hostedSpaces }
-        : usesHostedGenerationWatcher() ? { ...deferred(waitForLegacySeats), occupied, hostedSpaces }
+        : usesHostedGenerationWatcher() && !linuxUpdateStopConsent(request.stopAgents) ? { ...deferred(waitForLegacySeats), occupied, hostedSpaces }
         : { disposition: "consent-stop", occupied, hostedSpaces, inventory };
     }
   } catch (error) {

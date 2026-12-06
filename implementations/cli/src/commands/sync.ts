@@ -453,7 +453,7 @@ function catalogEntryAtBroker(server: string, meshes: readonly MeshEntry[]): Mes
  * that work to its own account and treats its failure as fatal. Other targets warn once per account
  * outage; diagnostics retain every result for `status` and never refuse the command. Unknown names
  * force a refresh even inside the freshness window. */
-export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = false, command?: "meshes" | "use"): Promise<void> {
+export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = false, command?: "meshes" | "use" | "app-identity"): Promise<void> {
   catalogDiagnostics = [];
   const values = args.values as { space?: string; server?: string; creds?: string };
   const requested = values.space ?? (command === "use" ? args.positionals[0] : undefined);
@@ -503,6 +503,8 @@ export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = fals
   const reason = slug === undefined ? undefined : unavailableReason(results, slug, targetCatalog?.catalogOwner);
   if (reason !== undefined)
     throw new CatalogPreparationError(`space "${slug}" is unavailable in its account catalog: ${reason}`, "DEPENDENCY_UNAVAILABLE");
+  // An unsuccessful account read cannot establish that the space a conversation explicitly named does not exist.
+  if (command === "app-identity" && requested && failures.length && !readMesh(requested)) throw targetCatalogRefreshFailure(failures);
   // One warning per outage: a failure that continues one an earlier command already warned about
   // stays quiet until the catalog answers again. A failing target still refuses above.
   for (const failure of failures.filter((r) => !r.ongoing))

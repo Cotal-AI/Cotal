@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertSmokeSandboxDown, awaitBrokerReady, brokerHeap, emitSentinel, highwayHash64, recordSmokeSandbox, withDeadline } from "../src/index.js";
+import { assertSmokeSandboxDown, assertSmokeTelemetryOff, awaitBrokerReady, brokerHeap, emitSentinel, highwayHash64, recordSmokeSandbox, smokeTelemetryEnv, withDeadline } from "../src/index.js";
 
 let checks = 0;
 const check = (name: string, run: () => void): void => {
@@ -12,6 +12,18 @@ const check = (name: string, run: () => void): void => {
   checks++;
   console.log(`  ✓ ${name}`);
 };
+
+check("smoke CLI environment overrides caller telemetry and preserves other values", () => {
+  const caller = { DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", HOME: "/fixture" };
+  const env = smokeTelemetryEnv(caller);
+  assert.deepEqual(env, { DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", HOME: "/fixture" });
+  assert.equal(caller.COTAL_TELEMETRY, "regular");
+  assertSmokeTelemetryOff(env);
+});
+check("smoke CLI boundary refuses either missing opt-out", () => {
+  assert.throws(() => assertSmokeTelemetryOff({ DO_NOT_TRACK: "1" }), /COTAL_TELEMETRY=off/);
+  assert.throws(() => assertSmokeTelemetryOff({ COTAL_TELEMETRY: "off" }), /DO_NOT_TRACK=1/);
+});
 
 const base = mkdtempSync(join(tmpdir(), "cotal-smoke-kit-package-"));
 try {
