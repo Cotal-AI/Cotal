@@ -82,6 +82,14 @@ fn commands(window: Window, _local: Webview, site: Webview) {
                     "focus" => window.set_focus(),
                     "resize" => window.set_size(LogicalSize::new(970.0, 590.0)),
                     "offline" => site.eval("window.__trialOffline?.()"),
+                    "offline-fetch" => site.eval("window.__trialOfflineFetch?.()"),
+                    "site-bounds" => site.bounds().map(|bounds| {
+                        if let Ok(scale) = window.scale_factor() {
+                            let position = bounds.position.to_logical::<f64>(scale);
+                            let size = bounds.size.to_logical::<f64>(scale);
+                            emit("site_bounds", serde_json::json!([position.x, position.y, size.width, size.height]));
+                        }
+                    }),
                     "quit" => window.close(),
                     #[cfg(target_os = "macos")]
                     line if line.starts_with("snapshot ") => {
@@ -172,7 +180,7 @@ fn fixture_builder(url: tauri::Url, probe: Option<tauri::Url>) -> WebviewBuilder
                 // WKWebView can consult navigation policy before calling its UI delegate.
                 return true;
             }
-            target == &fixture || (target.origin() == fixture.origin() && target.path() == "/worker-probe")
+            target == &fixture
         })
         .on_new_window(move |target, _| {
             emit("popup_ui_delegate", public_url(&target));

@@ -36,11 +36,16 @@
   let trustedInput = false;
   let popupClick;
   function report() {
+    const controls = document.querySelectorAll('#site-input, #source, #target, #outside, #popup, #window-open');
+    const bounds = Object.fromEntries([...controls].map(control => {
+      const { x, y, width, height } = control.getBoundingClientRect();
+      return [control.id, [x, y, width, height]];
+    }));
     document.title = `trial:${JSON.stringify({
       sequence: ++sequence, width: innerWidth, height: innerHeight,
       clientWidth: document.documentElement.clientWidth, clientHeight: document.documentElement.clientHeight,
       active: document.hasFocus() ? document.activeElement.id : '',
-      text: input.value, trustedInput, scroll: scrollY, drag, drop, popupClick,
+      text: input.value, trustedInput, scroll: scrollY, drag, drop, popupClick, bounds,
     })}`;
   }
   document.querySelector('#source').ondragstart = event => {

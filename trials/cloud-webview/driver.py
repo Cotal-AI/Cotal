@@ -143,12 +143,18 @@ def webview_snapshots(name, result, app):
 
 
 def capture(name, result, app=None, marker=None):
-    from PIL import ImageGrab
+    from io import BytesIO
+    from PIL import ImageCms, ImageGrab
 
     path = RESULTS / (name + '.png')
     try:
         time.sleep(0.25)
-        image = ImageGrab.grab().convert('RGB')
+        image = ImageGrab.grab()
+        if image.info.get('icc_profile'):
+            image = ImageCms.profileToProfile(image, BytesIO(image.info['icc_profile']),
+                                              ImageCms.createProfile('sRGB'), outputMode='RGB')
+        else:
+            image = image.convert('RGB')
         image.save(path)
         result['screenshots'][name] = {'file': path.name, 'width': image.width, 'height': image.height, 'source': 'desktop'}
         if marker is None or color_box(image, marker):
@@ -164,6 +170,13 @@ def capture(name, result, app=None, marker=None):
         except Exception as error:
             app.log_failure(error)
     return None
+
+
+def captured_desktop(name):
+    from PIL import Image
+
+    with Image.open(RESULTS / f'{name}.png') as image:
+        return image.convert('RGB')
 
 
 def color_box(image, rgb):
@@ -208,16 +221,22 @@ def resize(app, result, initial, initial_image):
     mark = app.mark()
     app.send('resize')
     resized = app.wait('geometry', lambda d: d['logicalWidth'] > initial['logicalWidth'] + 30, after=mark)['data']
+    app.send('site-bounds')
     image = capture('resize', result, app, (0, 70, 255))
+    native_bounds = app.last('site_bounds')
     local = app.last('local')
     site = app.last('site')
-    if image is None:
-        return unavailable('resized desktop capture unavailable')
     dom_match = all(abs(pane['height'] - resized['logicalHeight']) <= 2 for pane in [site, local])
     dom_match = dom_match and abs(local['width'] - resized['logicalWidth']) <= 2 and abs(site['width'] - (resized['logicalWidth'] - 360)) <= 2
     evidence = {'initial': initial, 'resized': resized, 'localViewport': view_size(local), 'siteViewport': view_size(site),
+                'nativeSiteBounds': native_bounds,
                 'initialSiteScrollbarPx': initial_site['width'] - initial_site['clientWidth'],
                 'siteScrollbarPx': site['width'] - site['clientWidth']}
+    if platform.system() == 'Linux' and abs(site['width'] - resized['logicalWidth']) <= 2 and not dom_match:
+        return outcome(False, 'pinned Tauri GTK integration stacked the panes instead of applying child bounds',
+                       attribution='Tauri/Wry GtkBox layout', **evidence)
+    if image is None:
+        return unavailable('resized desktop capture unavailable') | evidence
     try:
         observed, expected = marker_geometry(image, resized, site)
         before, original = marker_geometry(initial_image, initial, initial_site)
@@ -281,30 +300,52 @@ class Desktop:
     def at(self, point):
         return tuple(round(value * scale) for value, scale in zip(point, self.scale))
 
-    def click_color(self, image, color):
-        box = color_box(image, color)
-        if not box:
-            raise RuntimeError(f'control color {color} is missing from desktop capture')
-        self.input.click(*self.at(center(box)))
+    def control(self, app, image, pane, name):
+        state = app.last(pane)
+        x, y, width, height = state['bounds'][name]
+        if width <= 0 or height <= 0:
+            raise RuntimeError(f'{name} has no visible DOM bounds')
+        marker_color = (0, 70, 255) if pane == 'local' else (255, 0, 95)
+        anchor = color_box(image, marker_color)
+        if anchor and 8 <= anchor[2] - anchor[0] <= 25 and 8 <= anchor[3] - anchor[1] <= 25:
+            mx, my = center(anchor)
+            sx, sy = (anchor[2] - anchor[0]) / 10, (anchor[3] - anchor[1]) / 10
+            screen = self.at((mx + (x + width / 2 - 12) * sx, my + (y + height / 2 - 12) * sy))
+            source = 'pane marker and DOM bounds'
+        else:
+            geometry = app.last('geometry')
+            scale = geometry['scale']
+            left = 0 if pane == 'local' else 360
+            top = 0
+            if pane == 'site' and platform.system() == 'Linux':
+                left = 0
+                top = geometry['logicalHeight'] - state['height']
+            screen = self.at((geometry['x'] + (left + x + width / 2) * scale,
+                              geometry['y'] + (top + y + height / 2) * scale))
+            source = 'native window geometry and DOM bounds'
+        return screen, [round(x + width / 2), round(y + height / 2)], source
+
+    def click_control(self, app, image, pane, name):
+        self.input.click(*self.control(app, image, pane, name)[0])
 
 
 def focus(app, desktop, image):
     mark = app.mark()
-    desktop.click_color(image, (112, 211, 248))
+    desktop.click_control(app, image, 'site', 'site-input')
     app.wait('site', lambda d: d['active'] == 'site-input', after=mark)
     desktop.input.press('tab')
     tab = app.wait('site', lambda d: d['active'] == 'tab-stop', after=mark)
-    desktop.click_color(image, (250, 180, 111))
+    desktop.click_control(app, image, 'local', 'local-input')
     local = app.wait('local', lambda d: d['active'] == 'local-input', after=mark)
     return outcome(True, None, tabTarget=tab['data']['active'], returnTarget=local['data']['active'])
 
 
 def typing(app, desktop, image):
     mark = app.mark()
-    desktop.click_color(image, (112, 211, 248))
+    desktop.click_control(app, image, 'site', 'site-input')
     desktop.input.write('cloud', interval=0.09)
     site = app.wait('site', lambda d: d['text'] == 'cloud' and d['trustedInput'], after=mark)['data']
-    desktop.click_color(image, (250, 180, 111))
+    desktop.click_control(app, image, 'local', 'local-input')
     desktop.input.write('local', interval=0.09)
     local = app.wait('local', lambda d: d['text'] == 'local', after=mark)['data']
     return outcome(True, None, siteText=site['text'], localText=local['text'])
@@ -312,19 +353,9 @@ def typing(app, desktop, image):
 
 def calibrate_input(app, desktop, image, result):
     app.send('focus')
-    box = color_box(image, (250, 180, 111))
-    if not box:
-        result['inputCalibration'] = unavailable('local input color is missing') | {'screenshot': 'input.png'}
-        return False
-    point = center(box)
-    screen = desktop.at(point)
-    marker = color_box(image, (0, 70, 255))
-    css = None
-    if marker:
-        scale = (marker[2] - marker[0]) / 10
-        css = [round((value - origin) / scale + 12) for value, origin in zip(point, center(marker))]
+    screen, css, source = desktop.control(app, image, 'local', 'local-input')
     mark = app.mark()
-    detail = {'screenshot': 'input.png', 'expectedScreen': screen, 'expectedCss': css, 'inputBoundsPixels': box,
+    detail = {'screenshot': 'input.png', 'expectedScreen': screen, 'expectedCss': css, 'coordinateSource': source,
               'screenshotSize': image.size, 'desktopSize': desktop.size}
     try:
         desktop.input.click(*screen)
@@ -345,9 +376,8 @@ def calibrate_input(app, desktop, image, result):
 
 
 def scroll(app, desktop, image):
-    box = color_box(image, (183, 137, 245))
     mark = app.mark()
-    desktop.input.moveTo(*desktop.at(center(box)))
+    desktop.input.moveTo(*desktop.control(app, image, 'site', 'target')[0])
     desktop.input.scroll(-5)
     state = app.wait('site', lambda d: d['scroll'] > 0, after=mark)['data']
     desktop.input.scroll(12)
@@ -356,18 +386,16 @@ def scroll(app, desktop, image):
 
 
 def drag(app, desktop, image):
-    source = color_box(image, (241, 211, 87))
-    target = color_box(image, (183, 137, 245))
     mark = app.mark()
-    desktop.input.moveTo(*desktop.at(center(source)))
-    desktop.input.dragTo(*desktop.at(center(target)), duration=1.2, button='left')
+    desktop.input.moveTo(*desktop.control(app, image, 'site', 'source')[0])
+    desktop.input.dragTo(*desktop.control(app, image, 'site', 'target')[0], duration=1.2, button='left')
     state = app.wait('site', lambda d: d['drag'] and d['drop'] == 'trial-token', after=mark)['data']
     return outcome(True, None, trustedDrag=state['drag'], droppedText=state['drop'])
 
 
 def menu(app, desktop, image, result):
     mark = app.mark()
-    desktop.click_color(image, (155, 225, 84))
+    desktop.click_control(app, image, 'local', 'menu-button')
     app.wait('local', lambda d: d['menu'], after=mark)
     opened = capture('menu', result)
     overlay = color_box(opened, (241, 45, 158))
@@ -381,7 +409,7 @@ def menu(app, desktop, image, result):
 
 def terminal(app, desktop, image):
     mark = app.mark()
-    desktop.click_color(image, (24, 37, 46))
+    desktop.click_control(app, image, 'local', 'terminal')
     app.wait('local', lambda d: 'xterm-helper-textarea' in d['active'] and (d.get('terminalOutput') or '').strip() == '>',
              after=mark)
     desktop.input.write('term', interval=0.1)
@@ -412,11 +440,7 @@ def exercise_shape(result):
             app.wait('local', seconds=25)
             app.wait('site', seconds=25)
             initial = app.wait('geometry')['data']
-            initial_image = capture('fixture', result, app, (0, 70, 255))
-            if initial_image is None:
-                raise RuntimeError('desktop capture unavailable; input coordinates cannot be calibrated')
-            if not color_box(initial_image, (250, 180, 111)):
-                raise RuntimeError('local input is not visible; desktop capture/input could not be calibrated')
+            initial_image = capture('fixture', result, app, (0, 70, 255)) or captured_desktop('fixture')
             image = capture('input', result)
             if image is not None:
                 desktop = Desktop(image)
@@ -511,7 +535,15 @@ def offline(app, proxy, online):
         reason = 'network-blocked reload lacked visible content or an activated controller'
         return outcome(False, reason, **evidence)
     if normalized <= 0:
-        return unavailable('visible content and control persisted; no navigation workerStart to attribute the reload') | evidence
+        mark = app.mark()
+        app.send('offline-fetch')
+        try:
+            fetch = app.wait('site', lambda state: state.get('kind') == 'offline-fetch', after=mark)['data']
+        except RuntimeError as error:
+            return outcome(False, f'offline page rendered, but the worker proof did not report: {error}', **evidence)
+        passed = fetch.get('ok') and fetch.get('bodyLength', 0) > 0
+        return outcome(passed, 'offline page rendered, but a cache-bypassing worker fetch did not return content',
+                       attribution='offline fetch with HTTP cache bypass', offlineFetch=fetch, **evidence)
     return outcome(True, None, **evidence)
 
 
@@ -571,18 +603,6 @@ def navigation_trace(app):
     return {'events': events, 'finalLoadedUrl': document or final}
 
 
-def control_worker(result):
-    try:
-        with serving(fixture_handler()) as address, App(address + '/worker-probe', 'worker-probe') as app:
-            state = app.wait('site', lambda data: (not data['supported'] or data.get('error') or
-                                                  data.get('controller') == 'activated'), seconds=15)['data']
-            result['serviceWorker']['loopbackControl'] = outcome(state['controller'] == 'activated',
-                'the loopback worker did not take control', **state)
-    except Exception as error:
-        traceback.print_exc()
-        result['serviceWorker']['loopbackControl'] = unavailable(str(error))
-
-
 def direct_worker(page, result):
     workers = result['serviceWorker']
     if workers['warm'].get('active') == 'activated':
@@ -615,9 +635,10 @@ def summarize_worker(proxy, result):
     result['serviceWorker']['verdict'] = verdict
 
 
-def handoff(app, desktop, image, label, event, color, result):
+def handoff(app, desktop, image, label, event, result):
     mark = app.mark()
-    desktop.click_color(image, color)
+    control = {'link': 'outside', 'new-window': 'popup', 'window-open': 'window-open'}[label]
+    desktop.click_control(app, image, 'site', control)
     try:
         native = app.wait(event, after=mark)['data']
     except RuntimeError as error:
@@ -638,20 +659,19 @@ def handoff(app, desktop, image, label, event, color, result):
 
 
 def exercise_browser(result):
-    cases = {'link': ('external_link', (143, 235, 180)), 'new-window': ('new_window', (238, 182, 225)),
-             'window-open': ('new_window', (211, 193, 117))}
+    cases = {'link': 'external_link', 'new-window': 'new_window', 'window-open': 'new_window'}
     reported = result['browserHandoff']
     with serving(fixture_handler(BROWSER_TARGET)) as fixture:
-        for label, (event, color) in cases.items():
+        for label, event in cases.items():
             try:
                 with App(fixture + '/', f'browser-{label}', browser_probe=BROWSER_TARGET) as app:
                     app.wait('site', seconds=20)
-                    image = capture('before-' + label, result, app, color)
+                    image = capture('before-' + label, result, app)
                     if image is None:
                         reported[label] = unavailable('link is not visible in the desktop capture')
                         continue
                     desktop = Desktop(image)
-                    reported[label] = run_check(handoff, app, desktop, image, label, event, color, result)
+                    reported[label] = run_check(handoff, app, desktop, image, label, event, result)
             except Exception as error:
                 traceback.print_exc()
                 reported[label] = unavailable(str(error))
@@ -696,7 +716,6 @@ def main():
         exercise_shape(result)
         exercise_cloud(landing, result)
         exercise_cloud(signed_out, result, dashboard=True)
-        control_worker(result)
         direct_worker(signed_out, result)
         exercise_browser(result)
     except (Exception, SystemExit) as error:

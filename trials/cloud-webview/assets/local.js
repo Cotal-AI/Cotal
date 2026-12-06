@@ -11,6 +11,10 @@ let sequence = 0;
 let pointer;
 let key;
 function report() {
+  const bounds = Object.fromEntries([input, menuButton, menuItem, terminalPane].map(control => {
+    const { x, y, width, height } = control.getBoundingClientRect();
+    return [control.id, [x, y, width, height]];
+  }));
   document.title = `trial:${JSON.stringify({
     sequence: ++sequence,
     width: innerWidth,
@@ -23,6 +27,7 @@ function report() {
     terminalOutput: terminal?.buffer.active.getLine(1)?.translateToString(true),
     pointer,
     key,
+    bounds,
   })}`;
 }
 

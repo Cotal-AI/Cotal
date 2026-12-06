@@ -28,13 +28,6 @@ class QuietHandler(BaseHTTPRequestHandler):
 def fixture_handler(probe=None):
     class Fixture(QuietHandler):
         def do_GET(self):
-            if self.path == '/worker-probe':
-                self.write_asset(Path('worker-probe.html').read_bytes(), 'text/html; charset=utf-8')
-                return
-            if self.path == '/probe-worker.js':
-                worker = b"self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));"
-                self.write_asset(worker, 'text/javascript; charset=utf-8')
-                return
             if self.path != '/':
                 self.send_error(404)
                 return

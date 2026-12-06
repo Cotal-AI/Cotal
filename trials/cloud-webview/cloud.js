@@ -93,4 +93,13 @@
   if (document.readyState === 'loading') addEventListener('DOMContentLoaded', begin, { once: true });
   else begin();
   window.__trialOffline = () => location.reload();
+  window.__trialOfflineFetch = async () => {
+    try {
+      const response = await fetch(location.pathname, { cache: 'no-store', redirect: 'error' });
+      const body = await response.text();
+      emit('offline-fetch', { ok: response.ok, status: response.status, bodyLength: body.length });
+    } catch (error) {
+      emit('offline-fetch', { ok: false, error: error.name });
+    }
+  };
 })();
