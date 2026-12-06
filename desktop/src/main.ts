@@ -618,7 +618,7 @@ async function runAccountAction(): Promise<void> {
         if (result.localLoginCleared === false) outcomes.push("You're still signed in. Cotal kept the newer sign-in.");
         else {
           if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new Error("Sign-out was not confirmed. Refresh and check before retrying.");
-          logoutNotice = target.localOnly ? localOnlyLogoutNotice(result) : conversationLogoutNotice(result);
+          logoutNotice = target.localOnly ? localOnlyLogoutNotice(result) : conversationLogoutNotice(result, accountHost(target.provider));
           const signedOutSpaces = target.localOnly && Array.isArray(result.disconnectedSpaces) ? result.disconnectedSpaces : target.spaces;
           recordSignedOut(target, signedOutSpaces);
           signedOutSuccess = true;
@@ -1178,6 +1178,10 @@ async function request(body: Request): Promise<Record<string, unknown>> {
   const events = new Channel<Frame>();
   events.onmessage = (frame) => {
     if (visit !== homeVisit) return;
+    if (frame.event === "logout-cleanup" && body.op === "logout") {
+      const message = "Ending saved conversations…";
+      text("account-confirm-copy", message); announce(message); return;
+    }
     if (frame.event === "setup-progress") { setupProgress(frame); return; }
     if (frame.event === "repair-progress") { if (typeof frame.line === "string" && !forTerminal(frame.line)) { text("repair-progress", frame.line); announce(frame.line); } return; }
     if (frame.event !== "login-prompt" || !frame.prompt) return;
