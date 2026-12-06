@@ -74,11 +74,13 @@ test("code 23 readiness and continuity loss are distinct outcomes", () => {
     [[{ kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but 2 agents (writer, reviewer) stopped or were restarted while it was installing."],
     [[{ kind: "manager", name: "team", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but the agent host for team stopped while it was installing."],
     [[{ kind: "manager", name: "team", space: "team", now: "absent" }, { kind: "agent", name: "writer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but the agent host for team stopped while it was installing, and writer stopped with it."],
-    [[{ kind: "manager", name: "team", space: "team", now: "restarted" }, { kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but the agent host for team was restarted while it was installing, and 2 agents (writer, reviewer) stopped with it."],
+    [[{ kind: "manager", name: "team", space: "team", now: "restarted" }, { kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: the agent host for team, writer, reviewer."],
     [[{ kind: "agent", name: "writer", space: "other", now: "absent" }, { kind: "manager", name: "team", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: writer, the agent host for team."],
   ] as const) {
     assert.equal(appliedUpdateSummary(receipt("updated-with-loss", "lost", [...lost]), "0.164.9", undefined), expected);
   }
+  const targetReady = { state: "ready", version: "0.164.9", managers: [], agents: [] };
+  assert.notEqual(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", targetReady), "Checking agent apps…");
 });
 
 test("a program still running from the installation is named as the thing to close, with one Try again", () => {

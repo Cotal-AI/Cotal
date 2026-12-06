@@ -1751,6 +1751,31 @@ export const scenarios = [
       assert.equal(await page.evaluate(() => (window.__renderState.appApplies ?? []).length), 0);
       assert.equal(await page.evaluate(() => (window.__renderState.openedUrls ?? []).length), 0);
     } },
+  { name: "windows-update-continuity-loss", state: { installed: true, signedIn: true, connected: true, platform: "win32",
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "updated-with-loss", continuity: { state: "lost", lost: [{ kind: "agent", name: "writer", space: "acme-team", now: "absent" }] } } },
+    expect: async page => {
+      const sentence = "Cotal 0.156.0 is installed, but writer stopped while it was installing.";
+      assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Updated");
+      assert.equal(await page.locator("#notice").textContent(), sentence);
+      assert.equal(await page.locator("#applied-update").textContent(), sentence);
+      assert.equal(await page.locator("#applied-update-retry").isVisible(), false);
+      assert.equal(await page.locator("#recovery-panel").isVisible(), false);
+    } },
+  ...[false, true].map(retained => ({ name: `windows-update-gap-${retained ? "retained" : "ordinary"}`, state: { installed: true, signedIn: true, connected: true, platform: "win32", statusRefusal: { code: "NOT_RUNNING", message: "The service did not answer." },
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, ...(retained ? { continuity: { state: "pending", before: {} } } : {}) } }, expect: async page => {
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Updating");
+    assert.equal(await page.locator("#connection-description").textContent(), retained ? "Restarting the background service… Your agents keep running." : "Restarting the background service…");
+    assert.equal(await page.locator("#recovery-panel").isVisible(), false);
+  } })),
+  { name: "windows-update-ready-unconfirmed", state: { installed: true, signedIn: true, connected: true, platform: "win32",
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }, expect: async page => {
+    assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Updating");
+  } },
+  ...[false, true].map(autoUpdates => ({ name: `windows-update-legacy-${autoUpdates ? "automatic" : "manual"}`, state: { installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates,
+    appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, code: 20, outcome: "refused", reason: "1 agent is running from this installation." }, appUpdate: { phase: "ready", version: "0.161.0" } }, act: page => page.click("#view-settings"), expect: async page => {
+    assert.equal(await page.locator("#restart-update").isVisible(), true);
+    assert.match(await page.locator("#settings-update-summary").textContent(), autoUpdates ? /Cotal installs it when that agent finishes/ : /Choose Restart to update after that agent finishes/);
+  } })),
   ...[false, true].map(failed => ({ name: `update-starting-spaces${failed ? "-failed" : ""}`, state: {
     installed: true, signedIn: true, autoUpdates: true,
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
