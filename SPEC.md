@@ -8187,6 +8187,8 @@ Unconfirmed authority or storage evidence fails the call without identifying the
 The service rechecks the full returned set for the same issued caller before sending the reply.
 If the visible reply exceeds the broker limit, the entire call is refused as `resource-exhausted`
 with detail `ai.cotal.tags.channel-label-batch-limit`. The client can request fewer names.
+An unavailable discovery or label-store read returns `unavailable` with detail
+`ai.cotal.tags.channel-label-read-failed`.
 
 `labelVersion` starts at zero and advances once per committed edit or channel purge. A mutation
 reports `stored` or `unchanged`. Adding an existing label and removing an absent label are
