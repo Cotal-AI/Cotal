@@ -390,7 +390,6 @@ export class CotalEndpoint extends EventEmitter {
 
   /** Stop the endpoint and close its connection. With `beforeClose`, stop briefly waits for consumer
    *  pumps to yield locally buffered copies before the callback runs; its writes get a bounded flush.
-   *
    *  Every principal serve ends first: its handlers' `signal` aborts, and stop waits for each
    *  handler in flight until its request's deadline at most, so a handler that never settles does
    *  not hold stop open longer than 30 s, the route's cap on a deadline. A reply that comes after
