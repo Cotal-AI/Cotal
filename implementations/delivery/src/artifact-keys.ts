@@ -172,3 +172,11 @@ export function parsePendingKey(key: string): { digest: string; uploadId: string
 
 /** Every possession or reservation row: `<digestToken>.<owner>.<actor>.<uid>`. */
 export const PRINCIPAL_ROW_FILTER = "*.*.*.*";
+
+/** Every digest-index row, of every digest and channel. */
+export const DIGEST_INDEX_ALL = "=d.>";
+
+/** Every channel attachment row: any key of the attachment bucket that is not a digest-index row. */
+export function isAttachmentRowKey(key: string): boolean {
+  return !isIndexKey(key) && !key.startsWith("=");
+}

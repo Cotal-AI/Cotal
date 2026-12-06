@@ -31,17 +31,21 @@ import {
   type ArtifactsListInput, type ArtifactsListOutput, type ArtifactsListRow, type EpCaller, type EpServeContext,
   type ArtifactStore, type ArtifactStoreSpace, type NativeConnectionBinding,
 } from "@cotal-ai/core";
-import { ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, daemonEndpointKey } from "@cotal-ai/workspace";
+import {
+  ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, daemonEndpointKey, readDirectMaterialSnapshot, snapshotMatchesProof, snapshotMaterialReader,
+  type ArtifactStoreResidueRecord,
+} from "@cotal-ai/workspace";
 import { attachmentKeyDigest, channelAttachmentsFilter, concreteChannel } from "./artifact-keys.js";
 import { ArtifactIndex } from "./artifact-index.js";
 import { DirectObjects } from "./artifact-direct-objects.js";
-import { directMaterialReader } from "@cotal-ai/workspace";
 import { ArtifactVerbs, DigestLocks, fenceCallerWith, fenceRefusals } from "./artifact-verbs.js";
 import { readChatEntryForConfirm } from "./artifact-chat-read.js";
 import { startSweeps, UNCONFIRMED_COMMIT_EVENT } from "./artifact-sweep.js";
 import type { DaemonServedEndpoint, ServeScope, StagedStores } from "./endpoint-bind.js";
 import type { ServedEndpointContext } from "./served-endpoints.js";
 import { attachDirect, directDepsOf, directInstalled, directSweepFor, type DirectState } from "./artifact-direct-wire.js";
+import { holdersOf, readIndex, type BoundStore, type HolderKv } from "./artifact-holders.js";
+import { checkOwnership, finishPending, pendingTakeover, StoreChangeRefused, takeOver, type StoreChangeContext } from "./artifact-store-change.js";
 
 /** How often the lease holder sweeps. The lifetimes it enforces are hours and days long. */
 const ARTIFACT_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
@@ -162,26 +166,22 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
     try {
       const data = await reuseOrOpen("data", "artifact-data", ARTIFACT_DATA_CREDS_KIND);
       const sweeper = await reuseOrOpen("sweeper", "artifact-sweeper", ARTIFACT_SWEEPER_CREDS_KIND);
-      const objects = openStore(store, ctx.space, data.nc, sweeper.nc, directMaterialReader(ctx.store, ctx.space));
+      const material = await stageMaterial(store, ctx);
+      const objects = openStore(store, ctx.space, data.nc, sweeper.nc, material);
       await proveStreams(data.nc, artifactIndexStreamNames(ctx.space), "artifact-data");
+      const sweepKv = await holderKv(sweeper.nc, ctx.space);
+      const change: StoreChangeContext = {
+        space: ctx.space, bound: await boundStore(store, ctx.space, material), kv: sweepKv, store: ctx.store,
+        now: () => Date.now(), log: ctx.log, stillOurs,
+      };
+      const ownership = await judgeOwnership(change, installed === undefined, await storedSettings(store, ctx.space, material));
       await objects.prove((what) => stillOurs(`before ${what} of the store's bind proof`));
       await proveStreams(sweeper.nc, artifactIndexStreamNames(ctx.space), "artifact-sweeper");
+      // After the proofs, before anything reads the old marker: the left store's rows go.
+      if (ownership.kind === "finish") await finishPending(change, ownership.record);
+      else if (ownership.kind === "take-over") await takeOver(change);
       const kvmData = new Kvm(data.nc);
-      const set: StoreSet = {
-        data, sweeper,
-        attachScan: await new Kvm(sweeper.nc).open(artifactAttachBucket(ctx.space)),
-        sweepKv: {
-          attach: await new Kvm(sweeper.nc).open(artifactAttachBucket(ctx.space)),
-          possess: await new Kvm(sweeper.nc).open(artifactPossessBucket(ctx.space)),
-          reserve: await new Kvm(sweeper.nc).open(artifactReserveBucket(ctx.space)),
-        },
-        index: new ArtifactIndex({
-          attach: await kvmData.open(artifactAttachBucket(ctx.space)),
-          possess: await kvmData.open(artifactPossessBucket(ctx.space)),
-          reserve: await kvmData.open(artifactReserveBucket(ctx.space)),
-        }),
-        objects,
-      };
+      const set = await storeSet(ctx.space, data, sweeper, sweepKv, kvmData, objects);
       await attachDirect(set, kvmData, ctx.space, direct);
       return {
         install: (scope) => {
@@ -197,16 +197,21 @@ export function artifactsServedEndpoint(ctx: ServedEndpointContext, store: Artif
       };
     } catch (e) {
       for (const nc of opened) await drainAndClose(nc).catch(() => {});
-      throw new Error(`${ARTIFACTS_ENDPOINT}: the store credentials do not prove: ${(e as Error).message}`);
+      if (e instanceof StoreChangeRefused) throw new Error(`${ARTIFACTS_ENDPOINT}: ${e.message}`);
+      throw new Error(`${ARTIFACTS_ENDPOINT}: the store credentials do not prove: ${(e as Error).message}${store.direct === true ? "; rerun `cotal artifacts store bind` if the material is wrong" : ""}`);
     }
   };
 
+  /** delivery-admin `artifactHolders`: a fresh scan, on the installed set's sweeper when one serves,
+   *  otherwise on a connection opened for this request from the stored sweeper credential. */
   const list = listHandler(ctx, () => installed?.attachScan);
 
   return {
     endpoint: ARTIFACTS_ENDPOINT,
     cluster: artifactsClusterArtifacts(),
     stage,
+    holders: () => holdersAnswer(ctx, store, installed?.sweepKv, () => open("artifact-sweeper", ARTIFACT_SWEEPER_CREDS_KIND)),
+    serveExtras: () => proofFailedOf(store, installed?.objects, direct),
     // Every contract command has its handler (SPEC 13.9). Building them installs nothing (E19).
     defs: (scope) => {
       const handlers: Record<string, EpCommandDef["handler"]> = {
@@ -312,6 +317,90 @@ function openStore(store: ArtifactStore, space: string, data: NatsConnection, sw
   if (objects.blockBytes !== store.blockBytes)
     throw new Error(`artifact store "${store.name}" opened with block size ${objects.blockBytes}, not the ${store.blockBytes} it declares`);
   return objects;
+}
+
+/** The handlers' handles over one candidate's two connections. */
+async function storeSet(space: string, data: StoreConn, sweeper: StoreConn, sweepKv: HolderKv, kvmData: Kvm, objects: ArtifactStoreSpace): Promise<StoreSet> {
+  return {
+    data, sweeper,
+    attachScan: await new Kvm(sweeper.nc).open(artifactAttachBucket(space)),
+    sweepKv,
+    index: new ArtifactIndex({
+      attach: await kvmData.open(artifactAttachBucket(space)),
+      possess: await kvmData.open(artifactPossessBucket(space)),
+      reserve: await kvmData.open(artifactReserveBucket(space)),
+    }),
+    objects,
+  };
+}
+
+/** delivery-admin `artifactHolders`: a fresh scan, on the installed set's sweeper when one serves,
+ *  otherwise on a connection opened for this request from the stored sweeper credential. */
+async function holdersAnswer(ctx: ServedEndpointContext, store: ArtifactStore, installedKv: HolderKv | undefined, openSweeper: () => Promise<StoreConn>): Promise<unknown> {
+  if (installedKv !== undefined) return { ...holdersOf(await readIndex(installedKv), Date.now()), serving: store.name };
+  const conn = await openSweeper();
+  try { return { ...holdersOf(await readIndex(await holderKv(conn.nc, ctx.space)), Date.now()), serving: null }; }
+  finally { await drainAndClose(conn.nc).catch(() => {}); }
+}
+
+/** A daily proof that failed after the bind, for the store bound now (keyed by its configId): the
+ *  fields `serveState` adds for a bound set. */
+export function proofFailedOf(store: ArtifactStore, objects: ArtifactStoreSpace | undefined, direct: DirectState): Record<string, unknown> {
+  if (objects === undefined || store.direct !== true) return {};
+  try { return { proofFailed: direct.proofFailedFor === (objects as DirectObjects).direct.configId }; } catch { return {}; }
+}
+
+/** One read of a direct store's material: the proof, the fingerprint check and the installed set all
+ *  use these bytes. A material its last bind proof does not vouch for refuses. */
+async function stageMaterial(store: ArtifactStore, ctx: ServedEndpointContext): Promise<(kind: string) => Promise<string | undefined>> {
+  if (store.direct !== true) return async () => undefined;
+  const snapshot = await readDirectMaterialSnapshot(ctx.store, ctx.space);
+  if (!snapshotMatchesProof(snapshot))
+    throw new StoreChangeRefused(`the stored ${store.name} material does not match its last bind; rerun \`cotal artifacts store bind\``);
+  return snapshotMaterialReader(snapshot);
+}
+
+/** Read-only, before the proof. A pending takeover (initial bind only) is checked and finished after
+ *  the proofs: once finished the index holds nothing, so the bound store owns it. Otherwise an index
+ *  whose owner is not the bound store and that holds anything refuses. Only an initial bind may change
+ *  the index; a hot adoption over another store is refused. */
+async function judgeOwnership(change: StoreChangeContext, initial: boolean, stored: Parameters<typeof checkOwnership>[1]):
+  Promise<{ kind: "serve" } | { kind: "take-over" } | { kind: "finish"; record: ArtifactStoreResidueRecord }> {
+  const record = await pendingTakeover(change);
+  if (record !== undefined) {
+    if (!initial) throw new StoreChangeRefused("a store change is not finished; the last-good store keeps serving until the daemon restarts and finishes it");
+    return { kind: "finish", record };
+  }
+  const ownership = await checkOwnership(change, stored);
+  if (ownership.kind === "take-over" && !initial)
+    throw new StoreChangeRefused("the bound store does not own the space's artifact index; the last-good store keeps serving until the daemon restarts");
+  return { kind: ownership.kind };
+}
+
+/** The three index buckets of `space` on one connection. */
+async function holderKv(nc: NatsConnection, space: string): Promise<HolderKv> {
+  const kvm = new Kvm(nc);
+  return { attach: await kvm.open(artifactAttachBucket(space)), possess: await kvm.open(artifactPossessBucket(space)), reserve: await kvm.open(artifactReserveBucket(space)) };
+}
+
+/** The bound store, as the ownership rule compares it: a direct store by the configId its material
+ *  names, read with no network. A direct store whose material does not inspect refuses the stage, as its
+ *  proof would. */
+async function boundStore(store: ArtifactStore, space: string, material: (kind: string) => Promise<string | undefined>): Promise<BoundStore> {
+  if (store.direct !== true) return { direct: false };
+  const inspected = await store.inspect?.(space, { material });
+  if (inspected?.configId === undefined) throw new Error(`artifact store "${store.name}" names no location it can be compared by`);
+  return { direct: true, configId: inspected.configId };
+}
+
+/** The stored location's settings, for a refusal that names the command to bind it again. */
+async function storedSettings(store: ArtifactStore, space: string, material: (kind: string) => Promise<string | undefined>): Promise<{ configId?: string; bucket?: string; region?: string; endpoint?: string }> {
+  if (store.direct !== true || store.inspect === undefined) return {};
+  try {
+    const i = await store.inspect(space, { material });
+    const str = (v: unknown) => (typeof v === "string" && v !== "" ? v : undefined);
+    return { configId: i.configId, bucket: str(i.settings.bucket), region: str(i.settings.region), endpoint: str(i.settings.endpoint) };
+  } catch { return {}; }
 }
 
 /** One STREAM.INFO per stream, on this connection: each proves the stream exists and this credential may

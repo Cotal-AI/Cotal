@@ -763,6 +763,7 @@ try {
   // ---- the daily proof: a failure stops new links, and a passing proof clears it ----
   {
     const { directSweepFor } = await import("../src/artifact-direct-wire.js");
+    const { proofFailedOf } = await import("../src/artifacts-endpoint.js");
     const state = { charges, proofFailedFor: undefined as string | undefined, restored: true };
     const setLike = { objects, sweepKv: kv, directIndex: dindex };
     const origProve = s3.prove.bind(s3);
@@ -771,10 +772,14 @@ try {
     await hook.direct!(clock);
     await hook.direct!(clock + 25 * 60 * 60 * 1000);
     const failedNow = state.proofFailedFor === s3.configId;
+    // What serveState reports for this bound set, through the function it uses.
+    const reportedFailed = proofFailedOf(s3ArtifactStore, objects, state);
     (s3 as unknown as { prove: typeof origProve }).prove = origProve;
     await hook.direct!(clock + 25 * 60 * 60 * 1000 + 5 * 60 * 1000);
-    check("a failed daily proof refuses new links for that store; the next passing proof clears it",
-      failedNow && state.proofFailedFor === undefined, { failedNow, after: state.proofFailedFor });
+    const reportedCleared = proofFailedOf(s3ArtifactStore, objects, state);
+    check("a failed daily proof refuses new links for that store, and serveState reports proofFailed true; the next passing proof clears both",
+      failedNow && state.proofFailedFor === undefined && reportedFailed.proofFailed === true && reportedCleared.proofFailed === false,
+      { failedNow, after: state.proofFailedFor, reportedFailed, reportedCleared });
   }
 
   // ---- two spaces on one bucket ----
