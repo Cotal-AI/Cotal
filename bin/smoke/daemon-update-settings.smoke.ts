@@ -2,7 +2,7 @@ import strictAssert from "node:assert/strict";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
-import { mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,9 +53,12 @@ try {
   writeFileSync(preferenceFile, malformedPreference, { mode: 0o600 });
   try {
     for (const enabled of [undefined, true]) {
+      writeFileSync(preferenceFile, malformedPreference, { mode: 0o600 });
       const result = await desktopPolicy(enabled);
-      check(!result.ok && result.error.code === "OPERATION_FAILED", "unreadable desktop policy refuses without assuming default-on");
-      check(readFileSync(preferenceFile, "utf8") === malformedPreference, "refused preference request does not overwrite malformed state");
+      check(result.ok && result.result.auto === true && result.result.notify === true, "damaged desktop policy restores defaults");
+      check(result.result.recovered === true && typeof result.result.recoveryBackup === "string", "desktop policy reports the recovery and backup path");
+      const backups = readdirSync(process.env.COTAL_HOME!).filter(name => name.startsWith("update-settings.json.corrupt."));
+      check(backups.some(name => readFileSync(join(process.env.COTAL_HOME!, name), "utf8") === malformedPreference), "damaged preference bytes retained");
     }
   } finally { writeFileSync(preferenceFile, savedPreference, { mode: 0o600 }); }
   for (const key of ["auto", "notify"] as const) for (const enabled of [false, true]) {

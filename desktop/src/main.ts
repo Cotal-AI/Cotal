@@ -248,12 +248,21 @@ async function reinstallAfterStop(): Promise<void> {
   } catch (error) { notice(error instanceof Error ? error.message : String(error), true); }
   finally { reinstallRunning = false; showStage(stage); }
 }
+function showUpdatePolicyRecovery(policy: Record<string, unknown>): void {
+  if (policy.recovered !== true) return;
+  text("settings-message", "Cotal couldn't read your update settings, so it went back to the defaults: automatic updates on and update notices on.");
+  if (typeof policy.recoveryBackup === "string") {
+    text("settings-update-recovery-path", policy.recoveryBackup);
+    el("settings-update-recovery-details").hidden = false;
+  }
+}
 async function readUpdatePolicy(): Promise<void> {
   try {
     const policy = await request({ op: "update-policy" });
     if (typeof policy.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
     autoUpdates = policy.auto;
     notifyUpdates = typeof policy.notify === "boolean" ? policy.notify : undefined;
+    showUpdatePolicyRecovery(policy);
   } catch {
     autoUpdates = "unreadable";
   }
@@ -2208,6 +2217,7 @@ async function settingsAction(body: Request): Promise<void> {
     } else updateStatus = result.update as UpdateStatus | undefined;
     announce("Update preference saved.");
     text("settings-message", "");
+    showUpdatePolicyRecovery(result);
   } catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
   finally { busy = false; refreshGeneration++; renderSettings(); }
 }

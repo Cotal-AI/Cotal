@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
@@ -405,6 +408,41 @@ test("manual updater offers one explicit install even when automatic updates are
     assert.deepEqual(a.applyArgs, [{ explicit: true }]);
     assert.equal(a.node<HTMLInputElement>("update-preference").checked, false);
   } finally { a.dom.window.close(); }
+});
+
+const updatePolicyCli = fileURLToPath(new URL("../../bin/dist/cotal.js", import.meta.url));
+test("damaged update preferences recover through the desktop bridge and keep the switch visible", { skip: !existsSync(updatePolicyCli) && "Build the CLI to exercise the desktop bridge" }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "update-pref-"));
+  const home = join(root, "home"), runtime = join(root, "run");
+  for (const dir of [home, runtime]) mkdirSync(dir, { mode: 0o700 });
+  const env = { ...process.env, HOME: home, COTAL_HOME: home, XDG_RUNTIME_DIR: runtime, XDG_CONFIG_HOME: join(root, "config"), COTAL_TELEMETRY: "off", COTAL_NO_UPDATE_CHECK: "1" };
+  const serviceControl = (request: Request) => {
+    if (request.op !== "update-policy") return undefined;
+    const result = spawnSync(process.execPath, [updatePolicyCli, "daemon", "desktop"], { env, cwd: root, input: JSON.stringify(request) + "\n", encoding: "utf8", timeout: 30_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const frame = JSON.parse(result.stdout.trim().split("\n").at(-1)!);
+    if (!frame.ok) throw new Error(frame.error.message);
+    return frame.result as Record<string, unknown>;
+  };
+  const a = await app({ installed: true, connected: true, appUpdate: { phase: "current" }, serviceControl });
+  try {
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("update-preference-switch").hidden, false, "healthy positive control");
+    const damaged = Buffer.from([0xff, 0x7b]);
+    writeFileSync(join(home, "update-settings.json"), damaged, { mode: 0o600 });
+    await a.click("check-updates");
+    assert.equal(a.node("update-preference-switch").hidden, false);
+    assert.equal(a.node<HTMLInputElement>("update-preference").checked, true);
+    assert.equal(a.node("check-updates").textContent, "Check now");
+    assert.equal(a.node("settings-message").textContent, "Cotal couldn't read your update settings, so it went back to the defaults: automatic updates on and update notices on.");
+    const backup = readdirSync(home).find(name => name.startsWith("update-settings.json.corrupt."));
+    assert.ok(backup);
+    assert.equal(a.node("settings-update-recovery-details").hidden, false);
+    assert.equal(a.node<HTMLDetailsElement>("settings-update-recovery-details").open, false);
+    assert.equal(a.node("settings-update-recovery-path").textContent, join(home, backup));
+    assert.deepEqual(readFileSync(join(home, backup)), damaged);
+  } finally { a.dom.window.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
 test("an unreadable automatic update preference is not off and does not block explicit installation", async () => {
