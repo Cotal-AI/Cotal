@@ -13,14 +13,15 @@ import { toNodeHandler } from "better-auth/node";
 import { bearer, deviceAuthorization, jwt } from "better-auth/plugins";
 import { decodeJwt } from "jose";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { dialerFor, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, resolveService, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
-import { userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { createSpaceAuth, dialerFor, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, resolveService, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
+import { authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
 import { establishIdpSession } from "../src/login.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { loadAuthServiceInfo, loadCalloutAuth, loadServiceKeys } from "../src/store.js";
 import { approveDevice } from "./_device-approval.js";
+import { checkDisplayLabelBrokerFaults } from "./_display-label-broker-faults.js";
 
 const suite = createSuite();
 const run = promisify(execFile);
@@ -69,11 +70,14 @@ async function signUp(name: string) {
   return { sub: response.user.id, cookie: headers.get("set-cookie")!.split(";")[0]! };
 }
 
-async function connectAs(person: Awaited<ReturnType<typeof signUp>>, caller: EpCaller) {
+async function idpTokenFor(person: Awaited<ReturnType<typeof signUp>>) {
   const jwtRes = await fetch(`${base}/token`, { headers: { cookie: person.cookie } });
   assert.equal(jwtRes.status, 200);
-  const { token: idpToken } = await jwtRes.json() as { token: string };
-  return connectIssued(caller, { idpToken, actor: caller.actor });
+  return (await jwtRes.json() as { token: string }).token;
+}
+
+async function connectAs(person: Awaited<ReturnType<typeof signUp>>, caller: EpCaller) {
+  return connectIssued(caller, { idpToken: await idpTokenFor(person), actor: caller.actor });
 }
 
 async function connectIssued(caller: EpCaller, proof: Record<string, string>) {
@@ -178,6 +182,20 @@ try {
   assert.equal(open.code, 0, open.out);
   const unsupported = await cli("tags", "list", channel, "--space", space, "--json");
   suite.check("the built CLI names unsupported open mode", unsupported.code === 2 && /display labels/i.test(unsupported.out), unsupported);
+  const staticSpace = `${space}-static`;
+  const staticRoot = join(temp, "static");
+  mkdirSync(authDir(staticRoot), { recursive: true, mode: 0o700 });
+  saveSpaceAuth(authDir(staticRoot), await createSpaceAuth(staticSpace));
+  const priorHome = process.env.COTAL_HOME;
+  try {
+    process.env.COTAL_HOME = home;
+    recordMesh({ space: staticSpace, server: `nats://127.0.0.1:${await freePort()}`, root: staticRoot, mode: "auth", ts: new Date().toISOString() });
+  } finally {
+    if (priorHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = priorHome;
+  }
+  const staticResult = await cli("tags", "list", channel, "--space", staticSpace, "--json");
+  suite.check("the built CLI names unsupported static mode", staticResult.code === 2 && /display labels/i.test(staticResult.out), staticResult);
   const down = await cli("down", "--yes");
   assert.ok(down.code === 0 || down.code === 4, down.out);
   const up = await cli("up", "--user-auth", "--idp", base, "--detach", "--no-manager", "--server", server, "--space", space);
@@ -245,6 +263,7 @@ try {
   const restored = await cli("tags", "list", channel, "--json");
   suite.check("plain removal preserves labels and version on name reuse", restored.code === 0 && /"labelVersion":5/.test(restored.out) &&
     /"labels":\["managed","status:new"\]/.test(restored.out), restored);
+  await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check);
 } catch (error) {
   suite.check("display labels live fixture completed", false, error);
 } finally {

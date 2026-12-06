@@ -277,6 +277,8 @@ export interface OpenAuthAuthorityPlaneOptions extends AuthServiceRuntimeOptions
    *  connections so a test can force the mid-life fencing path (a non-reconnecting connection has
    *  no natural failure to inject). Production compositions never set this. */
   probePlaneDeath?: (kill: { ledger: () => Promise<void>; records: () => Promise<void> }) => void;
+  /** Private writer observation for broker fault rehearsal. */
+  probeDisplayLabelWriter?: (nc: NatsConnection) => void;
   /** The composition's local manager instance, read per selection. The plane never resolves a
    *  workspace root itself: the CLI wrapper passes its root's persisted identity, and a hosted
    *  context passes none, so only remote manager gates can be candidates. Absent means none. */
@@ -578,7 +580,8 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   // scanner exactly like the boot resume); the listener only authorizes (subject attribution +
   // the FRESH space-manager-lease holder check) and dispatches.
   const labelWiring = { onConnection, server, space, dataAccount, log };
-  const labels = await openDisplayLabelService({ ...labelWiring, dir: opts.dir, issuer, registry: barrierReg, reader: () => reader.current(), refuse: () => refuseIfFenced() });
+  const labels = await openDisplayLabelService({ ...labelWiring, dir: opts.dir, issuer, registry: barrierReg,
+    reader: () => reader.current(), refuse: () => refuseIfFenced() }, opts.probeDisplayLabelWriter);
   unwind.push(labels.close);
   const { grant: authServeGrant } = await registerAuthSurface(labelWiring, opts.identityRoot, opts.identityStore);
   const authAdmin = await openAuthAdminListener({ ...labelWiring, reg: barrierReg, retirement, barrierFlight: retirementFlights, instanceId: authServeGrant.instanceId, epoch: authServeGrant.epoch, grant: authServeGrant, labels: labels.handlers });

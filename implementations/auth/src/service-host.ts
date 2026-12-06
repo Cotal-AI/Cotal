@@ -437,6 +437,8 @@ export async function startAuthService(inputs: HostedContextInputs & {
   /** Trusted-host only: connects a minute per actor, per owner and per client host whose bearer
    *  does not verify. Absent fields keep the defaults, 60, 600 and 60. No CLI flag sets it. */
   connectLimits?: Partial<ConnectLimits>;
+  /** Private broker fault rehearsal. The daemon CLI does not set it. */
+  probeDisplayLabelWriter?: OpenAuthAuthorityPlaneOptions["probeDisplayLabelWriter"];
 }): Promise<AuthServiceHandle> {
   if (!inputs.context?.accountPublicKey || !inputs.context.lifecycleUid || !inputs.space || !inputs.servers || !inputs.stateDir)
     throw new Error("auth-service: hosted context needs an account, lifecycle, space, server and stateDir");
@@ -483,6 +485,7 @@ export async function startAuthService(inputs: HostedContextInputs & {
     ...(inputs.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: inputs.registryCredentialTtlSeconds } : {}),
     ...(inputs.calloutLimits !== undefined ? { calloutLimits: inputs.calloutLimits } : {}),
     ...(inputs.connectLimits !== undefined ? { connectLimits: inputs.connectLimits } : {}),
+    ...(inputs.probeDisplayLabelWriter !== undefined ? { probeDisplayLabelWriter: inputs.probeDisplayLabelWriter } : {}),
   });
   return { ...started.handle, readiness: (): HostedServiceState => ({ ...started.status(), context: inputs.context }) };
 }
@@ -494,6 +497,7 @@ type AuthContextEnd = { kind: "fenced"; cause: string } | { kind: "broker"; caus
 type AuthContextStatus = { state: "ready" | "draining" } | { state: "unavailable"; cause: string };
 
 interface AuthContextOptions extends AuthServiceRuntimeOptions {
+  probeDisplayLabelWriter?: OpenAuthAuthorityPlaneOptions["probeDisplayLabelWriter"];
   toolResultConsents?: ToolResultConsentSignerOptions;
   space: string;
   server: string;
@@ -599,6 +603,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     sessionCalloutTimeoutMs: o.calloutLimits?.authTimeoutMs ?? 2000,
     ...(o.registry !== undefined ? { registry: o.registry, registryStore: secrets } : {}),
     ...(o.registryCredentialTtlSeconds !== undefined ? { registryCredentialTtlSeconds: o.registryCredentialTtlSeconds } : {}),
+    ...(o.probeDisplayLabelWriter !== undefined ? { probeDisplayLabelWriter: o.probeDisplayLabelWriter } : {}),
   }, onConnection);
   let nc: NatsConnection | undefined;
   let http: ReturnType<typeof createServer> | undefined;

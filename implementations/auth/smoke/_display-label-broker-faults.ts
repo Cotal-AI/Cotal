@@ -1,0 +1,189 @@
+import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as timeout } from "node:timers/promises";
+import { jetstreamManager } from "@nats-io/jetstream";
+import type { NatsConnection } from "@nats-io/transport-node";
+import { decodeJwt } from "jose";
+import { dialerFor, invokeCommand, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller,
+  resolveService, setupSpaceStreams, standaloneConnectOpts, channelBucket, type EpCaller } from "@cotal-ai/core";
+import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, startAuthService } from "../src/index.js";
+import { openAuthorityClient } from "../src/authority-client.js";
+import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
+
+type Check = (name: string, cond: boolean, detail?: unknown) => void;
+type Caller = Awaited<ReturnType<typeof connectPerson>>;
+type Account = Awaited<ReturnType<typeof startHostedAuthFixture>>["accounts"][number];
+type Service = Awaited<ReturnType<typeof startAuthService>>;
+
+const channel = "faults.labels";
+
+async function connectPerson(a: Account, server: string, service: Service, caller: EpCaller, idpToken: string) {
+  const res = await fetch(`${service.url}/exchange`, {
+    method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service.cap}` },
+    body: JSON.stringify({ idpToken, actor: caller.actor }),
+  });
+  assert.equal(res.status, 200);
+  const { token } = await res.json() as { token: string };
+  const opts = standaloneConnectOpts({ bearer: token, sentinelCreds: a.sentinelCreds, tls: false });
+  const nc = await dialerFor(server)({ ...opts, servers: server, reconnect: false });
+  try {
+    const issued = await registryListingCaller(nc, a.space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
+    assert.ok(issued);
+    const resolved = await resolveService(nc, a.space, "auth", caller, { commands: ["label-add", "label-list"] });
+    return { nc, call: (tag?: string) => invokeCommand(nc, a.space, resolved, tag === undefined ? "label-list" : "label-add",
+      { channel, ...(tag === undefined ? {} : { tag }) }, { caller: issued, noInstanceRepair: true, deadlineMs: 8000 }) };
+  } catch (error) { await nc.close(); throw error; }
+}
+
+function hold() {
+  let release!: () => void;
+  let entered!: () => void;
+  const paused = new Promise<void>(resolve => { entered = resolve; });
+  const resumed = new Promise<void>(resolve => { release = resolve; });
+  const wait = async () => {
+    entered();
+    await Promise.race([resumed, timeout(7000, undefined, { ref: false }).then(() => { throw new Error("display label fault hold expired"); })]);
+  };
+  return { release, paused, wait };
+}
+
+async function exerciseFaults(writer: NatsConnection, a: Account, alpha: Caller, beta: Caller, setTags: (enabled: boolean) => void, check: Check) {
+  const original = writer.request;
+  const writeSubject = `$KV.cotal_display_labels_${a.space}.channel.${channel}`;
+  let writes = 0;
+  let loseAck = true;
+  let afterPublish = hold();
+  let beforePublish: ReturnType<typeof hold> | undefined;
+  writer.request = async (subject, data, opts) => {
+    if (subject !== writeSubject) return original.call(writer, subject, data, opts);
+    writes++;
+    await beforePublish?.wait();
+    const ack = await original.call(writer, subject, data, opts);
+    if (loseAck) throw new Error("fixture withheld the actual broker acknowledgement");
+    await afterPublish.wait();
+    return ack;
+  };
+  try {
+    const lost = (await alpha.call("lost")).reply;
+    const readback = (await beta.call()).reply;
+    check("a lost broker acknowledgement is unknown, with no replay", lost.ok === false && lost.error?.outcome === "unknown" && writes === 1, lost);
+    check("a fresh caller observes the edit after its lost acknowledgement", readback.ok &&
+      JSON.stringify(readback.data) === JSON.stringify({ channel, labelVersion: 1, labels: ["lost"] }), readback);
+
+    loseAck = false;
+    afterPublish = hold();
+    const pending = alpha.call("committed");
+    await Promise.race([afterPublish.paused, pending.then(() => { throw new Error("label edit did not hit the broker hold"); })]);
+    setTags(false);
+    afterPublish.release();
+    const refusal = (await pending).reply;
+    check("post-commit withdrawal replaces the held success reply with a refusal", refusal.ok === false &&
+      refusal.error?.code === "permission-denied" && refusal.error.outcome === "executed" && refusal.data === undefined && !alpha.nc.isClosed(), refusal);
+    const committed = (await beta.call()).reply;
+    check("the refused reply leaves the second label committed", committed.ok &&
+      JSON.stringify(committed.data) === JSON.stringify({ channel, labelVersion: 2, labels: ["committed", "lost"] }), committed);
+    const jsm = await jetstreamManager(writer);
+    const entry = await jsm.streams.getMessage(`KV_cotal_display_labels_${a.space}`, { last_by_subj: writeSubject });
+    const record = entry?.json<{ version: number; audit: { tag: string; principal: { kind: string } } }>();
+    check("the post-commit refusal preserves the edit's audit", record?.version === 2 && record.audit.tag === "committed" &&
+      record.audit.principal.kind === "person" && Number(writes) === 2, record);
+    setTags(true);
+    await checkHeldRead(writer, a, alpha, beta, setTags, check);
+    setTags(true);
+    await checkBeforeCommit(writer, a, alpha, beta, setTags, check);
+    setTags(true);
+    beforePublish = hold();
+    const admitted = alpha.call("already-admitted");
+    await Promise.race([beforePublish.paused, admitted.then(() => { throw new Error("admitted edit did not hit the broker hold"); })]);
+    setTags(false);
+    beforePublish.release();
+    const admittedRefusal = (await admitted).reply;
+    const admittedReadback = (await beta.call()).reply;
+    check("a write already admitted may commit after withdrawal; its reply is refused", admittedRefusal.error?.code === "permission-denied" &&
+      admittedRefusal.error.outcome === "executed" && admittedReadback.ok &&
+      (admittedReadback.data as { labelVersion?: number }).labelVersion === 3, { admittedRefusal, admittedReadback });
+  } finally { beforePublish?.release(); afterPublish.release(); writer.request = original; }
+}
+
+async function checkBeforeCommit(writer: NatsConnection, a: Account, alpha: Caller, beta: Caller, setTags: (enabled: boolean) => void, check: Check) {
+  const original = writer.request;
+  const inspect = hold();
+  const get = `$JS.API.STREAM.MSG.GET.KV_cotal_display_labels_${a.space}`;
+  writer.request = async (subject, data, opts) => {
+    const reply = await original.call(writer, subject, data, opts);
+    if (subject === get) await inspect.wait();
+    return reply;
+  };
+  try {
+    const pending = alpha.call("not-admitted");
+    await Promise.race([inspect.paused, pending.then(() => { throw new Error("label edit did not hit the read hold"); })]);
+    setTags(false);
+    inspect.release();
+    const refusal = (await pending).reply;
+    check("withdrawal before write admission refuses without a committed edit", refusal.error?.code === "permission-denied" &&
+      refusal.error.outcome === "not-executed", refusal);
+  } finally { inspect.release(); writer.request = original; }
+  const readback = (await beta.call()).reply;
+  check("never-admitted edit did not move the version or write an audit", readback.ok &&
+    (readback.data as { labelVersion?: number }).labelVersion === 2, readback);
+}
+
+async function checkHeldRead(writer: NatsConnection, a: Account, alpha: Caller, beta: Caller, setTags: (enabled: boolean) => void, check: Check) {
+  const original = writer.request;
+  const inspect = hold();
+  const get = `$JS.API.STREAM.MSG.GET.KV_cotal_display_labels_${a.space}`;
+  writer.request = async (subject, data, opts) => {
+    const reply = await original.call(writer, subject, data, opts);
+    if (subject === get) await inspect.wait();
+    return reply;
+  };
+  try {
+    const pending = alpha.call();
+    await Promise.race([inspect.paused, pending.then(() => { throw new Error("label list did not hit the broker hold"); })]);
+    setTags(false);
+    inspect.release();
+    const refusal = (await pending).reply;
+    check("a held list repeats authorization and releases no label state", refusal.ok === false &&
+      refusal.error?.code === "permission-denied" && refusal.error.outcome === "not-executed" && refusal.data === undefined, refusal);
+  } finally { inspect.release(); writer.request = original; }
+  const readback = (await beta.call()).reply;
+  check("the still-authorized caller can read the original version after the refused list", readback.ok &&
+    (readback.data as { labelVersion?: number }).labelVersion === 2, readback);
+}
+
+export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToken: string, betaToken: string, check: Check) {
+  const fixture = await startHostedAuthFixture("tags-fault", 1);
+  const a = fixture.accounts[0]!;
+  let service: Service | undefined;
+  let writer: NatsConnection | undefined;
+  const callers: Caller[] = [];
+  try {
+    const dataAccount = { pub: a.accountPublicKey, signingSeed: a.auth.account.signingSeed! };
+    writeFileSync(join(a.stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${idpOrigin}/api/auth`, issuer: idpOrigin,
+      audience: idpOrigin, jwksUri: `${idpOrigin}/api/auth/jwks` }), { mode: 0o600 });
+    await setupSpaceStreams({ space: a.space, servers: fixture.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
+    const secret = (await loadOwnerSecret(a.store, a.space))!;
+    const grant = (token: string, scope: string[], lifecycleUid = mintLifecycleUid()) => {
+      const owner = deriveOwnerForIdpSubject(secret, idpOrigin, decodeJwt(token).sub!);
+      grantActor(a.stateDir, { owner, actor: "cli", lifecycleUid, scope, allowSubscribe: [channel], allowPublish: [] });
+      return { owner, actor: "cli", uid: lifecycleUid };
+    };
+    const alpha = grant(alphaToken, ["tags"]), beta = grant(betaToken, ["tags"]);
+    service = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() },
+      space: a.space, servers: fixture.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity,
+      probeDisplayLabelWriter: nc => { writer = nc; } });
+    const channelKey = `$KV.${channelBucket(a.space)}.${channel}`;
+    const registry = await openAuthorityClient({ server: fixture.servers, space: a.space, dataAccount, log: console.error,
+      label: "smoke:label-channel", grants: id => ({ publish: [channelKey], subscribe: [`_INBOX_${id}.>`] }) });
+    try { await registry.nc.request(channelKey, new TextEncoder().encode("{}"), { timeout: 3000 }); }
+    finally { await registry.close(); }
+    const first = await connectPerson(a, fixture.servers, service, alpha, alphaToken); callers.push(first);
+    const second = await connectPerson(a, fixture.servers, service, beta, betaToken); callers.push(second);
+    assert.ok(writer);
+    await exerciseFaults(writer, a, first, second, enabled => { grant(alphaToken, enabled ? ["tags"] : [], alpha.uid); }, check);
+  } finally {
+    await Promise.all(callers.map(caller => caller.nc.close()));
+    try { await service?.close(); } finally { await fixture.close(); }
+  }
+}

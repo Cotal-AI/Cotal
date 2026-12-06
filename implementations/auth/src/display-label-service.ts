@@ -2,6 +2,7 @@ import { assertInboxConnId, channelBucket, chatStream, chatSubject, DEV_OWNER, D
   isStreamNotFound, mintLifecycleUid, newIdentity, principalKey, recordsBucket, registerServingInstance,
   subjectMatches, validateChannelConfig, type EpServeContext, type SecretStore } from "@cotal-ai/core";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { createAuthInstanceIdentity } from "@cotal-ai/workspace";
 import type { AuthorityClientOpts } from "./authority-client.js";
 import { openAuthorityClient, registrationExecutorGrants } from "./authority-client.js";
@@ -87,8 +88,6 @@ function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnTyp
 function namedAuthorityError(error: unknown, outcome: "executed" | "not-executed" | "unknown"): EpEnvelopeError {
   if (error instanceof EpEnvelopeError && error.code === "permission-denied")
     return new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, outcome);
-  if (error instanceof EpEnvelopeError && error.code === "unimplemented")
-    return new EpEnvelopeError("unimplemented", error.message, undefined, outcome);
   return new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, outcome);
 }
 
@@ -102,11 +101,12 @@ function labelRefusal(reason: string, outcome: "executed" | "not-executed" | "un
   return new EpEnvelopeError("bad-request", `Display labels refused this request (${reason}).`, undefined, outcome);
 }
 
-export async function openDisplayLabelService(wiring: Wiring) {
+export async function openDisplayLabelService(wiring: Wiring, probe?: (nc: NatsConnection) => void) {
   const client = await openAuthorityClient({ ...wiring, label: `cotal:display-labels:${wiring.space}`, grants: (id) => grants(wiring.space, id) });
   try {
     const records = await jetstreamManager(client.nc);
     const labels = await openDisplayLabels(client.nc, wiring.space);
+    probe?.(client.nc);
     const handlers = Object.fromEntries((Object.keys(DISPLAY_LABEL_COMMANDS) as Array<keyof typeof DISPLAY_LABEL_COMMANDS>).map(action =>
       [DISPLAY_LABEL_COMMANDS[action], labelHandler({ ...wiring, records }, labels, action)])) as Omit<AuthServiceHandlers, "retireLifecycle">;
     return { handlers, close: client.close };
