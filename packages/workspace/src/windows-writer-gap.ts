@@ -68,6 +68,13 @@ function trusted(sid: string, self: string): boolean {
   return sid === self || sid === SYSTEM || sid === ADMINISTRATORS || sid === TRUSTED_INSTALLER;
 }
 
+/** Who may own a private entry: this account, or Administrators or SYSTEM. A first run from an administrator session leaves the
+ *  group as owner of what the account creates. TrustedInstaller is trusted above an entry and in access lists but never owns one
+ *  of Cotal's, so it is not accepted here. */
+function privateOwner(owner: string, self: string): boolean {
+  return owner === self || owner === ADMINISTRATORS || owner === SYSTEM;
+}
+
 function names(mask: number): string {
   const parts: string[] = [];
   if (mask & (FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES)) parts.push("write");
@@ -98,8 +105,8 @@ function untrustedRights(security: WindowsSecurity, self: string, rights: number
 
 /** Why another account could write or replace the entry, or undefined when it could not. `chain` is
  *  the entry first and then every folder above it up to the root, each read with
- *  {@link WindowsSecurity}. `self` is this account's SID. `requireEntryOwner` also requires this
- *  account to own the entry and checks delete-child rights on the entry itself.
+ *  {@link WindowsSecurity}. `self` is this account's SID. `requireEntryOwner` marks the entry as private: its owner must be this
+ *  account, Administrators or SYSTEM, and delete-child rights on the entry itself are checked.
  *
  *  What it covers: another local account, or a group such as Users or Everyone, holding a right that
  *  writes the entry (write, append, attributes, EA, DELETE, WRITE_DAC, WRITE_OWNER), or one that
@@ -124,7 +131,7 @@ export function windowsWriterGap(chain: readonly { path: string; security: Windo
     const entry = index === 0;
     const privateEntry = entry && requireEntryOwner;
     if (security.reparse) return { path, reason: "is a link, junction or other reparse point" };
-    const ownerAllowed = privateEntry ? security.owner === self : trusted(security.owner, self);
+    const ownerAllowed = privateEntry ? privateOwner(security.owner, self) : trusted(security.owner, self);
     if (!ownerAllowed) return { path, reason: "is owned by another account" };
     const entryRights = privateEntry && security.directory ? ENTRY_RIGHTS | FILE_DELETE_CHILD : ENTRY_RIGHTS;
     const own = untrustedRights(security, self, entry ? entryRights : ANCESTOR_RIGHTS);
