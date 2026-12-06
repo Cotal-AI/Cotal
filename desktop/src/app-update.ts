@@ -19,6 +19,14 @@ export interface AppUpdateReceipt {
   phase: "installing" | "installed" | "failed";
   reopen: boolean;
   reason?: string;
+  /** Epoch ms until which an installed update may still be handing the service over; set by the native session, absent when its time was unusable. */
+  handoverUntil?: number;
+}
+
+/** What Repair is told while an installed update may still be handing the service over, or nothing. */
+export function handoverFact(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, now: number): { target: string; until: number } | undefined {
+  if (receipt?.phase !== "installed" || receipt.target !== appVersion || typeof receipt.handoverUntil !== "number" || !Number.isSafeInteger(receipt.handoverUntil) || receipt.handoverUntil <= now) return undefined;
+  return { target: receipt.target, until: receipt.handoverUntil };
 }
 
 /** Setup found a program from this installation still running that it neither started nor may end, such

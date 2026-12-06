@@ -12,6 +12,23 @@ pub struct Receipt {
     #[serde(default)]
     pub relaunch_pending: bool,
     pub reason: Option<String>,
+    /// Until when an installed update may still be handing the background service over (epoch ms). Never read from or
+    /// kept in the file: the session sets it from the file's modification time when it takes the receipt.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub handover_until: Option<u64>,
+}
+/// How long after an update result was written the background service may take to answer, and so how long Repair leaves it alone.
+pub const HANDOVER_PENDING_MS: u64 = 60_000;
+/// How far in the future a result time may be before the clock is taken to have moved and the time is not used.
+/// File times can be rounded up by a second or two; five seconds covers that and little more.
+pub const CLOCK_TOLERANCE_MS: u64 = 5_000;
+
+/// The deadline for a result written at `modified_ms`, read at `now_ms`. A missing time, or one in the future beyond the
+/// tolerance, gives none, so the guard never applies. A time inside the tolerance counts as now, so it never extends the wait.
+pub fn handover_until(modified_ms: Option<u64>, now_ms: u64) -> Option<u64> {
+    let modified = modified_ms?;
+    if modified > now_ms.saturating_add(CLOCK_TOLERANCE_MS) { return None; }
+    Some(modified.min(now_ms).saturating_add(HANDOVER_PENDING_MS))
 }
 fn unique() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -36,7 +53,11 @@ pub fn read(path: &Path) -> Result<Option<Receipt>, String> {
 /// A durable result belongs to one app session, including an invalid result from another version.
 pub fn take_session(path: &Path) -> Result<Option<Receipt>, String> {
     match read(path) {
-        Ok(Some(receipt)) => {
+        Ok(Some(mut receipt)) => {
+            let modified = fs::metadata(path).and_then(|meta| meta.modified()).ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|elapsed| elapsed.as_millis() as u64);
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+            receipt.handover_until = if receipt.phase == "failed" { None } else { handover_until(modified, now) };
             fs::remove_file(path).map_err(|error| format!("Desktop update result could not be cleared: {error}"))?;
             Ok(Some(receipt))
         }
@@ -148,11 +169,34 @@ pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
+    fn the_handover_deadline_is_the_result_time_plus_the_constant_and_never_later_than_that_from_now() {
+        let now = 1_800_000_000_000;
+        assert_eq!(handover_until(Some(now - 10_000), now), Some(now - 10_000 + HANDOVER_PENDING_MS));
+        assert_eq!(handover_until(Some(now), now), Some(now + HANDOVER_PENDING_MS));
+        assert_eq!(handover_until(Some(now + CLOCK_TOLERANCE_MS), now), Some(now + HANDOVER_PENDING_MS), "a time inside the tolerance counts as now");
+        assert_eq!(handover_until(Some(now + CLOCK_TOLERANCE_MS + 1), now), None, "a time beyond the tolerance is a moved clock");
+        assert_eq!(handover_until(None, now), None);
+        assert!(handover_until(Some(now - 3 * 86_400_000), now).unwrap() < now, "a days-old result has an expired deadline");
+    }
+    #[test]
+    fn a_session_receipt_carries_its_deadline_but_the_file_never_does() {
+        let root = std::env::temp_dir().join(format!("cotal-receipt-deadline-{}", unique()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("receipt.json");
+        let receipt = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "installed".into(), reopen: true, relaunch_pending: true, reason: None, handover_until: None };
+        write(&path, &receipt).unwrap();
+        let taken = take_session(&path).unwrap().unwrap();
+        assert!(taken.handover_until.is_some_and(|until| until > 5), "set from the file time, not from the file contents");
+        fs::write(&path, br#"{"schema":1,"from":"a","target":"b","phase":"installed","reopen":true,"relaunchPending":true,"reason":null,"handoverUntil":5}"#).unwrap();
+        assert!(take_session(&path).is_err(), "a file that names the deadline is not a receipt");
+        fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
     fn result_is_consumed_once_and_bad_result_moved_aside() {
         let root = std::env::temp_dir().join(format!("cotal-result-{}", unique()));
         fs::create_dir(&root).unwrap();
         let path = root.join("desktop-apply.json");
-        let receipt = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "installed".into(), reopen: true, relaunch_pending: true, reason: None };
+        let receipt = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "installed".into(), reopen: true, relaunch_pending: true, reason: None, handover_until: None };
         write(&path, &receipt).unwrap();
         assert_eq!(take_session(&path).unwrap().unwrap().target, "0.164.9");
         assert!(take_session(&path).unwrap().is_none());
@@ -167,14 +211,14 @@ mod tests {
         let root = std::env::temp_dir().join(format!("cotal-result-{}", unique()));
         fs::create_dir(&root).unwrap();
         let path = root.join("desktop-apply.json");
-        let mut receipt = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "failed".into(), reopen: false, relaunch_pending: false, reason: Some("test".into()) };
+        let mut receipt = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "failed".into(), reopen: false, relaunch_pending: false, reason: Some("test".into()), handover_until: None };
         write(&path, &receipt).unwrap(); clear_failed(&path).unwrap(); assert!(!path.exists());
         receipt.phase = "installed".into(); write(&path, &receipt).unwrap(); clear_failed(&path).unwrap(); assert!(path.exists());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn windows_setup_result_reconciles_installed_and_refused_receipts() {
-        let base = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "installing".into(), reopen: false, relaunch_pending: true, reason: None };
+        let base = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "installing".into(), reopen: false, relaunch_pending: true, reason: None, handover_until: None };
         let updated = serde_json::json!({"schema":1,"outcome":"updated","code":0,"message":"Cotal 0.164.9 is installed and its background service is running.","toVersion":"0.164.9"});
         let (installed, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&updated)));
         assert_eq!(installed.phase, "installed");
