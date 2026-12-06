@@ -23,9 +23,6 @@ check("the same serve written in another order or with a repeat reads the same, 
   JSON.stringify(parseDeliveryHostManifest(v2([{ space: "a", serve: ["artifacts", "artifacts"] }])).settings.get("a")) === '{"serve":["artifacts"]}');
 
 for (const [label, serve] of [
-  ["a list inside one string", ["artifacts,"]],
-  ["two names in one string", ["artifacts,artifacts"]],
-  ["a padded name", [" artifacts"]],
   ["an empty name", [""]],
   ["an explicit null", null],
   ["a string instead of a list", "artifacts"],
@@ -37,12 +34,13 @@ for (const [label, serve] of [
 check("an unknown field in an entry is refused by name", /unknown field\(s\) port/.test(refusal(v2([{ space: "a", port: 1 }]))));
 check("a version 2 entry in a version 1 file is refused by name", /is a version 2 entry, so set "version": 2/.test(refusal('{"version":1,"spaces":[{"space":"a"}]}')));
 
-// The names themselves are checked at the lane's open, element by element, so the parser accepts a
-// well-formed name nobody serves and the lane refuses it alone.
-check("a well-formed name nobody serves passes the parser, for the lane to refuse at its open",
-  refusal(v2([{ space: "a", serve: ["nope"] }])) === "ok");
-const atOpen = (() => { try { checkServeNames(["nope"], SERVED_ENDPOINT_NAMES); return "ok"; } catch (e) { return (e as Error).message; } })();
-check("at the lane's open an unknown name is refused by name, never split or trimmed", /serve "nope": this daemon serves only artifacts/.test(atOpen), atOpen);
+// The names themselves are checked at the lane's open, element by element and never split or trimmed,
+// so the parser accepts any non-empty string and only that lane refuses a name nobody serves.
+const atOpen = (names: string[]) => { try { checkServeNames(names, SERVED_ENDPOINT_NAMES); return "ok"; } catch (e) { return (e as Error).message; } };
+for (const [label, name] of [["a name nobody serves", "nope"], ["a list inside one string", "artifacts,"], ["two names in one string", "artifacts,artifacts"], ["a padded name", " artifacts"]] as const) {
+  check(`${label} passes the parser and is refused at the lane's open by its own name, unsplit`,
+    refusal(v2([{ space: "a", serve: [name] }])) === "ok" && atOpen([name]).includes(`serve ${JSON.stringify(name)}: this daemon serves only artifacts`), atOpen([name]));
+}
 check("the package root exports the settings the host runs, with a version 1 default of no endpoint",
   JSON.stringify(deliveryLaneSettings.version1) === '{"serve":[]}');
 finish();

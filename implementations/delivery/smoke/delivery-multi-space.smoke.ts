@@ -613,6 +613,16 @@ async function suite(): Promise<void> {
     check("a version 2 manifest that changes only A's serve reopens A alone, and B, whose settings are the version 1 default, keeps its lane",
       aReopened && opensOf(B) === before.b, { before, after: { a: opensOf(A), b: opensOf(B) } });
     check("an unknown endpoint name refuses that lane alone, by name, at its open", dRefused, host.text().slice(-1500));
+    // A delimiter inside one name is still one name: D's entry ["artifacts,"] reaches D's lane unsplit and
+    // is refused there, while the manifest stays valid, so the healthy sibling's change still applies.
+    {
+      const bOpensBefore = opensOf(B);
+      writeManifest(JSON.stringify({ version: 2, spaces: [{ space: A, serve: ["artifacts"] }, { space: B, serve: [] }, { space: D, serve: ["artifacts,"] }] }));
+      const dSmuggled = await until(() => host.text().includes('serve "artifacts,": this daemon serves only artifacts'), 60_000);
+      const stillValid = !host.text().slice(-4000).includes("is invalid:");
+      check("a name holding a delimiter refuses only that lane, unsplit, at its open; the manifest stays valid and the other lanes keep serving",
+        dSmuggled && stillValid && opensOf(B) === bOpensBefore && await askA() && await askB(), { dSmuggled, stillValid, tail: host.text().slice(-1200) });
+    }
     // The host registers nothing itself: the lane opens with artifacts unbound until the root's signer
     // holder registers the endpoint and asks the lane to adopt its credential, as `cotal up` does for a
     // single-space daemon. This suite plays the signer holder.

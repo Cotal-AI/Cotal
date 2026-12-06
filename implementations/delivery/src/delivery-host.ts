@@ -45,9 +45,10 @@ export const deliveryLaneSettings: SpaceSettings<DeliveryLaneSettings> = {
     if (extra.length) throw new Error(`unknown field(s) ${extra.join(", ")}; an entry takes space and serve`);
     if (!("serve" in fields)) return { serve: [] };
     const serve = fields.serve;
-    // Each element is one endpoint name, taken as it is: no list inside a string, no padding.
-    if (!Array.isArray(serve) || !serve.every((n) => typeof n === "string" && /^[a-z0-9][a-z0-9-]*$/.test(n)))
-      throw new Error(`serve must be a list of endpoint names (lowercase letters, digits and dashes), got ${JSON.stringify(serve)}`);
+    // The shape only: a list of non-empty strings. Each element is one name, taken as it is and checked
+    // at the lane's open, so a name nobody serves refuses that lane and not the whole manifest.
+    if (!Array.isArray(serve) || !serve.every((n) => typeof n === "string" && n !== ""))
+      throw new Error(`serve must be a list of endpoint names, got ${JSON.stringify(serve)}`);
     return { serve: [...new Set(serve as string[])].sort() };
   },
   version1: { serve: [] },
