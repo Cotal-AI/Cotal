@@ -122,7 +122,7 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
   if (detail.includes("Could not download OpenAI’s Codex installer")) throw codexReplacementFailure("Check your internet connection because Cotal couldn’t download OpenAI’s Codex installer.", detail);
   if (result.timedOut) throw codexReplacementFailure("OpenAI’s installer took too long and was stopped.", detail);
   const nonEmpty = `Refusing to replace non-empty directory at ${dir} with a junction.`.toLowerCase();
-  if (result.lines.some(line => line.toLowerCase() === nonEmpty || `${line.toLowerCase()}.` === nonEmpty)) throw codexReplacementFailure("Move any unrelated files out of the older Codex folder before updating it.", detail, "folder");
+  if (result.lines.some(line => line.toLowerCase() === nonEmpty || `${line.toLowerCase()}.` === nonEmpty)) throw codexReplacementFailure("Cotal couldn't finish installing Codex. The installer stopped before finishing.", detail);
   const folderPath = dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const locksFolder = new RegExp(`(?:^|[\\s'\"])${folderPath}(?=$|[\\s'\"\\\\])`, "i");
   if (beforeSwap && result.lines.some(line => locksFolder.test(line) && /being used by another process|sharing violation/i.test(line)
