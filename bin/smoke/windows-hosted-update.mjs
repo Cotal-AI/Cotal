@@ -161,6 +161,28 @@ const commandCell = async () => {
     const frame = await desktopRequest(request, timeoutMs);
     desktop.push({ ...frame, ownersBefore: before, ownersAfter: roots() });
   }
+  // The same setup with one agent app present. On Windows the Manager reads its application PATH from the Machine and User Path
+  // values and the node folder (bin/daemon/desktop-path.ts), so the stub folder is added to the User Path for this request only
+  // and the value is put back exactly as it was. The stub answers a version probe and installs nothing. It is OpenCode's name
+  // because that connector needs no wake channel; the availability check only looks for the program on PATH.
+  const userPathValue = async () => (await exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', "$v=[Environment]::GetEnvironmentVariable('Path','User'); if ($null -eq $v) { '<unset>' } else { $v }"], { windowsHide: true })).stdout.replace(/\r?\n$/, '');
+  const setUserPath = value => exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', "if ($env:PROOF_USER_PATH -eq '<unset>') { [Environment]::SetEnvironmentVariable('Path',$null,'User') } else { [Environment]::SetEnvironmentVariable('Path',$env:PROOF_USER_PATH,'User') }"], { windowsHide: true, env: { ...process.env, PROOF_USER_PATH: value } });
+  const stubDir = mkdtempSync(join(scratch, 'agent-stub-'));
+  const stub = join(stubDir, 'opencode.cmd');
+  writeFileSync(stub, '@echo off\r\necho opencode 0.0.0\r\n');
+  const originalUserPath = await userPathValue();
+  const withStub = { request: 'setup with a stub agent app', stubName: 'opencode.cmd', userPathBefore: originalUserPath === '<unset>' ? originalUserPath : '<kept, length ' + originalUserPath.length + '>' };
+  try {
+    await setUserPath(originalUserPath === '<unset>' ? stubDir : `${originalUserPath.replace(/;+$/, '')};${stubDir}`);
+    const before = roots();
+    const frame = await desktopRequest({ op: 'setup', space: fixture.space, idp: fixture.idpUrl }, 180_000);
+    desktop.push({ ...withStub, ...frame, ownersBefore: before, ownersAfter: roots() });
+  } catch (error) { desktop.push({ ...withStub, error: scrub(error.message).slice(0, 300) }); }
+  finally {
+    try { await setUserPath(originalUserPath); } catch (error) { note('userPathRestoreFailed', scrub(error.message).slice(0, 300)); }
+    try { unlinkSync(stub); } catch { /* the stub folder is in the runner's scratch */ }
+    note('userPathRestored', (await userPathValue().catch(() => 'unreadable')) === originalUserPath);
+  }
   note('commandCell', { self: native.userSid(), rows, desktop, left_out: ['ext add: recorded as failedCommand', 'agent start: needs the installed service, which comes later in the proof', 'anything that needs a model or a signed-in agent app'] });
 };
 // Read only. Polls the config folder while the update runs and records the owner of each update snapshot folder the
