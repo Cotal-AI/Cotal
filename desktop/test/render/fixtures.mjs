@@ -2326,7 +2326,7 @@ export const scenarios = [
     assert.equal(await removed.locator("button").textContent(), "Add");
     assert.deepEqual(await main.locator("strong").allTextContents(), ["Acme team"]);
   } },
-  { name: "remove-space-awaits-status", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
+  ...["removed", "connected", "refused"].map(outcome => ({ name: outcome === "removed" ? "remove-space-awaits-status" : `remove-space-awaits-status-${outcome}`, state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
     { space: "acme-team", desired: true, observed: "connected" },
   ] } }, act: async page => {
     await page.waitForFunction(() => window.__pushStatus && document.documentElement.dataset.watchMode === "push");
@@ -2353,14 +2353,27 @@ export const scenarios = [
     assert.doesNotMatch(await row.textContent(), /Removed on this computer/);
     assert.equal(await page.getByRole("status").filter({ hasText: /^Removing Acme team from this computer…$/ }).isVisible(), true);
     await page.waitForFunction(() => typeof window.__releaseSelectionStatus === "function");
-    await page.evaluate(() => {
-      window.__renderState.account.spaces = [];
-      window.__renderState.holdSelectionStatus = false;
+    await page.evaluate(outcome => {
+      const state = window.__renderState;
+      if (outcome === "removed") state.account.spaces = [];
+      if (outcome === "refused") state.account.spaces[0].lastRefusal = "local removal could not stop the space; inspect daemon status";
+      state.holdSelectionStatus = false;
       window.__releaseSelectionStatus();
-    });
-    await row.waitFor({ state: "detached" });
+    }, outcome);
     await page.getByRole("status").filter({ hasText: /^Removing Acme team from this computer…$/ }).waitFor({ state: "hidden" });
-  } },
+    if (outcome === "removed") {
+      await row.waitFor({ state: "detached" });
+    } else {
+      assert.doesNotMatch(await row.textContent(), /Removed on this computer/);
+      if (outcome === "connected") {
+        assert.equal(await row.locator(".space-state").textContent(), "Connected");
+        assert.equal(await row.getByRole("button", { name: "Remove Acme team", exact: true }).isEnabled(), true);
+      } else {
+        assert.equal(await row.locator(".space-state").textContent(), "Couldn't remove this space from this computer.");
+        assert.equal(await row.getByRole("button", { name: "Check again for Acme team", exact: true }).isEnabled(), true);
+      }
+    }
+  } })),
   { name: "space-recovery-reply-before-watch", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
     { space: "acme-team", desired: true, observed: "removed on this computer", lastRefusal: "The local space connection is held by https://old.example/api/auth.", custodyRecovery: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } },
   ] } }, act: async page => {
