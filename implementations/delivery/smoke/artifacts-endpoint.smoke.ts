@@ -17,6 +17,7 @@
  *  - a re-registration of the same instance is a takeover through the real verify-evict, the epoch
  *    advances, and list answers at the new epoch; a genuine serve credential for the superseded
  *    epoch is then refused by claims equality;
+ *  - the broker refuses a new connection on the serve credential the takeover superseded;
  *  - nativeConnections lists artifacts-serve, artifact-data and artifact-sweeper beside the rest.
  *
  * The caller's `artifacts list` row comes from the `artifacts` capability token (option A): the
@@ -47,7 +48,7 @@ import { artifactsServedEndpoint } from "../src/artifacts-endpoint.js";
 import { jetstreamArtifactStore } from "../src/stores/jetstream-store.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 36;
+const EXPECTED_CELLS = 37;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -350,6 +351,7 @@ try {
 
   // ---- restart takeover: the same instance re-registers, the epoch advances, the old family goes ----
   const oldServeId = (await readDaemonEndpointServeId(store, space, ARTIFACTS_ENDPOINT))!;
+  const superseded = (await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND)))!;
   const restarted = await bootstrapDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
   const afterRestart = (await admin.requestDeliveryAdmin("serveState", { endpoint: ARTIFACTS_ENDPOINT }, 10_000)).data as { state?: { epoch: number; instanceId: string } };
   check("a re-registration of the same instance is a takeover: the epoch advances and the daemon binds it",
@@ -358,6 +360,9 @@ try {
     (await readDaemonEndpointServeId(store, space, ARTIFACTS_ENDPOINT)) === oldServeId);
   const afterTakeover = (await member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 })).reply;
   check("list answers at the new epoch after the takeover", afterTakeover.ok, afterTakeover);
+  const supersededConnect = await dial(servers, superseded).then(async (nc) => { await nc.close(); return "accepted"; }, (e: Error) => e.message);
+  check("the broker refuses a new connection on the serve credential the takeover superseded",
+    /Authorization Violation/.test(supersededConnect), supersededConnect);
 
   // ---- a genuine serve credential for the superseded epoch: claims equality refuses it ----
   // `renewedCreds` was minted behind the fence at the old epoch. Its reply and egress rows name that
