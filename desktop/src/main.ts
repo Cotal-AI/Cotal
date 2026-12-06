@@ -1909,7 +1909,7 @@ el("sign-in-again").addEventListener("click", () => {
 });
 el("connect").addEventListener("click", () => void action(async () => {
   if (connected() || selectionPending || applicationRefusals.get(selectedSpace()) === "missing" || addingSpace && connections.has(selectedSpace()) || !ready || !selectedSpace()) return;
-  if (networkState(computerSummary(computerAccount ? computerSpaces(computerAccount) : [], false))) return;
+  if (networkState(computerSummary(computerAccount ? computerSpaces(computerAccount) : [], false)) === "offline") return;
   const space = selectedSpace(); const idp = providers.get(space) ?? el<HTMLInputElement>("provider").value.trim();
   const visit = homeVisit;
   setupActive = true; editing = false; applications = []; clearDetails(); notice("");
