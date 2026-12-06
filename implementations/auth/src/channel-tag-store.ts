@@ -1,4 +1,4 @@
-import { JetStreamApiError, type JetStreamManager, type StreamInfo } from "@nats-io/jetstream";
+import { JetStreamApiError, type JetStreamManager, type StoredMsg, type StreamInfo } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
 import { isCasLoss, isWellFormedUnicode, parseAgentUid, assertLifecycleToken } from "@cotal-ai/core";
 import { operationStamp, type ChannelTagTuple } from "./channel-tag-input.js";
@@ -37,11 +37,12 @@ export interface RegistrationHead {
 }
 
 export interface RegistrationSnapshot { head: RegistrationHead; revision: number; indexProved: boolean }
+export type ChannelTagAppendResult = "landed" | "moved" | "unavailable" | "unknown";
 export interface ChannelTagEntryStore {
   /** Attests non-rollback history for the snapshot used by the live-time/admission CAS. */
   historyProved(snapshot: RegistrationSnapshot): boolean;
   read(): Promise<RegistrationSnapshot | undefined>;
-  append(snapshot: RegistrationSnapshot, head: RegistrationHead): Promise<"landed" | "moved" | "unavailable" | "unknown">;
+  append(snapshot: RegistrationSnapshot, head: RegistrationHead): Promise<ChannelTagAppendResult>;
 }
 
 export const channelTagHeadKey = "entry.v1";
@@ -97,18 +98,20 @@ function readHead(raw: unknown, space: string): RegistrationHead | undefined {
   return raw as unknown as RegistrationHead;
 }
 
+interface PinnedHead {
+  unavailable(cause?: unknown): never;
+  verifyStream(info: StreamInfo): void;
+  verifyHead(raw: unknown): void;
+  readProof(info: StreamInfo, message: StoredMsg, snapshot: RegistrationSnapshot): void;
+  update(snapshot: RegistrationSnapshot, head: RegistrationHead): Promise<ChannelTagAppendResult>;
+}
+
 /** Open a provisioned, dedicated KV head. The trusted composition must attest the head's history
  * and order every time/admission transition against this same CAS; a process clock cannot do so. */
 export function openChannelTagEntryStore(options: {
-  manager: JetStreamManager; kv: Pick<KV, "update">; bucket: string; space: string; created: string;
+  manager: JetStreamManager; bucket: string; space: string; created: string;
   historyProved: (snapshot: RegistrationSnapshot) => boolean;
-  pinned?: {
-    unavailable(cause?: unknown): never;
-    verifyStream(info: StreamInfo): void;
-    verifyHead(raw: unknown): void;
-    verifyPosition(info: StreamInfo, position: number, head: RegistrationHead): void;
-  };
-}): ChannelTagEntryStore {
+} & ({ kv: Pick<KV, "update">; pinned?: never } | { pinned: PinnedHead; kv?: never })): ChannelTagEntryStore {
   const stream = `KV_${options.bucket}`;
   const subject = `$KV.${options.bucket}.${channelTagHeadKey}`;
   return {
@@ -128,36 +131,34 @@ export function openChannelTagEntryStore(options: {
       options.pinned?.verifyHead(value);
       const head = readHead(value, options.space);
       if (!head || !message || !integer(message.seq) || !message.seq) return options.pinned?.unavailable();
+      const snapshot = { head, revision: message.seq, indexProved: provedIndex(head) };
       if (options.pinned) {
         try { info = await options.manager.streams.info(stream); }
         catch (cause) { return options.pinned.unavailable(cause); }
         options.pinned.verifyStream(info);
-        options.pinned.verifyPosition(info, message.seq, head);
+        options.pinned.readProof(info, message, snapshot);
       }
-      return { head, revision: message.seq, indexProved: provedIndex(head) };
+      return snapshot;
     },
     async append(snapshot, head) {
-      if (options.pinned) {
-        try {
-          const info = await options.manager.streams.info(stream);
-          options.pinned.verifyStream(info);
-          options.pinned.verifyHead(head);
-          if (info.state.last_seq > snapshot.revision) return "moved";
-          options.pinned.verifyPosition(info, snapshot.revision, snapshot.head);
-        } catch { return "unavailable"; }
-      }
-      try {
-        const revision = await options.kv.update(channelTagHeadKey, JSON.stringify(head), snapshot.revision);
-        return integer(revision) && revision > snapshot.revision ? "landed" : "unknown";
-      } catch (error) {
-        if (isCasLoss(error)) return "moved";
-        // These broker limits reject this publish. A timeout or generic storage failure says nothing about its append.
-        if (error instanceof JetStreamApiError && [10002, 10054].includes(error.code)) return "unavailable";
-        return "unknown";
-      }
+      if (options.pinned) return options.pinned.update(snapshot, head);
+      const { kv } = options;
+      return channelTagAppendResult(() => kv.update(channelTagHeadKey, JSON.stringify(head), snapshot.revision), snapshot.revision);
     },
     historyProved: (snapshot) => snapshot.indexProved && options.historyProved(snapshot),
   } satisfies ChannelTagEntryStore;
+}
+
+export async function channelTagAppendResult(publish: () => Promise<number>, predecessor: number): Promise<ChannelTagAppendResult> {
+  try {
+    const revision = await publish();
+    return integer(revision) && revision > predecessor ? "landed" : "unknown";
+  } catch (error) {
+    if (isCasLoss(error) || (error instanceof JetStreamApiError && error.code === 10070)) return "moved";
+    // These limits refuse the publish; a timeout says nothing about whether it appended.
+    if (error instanceof JetStreamApiError && [10002, 10054].includes(error.code)) return "unavailable";
+    return "unknown";
+  }
 }
 
 export function liveFloor(head: RegistrationHead): number | undefined {

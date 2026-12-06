@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { connect } from "@nats-io/transport-node";
-import { DiscardPolicy, RetentionPolicy, StorageType, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
-import { Kvm, type KV } from "@nats-io/kv";
+import { DiscardPolicy, RetentionPolicy, StorageType, jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
+import { Kvm } from "@nats-io/kv";
 import { encodeUser } from "@nats-io/jwt";
 import { createAccount, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { credsFromJwt, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
@@ -58,7 +58,7 @@ async function openConnection(broker: HostedAuthFixture, account: HostedAuthAcco
 }
 
 type FixtureHead = RegistrationHead & { policyVersion: number; policy: unknown; incarnation: string };
-async function seedFixtureHead(manager: JetStreamManager, kv: KV, space: string, stream: string, subject: string, incarnation: string) {
+async function seedFixtureHead(manager: JetStreamManager, js: JetStreamClient, space: string, stream: string, subject: string, incarnation: string) {
   const info = await manager.streams.add({ name: stream, subjects: [subject], storage: StorageType.File,
     retention: RetentionPolicy.Limits, discard: DiscardPolicy.New, max_msgs_per_subject: 16,
     max_msg_size: 512 * 1024, deny_delete: true, deny_purge: true,
@@ -67,7 +67,7 @@ async function seedFixtureHead(manager: JetStreamManager, kv: KV, space: string,
   const head: FixtureHead = { v: 1, policyVersion: 1, incarnation, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: 8,
     members: { [memberKey]: "interval-1" }, agents: { [agent.lifecycle]: agentLink }, registrations: {}, fence: 0, policy,
   };
-  await kv.put("entry.v1", JSON.stringify(head), { previousSeq: 0 });
+  await js.publish(subject, JSON.stringify(head), { msgID: `${incarnation}:${randomUUID()}`, expect: { streamName: stream, lastSubjectSequence: 0 } });
   return info;
 }
 
@@ -85,8 +85,9 @@ async function fixture(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const bucket = `cotal_tag_operations_${account.space}`;
   const stream = `KV_${bucket}`, subject = `$KV.${bucket}.entry.v1`;
   const incarnation = randomUUID();
+  const js = jetstream(writer.nc);
   const kv = await new Kvm(writer.nc).open(bucket);
-  const { created } = await seedFixtureHead(manager, kv, account.space, stream, subject, incarnation);
+  const { created } = await seedFixtureHead(manager, js, account.space, stream, subject, incarnation);
   const ordered = orderedFixtureAuthority();
   const owner = "fixture-owner";
   let minimum = 1, history = true, safe: Requester | null = null, releases = 0, selectionOwner: string | null = owner;
@@ -114,7 +115,8 @@ async function fixture(broker: HostedAuthFixture, account: HostedAuthAccount) {
   };
   const editFixtureHead = (edit: (head: FixtureHead, position: number) => FixtureHead) => ordered(async () => {
     const { head, position } = await read();
-    minimum = await kv.update("entry.v1", JSON.stringify(edit(head, position)), position);
+    minimum = (await js.publish(subject, JSON.stringify(edit(head, position)), { msgID: `${incarnation}:${randomUUID()}`,
+      expect: { streamName: stream, lastSubjectSequence: position } })).seq;
   });
   const call = (requester: Requester, form: "submit" | "observe", transportId = "first-transport", id = operationId) => ordered(() => enterChannelTagWrite(authority, {
     requester, transportId, raw: new TextEncoder().encode(JSON.stringify({ form, operationId: id, channel: "build", tag: "team:eng", expectedRevision: revision })),
@@ -133,7 +135,7 @@ async function fixture(broker: HostedAuthFixture, account: HostedAuthAccount) {
     try { await manager.streams.delete(stream); }
     finally { await Promise.all([writer.nc.close(), inspector.nc.close()]); }
   };
-  return { authority, pinnedStore, openOptions, inspector, manager, stream, subject, read, register, editFixtureHead, call, ordered, close,
+  return { authority, pinnedStore, openOptions, inspector, manager, js, stream, subject, read, register, editFixtureHead, call, ordered, close,
     projections, relinquished, releases: () => releases, withholdHistory: () => { history = false; }, routeTo: (requester: Requester | null) => { safe = requester; },
     loseOwner: () => { selectionOwner = null; },
   };
@@ -231,12 +233,35 @@ async function pinnedEvidenceGaps(f: Fixture, original: Creator) {
 
 async function lostOrReplacedStore(f: Fixture) {
   assert(policyModule && f.pinnedStore);
+  const saved = await f.pinnedStore.read();
+  assert(saved);
+  const policyEdit = { ...saved.head, policy: null };
+  await assert.rejects(() => f.pinnedStore!.append(saved, policyEdit), /ChannelTagPolicyEditUnavailable/);
+  const config = (await f.manager.streams.info(f.stream)).config;
+  const previous = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
+  assert(previous);
   await f.manager.streams.delete(f.stream);
   await assert.rejects(() => policyModule!.pinChannelTagSpace(f.pinnedStore!), /ChannelTagStoreUnavailable/);
   await assert.rejects(() => f.manager.streams.info(f.stream), /stream not found/i);
   await f.manager.streams.add({ name: f.stream, subjects: [f.subject], storage: StorageType.File });
   await assert.rejects(() => policyModule!.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }), /ChannelTagStoreReplaced/);
   assert.equal((await f.manager.streams.info(f.stream)).state.messages, 0, "no new head after replacement");
+  await f.manager.streams.delete(f.stream);
+  await f.manager.streams.add(config);
+  // The replacement deliberately matches the old numeric sequence. Only the native predecessor ID differs.
+  for (let i = 0; i < saved.revision; i++) {
+    await f.js.publish(f.subject, previous.data, { msgID: `${f.openOptions.incarnation}:${randomUUID()}` });
+  }
+  const replacement = await f.read();
+  assert.equal(replacement.position, saved.revision);
+  const lastId = previous.header?.get("Nats-Msg-Id");
+  assert(lastId);
+  await assert.rejects(() => f.js.publish(f.subject, previous.data, { msgID: `${f.openOptions.incarnation}:${randomUUID()}`,
+    expect: { streamName: f.stream, lastSubjectSequence: saved.revision, lastMsgID: lastId } }), { code: 10070 });
+  assert.notEqual((await f.manager.streams.info(f.stream)).created, f.openOptions.created);
+  await assert.rejects(() => policyModule!.pinChannelTagSpace(f.pinnedStore!), /ChannelTagStoreReplaced/);
+  await assert.rejects(() => f.pinnedStore!.append(saved, saved.head), /ChannelTagStoreReplaced/);
+  assert.deepEqual(await f.read(), replacement);
 }
 
 async function firstCutCase(broker: HostedAuthFixture, account: HostedAuthAccount,

@@ -3,7 +3,7 @@ import { continueOriginalChannelTagEntry, firstCreatorProof, type EntryResult, t
 import { operationStamp } from "./channel-tag-input.js";
 import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
 import { isAgentId, isPersonId, liveFloor, nonempty, registrationKey, terminalRefusal,
-  type Registration, type RegistrationHead, type Standing } from "./channel-tag-store.js";
+  type ChannelTagEntryStore, type Registration, type RegistrationHead, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
 
 type Cut = { kind: "stopped"; reason: "A" | "K" } | { kind: "prior"; reason: "P" | "A" | "K" }
   | { kind: "expired" } | { kind: "unresolved" };
@@ -80,7 +80,7 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace,
   const floor = liveFloor(head);
   if (floor === undefined || head.now === null || stamp > head.now) return unresolved;
   if (stamp < floor) {
-    if (head.floor !== floor && await store.append(snapshot, { ...head, floor, lastTime: head.now }) !== "landed") return unresolved;
+    if (head.floor !== floor && await appendCut(store, snapshot, { ...head, floor, lastTime: head.now }) !== "landed") return unresolved;
     return { kind: "expired" };
   }
   const admission = continuity(head, original.writer);
@@ -91,7 +91,14 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace,
   if (!Number.isSafeInteger(head.fence + 1)) return unresolved;
   const reason = admission === "lost" ? "A" : "K";
   const terminal: Registration = { ...row, stop: reason, decision: { phase: "continuity", at: head.now, predecessor: revision } };
-  const result = await store.append(snapshot, { ...head, lastTime: head.now, fence: head.fence + 1,
+  const result = await appendCut(store, snapshot, { ...head, lastTime: head.now, fence: head.fence + 1,
     registrations: { ...head.registrations, [original.key]: terminal } });
   return result === "landed" ? { kind: "stopped", reason } : unresolved;
+}
+
+function appendCut(store: ChannelTagEntryStore, snapshot: RegistrationSnapshot, head: RegistrationHead) {
+  return store.append(snapshot, head).catch((cause: unknown) => {
+    if (cause instanceof ChannelTagStoreUnavailable) return "unavailable" as const;
+    throw cause;
+  });
 }
