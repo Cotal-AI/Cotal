@@ -734,6 +734,17 @@ for (const statusError of ["NOT_RUNNING", "SERVICE_STOPPED", "DAEMON_LOST", "NOT
   });
 }
 
+test("a continuity loss reports the installed version and no update recovery button", async () => {
+  const receipt = { schema: 1, from: "0.197.0", target: "0.197.1", phase: "installed", reopen: true, code: 23, outcome: "updated-with-loss", continuity: { state: "lost", lost: [{ kind: "agent", name: "writer", space: "team", now: "absent" }] } } as unknown as AppUpdateReceipt;
+  const a = await app({ platform: "win32", appVersion: "0.197.1", installed: true, appReceipt: receipt });
+  try {
+    assert.equal(a.node("applied-update").textContent, "Cotal 0.197.1 is installed, but writer stopped while it was installing.");
+    assert.equal(a.node("sidebar-status-word").textContent, "Updated");
+    assert.equal(a.node("applied-update-retry").hidden, true);
+    assert.equal(a.node("recovery-panel").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
 test("the terminal command note waits for Home after updating and appears on only one launch", async () => {
   let claims = 0;
   const options = { commandLineUnavailable: true, takeCommandLineNote: () => ++claims === 1 };
