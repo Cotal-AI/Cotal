@@ -14,6 +14,7 @@ type Fixture = {
   narrow: Caller;
   broad: Caller;
   hold(): { paused: Promise<void>; release(): void; wait(): Promise<void> };
+  lowerPayload(): Promise<void>;
   setNarrow(tags: boolean, read: boolean): void;
   setBroadRead(names: string[]): void;
 };
@@ -90,6 +91,7 @@ export async function checkDisplayLabelBatch(f: Fixture) {
   const { check, channel, narrow, broad } = f;
   const observer = observe(f);
   try {
+    await f.lowerPayload();
     const args = { channels: [hidden[0], channel, hidden[1], hidden[2]] };
     const single = await ask(f, narrow, "label-list", { channel });
     observer.seen.length = 0;
