@@ -107,21 +107,23 @@ const isHolders = (v: unknown): v is Holders => {
     && (o.marker === null || (typeof (o.marker as Record<string, unknown>)?.configId === "string"));
 };
 
-/** Why the daemon gave no answer. `offline` only when nothing could be asked at all: no broker, or no
- *  daemon on the rail. A daemon that answered with a refusal or a failed scan is `failed`: that is an
- *  answer, and never stands in for a stopped mesh. */
+/** Why the daemon gave no answer. `offline` only when the broker itself is not up: no recorded server,
+ *  or no broker answering at it. A live broker whose daemon is silent, refuses, or fails its scan is
+ *  not offline: the daemon may be starting or stuck, and the index may still hold anything. */
 export interface Unanswered { unanswered: string; offline: boolean }
 
 /** Ask the daemon, or why it gave no answer. */
 export async function askHolders(t: StoreTarget): Promise<Holders | Unanswered> {
   if (t.auth === undefined || t.server === "") return { unanswered: "the mesh is not running", offline: true };
-  if (!(await isReachable(t.server))) return { unanswered: "the broker does not answer", offline: true };
+  // The space's own TLS requirement: a plaintext probe can read a TLS-first broker as down.
+  if (!(await isReachable(t.server, t.tls ? { tls: true } : {}))) return { unanswered: "no broker answers at the space's server", offline: true };
   try {
     const data = await askArtifactsEndpoint({ space: t.space, servers: t.server, auth: t.auth, tls: t.tls }, "artifactHolders");
     if (!isHolders(data)) return { unanswered: "the delivery daemon gave an answer this command does not read", offline: false };
     return data;
   } catch (error) {
-    return { unanswered: (error as Error).message.split("\n")[0]!, offline: isUnansweredDeliveryAdmin(error) };
+    const why = isUnansweredDeliveryAdmin(error) ? "the broker is up but the delivery daemon does not answer" : (error as Error).message.split("\n")[0]!;
+    return { unanswered: why, offline: false };
   }
 }
 

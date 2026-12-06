@@ -11,18 +11,21 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join, resolve } from "node:path";
 import { S3Client, CreateBucketCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, DEV_OWNER, confirmAttach, fetchArtifact, mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, putArtifact,
 } from "@cotal-ai/core";
-import { ARTIFACT_STORE_BINDING_KIND, acquireMaintenanceLock, daemonEndpointKey, getSpaceAuth, releaseMaintenanceLock, workspaceSecretStore } from "@cotal-ai/workspace";
+import {
+  ARTIFACT_STORE_BINDING_KIND, DELIVERY_PIDFILE, acquireMaintenanceLock, canonicalLocalProcessPath, daemonEndpointKey, getSpaceAuth, parsePid, releaseMaintenanceLock,
+  workspaceSecretStore,
+} from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 19;
+const EXPECTED = 20;
 let passed = 0, failed = 0;
 const check = (name: string, ok: unknown, detail?: unknown) => {
   if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`, detail ?? ""); }
@@ -239,6 +242,17 @@ try {
   check("with the daemon up but not serving artifacts, a rebind of the same bucket refuses (LIFECYCLE_BLOCKED) and writes nothing; only a stopped mesh skips the check",
     noServe.code === 0 && answered.code === 2 && json(answered)?.error?.code === "LIFECYCLE_BLOCKED" && (await entries()) === beforeAnswered,
     { up: noServe.err.slice(-300), out: json(answered)?.error ?? answered.err.slice(-300) });
+
+  // The broker up and the delivery daemon gone (killed, as a crash leaves it): the rail is silent on a
+  // live broker. That is not a stopped mesh, so even a rebind of the same bucket refuses.
+  const deliveryPid = (() => { try { return parsePid(readFileSync(canonicalLocalProcessPath(DELIVERY_PIDFILE, { root: mesh, space }), "utf8")); } catch { return undefined; } })();
+  if (deliveryPid !== undefined) process.kill(deliveryPid, "SIGKILL");
+  for (let i = 0; i < 100 && deliveryPid !== undefined; i++) { try { process.kill(deliveryPid, 0); await wait(50); } catch { break; } }
+  const beforeSilent = await entries();
+  const silent = await run([...bindArgs(good), "--yes", "--json"], 180_000);
+  check("with the broker up and the delivery daemon not answering, a rebind of the same bucket refuses (LIFECYCLE_BLOCKED) and writes nothing",
+    deliveryPid !== undefined && silent.code === 2 && json(silent)?.error?.code === "LIFECYCLE_BLOCKED" && /does not answer/.test(json(silent)?.error?.message ?? "") && (await entries()) === beforeSilent,
+    { deliveryPid, out: json(silent)?.error ?? silent.err.slice(-300) });
 
   // R6: the mesh is down, and the bucket differs, so the index must be asked.
   assertSmokeSandboxDown(sandbox, ["down", "--yes"], { cwd: mesh, env });
