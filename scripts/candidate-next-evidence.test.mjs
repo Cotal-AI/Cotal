@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, realpathSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, realpathSync, rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
@@ -60,8 +60,14 @@ function archiveHostedObservations(f) {
   evidence.commands.sha256 = hash(bytes);
 }
 
-function hostedObservations(attempts = 2, {
-  output = realpathSync(mkdtempSync(join(tmpdir(), 'hosted-observations-'))),
+function tempDirectory(t, prefix) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  return root;
+}
+
+function hostedObservations(t, attempts = 2, {
+  output = realpathSync(tempDirectory(t, 'hosted-observations-')),
   start = Date.parse('2026-11-14T18:00:00.000Z'),
 } = {}) {
   const iso = offset => new Date(start + offset).toISOString();
@@ -90,9 +96,9 @@ function hostedObservations(attempts = 2, {
   return f;
 }
 
-test('hosted observations accept archived single answer and two attempts with the stated 1 s delay', () => {
+test('hosted observations accept archived single answer and two attempts with the stated 1 s delay', t => {
   for (const attempts of [1, 2]) {
-    const f = hostedObservations(attempts);
+    const f = hostedObservations(t, attempts);
     const before = JSON.stringify(f);
     assert.deepEqual(hostedManagerRestored(f), {passed: true, space: 'proof-space', instanceId: 'current-manager'});
     assert.equal(JSON.stringify(f), before);
@@ -102,9 +108,9 @@ test('hosted observations accept archived single answer and two attempts with th
   }
 });
 
-test('hosted observations reject a changed STARTING reason even when archive and actual call agree', () => {
+test('hosted observations reject a changed STARTING reason even when archive and actual call agree', t => {
   for (const reason of ['unreachable', 'actor manager of owner proof_owner is over its limit of 60 connects a minute - retry in 1s - only actor "cli" is limited, not the account\'s other actors', undefined]) {
-    const f = hostedObservations();
+    const f = hostedObservations(t);
     const status = f.evidence.observations[0].status;
     const body = JSON.parse(status.stdout);
     body.result.managers[0].reason = reason;
@@ -114,7 +120,7 @@ test('hosted observations reject a changed STARTING reason even when archive and
   }
 });
 
-test('hosted observations require the complete archive and bind every actual status call', () => {
+test('hosted observations require the complete archive and bind every actual status call', t => {
   const cases = [
     ['missing observations', f => { delete f.evidence.observations; }],
     ['missing first refusal', f => { f.evidence.observations.shift(); }],
@@ -127,17 +133,17 @@ test('hosted observations require the complete archive and bind every actual sta
     ['final status differs', f => { f.evidence.status.stderr = 'unbound'; }],
   ];
   for (const [name, change] of cases) {
-    const f = hostedObservations();
+    const f = hostedObservations(t);
     change(f);
     archiveHostedObservations(f);
     assert.throws(() => hostedManagerRestored(f), assert.AssertionError, name);
   }
-  const f = hostedObservations();
+  const f = hostedObservations(t);
   f.evidence.observations[0].observedAt++;
   assert.throws(() => hostedManagerRestored(f), assert.AssertionError, 'archive must retain observation timestamps');
 });
 
-test('hosted observations reject early retry, widened deadlines and invalid call or observation timestamps', () => {
+test('hosted observations reject early retry, widened deadlines and invalid call or observation timestamps', t => {
   const cases = [
     ['early retry', f => { f.calls[1].startedAt = new Date(f.evidence.observations[0].observedAt + 999).toISOString(); }],
     ['widened timeout', f => { f.evidence.timeoutMs++; f.evidence.observationWindow.deadline++; }],
@@ -151,21 +157,21 @@ test('hosted observations reject early retry, widened deadlines and invalid call
     ['seats before after', f => { f.calls.at(-1).startedAt = new Date(Date.parse(f.after) - 1).toISOString(); }],
   ];
   for (const [name, change] of cases) {
-    const f = hostedObservations();
+    const f = hostedObservations(t);
     change(f);
     archiveHostedObservations(f);
     assert.throws(() => hostedManagerRestored(f), assert.AssertionError, name);
   }
 });
 
-test('hosted observations bind the initial refusal to the same after-update time boundary', () => {
-  const f = hostedObservations();
+test('hosted observations bind the initial refusal to the same after-update time boundary', t => {
+  const f = hostedObservations(t);
   f.after = new Date(f.evidence.observationWindow.startedAt + 1).toISOString();
   assert.throws(() => hostedManagerRestored(f), /predates.*update/);
 });
 
-test('hosted Manager helper reopens replies and rejects missing, stale, relabeled and altered receipts', () => {
-  const output = realpathSync(mkdtempSync(join(tmpdir(), 'hosted-evidence-')));
+test('hosted Manager helper reopens replies and rejects missing, stale, relabeled and altered receipts', t => {
+  const output = realpathSync(tempDirectory(t, 'hosted-evidence-'));
   const f = hostedCapture(output, 'between hops', '2026-11-14T18:00:00.000Z');
   assert.deepEqual(hostedManagerRestored(f), {passed: true, space: 'proof-space', instanceId: 'current-manager'});
   for (const change of [
@@ -188,8 +194,8 @@ test('hosted Manager helper reopens replies and rejects missing, stale, relabele
   }
 });
 
-test('hosted Manager helper rejects unknown outcomes, unready Managers and false empty-seat evidence', () => {
-  const output = realpathSync(mkdtempSync(join(tmpdir(), 'hosted-state-')));
+test('hosted Manager helper rejects unknown outcomes, unready Managers and false empty-seat evidence', t => {
+  const output = realpathSync(tempDirectory(t, 'hosted-state-'));
   for (const change of [
     e => { e.status.exit = 2; },
     e => { e.status.signal = 'SIGTERM'; },
@@ -211,8 +217,8 @@ test('hosted Manager helper rejects unknown outcomes, unready Managers and false
     assert.equal(passed, false);
   }
 });
-function installed() {
-  const pkg = mkdtempSync(join(tmpdir(), 'candidate-source-'));
+function installed(t) {
+  const pkg = tempDirectory(t, 'candidate-source-');
   mkdirSync(join(pkg, 'dist'), {mode: 0o700});
   const cli = join(pkg, 'dist/cotal.js');
   write(join(pkg, 'package.json'), {name: 'cotal-ai', version: '1.2.3'});
@@ -225,8 +231,8 @@ function installed() {
   const loadedFiles = Object.fromEntries(['package.json', 'dist/update.js'].map(name => [name, hash(readFileSync(join(loadedRoot, name)))]));
   return {pkg, cli, argv: [cli, 'update', '--self'], identity: {sourceVersion: '1.2.3', sourcePackages: [{name: 'cotal-ai', files}, {name: '@cotal-ai/cli', files: loadedFiles}]}};
 }
-test('candidate source binds real installed package, entry, version and argv without changing bytes', () => {
-  const f = installed();
+test('candidate source binds real installed package, entry, version and argv without changing bytes', t => {
+  const f = installed(t);
   const before = ['package.json', 'dist/cotal.js'].map(name => readFileSync(join(f.pkg, name)));
   assert.deepEqual(candidateSourceIdentity(f), {path: realpathSync(f.cli), sha256: hash(before[1]), packageSha256: hash(before[0]), name: 'cotal-ai', version: '1.2.3', argv: f.argv, loadedCli: {path: realpathSync(join(f.pkg, 'node_modules/@cotal-ai/cli/dist/update.js')), member: 'dist/update.js', sha256: f.identity.sourcePackages[1].files['dist/update.js'], packageSha256: f.identity.sourcePackages[1].files['package.json'], name: '@cotal-ai/cli', version: '1.2.3'}});
   for (const change of [
@@ -250,13 +256,16 @@ test('candidate source binds real installed package, entry, version and argv wit
 async function capture(t, {recovery, stage = 'between-hops'} = {}) {
   assert.equal(process.platform, 'linux');
   const temporaryHome = mkdtempSync(join(tmpdir(), 'candidate-state-'));
+  const server = createServer(peer => peer.destroy());
+  t.after(async () => {
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    rmSync(temporaryHome, {recursive: true, force: true});
+  });
   const home = realpathSync(temporaryHome);
   const dirs = Object.fromEntries(['output', 'cotalHome', 'daemonHome', 'config', 'pkg', 'globalRoot', 'tmp'].map(key => [key, join(home, key)]));
   for (const dir of Object.values(dirs)) mkdirSync(dir, {mode: 0o700});
   const socketPath = join(temporaryHome, 'daemon.sock');
-  const server = createServer(peer => peer.destroy());
   server.listen(socketPath); await once(server, 'listening');
-  t.after(() => new Promise(resolve => server.close(resolve)));
   const socket = lstatSync(socketPath);
   const stat = readFileSync(`/proc/${process.pid}/stat`, 'utf8');
   const start = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)[19];
@@ -297,7 +306,7 @@ test('intermediate capture fails closed on real archived unresolved recovery', a
   assert.equal(intermediateWholeMachine(await capture(t, {recovery: {phase: 'paused'}})).passed, false);
 });
 test('hosted consent chain requires both timed Manager stages and exact first-hop consent', async t => {
-  const f = await capture(t, {stage: 'after-update'}), source = installed();
+  const f = await capture(t, {stage: 'after-update'}), source = installed(t);
   const at = f.diagnostics.capturedAt;
   const pair = {...source.identity, source: 'synthetic-sha', sourceManifestSha256: 'source-manifest', targetManifestSha256: 'target-manifest', targetVersion: '1.2.3'};
   const contract = source16410Refusals.find(row => row.platform === 'linux' && row.layout === 'npm');
@@ -330,7 +339,7 @@ test('hosted consent chain requires both timed Manager stages and exact first-ho
     daemonDiagnostics: {'between-hops': f.diagnostics, 'after-update': f.diagnostics}};
   const args = {report, cell: {scenario: 'agent-stop-consent', sourceSHA: pair.source, platform: 'linux', channel: 'npm'}, output: f.output, sourceManifestSha256: pair.sourceManifestSha256, targetManifestSha256: pair.targetManifestSha256};
   assert.deepEqual(verifyCandidateNextEvidence(args), {sourceIdentity: true, firstRefusal: true, intermediateWhole: true, nextHopSuccess: true, hostedManagerRestored: true});
-  const retryMiddle = hostedObservations(2, {output: f.output, start: Date.parse(at)});
+  const retryMiddle = hostedObservations(t, 2, {output: f.output, start: Date.parse(at)});
   const retryReport = structuredClone(report);
   retryReport.nextHop.intermediate.hostedManager = retryMiddle.evidence;
   retryReport.calls.splice(4, 2, ...retryMiddle.calls);
@@ -414,7 +423,7 @@ test('hosted consent chain requires both timed Manager stages and exact first-ho
   }
 });
 test('candidate evidence binds captured artifacts, public command receipts and default measured refusal', async t => {
-  const f = await capture(t, {stage: 'after-update'}), source = installed();
+  const f = await capture(t, {stage: 'after-update'}), source = installed(t);
   const pair = {...source.identity, source: 'synthetic-sha', sourceManifestSha256: 'source-manifest', targetManifestSha256: 'target-manifest', targetVersion: '1.2.3'};
   const report = {candidateNext: pair, candidateSourceInvocation: candidateSourceIdentity(source), source: '1.2.3', target: '1.2.3', calls: [{label: 'upgrade under test', argv: source.argv, exit: 0, signal: null, timeout: false}], nextHop: {mode: 'candidate', finalTargetVersion: '1.2.3', secondHop: {update: {exit: 0, signal: null, timeout: false}}}, daemonDiagnostics: {'after-update': f.diagnostics}};
   const args = {report, cell: {sourceSHA: pair.source, platform: 'linux', channel: 'npm'}, output: f.output, sourceManifestSha256: pair.sourceManifestSha256, targetManifestSha256: pair.targetManifestSha256};
