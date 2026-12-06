@@ -1,0 +1,481 @@
+// Diagnostic for the pre-fronted Manager. Requires a built checkout, NATS on PATH and a
+// disposable systemd user whose Cotal service and connector config do not exist.
+// Build archives with COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true node
+// bin/smoke/build-daemon-upgrade-fixture.mjs <releases> --workspace-source.
+// Only the archives are needed afterwards; discard the generated unpacked fixture copies.
+// node --import tsx bin/smoke/hosted-executor-linux-baseline.mjs <releases> <new-cell-dir> <idle|occupied|gap|executor-death-idle|executor-death-occupied> --real-systemd
+import assert from 'node:assert/strict';
+import {execFile} from 'node:child_process';
+import {existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {userInfo} from 'node:os';
+import {join, resolve} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {promisify} from 'node:util';
+import {dialerFor, invokeCommand, issuedUserCaller, partsToText, resolveService, standaloneConnectOpts} from '@cotal-ai/core';
+import {processBirth} from '../daemon/lifetime.ts';
+import {daemonManagerRoot} from '../daemon/manager-root.ts';
+import {prepareUpdateParticipant} from '../../implementations/auth/smoke/update-participant.fixture.ts';
+import {configureCandidateRegistry} from '../../scripts/automatic-update-platform-baseline.mjs';
+import {registryFromUpgradeFixtures} from './hosted-executor-registry.mjs';
+
+const exec = promisify(execFile);
+const [fixtures, work, cell, native] = process.argv.slice(2).map((text, index) => index < 2 ? resolve(text) : text);
+assert(process.platform === 'linux' && process.getuid() > 0 && native === '--real-systemd',
+  'Use --real-systemd only from a disposable non-root Linux user with an empty Cotal service and config.');
+const occupied = cell === 'occupied' || cell === 'executor-death-occupied';
+const gap = cell === 'gap';
+const failure = cell === 'executor-death-idle' || cell === 'executor-death-occupied';
+const expectExecutor = process.argv.includes('--expect-executor');
+const watchListings = process.argv.includes('--watch-listings');
+assert(occupied || cell === 'idle' || gap || failure);
+assert(!watchListings || cell === 'occupied', '--watch-listings requires the occupied update cell');
+const A = '0.151.2', B = '0.151.3';
+const home = userInfo().homedir, cotalHome = join(home, '.cotal'), project = join(work, 'project');
+const prefix = join(work, 'prefix'), connector = join(work, 'connector');
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('COTAL_')));
+const config = join(home, '.config');
+assert.equal(env.HOME, home);
+assert.equal(process.env.COTAL_HOME, undefined);
+assert.equal(env.XDG_CONFIG_HOME, undefined);
+const lockOwner = process.env.HOSTED_EXECUTOR_LOCK_OWNER;
+assert(lockOwner && !/\s/.test(lockOwner), 'set HOSTED_EXECUTOR_LOCK_OWNER to the name used to acquire the service lock');
+assert.equal(readFileSync(join(home, 'SERVICE.lock/owner'), 'utf8').trim().split(/\s+/)[0], lockOwner);
+Object.assign(env, {TMPDIR: join(work, 'tmp'),
+  npm_config_prefix: prefix, npm_config_cache: join(work, 'npm-cache'), DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off',
+  npm_config_userconfig: join(work, '.npmrc'), npm_config_globalconfig: join(work, 'global.npmrc'),
+  npm_config_fund: 'false', npm_config_audit: 'false', PATH: `${join(prefix, 'bin')}:${env.PATH}`});
+const unit = 'cotal-daemon.service';
+const unitFile = join(config, 'systemd/user', unit);
+const ctl = async (...argv) => (await exec('/usr/bin/systemctl', ['--user', '--no-pager', ...argv], {timeout: 100_000})).stdout.trim();
+const disk = () => exec('du', ['-sm', resolve(fixtures, '..'), join(config, 'cotal')]).then(({stdout}) => {
+  const rows = stdout.trim().split('\n');
+  const mib = rows.reduce((sum, row) => sum + Number(row.split('\t')[0]), 0);
+  console.log(cell, 'DISK MiB', mib);
+  assert(mib < 5 * 1024, stdout);
+});
+const free = Number((await exec('df', ['-B1', '--output=avail', config]).catch(() => exec('df', ['-B1', '--output=avail', process.env.HOME]))).stdout.trim().split('\n').at(-1));
+assert(free >= 5 * 1024 ** 3, `Only ${free} bytes free before starting the cell`);
+const keys = ['TMPDIR', 'npm_config_prefix', 'npm_config_cache', 'npm_config_registry', 'npm_config_userconfig', 'npm_config_globalconfig', 'DO_NOT_TRACK', 'COTAL_TELEMETRY'];
+assert.equal(await ctl('show', '-p', 'LoadState', '--value', unit), 'not-found');
+const beforeEnv = await ctl('show-environment');
+for (const key of keys) assert(!beforeEnv.split('\n').some(line => line.startsWith(`${key}=`)), `systemd already owns ${key}`);
+assert(!existsSync(work));
+for (const path of [cotalHome, join(config, 'cotal'), unitFile]) {
+  assert(!lstatSync(path, {throwIfNoEntry: false}), `disposable user already has ${path}`);
+}
+for (const dir of [project, prefix, connector, env.TMPDIR]) mkdirSync(dir, {recursive: true, mode: 0o700});
+const registry = await registryFromUpgradeFixtures(fixtures, A, B);
+env.npm_config_registry = registry.url;
+const restoreRegistry = configureCandidateRegistry(work, registry.url);
+const entry = join(prefix, 'lib/node_modules/cotal-ai/dist/cotal.js');
+const observedPids = new Map();
+const read = file => JSON.parse(readFileSync(file, 'utf8'));
+const write = (file, value) => writeFileSync(file, JSON.stringify(value), {mode: 0o600});
+async function run(binary, args) {
+  try { return (await exec(binary, args, {cwd: project, env, timeout: 420_000, maxBuffer: 8 * 1024 ** 2})).stdout; }
+  catch (error) { throw new Error(`${binary === process.execPath ? 'cotal' : binary} ${args.slice(binary === process.execPath ? 1 : 0).join(' ')}: ${error.code}\n${error.stdout}\n${error.stderr}`); }
+}
+const cli = (...args) => run(process.execPath, [entry, ...args]);
+const json = async (...args) => JSON.parse(await cli(...args, '--json')).result;
+const status = () => json('daemon', 'status');
+async function until(get, test, ms = 100_000, interval = 500) {
+  const end = Date.now() + ms;
+  let observed, failure;
+  do {
+    try { observed = await get(); if (test(observed)) return observed; } catch (error) { failure = error; }
+    await delay(interval);
+  } while (Date.now() < end);
+  throw new Error(`Timed out; last observation ${JSON.stringify(observed) ?? failure}`);
+}
+
+const workerPids = async () => {
+  const rows = await ctl('list-units', '--state=active', '--no-legend', '--plain', 'cotal-daemon-worker-*.service');
+  return Promise.all(rows.split('\n').filter(Boolean).map(async row => {
+    const name = row.trim().split(/\s/)[0];
+    assert.equal(await ctl('show', '-p', 'BindsTo', '--value', name), unit);
+    return ctl('show', '-p', 'MainPID', '--value', name);
+  }));
+};
+function identity(pid) {
+  const start = processBirth(Number(pid));
+  assert(start, `PID ${pid} has no kernel start time`);
+  observedPids.set(Number(pid), start);
+  return {pid: Number(pid), start};
+}
+function proveTelemetry(pid) {
+  const expected = ['DO_NOT_TRACK=1', 'COTAL_TELEMETRY=off'];
+  const values = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+  for (const setting of expected) assert(values.includes(setting), `daemon PID ${pid} is missing ${setting}`);
+  console.log(cell, 'DAEMON ENV', pid, ...expected);
+}
+let space, instance, reader, peer, watchLease, closeParticipant, ownsService, ownsEnvironment;
+const report = {};
+const initial = 'hosted_update_worker', fresh = 'hosted_update_new';
+const ready = name => join(work, `${name}.json`);
+const spawn = name => cli('spawn', '--agent', 'hosted-proof', '--on', instance, '--name', name, '--detach', '--no-events', '--space', space);
+const seats = async () => (await json('ps', '--on', instance, '--space', space)).items;
+async function exchange(seat, sequence) {
+  let answer;
+  const text = `hosted-proof:${sequence}`;
+  const hear = (message, delivery) => { if (message.from.id === seat.id) answer = message; delivery.ack(); };
+  peer.on('message', hear);
+  try {
+    const sent = await peer.unicast(seat.id, text);
+    await until(() => answer, row => row?.replyTo === sent.id, 5000);
+    assert.equal(partsToText(answer.parts), `${seat.pid}:${text}`);
+  } finally { peer.off('message', hear); }
+}
+function writeConnector() {
+  write(join(connector, 'package.json'), {name:'cotal-hosted-update-fixture', version:'1.0.0', type:'module', main:'index.js', peerDependencies:{'@cotal-ai/core':'*'}});
+  writeFileSync(join(connector,'index.js'), `import {registry} from '@cotal-ai/core';
+import {fileURLToPath} from 'node:url';
+registry.register({kind:'connector',name:'hosted-proof',requires:['node'],buildLaunch:o=>{
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('COTAL_')));
+  return {command:process.execPath,args:[fileURLToPath(new URL('./seat.mjs',import.meta.url))],env:{...env,
+    COTAL_TELEMETRY:'off',COTAL_SPACE:o.space,COTAL_SERVERS:o.servers,COTAL_NAME:o.name,COTAL_OWNER:o.userAuth.owner,
+    COTAL_ACTOR:o.userAuth.actor,COTAL_SENTINEL_CREDS:o.userAuth.sentinelCredsPath,
+    COTAL_BEARER_CMD:JSON.stringify(o.userAuth.bearerCmd),COTAL_LIFECYCLE_UID:o.lifecycleUid}};
+}});`);
+  writeFileSync(join(connector,'seat.mjs'), `import {execFile} from 'node:child_process';
+import {appendFileSync,existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {CotalEndpoint,partsToText} from '@cotal-ai/core';
+const e=process.env, cmd=JSON.parse(e.COTAL_BEARER_CMD);
+const coreEntry=import.meta.resolve('@cotal-ai/core');
+const events=${JSON.stringify(join(work, 'seat-events.log'))};
+const note=(kind,extra={})=>appendFileSync(events,JSON.stringify({kind,pid:process.pid,at:Date.now(),...extra})+'\\n');
+const bearer=()=>new Promise((resolve,reject)=>{
+  note('bearer-start');
+  execFile(cmd[0],cmd.slice(1),(error,out)=>{
+    note('bearer-end',{ok:!error});
+    if(error)reject(error);else resolve(out.trim());
+  });
+});
+const endpoint=new CotalEndpoint({space:e.COTAL_SPACE,servers:e.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(e.COTAL_SENTINEL_CREDS,'utf8'),
+  card:{owner:e.COTAL_OWNER,actor:e.COTAL_ACTOR,name:e.COTAL_NAME,kind:'agent'},lifecycleUid:e.COTAL_LIFECYCLE_UID,channels:[],consume:true});
+endpoint.on('error',console.error);
+note('start');
+endpoint.on('transport',state=>note(state.connected?'connect':'disconnect'));
+endpoint.on('message',(message,delivery)=>{
+  const text=partsToText(message.parts);
+  if(!text.startsWith('hosted-proof:')){delivery.ack();return;}
+  void endpoint.unicast(message.from.id,process.pid+':'+text,{replyTo:message.id}).then(()=>delivery.ack());
+});
+await endpoint.start();
+const coreVersion=JSON.parse(readFileSync(new URL('../package.json',coreEntry),'utf8')).version;
+writeFileSync(${JSON.stringify(work)}+'/'+e.COTAL_NAME+'.json',JSON.stringify({pid:process.pid,coreVersion,coreEntry}),{mode:0o600});
+const finish=setInterval(()=>{
+  if(!existsSync(${JSON.stringify(join(work, 'proof-complete'))}))return;
+  clearInterval(finish);
+  void endpoint.stop().finally(()=>process.exit(0));
+},250);
+for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>endpoint.stop().finally(()=>process.exit(0)));`);
+}
+
+async function capture(service) {
+  const manager = service.managers.find(row => row.space === space);
+  assert.equal(manager.state, 'answering');
+  assert.equal(manager.instanceId, instance);
+  const lease = await reader.readOwnManagerLease(instance);
+  assert.equal(lease?.info.pid, manager.pid);
+  const inventory = await seats();
+  assert.equal(inventory.length, occupied ? 1 : 0);
+  const live = inventory[0];
+  if (expectExecutor) await proveExecutor(manager, live);
+  return {owner: identity(service.pid), workers: (await workerPids()).map(identity), daemonVersion: service.version,
+    manager: {...identity(manager.pid), version: manager.managerVersion, instance, lease: lease.info.holder},
+    ...(live ? {seat: {...identity(live.pid), id: live.id, lifecycleUid: live.lifecycleUid, core: read(ready(initial)).coreVersion}} : {seats: 0})};
+}
+
+async function proveExecutor(manager, live) {
+  const managerLog = join(daemonManagerRoot(space, cotalHome), 'manager.log');
+  const match = await until(() => [...readFileSync(managerLog, 'utf8').matchAll(/manager execution: front pid (\d+) version ([\d.]+); executor pid (\d+) version ([\d.]+)/g)].find(row => Number(row[1]) === manager.pid), Boolean, 10_000);
+  assert(match, 'front and executor must identify themselves');
+  const [, front, frontVersion, executor, executorVersion] = match;
+  assert.equal(Number(front), manager.pid);
+  assert.equal(frontVersion, manager.managerVersion);
+  assert.equal(executorVersion, frontVersion);
+  const info = await exec('ps', ['-o', 'ppid=', '-p', executor]);
+  assert.equal(Number(info.stdout.trim()), manager.pid);
+  if (live) {
+    const parents = await exec('ps', ['-o', 'ppid=', '-p', String(live.pid)]);
+    assert.equal(Number(parents.stdout.trim()), Number(executor), 'the Linux executor owns the seat process');
+  }
+  console.log(cell, 'EXECUTION', JSON.stringify({front: identity(front), frontVersion, executor: identity(executor), executorVersion, seatPid: live?.pid}));
+  return identity(executor);
+}
+
+async function observeExecutorDeath(before) {
+  const manager = (await status()).managers.find(row => row.space === space);
+  const executor = await proveExecutor(manager, before.seat);
+  if (before.seat) await exchange(before.seat, 'before-executor-death');
+  console.log(cell, 'CALLER BEFORE EXECUTOR DEATH', JSON.stringify(await callerPs()));
+  assert.equal(processBirth(executor.pid), executor.start);
+  process.kill(executor.pid, 'SIGKILL');
+  await until(() => processBirth(before.manager.pid), birth => birth !== before.manager.start, 30_000);
+  const during = callerPs();
+  void during.catch(() => {});
+  if (before.seat) await until(() => processBirth(before.seat.pid), birth => birth !== before.seat.start, 30_000);
+  const after = await until(status, row => row.managers.some(manager => manager.space === space && manager.state === 'answering' && manager.pid !== before.manager.pid), 180_000, 1000);
+  const replacement = after.managers.find(row => row.space === space);
+  assert.equal(replacement.instanceId, instance);
+  identity(replacement.pid);
+  await proveExecutor(replacement);
+  console.log(cell, 'CALLER AFTER OLD FRONT EXIT', JSON.stringify(await during));
+  const recovered = await callerPs();
+  console.log(cell, 'CALLER AFTER RECOVERY', JSON.stringify(recovered));
+  assert.deepEqual(recovered, { outcome: 'answered', seats: [] });
+  await spawn(fresh);
+  await until(() => existsSync(ready(fresh)), Boolean);
+  const seat = (await seats()).find(row => row.name === fresh);
+  identity(seat.pid);
+  await exchange(seat, 'after-executor-death');
+  console.log(cell, 'RECOVERED', JSON.stringify({before: before.manager.pid, after: replacement.pid, seat: seat.pid}));
+}
+
+async function callerPs() {
+  try {
+    return {outcome: 'answered', seats: (await seats()).map(({name, pid}) => ({name, pid}))};
+  } catch (error) {
+    const code = error.message.match(/"code"\s*:\s*"([\w-]+)"/)?.[1];
+    if (!code) throw error;
+    return {outcome: 'refused', code};
+  }
+}
+
+async function observeGap(before) {
+  const control = await import('../../packages/workspace/src/control-target.ts');
+  const core = await import('@cotal-ai/core');
+  const published = join(work, 'published');
+  await run('npm', ['install', '-g', '--prefix', published, '--registry=https://registry.npmjs.org/', '--ignore-scripts', 'cotal-ai@0.195.0']);
+  const oldCli = join(published, 'lib/node_modules/cotal-ai/dist/cotal.js');
+  const oldCore = await import(join(published, 'lib/node_modules/cotal-ai/node_modules/@cotal-ai/core/dist/index.js'));
+  assert.equal((await run(process.execPath, [oldCli, '--version'])).split('\n')[0], 'cotal-ai 0.195.0');
+  const connect = async api => {
+    const t = await control.resolveControlTarget({space}, 'control-caller-privileged', instance, {onRefusal: 'throw', readOnly: true});
+    const opts = api.standaloneConnectOpts({tls: false, sentinelCreds: t.auth.sentinelCreds, bearer: t.auth.bearer});
+    const nc = await api.dialerFor(t.server)({servers:t.server, ...opts, maxReconnectAttempts: 0});
+    const caller = await api.issuedUserCaller(nc, space, String(opts.name), t.auth.epCaller);
+    const service = await api.resolveService(nc, space, 'manager', caller, {instanceId: instance, commands: ['ps', 'spawn']});
+    return {nc, service, api};
+  };
+  const callers = await Promise.all([connect(core), connect(oldCore)]);
+  const events = [];
+  const closeWatch = await watchLease(instance, row => events.push({operation: row.operation, pid: row.lease?.pid, at: performance.now()}));
+  const invoke = async ({nc, service, api}, command, args) => {
+    try { return await api.invokeCommand(nc, space, service, command, args, {deadlineMs: 3000}); }
+    catch (error) { return {code: error.code, outcome: error.outcome, message: error.message}; }
+  };
+  try {
+    await until(() => events, rows => rows.some(row => row.pid === before.manager.pid));
+    for (const caller of callers) assert.equal((await invoke(caller, 'ps')).reply.ok, true);
+    const units = await ctl('list-units', '--state=active', '--no-legend', '--plain', 'cotal-manager-*.service');
+    const name = units.trim().split(/\s/)[0];
+    assert.equal(await ctl('show', '-p', 'MainPID', '--value', name), String(before.manager.pid));
+    await ctl('stop', name);
+    const received = await Promise.all(callers.map(async (caller, index) => ({
+      ps: await invoke(caller, 'ps'),
+      spawn: await invoke(caller, 'spawn', {name:'default', agent:'hosted-proof', identity:`gap_probe_${index}`}),
+    })));
+    const requestsCompleted = performance.now();
+    const after = await until(status, row => row.managers.some(mgr => mgr.space === space && mgr.state === 'answering' && mgr.pid !== before.manager.pid));
+    const replacement = after.managers.find(mgr => mgr.space === space);
+    assert.equal(replacement.instanceId, instance);
+    const stale = await Promise.all(callers.map(caller => invoke(caller, 'ps')));
+    const deleted = events.find(row => row.operation !== 'PUT');
+    const acquired = events.find(row => row.pid === replacement.pid);
+    assert(deleted && acquired, JSON.stringify(events));
+    assert(requestsCompleted < acquired.at, 'both calls must settle before the successor lease publication');
+    for (const row of received) {
+      assert.equal(row.ps.code, 'unavailable');
+      assert.equal(row.ps.outcome, 'not-executed');
+      assert.ok(['not-executed', 'unknown'].includes(row.spawn.outcome), JSON.stringify(row.spawn));
+    }
+    for (const row of stale) assert.equal(row.code, 'expired');
+    console.log('gap OBSERVED', JSON.stringify({leaseGapMs: Math.round(acquired.at - deleted.at), before: before.manager.pid, after: replacement.pid, current: received[0], published195: received[1], staleAfter: stale}));
+  } finally {
+    await closeWatch();
+    await Promise.all(callers.map(({nc}) => nc.close()));
+  }
+}
+
+async function observeUpdate(before) {
+  const attempt = join(cotalHome, 'update-attempt.json');
+  write(attempt, {version: B, next: Date.now() + 3_600_000, result: 'fixture held', failures: 0});
+  write(join(cotalHome, 'update-settings.json'), {v: 1, auto: true, notify: true});
+  await until(status, row => row?.update?.automatic === true && !/verifying native service ownership/.test(row.update.lastResult));
+  let exchanges = 0;
+  let listingPairs = 0;
+  let pending = true;
+  if (occupied) await exchange(before.seat, 'before');
+  const mesh = watchListings ? await meshListings() : undefined;
+  const listings = mesh ? (async () => {
+    while (pending) {
+      await Promise.all([
+        requireLiveListing('CLI', seats, before.seat),
+        requireLiveListing('mesh', mesh.list, before.seat),
+      ]);
+      listingPairs++;
+      await delay(250);
+    }
+  })() : Promise.resolve();
+  void listings.catch(() => {});
+  const samples = occupied ? (async () => {
+    while (pending) { await exchange(before.seat, ++exchanges); await delay(750); }
+  })() : Promise.resolve();
+  void samples.catch(() => {});
+  let service;
+  try {
+    const now = Date.now();
+    write(join(cotalHome, 'update-check.json'), {v: 1, latest: B, checkedAt: now, attemptedAt: now, firstSeenAt: now - 3_601_000});
+    write(attempt, {version: B, next: 0, result: 'fixture due', failures: 0});
+    const scheduled = await until(() => read(attempt), row => row.result !== 'fixture due');
+    console.log(cell, 'SCHEDULER', JSON.stringify({result:scheduled.result,at:Date.now()}));
+    service = await until(status, row => row?.version === B && row.managers?.some(manager => manager.space === space && manager.state === 'answering'), 660_000, 2_000);
+  } finally {
+    pending = false;
+    try { await Promise.all([samples, listings]); } finally { await mesh?.close(); }
+  }
+  if (watchListings) console.log(cell, 'COMPLETE LISTING PAIRS', listingPairs);
+  if (occupied) {
+    await exchange(before.seat, 'after');
+    const events = readFileSync(join(work, 'seat-events.log'), 'utf8').trim().split('\n').map(JSON.parse);
+    console.log(cell, 'SEAT TRANSPORT AND RENEWAL', JSON.stringify(events));
+    assert(!events.some(event => event.pid === before.seat.pid && event.kind === 'disconnect'), 'incumbent disconnected during update');
+    console.log(cell, 'DAEMON ACTIVATED AT', Date.now());
+  }
+  await until(workerPids, rows => rows.length === 1 && Number(rows[0]) !== before.workers[0].pid);
+  const after = await capture(service);
+  await disk();
+  console.log(cell, 'AFTER', JSON.stringify({...after, exchanges}));
+  assert.deepEqual(after.owner, before.owner);
+  assert.notDeepEqual(after.workers, before.workers);
+  assert.deepEqual(after.manager, before.manager);
+  assert.deepEqual(after.seat, before.seat);
+  await spawn(fresh);
+  await until(() => existsSync(ready(fresh)), Boolean);
+  const newSeat = read(ready(fresh));
+  if (before.seat) assert.notEqual(newSeat.pid, before.seat.pid);
+  const entry = (await seats()).find(row => row.name === fresh);
+  assert.equal(entry?.pid, newSeat.pid);
+  identity(entry.pid);
+  await exchange(entry, 'new');
+  console.log(cell, 'NEW SEAT', JSON.stringify({...newSeat, managerVersion: after.manager.version, managerPid: after.manager.pid}));
+  assert.equal(newSeat.coreVersion, A, 'baseline keeps using the old connector core');
+  await until(() => read(attempt), row => row.result === `updated to ${B}`, 120_000, 1000);
+}
+
+async function meshListings() {
+  const {resolveControlTarget} = await import('../../packages/workspace/src/control-target.ts');
+  const target = await resolveControlTarget({space}, 'control-caller-privileged', instance, {onRefusal: 'throw', readOnly: true});
+  const opts = standaloneConnectOpts({tls: false, sentinelCreds: target.auth.sentinelCreds, bearer: target.auth.bearer});
+  const nc = await dialerFor(target.server)({servers: target.server, ...opts, maxReconnectAttempts: 0});
+  try {
+    const caller = await issuedUserCaller(nc, space, String(opts.name), target.auth.epCaller);
+    const service = await resolveService(nc, space, 'manager', caller, {instanceId: instance, commands: ['ps']});
+    return {
+      close: () => nc.close(),
+      async list() {
+        const {reply} = await invokeCommand(nc, space, service, 'ps', undefined, {deadlineMs: 3000});
+        assert(reply.ok, `mesh ps refused: ${reply.code}`);
+        return reply.data;
+      },
+    };
+  } catch (error) { await nc.close(); throw error; }
+}
+
+async function requireLiveListing(source, list, expected) {
+  const rows = await list();
+  assert(Array.isArray(rows), `${source} ps returned no inventory`);
+  assert(rows.some(({pid}) => pid === expected.pid),
+    `${source} ps omitted incumbent PID ${expected.pid}; seats=${rows.length}; incumbentAlive=${processBirth(expected.pid) === expected.start}`);
+}
+
+try {
+  ownsEnvironment = true;
+  await ctl('set-environment', ...keys.map(key => `${key}=${env[key]}`));
+  await run('npm', ['install', '-g', '--ignore-scripts', '--no-audit', '--no-fund', join(fixtures, `cotal-ai-${A}.tgz`)]);
+  assert.equal((await cli('--version')).split('\n')[0], `cotal-ai ${A}`);
+  await cli('ext', 'seed');
+  closeParticipant = await prepareUpdateParticipant({env: {...env, COTAL_HOME: cotalHome, XDG_CONFIG_HOME: config}, project, cotalHome, report, label: `hosted-executor-${cell}`, observeHostedManager: (r, p, w) => {reader = r; peer = p; watchLease = w;}});
+  ({space} = report.participant);
+  writeConnector();
+  await cli('ext', 'add', connector);
+  write(join(cotalHome, 'update-settings.json'), {v: 1, auto: false, notify: true});
+  const plan = await json('daemon', 'install', '--dry-run');
+  assert.equal(plan.unit, unit);
+  assert.equal(plan.state, 'would-install');
+  ownsService = true;
+  try { await json('daemon', 'install'); }
+  catch (error) {
+    if (!error.message.includes('"code":"OPERATION_UNKNOWN"') || !existsSync(join(cotalHome, 'daemon', 'service-unit.json'))) throw error;
+    // The CLI's request budget is shorter than Type=notify. Observe the submitted unit, without
+    // reissuing the install or starting the service again.
+    await until(() => ctl('show', '-p', 'ActiveState', '--value', unit), state => state === 'active', 50_000);
+  }
+  proveTelemetry(await ctl('show', '-p', 'MainPID', '--value', unit));
+  const setup = await json('daemon', 'setup', '--space', space);
+  assert.equal(setup.manager.state, 'answering', JSON.stringify(setup.manager));
+  instance = setup.manager.instanceId;
+  if (occupied) {
+    await spawn(initial);
+    await until(() => existsSync(ready(initial)), Boolean);
+  }
+  assert.equal(await ctl('is-active', unit), 'active');
+  const before = await capture(await status());
+  await disk();
+  assert.equal(before.daemonVersion, A);
+  assert.equal(before.manager.version, A);
+  assert.equal(before.workers.length, 1);
+  if (occupied) assert.equal(before.seat.core, A);
+  console.log(cell, 'BEFORE', JSON.stringify(before));
+  if (failure) await observeExecutorDeath(before);
+  else if (gap) await observeGap(before);
+  else await observeUpdate(before);
+} finally {
+  const errors = [];
+  async function cleanup(step) {
+    try { await step(); } catch (error) { errors.push(error); }
+  }
+  try {
+    if (instance) {
+      writeFileSync(join(work, 'proof-complete'), '');
+      for (const name of [fresh, initial]) {
+        if (existsSync(ready(name))) {
+          const pid = read(ready(name)).pid;
+          const start = observedPids.get(pid) ?? processBirth(pid);
+          if (start) await until(() => processBirth(pid), birth => birth !== start, 30_000);
+        }
+      }
+    }
+    if (ownsService) {
+      await cleanup(async () => {
+        if (await ctl('show', '-p', 'LoadState', '--value', unit) === 'not-found' && !existsSync(unitFile)) return;
+        try { await cli('daemon', 'uninstall', '--yes', '--json'); }
+        catch (error) {
+          console.error(error.message);
+          await ctl('stop', unit);
+          await ctl('disable', unit);
+          rmSync(unitFile, {force: true});
+          await ctl('daemon-reload');
+        }
+      });
+    }
+    assert.equal(await ctl('show', '-p', 'LoadState', '--value', unit), 'not-found', 'fixture unit must be absent');
+    await cleanup(() => closeParticipant?.());
+    for (const [pid, start] of observedPids) {
+      await until(() => processBirth(pid), birth => birth !== start, 30_000);
+    }
+    console.log(cell, 'PIDS GONE', ...observedPids.keys());
+    restoreRegistry();
+    if (process.env.HOSTED_EXECUTOR_KEEP_CELL !== '1') rmSync(work, {recursive: true});
+    rmSync(join(config, 'cotal'), {recursive: true, force: true});
+    rmSync(cotalHome, {recursive: true, force: true});
+    console.log(cell, 'REMOVED', cotalHome, join(config, 'cotal'));
+  } finally {
+    if (ownsEnvironment) await ctl('unset-environment', ...keys);
+    if (ownsEnvironment) await ctl('daemon-reload');
+    await registry.close();
+  }
+  if (errors.length) throw new AggregateError(errors, 'native fixture cleanup failed');
+  console.log(cell, 'CLEAN');
+}
