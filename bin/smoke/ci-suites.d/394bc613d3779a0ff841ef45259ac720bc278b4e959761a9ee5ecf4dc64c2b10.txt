@@ -1,0 +1,1 @@
+smoke:artifacts-store-cli:live

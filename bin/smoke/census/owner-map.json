@@ -235,6 +235,39 @@
   "cli:app-identity--session": "internal:plumbing the Claude app connector's local server runs per conversation",
   "cli:app-identity--space": "internal:plumbing the Claude app connector's local server runs per conversation",
   "cli:app-identity--watch-approval": "internal:observes an approval without claiming issued material",
+  "cli:artifacts": [
+   "current:artifacts store",
+   "current:artifacts store bind",
+   "current:artifacts store unbind"
+  ],
+  "cli:artifacts store": "current:artifacts store",
+  "cli:artifacts store bind": "current:artifacts store bind",
+  "cli:artifacts store unbind": "current:artifacts store unbind",
+  "cli:artifacts--bucket": "current:artifacts store bind --bucket",
+  "cli:artifacts--credentials": "current:artifacts store bind --credentials",
+  "cli:artifacts--endpoint": "current:artifacts store bind --endpoint",
+  "cli:artifacts--json": [
+   "current:artifacts store --json",
+   "current:artifacts store bind --json",
+   "current:artifacts store unbind --json"
+  ],
+  "cli:artifacts--link-ttl": "current:artifacts store bind --link-ttl",
+  "cli:artifacts--path-style": "current:artifacts store bind --path-style",
+  "cli:artifacts--plain": [
+   "current:artifacts store --plain",
+   "current:artifacts store bind --plain",
+   "current:artifacts store unbind --plain"
+  ],
+  "cli:artifacts--region": "current:artifacts store bind --region",
+  "cli:artifacts--space": [
+   "current:artifacts store --space",
+   "current:artifacts store bind --space",
+   "current:artifacts store unbind --space"
+  ],
+  "cli:artifacts--yes": [
+   "current:artifacts store bind --yes",
+   "current:artifacts store unbind --yes"
+  ],
   "cli:attach": "current:attach",
   "cli:attach--creds": "current:attach",
   "cli:attach--name": "current:attach --name",

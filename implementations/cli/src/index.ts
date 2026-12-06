@@ -35,6 +35,7 @@ import { mint } from "./commands/mint.js";
 import { revokeCredential } from "./commands/revoke-credential.js";
 import { channels, channelArguments, channelComplete, channelFlags } from "./commands/channels.js";
 import { history, historyComplete, historyFlags, historySubcommands, validateHistoryArguments } from "./commands/history.js";
+import { artifacts, artifactsFlags, artifactsSubcommands, validateArtifactsArguments } from "./commands/artifacts-store.js";
 import { clean, cleanComplete, validateCleanArguments } from "./commands/clean.js";
 import { reset, resetComplete, resetFlags, validateResetArguments } from "./commands/reset.js";
 import { feedback, feedbackFlags, validateFeedbackArguments } from "./commands/feedback.js";
@@ -818,6 +819,21 @@ const baseCommands: Command[] = [
       { name: "list", flagNames: ["space", "server", "creds", "live", "json", "plain"], hidden: true, summary: "read only the selected space's local references", reads: true },
     ] as const).map((sub) => ({ ...sub, outputs: sub.name === "invoke" ? ["json", "ndjson", "plain"] as const : ["json", "plain"] as const })),
     validate: validateEndpointReferenceArguments, run: endpoint,
+  },
+  {
+    kind: "command",
+    name: "artifacts",
+    group: "Endpoints",
+    summary: "show or change where a space's artifacts are stored: `artifacts store`, run from the space's root on the broker host",
+    usage: "cotal artifacts store [show] [--json|--plain] | artifacts store bind s3 --bucket <name> --region <region> [--endpoint <origin>] [--path-style] [--link-ttl <s>] --credentials <file|-> [-y] | artifacts store unbind [-y]",
+    positionals: "store [show | bind s3 | unbind]",
+    subcommands: artifactsSubcommands,
+    flags: artifactsFlags,
+    outputs: ["json", "plain"],
+    prepareMeshTarget: false,
+    examples: [{ command: "cotal artifacts store", note: "show the binding and its last bind proof" }, { command: "cotal artifacts store bind s3 --bucket <name> --region <region> --credentials <file>", note: "prove a bucket, then bind the space to it" }, { command: "cotal artifacts store unbind", note: "go back to the default store" }],
+    validate: validateArtifactsArguments,
+    run: artifacts,
   },
   {
     kind: "command",

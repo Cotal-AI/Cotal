@@ -1,0 +1,92 @@
+/**
+ * `cotal artifacts store show`: what the space is bound to, read from the entries the daemon reads, and
+ * what the daemon reports when it can be asked. Writes nothing and takes no lock.
+ */
+import type { ArtifactStoreInspection } from "@cotal-ai/core";
+import {
+  readArtifactStoreBinding, readArtifactStoreResidue, readDirectMaterialSnapshot, directMaterialFingerprint, presentationOf, writeResult, type Report,
+} from "@cotal-ai/workspace";
+import type { ArtifactsValues } from "./artifacts-store.js";
+import { askHolders, askServeState, assertLocalAuthority, neverStarted, storeProvider, storeTarget, type Holders } from "./artifacts-store-target.js";
+
+/** The bound store's settings and roles, or why they were not read. */
+async function settingsOf(bound: string, space: string, entries: Record<string, string | undefined>): Promise<ArtifactStoreInspection | { unread: string }> {
+  let provider;
+  try { provider = await storeProvider(bound); } catch { return { unread: `the ${bound} store is not installed here, so its settings were not read` }; }
+  if (provider.inspect === undefined) return { unread: `the ${bound} store does not report its settings` };
+  try { return await provider.inspect(space, { material: async (kind: string) => entries[kind] }); }
+  catch (error) { return { unread: (error as Error).message.replace(/; nothing was started$/, "") }; }
+}
+
+export async function showStore(values: ArtifactsValues): Promise<void> {
+  const t = await storeTarget(values);
+  assertLocalAuthority(t, neverStarted(t));
+  const target = { space: t.space, root: t.root };
+  const bound = await readArtifactStoreBinding(t.store, t.space).catch(() => "does not parse");
+  const snapshot = await readDirectMaterialSnapshot(t.store, t.space);
+  const direct = bound !== undefined && bound !== "jetstream" && bound !== "does not parse";
+  // After an unbind the s3 entries stay: shown as kept and unused, so an operator sees what is stored.
+  const retained = !direct && Object.values(snapshot.entries).some((v) => v !== undefined);
+  const settings = direct ? await settingsOf(bound, t.space, { ...snapshot.entries })
+    : retained ? await settingsOf("s3", t.space, { ...snapshot.entries }) : undefined;
+  const fingerprint = directMaterialFingerprint(snapshot.entries);
+  const proof = snapshot.proof === undefined ? undefined
+    : snapshot.proof === "does not parse" ? { state: "does not parse" as const }
+    : { at: snapshot.proof.at, store: snapshot.proof.store, configId: snapshot.proof.configId, matchesStored: snapshot.proof.fingerprint === fingerprint };
+  const residue = await readArtifactStoreResidue(t.store, t.space);
+  const serve = await askServeState(t);
+  const holders = serve === undefined ? undefined : await askHolders(t);
+  const result = {
+    kind: "artifact-store",
+    binding: bound ?? null,
+    store: bound ?? "jetstream",
+    ...(settings !== undefined ? { settings, ...(retained ? { settingsInUse: false } : {}) } : {}),
+    ...(proof !== undefined ? { lastBindProof: proof } : {}),
+    ...(residue !== undefined ? { residue } : {}),
+    daemon: serve === undefined ? { reachable: false } : { reachable: true, serveState: serve, ...(holders && !("unanswered" in holders) ? { holders } : {}) },
+  };
+  const blocks = showBlocks(t.space, bound, settings, proof, residue, serve, holders);
+  if (retained) blocks.push({ kind: "lines", lines: ["The s3 settings and keys above are kept from an earlier binding and are not in use."] });
+  writeResult(presentationOf(values), { command: "artifacts", target, result }, (): Report => ({ sections: [{ title: "Artifact store", blocks }] }));
+}
+
+type Block = Report["sections"][number]["blocks"][number];
+
+function showBlocks(space: string, bound: string | undefined, settings: ArtifactStoreInspection | { unread: string } | undefined, proof: { state: "does not parse" } | { at: string; store: string; configId: string; matchesStored: boolean } | undefined,
+  residue: Awaited<ReturnType<typeof readArtifactStoreResidue>>, serve: Record<string, unknown> | undefined, holders: Holders | { unanswered: string } | undefined): Block[] {
+  const rows: [string, string][] = [["Space", space], ["Store", bound === undefined ? "jetstream (no binding: the default)" : bound === "does not parse" ? "the binding is not a store name" : bound]];
+  const lines: string[] = [];
+  if (settings !== undefined && "unread" in settings) lines.push(settings.unread);
+  else if (settings !== undefined) {
+    for (const [k, v] of Object.entries(settings.settings)) rows.push([k, v === "" ? "(none)" : String(v)]);
+    if (settings.configId) rows.push(["configId", settings.configId.slice(0, 12)]);
+    if (settings.credentials) rows.push(["credentials", settings.credentials]);
+    for (const [role, state] of Object.entries(settings.roles ?? {})) rows.push([`key: ${role}`, state]);
+  }
+  if (proof === undefined) rows.push(["Last bind proof", bound === undefined || bound === "jetstream" ? "none (the default store needs none)" : "none recorded (bound without `cotal artifacts store bind`)"]);
+  else if ("state" in proof) rows.push(["Last bind proof", "the record does not parse; rerun `cotal artifacts store bind`"]);
+  else {
+    rows.push(["Last bind proof", `passed ${proof.at}`]);
+    if (!proof.matchesStored) lines.push("The stored material and the last bind proof disagree; rerun `cotal artifacts store bind`.");
+  }
+  if (residue !== undefined && residue !== "does not parse") {
+    const direct = residue.left === "direct";
+    const tool = direct ? "removeArtifactGeneration in @cotal-ai/artifact-store-s3" : "`cotal clean store` with the mesh stopped";
+    const name = direct ? "s3" : residue.left;
+    lines.push(residue.state === "pending"
+      ? `A change away from ${name} is not finished; the delivery daemon finishes it at its next start.`
+      : `An old generation to remove: ${name}${residue.configId ? ` (configId ${residue.configId.slice(0, 12)}, generation ${residue.generation})` : ""}, left ${residue.at}. ${tool} removes its bytes.`);
+  }
+  if (serve === undefined) lines.push("The delivery daemon was not asked: the mesh is not running, or it does not serve artifacts.");
+  else if (serve.bound === true) {
+    const s = serve.state as Record<string, unknown>;
+    rows.push(["Daemon", `serving at epoch ${String(s.epoch)}`]);
+    if (s.proofFailed === true) lines.push("The store failed its last daily proof; new links are refused until it proves again.");
+  } else rows.push(["Daemon", `not serving artifacts: ${String(serve.cause)}`]);
+  if (holders !== undefined && !("unanswered" in holders)) {
+    rows.push(["Index", holders.marker === null ? "belongs to jetstream" : `belongs to s3 (configId ${holders.marker.configId.slice(0, 12)})`]);
+    rows.push(["Live rows", `${holders.capped ? "at least " : ""}${holders.live}`]);
+    if (!holders.consistent) lines.push("The artifact index holds rows of two stores. Store changes are refused until nothing is live and `cotal clean store` has run with the mesh stopped.");
+  }
+  return [{ kind: "fields", rows }, ...(lines.length ? [{ kind: "lines" as const, lines }] : [])];
+}
