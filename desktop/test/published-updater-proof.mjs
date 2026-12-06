@@ -165,9 +165,9 @@ const setupResult = () => {
   catch { return null; }
 };
 
-async function observeUpdate({ before, row, originalAgent, identities, peer, first }) {
+async function observeUpdate({ before, row, originalAgent, identities, peer, watcher, first }) {
   readSurface = await openSurfaceReader();
-  const serviceSamples = [{ at: new Date().toISOString(), value: before }], agentSamples = [], windowSamples = [];
+  const serviceSamples = [{ at: new Date().toISOString(), value: before }], agentSamples = [], windowSamples = [], spaceSamples = [];
   let done = false;
   const safe = async fn => { try { return await fn(); } catch (error) { return { error: error.message }; } };
   const monitor = async (samples, observe, interval) => {
@@ -185,6 +185,7 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, fir
       return { answered: await peer.exchangeMessage(originalAgent.id, text) === `${started.pid}:${text}` };
     }, 350),
     monitor(windowSamples, () => readSurface(), 250),
+    monitor(spaceSamples, async () => watcher.view(originalAgent.id), 500),
   ];
   let setup, version, pressError, hold;
   const holding = holdSeconds > 0 ? holdReplacementService(identities[0].pid, holdSeconds, () => done).then(result => { hold = result; record('replacement service held', result); }, error => { hold = { held: false, reason: error.message }; }) : undefined;
@@ -225,6 +226,24 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, fir
   console.log(`PUBLISHED_UPDATE_SERVICE_GAP: ${JSON.stringify(gap)}`);
   const finalApp = await safe(() => ui('describe'));
   const same = (index) => identities[index].pid === afterIds[index].pid && identities[index].birth === afterIds[index].birth;
+  // The seat's own broker connection, written by the seat itself: every edge it saw, and every credential it was issued.
+  const seatLog = await safe(() => readFileSync(seat.transport, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)));
+  const edges = Array.isArray(seatLog) ? seatLog.filter(event => typeof event.connected === 'boolean') : seatLog;
+  const seatErrors = Array.isArray(seatLog) ? seatLog.filter(event => event.error).map(event => ({ at: event.at, error: String(event.error).slice(0, 160) })) : [];
+  // Only a connection edge counts as a drop. An error event is recorded and shown, not judged: the endpoint raises some while healthy.
+  const seatDrops = Array.isArray(edges) ? edges.filter(event => event.connected === false) : [];
+  // What a second participant saw of the agent, over the whole update. A row that is not online, a different runtime, or a heartbeat that stopped
+  // for longer than the presence window (6 s) is the agent leaving the space as far as the space can tell, whatever its process did.
+  const presenceWindowMs = 6000;
+  const watched = spaceSamples.filter(sample => sample.value !== undefined);
+  const notOnline = watched.filter(sample => !sample.value || sample.value.status === 'offline');
+  const runtimes = [...new Set(watched.map(sample => sample.value?.runtime).filter(Boolean))];
+  const beats = watched.map(sample => sample.value?.ts).filter(Number.isFinite);
+  const beatPauses = beats.slice(1).map((value, index) => value - beats[index]).filter(value => value > 0);
+  const longestBeatPause = beatPauses.length ? Math.max(...beatPauses) : null;
+  const offlineEvents = watcher.events.filter(event => event.id === originalAgent.id && (event.type === 'offline' || event.status === 'offline'));
+  const spaceView = { readings: watched.length, notOnlineReadings: notOnline.length, offlineEvents: offlineEvents.length, runtimes, longestHeartbeatPauseMs: longestBeatPause, presenceWindowMs,
+    seatConnectionDrops: seatDrops.length, seatEdges: Array.isArray(edges) ? edges.length : edges, seatErrors, watcherTransportDrops: watcher.transport.filter(event => event.connected === false).length };
   const finalEcho = await safe(async () => await peer.exchangeMessage(originalAgent.id, 'hosted-update:after') === `${started.pid}:hosted-update:after`);
   const verdicts = [
     { part: 'APP', green: version === target && finalApp.visible && finalApp.pid !== first.pid, before: { version: previous, app: first }, after: { version, app: finalApp }, reason: setup?.code === 20 ? 'setup refused, code 20, agents running' : undefined },
@@ -232,10 +251,13 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, fir
     { part: 'MANAGER', green: same(1) && afterRow?.instanceId === row.instanceId && afterRow?.state === 'answering', before: { ...identities[1], instanceId: row.instanceId }, after: { ...afterIds[1], instanceId: afterRow?.instanceId, state: afterRow?.state } },
     { part: 'WINDOW', green: !repairSeen && (holdSeconds === 0 || hold?.held === true), before: { word: 'Connected', hold: holdRecord }, after: { repairSeen, wordsSeen: windowView.wordsSeen, longestNotConnected: windowView.longestNotConnected, readings: windowView.readings, longestPauseBetweenReadingsMs: windowView.longestPauseBetweenReadingsMs },
       reason: repairSeen ? `the window showed "Repair needed" while the replacement service was ${hold?.held ? `held for ${holdSeconds} s` : 'still coming up'}` : hold && !hold.held ? `the hold did not take effect: ${hold.reason}` : undefined },
+    { part: 'SEAT_IN_SPACE', green: watched.length > 0 && notOnline.length === 0 && offlineEvents.length === 0 && runtimes.length === 1 && seatDrops.length === 0 && (longestBeatPause ?? 0) <= presenceWindowMs && watcher.transport.every(event => event.connected !== false),
+      before: { agentId: originalAgent.id, runtime: runtimes[0] ?? null }, after: spaceView,
+      reason: watched.length === 0 ? 'the second participant never saw the agent' : seatDrops.length ? `the seat's own broker connection dropped ${seatDrops.length} time(s)` : notOnline.length || offlineEvents.length ? 'the space showed the agent as not online' : runtimes.length !== 1 ? `the agent's runtime id changed: ${runtimes.length} seen` : (longestBeatPause ?? 0) > presenceWindowMs ? `the agent's heartbeat paused ${longestBeatPause} ms, past the ${presenceWindowMs} ms presence window` : 'the second participant lost its own connection during the update' },
     { part: 'SERVICE', green: same(0) && after.ok && after.result?.state === 'ready' && version === target, before: { ...identities[0], version: before.result.version }, after: { ...afterIds[0], version: after.result?.version, state: after.result?.state } },
   ];
   for (const verdict of verdicts) console.log(`PUBLISHED_UPDATE_${verdict.part}_${verdict.green ? 'GREEN' : 'RED'}: ${JSON.stringify(verdict)}`);
-  writeFileSync(join(out, 'continuity.json'), JSON.stringify({ verdicts, serviceSamples, agentSamples, windowSamples, gap, setup }, null, 2));
+  writeFileSync(join(out, 'continuity.json'), JSON.stringify({ verdicts, serviceSamples, agentSamples, windowSamples, spaceSamples, spaceView, seatEdges: edges, watcherEvents: watcher.events, watcherTransport: watcher.transport, gap, setup }, null, 2));
   const red = verdicts.filter(verdict => !verdict.green);
   if (pressError) { stage = 'prerequisite'; throw pressError; }
   assert.equal(red.length, 0, red.map(verdict => `${verdict.part}: ${verdict.reason ?? JSON.stringify({ before: verdict.before, after: verdict.after })}`).join('; '));
@@ -304,6 +326,9 @@ try {
   const originalAgent = before.result.agents?.find(item => item.space === fixture.space)?.agents?.find(item => item.name === started.name);
   assert.ok(originalAgent?.id, 'Joined fixture agent must appear in daemon inventory');
   const peer = await fixture.openPeer();
+  const watcher = await fixture.openWatcher();
+  const seenFirst = await until('second participant sees the agent', async () => watcher.view(originalAgent.id), value => value?.status && value.status !== 'offline', 30_000);
+  record('second participant first sees the agent', seenFirst);
   assert.equal(await peer.exchangeMessage(originalAgent.id, 'hosted-update:before'), `${started.pid}:hosted-update:before`);
   const identities = await Promise.all([before.result.pid, row.pid, started.pid].map(async pid => ({ pid, birth: await processBirth(pid) })));
   for (const identity of identities) assert.ok(identity.birth);
@@ -317,7 +342,7 @@ try {
   await ui('click', 'restart-update');
   await until('published target downloaded and verified', () => ui('text', 'settings-update-summary'), text => text.includes(target) && text.includes('downloaded and verified'));
   stage = 'product';
-  await observeUpdate({ before, row, originalAgent, identities, peer, first });
+  await observeUpdate({ before, row, originalAgent, identities, peer, watcher, first });
 } catch (error) {
   primaryError = error;
   let screen;

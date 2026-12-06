@@ -68,14 +68,16 @@ export async function createFixtureSpace({ root, machineHome, runtime, node, env
   ensurePinnedIdp(authState, idpUrl);
   const owner = deriveOwnerForIdpSubject(await loadOwnerSecret(store, space), origin, 'fixture-owner');
   const { lifecycleUid: cliLifecycle } = grantActor(authState, { owner, actor: 'cli', scope: ['supervise', 'spawn', 'run', 'role:default'], allowSubscribe: ['>'], allowPublish: ['>'] });
+  const { lifecycleUid: watcherLifecycle } = grantActor(authState, { owner, actor: 'watcher', scope: [], allowSubscribe: ['>'], allowPublish: [] });
   const port = await freePort();
   const servers = `nats://127.0.0.1:${port}`;
   const config = join(storeDir, 'server.conf');
   writeFileSync(config, serverConfig(broker, [account], { transport: { kind: 'plaintext' }, port, storeDir, maxPayload: 1024 * 1024, extraAccounts: [{ pub: callout.account.pub, jwt: callout.account.jwt }] }));
   const child = spawn(process.env.NATS_SERVER_BIN ?? 'nats-server', ['-c', config], { stdio: 'ignore', windowsHide: true });
   const release = teardownOnSignal(child, storeDir);
-  let service, delivery, leaseReader, peer;
+  let service, delivery, leaseReader, peer, watcher;
   const close = async () => {
+    await watcher?.stop();
     await peer?.stop();
     await leaseReader?.stop();
     await service?.close();
@@ -154,7 +156,35 @@ export async function createFixtureSpace({ root, machineHome, runtime, node, env
       };
       return { exchangeMessage, transport };
     }
-    return { space, participant, close, openPeer, idpUrl, seatBearerUrl: seatBearerSeconds ? `${origin}/fixture-seat-bearer` : undefined, async readManagerLease(instanceId) {
+    /** A second participant under its own actor that only watches presence: what the space shows of one agent, with every
+     *  presence event it received and the times its own connection went down or came back. */
+    async function openWatcher() {
+      assert.ok(watcherLifecycle);
+      const bearer = async () => {
+        const jwt = await fetch(`${idpUrl}/token`, { headers: { authorization: `Bearer ${session}` } });
+        assert.ok(jwt.ok, `fixture IdP token: ${jwt.status}`);
+        const { token: idpToken } = await jwt.json();
+        const exchange = await fetch(`${discovery.userAuth.endpoints.url}/exchange`, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ idpToken, actor: 'watcher' }),
+        });
+        assert.ok(exchange.ok, `fixture watcher exchange: ${exchange.status}`);
+        return (await exchange.json()).token;
+      };
+      watcher = new CotalEndpoint({ space, servers, bearer, sentinelCreds: discovery.sentinelCreds, lifecycleUid: watcherLifecycle,
+        channels: [], registerPresence: false, watchPresence: true, watchChannels: false, consume: false,
+        card: { name: 'hosted-update-watcher', kind: 'endpoint', owner, actor: 'watcher' } });
+      const events = [], transport = [];
+      watcher.on('presence', event => events.push({ at: Date.now(), type: event.type, id: event.presence.card.id, status: event.presence.status, ts: event.presence.ts, runtime: event.presence.runtime?.id }));
+      watcher.on('transport', state => transport.push({ at: Date.now(), ...state }));
+      watcher.on('error', error => transport.push({ at: Date.now(), error: error.message }));
+      await watcher.start();
+      return { events, transport,
+        view(agentId) {
+          const row = watcher.getRoster().find(item => item.card.id === agentId);
+          return row ? { status: row.status, ts: row.ts, runtime: row.runtime?.id ?? null, startedAt: row.runtime?.startedAt ?? null } : null;
+        } };
+    }
+    return { space, participant, close, openPeer, openWatcher, idpUrl, seatBearerUrl: seatBearerSeconds ? `${origin}/fixture-seat-bearer` : undefined, async readManagerLease(instanceId) {
       if (!leaseReader) {
         const lifecycleUid = mintLifecycleUid();
         leaseReader = new CotalEndpoint({ space, servers, lifecycleUid,
