@@ -2,7 +2,7 @@ name: Released app request timing
 on:
   workflow_dispatch:
   push:
-    branches: [scratch/app-request-timing]
+    branches: [verify/desktop-status-owner-timing]
 permissions:
   contents: read
 jobs:
@@ -21,8 +21,28 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24.21.0'
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+        if: runner.os == 'Windows'
+      - name: Build checkout bridge for paired Windows timing
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call pnpm install --frozen-lockfile
+          if errorlevel 1 exit /b 1
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
+          if not defined VS exit /b 1
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          node packages/workspace/scripts/build-native.mjs
+          if errorlevel 1 exit /b 1
+          node packages/seat/scripts/build-native.mjs --host
+          if errorlevel 1 exit /b 1
+          call pnpm --workspace-concurrency=3 --filter cotal-ai... build
       - name: Measure released desktop bridge requests
         run: node desktop/test/released-app-request-timing.mjs
+        env:
+          APP_REQUEST_CHECKOUT: ${{ runner.os == 'Windows' }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

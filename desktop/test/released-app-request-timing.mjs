@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -97,16 +97,18 @@ async function measureCommand(label, argv) {
 // The released CLI bridge reads exactly one request. Instead, import its released stock
 // client in one process and repeatedly use its authenticated socket functions. No product
 // code or peer verification is replaced. This measures a warm client with fresh sockets.
-const warmClient = `
+const warmClient = (runtimeUrl, entry, statusOnly = false) => `
 import { randomUUID } from 'node:crypto';
+// Match the CLI entry identity used by the bridge's native ownership comparison.
+process.argv[1]=${JSON.stringify(entry)};
 const { queryDaemon, openVerified, readLine } = await import(new URL('client.js', ${JSON.stringify(runtimeUrl)}));
 const { daemonPathsFor } = await import(new URL('endpoint.js', ${JSON.stringify(runtimeUrl)}));
 const { runDesktopBridge } = await import(new URL('desktop.js', ${JSON.stringify(runtimeUrl)}));
 const { Readable, Writable } = await import('node:stream');
 const paths = daemonPathsFor(${JSON.stringify(daemonHome)});
 const responses = {};
-for (const body of [{op:'status'},{op:'spaces',refresh:false},{op:'service-status',space:'timing-unregistered'}]) {
-  for (const lane of ['socket','bridge']) {
+for (const body of ${JSON.stringify(statusOnly ? [{op:'status'}] : [{op:'status'},{op:'spaces',refresh:false},{op:'service-status',space:'timing-unregistered'}])}) {
+  for (const lane of ${JSON.stringify(statusOnly ? ['bridge'] : ['socket','bridge'])}) {
     const samples = responses[lane+'-'+body.op] = [];
     for (let i=-1;i<30;i++) {
       const start=performance.now();
@@ -128,7 +130,7 @@ for (const body of [{op:'status'},{op:'spaces',refresh:false},{op:'service-statu
         frame=JSON.parse(output.trim());
       }
       if(!frame.ok) throw new Error(JSON.stringify(frame.error));
-      if(i>=0) samples.push({totalMs:performance.now()-start});
+      if(i>=0) samples.push({totalMs:performance.now()-start, ...(body.op==='status' ? {observation:{owner:frame.result.recovery?.owner?.kind??'same-or-unavailable',version:frame.result.version}} : {})});
     }
   }
 }
@@ -165,8 +167,14 @@ try {
   }
   await measureCommand('bare-node', ['-e', '0']);
   await measureCommand('cli-version', [cli, '--version']);
-  const warm = await run(process.execPath, ['--input-type=module', '-e', warmClient]);
+  const warm = await run(process.execPath, ['--input-type=module', '-e', warmClient(runtimeUrl, cli)]);
   Object.assign(report.samples, JSON.parse(warm.stdout));
+  if (process.env.APP_REQUEST_CHECKOUT === 'true') {
+    const checkoutUrl = pathToFileURL(resolve('bin/dist/daemon') + '/').href;
+    const candidate = await run(process.execPath, ['--input-type=module', '-e', warmClient(checkoutUrl, resolve('bin/dist/cotal.js'), true)]);
+    report.samples['checkout-bridge-status'] = JSON.parse(candidate.stdout)['bridge-status'];
+    report.checkoutNote = 'Same released daemon and native receipt; the checkout bridge is a different installation.';
+  }
   const fixture = `
     const { recordMesh }=await import('@cotal-ai/workspace');
     recordMesh({space:'timing-registered',server:'nats://127.0.0.1:1',root:${JSON.stringify(root)},mode:'user',origin:'manual',ts:new Date().toISOString(),userAuth:{provider:'cotal',remote:true,idp:{url:'https://example.invalid',issuer:'https://example.invalid',audience:'https://example.invalid'},endpoints:{url:'https://example.invalid'}}});
