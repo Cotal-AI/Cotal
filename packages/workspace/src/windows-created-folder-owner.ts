@@ -15,15 +15,21 @@ const native: Dependencies = {
   },
 };
 
+const refusal = "Cotal could not make its recovery folder private to this account, so nothing was replaced and the installed version is unchanged. Cause: ";
+
 /** A folder this process has just created is owned by the account running it. An elevated token's default owner is the
  *  Administrators group, which the owner rule for the Cotal config tree refuses, so the creator gives its own folder to
- *  its account. It never runs on a folder made by anything else, never changes the access list and throws if the owner is
- *  not the account afterwards. Windows only. */
+ *  its account. It never runs on a folder made by anything else, never changes the access list and stops if the owner is
+ *  not the account afterwards. The error leads with what happened and what is unchanged, then the raw cause. Windows only. */
 export function ownCreatedFolder(path: string, dependencies: Partial<Dependencies> = {}): void {
   if (process.platform !== "win32" && dependencies.read === undefined) return;
   const { read, setOwner } = { ...native, ...dependencies };
-  const before = read(path);
-  if (before.owner === before.self) return;
-  setOwner(path, before.self);
-  if (read(path).owner !== before.self) throw new Error("the folder is not owned by this account after setting its owner");
+  try {
+    const before = read(path);
+    if (before.owner === before.self) return;
+    setOwner(path, before.self);
+    if (read(path).owner !== before.self) throw new Error("the folder is not owned by this account after setting its owner");
+  } catch (error) {
+    throw new Error(`${refusal}${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
 }

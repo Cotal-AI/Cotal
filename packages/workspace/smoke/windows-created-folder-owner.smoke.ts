@@ -24,10 +24,16 @@ check("a folder an elevated token made is given to the account", () => {
   ownCreatedFolder("f", w.dependencies);
   assert.deepEqual(w.calls, [`f=${SELF}`]);
 });
-check("a refused change of owner is an error, not a pass", () => {
-  assert.throws(() => ownCreatedFolder("f", world(ADMINISTRATORS, "fails").dependencies), /denied/);
+const SENTENCE = "Cotal could not make its recovery folder private to this account, so nothing was replaced and the installed version is unchanged. Cause: ";
+check("a refused change of owner says what happened and what is unchanged, then the raw cause", () => {
+  assert.throws(() => ownCreatedFolder("f", world(ADMINISTRATORS, "fails").dependencies), error => (error as Error).message === `${SENTENCE}denied`);
 });
-check("an owner that did not change is an error", () => {
-  assert.throws(() => ownCreatedFolder("f", world(ADMINISTRATORS, "ignored").dependencies), /not owned by this account/);
+check("an owner that did not change says what happened and what is unchanged, then the raw cause", () => {
+  assert.throws(() => ownCreatedFolder("f", world(ADMINISTRATORS, "ignored").dependencies),
+    error => (error as Error).message === `${SENTENCE}the folder is not owned by this account after setting its owner`);
+});
+check("an owner that cannot be read says the same, then the raw cause", () => {
+  const dependencies = { read: () => { throw new Error("could not read Windows identity through the update helper"); }, setOwner: () => {} };
+  assert.throws(() => ownCreatedFolder("f", dependencies), error => (error as Error).message === `${SENTENCE}could not read Windows identity through the update helper`);
 });
 emitSentinel({ passed, failed: 0 });
