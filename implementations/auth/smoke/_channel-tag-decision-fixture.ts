@@ -139,7 +139,7 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
   // STAND-IN: non-rollback witness belongs to this fixture and is shared by separately opened connections.
   const historyProved = ({ revision }: RegistrationSnapshot) => history && revision >= minimum;
   const openOptions = { account: account.accountPublicKey, space: account.space, created, incarnation, historyProved,
-    withExclusiveSelection: <T>(run: (owner: string | null) => Promise<T>) => ordered(() => run(selectionOwner)),
+    withExclusiveSelection: <T>(run: (currentOwner: () => string | null) => Promise<T>) => ordered(() => run(() => selectionOwner)),
     decisionEvidence: evidence,
   };
   const pinnedStore = await policyModule?.openChannelTagPolicyStore({ ...openOptions, ...writer });

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import type { DecisionCut } from "../src/channel-tag-gates.js";
 import type { TagProfile } from "../src/channel-tag-profiles.js";
-import { agent, decide, memberKey, operationId, pin, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { agent, decide, decisionModule, memberKey, operationId, pin, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { alice, child, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
 import { gainProfileEffect, memberSchedule, native, nativeAssurance, nativeProof } from "./channel-tag-decision-guarantee.js";
 
@@ -64,9 +64,11 @@ type Trace = readonly [string, Control?, Operation?];
 function pathAuthority(trace: Trace[], options: { fail?: string; hidden?: string; changed?: string;
   beforeRetire?: (fence: number) => Promise<void> } = {}) {
   const installed = new Map<string, Operation>();
+  let recorded: { operation: Operation; intents: readonly Control[] } | undefined;
   return {
     generations: () => { trace.push(["generations"]); return { authority: "a1", sources: "s1", effect: "e1" }; },
     register: async (operation: Operation, intents: readonly Control[]) => {
+      recorded = { operation, intents };
       for (const intent of intents) trace.push(["register", intent, operation]);
       return true;
     },
@@ -88,6 +90,11 @@ function pathAuthority(trace: Trace[], options: { fail?: string; hidden?: string
       await options.beforeRetire?.(fenced);
       assert.deepEqual(installed.get(JSON.stringify(intent)), operation);
       installed.delete(JSON.stringify(intent));
+    },
+    intents: async (space: string, key: string, attempt: string) => {
+      trace.push(["intents"]);
+      const owner = recorded?.operation;
+      return owner?.space === space && owner.key === key && owner.attempt === attempt ? recorded! : "absent" as const;
     },
   };
 }
@@ -166,6 +173,7 @@ export const stagingCells = [
   ["G6 revision movement uses the current early gates", revisionMovement],
   ["G6 deciding-slot ledger and fresh ID after W", decidingLedger],
   ["G6 expiry and continuity outrank staged effects", expiryAndContinuity],
+  ["G6 relinquishment and recovery keep ownership evidence", recovery],
 ] as const;
 
 function mixedInventory() {
@@ -447,6 +455,47 @@ async function expiryAndContinuity(broker: HostedAuthFixture, account: HostedAut
         await assertNoEdit(f, moved, 1);
       }
       assert.deepEqual(f.projections, []);
+    } finally { await f.close(); }
+  }
+}
+
+async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { controls, profile, rules, grants } = mixedInventory();
+  for (const variant of ["owner", "ack"] as const) {
+    const trace: Trace[] = [];
+    const paths = pathAuthority(trace, { hidden: variant === "ack" ? "mediated" : undefined });
+    const gate6 = { ...paths, beforeRevalidate: async () => {
+      if (variant === "owner") f.loseOwner();
+      else f.loseTerminalAck(false);
+    } };
+    const { f } = await effectFixture(broker, account, { profiles: [profile], rules, grants, childOwner: alice.id, guarantee: emptyGuarantee,
+      extraEvidence: { gate6 } });
+    try {
+      const original = await f.register(alice, "7");
+      const basis = await pin(f), before = await f.read();
+      const operation = operationOf(f, original, before);
+      const installed = [["generations"], ...controls.map((intent) => ["register", intent, operation]),
+        ...controls.map((intent) => ["acquire", intent, operation])];
+      const selected = variant === "ack" ? [...installed, ["generations"], ...controls.map((intent) => ["inspect", intent])] : installed;
+      const terminal = { kind: "stop", revision: "7", at: before.head.now, predecessor: before.position,
+        ...(variant === "owner" ? { phase: "before-target", reason: "A" } : { phase: "projected", ceiling: "cap-2", reason: "K" }) };
+      const decided = { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1, registrations: {
+        [original.key]: { ...before.head.registrations[original.key], terminal },
+      } } };
+      assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") });
+      assert.deepEqual(await f.read(), variant === "ack" ? decided : before);
+      assert.deepEqual(trace, selected);
+      assert.deepEqual(f.relinquished, [original.attempt]);
+      await assert.rejects(() => decide(f, original, basis), /ChannelTagDecisionRelinquished/);
+      f.restoreHistory();
+      const recover = decisionModule?.recoverStagedChannelTagWrite;
+      assert(recover, "abandoned staged controls need C7 recovery");
+      assert.equal(await recover(basis!, f.abandoned[0]!), variant === "ack" ? "owed" : "reconciled");
+      assert.deepEqual(await f.read(), decided);
+      assert.deepEqual(await f.call(alice, "observe", "recovered", undefined, "7"), reply("recovered", variant === "ack" ? "K" : "A"));
+      assert.deepEqual(trace, [...selected, ["intents"], ...controls.map((intent) => ["inspect", intent]),
+        ...(variant === "ack" ? controls.slice(0, 2) : controls).map((intent) => ["retire", intent, operation])]);
+      await assertNoEdit(f, before, 1);
     } finally { await f.close(); }
   }
 }

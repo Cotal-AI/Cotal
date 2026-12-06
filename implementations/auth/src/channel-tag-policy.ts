@@ -18,7 +18,7 @@ interface SpaceStoreIdentity {
 
 const incarnationId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?![\s\S])/;
 
-type ExclusiveSelection = <T>(run: (owner: string | null) => Promise<T>) => Promise<T>;
+type ExclusiveSelection = <T>(run: (currentOwner: () => string | null) => Promise<T>) => Promise<T>;
 type PolicyStoreOptions = SpaceStoreIdentity & {
   nc: NatsConnection;
   user: string;

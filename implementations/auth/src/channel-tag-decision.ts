@@ -5,8 +5,8 @@ import { checkTagGuarantees } from "./channel-tag-guarantee.js";
 import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
 import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, readChannelTagPolicy, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
 import { acquireTagControls, inspectTagControls, tagControls } from "./channel-tag-staging.js";
-import { isAgentId, isPersonId, liveFloor, nonempty, registrationKey, terminalRefusal,
-  type ChannelTagEntryStore, type RegistrationHead, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
+import { isAgentId, isPersonId, liveFloor, nonempty, recoverChannelTagEntries, registrationKey, terminalRefusal,
+  type AbandonedAppend, type ChannelTagEntryStore, type RegistrationHead, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
 import { boundedTagReference, verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
 
 type Cut = { kind: "prior"; reason: "A" | "K" | "P" | "F" } | { kind: "expired" } | { kind: "unresolved" }
@@ -47,10 +47,10 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
   if (!bound || bound.store !== proof.store || bound.store !== proof.authority.store) {
     throw new Error("ChannelTagBasisUnproved: pin and entry must belong to the same broker store binding");
   }
-  return bound.withExclusiveSelection(async (owner) => {
+  return bound.withExclusiveSelection(async (currentOwner) => {
     if (relinquished.has(original)) throw new Error("ChannelTagDecisionRelinquished: recovery owns the original attempt");
     if (atSaveSeam.has(original)) throw new Error("ChannelTagSaveUnavailable: this preparation already reached the Save seam");
-    const cut = await selectCut(original, pinned, proof, owner, bound.decisionEvidence);
+    const cut = await selectCut(original, pinned, proof, currentOwner, bound.decisionEvidence);
     const relinquish = (basis: number) => {
       relinquished.add(original);
       proof.authority.relinquish({ key: original.key, attempt: original.attempt, basis });
@@ -122,11 +122,11 @@ function continuityStop(cut: LiveCut): ChannelTagTerminal {
     at: cut.at, predecessor: cut.basis, revision: cut.policy.revision };
 }
 
-async function selectCut(original: Registered, pinned: PinnedChannelTagSpace, proof: CreatorProof, owner: string | null,
+async function selectCut(original: Registered, pinned: PinnedChannelTagSpace, proof: CreatorProof, currentOwner: () => string | null,
   evidence: ChannelTagDecisionEvidence,
 ): Promise<Selection> {
   const { store } = proof;
-  const first = decisionCut(await readCut(store), original, proof, owner, pinned.position);
+  const first = decisionCut(await readCut(store), original, proof, currentOwner(), pinned.position);
   if (first.kind === "expiry") return closeExpired(store, first);
   if (first.kind !== "live") return first;
   if (first.admission !== "continues") return appendTerminal(store, first, original.key, continuityStop(first));
@@ -137,11 +137,11 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace, pr
   const chosen = selectTagGates(first.policy, cut, evidence, expected, pinned);
   if (chosen === "unresolved") return { kind: "unresolved", basis: first.basis };
   if (chosen.kind !== "prepared") return appendTerminal(store, first, original.key, chosen);
-  return stageDecision(original, cut, proof, first, evidence, chosen, expected);
+  return stageDecision(original, cut, proof, first, evidence, chosen, expected, currentOwner);
 }
 
 async function stageDecision(original: Registered, cut: GateCut, proof: CreatorProof, initial: LiveCut, evidence: ChannelTagDecisionEvidence,
-  preparation: Extract<ReturnType<typeof selectTagGates>, { kind: "prepared" }>, expected: string,
+  preparation: Extract<ReturnType<typeof selectTagGates>, { kind: "prepared" }>, expected: string, currentOwner: () => string | null,
 ): Promise<Selection> {
   const authority = evidence.gate6!;
   const { ready, generations, ownerAfter, policyReadGeneration, formGeneration } = preparation;
@@ -150,9 +150,9 @@ async function stageDecision(original: Registered, cut: GateCut, proof: CreatorP
   const operation = { space: head.space, key: original.key, attempt: original.attempt, owner: initial.row.owner, fence: head.fence };
   const { store } = proof;
   if (controls.length && !Number.isSafeInteger(head.fence + 1)) return { kind: "unresolved", basis: initial.basis };
-  const installed = await acquireTagControls(authority, operation, controls);
+  const installed = await acquireTagControls(authority, operation, controls, currentOwner);
   await authority.beforeRevalidate?.(cut);
-  const final = decisionCut(await readCut(store), original, proof, operation.owner, initial.basis);
+  const final = decisionCut(await readCut(store), original, proof, currentOwner(), initial.basis);
   const cleanup = controls.length ? async (snapshot: RegistrationSnapshot, fence: number) => {
     const { owned } = inspectTagControls(authority, operation, controls, { ...cut, snapshot });
     for (const intent of owned) await authority.retire(operation, intent, fence);
@@ -221,5 +221,44 @@ function appendCut(store: ChannelTagEntryStore, snapshot: RegistrationSnapshot, 
   return store.append(snapshot, head).catch((cause: unknown) => {
     if (cause instanceof ChannelTagStoreUnavailable) return "unavailable" as const;
     throw cause;
+  });
+}
+
+/** Use only a C7 relinquishment ticket or independently proved abandonment handed to recovery. */
+export async function recoverStagedChannelTagWrite(pinned: PinnedChannelTagSpace, ticket: AbandonedAppend): Promise<"reconciled" | "owed"> {
+  const bound = pinnedChannelTagAuthority(pinned);
+  if (!bound) throw new Error("ChannelTagBasisUnproved: recovery requires the ordered broker store");
+  return bound.withExclusiveSelection(async () => {
+    const { store, decisionEvidence } = bound;
+    const authority = decisionEvidence.gate6;
+    const recovered = await recoverChannelTagEntries(store, ticket).catch((cause: unknown) => {
+      if (cause instanceof ChannelTagStoreUnavailable) return "owed" as const;
+      throw cause;
+    });
+    if (recovered === "owed" || !authority) return recovered;
+    const snapshot = await readCut(store);
+    if (!snapshot || !store.historyProved(snapshot)) return "owed";
+    const { head } = snapshot;
+    const row = head.registrations[ticket.key];
+    if (!row || row.attempt !== ticket.attempt || !row.writer || !isChannelTagTuple(row.input)) return "owed";
+    const registered = await authority.intents(head.space, ticket.key, ticket.attempt);
+    if (registered === "absent") return "reconciled";
+    if (!registered) return "owed";
+    const { operation, intents } = registered;
+    if (operation.space !== head.space || operation.key !== ticket.key || operation.attempt !== row.attempt || operation.owner !== row.owner
+      || !Number.isSafeInteger(operation.fence) || operation.fence < row.fence || operation.fence > head.fence || intents.length > 2050) return "owed";
+    const terminal = verifiedTagTerminal(row, snapshot);
+    const floor = liveFloor(head);
+    if (terminal === "unknown" || terminal?.kind === "unchanged" || !terminal && (floor === undefined || operationStamp(row.operationId)! >= floor)) return "owed";
+    const fence = head.fence + Number(head.fence === operation.fence);
+    if (!Number.isSafeInteger(fence)) return "owed";
+    if ((fence !== head.fence || !terminal && floor !== head.floor) && await appendCut(store, snapshot, {
+      ...head, fence, floor: !terminal ? floor! : head.floor,
+    }) !== "landed") return "owed";
+    const [, channel, tag] = row.input;
+    const inspected = inspectTagControls(authority, operation, intents, { snapshot, writer: row.writer, channel, tag,
+      registrationCeiling: row.ceiling, key: ticket.key, attempt: ticket.attempt });
+    for (const intent of inspected.owned) await authority.retire(operation, intent, fence);
+    return inspected.unexplained ? "owed" : "reconciled";
   });
 }

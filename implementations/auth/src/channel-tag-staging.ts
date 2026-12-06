@@ -17,6 +17,7 @@ export interface TagGate6Authority {
   acquire(operation: TagControlOwner, intent: TagControl): Promise<boolean>;
   beforeRevalidate?(cut: DecisionCut): Promise<void>;
   inspect(cut: DecisionCut, intent: TagControl): { generation: string | null; owner: TagControlOwner | "absent" | null };
+  intents(space: string, key: string, attempt: string): Promise<{ operation: TagControlOwner; intents: readonly TagControl[] } | "absent" | null>;
   // Retire only this owner; reopen only where current policy and all other controls permit it.
   retire(operation: TagControlOwner, intent: TagControl, fence: number): Promise<void>;
 }
@@ -42,24 +43,28 @@ export function tagControls(analysis: TagEffectAnalysis, policyReadGeneration: s
   return [...closes, ...holds];
 }
 
-export async function acquireTagControls(authority: TagGate6Authority, operation: TagControlOwner, intents: readonly TagControl[]) {
+export async function acquireTagControls(authority: TagGate6Authority, operation: TagControlOwner, intents: readonly TagControl[],
+  currentOwner: () => string | null,
+) {
   if (!intents.length) return true;
   if (!await authority.register(operation, intents)) return false;
   for (const intent of intents) {
+    if (currentOwner() !== operation.owner) return false;
     if (!await authority.acquire(operation, intent)) return false;
   }
   return true;
 }
 
 export function inspectTagControls(authority: TagGate6Authority, operation: TagControlOwner, intents: readonly TagControl[], cut: DecisionCut) {
-  let changed = false, missing = false;
+  let changed = false, missing = false, unexplained = false;
   const owned: TagControl[] = [];
   for (const intent of intents) {
     const { owner, generation } = authority.inspect(cut, intent);
     const matchingOwner = isDeepStrictEqual(owner, operation);
+    if (owner === null) unexplained = true;
     if (matchingOwner) owned.push(intent);
     if (boundedTagReference(generation) && generation !== intent.generation) changed = true;
     if (!matchingOwner || !boundedTagReference(generation)) missing = true;
   }
-  return { changed, missing, owned };
+  return { changed, missing, unexplained, owned };
 }
