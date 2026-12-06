@@ -103,6 +103,24 @@ export interface RepairOptions {
   readonly report?: (line: string) => void;
   readonly onlyHostedRegistrations?: boolean;
   readonly repairSpace?: string;
+  /** The app's report that an installed update is handing the service over: the version, and the deadline (epoch ms) its native code set. */
+  readonly handover?: RepairHandover;
+}
+
+export interface RepairHandover { readonly target: string; readonly until: number }
+export const HANDOVER_PENDING_WORDS = "Cotal is finishing an update and restarts the background service itself. Repair leaves the service alone until the update is done.";
+
+/** Whether Repair must leave the service alone: the app reported a hand-over to this version, its deadline has not
+ *  come, and the service does not yet answer on that version. The deadline is the app's; no number is kept here. A
+ *  missing or unusable deadline never holds Repair back. */
+export function handoverPending(handover: RepairHandover | undefined, version: string, status: DaemonStatus | undefined, now: number): boolean {
+  if (!handover || handover.target !== version || !Number.isSafeInteger(handover.until) || handover.until <= 0) return false;
+  return status?.version !== version && now < handover.until;
+}
+
+/** Apply refuses on the same fact the plan shows. */
+export function handoverRefusal(probe: RepairProbe): "HANDOVER_PENDING" | undefined {
+  return probe.handoverPending ? "HANDOVER_PENDING" : undefined;
 }
 
 const APPLICATIONS: Record<string, string> = { claude: "Claude Code", codex: "Codex", hermes: "Hermes", jcode: "Jcode", opencode: "OpenCode", pi: "pi" };
@@ -112,6 +130,8 @@ export interface RepairProbe {
   readonly status: DaemonStatus | undefined;
   /** A service may be running but its status could not be read, so the agents it runs are unknown. */
   readonly statusUnknown: boolean;
+  /** An installed update is handing the service over to this version; see `handoverPending`. */
+  readonly handoverPending?: true;
   readonly service:
     | { readonly kind: "none" }
     | { readonly kind: "this" }
@@ -161,8 +181,10 @@ export function probeFailure(error: unknown): RepairProbe | undefined {
 
 /** Read this computer for planning. Changes nothing. */
 export async function probeRepair(opts: RepairOptions): Promise<RepairProbe> {
-  try { return await readProbe(opts); }
-  catch (error) { const probe = probeFailure(error); if (probe) return probe; throw error; }
+  let probe: RepairProbe;
+  try { probe = await readProbe(opts); }
+  catch (error) { const failure = probeFailure(error); if (!failure) throw error; probe = failure; }
+  return handoverPending(opts.handover, opts.version, probe.status, Date.now()) ? { ...probe, handoverPending: true } : probe;
 }
 
 async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
@@ -426,6 +448,10 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
     step: "space-reconnect", outcome: "fix", space,
     found: "This space won't reconnect by itself after a restart, because Cotal couldn't save that.", change: "Make this space reconnect after a restart.",
   }));
+  if (probe.handoverPending && owner.outcome === "ok") {
+    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: HANDOVER_PENDING_WORDS };
+    return { digest: digestOf([waiting]), steps: [waiting] };
+  }
   const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
   for (const { space, damaged } of owner.consent === "takeover" ? [] : status?.serviceIdentityRepair ?? []) {
     if (status?.account?.spaces.some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && status.account?.mode === "account")))) continue;
@@ -540,6 +566,7 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
     await managerViaDaemon(opts, { op: "manager-status", space: pending.space, afterRemoval: true });
     probe = await probeRepair(opts);
   }
+  if (handoverRefusal(probe)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${HANDOVER_PENDING_WORDS} Nothing was changed.`, { native: { code: "HANDOVER_PENDING" } });
   const plan = scoped(repairPlanFor(opts, probe));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
