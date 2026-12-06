@@ -63,6 +63,37 @@ async function ui(operation, ...args) {
   return windows && operation === 'text' ? result.text : result;
 }
 const installed = () => JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version;
+// A failed PowerShell helper reports its whole command line, and the script travels as base64: keep the readable part.
+const readable = text => String(text).replace(/-EncodedCommand [A-Za-z0-9+/=]{20,}/g, match => `-EncodedCommand <script of ${match.length - 16} characters>`);
+// The installed service's own reply does not carry the helper's stderr. This runs the same kind of scheduler read from
+// the cell, so the next red has an exit code, a duration and stderr to compare with the service's twenty-second limit.
+async function schedulerProbe() {
+  const script = "$ErrorActionPreference='Stop';$s=New-Object -ComObject Schedule.Service;$s.Connect();@($s.GetFolder('\\').GetTasks(1)).Count";
+  const startedAt = Date.now();
+  try {
+    const { stdout } = await execute(ps, ['-NoProfile', '-NonInteractive', '-Command', script], { env, timeout: 60_000, windowsHide: true });
+    return { exitCode: 0, milliseconds: Date.now() - startedAt, tasks: stdout.trim() };
+  } catch (error) {
+    return { exitCode: error.code ?? null, signal: error.signal ?? null, milliseconds: Date.now() - startedAt, stderr: String(error.stderr ?? '').trim().slice(0, 1000) };
+  }
+}
+async function startFixtureManager() {
+  const attempts = [];
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const startedAt = Date.now();
+    try {
+      const started = await fixture.startManager();
+      record('fixture Manager started', { attempt, milliseconds: Date.now() - startedAt, earlierAttempts: attempts });
+      return started;
+    } catch (error) {
+      attempts.push({ attempt, milliseconds: Date.now() - startedAt, message: readable(error.message).slice(0, 1500) });
+      record('fixture Manager start failed', attempts.at(-1));
+    }
+  }
+  const probe = windows ? await schedulerProbe() : undefined;
+  record('scheduler read from the cell', probe);
+  throw new Error(`The fixture Manager did not start on the installed ${previous} service in two attempts: ${JSON.stringify({ attempts, probe })}`);
+}
 const processBirth = async pid => (await run(node, ['--input-type=module', '-e', `const m = await import(${JSON.stringify(pathToFileURL(join(runtime, 'dist/daemon/lifetime.js')).href)}); process.stdout.write(String(m.processBirth(${Number(pid)}) ?? ''));`])).trim();
 const setupResult = () => {
   if (!windows) return null;
@@ -188,7 +219,7 @@ try {
   const { workspace, createFixtureSpace, installFixtureSeat } = await fixtureHelpers();
   fixture = await createFixtureSpace({ root: join(scratch, 'occupied'), machineHome: workspace.homeCotalDir(), runtime, node, env });
   seat = await installFixtureSeat({ root: join(scratch, 'occupied'), runtime, node, env, cwd: fixture.participant, space: fixture.space, echo: true });
-  manager = await fixture.startManager();
+  manager = await startFixtureManager();
   started = await seat.spawn(manager.instanceId);
   const before = await until('occupied fixture ready', () => call('daemon', 'status'), reply => reply.ok && reply.result.managers?.some(item => item.space === fixture.space && item.instanceId === manager.instanceId && item.state === 'answering'));
   const row = before.result.managers.find(item => item.instanceId === manager.instanceId);
