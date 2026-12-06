@@ -151,6 +151,51 @@ let serviceInstalled = false;
 let appInstalled = false;
 let cleanupError;
 const resumeServiceProof = process.env.WIN_UPDATER_RESUME_SERVICE === '1';
+const occupiedProof = process.env.WIN_UPDATER_OCCUPIED === '1';
+async function proveOccupiedUpdate(processBirth) {
+  const started = await seat.spawn(manager.instanceId);
+  seatStarted = true;
+  const before = await until('occupied Manager and agent ready', () => call('daemon', 'status'), reply => reply.ok && reply.result.agents?.some(row => row.space === fixture.space && row.state === 'read' && row.agents.some(agent => agent.name === started.name)));
+  const managerBefore = before.result.managers.find(row => row.space === fixture.space);
+  const agentBefore = before.result.agents.find(row => row.space === fixture.space).agents.find(agent => agent.name === started.name);
+  const identities = await Promise.all([before.result.pid, managerBefore.pid, started.pid].map(async pid => ({ pid, birth: await processBirth(pid) })));
+  for (const identity of identities) assert.ok(identity.birth);
+  const peer = await fixture.openPeer();
+  assert.equal(await peer.exchangeMessage(agentBefore.id, 'hosted-update:before'), `${started.pid}:hosted-update:before`);
+  record('occupied continuity before', { identities, agentBefore, managerBefore });
+  await ui('click', 'restart-update');
+  await until('occupied update verified', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+  const exchanges = [];
+  let finished = false;
+  const monitor = (async () => {
+    while (!finished) {
+      const text = `hosted-update:${exchanges.length + 1}`;
+      const startedAt = Date.now();
+      try {
+        const answer = await peer.exchangeMessage(agentBefore.id, text);
+        exchanges.push({ startedAt, answeredAt: Date.now(), answer, expected: `${started.pid}:${text}` });
+      }
+      catch (error) { exchanges.push({ startedAt, error: error.message }); }
+      await delay(350);
+    }
+  })();
+  let setup;
+  try {
+    await ui('click', 'restart-update');
+    setup = await until('occupied update setup returned', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && typeof value.code === 'number');
+  } finally { finished = true; await monitor; record('occupied peer exchanges', exchanges); }
+  record('occupied setup result', setup);
+  assert.equal(setup.code, 0, `Update with live agent must succeed: ${JSON.stringify(setup)}`);
+  assert.equal(installed(), '0.164.9');
+  const after = await until('updated service ready with retained Manager', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.state === 'ready' && reply.result.managers?.some(row => row.instanceId === managerBefore.instanceId && row.pid === managerBefore.pid && row.state === 'answering'));
+  assert.notEqual(after.result.pid, before.result.pid, 'Service must restart for the new installation');
+  assert.equal(await processBirth(managerBefore.pid), identities[1].birth);
+  assert.equal(await processBirth(started.pid), identities[2].birth);
+  assert.ok(exchanges.length && exchanges.every(exchange => exchange.answer === exchange.expected), 'Peer must receive every agent reply across update');
+  assert.equal(await peer.exchangeMessage(agentBefore.id, 'hosted-update:after'), `${started.pid}:hosted-update:after`);
+  record('occupied continuity after', { service: { pid: after.result.pid, birth: await processBirth(after.result.pid) }, manager: identities[1], agent: identities[2] });
+  writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, occupiedContinuity: true }, null, 2));
+}
 async function nativeService(action = 'inspect', version = '0.164.9', directory = installDir) {
   const script = fileURLToPath(new URL('../src-tauri/installers/service-task.ps1', import.meta.url));
   const result = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', action], { env: { ...env, COTAL_SETUP_ROOT: directory, COTAL_SETUP_VERSION: version } });
@@ -261,7 +306,7 @@ proof: try {
   const { createFixtureSpace } = await import(pathToFileURL(join(fixtureRoot, 'bin/smoke/_fixture-space.mjs')).href);
   const { installFixtureSeat } = await import(pathToFileURL(join(fixtureRoot, 'bin/smoke/_fixture-seat.mjs')).href);
   fixture = await createFixtureSpace({ root: join(root, 'occupied'), machineHome: workspace.homeCotalDir(), runtime, node, env });
-  seat = await installFixtureSeat({ root: join(root, 'occupied'), runtime, node, env, cwd: fixture.participant, space: fixture.space });
+  seat = await installFixtureSeat({ root: join(root, 'occupied'), runtime, node, env, cwd: fixture.participant, space: fixture.space, echo: occupiedProof });
   const startManagerScript = `
     import { pathToFileURL } from 'node:url';
     const { openVerified, readLine } = await import(pathToFileURL(${JSON.stringify(join(runtime, 'dist/daemon/client.js'))}).href);
@@ -291,6 +336,10 @@ proof: try {
   await until('visible candidate remains uninstalled', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
   assert.equal(installed(), '0.164.8');
   assert.equal(requests.filter(item => item.path === '/update.exe').length, 0, 'A visible app does not download automatically');
+  if (occupiedProof) {
+    await proveOccupiedUpdate(processBirth);
+    break proof;
+  }
 
   assert.equal((await run(node, [cli, 'update', '--auto', 'off'])).includes('Automatic updates: off'), true);
   await quitApp('N app exited');
@@ -547,7 +596,7 @@ proof: try {
     failure.settingsMessage = settingsDump.nodes.find(item => item.id === 'settings-message')?.text ?? '';
     failure.settingsLastCheck = settingsDump.nodes.find(item => item.id === 'settings-last-check')?.text ?? '';
     failure.restartButtonVisible = settingsDump.nodes.some(item => item.id === 'restart-update' && !item.offscreen);
-    await ui('click', 'open-settings');
+    await ui('click', 'view-connection');
     const mainDump = await ui('dump');
     failure.appliedUpdate = mainDump.nodes.find(item => item.id === 'applied-update')?.text ?? '';
     failure.notice = mainDump.nodes.find(item => item.id === 'notice')?.text ?? '';
