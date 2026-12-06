@@ -6,7 +6,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { createSpaceAuth, dialerFor, displayLabelBucket, isReachable, mintCreds, mintLifecycleUid, newIdentity, seedChannelRegistry,
   serverConfig, setupSpaceStreams, standaloneConnectOpts } from "@cotal-ai/core";
 import { assertUserAuthInfo, authDir, recordMesh, removeMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
-import { awaitBrokerReady, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { awaitBrokerReady, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
 
 type Fixture = {
@@ -32,8 +32,8 @@ export async function checkOlderDisplayLabelService(f: Fixture) {
   const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(store, space))!, f.origin, f.sub);
   grantActor(dir, { owner, actor: "cli", scope: ["tags"], allowSubscribe: [channel], allowPublish: [] });
   const port = await freePort(), server = `nats://127.0.0.1:${port}`;
-  const config = join(f.root, "server.conf");
-  writeFileSync(config, serverConfig(auth, [auth], { port, host: "127.0.0.1", storeDir: join(f.root, "js"),
+  const config = join(f.root, `${SMOKE_BROKER_TOKEN}.conf`);
+  writeFileSync(config, serverConfig(auth, [auth], { port, host: "127.0.0.1", storeDir: join(f.root, SMOKE_BROKER_TOKEN),
     transport: { kind: "plaintext" }, extraAccounts: prepared.extraAccounts }), { mode: 0o600 });
   const broker = spawn("nats-server", ["-c", config], { env: f.env, stdio: "ignore" });
   const releaseBroker = teardownOnSignal(broker);
