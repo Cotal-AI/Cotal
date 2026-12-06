@@ -136,6 +136,8 @@ let outcome: { sentence: string; label: string; fix: ServiceFix | null } | undef
 let loading = false;
 let shown = false;
 let agentRechecked = false;
+let inventorySnapshot: string | undefined;
+let reloadInventory = false;
 
 const node = <T extends HTMLElement>(id: string): T => {
   const found = document.getElementById(id);
@@ -217,7 +219,11 @@ async function load(): Promise<void> {
   } catch (error) {
     portrait = undefined;
     outcome = { sentence: serviceSentence(error, "The background service could not be read."), label: "Repair", fix: "repair" };
-  } finally { loading = false; paint(); }
+  } finally {
+    loading = false;
+    if (reloadInventory) { reloadInventory = false; void load(); }
+    else paint();
+  }
 }
 
 function acceptedLines(result: Record<string, unknown>): ServiceLine[] | undefined {
@@ -275,11 +281,28 @@ export function clearServiceReview(): void {
   if (document.getElementById("service-portrait")) paint();
 }
 
-export function renderServiceManagement(settingsOpen: boolean): void {
+export function renderServiceManagement(settingsOpen: boolean, status?: Record<string, unknown>): void {
   if (!document.getElementById("service-portrait")) return;
-  if (!settingsOpen) { shown = false; review = undefined; return; }
+  if (!settingsOpen) { shown = false; review = undefined; inventorySnapshot = undefined; reloadInventory = false; return; }
+  const snapshot = serviceInventorySnapshot(status);
+  if (inventorySnapshot !== undefined && inventorySnapshot !== snapshot) {
+    shown = false;
+    if (loading) reloadInventory = true;
+  }
+  inventorySnapshot = snapshot;
   paint();
   if (!shown && !loading) void load();
+}
+
+/** Ignore timestamps and other observations that cannot change the service's running list. */
+function serviceInventorySnapshot(status: Record<string, unknown> | undefined): string {
+  const starting = Array.isArray(status?.managers) ? status.managers.filter(row => row?.state === "starting").map(row => row.space) : [];
+  const agents = Array.isArray(status?.agents) ? status.agents.map(row => {
+    const inventory: { state?: string; name?: string; lifecycleUid?: string }[] = Array.isArray(row?.agents) ? row.agents : [];
+    const running = inventory.filter(agent => agent?.state === "running").map(agent => [agent.name, agent.lifecycleUid]);
+    return [row?.space, row?.state, running];
+  }) : [];
+  return JSON.stringify([starting, agents]);
 }
 
 /** A space row has no agent census of its own. Ask the service to name the current agents. */
