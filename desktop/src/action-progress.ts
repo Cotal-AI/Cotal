@@ -45,7 +45,7 @@ export const progressCopy = {
 
 const controlSelector = 'button, a[href], summary, select, input, [role="button"], [role="tab"]';
 let pressed: HTMLElement | undefined;
-const active = new Map<symbol, { control?: HTMLElement; message: string; anchor?: string; row?: string; label?: string }>();
+const active = new Map<symbol, { control?: HTMLElement; message: string; anchor?: string; space?: string; label?: string }>();
 let shownControl: HTMLElement | undefined;
 let previousBusy: string | null = null;
 let status: HTMLElement | undefined;
@@ -65,10 +65,19 @@ function visible(element: HTMLElement | undefined): element is HTMLElement {
   return !!element?.isConnected && !element.closest("[hidden], details:not([open]) > :not(summary)");
 }
 
+function replacementControl(space: string | undefined, label: string | undefined): HTMLElement | undefined {
+  if (!space || !label) return undefined;
+  for (const row of document.querySelectorAll<HTMLElement>("[data-space]")) {
+    if (row.dataset.space !== space) continue;
+    for (const control of row.querySelectorAll<HTMLElement>("[aria-label]")) if (control.getAttribute("aria-label") === label) return control;
+  }
+  return undefined;
+}
+
 function render(): void {
   const pending = [...active.values()].at(-1);
   const pane = document.querySelector<HTMLElement>('main [role="tabpanel"]:not([hidden])');
-  const replacement = pending?.row && pending.label ? document.querySelector<HTMLElement>(`${pending.row} [aria-label="${CSS.escape(pending.label)}"]`) ?? undefined : undefined;
+  const replacement = replacementControl(pending?.space, pending?.label);
   const origin = pending?.control;
   const control = visible(origin) ? origin : visible(replacement) ? replacement : undefined;
   if (control !== shownControl) {
@@ -113,7 +122,7 @@ function render(): void {
 export function beginActionProgress(message: string, anchor?: string): (() => void) & { update: (message: string) => void } {
   const token = Symbol();
   const space = pressed?.closest<HTMLElement>("#connected-spaces [data-space], #other-spaces-list [data-space]")?.dataset.space;
-  const pending = { control: pressed, message, anchor, row: space ? `[data-space="${CSS.escape(space)}"]` : undefined, label: pressed?.getAttribute("aria-label") ?? undefined };
+  const pending = { control: pressed, message, anchor, space, label: pressed?.getAttribute("aria-label") ?? undefined };
   active.set(token, pending);
   render();
   observer ??= new MutationObserver(render);
