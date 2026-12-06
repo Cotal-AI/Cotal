@@ -22,6 +22,7 @@ import { openAuthorityClient } from "../src/authority-client.js";
 import { loadAuthServiceInfo, loadCalloutAuth, loadServiceKeys } from "../src/store.js";
 import { approveDevice } from "./_device-approval.js";
 import { checkDisplayLabelBrokerFaults } from "./_display-label-broker-faults.js";
+import { checkOlderDisplayLabelService } from "./_display-label-older-service.js";
 
 const suite = createSuite();
 const run = promisify(execFile);
@@ -306,6 +307,8 @@ try {
   await checkPurge();
   await checkPartialPurge(a);
   await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check, home, cli);
+  if (process.argv[2]) await checkOlderDisplayLabelService({ releasedBin: process.argv[2], root: join(temp, "released"),
+    home, env, idpUrl: base, origin, sub: alpha.sub, cli, check: suite.check });
 } catch (error) {
   suite.check("display labels live fixture completed", false, error);
 } finally {
