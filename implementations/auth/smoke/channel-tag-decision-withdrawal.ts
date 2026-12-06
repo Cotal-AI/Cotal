@@ -48,18 +48,34 @@ async function profiles(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const other: TagProfile = { ...offline, id: "current", state: "current", lineage: "old-3", ceiling: [] };
   const inventory = [offline, obtainable, fixed, other];
   await exercise(broker, account, { ...common, profiles: inventory, profileEffects: [
-    { ...offline, before: [], after: [reader], gained: [reader], lost: [], held: [], affected: true },
-    { ...obtainable, before: [], after: [reader], gained: [reader], lost: [], held: [], affected: true },
-    { ...fixed, before: [], after: [], gained: [], lost: [], held: [], affected: false },
-    { ...other, before: [], after: [], gained: [], lost: [], held: [], affected: false },
+    { ...offline, before: [], after: [reader], gained: [reader], lost: [], held: [], affected: true, outsideBefore: [], outsideAfter: [] },
+    { ...obtainable, before: [], after: [reader], gained: [reader], lost: [], held: [], affected: true, outsideBefore: [], outsideAfter: [] },
+    { ...fixed, before: [], after: [], gained: [], lost: [], held: [], affected: false, outsideBefore: [], outsideAfter: [] },
+    { ...other, before: [], after: [], gained: [], lost: [], held: [], affected: false, outsideBefore: [], outsideAfter: [] },
   ] });
   for (const invalid of [null, [{ ...offline, placements: null } as unknown as TagProfile], [{ ...offline, lineage: null }], [{ ...offline, accepted: null }]]) {
     await exercise(broker, account, { ...common, profiles: invalid, stop: "K" });
   }
 }
 
+// STAND-IN: direct sources attest their recorded owner; rule and assignment owners
+// are already part of the broker snapshot. Attribution uses only accepted held rows.
+async function attribution(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const owner = fact(alice), outsideOwner = fact(bob), reader = fact(worker);
+  const profile: TagProfile = { id: "held", principal: worker, state: "current", lineage: "held-1", placements: ["native"],
+    ceiling: [reader], accepted: [reader], controlled: true };
+  await exercise(broker, account, { workerOwner: bob.id, rules: [rule("01", { tags: [], except: ["team:eng"] })],
+    grants: [grant("owner", owner), grant("outside-owner", outsideOwner), grant("outside", reader)],
+    removable: ["outside"], sourceOwners: { "outside": bob.id },
+    nowBefore: [owner, outsideOwner, reader], nowAfter: [owner, outsideOwner, reader], profiles: [profile],
+    classification: { kind: "withdrawal-only", gains: [], losses: [], addedSupport: [], lostSupport: [reader], mixedHold: false },
+    profileEffects: [{ ...profile, before: [reader], after: [reader], gained: [], lost: [], held: [reader], affected: true,
+      outsideBefore: [], outsideAfter: [reader] }] });
+}
+
 export const g4Cells = [
   ["19 Support: common lawful transitions and shared prerequisites", support],
+  ["19 Support: outside attribution on unchanged accepted rows", attribution],
   ["20 Profiles: individual offline, obtainable and accepted ceilings", profiles],
   ["21 Withdrawal: support loss, entitlement loss and mixed holds", withdrawal],
 ] as const;

@@ -23,6 +23,7 @@ export type TagEffectDomain = {
   // Complete common withdrawals in this fragment: the named member can unconditionally remove this other grant in both views.
   // Null means the fragment's completeness or authorization is unproved; empty means all sources are fixed.
   removals: readonly TagSourceRemoval[] | null;
+  sourceOwners?: Readonly<Record<string, PersonId>>;
   profiles?: readonly TagProfile[] | null;
 };
 

@@ -44,6 +44,7 @@ type Scenario = {
   removable?: string[] | null;
   removals?: { source: string; member: TagEffectDomain["spaceOwner"]; requires: Fact[] }[];
   classification?: unknown;
+  sourceOwners?: Record<string, TagEffectDomain["spaceOwner"]>;
   profiles?: readonly TagProfile[] | null;
   profileEffects?: unknown;
   retirement?: boolean;
@@ -78,7 +79,10 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
   const effectDomain: NonNullable<ChannelTagDecisionEvidence["effectDomain"]> = (cut): TagEffectDomain => {
     domainReads++;
     return { position: cut.snapshot.revision, spaceOwner: alice.id, principals, ceilings, channels,
-      actions, profiles: scenario.profiles === undefined ? [] : scenario.profiles, mode: scenario.choice6 === true ? "OWNER CHOICE 6" : scenario.choice6 || "subject-only",
+      actions, sourceOwners: Object.fromEntries([...visibleGrants, ...grants].map((raw) => {
+        const id = (JSON.parse(raw) as { id: string }).id;
+        return [id, scenario.sourceOwners?.[id] ?? alice.id];
+      })), profiles: scenario.profiles === undefined ? [] : scenario.profiles, mode: scenario.choice6 === true ? "OWNER CHOICE 6" : scenario.choice6 || "subject-only",
       removals: scenario.removals ?? (scenario.removable === null ? null : (scenario.removable ?? []).map((source) => ({ source, member: bob.id }))) };
   };
   const evidence = { effectDomain, retirement: () => scenario.retirement ?? false, delegationFacts: (row: { id: string }) => {

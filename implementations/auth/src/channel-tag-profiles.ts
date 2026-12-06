@@ -24,6 +24,7 @@ function profileFacts(raw: readonly TagFact[], profile: TagProfile, domain: Prov
 
 export function closeTagProfiles(domain: ProvedTagDomain, input: readonly TagProfile[] | null | undefined,
   classification: TagClassification, left: ReadonlySet<string>, right: ReadonlySet<string>,
+  ownerBefore: ReadonlySet<string>, ownerAfter: ReadonlySet<string>,
 ) {
   if (!Array.isArray(input) || input.length > 64) return undefined;
   const ids = new Set<string>(), lineages = new Set<string>();
@@ -47,10 +48,13 @@ export function closeTagProfiles(domain: ProvedTagDomain, input: readonly TagPro
     const gained = after.filter((fact) => !left.has(tagFactKey(fact)));
     const lost = before.filter((fact) => !right.has(tagFactKey(fact)));
     const held = after.filter((fact) => accepted.has(tagFactKey(fact)));
-    const affected = gained.length > 0 || lost.length > 0 || [...classification.addedSupport, ...classification.lostSupport]
+    const outsideBefore = before.filter((fact) => accepted.has(tagFactKey(fact)) && !ownerBefore.has(tagFactKey(fact)));
+    const outsideAfter = held.filter((fact) => !ownerAfter.has(tagFactKey(fact)));
+    const attributionChanged = outsideBefore.length !== outsideAfter.length || outsideBefore.some((fact) => !outsideAfter.includes(fact));
+    const affected = attributionChanged || gained.length > 0 || lost.length > 0 || [...classification.addedSupport, ...classification.lostSupport]
       .some((fact) => ceiling.has(tagFactKey(fact)));
     if ((lost.length || classification.mixedHold && gained.length) && profile.controlled !== true) return undefined;
-    output.push({ ...profile, before, after, gained, lost, held, affected });
+    output.push({ ...profile, before, after, gained, lost, held, affected, outsideBefore, outsideAfter });
   }
   return output;
 }

@@ -45,7 +45,7 @@ function forbiddenFacts(domain: ProvedTagDomain, rules: readonly Application[], 
   return forbidden;
 }
 
-function ruleGrants(domain: ProvedTagDomain, { rule, fact }: Application, assignments: readonly EffectAssignment[], facts: Set<string>) {
+function ruleGrants(domain: ProvedTagDomain, { rule, fact }: Application, assignments: readonly EffectAssignment[], facts: Set<string>, ownerOnly?: PersonId) {
   const { principal, channel, action } = fact;
   if (!onSubject(domain, rule, principal)) return false;
   const capAction = rule.side === "object" ? "access" : action;
@@ -60,11 +60,12 @@ function ruleGrants(domain: ProvedTagDomain, { rule, fact }: Application, assign
     if (!capped({ kind: "person", id: subject.owner })) return false;
   }
   const { object, peer } = witnesses(rule, channel, principal, assignments);
-  return matchesRuleTags(rule, object, peer, object.filter((row) => capped(row.writer)), peer.filter((row) => capped(row.writer)));
+  return matchesRuleTags(rule, object, peer, object.filter((row) => capped(row.writer) && (ownerOnly === undefined || isDeepStrictEqual(row.owner, ownerOnly))),
+    peer.filter((row) => capped(row.writer) && (ownerOnly === undefined || isDeepStrictEqual(row.owner, ownerOnly))));
 }
 
 export function tagFixedPoint(domain: ProvedTagDomain, rules: readonly EffectRule[], seeds: readonly EffectGrant[],
-  assignments: readonly EffectAssignment[], removed: ReadonlySet<string>,
+  assignments: readonly EffectAssignment[], removed: ReadonlySet<string>, ownerOnly?: PersonId,
 ) {
   const applicable = applications(domain, rules);
   const forbidden = forbiddenFacts(domain, applicable.filter(({ rule }) => rule.forbid), assignments);
@@ -76,7 +77,8 @@ export function tagFixedPoint(domain: ProvedTagDomain, rules: readonly EffectRul
       && isDeepStrictEqual(principal.id, domain.spaceOwner)) return true;
     return facts.has(tagFactKey({ principal, channel, action: "discover" }));
   };
-  const grants = applicable.filter(({ rule, key }) => !rule.forbid && unblocked(key));
+  const grants = applicable.filter(({ rule, key }) => !rule.forbid && unblocked(key)
+    && (ownerOnly === undefined || isDeepStrictEqual(domain.principals.get(actorKey(rule.author))!.owner, ownerOnly)));
   const seedGrants = seeds.filter(({ id, fact }) => !removed.has(id) && unblocked(tagFactKey(fact)));
   // Forbids, exceptions and ceilings are fixed for this view. Only positive dependencies remain.
   // Every nonfinal sweep adds a previously absent coordinate of the closed domain.
@@ -86,7 +88,7 @@ export function tagFixedPoint(domain: ProvedTagDomain, rules: readonly EffectRul
       if (visible(fact) && requires.every((cap) => facts.has(tagFactKey(cap)))) facts.add(tagFactKey(fact));
     }
     for (const entry of grants) {
-      if (!facts.has(entry.key) && visible(entry.fact) && ruleGrants(domain, entry, assignments, facts)) facts.add(entry.key);
+      if (!facts.has(entry.key) && visible(entry.fact) && ruleGrants(domain, entry, assignments, facts, ownerOnly)) facts.add(entry.key);
     }
     if (facts.size === size) return facts;
   }

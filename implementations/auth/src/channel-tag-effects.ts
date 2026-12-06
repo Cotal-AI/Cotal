@@ -6,7 +6,7 @@ import { tagFixedPoint, type EffectAssignment, type EffectGrant, type EffectRule
 import type { ChannelTagDecisionEvidence, DecisionCut } from "./channel-tag-gates.js";
 import { isTagActor, withinTagRuleReach, type TagActor, type TagRule } from "./channel-tag-match.js";
 import { rowObject, type AssignmentRecord, type ChannelTagPolicy } from "./channel-tag-policy.js";
-import { nonempty, type PersonId } from "./channel-tag-store.js";
+import { isPersonId, nonempty, type PersonId } from "./channel-tag-store.js";
 
 type Overlay = {
   before: AssignmentRecord | null;
@@ -106,7 +106,13 @@ export function analyzeChannelTagEffects(policy: ChannelTagPolicy, cut: Decision
   if (nonRead.some((key) => left.has(key) !== right.has(key))) return "non-read-effect";
   const classification = compareTagSupport(domain, grants, before, after, left, right);
   if (typeof classification === "string") return classification;
-  const profiles = closeTagProfiles(domain, domainInput!.profiles, classification, left, right);
+  const sourceOwners = domainInput!.sourceOwners;
+  if (!sourceOwners || Object.keys(sourceOwners).length !== grants.length || grants.some(({ id }) => !Object.hasOwn(sourceOwners, id)
+    || !isPersonId(sourceOwners[id]) || !domain.principals.has(actorKey({ kind: "person", id: sourceOwners[id]! })))) return "sources-unproved";
+  const ownerGrants = grants.filter(({ id, fact }) => fact.action === "discover" || isDeepStrictEqual(sourceOwners[id], owner));
+  const ownerBefore = tagFixedPoint(domain, parsed, ownerGrants, assignments, new Set(), owner);
+  const ownerAfter = tagFixedPoint(domain, parsed, ownerGrants, prospective, new Set(), owner);
+  const profiles = closeTagProfiles(domain, domainInput!.profiles, classification, left, right, ownerBefore, ownerAfter);
   if (!profiles) return "profiles-unproved";
   return { classification, profiles, overlay, before: domain.facts.filter((fact) => left.has(tagFactKey(fact))),
     after: domain.facts.filter((fact) => right.has(tagFactKey(fact))) };
