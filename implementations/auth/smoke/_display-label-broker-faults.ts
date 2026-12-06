@@ -10,6 +10,7 @@ import { dialerFor, invokeCommand, mintCreds, mintLifecycleUid, newIdentity, reg
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, startAuthService } from "../src/index.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
+import { checkDisplayLabelBatch } from "./_display-label-batch.js";
 
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
 type Caller = Awaited<ReturnType<typeof connectPerson>>;
@@ -30,8 +31,8 @@ async function connectPerson(a: Account, server: string, service: Service, calle
   try {
     const issued = await registryListingCaller(nc, a.space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
     assert.ok(issued);
-    const resolved = await resolveService(nc, a.space, "auth", caller, { commands: ["label-add", "label-list"] });
-    return { nc, call: (tag?: string) => invokeCommand(nc, a.space, resolved, tag === undefined ? "label-list" : "label-add",
+    const resolved = await resolveService(nc, a.space, "auth", caller, { commands: ["label-add", "label-list", "label-list-many"], optionalCommands: ["label-list-many"] });
+    return { nc, issued, resolved, call: (tag?: string) => invokeCommand(nc, a.space, resolved, tag === undefined ? "label-list" : "label-add",
       { channel, ...(tag === undefined ? {} : { tag }) }, { caller: issued, noInstanceRepair: true, deadlineMs: 8000 }) };
   } catch (error) { await nc.close(); throw error; }
 }
@@ -153,7 +154,7 @@ async function checkHeldRead(writer: NatsConnection, a: Account, alpha: Caller, 
 }
 
 export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToken: string, betaToken: string, check: Check) {
-  const fixture = await startHostedAuthFixture("tags-fault", 1);
+  const fixture = await startHostedAuthFixture("tags-fault", 1, { maxPayload: 16_384 });
   const a = fixture.accounts[0]!;
   let service: Service | undefined;
   let writer: NatsConnection | undefined;
@@ -164,9 +165,9 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
       audience: idpOrigin, jwksUri: `${idpOrigin}/api/auth/jwks` }), { mode: 0o600 });
     await setupSpaceStreams({ space: a.space, servers: fixture.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
     const secret = (await loadOwnerSecret(a.store, a.space))!;
-    const grant = (token: string, scope: string[], lifecycleUid = mintLifecycleUid()) => {
+    const grant = (token: string, scope: string[], lifecycleUid = mintLifecycleUid(), allowSubscribe = [channel]) => {
       const owner = deriveOwnerForIdpSubject(secret, idpOrigin, decodeJwt(token).sub!);
-      grantActor(a.stateDir, { owner, actor: "cli", lifecycleUid, scope, allowSubscribe: [channel], allowPublish: [] });
+      grantActor(a.stateDir, { owner, actor: "cli", lifecycleUid, scope, allowSubscribe, allowPublish: [] });
       return { owner, actor: "cli", uid: lifecycleUid };
     };
     const alpha = grant(alphaToken, ["tags"]), beta = grant(betaToken, ["tags"]);
@@ -182,6 +183,12 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
     const second = await connectPerson(a, fixture.servers, service, beta, betaToken); callers.push(second);
     assert.ok(writer);
     await exerciseFaults(writer, a, first, second, enabled => { grant(alphaToken, enabled ? ["tags"] : [], alpha.uid); }, check);
+    grant(alphaToken, ["tags"], alpha.uid);
+    grant(betaToken, ["tags"], beta.uid, [">"]);
+    const broad = await connectPerson(a, fixture.servers, service, beta, betaToken); callers.push(broad);
+    await checkDisplayLabelBatch({ check, channel, space: a.space, writer, server: fixture.servers, dataAccount, narrow: first, broad, hold,
+      setNarrow: (tags, read) => { grant(alphaToken, tags ? ["tags"] : [], alpha.uid, read ? [channel] : ["elsewhere"]); },
+      setBroadRead: names => { grant(betaToken, ["tags"], beta.uid, names); } });
   } finally {
     await Promise.all(callers.map(caller => caller.nc.close()));
     try { await service?.close(); } finally { await fixture.close(); }
