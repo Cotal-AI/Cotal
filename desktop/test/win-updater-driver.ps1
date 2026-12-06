@@ -106,7 +106,7 @@ function Read-ElementText($element) {
 function Wait-MainScreen($root) {
   $boundMs = 60000
   $sw = [Diagnostics.Stopwatch]::StartNew()
-  $openCond = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'open-settings')
+  $openCond = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'view-settings')
   $loadCond = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'loading-title')
   $openSettings = @()
   $loadingTitle = @()
@@ -118,11 +118,31 @@ function Wait-MainScreen($root) {
     }
     Start-Sleep -Milliseconds 250
   }
+  try {
+    $nodes = @(Get-Descendants $root | ForEach-Object {
+      @{ id = [string]$_.Current.AutomationId; name = [string]$_.Current.Name; type = [string]$_.Current.ControlType.ProgrammaticName; offscreen = [bool]$_.Current.IsOffscreen }
+    })
+    $out = Join-Path $env:RUNNER_TEMP 'win-updater-result'
+    $null = New-Item -ItemType Directory -Force -Path $out
+    $stamp = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')
+    $nodes | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $out "main-screen-timeout-$stamp.json") -Encoding UTF8
+    [Console]::Error.WriteLine("Main screen accessibility tree: " + ($nodes | ConvertTo-Json -Depth 5 -Compress))
+    Add-Type -AssemblyName System.Drawing
+    $rect = $root.Current.BoundingRectangle
+    if ($rect.Width -gt 0 -and $rect.Height -gt 0) {
+      $bitmap = New-Object Drawing.Bitmap ([int]$rect.Width), ([int]$rect.Height)
+      $graphics = [Drawing.Graphics]::FromImage($bitmap)
+      try {
+        $graphics.CopyFromScreen([int]$rect.Left, [int]$rect.Top, 0, 0, $bitmap.Size)
+        $bitmap.Save((Join-Path $out "main-screen-timeout-$stamp.png"), [Drawing.Imaging.ImageFormat]::Png)
+      } finally { $graphics.Dispose(); $bitmap.Dispose() }
+    }
+  } catch { [Console]::Error.WriteLine("Main screen diagnostic error: $_") }
   if ($loadingTitle.Count -gt 0) {
     $loadingText = Read-ElementText $loadingTitle[0]
-    throw "App remained on loading screen '$loadingText' (loading-title) after ${boundMs}ms (open-settings count=$($openSettings.Count))."
+    throw "App remained on loading screen '$loadingText' (loading-title) after ${boundMs}ms (view-settings count=$($openSettings.Count))."
   }
-  throw "Main screen did not expose open-settings within ${boundMs}ms (open-settings count=$($openSettings.Count), loading-title count=$($loadingTitle.Count))."
+  throw "Main screen did not expose view-settings within ${boundMs}ms (view-settings count=$($openSettings.Count), loading-title count=$($loadingTitle.Count))."
 }
 
 function Find-ById($root, [string]$id) {
@@ -144,6 +164,11 @@ function Press-Element($root, $element, [string]$id) {
     $invoke.Invoke()
     return @{ method = 'invoke'; pid = $appPid; id = $id; title = (Read-ElementText $element) }
   }
+  $selection = $null
+  if ($element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selection)) {
+    $selection.Select()
+    return @{ method = 'select'; pid = $appPid; id = $id; title = (Read-ElementText $element) }
+  }
   $toggle = $null
   if ($element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$toggle)) {
     $toggle.Toggle()
@@ -157,7 +182,9 @@ function Press-Element($root, $element, [string]$id) {
   $y = $rect.Top + ($rect.Height / 2.0)
   $hit = [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($x, $y))
   if ($hit.Current.ProcessId -ne $appPid) {
-    throw "control '$id' is obscured by process $($hit.Current.ProcessId)"
+    $hitPid = $hit.Current.ProcessId
+    $hitProcess = Get-Process -Id $hitPid -ErrorAction SilentlyContinue
+    throw "control '$id' is obscured by process $hitPid ($($hitProcess.ProcessName)); element '$($hit.Current.Name)'"
   }
   [WinUpdaterNative]::ClickPoint($x, $y)
   return @{ method = 'click'; pid = $appPid; id = $id; title = (Read-ElementText $element); x = $x; y = $y; hitPid = $hit.Current.ProcessId; owned = $true }
@@ -194,15 +221,15 @@ switch ($Operation) {
     if ($existing.Count -eq 1) {
       @{ operation = 'settings'; pid = $appPid; alreadyOpen = $true; mainScreenWait = $wait } | ConvertTo-Json -Compress
     } else {
-      $btn = Find-ById $root 'open-settings'
-      $pressed = Press-Element $root $btn 'open-settings'
+      $btn = Find-ById $root 'view-settings'
+      $pressed = Press-Element $root $btn 'view-settings'
       $check = @()
       for ($i = 0; $i -lt 30; $i++) {
         $check = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) | Where-Object { !$_.Current.IsOffscreen })
         if ($check.Count -eq 1) { break }
         Start-Sleep -Milliseconds 200
       }
-      if ($check.Count -ne 1) { throw 'Settings heading did not appear after clicking open-settings' }
+      if ($check.Count -ne 1) { throw 'Settings heading did not appear after clicking view-settings' }
       @{ operation = 'settings'; pid = $appPid; button = $pressed; mainScreenWait = $wait } | ConvertTo-Json -Compress
     }
   }

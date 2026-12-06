@@ -49,7 +49,7 @@ pub fn take_session(path: &Path) -> Result<Option<Receipt>, String> {
     }
 }
 pub fn clear_failed(path: &Path) -> Result<(), String> {
-    if read(path)?.is_some_and(|receipt| receipt.phase == "failed") {
+    if read(path)?.is_some_and(|receipt| receipt.phase == "failed" && !stopped_partway(&receipt)) {
         fs::remove_file(path).map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -68,14 +68,14 @@ pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Re
         Err(error) => {
             let reason = error.to_string();
             receipt.phase = "failed".into();
-            receipt.reason = Some(reason.clone());
+            if !stopped_partway(&receipt) { receipt.reason = Some(reason.clone()); }
             return (receipt, Some(reason));
         }
         Ok(Some(result)) if result["schema"].as_u64() == Some(1) && result["toVersion"].as_str() == Some(receipt.target.as_str()) => result,
         Ok(_) => {
             let reason = format!("The installer did not report a result for {}", receipt.target);
             receipt.phase = "failed".into();
-            receipt.reason = Some(reason.clone());
+            if !stopped_partway(&receipt) { receipt.reason = Some(reason.clone()); }
             return (receipt, Some(reason));
         }
     };
@@ -95,7 +95,7 @@ pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Re
     }
     let reason = format!("Setup code {code}: {message}");
     receipt.phase = "failed".into();
-    receipt.reason = Some(reason.clone());
+    if !stopped_partway(&receipt) || code == 25 { receipt.reason = Some(reason.clone()); }
     (receipt, Some(reason))
 }
 
@@ -213,6 +213,12 @@ mod tests {
         let (stopped, reason) = reconcile_setup(base, "0.164.9", Ok(Some(&partway)));
         assert_eq!(stopped.phase, "failed");
         assert!(reason.as_deref().is_some_and(|reason| reason.starts_with("Setup code 25: ")));
+        let mut retry = stopped;
+        retry.phase = "installing".into();
+        let refused = serde_json::json!({"schema":1,"outcome":"refused","code":21,"message":"Another program still uses the interrupted installation.","toVersion":"0.164.9"});
+        let (retry, reason) = reconcile_setup(retry, "0.164.8", Ok(Some(&refused)));
+        assert!(stopped_partway(&retry));
+        assert!(reason.unwrap().starts_with("Setup code 21:"));
     }
     #[test]
     fn active_agents_reason_blocks_automatic_handoff_when_agents_run_or_are_unreadable() {
