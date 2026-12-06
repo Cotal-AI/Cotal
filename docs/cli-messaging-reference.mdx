@@ -628,8 +628,8 @@ roster shows who is present in the space, not who belongs to the channel.
 On an open mesh, `channel show` explains that membership is unavailable and still suggests reading
 retained history.
 
-Removal keeps retained history unless `--purge` is present. The confirmation names the channel,
-space and history scope. Scripts pass `--yes`. When the command requires `--yes`, the suggested
+Removal keeps retained history and display labels unless `--purge` is present. The confirmation
+names the channel, space and deletion scope. Scripts pass `--yes`. When the command requires `--yes`, the suggested
 retry keeps the target, `--purge` if given and any `--plain` or `--json` flag.
 
 A name with no saved entry and no retained messages is refused with `TARGET_NOT_FOUND` before the
@@ -641,7 +641,9 @@ messages but no saved entry is a `no-op`, and its Metadata row says `no saved en
 channel registry bucket is no saved entry, so that remove is the same `no-op`. `--purge`
 still deletes that channel's retained messages. When the chat stream is not on the broker, that
 purge has nothing to delete. The saved entry is still removed, and the receipt says 0 messages
-were purged. In `--json`, `result.removed` says whether a saved entry was removed. Neither
+were purged. In `--json`, `result.removed` says whether a saved entry was removed and
+`result.displayLabels` reports `kept`, `cleared` or `not-present`. If the history purge is confirmed
+but display label cleanup is unconfirmed, the command reports a partial outcome (exit 4). Neither
 removal nor replay settings revoke grants or stop participants; future posts can create retained
 history again. A `set`, `defaults` or `remove` that the broker refuses for the credential's grant
 applied nothing, so it is refused with `PERMISSION_DENIED` (exit 2), naming the credential's profile,
@@ -660,7 +662,7 @@ root's default `.cotal/channels.json` would undo at the next start warns that it
 | `--delivery <live\|durable>` | none | `set`/`defaults`: choose the live-only or durable-backstop delivery class; history retention is separate. Shell completion offers both values |
 | `--desc <text>` | none | `set`: channel description |
 | `--instructions <text>` | none | `set`: instructions shown to joiners |
-| `--purge` | off | `remove`: also delete the channel's retained history |
+| `--purge` | off | `remove`: also delete the channel's retained history and clear its display labels |
 | `--yes` / `-y` | off | `remove`: confirm the stated channel and deletion scope without a question |
 | `--follow` | off | `members`: follow broker-observed membership changes |
 | `--json` / `-j` | off | One JSON document; `members --follow --json` emits NDJSON records |
@@ -712,8 +714,8 @@ a refusal exits 2, and a failed request exits 5. If an edit's outcome is unknown
 exits 3. Run `cotal tags list` on the same channel and space to see the current labels.
 
 An older credential needs a fresh sign-in or managed agent start after its grant includes `tags`.
-Open and static meshes do not serve display labels. Channel removal keeps labels, including when
-you purge retained history.
+Open and static meshes do not serve display labels. `channel remove` keeps labels unless you pass
+`--purge`, which clears them.
 
 ## history [#history]
 

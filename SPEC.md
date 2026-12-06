@@ -8178,11 +8178,13 @@ with the same name. A bare label of that name remains independent. `label-list` 
 labels in lexical order and refuses an absent channel. A label record alone does not make a
 channel exist.
 
-`labelVersion` starts at zero and advances once per committed edit to that channel. A mutation
+`labelVersion` starts at zero and advances once per committed edit or channel purge. A mutation
 reports `stored` or `unchanged`. Adding an existing label and removing an absent label are
 unchanged. A channel can hold up to 64 labels; a write over the byte bound is refused as a display
 label limit. Display label records do not expire. A channel removed without purge and created
-again under the same name shows its labels. History purge does not yet clear labels.
+again under the same name shows its labels. A channel purge clears its labels and prevents a write
+admitted before the purge from restoring them, even if its label set was already empty. A purge with
+unconfirmed label cleanup MUST report that uncertainty. Neither operation modifies access assignments.
 
 The ordinary user-auth callout grants the four request subjects on the credential's issued
 listing generation (§13.15) when its signed scope includes `tags`. The handler checks that the
