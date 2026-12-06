@@ -468,7 +468,7 @@ export async function serveReadyListener(l: {
   }, l.isStopping);
   const registered = findMesh(space);
   if (registered) recordOurMesh(registered, "refresh", true);
-  seedPersonaAfterUp(cotalRoot(), l.quietBoot);
+  seedPersonaAfterUp(cotalRoot(), l.quietBoot, true);
   return { authService: svc.ok, controlPlane };
 }
 
@@ -965,10 +965,10 @@ export function recordOurMesh(m: MeshEntry, provenance: Provenance, quietBoot = 
 
 /** Write the default persona into the root this `up` started or refreshed when it has none, and
  *  say so. The mesh is already up, so a write that fails is reported and the start stands. */
-export function seedPersonaAfterUp(root: string, quiet = false): void {
+export function seedPersonaAfterUp(root: string, quiet = false, userAuth = false): void {
   let written: { what: string; path: string } | undefined;
   try {
-    written = seedDefaultPersona(root);
+    written = seedDefaultPersona(root, userAuth);
   } catch (e) {
     console.error(c.yellow(`! the default persona was not written in ${root}: ${(e as Error).message}`));
     return;

@@ -136,7 +136,7 @@ export async function launchSpace(cwd: string): Promise<{ space: string; source:
 }
 
 /** The mesh a persona was looked for in. A preview of a space that is not started has no broker. */
-export type PersonaSite = Pick<MeshTarget, "space" | "root" | "personaRoot"> & Partial<Pick<MeshTarget, "server" | "source" | "origin">>;
+export type PersonaSite = Pick<MeshTarget, "space" | "root" | "personaRoot"> & Partial<Pick<MeshTarget, "server" | "source" | "origin" | "mode">>;
 
 export function missingPersonaFailure(site: PersonaSite, ref: string, from: string | undefined, path: string, target = { space: site.space, path }, presentation: Presentation = "rich"): CommandFailure {
   const broken = brokenPersonaLink(path, target);

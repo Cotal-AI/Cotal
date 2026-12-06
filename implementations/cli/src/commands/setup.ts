@@ -838,7 +838,10 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
 }
 
 function prepareDefaultPersona(inputs: SetupInputs, spaceState: SetupResult["spaceState"], written: readonly Written[]): ReturnType<typeof seedDefaultPersona> {
-  try { return seedDefaultPersona(inputs.project); }
+  try {
+    const registered = findMesh(inputs.space);
+    return seedDefaultPersona(inputs.project, registered?.mode === "user" && canonicalRoot(registered.root) === canonicalRoot(inputs.project));
+  }
   catch (error) {
     const dir = personaDir(inputs.project);
     const native = error instanceof Error ? error as NodeJS.ErrnoException : undefined;
