@@ -4,9 +4,8 @@ import { join } from "node:path";
 import { setTimeout as timeout } from "node:timers/promises";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { decodeJwt } from "jose";
-import { dialerFor, invokeCommand, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller,
-  resolveService, setupSpaceStreams, standaloneConnectOpts, channelBucket, type EpCaller } from "@cotal-ai/core";
+import { dialerFor, mintCreds, mintLifecycleUid, newIdentity, resolveDisplayLabelCall,
+  setupSpaceStreams, standaloneConnectOpts, channelBucket, type EpCaller } from "@cotal-ai/core";
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, startAuthService } from "../src/index.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -28,11 +27,9 @@ async function connectPerson(a: Account, server: string, service: Service, calle
   const opts = standaloneConnectOpts({ bearer: token, sentinelCreds: a.sentinelCreds, tls: false });
   const nc = await dialerFor(server)({ ...opts, servers: server, reconnect: false });
   try {
-    const issued = await registryListingCaller(nc, a.space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
-    assert.ok(issued);
-    const resolved = await resolveService(nc, a.space, "auth", caller, { commands: ["label-add", "label-list"] });
-    return { nc, call: (tag?: string) => invokeCommand(nc, a.space, resolved, tag === undefined ? "label-list" : "label-add",
-      { channel, ...(tag === undefined ? {} : { tag }) }, { caller: issued, noInstanceRepair: true, deadlineMs: 8000 }) };
+    const credential = { bearer: token, caller, connId: String(opts.name) };
+    return { nc, call: async (tag?: string) => (await resolveDisplayLabelCall(nc, a.space, credential,
+      tag === undefined ? "list" : "add", 8000))({ channel, ...(tag === undefined ? {} : { tag }) }) };
   } catch (error) { await nc.close(); throw error; }
 }
 

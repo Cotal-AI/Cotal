@@ -1,7 +1,7 @@
 /** Real user-auth broker and managed seat through the connector's in-memory MCP transport. */
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -9,17 +9,26 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
+import { connect } from "@nats-io/transport-node";
 import {
-  CotalEndpoint, DISPLAY_LABEL_COMMANDS, mintCreds, mintLifecycleUid, newIdentity,
-  eventChannel, provisionAgentDurables, seedChannelRegistry, setupSpaceStreams,
+  CotalEndpoint, DISPLAY_LABEL_COMMANDS, discardLaunchArtifacts, eventChannel, invokeCommand, issuedUserCaller,
+  mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, registry, resolveService, seedChannelRegistry,
+  setupSpaceStreams, standaloneConnectOpts, type Connector, type RuntimeProvider,
 } from "@cotal-ai/core";
-import { MeshAgent, registerCotalTools, type AgentConfig } from "@cotal-ai/connector-core";
+import { aclEnv, configFromEnv, materialEnv, MeshAgent, registerCotalTools, type AgentConfig } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { startHostedAuthFixture } from "../../../implementations/auth/smoke/_hosted-auth-fixture.js";
 import { openAuthorityClient } from "../../../implementations/auth/src/authority-client.js";
+import { runAgentBearerEntry } from "../../../implementations/auth/src/agent-bearer.js";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, findManagedActor, grantActor, grantManagedActor, loadOwnerSecret, revokeActor, startAuthService } from "../../../implementations/auth/src/index.js";
+import { nativeRemoteManager } from "../../../implementations/manager/smoke/_native-remote-manager.js";
 import { registryService } from "../../../implementations/registry/src/host.js";
 import { checkDisplayLabelEvents, checkDisplayLabelPermissionPrompt } from "./_display-label-events.js";
+
+if (process.argv[2] === "agent-bearer") {
+  assert.ok(await runAgentBearerEntry(process.argv.slice(3)));
+  process.exit(0);
+}
 
 const suite = createSuite();
 const fx = await startHostedAuthFixture("tags-tools", 1);
@@ -38,19 +47,24 @@ const tag = "status:managed";
 const commands = Object.values(DISPLAY_LABEL_COMMANDS).sort();
 const stops: Array<() => Promise<unknown>> = [() => new Promise<void>(resolve => idp.close(() => resolve()))];
 
+const idpToken = () => new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setSubject("tags-owner")
+  .setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
+
+function personBearer(service: Awaited<ReturnType<typeof startAuthService>>, actor: string, extra: Record<string, unknown> = {}) {
+  return async () => {
+    const response = await fetch(`${service.url}/exchange`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service.cap}` },
+      body: JSON.stringify({ actor, idpToken: await idpToken(), ...extra }),
+    });
+    assert.equal(response.status, 200, "interactive bearer exchange");
+    return (await response.json() as { token: string }).token;
+  };
+}
+
 async function openPerson(service: Awaited<ReturnType<typeof startAuthService>>, events: string) {
   const actor = "person";
   const grant = grantActor(stateDir, { owner, actor, scope: [], allowSubscribe: [events], allowPublish: [] });
-  const bearer = async () => {
-    const idpToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setSubject("tags-owner")
-      .setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
-    const response = await fetch(`${service.url}/exchange`, {
-      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service.cap}` },
-      body: JSON.stringify({ actor, idpToken }),
-    });
-    assert.equal(response.status, 200, "observer bearer exchange");
-    return (await response.json() as { token: string }).token;
-  };
+  const bearer = personBearer(service, actor);
   const person = new CotalEndpoint({ space, servers, bearer, sentinelCreds, lifecycleUid: grant.lifecycleUid!,
     card: { owner, actor, name: actor, kind: "agent" }, channels: [], consume: false, registerPresence: false, watchPresence: false });
   person.on("error", error => console.error("tool approval observer:", error));
@@ -76,6 +90,10 @@ async function openSeat(provisioner: CotalEndpoint, service: Awaited<ReturnType<
   };
   const config: AgentConfig = { space, servers, kind: "agent", name: actor, lifecycleUid, subscribe: [],
     allowSubscribe, allowPublish, capabilities: scope, tls: false, userAuth: { owner, actor, sentinelCreds, bearer } };
+  return { ...await openConnector(config), bearer };
+}
+
+async function openConnector(config: AgentConfig) {
   const agent = new MeshAgent(config, {});
   agent.on("error", error => console.error("managed connector:", error));
   stops.push(() => agent.stop());
@@ -88,15 +106,71 @@ async function openSeat(provisioner: CotalEndpoint, service: Awaited<ReturnType<
   await client.connect(caller);
   await Promise.all([agent.start(), agent.waitUntilConnected()]);
   const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
-  return { agent, call, lifecycleUid, bearer };
+  return { agent, call, lifecycleUid: config.lifecycleUid!, listTools: () => client.listTools() };
 }
 
-type Seat = Awaited<ReturnType<typeof openSeat>>;
+type Seat = Awaited<ReturnType<typeof openConnector>>;
 type Result = Awaited<ReturnType<Seat["call"]>>;
 const text = (result: Result) => JSON.stringify(result.content);
 const visible = (result: Result) => commands.filter(command => text(result).includes(`\\"command\\": \\"${command}\\"`));
 const invoke = (seat: Seat, command: string, args: Record<string, unknown>) =>
   seat.call("cotal_invoke", { endpoint: "auth", command, args, timeoutMs: 4000 });
+
+async function checkHostedDiscovery(service: Awaited<ReturnType<typeof startAuthService>>) {
+  const harness = "tags-tools-fixture";
+  const root = join(fx.dir, "manager");
+  mkdirSync(join(root, ".cotal", "agents"), { recursive: true });
+  const child = "hosted_tags";
+  let seat: Promise<Seat> | undefined;
+  const connector: Connector = { kind: "connector", name: harness, requires: [], buildLaunch(opts) {
+    assert.ok(opts.lifecycleUid);
+    const artifacts: string[] = [];
+    return { command: "fixture", args: [], artifacts, env: { ...materialEnv(opts, artifacts), ...aclEnv(opts),
+      COTAL_SPACE: opts.space, COTAL_NAME: opts.name, COTAL_LIFECYCLE_UID: opts.lifecycleUid } };
+  } };
+  const runtime: RuntimeProvider = { kind: "runtime", name: harness, available: () => true, create: () => ({
+    kind: harness, streamsTerminal: false, spawn(name, spec) {
+      assert.equal(name, child);
+      const opening = openConnector(configFromEnv(spec.env));
+      seat = opening;
+      void opening.catch(() => {});
+      stops.push(async () => discardLaunchArtifacts(spec.artifacts));
+      let running = true;
+      return { name, kind: harness, status: () => running ? "running" : "exited", stop: () => { running = false; },
+        release: () => {}, interrupt: () => {}, attach: () => { throw new Error("fixture has no terminal"); } };
+    },
+  }) };
+  registry.register(connector, runtime);
+  grantActor(stateDir, { owner, actor: "cli", scope: ["supervise", "spawn", "tags"], allowSubscribe: [channel], allowPublish: [] });
+  const starter = grantActor(stateDir, { owner, actor: "hosted_starter", scope: ["spawn", "tags"], allowSubscribe: [channel], allowPublish: [] });
+  assert.ok(service.publicUrl);
+  const hosted = await nativeRemoteManager({ space, servers, root, exchangeUrl: service.publicUrl, execution: "runtime", runtime: harness,
+    call: async request => {
+      const response = await fetch(`${service.publicUrl}/manager-service-authority`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken: await idpToken(), request }),
+      });
+      const body: unknown = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(body));
+      return body;
+    } });
+  stops.push(() => hosted.manager.stop());
+  const dial = standaloneConnectOpts({ bearer: await personBearer(service, starter.actor,
+    { view: "manager-caller", managerInstanceId: hosted.state.instanceId })(), sentinelCreds, tls: false });
+  const nc = await connect({ ...dial, servers });
+  stops.push(() => nc.close());
+  const caller = await issuedUserCaller(nc, space, String(dial.name), { owner, actor: starter.actor, uid: starter.lifecycleUid! });
+  const manager = await resolveService(nc, space, "manager", caller, { instanceId: hosted.state.instanceId, commands: ["spawn"] });
+  const started = await invokeCommand(nc, space, manager, "spawn", { name: child, agent: harness, events: false,
+    persona: { prompt: "Check the channel's tags.", capabilities: ["tags"], allowSubscribe: [channel], allowPublish: [] } },
+    { deadlineMs: 30_000, currentEpoch: async () => 0 });
+  assert.ok(started.reply.ok, JSON.stringify(started.reply.error));
+  const hostedSeat = await seat;
+  assert.ok(hostedSeat && findManagedActor(stateDir, owner, child)?.originalDelegation);
+  const described = await hostedSeat.call("cotal_describe", { endpoint: "auth" });
+  const tools = await hostedSeat.listTools();
+  suite.check("a verified hosted child sees all four label commands and cotal_tags", !described.isError &&
+    visible(described).join() === commands.join() && tools.tools.some(tool => tool.name === "cotal_tags"), described.content);
+}
 
 async function checkAudit(seat: Seat) {
   const stream = `KV_cotal_display_labels_${space}`;
@@ -109,7 +183,7 @@ async function checkAudit(seat: Seat) {
     const principal = record?.json<{ audit: { principal: Record<string, unknown> } }>().audit.principal;
     const listing = await seat.agent.ep.listingCaller();
     suite.check("the stored audit names the seat's own actor, lifecycle and accepted generation",
-      listing !== undefined && principal?.kind === "agent" && principal.owner === owner && principal.actor === "editor" &&
+      listing !== undefined && principal?.kind === "person" && principal.owner === owner && principal.actor === "editor" &&
       principal.uid === seat.lifecycleUid && principal.generation === listing.generation, principal);
   } catch (error) { suite.check("managed connector edit left an attributable audit", false, error); }
   finally { await reader.close(); }
@@ -122,15 +196,38 @@ async function checkGenericTools(editor: Seat, noTags: Seat, noRead: Seat) {
       !described.isError && visible(described).join() === expected.join(), described.content);
   }
   const added = await invoke(editor, "label-add", { channel, tag });
-  suite.check("managed connector invokes label-add", !added.isError && /stored/.test(text(added)), added.content);
+  suite.check("interactive connector invokes label-add", !added.isError && /stored/.test(text(added)), added.content);
   const listed = await invoke(editor, "label-list", { channel });
-  suite.check("managed connector invokes label-list", !listed.isError && text(listed).includes(tag), listed.content);
+  suite.check("interactive connector invokes label-list", !listed.isError && text(listed).includes(tag), listed.content);
   for (const seat of [noTags, noRead]) {
     const denied = await invoke(seat, "label-add", { channel, tag });
     suite.check(`label-add names the refusal for ${seat.agent.config.name}`,
       denied.isError === true && /permission-denied/.test(text(denied)), denied.content);
   }
   await checkAudit(editor);
+  await checkDescribeWithoutListing(editor);
+}
+
+async function checkDescribeWithoutListing(seat: Seat) {
+  const describe = () => seat.call("cotal_describe", { endpoint: "auth", refresh: true });
+  const nonLabel = (result: Result) => /\\"command\\": \\"retire-lifecycle\\"/.test(text(result));
+  const { agent } = seat;
+  const { bearer, connection } = agent.displayLabels;
+  assert.ok(connection && bearer);
+  agent.displayLabels.bearer = undefined;
+  try {
+    const described = await describe();
+    suite.check("Auth describe retains non-label commands without a connector bearer",
+      !described.isError && nonLabel(described) && !visible(described).length, described.content);
+  } finally { agent.displayLabels.bearer = bearer; }
+  const request = connection.request;
+  connection.request = (subject, data, opts) => subject.startsWith("$JS.API.DIRECT.GET.KV_cotal_accepted_")
+    ? Promise.reject(new Error("fixture failed the accepted-generation listing read")) : request.call(connection, subject, data, opts);
+  try {
+    const described = await describe();
+    suite.check("Auth describe retains non-label commands after a listing read error",
+      !described.isError && nonLabel(described) && !visible(described).length, described.content);
+  } finally { connection.request = request; }
 }
 
 async function checkRetainedRefusal(seat: Seat, name: string) {
@@ -154,8 +251,11 @@ async function checkManagedAuthority(provisioner: CotalEndpoint, service: Awaite
   await checkRetainedRefusal(narrower, "a new start whose selected grant omits tags gets no tags");
   const child = await openSeat(provisioner, service, "delegated", ["tags"], [channel], parent);
   const described = await child.call("cotal_describe", { endpoint: "auth" });
-  suite.check("a new start whose starter and selected grant allow tags gets the issued command surface", !described.isError && visible(described).length === commands.length, described.content);
-  await checkRetainedRefusal(child, "an alias-only managed delegation cannot prove its original starter");
+  suite.check("an alias-only local child sees no label commands or tool", !described.isError && !visible(described).length &&
+    !(await child.listTools()).tools.some(tool => tool.name === "cotal_tags"), described.content);
+  const refused = await invoke(child, "label-list", { channel });
+  suite.check("a direct call by an alias-only child gets the uniform Auth refusal", refused.isError === true &&
+    text(refused).includes("permission-denied (outcome not-executed): You are not authorized to use display labels on that channel."), refused.content);
   grantStarter(["spawn"], first.lifecycleUid);
   await checkRetainedRefusal(child, "a non-admin starter that withdraws tags supplies no tags on the retained connection");
   grantStarter(["admin", "spawn"], first.lifecycleUid);
@@ -167,7 +267,10 @@ async function checkManagedAuthority(provisioner: CotalEndpoint, service: Awaite
   await checkRetainedRefusal(child, "a successor reusing the starter alias supplies no tags on the retained connection");
   const own = await openSeat(provisioner, service, "own_tags", ["tags"], [channel]);
   const before = await invoke(own, "label-list", { channel });
-  suite.check("operator-rooted seat starts with working tags", !before.isError, before.content);
+  const ownDescription = await own.call("cotal_describe", { endpoint: "auth" });
+  suite.check("a parentless managed caller is denied and sees no label commands or tool", before.isError === true &&
+    !ownDescription.isError && !visible(ownDescription).length &&
+    !(await own.listTools()).tools.some(tool => tool.name === "cotal_tags"), before.content);
   const row = findManagedActor(stateDir, owner, "own_tags")!;
   grantManagedActor(stateDir, { ...row, tokenHash: row.tokenHash!, custody: row.custody!, scope: [] });
   await checkRetainedRefusal(own, "withdrawing the agent's own tags is enforced on the retained connection");
@@ -219,11 +322,16 @@ try {
   await provisioner.start();
   let writer: NatsConnection | undefined;
   const service = await startAuthService({ context: { accountPublicKey: account.accountPublicKey, lifecycleUid: mintLifecycleUid() },
-    space, servers, stateDir, store, storeIdentity: store.identity, registry: registryService, probeDisplayLabelWriter: nc => { writer = nc; } });
+    space, servers, stateDir, store, storeIdentity: store.identity, registry: registryService, publicFace: { port: 0, trustedProxy: false },
+    probeDisplayLabelWriter: nc => { writer = nc; } });
   stops.push(() => service.close());
   const starter = grantActor(stateDir, { owner, actor: "starter", scope: ["spawn", "tags"], allowSubscribe: [channel], allowPublish: [] });
   const parent = `${starter.owner}.${starter.actor}`;
-  const editor = await openSeat(provisioner, service, "editor", ["tags"], [channel], undefined, [events]);
+  const editorGrant = grantActor(stateDir, { owner, actor: "editor", scope: ["tags"], allowSubscribe: [channel], allowPublish: [events] });
+  await provisionAgentDurables(provisioner, { owner, actor: "editor", lifecycleUid: editorGrant.lifecycleUid! }, { subscribe: [], allowSubscribe: [channel] });
+  const editor = await openConnector({ space, servers, kind: "agent", name: "editor", lifecycleUid: editorGrant.lifecycleUid!,
+    subscribe: [], allowSubscribe: [channel], allowPublish: [events], capabilities: ["tags"], tls: false,
+    userAuth: { owner, actor: "editor", sentinelCreds, bearer: personBearer(service, "editor") } });
   const noTags = await openSeat(provisioner, service, "no_tags", [], [channel], parent);
   const noRead = await openSeat(provisioner, service, "no_read", ["tags"], []);
   await checkGenericTools(editor, noTags, noRead);
@@ -233,6 +341,7 @@ try {
   const watcher = await openSeat(provisioner, service, "watcher", [], [events]);
   await checkDisplayLabelEvents({ editor, watcher, space, servers, sentinelCreds, owner, channel, events, dir: fx.dir, check: suite.check });
   await checkDisplayLabelPermissionPrompt(editor, await openPerson(service, events), channel, suite.check);
+  await checkHostedDiscovery(service);
 } catch (error) {
   suite.check("managed connector fixture completed", false, error);
 } finally {

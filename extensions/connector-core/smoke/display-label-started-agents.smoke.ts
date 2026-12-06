@@ -45,7 +45,7 @@ const expected = args.length === 0
 
 const channels = ["labels.control", "labels.ordinary", "labels.renewal", "labels.race", "labels.parent",
   "labels.ancestor", "labels.alias", "labels.legacy", "labels.scope", "labels.read"];
-const labelPermission = "You are not authorized to use display labels on that channel. Check the tags and channel read grants, then sign in again or restart your managed agent.";
+const labelPermission = "You are not authorized to use display labels on that channel.";
 const tag = "status:ready";
 const harness = "label-fixture";
 const stops: Array<() => Promise<unknown>> = [];
@@ -507,10 +507,11 @@ async function missingRead(channel: string): Promise<Cell> {
 try {
   const creds = await startFixture();
   audit = await openAudit();
-  await cell("CONTROL operator-rooted connector transport and audit only", async () => {
+  await cell("CONTROL unproved managed root cannot tag through the connector", async () => {
     const channel = "labels.control";
     const seat = await operatorRoot(creds, channel);
-    return pass(await checkStored(seat, channel, await seat.tags("add", channel)));
+    assert.equal(await audit(channel), undefined);
+    return pass(await checkDenied(seat, channel));
   });
   const ordinary = await cell("POSITIVE 1 ordinary hosted child edits through its own connector", async () => {
     const channel = "labels.ordinary";

@@ -13,7 +13,8 @@ import { toNodeHandler } from "better-auth/node";
 import { bearer, deviceAuthorization, jwt } from "better-auth/plugins";
 import { decodeJwt } from "jose";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { createSpaceAuth, dialerFor, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, resolveService, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
+import { createSpaceAuth, dialerFor, DISPLAY_LABEL_PERMISSION_DENIED, epCall, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller,
+  resolveDisplayLabelCall, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
 import { authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
@@ -22,6 +23,7 @@ import { openAuthorityClient } from "../src/authority-client.js";
 import { loadAuthServiceInfo, loadCalloutAuth, loadServiceKeys } from "../src/store.js";
 import { approveDevice } from "./_device-approval.js";
 import { checkDisplayLabelBrokerFaults } from "./_display-label-broker-faults.js";
+import { AUTH_CONTRACTS } from "../src/auth-service-contract.js";
 
 const suite = createSuite();
 const run = promisify(execFile);
@@ -94,9 +96,13 @@ async function connectIssued(caller: EpCaller, proof: Record<string, string>) {
   connections.push(nc);
   const issued = await registryListingCaller(nc, space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
   assert.ok(issued, "ordinary user-auth listing issuance already exists");
-  const service = await resolveService(nc, space, "auth", caller, { optionalCommands: commands, commands, deadlineMs });
-  return { nc, issued, service, call: (command: string, args: Record<string, unknown>, useIssued = true) =>
-    invokeCommand(nc, space, service, command, args, { deadlineMs, noInstanceRepair: true, ...(useIssued ? { caller: issued } : {}) }) };
+  const credential = { bearer: token, caller, connId: String(opts.name) };
+  return { nc, issued, call: async (command: string, args: Record<string, unknown>, useIssued = true) => {
+    if (!useIssued) return epCall(nc, space, { mode: "one" }, { endpoint: "auth", command, args, caller, contract: AUTH_CONTRACTS[command]! },
+      { deadlineMs, currentEpoch: async () => 0 });
+    const action = command.slice("label-".length) as "add" | "remove" | "set" | "list";
+    return (await resolveDisplayLabelCall(nc, space, credential, action, deadlineMs))(args);
+  } };
 }
 
 const connections: Awaited<ReturnType<ReturnType<typeof dialerFor>>>[] = [];
@@ -145,8 +151,8 @@ async function checkManaged(parent: EpCaller) {
   try {
     const managed = await connectIssued({ owner, actor, uid }, { owner, actor, actorToken: grant.actorToken });
     const result = await managed.call("label-add", { channel, tag: "managed" });
-    suite.check("the real managed exchange can edit with delegated tags", result.reply.ok &&
-      (result.reply.data as { status?: unknown }).status === "stored", result.reply);
+    suite.check("the real local managed exchange cannot edit with an alias-only delegation", result.reply.error?.code === "permission-denied" &&
+      result.reply.error.outcome === "not-executed" && result.reply.error.message === DISPLAY_LABEL_PERMISSION_DENIED, result.reply);
     await managed.nc.close();
   } finally { await cotalAuthProvider.revokeAgent({ dir, owner, actor, lifecycleUid: uid }); }
 }
@@ -261,8 +267,8 @@ try {
   const recreate = await cli("channel", "set", channel, "--desc", "Recreated channel", "--plain");
   assert.equal(recreate.code, 0, recreate.out);
   const restored = await cli("tags", "list", channel, "--json");
-  suite.check("plain removal preserves labels and version on name reuse", restored.code === 0 && /"labelVersion":5/.test(restored.out) &&
-    /"labels":\["managed","status:new"\]/.test(restored.out), restored);
+  suite.check("plain removal preserves labels and version on name reuse", restored.code === 0 && /"labelVersion":4/.test(restored.out) &&
+    /"labels":\["status:new"\]/.test(restored.out), restored);
   await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check);
 } catch (error) {
   suite.check("display labels live fixture completed", false, error);
