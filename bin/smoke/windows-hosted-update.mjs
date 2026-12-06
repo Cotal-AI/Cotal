@@ -2,10 +2,10 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve, toNamespacedPath } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { mkSecretDir, writeSecretFileAtomic } from '@cotal-ai/core';
+import { globalConfigDir, mkSecretDir, writeSecretFileAtomic } from '@cotal-ai/core';
 import { homeCotalDir, spaceSegment, win32ProcessBinding } from '@cotal-ai/workspace';
 import { createFixtureSpace } from './_fixture-space.mjs';
 import { installFixtureSeat } from './_fixture-seat.mjs';
@@ -69,6 +69,55 @@ const birth = pid => {
   const pin = native.pinProcess(pid);
   try { assert.ok(!pin.exited()); return pin.token; }
   finally { pin.close(); }
+};
+const HIGH_INTEGRITY = 'S-1-16-12288';
+const tokenFacts = async () => {
+  const { stdout } = await exec('whoami.exe', ['/groups', '/fo', 'csv', '/nh'], { windowsHide: true });
+  return { user: native.userSid(), elevated: stdout.includes(HIGH_INTEGRITY) };
+};
+// Read only. Polls the config folder while the update runs and records the owner of each update snapshot folder the
+// moment it appears, as the system reports it, so who made the folder is measured and not inferred.
+const watchSnapshotOwners = () => {
+  const config = globalConfigDir();
+  const seen = [];
+  const names = new Set();
+  const poll = () => {
+    try {
+      for (const name of readdirSync(config)) {
+        if (!/^\.update-snapshot-/.test(name) || names.has(name)) continue;
+        names.add(name);
+        seen.push({ owner: native.securityInfo(toNamespacedPath(join(config, name))).owner, at: new Date().toISOString() });
+      }
+    } catch { /* The folder may not exist yet, or may be going away. */ }
+  };
+  const timer = setInterval(poll, 50);
+  return () => { clearInterval(timer); poll(); return seen; };
+};
+// Read only. Which processes have conpty.node loaded: image, pid and creation token, nothing else.
+const conptyHolders = async () => {
+  try {
+    const { stdout } = await exec('tasklist.exe', ['/m', 'conpty.node', '/fo', 'csv', '/nh'], { windowsHide: true });
+    return stdout.split(/\r?\n/).filter(line => /^"/.test(line)).map(line => {
+      const [image, pid] = line.replace(/^"|"$/g, '').split('","');
+      return { image, pid: Number(pid), birth: birth(Number(pid)) };
+    });
+  } catch (error) { return { error: String(error.message).slice(0, 200) }; }
+};
+// Read only. What the paused state shows: the service's own status reply and the update's records, as they are on disk.
+const failedState = async () => {
+  const records = {};
+  for (const name of ['update-recovery.json', 'update-attempt.json', 'update-windows.json', 'update-windows-paused.json'])
+    try { records[name] = JSON.parse(readFileSync(join(machineHome, name), 'utf8')); } catch (error) { records[name] = error.code === 'ENOENT' ? null : `unreadable: ${error.code ?? error.message}`; }
+  const status = await run(['daemon', 'status', '--json']);
+  return { status: { code: status.code, stdout: status.stdout?.slice(0, 6000), stderr: status.stderr?.slice(0, 2000) }, records };
+};
+const observedUpdate = async (label, args, cwd) => {
+  const stop = watchSnapshotOwners();
+  const result = await run(args, cwd);
+  note(`${label}SnapshotOwners`, stop());
+  if (/EBUSY/.test(`${result.stdout}${result.stderr}`)) note(`${label}ConptyHolders`, await conptyHolders());
+  if (result.code !== 0) note(`${label}FailedState`, await failedState());
+  return result;
 };
 
 let fixture, seat, seatProcess, originalManager;
@@ -345,7 +394,9 @@ try {
     assert.ok(events.some(event => event.connected === true && event.at > drop.at), 'The seat did not reconnect');
     process.exitCode = 0;
   } else {
-  const apply = () => run(['update', '--self', '--plain'], fixture.participant);
+  note('updaterToken', await tokenFacts());
+  let updates = 0;
+  const apply = () => observedUpdate(`update${++updates}`, ['update', '--self', '--plain'], fixture.participant);
   const update = verdict === 'live' ? await exchangeAcrossUpdate(before.seat.id, method === 'automatic' ? automaticUpdate : apply) : await apply();
   note('update', update);
   const after = await observe();
