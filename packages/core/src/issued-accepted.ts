@@ -75,8 +75,8 @@ export async function readAcceptedRow(nc: NatsConnection, space: string, accepte
   return ref;
 }
 
-export async function issuedCallerOfToken(nc: NatsConnection, space: string, acceptedToken: string, expected: EpCaller): Promise<IssuedCaller> {
-  const ref = await readAcceptedRow(nc, space, acceptedToken);
+export async function issuedCallerOfToken(nc: NatsConnection, space: string, acceptedToken: string, expected: EpCaller, timeoutMs?: number): Promise<IssuedCaller> {
+  const ref = await readAcceptedRow(nc, space, acceptedToken, timeoutMs);
   if (ref.owner !== expected.owner || ref.actor !== expected.actor || ref.uid !== expected.uid)
     throw new EpEnvelopeError("permission-denied", `this connection's accepted row names ${ref.owner}.${ref.actor}/${ref.uid}, not the caller ${expected.owner}.${expected.actor}/${expected.uid}; refused (SPEC 13.15)`);
   return { owner: ref.owner, actor: ref.actor, uid: ref.uid, generation: ref.generation } as IssuedCaller;

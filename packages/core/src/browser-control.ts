@@ -18,7 +18,7 @@
  */
 import { credsAuthenticator, tokenAuthenticator, wsconnect, type NatsConnection } from "@nats-io/nats-core";
 import { describeEndpoint, goalFollowRefusal, invokeCommand, type ResolvedCommand, type ResolvedService } from "./endpoint-caller.js";
-import type { EpAttributedReply, EpVerbTarget } from "./endpoint-call.js";
+import { assertDeadline, type EpAttributedReply, type EpVerbTarget } from "./endpoint-call.js";
 import { EpEnvelopeError, replyRefusedBeforeEffect } from "./endpoint-error.js";
 import type { EpCaller } from "./endpoint-subjects.js";
 import type { CompiledContract } from "./schema-profile.js";
@@ -87,8 +87,9 @@ export interface BrowserInvokeOptions {
 
 /**
  * What one invoke established. `replied` means the pinned responder answered ok; it is not a
- * completed domain goal. `refused-before-effect` is a refusal the stock envelope proves ran nothing.
- * `error-reply` is any other error reply. A request that got no answer throws the stock unanswered
+ * completed domain goal. `refused-before-effect` is a verified instance/epoch bind refusal.
+ * `error-reply` is any other error reply; its nested `reply.error.outcome` records the effect.
+ * A request that got no answer throws the stock unanswered
  * error (`unansweredRequest`): its effect is unknown and this entry never repeats it.
  */
 export type BrowserInvokeOutcome = "replied" | "refused-before-effect" | "error-reply";
@@ -138,6 +139,7 @@ export function browserServiceSurface(descriptor: { clusters: ReadonlyArray<{ di
 
 /** Describe the endpoint on the requested route and return a caller bound to the answering instance and epoch. */
 export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptions | BrowserClassCallerOptions): Promise<BrowserEndpointCaller> {
+  const started = performance.now();
   opts.signal?.throwIfAborted();
   const { nc, space, caller, endpoint, instanceId, listing, route, signal } = opts;
   const classRoute = route === "class";
@@ -146,7 +148,7 @@ export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptio
   if (!validRoute)
     throw new EpEnvelopeError("bad-request", "use an instance id for instance routing or connection coordinates for class routing", undefined, "not-executed");
   const material = classRoute ? listingAcceptedMaterial(listing.connId, listing.exp) : undefined;
-  const deadlineMs = opts.deadlineMs ?? 10_000;
+  const deadlineMs = classRoute ? assertDeadline(opts.deadlineMs ?? 10_000) : opts.deadlineMs ?? 10_000;
   const { answer, responder } = await describeEndpoint(nc, space, endpoint, caller, {
     ...(instanceId !== undefined ? { instanceId } : {}), deadlineMs, ...(signal ? { signal } : {}),
   });
@@ -157,7 +159,7 @@ export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptio
     commands: browserServiceSurface(answer.descriptor, opts.contracts), ...(instanceId !== undefined ? { pinnedInstanceId: instanceId } : {}),
   };
   const issued = material === undefined ? undefined
-    : await issuedCallerOfToken(nc, space, (await sha256Hex(material)).slice(0, 32), caller);
+    : await openListingCaller(nc, space, caller, material, started + deadlineMs, signal);
   signal?.throwIfAborted();
   return {
     instanceId: responder.instanceId,
@@ -174,6 +176,41 @@ export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptio
       return { ...result, outcome };
     },
   };
+}
+
+async function openListingCaller(nc: NatsConnection, space: string, caller: EpCaller, material: string, deadline: number, signal?: AbortSignal) {
+  const expired = () => new EpEnvelopeError("deadline-exceeded", "no open budget left to read the accepted listing row", undefined, "not-executed");
+  const remaining = () => {
+    signal?.throwIfAborted();
+    const ms = Math.floor(deadline - performance.now());
+    if (ms <= 0) throw expired();
+    return ms;
+  };
+  const budget = remaining();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancel: (() => void) | undefined;
+  const stopped = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(expired()), budget);
+    cancel = () => reject(signal?.reason);
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
+  const lookup = async () => {
+    const token = (await sha256Hex(material)).slice(0, 32);
+    // Crypto cannot be cancelled. A late digest may not start I/O; an outstanding NATS read is
+    // independently bounded by its own timeout even when this open stops awaiting it.
+    const issued = await issuedCallerOfToken(nc, space, token, caller, Math.min(3000, remaining()));
+    remaining();
+    return issued;
+  };
+  try {
+    return await Promise.race([stopped, lookup()]);
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (cancel) signal?.removeEventListener("abort", cancel);
+  }
 }
 
 /** The stock Manager endpoint (`BASELINE_LIFECYCLE_ENDPOINT`). */
