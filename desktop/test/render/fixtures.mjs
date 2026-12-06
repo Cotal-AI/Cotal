@@ -2326,6 +2326,60 @@ export const scenarios = [
     assert.equal(await removed.locator("button").textContent(), "Add");
     assert.deepEqual(await main.locator("strong").allTextContents(), ["Acme team"]);
   } },
+  { name: "remove-space-awaits-status", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "acme-team", desired: true, observed: "connected" },
+  ] } }, act: async page => {
+    await page.waitForFunction(() => window.__pushStatus && document.documentElement.dataset.watchMode === "push");
+    await page.evaluate(() => {
+      const state = window.__renderState;
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke = (command, args) => {
+        if (command === "daemon_request" && args.request.op === "service-disconnect") {
+          state.removeReplySent = true;
+          const manager = { space: "acme-team", state: "answering", instanceId: "machine-1", connectors: [{ agent: "claude", state: "available" }] };
+          return Promise.resolve({ v: 1, event: "result", ok: true, result: { state: "disconnected", manager } });
+        }
+        return invoke(command, args);
+      };
+      state.holdSelectionStatus = true;
+    });
+    page.once("dialog", dialog => dialog.accept());
+    await page.getByRole("button", { name: "Remove Acme team", exact: true }).click();
+    await page.waitForFunction(() => window.__renderState.removeReplySent);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }, expect: async page => {
+    const row = page.getByTestId("connected-space-row");
+    assert.equal(await row.locator(".space-state").textContent(), "Connected");
+    assert.doesNotMatch(await row.textContent(), /Removed on this computer/);
+    assert.equal(await page.getByRole("status").filter({ hasText: /^Removing Acme team from this computer…$/ }).isVisible(), true);
+    await page.waitForFunction(() => typeof window.__releaseSelectionStatus === "function");
+    await page.evaluate(() => {
+      window.__renderState.account.spaces = [];
+      window.__renderState.holdSelectionStatus = false;
+      window.__releaseSelectionStatus();
+    });
+    await row.waitFor({ state: "detached" });
+    await page.getByRole("status").filter({ hasText: /^Removing Acme team from this computer…$/ }).waitFor({ state: "hidden" });
+  } },
+  { name: "space-recovery-reply-before-watch", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "acme-team", desired: true, observed: "removed on this computer", lastRefusal: "The local space connection is held by https://old.example/api/auth.", custodyRecovery: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } },
+  ] } }, act: async page => {
+    await page.waitForFunction(() => window.__pushStatus && document.documentElement.dataset.watchMode === "push");
+    const move = page.getByRole("button", { name: "Move to this account for Acme team", exact: true });
+    page.once("dialog", dialog => dialog.accept());
+    await move.click();
+    await page.waitForFunction(() => window.__renderState.accountRequests.some(request => request.op === "space-recover"));
+  }, expect: async page => {
+    const row = page.getByTestId("connected-space-row");
+    const move = row.getByRole("button", { name: "Move to this account for Acme team", exact: true });
+    await page.waitForFunction(() => [...document.querySelectorAll("#connected-spaces button")].some(button => button.textContent === "Move to this account" && !button.disabled));
+    assert.equal(await move.isEnabled(), true);
+    assert.match(await row.locator(".space-state").textContent(), /another sign-in on this computer/);
+    assert.equal(await page.getByRole("status").filter({ hasText: /^Moving Acme team…$/ }).count(), 0);
+    await page.evaluate(() => window.__pushStatus());
+    await row.getByText("Connected", { exact: true }).waitFor();
+    assert.equal(await move.count(), 0);
+  } },
   // A failed removal is still on this computer. The row stays in the main list with its fix, and the pill names it.
   { name: "removed-refusal-main", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
     { space: "acme-team", desired: true, observed: "removed on this computer", lastRefusal: "local removal could not stop the space; inspect daemon status" },

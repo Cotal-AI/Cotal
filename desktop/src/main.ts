@@ -711,7 +711,6 @@ let serviceUpdateWaiting = false;
 let nextServiceUpdate = 0;
 let busy = false;
 let rowOperation: { space: string; label: string } | undefined;
-const pendingSpaceRemovals = new Map<string, () => void>();
 let loginActive = false;
 let setupActive = false;
 let approval: string | undefined;
@@ -1017,7 +1016,7 @@ function spaceRow(space: string, state: string, using: boolean): HTMLLIElement {
   const recovery = accountRow?.custodyRecovery;
   const fix = failedApproval ?? (accountRow && (accountRow.lastRefusal || accountRow.observed === "reconnect-not-saved" || accountRow.removalNeedsRepair || accountRow.withdrawalNeeded || accountRow.hostingNeedsRepair || accountRow.serviceIdentityNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined);
   const label = fix?.label ?? (restore ? "Add" : REMOVE_SPACE_LABEL);
-  const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation || pendingSpaceRemovals.has(space); button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
+  const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
   button.addEventListener("click", () => {
     if (fix?.action === "recover" && recovery) { if (window.confirm(`Move ${name.textContent} to the account you're signed in with?`)) void rowAction(space, false, recovery); }
     else if (fix?.action === "sign-in") { beginSignIn(space); el<HTMLFormElement>("login-form").requestSubmit(); }
@@ -1031,7 +1030,7 @@ function spaceRow(space: string, state: string, using: boolean): HTMLLIElement {
     else if (fix?.action === "remove") { if (window.confirm(`Remove ${name.textContent} from this computer? Agents from this space stop running here.`)) void rowAction(space, false); }
     else void rowAction(space, restore);
   });
-  if (rowOperation?.space === space || pendingSpaceRemovals.has(space)) {
+  if (rowOperation?.space === space) {
     row.setAttribute("aria-busy", "true");
   }
   row.append(copy, detail);
@@ -1061,14 +1060,14 @@ function renderConnections(): void {
   const list = el("connected-spaces");
   text("spaces-heading", `Spaces using this computer (${using.length})`);
   text("other-spaces-summary", `Other spaces in your account (${removed.length})`);
-  const signature = JSON.stringify([...using, ...removed].map(([space, state]) => [space, state, incompleteRemovalRows.has(space), accountSpaces.get(space), computerRows.get(space), managerReasons.get(space), approvalFailures.get(space), busy, rowOperation, pendingSpaceRemovals.has(space)]));
+  const signature = JSON.stringify([...using, ...removed].map(([space, state]) => [space, state, incompleteRemovalRows.has(space), accountSpaces.get(space), computerRows.get(space), managerReasons.get(space), approvalFailures.get(space), busy, rowOperation]));
   if (list.dataset.rows === signature) return;
   list.dataset.rows = signature;
   list.replaceChildren(...using.map(([space, state]) => spaceRow(space, state, true)));
   el("other-spaces-list").replaceChildren(...removed.map(([space, state]) => spaceRow(space, state, false)));
 }
 async function rowAction(space: string, restore: boolean, recovery?: { candidate: string; holder: string }, askAgain = false): Promise<void> {
-  if (busy || rowOperation || pendingSpaceRemovals.has(space)) return;
+  if (busy || rowOperation) return;
   const name = shownSpaceLabel(accountSpaces.get(space)?.label, space);
   const message = askAgain ? progressCopy.askAgain : recovery ? progressCopy.moveSpace(name) : restore ? progressCopy.addSpace(name) : progressCopy.removeSpace(name);
   const endProgress = beginActionProgress(message);
@@ -1089,12 +1088,7 @@ async function rowAction(space: string, restore: boolean, recovery?: { candidate
           await request(recovery ? { op: "space-recover", space, ...recovery } : { op: "space-intent", space, enabled: true });
           if (rowOperation !== operation) return;
           if (!watchActive) refreshAfterRow = true;
-        } else {
-          const waitForStatus = await removeSpace(space, () => rowOperation === operation);
-          if (rowOperation !== operation) return;
-          if (waitForStatus) pendingSpaceRemovals.set(space, endProgress);
-          if (!watchActive) refreshAfterRow = true;
-        }
+        } else await removeSpace(space, () => rowOperation === operation);
       })(),
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${operation.label} did not finish within 15 seconds. The background service may still complete the request. Check this space’s status before trying again.`)), 15_000); }),
     ]);
@@ -1104,27 +1098,26 @@ async function rowAction(space: string, restore: boolean, recovery?: { candidate
   }
   finally {
     if (timer) clearTimeout(timer);
-    if (!pendingSpaceRemovals.has(space)) endProgress();
+    endProgress();
     rowOperation = undefined; refreshGeneration++; renderConnections(); buttons();
     applyPendingStatus(refreshAfterRow);
   }
 }
-async function removeSpace(space: string, current: () => boolean): Promise<boolean> {
+async function removeSpace(space: string, current: () => boolean): Promise<void> {
   const result = await request({ op: "service-disconnect", space });
-  if (!current()) return false;
+  if (!current()) return;
   if (result.state === "local-state-error") {
     incompleteRemovalRows.add(space);
     connections.delete(space); observedReadySpaces = observedReadySpaces.filter(name => name !== space); instances.delete(space);
-    showStage("finished"); return false;
+    showStage("finished"); return;
   }
   if (result.state === "unavailable" || result.state === "refused") throw new Error(String(result.message ?? "The space could not be removed. Try again."));
   incompleteRemovalRows.delete(space);
-  if (computerAccount?.hostSupport === "supported") return true;
+  if (computerAccount?.hostSupport === "supported") { await refresh(); return; }
   connections.delete(space); instances.delete(space); applicationRefusals.delete(space);
   if (space === selectedSpace()) connection = { space, state: "disconnected" };
   progress = progressNames.map(() => "waiting"); clearDetails(); notice("");
   listOpened = true; state(connection?.state ?? "ready"); showStage("finished");
-  return false;
 }
 function buttons(): void {
   renderAccountActions();
@@ -1468,14 +1461,6 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   managerReasons.clear();
   if (Array.isArray(status.managers)) for (const item of status.managers) if (typeof item.connection?.reason === "string") managerReasons.set(String(item.space), item.connection.reason);
   computerAccount = frameAccount;
-  if (frameAccount?.hostSupport === "supported" || isSignedOutComputerAccount(frameAccount)) {
-    for (const [name, finish] of pendingSpaceRemovals) {
-      const row = frameAccount.spaces.find(row => row.space === name);
-      if (row && row.observed !== "removed on this computer" && row.removal?.state !== "failed") continue;
-      pendingSpaceRemovals.delete(name);
-      finish();
-    }
-  }
   if (computerAccount?.hostSupport === "supported" || isSignedOutComputerAccount(computerAccount)) {
     computerRows.clear(); connections.clear();
     for (const [space] of approvalFailures) if (!computerAccount.spaces.some(row => row.space === space && closedApproval(row))) approvalFailures.delete(space);
