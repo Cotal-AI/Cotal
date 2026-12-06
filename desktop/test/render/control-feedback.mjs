@@ -78,7 +78,8 @@ function observePress(control) {
       const indicator = current?.matches("select") ? status[0] : current ?? status[0];
       const switchMark = indicator?.matches('.switch input') ? indicator.nextElementSibling : null;
       const spinner = indicator && (getComputedStyle(indicator, "::after").animationName === "spin" || (switchMark && getComputedStyle(switchMark, "::before").animationName === "spin") || [...indicator.querySelectorAll(".icon-spinner")].some(visible));
-      resolve({ changed: before !== snapshot() || control instanceof HTMLInputElement && control.checked !== checked, pane: pane?.id, selected: control.getAttribute("aria-selected") === "true", label, currentLabel: (current ?? control).textContent.trim(), busy: current?.getAttribute("aria-busy") === "true", controlVisible: !!current, status: status.length, spinner });
+      const nameError = pane?.querySelector("#computer-name-error");
+      resolve({ changed: before !== snapshot() || control instanceof HTMLInputElement && control.checked !== checked, pane: pane?.id, selected: control.getAttribute("aria-selected") === "true", label, currentLabel: (current ?? control).textContent.trim(), busy: current?.getAttribute("aria-busy") === "true", controlVisible: !!current, status: status.length, spinner, nameError: nameError && visible(nameError) ? nameError.textContent : "" });
     }));
   };
   for (const event of ["click", "change"]) control.addEventListener(event, capture, { capture: true, once: true });
@@ -95,10 +96,12 @@ async function auditControl(page, target) {
   const found = current.find(item => target.stable ? item.stable === target.stable : item.index === target.index && item.name === target.name);
   assert.ok(found, "control missing after recreating fixture");
   const control = target.stable ? page.locator(`${target.stable}:visible`) : page.locator(selectors).nth(found.index);
+  let invalidName = false;
   if (target.name === "Save" || target.id === "login") {
     const form = control.locator("xpath=ancestor::form");
     const name = form.locator("#computer-name-input");
-    if (await name.count() && !(await name.inputValue()).trim()) await name.fill("Studio computer");
+    invalidName = await name.count() > 0 && !(await name.inputValue()).trim();
+    if (invalidName) await page.locator("#computer-name-error").evaluate(error => { error.textContent = ""; });
     const provider = form.locator("#provider:visible");
     if (await provider.count() && !(await provider.inputValue()).trim()) await provider.fill("https://cotal.cloud/api/auth");
   }
@@ -109,10 +112,11 @@ async function auditControl(page, target) {
   const { frame, calls } = await page.evaluate(() => window.__controlFeedback());
   assert.ok(frame, "the control did not receive a click or change event");
   if (calls.length) held++;
-  if (target.id === "connection-status" && frame.pane !== "connection-view") return "sidebar status did not open Home";
+  if (target.id === "connection-status") return frame.pane === "connection-view" ? undefined : "sidebar status did not open Home";
   const tabPane = { "view-connection": "connection-view", "view-apps": "apps-panel", "view-settings": "settings-panel" }[target.id];
   // Opening a pane is the action. Its inventory/portrait reads can still be pending.
   if (tabPane) return frame.pane === tabPane && frame.selected ? undefined : "tab did not open its pane in the first frame";
+  if (invalidName) return !calls.includes("name") && /1 to 128/.test(frame.nameError) ? undefined : "invalid name did not show validation before making a request";
   if (calls.length) {
     if (calls.every(name => name === "clipboard") && ["copy-code", "copy-link"].includes(target.id)) return frame.currentLabel === "Copied" ? undefined : "copy did not say Copied in the first frame";
     if (calls.every(name => name === "dismiss_presence_offer")) return !frame.controlVisible && frame.changed ? undefined : "dismissed offer stayed visible in the first frame";
@@ -121,7 +125,7 @@ async function auditControl(page, target) {
     }
     return;
   }
-  if (!frame.changed && target.id !== "connection-status") return "no visible response in the first frame";
+  if (!frame.changed) return "no visible response in the first frame";
 }
 
 assert.ok(cases.length, "no control-feedback scenarios match");
