@@ -55,6 +55,8 @@ export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps,
   if (!sawActor || !sawRoot || !ctx.requestSubject || !issuedPermitsSubject(evidence.permissions.publish, ctx.requestSubject)) return denied;
   const current = findActorUnified(dir, owner, actor);
   if (current?.lifecycleUid !== uid || !current.scope.includes(TAGS_CAPABILITY)) return denied;
+  // A conversation grant needs its approval's delegation binding even if its row has no parent.
+  if (/^pa_[a-z2-7]{26}$/.test(actor)) return denied;
   if (current.kind === "managed-agent") {
     try { assertWithinSpawnerGrant(dir, current, "exchange"); }
     catch (error) { if (error instanceof SpawnerGrantRefusal) return denied; throw error; }

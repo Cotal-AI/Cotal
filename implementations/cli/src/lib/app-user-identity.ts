@@ -11,7 +11,7 @@ import {
 import { checkDiscoveryDocument, checkIdpUrl, codeSpan, discoveryDocumentUrl, pinnedFetch, getSpaceAuth, homeCotalDir, loginRecoveryCommand, oneLine, resolveTargetOrThrow, userAuthStateDir, windowsShellWord, workspaceSecretStore, type ConversationAccount, type ConversationSignOut, type MeshTarget, type UnconfirmedConversation } from "@cotal-ai/workspace";
 import { CONVERSATION_RESUME_PREFIX, type ConversationResumeProof } from "@cotal-ai/workspace/conversation-resume";
 import {
-  agentCapRefusal, checkConversationMaterial, conversationRetirementPhase, discoverConversationAuthority, legacyAgentCapRefusal, legacyNameTakenRefusal, nameTakenRefusal, selectionRefusal, signedInSpace,
+  agentCapRefusal, checkConversationMaterial, conversationRetirementPhase, discoverConversationAuthority, legacyAgentCapRefusal, legacyNameTakenRefusal, nameTakenRefusal, requireConversationDisplayLabels, selectionRefusal, signedInSpace,
   type ConversationAuthority, type ConversationMaterial,
 } from "./conversation-identity.js";
 import { withProvisioner } from "./provisioner.js";
@@ -219,6 +219,12 @@ function requestForRecord(provider: AuthProvider, record: SavedIdentity): Return
   return (input) => binding.request(record.accountKey!, input);
 }
 
+/** Creation, retry and unissued recovery send the same selection to the same authority. */
+function sendCreation(request: NonNullable<AuthProvider["requestConversationIdentity"]>, record: SavedIdentity, authority: ConversationAuthority) {
+  requireConversationDisplayLabels(record.selection, authority);
+  return request({ url: authority.url, idpUrl: record.remote!.idpUrl, method: "POST", body: creationBody(record) });
+}
+
 /** A connected conversation identity: its environment, where to retire it, and its exact grant. */
 export interface UserAppConnection {
   env: Record<string, string>;
@@ -293,6 +299,7 @@ async function provisionOnSpace(
     throw new Error("this mesh requires a real native conversation event source; no identity was requested");
   const provider = resolveAuthProvider();
   if (authority) request(provider);
+  requireConversationDisplayLabels(selection, authority);
   if (selection && authority && !authority.selection)
     throw new Error("the selected mesh does not offer selection for conversation identities; no identity was requested");
   const root = identityRoot();
@@ -368,7 +375,7 @@ async function provisionOnSpace(
       if (!record.remote.material && !authority.approval)
         throw new Error("the selected mesh does not advertise connection approval v1; the saved request was retained and not sent");
       markUnderApproval(dir, record);
-      const response = await requestForRecord(provider, record)({ url: authority.url, idpUrl: record.remote.idpUrl, method: "POST", body: creationBody(record) });
+      const response = await sendCreation(requestForRecord(provider, record), record, authority);
       const outcome = creationOutcome(record, authority, response, "creation", heldName);
       if ("refused" in outcome) {
         discard(dir);
@@ -388,6 +395,7 @@ async function provisionOnSpace(
       const local = record.local!;
       if (!local.sentinelCreds)
         throw new Error("this mesh has no human approval for a new conversation identity, so this unfinished one was not issued; disconnect it to remove its saved request");
+      requireConversationDisplayLabels(record.selection, undefined);
       const grant = conversationGrant(local, record.selection);
       await withProvisioner({ space: target.space, servers: target.server, auth: infra! }, "app-provisioner", (provisioner) =>
         provisionAgentDurables(provisioner, local, { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) }));
@@ -843,7 +851,7 @@ async function retire(dir: string, when?: (record: SavedIdentity) => boolean, ho
           if (!authority.approval)
             throw new Error("the selected mesh does not advertise connection approval v1; recovery was not sent");
           markUnderApproval(dir, record);
-          const replay = await originalRequest({ url: authority.url, idpUrl: record.remote.idpUrl, method: "POST", body: creationBody(record) });
+          const replay = await sendCreation(originalRequest, record, authority);
           const outcome = creationOutcome(record, authority, replay, "recovery");
           // Refused, or still pending: the authority issued nothing, so there is nothing to retire.
           if (!("material" in outcome)) {

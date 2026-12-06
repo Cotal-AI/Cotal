@@ -7,6 +7,7 @@
  * already holds it, refuses the whole request otherwise, and never falls back to the baseline.
  */
 import { eventChannel } from "./event-channel.js";
+import { TAGS_CAPABILITY } from "./endpoint-grants.js";
 import { assertValidChannel, assertValidRole } from "./subjects.js";
 
 export type ConversationChannelAccess = "read" | "read-post";
@@ -18,9 +19,9 @@ export interface ConversationSelection {
   channels: { channel: string; access: ConversationChannelAccess }[];
   /** Non-null exactly when `role:<role>` is in {@link capabilities}. */
   role: string | null;
-  /** Ascending and unique: `run`, `spawn` or `role:<role>`. */
+  /** Ascending and unique: `run`, `spawn`, `artifacts`, `tags` or `role:<role>`. */
   capabilities: string[];
-  /** Always empty in v1: no stock credential carries endpoint caller reach for a conversation. */
+  /** Always empty in v1: capability-specific request rights are separate from endpoint selection. */
   endpoints: [];
 }
 
@@ -72,8 +73,8 @@ export function checkConversationSelection(value: unknown): ConversationSelectio
   if (s.role !== null && typeof s.role !== "string") fail("role must be a role token or null");
   const role = s.role === null ? null : assertValidRole(s.role as string);
   const capabilities = list(s.capabilities, "capabilities").map((item) => {
-    if (item !== "run" && item !== "spawn" && item !== "artifacts" && !(typeof item === "string" && item.startsWith("role:")))
-      fail(`capability ${JSON.stringify(item)} is not run, spawn, artifacts or role:<role>`);
+    if (item !== "run" && item !== "spawn" && item !== "artifacts" && item !== TAGS_CAPABILITY && !(typeof item === "string" && item.startsWith("role:")))
+      fail(`capability ${JSON.stringify(item)} is not run, spawn, artifacts, tags or role:<role>`);
     const capability = item as string;
     if (capability.startsWith("role:")) assertValidRole(capability.slice(5));
     return capability;
@@ -99,7 +100,7 @@ export function checkConversationSelection(value: unknown): ConversationSelectio
 export function conversationSelection(input: {
   channels?: { channel: string; access: ConversationChannelAccess }[];
   role?: string;
-  capabilities?: ("run" | "spawn" | "artifacts")[];
+  capabilities?: ("run" | "spawn" | "artifacts" | typeof TAGS_CAPABILITY)[];
 }): ConversationSelection {
   const capabilities = [...(input.capabilities ?? []), ...(input.role !== undefined ? [`role:${input.role}`] : [])];
   return checkConversationSelection({

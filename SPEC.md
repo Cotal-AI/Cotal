@@ -1,5 +1,27 @@
 # Cotal Wire Specification
 
+## Display labels in conversation approval
+
+An authority that supports display label delegation through conversation connect MAY advertise
+`cloudCapabilities.conversationDisplayLabels: { "version": 1 }` alongside conversation identity,
+selection and connection approval v1. A client MUST require that advertisement before sending a
+selection containing `tags`. A connector only offers the choice when its approval issuer supports
+it. An unsupported choice is refused without replacing it with a narrower request. The person
+can omit `tags` from the approval. The issued grant MUST match the recorded decision, with
+`endpoints` still empty in selection v1.
+
+The issuer MUST bind the recorded decision to the original request, space, approving grant and
+delegation interval, and exact new conversation grant and lifecycle in the issuance transaction.
+It MUST recheck that the approving grant is live and can delegate `tags` and the selected read
+scope. A login or a grant name alone does not establish delegation. A retry or resume MUST NOT
+add the capability or create delegation evidence for an existing grant.
+
+The `tags` choice adds only the four display label request subjects on the conversation's own
+issued credential (§13.24). Each call requires live `tags`, the original delegation and both
+issued and current channel read access. Revocation, replacement or a gap in delegation blocks new
+admissions. The audit identifies the conversation. These approvals grant no display label access
+to bare chat-session bearers or delegated dashboard views.
+
 ## Native conversation approval resume
 
 A discovery document MAY advertise `cloudCapabilities.conversationResume: { "version": 1 }`

@@ -291,13 +291,17 @@ capabilities or ordinary channel reads.
 
 `cotal_connect` in a native Code session also takes a selection: `channels` to read
 (`access: "read"`) or read and post to (`"read-post"`), a `role`, and `capabilities` (`spawn`,
-`run`). The selection is a proposal. The person may approve it, change it within their own current
+`run`, `artifacts`). The selection is a proposal. The person may approve it, change it within their own current
 access, or approve nothing beyond the identity's own permissions. The issued grant must match what
 the person approved item for item, or the connection is refused. When the authority refuses an item
 outside your own grant before asking anyone, nothing is issued and the reply names every refused
 item. There is no fallback to the event-only identity. Its own event channel stays the first post
 entry. A remote mesh must also advertise `conversationIdentitySelection` version 1, or a selection
 is refused before any request.
+An approval issuer can also support an optional `tags` choice for listing or editing shared display
+labels on channels the conversation can read. The person must select it explicitly and still be able
+to delegate it and the channel reads when the identity is issued. Stock Auth does not issue this
+choice. A saved approval does not gain it when the conversation reconnects.
 Endpoint calls are not selectable through this connection approval contract, which accepts only
 an empty endpoint selection. These conversations do not offer `cotal_endpoints`, `cotal_describe`
 or `cotal_invoke`.
