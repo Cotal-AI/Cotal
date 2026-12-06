@@ -311,6 +311,42 @@ async function crashService(service) {
   } finally { for (const row of tree) row.close(); }
 }
 
+// Read only apart from one restart of the fixture's own service. After a failed update it ends the service and the agent host
+// the way a reboot does and starts the scheduled task again, then records whether the service answers, which release
+// answers, what it says under Updates and whether the agent host returns.
+async function restartAfterFailure(before, unit) {
+  const schtasks = join(process.env.SystemRoot, 'System32', 'schtasks.exe');
+  const statusNow = async () => {
+    const reply = await run(['daemon', 'status', '--json']);
+    try {
+      const result = JSON.parse(reply.stdout).result;
+      return { answers: true, version: result.version, pid: result.pid, state: result.state, update: result.update,
+        managers: result.managers?.map(row => ({ space: row.space, state: row.state, pid: row.pid, instanceId: row.instanceId })) };
+    } catch { return { answers: false, code: reply.code, stdout: String(reply.stdout ?? '').slice(0, 400), stderr: String(reply.stderr ?? '').slice(0, 400) }; }
+  };
+  const ending = [];
+  for (const row of [before.manager, before.service]) {
+    try {
+      const tree = native.processTree(row.pid, row.birth);
+      try { tree.find(entry => entry.pid === row.pid)?.terminate(); } finally { for (const entry of tree) entry.close(); }
+      ending.push({ pid: row.pid, ended: true });
+    } catch (error) { ending.push({ pid: row.pid, ended: false, error: String(error.message).slice(0, 120) }); }
+  }
+  await delay(2_000);
+  const task = [];
+  for (const verb of ['/End', '/Run']) {
+    try { await exec(schtasks, [verb, '/TN', unit], options); task.push({ verb, ok: true }); }
+    catch (error) { task.push({ verb, ok: false, error: String(error.stderr ?? error.message).slice(0, 160) }); }
+  }
+  const deadline = Date.now() + 150_000;
+  let after = await statusNow();
+  while (!(after.answers && after.state === 'ready') && Date.now() < deadline) { await delay(1_000); after = await statusNow(); }
+  await delay(10_000);
+  after = await statusNow();
+  note('restartAfterFailure', { how: 'terminated the service and the agent host by identity, then schtasks /End and /Run on the service task', ending, task, after });
+  await noteConptyHolders('restartConptyHolders');
+}
+
 async function reAdoptAfterCrash(before) {
   await crashService(before.service);
   const deadline = Date.now() + 150_000;
@@ -437,6 +473,7 @@ try {
       seatProcess = undefined;
       const idle = await apply();
       note('idleUpdate', idle);
+      if (idle.code !== 0) await restartAfterFailure(before, receipt.unit);
       assert.equal(idle.code, 0);
       const current = await daemon('status');
       assert.equal(current.version, registry.after);
