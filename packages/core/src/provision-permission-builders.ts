@@ -446,16 +446,12 @@ export function channelWriterPermissions(space: string, pr: MintPrincipal): Reco
   };
 }
 
-/** CHANNEL-PURGER — the `cotal web` dashboard's ONLY write path: delete a channel
- *  (`clearChannel` = filtered `STREAM.PURGE.CHAT` to drop the channel's messages + a `$KV.<channelBucket>`
- *  key delete). Pre-minted once by `web` so the account signing seed falls out of scope; the dashboard's
- *  READ side runs on the separate read-only `admin` cred. = channel-writer + the scoped CHAT purge. */
+/** CHANNEL-PURGER: filtered history purge, channel registry delete and a label fence in this space.
+ *  Neither store can be created or destroyed by this credential. */
 export function channelPurgerPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
   const CHKV = `KV_${channelBucket(space)}`;
   const labels = displayLabelBucket(space);
-  // `clearChannel` only kvm.OPENs the (already-created) bucket, key-deletes, and purges — it never
-  // kvm.creates, so — unlike channel-writer's set/default back-compat path — this cred gets NO
-  // `STREAM.CREATE`. Compose the shared channel-KV read + delete verbs + the scoped CHAT purge explicitly.
+  // KV operations share the publish subject; only the trusted purger constructs the empty CAS row.
   return {
     pub: {
       allow: [
