@@ -4,14 +4,14 @@ import type { ChannelTagDecisionEvidence } from "../src/channel-tag-gates.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { agentLink, decide, fixture, person, pin, reply } from "./_channel-tag-decision-fixture.js";
 
-const alice = person;
-const bob = { kind: "person", id: ["https://id.example", "bob"] } as const;
-const worker = { kind: "agent", id: agentLink.id } as const;
-const child = { kind: "agent", id: `ag_${"b".repeat(26)}` } as const;
+export const alice = person;
+export const bob = { kind: "person", id: ["https://id.example", "bob"] } as const;
+export const worker = { kind: "agent", id: agentLink.id } as const;
+export const child = { kind: "agent", id: `ag_${"b".repeat(26)}` } as const;
 type Actor = typeof alice | typeof bob | typeof worker | typeof child;
 type Action = "read" | "post" | "access";
 type Fact = TagFact;
-const fact = (principal: Actor, action: Action | "discover" | "tags" = "read", channel = "build"): Fact => ({ principal, channel, action });
+export const fact = (principal: Actor, action: Action | "discover" | "tags" = "read", channel = "build"): Fact => ({ principal, channel, action });
 const build = { kind: "channel", id: "build" } as const;
 const readPredicate = (tags: unknown[], extra: Record<string, unknown> = {}) => ({ tags, ...extra });
 const any = { kind: "category-any", category: "team" } as const;
@@ -19,12 +19,12 @@ const prefix = { kind: "value-prefix", category: "team", prefix: "eng-" } as con
 const join = { kind: "value-join", category: "project" } as const;
 const unneededRead = (tag: string) => rule("02", readPredicate([tag, "missing"]));
 
-function rule(id: string, extra: Record<string, unknown> = {}) {
+export function rule(id: string, extra: Record<string, unknown> = {}) {
   return { id, record: JSON.stringify({ v: 1, incarnation: `rule-${id}`, action: "read", side: "subject", reach: "all-eligible",
     target: "build", tags: ["team:eng"], except: [], trustedOwners: [alice.id], author: alice, who: worker, ...extra }) };
 }
 
-function grant(id: string, row: Fact, requires: Fact[] = []) {
+export function grant(id: string, row: Fact, requires: Fact[] = []) {
   return JSON.stringify({ v: 1, id, ...row, requires });
 }
 
@@ -41,6 +41,8 @@ type Scenario = {
   assignments?: ReturnType<typeof assignment>[];
   grants?: string[];
   removable?: string[] | null;
+  removals?: { source: string; member: TagEffectDomain["spaceOwner"]; requires: Fact[] }[];
+  classification?: unknown;
   retirement?: boolean;
   refuseRule?: string;
   replacementOnly?: boolean;
@@ -55,7 +57,7 @@ type Scenario = {
 
 // STAND-IN: complete bounded policy domain, standing identities, ceilings, launch lineage and common
 // non-read removal inventory at the exact ordered cut. Broker-seeded rules and grants supply the inputs, not verdicts.
-async function exercise(broker: HostedAuthFixture, account: HostedAuthAccount, scenario: Scenario) {
+export async function exercise(broker: HostedAuthFixture, account: HostedAuthAccount, scenario: Scenario) {
   const { tag = "team:eng", rules, grants = [], assignments = [] } = scenario;
   const principals = [{ actor: alice, owner: alice.id, live: true, parent: null }, { actor: bob, owner: bob.id, live: true, parent: null },
     { actor: worker, owner: scenario.workerOwner ?? alice.id, live: true, parent: null },
@@ -74,7 +76,7 @@ async function exercise(broker: HostedAuthFixture, account: HostedAuthAccount, s
     domainReads++;
     return { position: cut.snapshot.revision, spaceOwner: alice.id, principals, ceilings, channels,
       actions, mode: scenario.choice6 === true ? "OWNER CHOICE 6" : scenario.choice6 || "subject-only",
-      removals: scenario.removable === null ? null : (scenario.removable ?? []).map((source) => ({ source, member: bob.id })) };
+      removals: scenario.removals ?? (scenario.removable === null ? null : (scenario.removable ?? []).map((source) => ({ source, member: bob.id }))) };
   };
   const evidence = { effectDomain, retirement: () => scenario.retirement ?? false, delegationFacts: (row: { id: string }) => {
     checked.push(row.id);
@@ -112,7 +114,11 @@ async function exercise(broker: HostedAuthFixture, account: HostedAuthAccount, s
         `expected the named G4 boundary for ${tag}, received ${JSON.stringify(seen)}`);
       assert.deepEqual(seen.cause, { overlay: { before: scenario.previous ?? null, after: { v: 1, object: build, tag,
         writerOwner: alice.id, addedBy: alice, addedAt: scenario.previous ? 850 : null } },
-        before: withVisibility(scenario.nowBefore!), after: withVisibility(scenario.nowAfter!) }, "whole private fixed-point analysis, with no final ready");
+        before: withVisibility(scenario.nowBefore!), after: withVisibility(scenario.nowAfter!), classification: scenario.classification ?? {
+          kind: scenario.nowAfter!.some((row) => !scenario.nowBefore!.some((before) => JSON.stringify(before) === JSON.stringify(row))) ? "gain" : "neutral",
+          gains: withVisibility(scenario.nowAfter!).filter((row) => row.action === "read" && !withVisibility(scenario.nowBefore!).includes(row)),
+          losses: [], addedSupport: [], lostSupport: [], mixedHold: false,
+        } }, "whole private fixed-point analysis, with no final ready");
       assert.equal(f.releases(), 0, "the incomplete decision has no original application reply");
       assert.equal(f.terminalSends(), 0);
       assert.deepEqual(await f.read(), before);

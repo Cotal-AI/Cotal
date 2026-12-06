@@ -1,16 +1,17 @@
 import { isDeepStrictEqual } from "node:util";
 import { actorKey, readTagDomain, readTagFact, tagFactKey, type ProvedTagDomain, type TagEffectDomain, type TagFact } from "./channel-tag-effect-domain.js";
+import { compareTagSupport, type TagClassification } from "./channel-tag-support.js";
 import { tagFixedPoint, type EffectAssignment, type EffectGrant, type EffectRule } from "./channel-tag-fixed-point.js";
 import type { ChannelTagDecisionEvidence, DecisionCut } from "./channel-tag-gates.js";
 import { isTagActor, withinTagRuleReach, type TagActor, type TagRule } from "./channel-tag-match.js";
 import { rowObject, type AssignmentRecord, type ChannelTagPolicy } from "./channel-tag-policy.js";
-import { isPersonId, nonempty, type PersonId } from "./channel-tag-store.js";
+import { nonempty, type PersonId } from "./channel-tag-store.js";
 
 type Overlay = {
   before: AssignmentRecord | null;
   after: { v: 1; object: { kind: "channel"; id: string }; tag: string; writerOwner: PersonId; addedBy: TagActor; addedAt: number | null };
 };
-type TagEffectAnalysis = { overlay: Overlay; before: TagFact[]; after: TagFact[] };
+type TagEffectAnalysis = { overlay: Overlay; before: TagFact[]; after: TagFact[]; classification: TagClassification };
 type Rejection = "domain-unproved" | "rules-unproved" | "assignments-unproved" | "sources-unproved" | "non-read-effect"
   | "non-read-support-unproved" | "non-read-support-changed";
 
@@ -75,29 +76,6 @@ function readEffectGrants(policy: ChannelTagPolicy, domain: ProvedTagDomain): Ef
   return grants;
 }
 
-function verifyNonReadSupport(domain: ProvedTagDomain, nonRead: readonly string[], grants: readonly EffectGrant[],
-  before: (removed: ReadonlySet<string>) => ReadonlySet<string>, after: (removed: ReadonlySet<string>) => ReadonlySet<string>,
-): Rejection | undefined {
-  if (nonRead.length === 0) return undefined;
-  const removals = domain.removals;
-  if (!Array.isArray(removals) || removals.length > 8) return "non-read-support-unproved";
-  const sources: string[] = [];
-  for (const removal of removals as NonNullable<ProvedTagDomain["removals"]>) {
-    if (!removal || !nonempty(removal.source) || !isPersonId(removal.member) || sources.includes(removal.source)
-      || !domain.principals.get(actorKey({ kind: "person", id: removal.member }))?.live) return "non-read-support-unproved";
-    const grant = grants.find(({ id }) => id === removal.source);
-    if (!grant || (grant.baseline && !isDeepStrictEqual(removal.member, domain.spaceOwner))) return "non-read-support-unproved";
-    sources.push(grant.id);
-  }
-  // This bounded fragment attests unconditional removals only. Every subset is common and reachable.
-  for (let mask = 1; mask < 2 ** sources.length; mask++) {
-    const removed = new Set<string>(sources.filter((_, bit) => mask & (1 << bit)));
-    const left = before(removed), right = after(removed);
-    if (nonRead.some((key) => left.has(key) !== right.has(key))) return "non-read-support-changed";
-  }
-  return undefined;
-}
-
 export function analyzeChannelTagEffects(policy: ChannelTagPolicy, cut: DecisionCut, evidence: ChannelTagDecisionEvidence,
   domainInput: TagEffectDomain | null, rules: readonly TagRule[], owner: PersonId,
 ): Rejection | TagEffectAnalysis {
@@ -125,7 +103,8 @@ export function analyzeChannelTagEffects(policy: ChannelTagPolicy, cut: Decision
   const left = before(new Set()), right = after(new Set());
   const nonRead = domain.facts.filter(({ action }) => action !== "read").map(tagFactKey);
   if (nonRead.some((key) => left.has(key) !== right.has(key))) return "non-read-effect";
-  const rejection = verifyNonReadSupport(domain, nonRead, grants, before, after);
-  return rejection ?? { overlay, before: domain.facts.filter((fact) => left.has(tagFactKey(fact))),
+  const classification = compareTagSupport(domain, grants, before, after, left, right);
+  if (typeof classification === "string") return classification;
+  return { classification, overlay, before: domain.facts.filter((fact) => left.has(tagFactKey(fact))),
     after: domain.facts.filter((fact) => right.has(tagFactKey(fact))) };
 }

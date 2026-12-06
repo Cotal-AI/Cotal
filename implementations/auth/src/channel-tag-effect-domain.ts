@@ -8,7 +8,7 @@ const supportedActions = ["read", "post", "access", "tags", "discover"] as const
 export type TagAction = typeof supportedActions[number];
 export type TagFact = { principal: TagActor; channel: string; action: TagAction };
 export type TagPrincipal = { actor: TagActor; owner: PersonId; live: boolean; parent: TagActor | null };
-export type TagSourceRemoval = { source: string; member: PersonId };
+export type TagSourceRemoval = { source: string; member: PersonId; requires?: readonly TagFact[] };
 
 /** STAND-IN: complete finite policy, identity, scope, profile ceiling and non-read withdrawal evidence. */
 export type TagEffectDomain = {
