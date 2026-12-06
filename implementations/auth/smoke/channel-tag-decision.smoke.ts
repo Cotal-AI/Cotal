@@ -198,6 +198,7 @@ async function pinnedStore(broker: HostedAuthFixture, account: HostedAuthAccount
     await pinnedEvidenceGaps(f, original);
     await f.editFixtureHead((head) => ({ ...head, policyVersion: 0 }));
     await assert.rejects(() => policyModule!.pinChannelTagSpace(f.pinnedStore!), /ChannelTagStoreUnsupported/);
+    await f.editFixtureHead((head) => ({ ...head, policyVersion: 1 }));
     await lostOrReplacedStore(f);
   } finally { await f.close(); }
 }
