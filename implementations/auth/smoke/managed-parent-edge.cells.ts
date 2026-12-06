@@ -7,6 +7,7 @@ import { assertWithinRunDelegation, findManagedActor, grantActor, ledgerActorSou
 import { assertManagedParentContinuity, captureManagedParent, verifyIssuedSpawnDelegation } from "../src/managed-parent-edge.js";
 import { resolveRemoteSpawner } from "../src/managed-agent-enrollment.js";
 import type { RemoteManagedAgentEnrollmentRequest } from "@cotal-ai/core";
+import { captureGrantOccurrence, readParentAdmission, recordParentAdmission } from "../src/managed-parent-admission.js";
 
 export async function checkManagedParentEdge(nc: NatsConnection, space: string, dir: string,
   check: (label: string, passed: boolean) => void, rejects: (label: string, fn: () => unknown) => Promise<void>): Promise<void> {
@@ -20,12 +21,14 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
   const sub = nc.subscribe(epRequestObservationFilter(space, { route: "one", endpoint: "manager", command: "spawn", issued: true }),
     { callback: (_error, message) => { observed.add(message.subject); } });
   await nc.flush();
-  const delegate = async (parent: { actor: string; lifecycleUid?: string }, actor: string, proven = true) => {
+  const delegate = async (parent: { actor: string; lifecycleUid?: string }, actor: string, proven = true, beforeCommit?: () => void) => {
     const caller = { owner, actor: parent.actor, uid: parent.lifecycleUid!, generation: mintGeneration(Math.floor(Date.now() / 1000) + 600) };
     const subject = epRequestSubject(space, { route: { mode: "one" }, endpoint: "manager", command: "spawn", caller, nonce: mintLifecycleUid() });
     const staged = await issued.stage({ version: 1, ref: { space, ...caller }, sources: [actorLedgerSource(space, owner, caller.actor, caller.uid)],
       permissions: { publish: { allow: { mode: "patterns", patterns: [subject, `cotal.${space}.>`] }, deny: [] }, subscribe: { allow: { mode: "none" }, deny: [] } } });
     await issued.release(staged, async () => {});
+    const occurrence = captureGrantOccurrence(dir, caller);
+    if (proven && occurrence && actor !== "crash") recordParentAdmission(dir, space, "spawn", subject, occurrence);
     const child = { owner, actor, lifecycleUid: mintLifecycleUid(), ...ceiling, parent: `${owner}.${parent.actor}`,
       tokenHash: "a".repeat(64), custody: { kind: "remote-manager" as const, instanceId: "a".repeat(26) } };
     nc.publish(subject);
@@ -35,8 +38,10 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
     const spawner = await resolveRemoteSpawner({ request, owner, takeObserved: async key => observed.delete(key), readAdmission: async () => undefined });
     const verified = spawner.proof && await verifyIssuedSpawnDelegation(issued, async source => ledgerActorSourceIsLive(dir)(source),
       space, spawner.proof.caller, subject, child, false);
+    const admission = readParentAdmission(dir, space, "spawn", subject);
+    beforeCommit?.();
     return withManagedGrantTransaction(dir, tx => tx.grantManaged(child, false,
-      verified && captureManagedParent(tx.read, space, child, verified, false, assertWithinRunDelegation)));
+      verified && admission && captureManagedParent(tx.read, space, child, { ...verified, grantOccurrence: admission.grantOccurrence }, false, assertWithinRunDelegation)));
   };
   const middle = await delegate(root, "intermediate");
   const leaf = await delegate(middle, "leaf");
@@ -46,6 +51,8 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
   retained();
   const legacy = await delegate(root, "legacy", false);
   check("alias-only grant carries no new edge", findManagedActor(dir, owner, legacy.actor)?.originalDelegation === undefined);
+  const crash = await delegate(root, "crash");
+  check("an observed start without a durable association keeps its legacy grant", crash.originalDelegation === undefined);
   await rejects("an alias-only managed ancestor is not a proved root", () => delegate(legacy, "unproved"));
   grantActor(dir, { ...root, scope: [] });
   await rejects("a narrowed intermediate ancestor cannot delegate its old ceiling", () => delegate(middle, "narrowed"));
@@ -53,5 +60,9 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
   grantActor(dir, { owner, actor: root.actor, ...ceiling });
   await rejects("a reused ancestor alias does not repair the original parent edge", () => delegate(middle, "reused"));
   await rejects("a retained child cannot adopt a successor at its ancestor's alias", retained);
+  const current = grantActor(dir, { owner, actor: root.actor, ...ceiling });
+  await rejects("a parent change after observation cannot attest the new grant", () => delegate(current, "raced", true, () => {
+    grantActor(dir, { owner, actor: current.actor, lifecycleUid: current.lifecycleUid, ...ceiling });
+  }));
   sub.unsubscribe();
 }
