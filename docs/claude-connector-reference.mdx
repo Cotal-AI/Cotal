@@ -852,6 +852,20 @@ launch lets it read that folder without a permission prompt, and removes the fol
 ends. A plain Claude Code session that Cotal did not launch has no such folder, so it
 takes no images.
 
+`steer` hands the owner's words to the turn Claude Code is running, on a seat that publishes its
+activity. The run a steer names is the one the event plane shows open, and the connector resolves it
+to the prompt whose transcript record opened that run. The mod takes the words only while a main turn
+runs on that same prompt, and refuses them otherwise, so a turn that ended in between takes nothing.
+Claude Code accepts a person's prompt only between turns, so the words join the running turn as the
+plugin's note, with the model's next request: after the turn's next tool call, or at the turn's end,
+which the mod then holds open for one more request. The note begins `Cotal: your owner sent this`,
+and the mod adds a line to the session's system prompt that says such a note is the person's own
+message. The event
+plane shows the words as a user message inside the run. A steer never starts a turn: an interrupt or
+an error that ends the turn first drops the words it had not taken, and the seat's log says so. A
+run that a background task's notification began, and one that was open when the session's MCP server
+restarted, name no prompt, so a steer on either is refused.
+
 `usage` reports what Claude Code's status line shows: the input tokens of the last response over the
 model's context window, and the session's cost in US dollars as `/cost` totals it. Before the first
 response it reports the cost alone.
