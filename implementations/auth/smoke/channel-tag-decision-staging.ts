@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import type { DecisionCut } from "../src/channel-tag-gates.js";
 import type { TagProfile } from "../src/channel-tag-profiles.js";
-import { decide, pin, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { agent, decide, pin, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { alice, child, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
 
 const emptyGuarantee = (cut: DecisionCut) => ({ position: cut.snapshot.revision, native: [], service: null, window: null });
@@ -60,7 +60,8 @@ type Trace = readonly [string, Control?, Operation?];
 
 // STAND-IN: the fixture models intent, ownership, application, and retirement, with foreign or
 // unexplained closures distinct from this operation's. It exposes no decision outcome.
-function pathAuthority(trace: Trace[], options: { fail?: string; hidden?: string; beforeRetire?: (fence: number) => Promise<void> } = {}) {
+function pathAuthority(trace: Trace[], options: { fail?: string; hidden?: string; changed?: string;
+  beforeRetire?: (fence: number) => Promise<void> } = {}) {
   const installed = new Map<string, Operation>();
   return {
     generations: () => { trace.push(["generations"]); return { authority: "a1", sources: "s1", effect: "e1" }; },
@@ -77,7 +78,7 @@ function pathAuthority(trace: Trace[], options: { fail?: string; hidden?: string
     inspect: (cut: DecisionCut, intent: Control) => {
       assert.equal(cut.snapshot.head.space.length > 0, true);
       trace.push(["inspect", intent]);
-      return { generation: intent.generation, owner: options.hidden === intent.placement && intent.kind === "hold" ? null
+      return { generation: options.changed === intent.placement ? "g2" : intent.generation, owner: options.hidden === intent.placement && intent.kind === "hold" ? null
         : installed.get(JSON.stringify(intent)) ?? "absent" as const };
     },
     retire: async (operation: Operation, intent: Control, fenced: number) => {
@@ -160,6 +161,7 @@ export const stagingCells = [
   ["G6 withdrawal requires installed closes, not native eviction", withdrawal],
   ["G6 mixed holds all new gains and preserves independent rights", mixed],
   ["G6 partial installs fence and clean only owned holds", partialInstalls],
+  ["G6 first-use change beats unreadability", firstUse],
 ] as const;
 
 function mixedInventory() {
@@ -240,6 +242,43 @@ async function partialInstalls(broker: HostedAuthFixture, account: HostedAuthAcc
       assert.deepEqual(trace, [["generations"], ...controls.map((control) => ["register", control, operation]),
         ...controls.map((control) => ["acquire", control, operation]), ["generations"], ...controls.map((control) => ["inspect", control]),
         ...controls.slice(0, 2).map((control) => ["retire", control, operation])]);
+      await assertNoEdit(f, before, 1);
+    } finally { await f.close(); }
+  }
+}
+
+async function firstUse(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { controls, profile, rules, grants } = mixedInventory();
+  for (const variant of ["form", "path", "source", "unknown"] as const) {
+    const trace: Trace[] = [];
+    const intents = variant === "form" ? controls.slice(0, 1) : controls;
+    let staging = false;
+    const paths = pathAuthority(trace, { changed: variant === "path" ? "mediated" : undefined,
+      hidden: variant === "path" ? "policy-reader" : undefined });
+    const gate6 = { ...paths, register: async (...args: Parameters<typeof paths.register>) => {
+      staging = true;
+      return paths.register(...args);
+    }, generations: () => {
+      const current = paths.generations();
+      return staging ? { ...current, authority: null, sources: variant === "source" ? "s2" : current.sources } : current;
+    } };
+    const { f } = await effectFixture(broker, account, { profiles: [profile], rules, grants, childOwner: alice.id, guarantee: emptyGuarantee,
+      extraEvidence: { gate6, formTags: () => ({ persona: true, global: true, generation: staging && variant === "form" ? "form-2" : "form-1" }) } });
+    try {
+      const original = await f.register(variant === "form" ? agent : alice, "7");
+      const basis = await pin(f), before = await f.read();
+      const operation = operationOf(f, original, before);
+      const reason = variant === "unknown" ? "K" : "A";
+      const terminal = { kind: "stop", reason, phase: "projected", ceiling: "cap-2", revision: "7",
+        at: before.head.now, predecessor: before.position };
+      assert.deepEqual(await decide(f, original, basis), { kind: "stopped", reason, terminal, application: reply(original.transportId, reason) });
+      assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1, registrations: {
+        [original.key]: { ...before.head.registrations[original.key], terminal },
+      } } });
+      const owned = variant === "path" ? intents.filter((_, index) => index !== 1) : intents;
+      assert.deepEqual(trace, [["generations"], ...intents.map((control) => ["register", control, operation]),
+        ...intents.map((control) => ["acquire", control, operation]), ["generations"], ...intents.map((control) => ["inspect", control]),
+        ...owned.map((control) => ["retire", control, operation])]);
       await assertNoEdit(f, before, 1);
     } finally { await f.close(); }
   }

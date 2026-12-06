@@ -130,7 +130,7 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace, pr
     chosen = selectTagGates(policy, cut, evidence, expected, pinned);
     if (chosen !== "unresolved" && chosen.kind === "prepared") {
       const authority = evidence.gate6!;
-      const { ready, generations, ownerAfter, policyReadGeneration } = chosen;
+      const { ready, generations, ownerAfter, policyReadGeneration, formGeneration } = chosen;
       const controls = tagControls(ready.analysis, policyReadGeneration);
       staged = controls.length > 0;
       if (staged && !Number.isSafeInteger(head.fence + 1)) return unresolved;
@@ -146,6 +146,7 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace, pr
       owned = installedProof.owned;
       const { at, predecessor, ceiling } = ready;
       const checks = (["authority", "sources", "effect"] as const).map((key) => ({ before: generations[key], after: current[key] }));
+      if (formGeneration !== undefined) checks.push({ before: formGeneration, after: evidence.formTags(finalCut).generation });
       if (installedProof.changed || checks.some(({ before, after }) => boundedTagReference(after) && after !== before)) {
         chosen = { at, predecessor, revision: ready.revision, kind: "stop", phase: "projected", ceiling, reason: "A" };
       } else {

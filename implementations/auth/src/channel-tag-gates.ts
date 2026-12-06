@@ -43,7 +43,7 @@ export type TagPreparation = { kind: "ready"; at: number; predecessor: number; r
   key: string; attempt: string; ceiling: string; analysis: TagEffectAnalysis; assurance: Assurance; application: { kind: "silent" } };
 type GateResult = ChannelTagTerminal | "unresolved" | {
   kind: "prepared"; ready: TagPreparation; generations: TagPrerequisiteGenerations; ownerAfter: ReadonlySet<string>;
-  policyReadGeneration: string;
+  policyReadGeneration: string; formGeneration?: string;
 };
 
 function assignmentEdit(cut: DecisionCut, evidence: ChannelTagDecisionEvidence, rows: ChannelTagPolicy["assignments"], owner: PersonId) {
@@ -115,6 +115,7 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
   const { snapshot, writer } = cut;
   const at = snapshot.head.now!;
   const position = { at, predecessor: snapshot.revision, revision: policy.revision };
+  let formGeneration: string | undefined;
   if (writer.kind === "agent") {
     const form = evidence.formTags(cut);
     const pre = { ...position, kind: "stop", phase: "before-target" } as const;
@@ -127,6 +128,7 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
     }
     if (form.persona === false || form.global === false) return { ...pre, reason: "P" };
     if (form.persona !== true || form.global !== true || !boundedTagReference(form.generation)) return { ...pre, reason: "K" };
+    formGeneration = form.generation;
   }
   const projection = evidence.projectTarget(cut);
   if (projection.visibility === "absent") return { ...position, kind: "stop", reason: "F", phase: "failed-target" };
@@ -168,6 +170,6 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
   const ready: TagPreparation = { ...position, revision: policy.revision, kind: "ready", key: cut.key, attempt: cut.attempt,
     ceiling: projection.ceiling, analysis, assurance, application: { kind: "silent" } };
   if (generations) return { kind: "prepared", ready, generations: { ...generations }, ownerAfter,
-    policyReadGeneration: domain!.world!.policyReadPath.generation };
+    policyReadGeneration: domain!.world!.policyReadPath.generation, formGeneration };
   throw new Error("ChannelTagGate6Unavailable: controlled closes and final revalidation are required", { cause: ready });
 }
