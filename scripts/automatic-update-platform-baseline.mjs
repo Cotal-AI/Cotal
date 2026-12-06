@@ -610,6 +610,10 @@ export async function matrixCell(options) {
     const finishedAt = new Date().toISOString();
     const entry = { label, file, argv, ...(scope ? { home: scope.env.HOME, cwd: scope.cwd } : {}), startedAt, finishedAt, elapsedMs: Date.parse(finishedAt) - Date.parse(startedAt), npmBefore: (bootstrapEnvironment ?? env).npm_config_before ?? null, ...result };
     report.calls.push(entry);
+    if (argv.includes('update') && argv.includes('--self')) {
+      try { console.log(`UPDATE-TIMING label=${label} wallMs=${entry.elapsedMs} exit=${result.exit} record=${JSON.stringify(json(join((scope?.env ?? bootstrapEnvironment ?? env).COTAL_HOME ?? cotalHome, 'update-attempt.json')).lastAttemptTiming ?? null)}`); }
+      catch (error) { console.log(`UPDATE-TIMING label=${label} wallMs=${entry.elapsedMs} exit=${result.exit} record=unreadable:${error.code ?? 'error'}`); }
+    }
     transcript.push(`$ ${file} ${argv.join(' ')}\n${result.stdout}${result.stderr}\n[exit ${result.exit}]\n`);
     writeFileSync(join(output, `${id}.log`), transcript.join('\n'), { mode: 0o600 });
     if (result.exit === null || result.timeout || result.signal) {

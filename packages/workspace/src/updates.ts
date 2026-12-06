@@ -158,11 +158,13 @@ export function fallbackOf(version: string): UpdateFallback | undefined {
 }
 
 /** Every writer of update-attempt.json keeps the fallback fact the bootstrap recorded, until a release at least
- *  as new as the one that did not start has been installed successfully. */
+ *  as new as the one that did not start has been installed successfully, and the timing of the last update. */
 function saveAttempt(value: Record<string, unknown>, installed?: string): void {
-  const fallback = readUpdateFallback((readRecord("update-attempt.json") as { fallback?: unknown } | undefined)?.fallback);
+  const previous = readRecord("update-attempt.json") as { fallback?: unknown; lastAttemptTiming?: unknown } | undefined;
+  const fallback = readUpdateFallback(previous?.fallback);
   const kept = fallback && !(installed !== undefined && supersedesFallback(installed, fallback)) ? { fallback } : {};
-  save("update-attempt.json", { ...value, ...kept });
+  const timing = previous?.lastAttemptTiming === undefined ? {} : { lastAttemptTiming: previous.lastAttemptTiming };
+  save("update-attempt.json", { ...value, ...kept, ...timing });
 }
 
 /** A rollback needs a retry even when the failed installation was started manually. */
