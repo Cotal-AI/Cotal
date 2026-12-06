@@ -388,8 +388,8 @@ export class CotalEndpoint extends EventEmitter {
     return this.reconnection.reconnect();
   }
 
-  /** Stop the endpoint and close its connection.
-   *
+  /** Stop the endpoint and close its connection. With `beforeClose`, stop briefly waits for consumer
+   *  pumps to yield locally buffered copies before the callback runs; its writes get a bounded flush.
    *  Every principal serve ends first: its handlers' `signal` aborts, and stop waits for each
    *  handler in flight until its request's deadline at most, so a handler that never settles does
    *  not hold stop open longer than 30 s, the route's cap on a deadline. A reply that comes after
@@ -398,8 +398,8 @@ export class CotalEndpoint extends EventEmitter {
    *  The presence epoch moves first: a bind still awaiting the broker must find it moved
    *  before any await below gives it a window to install a watch on a stopped endpoint
    *  (see {@link EndpointPresence.startPresenceWatch}). */
-  stop(): Promise<void> {
-    return this.stopPromise ??= this.connection.stopOnce();
+  stop(options?: { beforeClose?: () => void }): Promise<void> {
+    return this.stopPromise ??= this.connection.stopOnce(options?.beforeClose);
   }
 
   /** The native binding of every connection this endpoint holds. A host compares the list with a

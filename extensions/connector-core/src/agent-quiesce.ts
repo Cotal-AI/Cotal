@@ -10,6 +10,7 @@ export interface AgentQuiesceDeps {
   connected: () => boolean;
   transportConnected: () => boolean;
   stopping: () => boolean;
+  ackHandled: (key: string | undefined, delivery: Delivery) => boolean;
   cancelTurnRetry: () => void;
   inOrder: (write: () => Promise<void>) => Promise<void>;
   ingestMessage: (message: CotalMessage, delivery: Delivery, meta?: MessageMeta) => Promise<void>;
@@ -25,6 +26,8 @@ interface HeldDelivery {
 /** Holds the quiesce gate across heartbeats, status updates and endpoint reconnects. */
 export class AgentQuiesce {
   private _quiesced = false;
+  private released = false;
+  private replaying = false;
   private readonly heldDeliveries: HeldDelivery[] = [];
   private readonly rawPublishPresence: () => Promise<void>;
 
@@ -49,6 +52,10 @@ export class AgentQuiesce {
   /** Intercept an endpoint message while quiesced, leaving its JetStream handle unacked. */
   onMessage(message: CotalMessage, delivery: Delivery, meta?: MessageMeta): boolean {
     if (!this._quiesced) return false;
+    if (this.released) {
+      this.handBack(message, delivery);
+      return true;
+    }
     const key = ingestDedupKey(message.id);
     if (key !== undefined) {
       const existing = this.heldDeliveries.find((entry) => ingestDedupKey(entry.message.id) === key);
@@ -61,7 +68,12 @@ export class AgentQuiesce {
       }
     }
     this.heldDeliveries.push({ message, delivery, meta });
-    if (this.heldDeliveries.length > MAX_INBOX) this.heldDeliveries.shift();
+    // Leave durable copies with this process until the pulls stop. NAKing them here would let
+    // the same live pull take them back. Live-only copies have no broker handle to return.
+    if (this.heldDeliveries.length > MAX_INBOX) {
+      const oldestLive = this.heldDeliveries.findIndex((entry) => !entry.delivery.durable);
+      if (oldestLive !== -1) this.heldDeliveries.splice(oldestLive, 1);
+    }
     return true;
   }
 
@@ -74,18 +86,17 @@ export class AgentQuiesce {
 
   /** Lift the quiesce gate, replay held deliveries, and republish presence when connected. */
   async unquiesce(): Promise<void> {
-    if (!this._quiesced) return;
-    if (this.deps.stopping()) {
-      this._quiesced = false;
-      this.heldDeliveries.length = 0;
-      return;
-    }
-    while (this.heldDeliveries.length > 0) {
-      const held = this.heldDeliveries.splice(0);
-      for (const entry of held) {
+    if (!this._quiesced || this.replaying) return;
+    this.replaying = true;
+    try {
+      while (!this.deps.stopping() && this.heldDeliveries.length > 0) {
+        const entry = this.heldDeliveries.shift()!;
         await this.deps.ingestMessage(entry.message, entry.delivery, entry.meta);
       }
+    } finally {
+      this.replaying = false;
     }
+    if (this.deps.stopping()) return;
     this._quiesced = false;
     if (this.deps.connected() && this.deps.transportConnected() && !this.deps.stopping()) {
       await this.deps.inOrder(() => this.rawPublishPresence()).catch(() => {});
@@ -93,7 +104,15 @@ export class AgentQuiesce {
     this.deps.onResume();
   }
 
-  stop(): void {
-    this.heldDeliveries.length = 0;
+  releaseHeldDeliveries(): void {
+    this.released = true;
+    for (const { message, delivery } of this.heldDeliveries.splice(0)) this.handBack(message, delivery);
+  }
+
+  private handBack(message: CotalMessage, delivery: Delivery): void {
+    if (!delivery.durable) return;
+    try {
+      if (!this.deps.ackHandled(ingestDedupKey(message.id), delivery)) delivery.nak();
+    } catch { /* a closed transport leaves the copy for ack-wait redelivery */ }
   }
 }

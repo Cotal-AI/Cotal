@@ -52,6 +52,7 @@ import {
 } from "@cotal-ai/core";
 import { claimIdentityRecord, identityOf, spaceKey } from "@cotal-ai/workspace";
 import type { RunHostingContext } from "./run-hosting.js";
+import type { ManagerOptions } from "./manager.js";
 
 export interface RemoteManagerIdentityState {
   v: 1;
@@ -479,6 +480,19 @@ export function remoteManagerMaintenanceResult(
   return result;
 }
 
+export function remoteRetainedAgentValidator(
+  state: RemoteManagerIdentityState,
+  registrationProof: string,
+  serveEpoch: number,
+  validate: (request: RemoteRetainedAgentValidationRequest) => Promise<RemoteRetainedAgentValidationResult>,
+): NonNullable<ManagerOptions["remoteAuthority"]>["validateRetainedAgent"] {
+  return async ({ owner, actor, lifecycleUid, actorToken, sentinelCreds, includeRootExpiresAt }) => {
+    const request = remoteRetainedAgentValidationRequest(state, "cli", registrationProof, serveEpoch,
+      { owner, actor, lifecycleUid }, actorToken, sentinelCreds, includeRootExpiresAt);
+    return retainedAgentAuthority(await validate(request), request);
+  };
+}
+
 export function remoteRetainedAgentValidationRequest(
   state: RemoteManagerIdentityState,
   actor: string,
@@ -487,6 +501,7 @@ export function remoteRetainedAgentValidationRequest(
   target: { owner: string; actor: string; lifecycleUid: string },
   actorToken: string,
   sentinelCreds: string,
+  includeRootExpiresAt?: boolean,
 ): RemoteRetainedAgentValidationRequest {
   return {
     v: 1,
@@ -502,6 +517,7 @@ export function remoteRetainedAgentValidationRequest(
     target,
     actorToken,
     sentinelCreds,
+    ...(includeRootExpiresAt === true ? { includeRootExpiresAt: true } : {}),
   };
 }
 

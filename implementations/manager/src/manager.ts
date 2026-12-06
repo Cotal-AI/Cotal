@@ -287,6 +287,7 @@ export interface ManagerOptions {
       lifecycleUid: string;
       actorToken: string;
       sentinelCreds: string;
+      includeRootExpiresAt?: boolean;
     }) => Promise<import("@cotal-ai/core").RetainedAgentAuthority>;
     /** Host-owned boot enumeration. It returns parsed, owner-scoped manager goal-index entries and
      * never hands the participant records-stream consumer authority. */

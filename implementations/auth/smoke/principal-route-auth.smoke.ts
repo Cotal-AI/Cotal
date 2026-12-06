@@ -171,10 +171,10 @@ async function bearer(w: Who): Promise<string> {
   } as ValidatedUserToken, `ibx${hex(16)}`, `rdr${hex(8)}`)) as Perm).pub?.allow ?? [];
   const seat = (rows: string[], cmd: string) => rows.some((r) => r.includes(`.manager.${INSTANCE}.${cmd}.owner.${A}.`));
   const person = await view("cli", PERSON), agent = await view("helper", AGENT);
-  check("the callout mints a person's manager view with owner-mode input, interrupt, despawn and attach on their own agents",
-    ["input", "interrupt", "despawn", "attach"].every((cmd) => seat(person, cmd)), person.filter((r) => r.includes(`.manager.${INSTANCE}.`)));
+  check("the callout mints a person's manager view with owner-mode input, interrupt, despawn, attach, sleep and wake on their own agents",
+    ["input", "interrupt", "despawn", "attach", "sleep", "wake"].every((cmd) => seat(person, cmd)), person.filter((r) => r.includes(`.manager.${INSTANCE}.`)));
   check("the callout mints an agent's manager view with no input or interrupt row, at the same scope",
-    !seat(agent, "input") && !seat(agent, "interrupt") && seat(agent, "despawn"));
+    !seat(agent, "input") && !seat(agent, "interrupt") && ["despawn", "sleep", "wake"].every((cmd) => seat(agent, cmd)));
 }
 
 // ---- raw connections, for the forged publishes and subscriptions ----------------------------

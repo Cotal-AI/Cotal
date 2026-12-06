@@ -14,6 +14,19 @@ import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { authorizeManagerLimitChange, setManagerLimits } from "./manager-limits.js";
+import type { SleepCaller } from "./sleep.js";
+
+const sleepWakeErrors: Record<string, EpErrorCode> = {
+  BAD_REQUEST: "bad-request",
+  PERMISSION_DENIED: "permission-denied",
+  TARGET_NOT_FOUND: "not-found",
+  LIFECYCLE_BLOCKED: "failed-precondition",
+  UNSUPPORTED: "unimplemented",
+  CONFLICT: "conflict",
+  DEPENDENCY_UNAVAILABLE: "unavailable",
+  OPERATION_FAILED: "internal",
+  OPERATION_UNKNOWN: "internal",
+};
 
 export function participantKey(owner: string, actor: string, uid: string): string {
   return `${owner}.${actor}.${uid}`;
@@ -34,6 +47,7 @@ export interface CommandDispatchDeps {
   authorizeRunAnswer: (...args: Parameters<Manager["authorizeRunAnswer"]>) => ReturnType<Manager["authorizeRunAnswer"]>;
   beginLifecycle: (...args: Parameters<Manager["beginLifecycle"]>) => ReturnType<Manager["beginLifecycle"]>;
   despawnAuthorized: (...args: Parameters<Manager["despawnAuthorized"]>) => ReturnType<Manager["despawnAuthorized"]>;
+  sleepWake: (verb: "sleep" | "wake", name: string, opts: SleepCaller) => Promise<ControlReply>;
   executionRefusal: (...args: Parameters<Manager["executionRefusal"]>) => ReturnType<Manager["executionRefusal"]>;
   findManagedByTarget: (...args: Parameters<Manager["findManagedByTarget"]>) => ReturnType<Manager["findManagedByTarget"]>;
   inputAuthorized: (...args: Parameters<Manager["inputAuthorized"]>) => ReturnType<Manager["inputAuthorized"]>;
@@ -90,6 +104,7 @@ export function commandDispatchDeps(m: Manager): CommandDispatchDeps {
     authorizeRunAnswer: (...args) => m["authorizeRunAnswer"](...args),
     beginLifecycle: (...args) => m["beginLifecycle"](...args),
     despawnAuthorized: (...args) => m["despawnAuthorized"](...args),
+    sleepWake: (verb, name, opts) => m[verb](name, opts),
     executionRefusal: (...args) => m["executionRefusal"](...args),
     findManagedByTarget: (...args) => m["findManagedByTarget"](...args),
     inputAuthorized: (...args) => m["inputAuthorized"](...args),
@@ -447,6 +462,8 @@ export class CommandDispatch {
         if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
         return unwrap(await this.despawnAuthorized(a, args(ctx).graceful !== false, true, callerOf(ctx)));
       }),
+      sleep: (ctx) => this.serveSleepWake(ctx, "sleep"),
+      wake: (ctx) => this.serveSleepWake(ctx, "wake"),
       attach: (ctx) => this.serveGated(ctx, async () => {
         const a = targetAgent(ctx);
         const denied = await this.authorizeNamed(a, callerOf(ctx), await this.epAnyModeAdmin(ctx), ctx.subject.caller);
@@ -572,6 +589,28 @@ export class CommandDispatch {
           throw new EpEnvelopeError("failed-precondition", "transcript-receive: this manager does not receive carried transcripts (its remote authority issues no transfer reader)");
         return this.transcripts.receive(args(ctx) as unknown as TranscriptReceiveInput);
       })),
+    });
+  }
+
+  private serveSleepWake(ctx: EpServeContext, verb: "sleep" | "wake"): Promise<unknown> {
+    return this.serveGated(ctx, async () => {
+      if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+      const target = ctx.request.target!;
+      const agent = this.findManagedByTarget(target);
+      const changed = () => new EpEnvelopeError("expired", `target ${target.owner}.${target.actor} (lifecycle ${target.lifecycleUid}) is not held by this Manager`, undefined, "not-executed");
+      if (!agent) throw changed();
+      const caller = principalKey(ctx.subject.caller.owner, ctx.subject.caller.actor).key;
+      const denied = await this.authorizeNamed(agent, caller, await this.epAnyModeAdmin(ctx), ctx.subject.caller);
+      if (denied) throw new EpEnvelopeError("permission-denied", denied, undefined, "not-executed");
+      const reply = await this.deps.sleepWake(verb, agent.name, {
+        // The wire caller has passed the same authority check as despawn.
+        caller, admin: true,
+        confirmTarget: () => { if (this.findManagedByTarget(target)?.name !== agent.name) throw changed(); },
+      });
+      if (reply.ok) return reply.data;
+      const code = sleepWakeErrors[reply.code ?? ""] ?? "internal";
+      const outcome = reply.outcome ?? (reply.code === "OPERATION_UNKNOWN" ? "unknown" : reply.code === "OPERATION_FAILED" ? "executed" : "not-executed");
+      throw new EpEnvelopeError(code, reply.error ?? `could not ${verb} ${agent.name}`, reply.details, outcome);
     });
   }
 

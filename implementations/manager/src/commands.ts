@@ -53,7 +53,7 @@ import { loadLaunchSpec, materializePersona, launchAgentToStartOpts } from "./la
 import { type RuntimeMode } from "./runtime/index.js";
 import { custodyRoot } from "./runtime/custodial-pty.js";
 import { drainSeats } from "@cotal-ai/seat";
-import { currentRegistrationProof, loadOrCreateRemoteManagerIdentity, materialCredential, remoteStandingBundleRenewal, remoteManagedAgentEnrollmentMaterial, remoteManagedAgentEnrollmentRequest, remoteManagedAgentPrepareRetirementRequest, remoteManagedAgentRetirementPrepared, remoteManagerAdminAuthorizationRequest, remoteManagerAdminAuthorized, remoteManagerParticipationAuthorizationRequest, remoteManagerParticipationAuthorized, remoteManagerAuthorityRequest, remoteManagerGoalIndexEntries, remoteManagerGoalIndexScanRequest, remoteManagerMaintenanceRequest, remoteManagerMaintenanceResult, remotePresenceKeeperAuthority, remoteRetainedAgentValidationRequest, retainedAgentAuthority, remoteRunHosting } from "./remote-authority.js";
+import { currentRegistrationProof, loadOrCreateRemoteManagerIdentity, materialCredential, remoteStandingBundleRenewal, remoteManagedAgentEnrollmentMaterial, remoteManagedAgentEnrollmentRequest, remoteManagedAgentPrepareRetirementRequest, remoteManagedAgentRetirementPrepared, remoteManagerAdminAuthorizationRequest, remoteManagerAdminAuthorized, remoteManagerParticipationAuthorizationRequest, remoteManagerParticipationAuthorized, remoteManagerAuthorityRequest, remoteManagerGoalIndexEntries, remoteManagerGoalIndexScanRequest, remoteManagerMaintenanceRequest, remoteManagerMaintenanceResult, remotePresenceKeeperAuthority, remoteRetainedAgentValidator, remoteRunHosting } from "./remote-authority.js";
 import { registerRemoteManagerAuthority } from "./remote-register.js";
 import { managerClusterArtifacts } from "./manager-service-contract.js";
 
@@ -651,19 +651,8 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
           const result = await provider.prepareRemoteManagedAgentRetirement({ ...providerCall, request });
           remoteManagedAgentRetirementPrepared(result, request);
         },
-        validateRetainedAgent: async ({ owner: targetOwner, actor, lifecycleUid, actorToken, sentinelCreds }) => {
-          const request = remoteRetainedAgentValidationRequest(
-            state,
-            "cli",
-            retainedRegistrationProof,
-            registered.processEpoch,
-            { owner: targetOwner, actor, lifecycleUid },
-            actorToken,
-            sentinelCreds,
-          );
-          const result = await provider.validateRemoteRetainedAgent!({ ...providerCall, request });
-          return retainedAgentAuthority(result, request);
-        },
+        validateRetainedAgent: remoteRetainedAgentValidator(state, retainedRegistrationProof, registered.processEpoch,
+          (request) => provider.validateRemoteRetainedAgent!({ ...providerCall, request })),
         scanGoalIndex: async () => {
           const request = remoteManagerGoalIndexScanRequest(
             state,

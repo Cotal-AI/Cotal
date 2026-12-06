@@ -211,6 +211,17 @@ connection's `limit`. The subjects, rows and refusals are in
 [SPEC §13.21](../SPEC.md#1321-principal-route), and the commands in
 [SPEC §13.22](../SPEC.md#1322-the-agent-endpoint).
 
+## Initial DM batch [#initial-dm-batch]
+
+Set `initialDmBatch` to a positive safe integer to receive up to that many waiting DMs on the
+first connection before `start()` resolves. Register the `message` listener before calling
+`start()` to receive the batch. It can include copies the broker has available for redelivery.
+The broker can wait up to 1.5 seconds to fill the batch when some copies are still awaiting acknowledgement.
+If the fetch has not finished by the client's 2.5-second deadline, `start()` fails.
+If the wake process fails to join, you can retry after the Manager confirms exit and returns the seat to sleep.
+Streaming delivery continues through the same inbox after the batch. The option requires
+`consume: true` (the default) and is refused with `consume: false` or `dmOnly`.
+
 ## DM-only reader [#dm-only-reader]
 
 `dmOnly: { handler, settleTimeoutMs? }` binds the endpoint's existing `dm_<owner>-<actor>-<uid>` durable.

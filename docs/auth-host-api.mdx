@@ -10,6 +10,8 @@ Host-only HTTP operations of the stock auth service. These routes exist only on 
 
 The loopback listener also serves /health, /jwks, /exchange, /manager-service-authority, /manager-instances, /service-endpoint-authority, /service-endpoint-host and /chat-session/open, /chat-session/bearer, /chat-session/retire. Their public request and response shapes are in the [Auth HTTP API](https://docs.cotal.ai/api/auth/). Proof operations additionally require the loopback capability. The loopback /health handler also accepts other methods. Elevated exchange views and operator host operations are loopback-only. Mesh discovery is public-listener-only. This implementation reference does not establish a stable cloud API.
 
+The v1 `manager-retained-agent-validation` request on `/manager-service-authority` accepts an optional boolean `includeRootExpiresAt`. A Manager sends `true` when preparing to sleep an agent. After validating the retained lifecycle and Manager registration, auth reads that lifecycle's current root credential. If present, `authority.rootExpiresAt` is its expiry in Unix milliseconds. The read does not mint a credential. Omitted or `false` keeps the v1 reply unchanged. Boot and normal resume omit the key so they can still use an older auth service with a closed v1 parser.
+
 ## Reading the contract
 
 The [interactive reference](https://docs.cotal.ai/api/auth-host/) and [downloadable OpenAPI specification](https://docs.cotal.ai/auth-host.openapi.json) describe the same operations.

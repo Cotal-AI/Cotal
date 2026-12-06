@@ -18,7 +18,10 @@ import { taskDurableConfig } from "./streams.js";
 import { dmDurable, dmStream, taskStream, taskDurable, type ParsedSubject, parseSubject, chatStream, chatSubject } from "./subjects.js";
 import type { MessageMeta, CotalMessage, Delivery } from "./types.js";
 import { type JetStreamManager, type ConsumerMessages, jetstreamManager, type Consumer, type JsMsg, JetStreamApiCodes, type ConsumerInfo } from "@nats-io/jetstream";
-import { PermissionViolationError } from "@nats-io/transport-node";
+import { PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
+
+const INITIAL_DM_FETCH_MS = 1_500;
+const INITIAL_DM_FETCH_DEADLINE_MS = 2_500;
 
 /** What the consumers component reads from its endpoint. State is read when it is used, never copied, a
  *  field it reassigns is written back through its setter, and every method is looked up on the endpoint
@@ -145,38 +148,71 @@ export class EndpointConsumers {
    *  delivered too: on the DM inbox and the role queue they were addressed to us, so none is an echo,
    *  and acking one unseen on the work queue would delete the only copy of the request. */
   private async pump(stream: string, durable: string, opts: { inbox?: boolean; takeRole?: string } = {}): Promise<void> {
-    if (!this.conn.js) throw new Error(this.notLiveMsg());
+    if (!this.conn.js || !this.conn.nc) throw new Error(this.notLiveMsg());
     const nc = this.conn.nc;
     const consumer = opts.takeRole === undefined
       ? await this.conn.js.consumers.get(stream, durable)
       : await this.bindTaskConsumer(stream, durable);
     const ackWaitMs = await ackWaitOf(consumer);
+    const initialBatch = opts.inbox && this.firstConnect ? this.identity.initialDmBatch : undefined;
+    if (initialBatch) await this.bufferReadyDms(nc, consumer, initialBatch, ackWaitMs);
+    if (this.conn.nc !== nc || this.lifecycle.stopped) return;
     const msgs = await consumer.consume();
     this.delivery.streamMsgs.push(msgs);
     if (opts.inbox) this.watchInbox(msgs, stream, durable);
     void (async () => {
       for await (const m of msgs) {
         if (this.conn.nc !== nc) break;
-        const authed = this.authenticateStreamMsg(m);
-        if (!authed) continue;
-        const { msg, parsed } = authed;
-        const delivery = durableDelivery(m, ackWaitMs);
-        // On an auth mesh a role request carries its take: the holder records it with the delivery
-        // daemon before showing the request, so its sender can cancel it until then (SPEC §8.1).
-        // The copy carries the creation time of the stream it came from, read at bind.
-        const role = opts.takeRole;
-        if (role !== undefined) {
-          const epoch = this.taskEpoch!;
-          delivery.take = () => this.parts.anycastRail.takeAnycast(role, m.seq, msg.id, m.info.deliveryCount, epoch, () => m.nak());
-        }
-        this.emit("message", authenticatedMessage(msg, parsed), delivery, {
-          historical: false,
-          kind: kindFromParsed(parsed.kind),
-        } satisfies MessageMeta);
+        this.emitStreamMessage(m, ackWaitMs, opts.takeRole);
       }
     })().catch((e) => {
       if (!this.lifecycle.stopped) this.emit("error", e as Error);
     });
+  }
+
+  private async bufferReadyDms(nc: NatsConnection, consumer: Consumer, limit: number, ackWaitMs: number): Promise<void> {
+    const { num_pending, num_ack_pending } = await consumer.info(true);
+    // NAKed copies still count as ack-pending. That count can also include copies whose
+    // ack wait has not elapsed, so put a short expiry on the broker request.
+    const max_messages = Math.min(limit, num_pending + num_ack_pending);
+    if (max_messages === 0 || this.conn.nc !== nc || this.lifecycle.stopped) return;
+    const batch = await consumer.fetch({ max_messages, expires: INITIAL_DM_FETCH_MS });
+    // A disconnected client pauses heartbeat tracking, so the broker expiry alone cannot bound startup.
+    const deadline = setTimeout(() => batch.stop(new Error("initial DM fetch did not finish")), INITIAL_DM_FETCH_DEADLINE_MS);
+    try {
+      for await (const message of batch) {
+        if (this.conn.nc !== nc || this.lifecycle.stopped) {
+          message.nak();
+          continue;
+        }
+        const authed = this.authenticateStreamMsg(message);
+        if (!authed) continue;
+        if (authed.parsed.kind !== "inst") {
+          message.term();
+          continue;
+        }
+        this.emit("message", authenticatedMessage(authed.msg, authed.parsed), durableDelivery(message, ackWaitMs),
+          { historical: false, kind: "dm" } satisfies MessageMeta);
+      }
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
+  private emitStreamMessage(m: JsMsg, ackWaitMs: number, role?: string): void {
+    const authed = this.authenticateStreamMsg(m);
+    if (!authed) return;
+    const { msg, parsed } = authed;
+    const delivery = durableDelivery(m, ackWaitMs);
+    // The role take is recorded before surfacing, under the stream epoch read at bind.
+    if (role !== undefined) {
+      const epoch = this.taskEpoch!;
+      delivery.take = () => this.parts.anycastRail.takeAnycast(role, m.seq, msg.id, m.info.deliveryCount, epoch, () => m.nak());
+    }
+    this.emit("message", authenticatedMessage(msg, parsed), delivery, {
+      historical: false,
+      kind: kindFromParsed(parsed.kind),
+    } satisfies MessageMeta);
   }
 
   /** Bind the role consumer and read the TASK stream's creation time on both sides of the bind, so
@@ -239,7 +275,7 @@ export class EndpointConsumers {
    *  must match, and a missing `from` or an unparseable subject on a delivery is itself an anomaly.
    *  A rejected copy is `term()`ed (permanently invalid, never redelivered) and reported, and
    *  `undefined` returns, so no handler ever sees it. */
-  private authenticateStreamMsg(m: JsMsg): { msg: CotalMessage; parsed: ParsedSubject } | undefined {
+  private authenticateStreamMsg(m: Pick<JsMsg, "headers" | "json" | "subject" | "term">): { msg: CotalMessage; parsed: ParsedSubject } | undefined {
     if (hasStoredOrigin(m.headers)) {
       m.term();
       this.emit("error", new Error("dropped message carrying stored-message headers. Send a fresh message without those headers."));

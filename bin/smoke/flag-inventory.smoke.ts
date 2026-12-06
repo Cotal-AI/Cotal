@@ -207,6 +207,8 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // `stop <agent>`; `--self` stops the calling seat from its own shell and `--force` asks for the
   // hard despawn.
   stop: { flags: [...TARGET, "force:boolean", "json:boolean:j", "name:string", "on:string", "plain:boolean", "self:boolean"], positionals: true },
+  sleep: { flags: [...TARGET, "json:boolean:j", "name:string", "on:string", "plain:boolean"], positionals: true },
+  wake: { flags: [...TARGET, "json:boolean:j", "name:string", "on:string", "plain:boolean"], positionals: true },
   // `input` (2026-08): type one line into a seat without attaching. `--text` is a VALUE
   // flag on purpose, so a payload that starts with `/` or `-` (a harness command such as
   // `/compact`) is taken verbatim instead of being parsed as an option; `--no-enter` is a declared

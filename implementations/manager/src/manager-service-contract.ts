@@ -83,6 +83,7 @@ import {
   type EpCommandDef,
   type EpServeContext,
 } from "@cotal-ai/core";
+import { SLEEP_WAKE_INPUT_SCHEMA, SLEEP_OUTPUT_SCHEMA, WAKE_OUTPUT_SCHEMA } from "./sleep-contract.js";
 
 /** The manager's endpoint NAME — a core single-label name (needs OPERATOR name authority at
  *  registration; the manager holds the space signing seed, so it self-authorizes). */
@@ -883,6 +884,8 @@ const ROWS: CommandRow[] = [
   // is mintable only under operator policy (§13.2), so the broker grant is the tier boundary and
   // the handler maps mode `any` to its admin authorization path — no wire synonym command.
   { name: "despawn", capability: "manager.lifecycle", input: GRACEFUL_INPUT_SCHEMA, output: STOP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "despawn" },
+  { name: "sleep", capability: "manager.lifecycle", input: SLEEP_WAKE_INPUT_SCHEMA, output: SLEEP_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "sleep" },
+  { name: "wake", capability: "manager.lifecycle", input: SLEEP_WAKE_INPUT_SCHEMA, output: WAKE_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "wake" },
   { name: "attach", capability: "manager.lifecycle", input: VOID_SCHEMA, output: ATTACH_OUTPUT_SCHEMA, targeted: true, modes: ["owner", "any"], handler: "attach" },
   // `input` rides the SAME row shape as `attach` (capability, targeted, both modes) because it
   // rides the same authorization: writing into a seat's terminal is what an attach session already
@@ -960,16 +963,8 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
     get: (_, key: string | symbol) => MANAGER_CONTRACTS.status[key as "input" | "output"],
   });
 
-/** The §13.7 cluster DOCUMENT: the content-addressed authority for the manager's served command
- *  surface. Revisions: 3 = the any-mode despawn/attach admission; 4 = spawn-as-action;
- *  5 = the `attach` output flip (ws:// URL → the holder-bound §13.6 session grant).
- *
- *  6 = `launch` accepts the inline `spec` of a remote manifest deploy. The handler branch for it
- *  merged in ahead of the schema, so the compiled contract refused every request that carried the
- *  field and the feature was unreachable through this door (executed: the compiled input validator
- *  returned false for `{runId, name, spec}` while the CLI sends exactly that). ONE revision 6
- *  covered that whole branch: when the journal-action work lands, its `action` marker and
- *  `readinessDeadlineMs` declaration join revision 6 rather than minting one of their own.
+/** The §13.7 cluster document. Revisions: 3 = any-mode despawn/attach; 4 = spawn-as-action;
+ *  5 = the holder-bound attach session grant; 6 = inline `spec` and action metadata for `launch`.
  *
  *  7 = the `input` command (C3): typing into a running seat's terminal without holding a session.
  *  A NEW SERVED COMMAND is what a revision is for, and it cannot fold into 6: a caller's
@@ -1155,9 +1150,10 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  61 = `set-limits` records and applies the running Manager's new-spawn ceiling.
  *
- *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat. */
+ *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat.
+ *  63 = `sleep` and `wake` act on the same target and authority as `despawn`. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 62, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 63, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1222,6 +1218,8 @@ interface ManagerServiceHandlers {
   resolveAgent(ctx: EpServeContext): unknown | Promise<unknown>;
   spawn(ctx: EpServeContext): unknown | Promise<unknown>;
   despawn(ctx: EpServeContext): unknown | Promise<unknown>;
+  sleep(ctx: EpServeContext): unknown | Promise<unknown>;
+  wake(ctx: EpServeContext): unknown | Promise<unknown>;
   attach(ctx: EpServeContext): unknown | Promise<unknown>;
   input(ctx: EpServeContext): unknown | Promise<unknown>;
   interrupt(ctx: EpServeContext): unknown | Promise<unknown>;
