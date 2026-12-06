@@ -1,19 +1,20 @@
 import { readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { contractDigest, isLinkOperationId, mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly,
-  type EpCaller, type IssuedCaller } from "@cotal-ai/core";
+  type EpCaller, type IssuedCaller, type RunDelegation } from "@cotal-ai/core";
 
 type Grant = { owner: string; actor: string; lifecycleUid: string };
 export type GrantOccurrence = Grant & { grantOccurrence: string };
+export type ParentAdmissionEvidence = GrantOccurrence & { ceiling?: RunDelegation };
 type ParentAdmissionKind = "generation" | "spawn" | "run";
 
 function path(dir: string, family: string, coordinates: unknown[]) {
   return join(dir, "parent-evidence", `${family}.${contractDigest(coordinates).slice(7)}.json`);
 }
 
-function readOccurrence(file: string): GrantOccurrence | undefined {
+function readOccurrence(file: string): ParentAdmissionEvidence | undefined {
   try {
-    const row = JSON.parse(readFileSync(file, "utf8")) as GrantOccurrence | null;
+    const row = JSON.parse(readFileSync(file, "utf8")) as ParentAdmissionEvidence | null;
     if (row && isLinkOperationId(row.grantOccurrence) && typeof row.owner === "string" && typeof row.actor === "string" &&
         typeof row.lifecycleUid === "string") return row;
   } catch { /* Missing or unreadable evidence cannot attest an edge. */ }
@@ -53,7 +54,7 @@ export function generationKey(caller: IssuedCaller): string {
   return contractDigest([caller.owner, caller.actor, caller.uid, caller.generation]);
 }
 
-export function recordParentAdmission(dir: string, space: string, kind: ParentAdmissionKind, key: string, row: GrantOccurrence | undefined): void {
+export function recordParentAdmission(dir: string, space: string, kind: ParentAdmissionKind, key: string, row: ParentAdmissionEvidence | undefined): void {
   try {
     mkSecretDir(join(dir, "parent-evidence"));
     writeSecretFileCreateOnly(path(dir, `${kind}-seen`, [space, key]), "1");
@@ -61,7 +62,7 @@ export function recordParentAdmission(dir: string, space: string, kind: ParentAd
   } catch { /* No retry may fill an earlier admission's missing association. */ }
 }
 
-export function readParentAdmission(dir: string, space: string, kind: ParentAdmissionKind, key: string): GrantOccurrence | undefined {
+export function readParentAdmission(dir: string, space: string, kind: ParentAdmissionKind, key: string): ParentAdmissionEvidence | undefined {
   return readOccurrence(path(dir, kind, [space, key]));
 }
 

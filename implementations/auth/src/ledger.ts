@@ -844,7 +844,10 @@ export function ledgerAclResolver(dir: string): AclResolver {
       // as of THIS read (the callout's fresh-row re-check), not only as of the connect gate.
       scope: row.scope,
       ...(occurrence && captureGrantOccurrence(dir, { owner: t.owner, actor: t.act.actor, uid: row.lifecycleUid })?.grantOccurrence === occurrence.grantOccurrence
-        ? { grantOccurrence: occurrence } : {}),
+        ? { grantOccurrence: { ...occurrence, ceiling: {
+          scope: row.scope.filter(scope => t.act.scope?.includes(scope)),
+          allowSubscribe: [...row.allowSubscribe], allowPublish: [...row.allowPublish],
+        } } } : {}),
       kind: row.kind,
       ...(row.kind === "managed-agent" ? { parentHasRun } : {}),
     };

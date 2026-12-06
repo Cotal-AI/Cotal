@@ -44,6 +44,12 @@ export async function verifyIssuedSpawnDelegation(issued: IssuedStore, live: (so
   return { caller, occurrence: { kind: "issued-spawn", subject } };
 }
 
+export function assertParentAdmissionCeiling(parent: { owner: string; actor: string },
+  ceiling: Parameters<typeof assertWithinRunDelegation>[2], child: ChildGrant, enabled: boolean,
+  assertBound: typeof assertWithinRunDelegation): void {
+  assertBound("parent admission", parent, ceiling, child, enabled);
+}
+
 /** Use the existing transaction's read: no alias-only edge, and no new proof from an old row. */
 export function assertManagedParentContinuity(read: Reader, space: string, edge: ManagedParentEdge, enabled: boolean,
   assertBound: typeof assertWithinRunDelegation, dir: string, allowUnattested = false): boolean {

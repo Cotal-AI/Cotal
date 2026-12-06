@@ -29,7 +29,7 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
   check("a live start durably admits its exact child", await authorizeChildHandoff(handoffs, space, handoffKey, { actor: "one" }, confirm));
   live = false;
   check("an exact retry can use the completed handoff after admission closes",
-    await authorizeChildHandoff(handoffs, space, handoffKey, { actor: "one" }, confirm) && checked === 1);
+    await authorizeChildHandoff(handoffs, space, handoffKey, { actor: "one" }, confirm) && checked === 2);
   check("another enrollment cannot claim the same start", !await authorizeChildHandoff(handoffs, space, handoffKey, { actor: "two" }, confirm));
   check("an admission closed before handoff gets no edge", !await authorizeChildHandoff(handoffs, space, "closed", { actor: "one" }, confirm));
   live = true;

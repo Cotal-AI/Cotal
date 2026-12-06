@@ -152,6 +152,8 @@ export function remoteManagerIssuerGrants(space: string, connId: string): { publ
       `$KV.${epAuthBucket(space)}.epcred.manager.>`,
       `$KV.${epAuthBucket(space)}.agentlinkchildprepared.*`,
       `$KV.${epAuthBucket(space)}.agentlinkchildadmitted.*`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildreleased.*`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildconsumed.*`,
       // Standing renewal re-derives the serve surface from the registered spec's content-addressed
       // cluster artifacts: read-only Direct Get on the space's contract store, nothing else.
       `$JS.API.DIRECT.GET.${epcStreamName(space)}.${spacePrefix(space)}.epc.>`,

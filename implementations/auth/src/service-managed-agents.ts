@@ -10,10 +10,10 @@ import type { AuthorityClientOpts } from "./authority-client.js";
 import type { managedRetirementAuthority } from "./service-managed-retirement.js";
 import type { AuthAuthorityPlane } from "./service-plane-types.js";
 import type { OpenAuthAuthorityPlaneOptions } from "./service.js";
-import { assertManagedParentContinuity, captureManagedParent, verifyIssuedSpawnDelegation } from "./managed-parent-edge.js";
+import { assertManagedParentContinuity, assertParentAdmissionCeiling, captureManagedParent, verifyIssuedSpawnDelegation } from "./managed-parent-edge.js";
 import { withIssuerSession, type IssuerSession, type IssuedSourceRef } from "@cotal-ai/core";
 import { readParentAdmission, runParentAdmissionKey } from "./managed-parent-admission.js";
-import { authorizeChildHandoff } from "./managed-child-handoff.js";
+import { authorizeChildHandoff, childHandoffWasConsumed, consumeChildHandoff } from "./managed-child-handoff.js";
 import type { KV } from "@nats-io/kv";
 
 /** What managedAgentAuthority reads from the authority-plane closure. Each is a closure constant
@@ -100,6 +100,11 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
         // whose row stands answers from that row, whose parent was decided when it was written, so
         // it consumes no observation.
         const existing = findManagedActor(opts.dir, owner, t.actor);
+        const handoffKv = deps.parentHandoffKv;
+        if (existing?.tokenHash !== t.tokenHash && handoffKv && r.spawn &&
+            await childHandoffWasConsumed(handoffKv, space, r.spawn.served)) {
+          throw new EpEnvelopeError("conflict", "The admitted child handoff has already been consumed.");
+        }
         const spawner = existing?.tokenHash === t.tokenHash ? undefined : await resolveRemoteSpawner({
           request: r, owner, takeObserved: takeObservedSpawnRequest, readAdmission: readRunStarterAdmission,
         });
@@ -109,8 +114,10 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
           allowPublish: t.allowPublish ?? [], ...(t.role !== undefined ? { role: t.role } : {}) };
         const handoffChild = { grant, instanceId: r.instanceId, managerLifecycleUid: r.managerLifecycleUid,
           enrollmentDigest: t.tokenHash, runId: r.spawn?.runId ?? null };
-        const retryEdge = existing?.tokenHash === t.tokenHash ? existing.originalDelegation : undefined;
-        if (retryEdge && (!r.spawn || !deps.parentHandoffKv ||
+        const heldRetry = existing?.tokenHash === t.tokenHash ? existing : undefined;
+        const retryEdge = heldRetry?.originalDelegation;
+        const consumedRetry = heldRetry && r.spawn && handoffKv && await childHandoffWasConsumed(handoffKv, space, r.spawn.served);
+        if ((retryEdge || consumedRetry) && (!r.spawn || !deps.parentHandoffKv ||
             !await authorizeChildHandoff(deps.parentHandoffKv, space, r.spawn.served, handoffChild))) {
           throw new EpEnvelopeError("conflict", "The enrollment does not match the admitted child handoff.");
         }
@@ -119,7 +126,9 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
           ? readParentAdmission(opts.dir, space, "spawn", candidate.occurrence.subject)
           : readParentAdmission(opts.dir, space, "run", candidate.occurrence.admissionDigest));
         const candidateProof = association && candidate && association.owner === candidate.caller.owner && association.actor === candidate.caller.actor &&
-          association.lifecycleUid === candidate.caller.uid ? { ...candidate, grantOccurrence: association.grantOccurrence } : undefined;
+          association.lifecycleUid === candidate.caller.uid && association.ceiling
+          ? { ...candidate, grantOccurrence: association.grantOccurrence, ceiling: association.ceiling } : undefined;
+        if (candidateProof) assertParentAdmissionCeiling(candidateProof.caller, candidateProof.ceiling, grant, enabled, assertWithinRunDelegation);
         const proof = candidateProof && deps.parentHandoffKv && r.spawn && await authorizeChildHandoff(deps.parentHandoffKv, space, r.spawn.served, handoffChild, async () => {
           if (candidateProof.occurrence.kind === "issued-spawn") {
             const subject = candidateProof.occurrence.subject;
@@ -131,6 +140,9 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
           const current = await readRunStarterAdmission(candidateProof.occurrence.runId);
           return current !== undefined && runParentAdmissionKey(current) === candidateProof.occurrence.admissionDigest;
         }) ? candidateProof : undefined;
+        if (proof && !await consumeChildHandoff(deps.parentHandoffKv!, space, r.spawn!.served)) {
+          throw new EpEnvelopeError("conflict", "The admitted child handoff has already been consumed.");
+        }
         // ONE synchronous transaction for the read, the decision and the write, so an
         // enrollment in another process (or a provider grant) cannot land between them.
         const decided = withManagedGrantTransaction(opts.dir, (tx) => {
