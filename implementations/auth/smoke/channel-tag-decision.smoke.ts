@@ -8,6 +8,7 @@ import type { Requester } from "../src/channel-tag-entry.js";
 import { agent, agentLink, decide, fixture, memberKey, operationId, person, pin, policy, policyModule, reply, revision, silent,
   type Creator, type Fixture, type FixtureHead } from "./_channel-tag-decision-fixture.js";
 import { g2Cells } from "./channel-tag-decision-gates.js";
+import { g3Cells } from "./channel-tag-decision-effects.js";
 
 function assertAfter(before: Awaited<ReturnType<Fixture["read"]>>, after: Awaited<ReturnType<Fixture["read"]>>,
   original: Creator, control: { floor?: number; fenced?: boolean; stop?: "A" | "K" },
@@ -225,11 +226,12 @@ try {
       await expiryAndPrior(broker, account);
     }],
     ...g2Cells.map(([name, run]) => [name, () => run(broker, account)] as const),
+    ...g3Cells.map(([name, run]) => [name, () => run(broker, account)] as const),
   ] as const) {
     try { await run(); check(name, true); }
     catch (error) { check(name, false, error instanceof Error ? error.stack : String(error)); }
   }
-  check("cell count: 14 behavior cells", passed() + failed() === 14, passed() + failed());
+  check("cell count: 19 behavior cells", passed() + failed() === 19, passed() + failed());
 } finally {
   await broker.close();
   finish();

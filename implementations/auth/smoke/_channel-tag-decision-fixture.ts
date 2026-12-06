@@ -90,7 +90,8 @@ export const [policyModule, decisionModule] = process.env.COTAL_TAG_G1_E1_BASELI
 
 type Visibility = ReturnType<EntryAuthority["project"]>;
 type Base = ReturnType<ChannelTagDecisionEvidence["baseSupport"]>;
-type PolicySeed = Partial<{ revision: string | null; assignments: unknown; rules: unknown; liveChannel: "never-used" | "deleted" }>;
+type PolicySeed = Partial<{ revision: string | null; assignments: unknown; rules: unknown; directGrants: string[];
+  liveChannel: "never-used" | "deleted" }>;
 const defaultBase: Base = { userAuthenticated: true, hidingOff: true, ordinaryChannel: true, ownerKeys: true, ruleSemantics: true,
   atomicDecisionAudit: true, recovery: true, boundReply: true, prohibited: "none" };
 // STAND-IN: per-cut policy, historical identity, delegation and C10 authority facts.
@@ -175,12 +176,13 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
     return "unknown";
   };
   safe = person;
-  const call = (requester: Requester, form: "submit" | "observe", transportId = "first-transport", id = operationId, expectedRevision = revision, channel = "build") => ordered(() => enterChannelTagWrite(authority, {
-    requester, transportId, raw: new TextEncoder().encode(JSON.stringify({ form, operationId: id, channel, tag: "team:eng", expectedRevision })),
+  const call = (requester: Requester, form: "submit" | "observe", transportId = "first-transport", id = operationId,
+    expectedRevision = revision, channel = "build", tag = "team:eng") => ordered(() => enterChannelTagWrite(authority, {
+    requester, transportId, raw: new TextEncoder().encode(JSON.stringify({ form, operationId: id, channel, tag, expectedRevision })),
   }));
-  const register = async (requester: Requester = person, expectedRevision = revision) => {
+  const register = async (requester: Requester = person, expectedRevision = revision, tag = "team:eng") => {
     safe = requester;
-    const result = await call(requester, "submit", undefined, undefined, expectedRevision);
+    const result = await call(requester, "submit", undefined, undefined, expectedRevision, "build", tag);
     assert.equal(result.kind, "registered");
     const saved = await read();
     assert.equal(Object.keys(saved.head.registrations).length, 1);
