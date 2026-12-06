@@ -48,6 +48,7 @@ import {
 } from "../src/credential-ledger.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { checkAgentLinkAuthority } from "./agent-link-authority.cells.js";
 
 let ok = 0, fail = 0;
 const c = (n: string, v: boolean, extra?: unknown) => { if (v) { ok++; } else { fail++; console.log("  ✗ FAIL:", n, extra ?? ""); } };
@@ -114,6 +115,7 @@ try {
   await createEndpointStreams(await jetstreamManager(nc), new Kvm(nc), SPACE);
   const reg = await openLifecycleRegistry(nc, SPACE, makeLedgerScannerOverConnection(nc, SPACE));
   const authKv = await new Kvm(nc).open(epAuthBucket(SPACE));
+  await checkAgentLinkAuthority(nc, reg, c, rejects);
 
   console.log("A. activation + the mint protocol (observe → rows → pinned touch → release)");
   const act1 = await activateLifecycle(reg, { owner: "local", actor: "victim", managerInstance: MGR });
