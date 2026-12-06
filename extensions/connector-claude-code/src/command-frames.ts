@@ -13,6 +13,9 @@ export type CommandAsk =
   | { op: "run"; command: string; args: string }
   | { op: "interrupt" }
   | { op: "prompt"; text: string }
+  /** The owner's words for the turn that is running (SPEC 13.22 `steer`). `prompt` is the id of the
+   *  prompt the displayed run began with, which the mod checks against the prompt the session is on. */
+  | { op: "steer"; text: string; prompt: string }
   | { op: "usage" }
   /** The owner's model switch: `model` absent keeps the model in force, and `effort` absent leaves
    *  the session's own effort. */
@@ -43,6 +46,10 @@ export type ModAnswer =
   | { id: RequestId; op: "interrupt"; outcome: "interrupted" | "idle"; reason?: string }
   | { id: RequestId; op: "prompt"; outcome: "submitted" }
   | { id: RequestId; op: "prompt"; outcome: "refused"; reason: string }
+  /** `queued`: the mod holds the words for the running turn, which takes them after its next tool
+   *  call, or they become the next turn's prompt. `refused`: it holds nothing. */
+  | { id: RequestId; op: "steer"; outcome: "queued" }
+  | { id: RequestId; op: "steer"; outcome: "refused"; reason: string }
   /** Claude Code's own figures: the context window, the input tokens of the last response over it,
    *  and the session's cost in US dollars. */
   | { id: RequestId; op: "usage"; window: number; tokens?: number; usd?: number }
@@ -150,6 +157,15 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
   },
   prompt(f) {
     if (f.outcome === "submitted") only(f, ["id", "op", "outcome"]);
+    else {
+      only(f, ["id", "op", "outcome", "reason"]);
+      oneOf(f.outcome, ["refused"], "outcome");
+      text(f.reason, "reason", 1, MAX_REASON);
+    }
+    matches(f.id, ID, "id");
+  },
+  steer(f) {
+    if (f.outcome === "queued") only(f, ["id", "op", "outcome"]);
     else {
       only(f, ["id", "op", "outcome", "reason"]);
       oneOf(f.outcome, ["refused"], "outcome");
