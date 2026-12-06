@@ -117,7 +117,10 @@ const cotalJs = join(repoRoot, "bin", "dist", "cotal.js");
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const root = join(dir, "root");
 mkdirSync(join(root, ".cotal", "auth"), { recursive: true, mode: 0o700 });
-const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, LANG: "C.UTF-8", NO_COLOR: "1", COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
+const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, LANG: "C.UTF-8", NO_COLOR: "1", COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", npm_config_cache: join(dir, "npm-cache") };
+// No run of this suite reports usage: not the CLI it spawns, nor the endpoints it runs in this process.
+process.env.COTAL_TELEMETRY = "off";
+process.env.DO_NOT_TRACK = "1";
 for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "COTAL_HOME", "TMPDIR"]) {
   env[key] = join(dir, key.toLowerCase());
   mkdirSync(env[key]!, { recursive: true, mode: 0o700 });
@@ -263,8 +266,8 @@ function jwtExpiry(jwt: string): number | undefined {
   return payload.exp;
 }
 
-function cotalSync(args: string[]): { status: number | null; text: string } {
-  const r = spawnSync(process.execPath, [cotalJs, ...args], { cwd: root, env, encoding: "utf8", timeout: 60_000 });
+function cotalSync(args: string[], timeoutMs = 60_000): { status: number | null; text: string } {
+  const r = spawnSync(process.execPath, [cotalJs, ...args], { cwd: root, env, encoding: "utf8", timeout: timeoutMs });
   return { status: r.status, text: `${r.stdout ?? ""}${r.stderr ?? ""}` };
 }
 
@@ -684,10 +687,11 @@ async function suite(): Promise<void> {
     // B's lane serves on it; then its object server stops and the next registration's stage refuses on
     // it, while B keeps delivering and A keeps putting and fetching on jetstream.
     {
-      const built = spawnSync("pnpm", ["--filter", "@cotal-ai/reference-direct-store", "build"], { cwd: repoRoot, encoding: "utf8" });
-      const added = cotalSync(["ext", "add", join(repoRoot, "packages", "reference-direct-store")]);
+      // The package's dist is built by the suite's script before this file loads (it imports it), and
+      // `cotal ext add` installs it with npm, so it gets the time npm needs under load.
+      const added = cotalSync(["ext", "add", join(repoRoot, "packages", "reference-direct-store")], 300_000);
       check("the reference store is installed into the host's config with cotal ext add, providing artifact-store reference-direct",
-        built.status === 0 && added.status === 0 && /artifact-store:reference-direct/.test(added.text), { build: built.stderr?.slice(-300), add: added.text.slice(-600) });
+        added.status === 0 && /artifact-store:reference-direct/.test(added.text), added.text.slice(-600));
       const objects = join(dir, "ref-objects");
       mkdirSync(objects, { recursive: true, mode: 0o700 });
       const refSettings = { root: objects, port: await pickFreePort() };
