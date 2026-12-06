@@ -32,6 +32,7 @@ export const homeRecordEntries: ReadonlySet<string> = new Set([
   "update-settings.json", "update-recovery.json", "update-check.json", "update-check.lock", "update-attempt.json", "update-attempt.log",
   "update-launchd.json", "update-launchd-result.json",
   "update-windows.json", "update-windows-paused.json", "update-windows-clear.json", "update-windows-activation.json",
+  "update-owner-repairs.jsonl",
 ]);
 
 /** The OS user's own Cotal directory, which `COTAL_HOME` never redirects: POSIX `~/.cotal`, Windows

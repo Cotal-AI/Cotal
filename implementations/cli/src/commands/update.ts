@@ -49,6 +49,7 @@ import { resumePublishedUpdate, retainUnusableRecovery } from "../lib/update-rec
 import { keepRestorePending } from "../lib/update-restore-pending.js";
 export { RestoreAdmissionPending } from "../lib/update-restore-pending.js";
 import { readUpdatePending } from "../lib/update-pending.js";
+import { repairUpdateFolderOwners, wordOwnerRefusal } from "../lib/update-owner-repair.js";
 import { snapshotUpdateClosure, type UpdateSnapshot } from "../lib/update-snapshot.js";
 import { assertConfigAncestorProtected, connectorBootstrapPending, connectorConfigPreflightFailure, manifestAccessReporter, prepareUpdateConnectorConfig, repairCurrentUpdateConnectorSelection, repairUpdateConnectorSelection, restoreUpdateManifestAccess } from "../lib/update-connector-config.js";
 import { reclaimPreviousExtensionStages } from "../lib/extension-stage.js";
@@ -384,6 +385,7 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
         native: { outcome: "not-executed" },
       });
     }
+    repairUpdateFolderOwners(line => { preflightChanged = true; rt.out(line); });
     try {
       promotionRecovered = prepareUpdateConnectorConfig(Boolean(rt.prepareExecution), () => { preflightChanged = true; }, () => { permissionsRestored = true; }, reportManifestAccess);
     } catch (error) {
@@ -726,9 +728,10 @@ async function reconcileCurrent(
 
   rt.out(c.bold("Built-in connectors and extensions"));
   try {
+    repairUpdateFolderOwners(line => rt.out(line));
     await rt.reconcile(selfUpdate);
   } catch (e) {
-    rt.err(c.red(`✗ connector and extension reconciliation: ${refusal(e)}`));
+    rt.err(c.red(`✗ ${wordOwnerRefusal(e) ?? `connector and extension reconciliation: ${refusal(e)}`}`));
     if (e instanceof Error && (e.cause === "unreachable" || e.cause === "timeout"))
       rt.err("Restore npm registry access, then run `cotal update` again.");
     if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });
@@ -929,7 +932,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
         return true;
       } catch (error) {
         recordUpdateDeferral(targetVersion, `connector configuration preflight: ${preflightDetail(error)}`);
-        rt.err(`Cannot prepare the Cotal connector configuration: ${message(error)}. No CLI update was staged.`);
+        rt.err(wordOwnerRefusal(error) ?? `Cannot prepare the Cotal connector configuration: ${message(error)}. No CLI update was staged.`);
         return false;
       }
     });
