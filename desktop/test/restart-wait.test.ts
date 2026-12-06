@@ -34,3 +34,41 @@ test("a waiting line from the daemon is shown as it is, not replaced by the long
   const status = { state: "ready", version: "0.197.1", generation: { installed: "0.198.0", running: "0.197.1", waiting: "running agents hold this restart" } };
   assert.equal(restartWaitProgress(installed, status, 45_000)?.text, "Waiting for running agents to finish before restarting the background service.");
 });
+
+// B: the updater's own record that the new service was started and never answered. The window keys on its two fields, never on text.
+const NOT_CONFIRMED = "Cotal 0.198.0 is installed, but its background service has not answered. Repair starts it.";
+const unconfirmed: AppUpdateReceipt = { ...installed, outcome: "started-unconfirmed", code: 23 };
+const answering = { state: "ready", version: "0.198.0", agents: [], managers: [] };
+
+test("a recorded not-confirmed outcome with the service still away is the failed state with its own sentence", () => {
+  const shown = restartWaitProgress(unconfirmed, undefined, 61_000);
+  assert.equal(shown?.failed, true);
+  assert.equal(shown?.text, NOT_CONFIRMED);
+});
+
+test("the sentence is the same whatever the wait clock says", () => {
+  for (const waited of [undefined, 0, 31_000]) assert.equal(restartWaitProgress(unconfirmed, undefined, waited)?.text, NOT_CONFIRMED);
+});
+
+test("the old service still answering with another version does not clear the record", () => {
+  const shown = restartWaitProgress(unconfirmed, { state: "ready", version: "0.197.1", agents: [], managers: [] }, 61_000);
+  assert.equal(shown?.failed, true);
+  assert.equal(shown?.text, NOT_CONFIRMED);
+});
+
+test("the record clears by itself once the service answers on the target version", () => {
+  const shown = restartWaitProgress(unconfirmed, answering, undefined);
+  assert.notEqual(shown?.text, NOT_CONFIRMED);
+  assert.notEqual(shown?.failed, true);
+});
+
+test("the window keys on the outcome and the code, not on the reason text", () => {
+  assert.notEqual(restartWaitProgress({ ...installed, reason: "Setup code 23: readiness was not confirmed within 60 seconds" }, undefined, 61_000)?.text, NOT_CONFIRMED);
+  assert.notEqual(restartWaitProgress({ ...installed, outcome: "started-unconfirmed" }, undefined, 61_000)?.text, NOT_CONFIRMED, "the outcome alone is not the record");
+  assert.notEqual(restartWaitProgress({ ...installed, code: 23 }, undefined, 61_000)?.text, NOT_CONFIRMED, "the code alone is not the record");
+  assert.notEqual(restartWaitProgress({ ...unconfirmed, code: 25 }, undefined, 61_000)?.text, NOT_CONFIRMED);
+});
+
+test("the record is only read on an installed receipt", () => {
+  assert.equal(restartWaitProgress({ ...unconfirmed, phase: "failed" }, undefined, 61_000), undefined);
+});
