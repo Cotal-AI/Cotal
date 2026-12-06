@@ -254,6 +254,7 @@ async function readUpdatePolicy(): Promise<void> {
     if (typeof policy.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
     autoUpdates = policy.auto;
     notifyUpdates = typeof policy.notify === "boolean" ? policy.notify : undefined;
+    if (typeof policy.recovery === "string") text("settings-message", policy.recovery);
   } catch {
     autoUpdates = "unreadable";
   }
@@ -2207,7 +2208,7 @@ async function settingsAction(body: Request): Promise<void> {
       }
     } else updateStatus = result.update as UpdateStatus | undefined;
     announce("Update preference saved.");
-    text("settings-message", "");
+    text("settings-message", typeof result.recovery === "string" ? result.recovery : "");
   } catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
   finally { busy = false; refreshGeneration++; renderSettings(); }
 }

@@ -212,8 +212,7 @@ schedule. If no daemon answers, it names `cotal daemon install` and `cotal daemo
 If a daemon answers at the socket but does not own the lock for this Cotal home, the command
 reports the saved preference and says the schedule could not be checked. It sends no request to
 that daemon.
-An answering daemon without an active automatic schedule is reported separately, including one
-paused by an unreadable update-attempt record with no next attempt. The preference stays saved;
+An answering daemon without an active automatic schedule is reported separately. The preference stays saved;
 the command installs and starts nothing.
 After a failed installation, automatic updates wait before trying again. After two failures
 for the same release, automatic installation waits for a newer release or a manual update.
@@ -233,7 +232,8 @@ save its contents in a private `update-settings.json.corrupt.<id>` copy in the s
 report that path, and restore the defaults: automatic updates and notices on. A supplied
 `on` or `off` value is then saved. Bare `--auto` and `--notify` also recover the file.
 Filesystem read or write failures still stop the command. Background checks and desktop
-preference requests leave damaged settings unchanged until you run a CLI preference command.
+preference requests also preserve damaged settings and restore defaults, reporting the repair.
+The scheduler preserves a damaged attempt record in `update-attempt.json.corrupt.<id>` and schedules a retry.
 `COTAL_NO_UPDATE_CHECK=1` disables both checks and automatic installation for that process.
 
 On Windows, an interrupted helper in the same boot pauses automatic installation. Status and

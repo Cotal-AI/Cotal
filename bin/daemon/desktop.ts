@@ -758,8 +758,10 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
   let omittedRelativePathEntries: readonly string[] = [];
   try {
     if (req.op === "update-policy") {
-      const settings = req.auto !== undefined ? setUpdateSetting("auto", req.auto) : req.notify !== undefined ? setUpdateSetting("notify", req.notify) : readUpdateSettings();
-      emit({ v: 1, event: "result", ok: true, result: settings });
+      let recovery: string | undefined;
+      const current = readUpdateSettings(backup => { recovery = `Damaged update settings saved to ${backup}; using defaults (automatic updates and notices on).`; });
+      const settings = req.auto !== undefined ? setUpdateSetting("auto", req.auto) : req.notify !== undefined ? setUpdateSetting("notify", req.notify) : current;
+      emit({ v: 1, event: "result", ok: true, result: { ...settings, ...(recovery ? { recovery } : {}) } });
       return;
     }
     if (req.op === "about") { emit({ v: 1, event: "result", ok: true, result: { version: opts.version, machine: defaultComputerName(), platform: platform(), arch: arch(), release: release(), memoryBytes: totalmem() } }); return; }
