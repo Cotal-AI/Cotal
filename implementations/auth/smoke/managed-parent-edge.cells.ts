@@ -103,8 +103,9 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
   await rejects("a reused ancestor alias does not repair the original parent edge", () => delegate(middle, "reused"));
   await rejects("a retained child cannot adopt a successor at its ancestor's alias", retained);
   const current = grantActor(dir, { owner, actor: root.actor, ...ceiling });
-  await rejects("a parent change after observation cannot attest the new grant", () => delegate(current, "raced", true, () => {
+  const raced = await delegate(current, "raced", true, () => {
     grantActor(dir, { owner, actor: current.actor, lifecycleUid: current.lifecycleUid, ...ceiling });
-  }));
+  });
+  check("a parent change after observation cannot attest the new grant", raced.originalDelegation === undefined);
   sub.unsubscribe();
 }

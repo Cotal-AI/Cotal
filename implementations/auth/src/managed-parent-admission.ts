@@ -1,12 +1,23 @@
 import { readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { contractDigest, isLinkOperationId, mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly,
+import { assertValidChannel, contractDigest, isLinkOperationId, mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly,
   type EpCaller, type IssuedCaller, type RunDelegation } from "@cotal-ai/core";
 
 type Grant = { owner: string; actor: string; lifecycleUid: string };
 export type GrantOccurrence = Grant & { grantOccurrence: string };
 export type ParentAdmissionEvidence = GrantOccurrence & { ceiling?: RunDelegation };
 type ParentAdmissionKind = "generation" | "spawn" | "run";
+
+function validCeiling(value: unknown): value is RunDelegation {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).sort().join(",") !== "allowPublish,allowSubscribe,scope") return false;
+  const { scope, allowSubscribe, allowPublish } = value as Record<string, unknown>;
+  if (!Array.isArray(scope) || !scope.every(item => typeof item === "string" && /^[A-Za-z0-9_:-]+$/.test(item))) return false;
+  return [allowSubscribe, allowPublish].every(list => Array.isArray(list) && list.every(item => {
+    if (typeof item !== "string") return false;
+    try { assertValidChannel(item); return true; } catch { return false; }
+  }));
+}
 
 function path(dir: string, family: string, coordinates: unknown[]) {
   return join(dir, "parent-evidence", `${family}.${contractDigest(coordinates).slice(7)}.json`);
@@ -16,7 +27,7 @@ function readOccurrence(file: string): ParentAdmissionEvidence | undefined {
   try {
     const row = JSON.parse(readFileSync(file, "utf8")) as ParentAdmissionEvidence | null;
     if (row && isLinkOperationId(row.grantOccurrence) && typeof row.owner === "string" && typeof row.actor === "string" &&
-        typeof row.lifecycleUid === "string") return row;
+        typeof row.lifecycleUid === "string" && (!Object.hasOwn(row, "ceiling") || validCeiling(row.ceiling))) return row;
   } catch { /* Missing or unreadable evidence cannot attest an edge. */ }
   return undefined;
 }

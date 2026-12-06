@@ -12,7 +12,7 @@ import type { AuthAuthorityPlane } from "./service-plane-types.js";
 import type { OpenAuthAuthorityPlaneOptions } from "./service.js";
 import { assertManagedParentContinuity, assertParentAdmissionCeiling, captureManagedParent, verifyIssuedSpawnDelegation } from "./managed-parent-edge.js";
 import { withIssuerSession, type IssuerSession, type IssuedSourceRef } from "@cotal-ai/core";
-import { readParentAdmission, runParentAdmissionKey } from "./managed-parent-admission.js";
+import { captureGrantOccurrence, readParentAdmission, runParentAdmissionKey } from "./managed-parent-admission.js";
 import { authorizeChildHandoff, childHandoffWasConsumed, consumeChildHandoff } from "./managed-child-handoff.js";
 import type { KV } from "@nats-io/kv";
 
@@ -112,9 +112,17 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
         const allowSubscribe = resolveReadAcl(subscribe, t.allowSubscribe, enabled);
         const grant = { owner, actor: t.actor, scope: t.capabilities ?? [], allowSubscribe,
           allowPublish: t.allowPublish ?? [], ...(t.role !== undefined ? { role: t.role } : {}) };
+        if (spawner) {
+          if (spawner.run) assertWithinRunDelegation(spawner.run.runId, spawner.run.starter, spawner.run.delegation, grant, enabled);
+          assertWithinSpawnerGrant(opts.dir, { ...grant, parent: spawner.parent }, "spawn", enabled);
+        }
         const handoffChild = { grant, instanceId: r.instanceId, managerLifecycleUid: r.managerLifecycleUid,
           enrollmentDigest: t.tokenHash, runId: r.spawn?.runId ?? null };
         const heldRetry = existing?.tokenHash === t.tokenHash ? existing : undefined;
+        if (heldRetry && !(new Set(heldRetry.allowSubscribe).size === new Set(allowSubscribe).size &&
+            heldRetry.allowSubscribe.every(channel => allowSubscribe.includes(channel)))) {
+          throw new EpEnvelopeError("conflict", `managed agent "${t.actor}" is enrolled at lifecycle ${heldRetry.lifecycleUid} to read [${heldRetry.allowSubscribe.join(", ")}], and this retry reads [${allowSubscribe.join(", ")}]; prepare that lifecycle's retirement and enroll it again`);
+        }
         const retryEdge = heldRetry?.originalDelegation;
         const consumedRetry = heldRetry && r.spawn && handoffKv && await childHandoffWasConsumed(handoffKv, space, r.spawn.served);
         if ((retryEdge || consumedRetry) && (!r.spawn || !deps.parentHandoffKv ||
@@ -126,7 +134,8 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
           ? readParentAdmission(opts.dir, space, "spawn", candidate.occurrence.subject)
           : readParentAdmission(opts.dir, space, "run", candidate.occurrence.admissionDigest));
         const candidateProof = association && candidate && association.owner === candidate.caller.owner && association.actor === candidate.caller.actor &&
-          association.lifecycleUid === candidate.caller.uid && association.ceiling
+          association.lifecycleUid === candidate.caller.uid && association.ceiling &&
+          captureGrantOccurrence(opts.dir, candidate.caller)?.grantOccurrence === association.grantOccurrence
           ? { ...candidate, grantOccurrence: association.grantOccurrence, ceiling: association.ceiling } : undefined;
         if (candidateProof) assertParentAdmissionCeiling(candidateProof.caller, candidateProof.ceiling, grant, enabled, assertWithinRunDelegation);
         const proof = candidateProof && deps.parentHandoffKv && r.spawn && await authorizeChildHandoff(deps.parentHandoffKv, space, r.spawn.served, handoffChild, async () => {
