@@ -3,7 +3,7 @@ import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixtur
 import type { DecisionCut } from "../src/channel-tag-gates.js";
 import type { TagProfile } from "../src/channel-tag-profiles.js";
 import { decide, pin, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
-import { alice, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
+import { alice, child, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
 
 const emptyGuarantee = (cut: DecisionCut) => ({ position: cut.snapshot.revision, native: [], service: null, window: null });
 
@@ -156,4 +156,52 @@ async function withdrawal(broker: HostedAuthFixture, account: HostedAuthAccount)
 export const stagingCells = [
   ["G6 neutral reaches the private Save seam", neutral],
   ["G6 withdrawal requires installed closes, not native eviction", withdrawal],
+  ["G6 mixed holds all new gains and preserves independent rights", mixed],
 ] as const;
+
+async function mixed(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const owner = fact(alice), reader = fact(worker), gain = fact(child), retained = fact(child, "read", "other");
+  const profile: TagProfile = { id: "old-ceiling", principal: child, state: "current", lineage: "child-1", placements: ["mediated"],
+    ceiling: [gain, retained], accepted: [gain, retained], controlled: true,
+    acceptedBlock: { profile: "old-ceiling", lineage: "child-1", bytes: JSON.stringify({
+      pub: { allow: ["fixture.fixed"] }, sub: { allow: ["fixture.gain", "fixture.retained"] },
+    }) }, paths: [{ placement: "mediated",
+      kind: "mediated", generation: "g1", controlled: true, downstream: true,
+      rows: [{ fact: gain, subject: "fixture.gain" }, { fact: retained, subject: "fixture.retained" }] }] };
+  const rules = [rule("01", { tags: [], except: ["team:eng"] }), rule("02", { who: child })];
+  const grants = [grant("owner", owner), grant("independent", retained)];
+  for (const redundancyOnly of [false, true]) {
+    const trace: Trace[] = [];
+    const gate6 = pathAuthority(trace);
+    const { f, withVisibility } = await effectFixture(broker, account, {
+      rules, grants: redundancyOnly ? [...grants, grant("backup", reader)] : grants, removable: redundancyOnly ? ["backup"] : [],
+      profiles: [profile], childOwner: alice.id, guarantee: emptyGuarantee, extraEvidence: { gate6 },
+    });
+    const controls: Control[] = redundancyOnly ? [] : [policyClose(reader), { kind: "hold", profile: null, lineage: null,
+      placement: "policy-reader", generation: "policy-reader-1", rights: [gain] }, { kind: "hold", profile: profile.id, lineage: profile.lineage,
+      placement: "mediated", generation: "g1", rights: [gain] }];
+    try {
+      const original = await f.register(alice, "7");
+      const basis = await pin(f), before = await f.read();
+      const operation = operationOf(f, original, before);
+      const seen = await decide(f, original, basis).catch((error: unknown) => error);
+      assert(seen instanceof Error, JSON.stringify(seen));
+      assert.equal(seen.message, "ChannelTagSaveUnavailable: installed and revalidated registration requires Save");
+      assert.deepEqual(seen.cause, { kind: "may-save", key: original.key, attempt: original.attempt, fence: before.head.fence,
+        at: before.head.now, predecessor: before.position, revision: "7", ceiling: "cap-2", controls, application: silent,
+        analysis: { overlay: { before: null, after: { v: 1, object: { kind: "channel", id: "build" }, tag: "team:eng",
+          writerOwner: alice.id, addedBy: alice, addedAt: null } }, before: withVisibility([owner, reader, retained]),
+          after: withVisibility(redundancyOnly ? [owner, reader, gain, retained] : [owner, gain, retained]),
+          profiles: [{ ...profile, before: [retained], after: [gain, retained], gained: [gain], lost: [], held: [gain, retained], affected: true,
+            outsideBefore: [], outsideAfter: [], compiledGains: [], compiledLosses: [], deferredNative: [] }],
+          classification: { kind: redundancyOnly ? "gain" : "mixed", gains: [gain], losses: redundancyOnly ? [] : [reader],
+            addedSupport: [], lostSupport: redundancyOnly ? [reader] : [], mixedHold: !redundancyOnly } },
+        assurance: { kind: "assured", native: [], window: null, outsideWindow: null, principalUnits: 0, outsideUnits: 0 } });
+      assert.deepEqual(trace, [["generations"], ...controls.map((control) => ["register", control, operation]),
+        ...controls.map((control) => ["acquire", control, operation]), ["generations"], ...controls.map((control) => ["inspect", control])]);
+      assert.deepEqual(await f.read(), before);
+      assert.equal(f.releases(), 0);
+      await assertNoEdit(f, before, 0);
+    } finally { await f.close(); }
+  }
+}

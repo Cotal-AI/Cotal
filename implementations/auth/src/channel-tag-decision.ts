@@ -4,7 +4,7 @@ import { selectTagGates, type ChannelTagDecisionEvidence } from "./channel-tag-g
 import { checkTagGuarantees } from "./channel-tag-guarantee.js";
 import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
 import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, readChannelTagPolicy, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
-import { acquireTagControls, inspectTagControls, tagWithdrawalControls, type TagControl } from "./channel-tag-staging.js";
+import { acquireTagControls, inspectTagControls, tagControls, type TagControl } from "./channel-tag-staging.js";
 import { isAgentId, isPersonId, liveFloor, nonempty, registrationKey, terminalRefusal,
   type ChannelTagEntryStore, type RegistrationHead, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
 import { boundedTagReference, verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
@@ -131,7 +131,7 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace, pr
     if (chosen !== "unresolved" && chosen.kind === "prepared") {
       const authority = evidence.gate6!;
       const { ready, generations, ownerAfter, policyReadGeneration } = chosen;
-      const controls = tagWithdrawalControls(ready.analysis, policyReadGeneration);
+      const controls = tagControls(ready.analysis, policyReadGeneration);
       staged = controls.length > 0;
       if (staged && !Number.isSafeInteger(head.fence + 1)) return unresolved;
       const installed = await acquireTagControls(authority, operation, controls);

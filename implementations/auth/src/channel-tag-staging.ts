@@ -20,20 +20,25 @@ export interface TagGate6Authority {
   retire(operation: TagControlOwner, intent: TagControl, fence: number): Promise<void>;
 }
 
-export function tagWithdrawalControls(analysis: TagEffectAnalysis, policyReadGeneration: string): TagControl[] {
-  const { losses } = analysis.classification;
-  const controls: TagControl[] = [];
-  if (losses.length) controls.push({ kind: "close", profile: null, lineage: null, placement: "policy-reader",
-    generation: policyReadGeneration, rights: losses });
+export function tagControls(analysis: TagEffectAnalysis, policyReadGeneration: string): TagControl[] {
+  const { losses, gains, addedSupport, mixedHold } = analysis.classification;
+  const closes: TagControl[] = [], holds: TagControl[] = [];
+  const policyReader = { profile: null, lineage: null, placement: "policy-reader", generation: policyReadGeneration };
+  if (losses.length) closes.push({ ...policyReader, kind: "close", rights: losses });
+  const newCoverage = mixedHold ? [...gains, ...addedSupport] : [];
+  if (newCoverage.length) holds.push({ ...policyReader, kind: "hold", rights: newCoverage });
+  const gained = new Set(newCoverage.map(tagFactKey));
   for (const profile of analysis.profiles) {
     const lost = new Set(profile.lost.map(tagFactKey));
     for (const path of profile.paths!) {
-      const rights = path.rows.filter(({ fact }) => lost.has(tagFactKey(fact))).map(({ fact }) => fact);
-      if (rights.length) controls.push({ kind: "close", profile: profile.id, lineage: profile.lineage,
-        placement: path.placement, generation: path.generation, rights });
+      const coordinate = { profile: profile.id, lineage: profile.lineage, placement: path.placement, generation: path.generation };
+      const withdrawn = path.rows.filter(({ fact }) => lost.has(tagFactKey(fact))).map(({ fact }) => fact);
+      const held = path.rows.filter(({ fact }) => gained.has(tagFactKey(fact))).map(({ fact }) => fact);
+      if (withdrawn.length) closes.push({ ...coordinate, kind: "close", rights: withdrawn });
+      if (held.length) holds.push({ ...coordinate, kind: "hold", rights: held });
     }
   }
-  return controls;
+  return [...closes, ...holds];
 }
 
 export async function acquireTagControls(authority: TagGate6Authority, operation: TagControlOwner, intents: readonly TagControl[]) {
