@@ -1,0 +1,64 @@
+name: Published desktop update
+on:
+  workflow_dispatch:
+    inputs:
+      previous:
+        description: Published version to install
+        type: string
+        default: '0.197.1'
+      target:
+        description: Expected current version on the real feed
+        type: string
+        default: '0.198.0'
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: '1'
+  COTAL_TELEMETRY: 'off'
+jobs:
+  published:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - name: Install fixture broker on macOS
+        if: runner.os == 'macOS'
+        run: brew install nats-server
+      - name: Install fixture broker on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $version='2.12.2'
+          $zip=Join-Path $env:RUNNER_TEMP 'nats.zip'
+          Invoke-WebRequest "https://github.com/nats-io/nats-server/releases/download/v$version/nats-server-v$version-windows-amd64.zip" -OutFile $zip
+          Expand-Archive $zip (Join-Path $env:RUNNER_TEMP 'nats')
+          (Join-Path $env:RUNNER_TEMP "nats/nats-server-v$version-windows-amd64") >> $env:GITHUB_PATH
+      - name: Exercise published app on the real feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_VERSION: ${{ inputs.previous }}
+          TARGET_VERSION: ${{ inputs.target }}
+        run: npm exec --yes --package=tsx@4.23.0 -- tsx desktop/test/published-updater-proof.mjs
+      - name: Scope of this proof
+        if: always()
+        shell: bash
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          Published installer and real update feed, with a local fixture space and a model-free joined agent.
+          Does not prove a real signed-in account and space, a browser download on macOS, or Windows SmartScreen.
+          EOF
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: published-update-${{ matrix.runner }}
+          path: ${{ runner.temp }}/published-updater-result/
+          if-no-files-found: error
+          retention-days: 7
