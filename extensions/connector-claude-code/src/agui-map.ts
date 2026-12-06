@@ -130,6 +130,12 @@ export interface ClaudeEntry {
    * against the values `ABSENT_ORIGIN_RULE` enumerates.
    */
   promptSource?: string;
+  /**
+   * What began the turn, as Claude Code stamps it on a prompt. Read for one value only:
+   * `"scheduled"`, which tells a prompt the harness fired on a schedule from the plumbing that
+   * shares its absent `origin` and its `promptSource: "system"`.
+   */
+  turnOrigin?: string;
   /** The id of the prompt a `user` entry belongs to, on the prompt and on its tool results alike. */
   promptId?: string;
   /** The harness's own compaction record. A string-content `user` entry that is not a turn. */
@@ -259,6 +265,12 @@ const runOpeningAttribution = (entry: ClaudeEntry, unmeasured: (what: string) =>
     // because a headless prompt has no `origin` and IS a turn.
     const ps = entry.promptSource;
     if (ps === undefined) return null;
+    // A prompt the harness fired on a schedule (`/loop`, a scheduled wakeup). MEASURED in one
+    // session of 3.6 GB over Claude Code 2.1.295, 2.1.327, 2.1.332 and 2.1.333: 3,585 prompts with
+    // `turnOrigin: "scheduled"`, every one without `origin` and with `promptSource: "system"`, and
+    // 3,539 of them followed at once by the agent's work. Read as plumbing, each such turn
+    // published nothing. Its text is withheld: the agent can schedule a prompt as well as a person.
+    if (ps === "system" && entry.turnOrigin === "scheduled") return { turnSource: "auto-continuation", body: false };
     if (!(ps in ABSENT_ORIGIN_RULE)) {
       unmeasured(`promptSource ${JSON.stringify(ps)} with no origin (ABSENT_ORIGIN_RULE)`);
       return { turnSource: "unknown", body: false };
