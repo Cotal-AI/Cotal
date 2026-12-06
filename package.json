@@ -1009,6 +1009,7 @@
     "smoke:admission-store-atomic": "tsx implementations/auth/smoke/admission-store-atomic.smoke.ts",
     "smoke:tag-store": "tsx implementations/auth/smoke/tag-store.smoke.ts",
     "smoke:tag-store-proposal": "tsx implementations/auth/smoke/tag-store-proposal.smoke.ts",
+    "smoke:channel-tag-join": "tsx implementations/auth/smoke/channel-tag-join.smoke.ts",
     "smoke:retirement-barrier:auth": "tsx implementations/auth/smoke/retirement-barrier.smoke.ts",
     "smoke:mediator-confinement:auth": "tsx implementations/auth/smoke/mediator-confinement.smoke.ts",
     "smoke:deny-new:auth": "tsx implementations/auth/smoke/deny-new.smoke.ts",
