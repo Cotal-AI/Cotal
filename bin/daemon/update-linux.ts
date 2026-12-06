@@ -24,6 +24,12 @@ const boot = () => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(
 const native = (tool: string, args: string[], env = daemonUserServiceEnv(), timeout = 8000) => execFileSync(tool, ["--user", tool === "busctl" ? "--no-pager" : "--no-ask-password", ...args], {
   env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout, killSignal: "SIGKILL", maxBuffer: 64 * 1024,
 }).trim();
+/** Only the exit status of `show-environment` matters, so its output is discarded and a large user environment cannot fail it. */
+function assertUserManagerAnswers(): void {
+  execFileSync("systemctl", ["--user", "--no-ask-password", "show-environment"], {
+    env: daemonUserServiceEnv(), stdio: ["ignore", "ignore", "pipe"], timeout: 8000, killSignal: "SIGKILL",
+  });
+}
 function serviceTime(r: Receipt, property: "RuntimeMaxUSec" | "TimeoutStopUSec"): bigint | undefined {
   const path = `/org/freedesktop/systemd1/unit/${unit(r).replace(/[-.]/g, c => `_${c.charCodeAt(0).toString(16)}`)}`;
   const value = /^t ([1-9]\d*)$/.exec(native("busctl", ["get-property", "org.freedesktop.systemd1", path, "org.freedesktop.systemd1.Service", property]));
@@ -148,7 +154,7 @@ export function startLinuxUpdate(node: string, entry: string, version: string, f
 
 function launchLinuxUpdate(r: Receipt, node: string, entry: string): void {
   if (receipt()) throw new Error(linuxUpdateUnresolved);
-  native("systemctl", ["show-environment"]);
+  assertUserManagerAnswers();
   const log = join(homeCotalDir(), "update-attempt.log");
   const fd = openPrivateAppend(log);
   try { ftruncateSync(fd, 0); } finally { closeSync(fd); }
