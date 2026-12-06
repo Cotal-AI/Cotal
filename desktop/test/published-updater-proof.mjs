@@ -132,6 +132,16 @@ function windowChanges(samples) {
   }
   return changes;
 }
+// What the Repair button would offer, read the way it reads first: the plan, without applying it. `daemon repair` with no --apply
+// calls planRepair, the same function the window's repair-plan request calls, and changes nothing.
+async function readRepairPlan(label) {
+  const startedAt = Date.now();
+  try {
+    const reply = await call('daemon', 'repair');
+    const steps = (reply.result?.steps ?? []).map(step => ({ step: step.step, outcome: step.outcome, consent: step.consent ?? null, found: step.found, change: step.change ?? null }));
+    return { label, at: new Date(startedAt).toISOString(), milliseconds: Date.now() - startedAt, outcome: reply.outcome, digest: reply.result?.digest ?? null, steps, ...(reply.ok ? {} : { error: reply.error?.message ?? reply.error ?? 'no plan' }) };
+  } catch (error) { return { label, at: new Date(startedAt).toISOString(), milliseconds: Date.now() - startedAt, error: String(error.message ?? error).slice(0, 300) }; }
+}
 function windowRuns(samples) {
   const bad = sample => sample.value?.word !== 'Connected';
   const runs = [];
@@ -215,6 +225,13 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, wat
     monitor(spaceSamples, async () => watcher.view(originalAgent.id), 500),
   ];
   let setup, version, pressError, hold;
+  const planReads = [];
+  const planWhenRepairShown = holdSeconds > 0 ? (async () => {
+    while (!done) {
+      if (windowSamples.at(-1)?.value?.word === 'Repair needed') { planReads.push(await readRepairPlan('while Repair needed is on screen')); return; }
+      await delay(250);
+    }
+  })() : undefined;
   const holding = holdSeconds > 0 ? holdReplacementService(identities[0].pid, holdSeconds, () => done).then(result => { hold = result; record('replacement service held', result); }, error => { hold = { held: false, reason: error.message }; }) : undefined;
   try {
     try { record('occupied update requested', await ui('click', 'restart-update')); }
@@ -230,9 +247,11 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, wat
       await delay(500);
     } while (Date.now() < deadline);
     await delay(3000);
-  } finally { done = true; await Promise.all(monitors); await holding; }
+  } finally { done = true; await Promise.all(monitors); await holding; await planWhenRepairShown; }
   const after = await safe(() => call('daemon', 'status'));
   const afterRow = after.result?.managers?.find(item => item.space === fixture.space);
+  if (holdSeconds > 0) planReads.push(await readRepairPlan('after the update, service answering'));
+  for (const read of planReads) console.log(`PUBLISHED_UPDATE_REPAIR_PLAN: ${JSON.stringify(read)}`);
   const afterAgent = after.result?.agents?.find(item => item.space === fixture.space)?.agents?.find(item => item.id === originalAgent.id);
   const afterIds = await Promise.all([after.result?.pid, afterRow?.pid, started.pid].map(async pid => ({ pid, birth: pid ? await safe(() => processBirth(pid)) : null })));
   const lastOld = serviceSamples.filter(sample => sample.value.ok && sample.value.result?.pid === identities[0].pid).at(-1)?.at;
@@ -249,7 +268,7 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, wat
   const statusDuringHold = { requests: duringHold.length, answered: duringHold.filter(sample => sample.value?.ok).length,
     errors: [...new Set(duringHold.filter(sample => !sample.value?.ok).map(sample => String(sample.value?.error?.cause?.code ?? sample.value?.error?.code ?? sample.value?.error ?? 'no error named').slice(0, 120)))] };
   const holdRecord = holdSeconds > 0 ? { requested: holdSeconds, ...hold, pastTheLimit: hold?.held === true && holdSeconds * 1000 > windowView.limitMs, statusDuringHold } : null;
-  const gap = { hold: holdRecord, lastOldAnswer: lastOld ?? null, firstNewAnswer: firstNew ?? null, milliseconds: lastOld && firstNew ? Date.parse(firstNew) - Date.parse(lastOld) : null, repairSeen, windowView };
+  const gap = { hold: holdRecord, repairPlans: planReads, lastOldAnswer: lastOld ?? null, firstNewAnswer: firstNew ?? null, milliseconds: lastOld && firstNew ? Date.parse(firstNew) - Date.parse(lastOld) : null, repairSeen, windowView };
   record('service answer gap', gap);
   console.log(`PUBLISHED_UPDATE_SERVICE_GAP: ${JSON.stringify(gap)}`);
   const finalApp = await safe(() => ui('describe'));
