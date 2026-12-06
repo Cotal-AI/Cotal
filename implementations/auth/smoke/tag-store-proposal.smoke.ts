@@ -15,7 +15,7 @@ import { startHostedAuthFixture, type HostedAuthFixture } from "./_hosted-auth-f
 const suite = createSuite();
 const alice = ["https://idp.example", "alice"] as const as VerifiedTagOwner;
 const bob = ["https://idp.example", "bob"] as const as VerifiedTagOwner;
-const person = (id: VerifiedTagOwner) => ({ kind: "person", id }) as VerifiedTagWriter;
+const person = (id: VerifiedTagOwner) => ({ kind: "person", id } as TagAssignment["addedBy"]) as VerifiedTagWriter;
 const agent = { kind: "agent", agentUid: "ag_aaaaaaaaaaaaaaaaaaaaaaaaaa" } as VerifiedTagWriter;
 const object = { kind: "channel", id: "Work.release-1" } as VerifiedTagObject;
 const genesis: TagHead = { v: 2, revision: 0, auditSeq: 0, assignments: [], change: null };
@@ -89,11 +89,12 @@ async function parity(fx: HostedAuthFixture, op: TagWrite["op"], seeds: TagWrite
     const result = await write(value);
     assert.deepEqual(result, { status: "stored", revision: before.revision + 1, assignment: proposal.assignment, removed: proposal.removed });
     const after = await read();
-    assert.deepEqual(after.assignments, proposal.assignments);
-    assert.equal(after.auditSeq, proposal.auditSeq);
-    assert.deepEqual(after.change, { ...proposal.change, terminal: {
-      status: "stored", assignmentIndex: proposal.assignment === null ? null : proposal.assignments.indexOf(proposal.assignment),
-    } });
+    assert.deepEqual(after, {
+      v: 2, revision: before.revision + 1, assignments: proposal.assignments, auditSeq: proposal.auditSeq,
+      change: { ...proposal.change, terminal: {
+        status: "stored", assignmentIndex: proposal.assignment === null ? null : proposal.assignments.indexOf(proposal.assignment),
+      } },
+    });
     assert.deepEqual(await terminal(value.operationRef), result);
     assert.deepEqual(await read(seeds.length + 1), before);
     if (op === "set") {

@@ -24,6 +24,29 @@ export function storedTerminal(head: TagHead, change: NonNullable<TagHead["chang
 
 export const MAX_TAGS_PER_OWNER = 64;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const encoder = new TextEncoder();
+
+export function encodeTagHead(head: TagHead): Uint8Array {
+  return encoder.encode(JSON.stringify(head));
+}
+
+export function isTagHeadSuccessor(previous: TagHead, previousBytes: Uint8Array, next: TagHead, nextBytes: Uint8Array): boolean {
+  if (next.revision === previous.revision)
+    return nextBytes.byteLength === previousBytes.byteLength && Buffer.from(nextBytes).equals(previousBytes);
+  return next.revision === previous.revision + 1 && next.change !== null
+    && next.auditSeq === previous.auditSeq + next.change.entries.length;
+}
+
+export type TagRecordLimits = { subject: string; maxMessageSize: number; maxPayload: number };
+const base64Size = (length: number) => 4 * Math.ceil(length / 3);
+
+export function tagRecordFits({ maxMessageSize, subject, maxPayload }: TagRecordLimits, bodyBytes: number, headerBytes: number): boolean {
+  const envelope = JSON.stringify({ type: "io.nats.jetstream.api.v1.stream_msg_get_response", message: {
+    subject, seq: Number.MAX_SAFE_INTEGER, data: "", time: "2000-01-01T00:00:00.000000000Z", hdrs: "",
+  } });
+  const replySize = Buffer.byteLength(envelope) + base64Size(bodyBytes) + base64Size(headerBytes);
+  return bodyBytes + headerBytes <= Math.min(maxPayload, maxMessageSize) && replySize <= maxPayload;
+}
 
 function readAssignments(raw: unknown[]): TagAssignment[] {
   const owners = new Map<string, Set<string>>();
