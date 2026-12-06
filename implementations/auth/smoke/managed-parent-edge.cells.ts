@@ -17,6 +17,11 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
   const owner = `u_${"p".repeat(26)}`;
   const ceiling = { scope: ["spawn"], allowSubscribe: [], allowPublish: [] };
   const root = grantActor(dir, { owner, actor: "delegator", ...ceiling });
+  const rootCaller = { owner, actor: root.actor, uid: root.lifecycleUid! };
+  const rootOccurrence = captureGrantOccurrence(dir, rootCaller)?.grantOccurrence;
+  withManagedGrantTransaction(dir, tx => tx.relabelInteractive(owner, root.actor, "Display only"));
+  check("relabel preserves the original authority occurrence", rootOccurrence !== undefined &&
+    captureGrantOccurrence(dir, rootCaller)?.grantOccurrence === rootOccurrence);
   const observed = new Set<string>();
   const sub = nc.subscribe(epRequestObservationFilter(space, { route: "one", endpoint: "manager", command: "spawn", issued: true }),
     { callback: (_error, message) => { observed.add(message.subject); } });
@@ -48,6 +53,8 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
   check("verified hosted grant stores its immediate parent and ceiling", findManagedActor(dir, owner, leaf.actor)?.originalDelegation?.parent.lifecycleUid === middle.lifecycleUid);
   const retained = () => withManagedGrantTransaction(dir, tx =>
     assertManagedParentContinuity(tx.read, space, leaf.originalDelegation!, false, assertWithinRunDelegation, dir));
+  retained();
+  withManagedGrantTransaction(dir, tx => tx.relabelInteractive(owner, root.actor, "Still the same authority"));
   retained();
   const legacy = await delegate(root, "legacy", false);
   check("alias-only grant carries no new edge", findManagedActor(dir, owner, legacy.actor)?.originalDelegation === undefined);
