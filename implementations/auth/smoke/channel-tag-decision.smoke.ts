@@ -11,6 +11,7 @@ import { g2Cells } from "./channel-tag-decision-gates.js";
 import { g4Cells } from "./channel-tag-decision-withdrawal.js";
 import { g3Cells } from "./channel-tag-decision-effects.js";
 import { guaranteeCells } from "./channel-tag-decision-guarantee.js";
+import { finalReadyCells } from "./channel-tag-decision-ready.js";
 
 function assertAfter(before: Awaited<ReturnType<Fixture["read"]>>, after: Awaited<ReturnType<Fixture["read"]>>,
   original: Creator, control: { floor?: number; fenced?: boolean; stop?: "A" | "K" },
@@ -230,12 +231,13 @@ try {
     ...g2Cells.map(([name, run]) => [name, () => run(broker, account)] as const),
     ...g4Cells.map(([name, run]) => [name, () => run(broker, account)] as const),
     ...g3Cells.map(([name, run]) => [name, () => run(broker, account)] as const),
+    ...finalReadyCells.map(([name, run]) => [name, () => run(broker, account)] as const),
     ...guaranteeCells.map(([name, run]) => [name, () => run(broker, account)] as const),
   ] as const) {
     try { await run(); check(name, true); }
     catch (error) { check(name, false, error instanceof Error ? error.stack : String(error)); }
   }
-  check("cell count: 38 behavior cells", passed() + failed() === 38, passed() + failed());
+  check("cell count: 47 behavior cells", passed() + failed() === 47, passed() + failed());
 } finally {
   await broker.close();
   finish();

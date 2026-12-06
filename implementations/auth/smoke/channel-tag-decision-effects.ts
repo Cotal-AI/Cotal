@@ -58,6 +58,7 @@ type Scenario = {
   nowBefore?: Fact[];
   nowAfter?: Fact[];
   stop?: "K" | "B" | "Zs" | "Zt" | "W" | "S";
+  consulted?: readonly string[];
   windowEnd?: number;
   guarantee?: NonNullable<ChannelTagDecisionEvidence["tagGuarantee"]>;
   assurance?: unknown;
@@ -114,6 +115,7 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
     assert.deepEqual((await f.read()).head.policy, seed.head.policy, "registration preserves policy");
     await scenario.beforeDecision?.(f);
     const before = await f.read();
+    const streamBefore = (await f.manager.streams.info(f.stream)).state;
     const seen = await decide(f, original, basis).catch((error: unknown) => error);
     if (scenario.stop) {
       const blocking = scenario.stop === "B" ? { id: scenario.refuseRule!, incarnation: `rule-${scenario.refuseRule}` } : undefined;
@@ -138,6 +140,7 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
       const boundary = scenario.guarantee ? /ChannelTagGate6Unavailable/ : /ChannelTagGate4Unavailable/;
       assert(seen instanceof Error && boundary.test(seen.message),
         `expected ${boundary} for ${tag}, received ${seen instanceof Error ? seen.message : JSON.stringify(seen)}`);
+      if (scenario.guarantee) assert.equal(seen.message, "ChannelTagGate6Unavailable: controlled closes and final revalidation are required");
       const analysis = { overlay: { before: scenario.previous ?? null, after: { v: 1, object: build, tag,
         writerOwner: alice.id, addedBy: alice, addedAt: scenario.previous ? 850 : null } },
         profiles: scenario.profileEffects ?? [], before: withVisibility(scenario.nowBefore!), after: withVisibility(scenario.nowAfter!), classification: scenario.classification ?? {
@@ -156,9 +159,12 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
       assert.equal(domainReads, 1);
     }
     const after = await f.read();
+    if (scenario.consulted) assert.deepEqual(checked, scenario.consulted);
     assert.deepEqual(after.head.policy, before.head.policy, "no assignment, rule, revision, grant, or effect edit");
     assert.deepEqual(f.relinquished, []);
     assert.equal(after.position - before.position, scenario.stop ? 1 : 0, "only the optional Stop appends after preparation");
+    const streamAfter = (await f.manager.streams.info(f.stream)).state;
+    assert.equal(streamAfter.messages, streamBefore.messages + (scenario.stop ? 1 : 0), "no extra audit, charge or effect records");
     assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.stream]);
   } finally { await f.close(); }
 }
