@@ -164,6 +164,11 @@ function Press-Element($root, $element, [string]$id) {
     $invoke.Invoke()
     return @{ method = 'invoke'; pid = $appPid; id = $id; title = (Read-ElementText $element) }
   }
+  $selection = $null
+  if ($element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selection)) {
+    $selection.Select()
+    return @{ method = 'select'; pid = $appPid; id = $id; title = (Read-ElementText $element) }
+  }
   $toggle = $null
   if ($element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$toggle)) {
     $toggle.Toggle()
@@ -177,7 +182,9 @@ function Press-Element($root, $element, [string]$id) {
   $y = $rect.Top + ($rect.Height / 2.0)
   $hit = [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new($x, $y))
   if ($hit.Current.ProcessId -ne $appPid) {
-    throw "control '$id' is obscured by process $($hit.Current.ProcessId)"
+    $hitPid = $hit.Current.ProcessId
+    $hitProcess = Get-Process -Id $hitPid -ErrorAction SilentlyContinue
+    throw "control '$id' is obscured by process $hitPid ($($hitProcess.ProcessName)); element '$($hit.Current.Name)'"
   }
   [WinUpdaterNative]::ClickPoint($x, $y)
   return @{ method = 'click'; pid = $appPid; id = $id; title = (Read-ElementText $element); x = $x; y = $y; hitPid = $hit.Current.ProcessId; owned = $true }
