@@ -235,9 +235,12 @@ function checkConfigScope(live: string): void {
     create.env.error.message.includes(fileMessage) && recovery(create.env.error.remedy), shown(create));
   const at = ["--space", space, "--server", DEAD];
   const addressed = json(["who", ...at]);
+  const addressedRemedy = addressed.env?.error?.remedy;
   check("an unreachable explicit broker still reports its address without offering startup at a file",
     addressed.status === 2 && addressed.env?.error?.code === "TARGET_UNAVAILABLE" && addressed.env.error.message.includes(DEAD) &&
-      addressed.env.error.remedy.includes(`${project} is not a directory`) && recovery(addressed.env.error.remedy), shown(addressed));
+      typeof addressedRemedy === "string" && addressedRemedy.includes(`${project} is not a directory`) &&
+      addressedRemedy.includes("restore the original project folder") && addressedRemedy.includes(` space forget ${space}\``) &&
+      addressedRemedy.includes(` space create ${space} --root <dir>\``) && !/`[^`]+ up(?:[ `])/.test(addressedRemedy), shown(addressed));
   mkdirSync(join(elsewhere, ".cotal"), { mode: 0o700 });
   const diagnostic = json(["doctor", "auth", "--space", space], elsewhere);
   check("auth diagnostics do not direct the operator to the invalid prepared root", diagnostic.status === 2 && diagnostic.env?.error?.code === "AUTH_REQUIRED" &&
@@ -403,7 +406,10 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     } finally { chmodSync(blocked, 0o700); }
   }
   const restored = json(["ps", "--space", space]);
-  check("restoring directory access gives the usual stopped-broker advice", restored.status === 2 && restored.env?.error?.code === "TARGET_UNAVAILABLE" && restored.env.error.remedy.includes("cotal up"), shown(restored));
+  check("restoring directory access gives the usual stopped-broker advice",
+    restored.status === 2 && restored.env?.error?.code === "TARGET_UNAVAILABLE" && restored.env.target?.space === space &&
+      restored.env.error.message.includes(DEAD) && restored.env.error.message.includes(project) &&
+      /^run `[^`]+ up` there to restart$/.test(restored.env.error.remedy) && JSON.stringify(registryFiles()) === JSON.stringify(saved), shown(restored));
   removeMesh(space);
 }
 
