@@ -68,8 +68,8 @@ export class FixtureWitness implements JoinWitness {
     return true;
   }
 
-  settle(next: JoinPoint, disposition: "landed" | "excluded" | "unknown"): void {
-    if (!samePoint(next, this.pending.get(next.id)) || disposition === "unknown") return;
+  settle(next: JoinPoint, disposition: "landed" | "excluded"): void {
+    if (!samePoint(next, this.pending.get(next.id))) return;
     if (disposition === "landed" && next.seq === (this.tip?.seq ?? 0) + 1) this.tip = next;
     this.pending.delete(next.id);
   }
@@ -77,7 +77,7 @@ export class FixtureWitness implements JoinWitness {
 
 function samePoint(left: JoinPoint | undefined, right: JoinPoint | undefined) {
   return !!left && !!right && left.genesis === right.genesis && left.created === right.created && left.seq === right.seq
-    && left.account === right.account && left.stream === right.stream && left.id === right.id && left.digest === right.digest
+    && left.account === right.account && left.stream === right.stream && left.config === right.config && left.id === right.id && left.digest === right.digest
     && left.revision === right.revision && left.auditSeq === right.auditSeq && left.floor === right.floor;
 }
 
@@ -90,10 +90,10 @@ export class FixtureAuthority implements JoinAuthority {
   fenced = false;
   beforeRegistration: (() => Promise<void>) | undefined;
   beforeTerminal: (() => Promise<void>) | undefined;
-  private terminalHeld = false;
+  private held = 0;
 
   change(update: () => void) {
-    assert.equal(this.terminalHeld, false, "authority change attempted during the acceptance interval");
+    assert.equal(this.held, 0, "authority change attempted during the acceptance interval");
     update();
   }
 
@@ -106,12 +106,11 @@ export class FixtureAuthority implements JoinAuthority {
     if (terminal) await this.beforeTerminal?.();
     if (cut.kind === "registration") await this.beforeRegistration?.();
     const facts = this.read(cut.epoch);
-    if (!facts || facts.now >= cut.expires || (cut.kind !== "recovery" && !this.allowed)) return "authority";
-    if (cut.kind === "registration") return append();
-    if (this.terminalHeld) return "authority";
-    this.terminalHeld = true;
+    if (!facts || facts.now >= cut.expires || (cut.selectedAt !== undefined && cut.selectedAt !== facts.now)
+      || (cut.kind !== "recovery" && !this.allowed)) return "authority";
+    this.held++;
     try { return await append(); }
-    finally { this.terminalHeld = false; }
+    finally { this.held--; }
   }
 }
 
@@ -157,11 +156,14 @@ export async function using(run: (fixture: Fixture, store: JoinStore) => Promise
 
 export function reopen(f: Fixture, proofs: JoinProofs = f.proofs) { return openJoin(f.nc, f.placement, proofs); }
 
-export async function restart(f: Fixture, snapshot?: "take" | "restore") {
+export function snapshot(f: Fixture) {
+  cpSync(join(f.broker.dir, "js-primary"), join(f.broker.dir, "checkpoint"), { recursive: true });
+}
+
+export async function restart(f: Fixture, restore = false) {
   await f.broker.stopBroker();
-  const live = join(f.broker.dir, "js-primary"), saved = join(f.broker.dir, "checkpoint");
-  if (snapshot === "take") cpSync(live, saved, { recursive: true });
-  if (snapshot === "restore") {
+  if (restore) {
+    const live = join(f.broker.dir, "js-primary"), saved = join(f.broker.dir, "checkpoint");
     renameSync(live, join(f.broker.dir, "newer"));
     renameSync(saved, live);
   }

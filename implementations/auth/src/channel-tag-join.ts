@@ -35,8 +35,8 @@ async function checkedStore(broker: JoinBroker) {
   return new JoinStore(broker);
 }
 
-function cut(kind: JoinCut["kind"], binding: JoinBinding, epoch: number, expires = binding.expires): JoinCut {
-  return { kind, binding: structuredClone(binding), epoch, expires };
+function cut(kind: JoinCut["kind"], binding: JoinBinding, epoch: number, selectedAt?: number): JoinCut {
+  return { kind, binding: structuredClone(binding), epoch, expires: binding.expires, ...(selectedAt === undefined ? {} : { selectedAt }) };
 }
 
 function proof(history: JoinHistory, ref: string): Resolution {
@@ -77,7 +77,7 @@ export class JoinStore {
     if (history.state.registrations.size >= this.broker.placement.registrations
       || !joinFits(this.broker, event, ref, history.points.at(-1)!) || !roomForRegistration(this.broker, history, event, ref))
       return { status: "capacity" };
-    const result = await this.broker.authority.accept(cut("registration", binding, epoch), () => appendJoin(this.broker, history, event, ref));
+    const result = await this.broker.authority.accept(cut("registration", binding, epoch, now), () => appendJoin(this.broker, history, event, ref));
     if (result !== "landed") return { status: result };
     const creator = Object.freeze({ ref });
     this.#creators.set(creator, JSON.stringify(binding));
@@ -97,7 +97,7 @@ export class JoinStore {
     if (now >= row.binding.expires) return { status: "authority" };
     const attempt = prepare(this.broker, history, row, creator.ref, epoch, now, "prepared");
     if (!attempt) return { status: "capacity" };
-    const prepared = await this.broker.authority.accept(cut("prepare", row.binding, epoch),
+    const prepared = await this.broker.authority.accept(cut("prepare", row.binding, epoch, now),
       () => appendJoin(this.broker, history, attempt.marker, attempt.markerId));
     if (prepared !== "landed") return { status: prepared };
     const result = await this.#sendFrozen(attempt, row, epoch);
@@ -121,7 +121,7 @@ export class JoinStore {
     if (row.fence || now >= row.binding.expires || !this.broker.authority.excludes(row.binding.epoch, epoch)) return proof(history, ref);
     const attempt = prepare(this.broker, history, row, ref, epoch, now, "fence");
     if (!attempt) return { status: "unresolved" };
-    const result = await this.broker.authority.accept(cut("recovery", row.binding, epoch), () => {
+    const result = await this.broker.authority.accept(cut("recovery", row.binding, epoch, now), () => {
       if (!this.broker.authority.excludes(row.binding.epoch, epoch)) return Promise.resolve("unresolved" as const);
       return appendJoin(this.broker, history, attempt.marker, attempt.markerId);
     });
@@ -139,7 +139,7 @@ export class JoinStore {
     if (!markerProof || markerProof.point.id !== attempt.markerId || markerProof.point.seq !== terminal.marker.seq
       || markerProof.digest !== digest(encode(terminal)) || landed?.terminal) return "unresolved";
     if (previous.id !== markerProof.point.id) return "collision";
-    return this.broker.authority.accept(cut(marker.kind === "prepared" ? "terminal" : "recovery", row.binding, epoch), () => {
+    return this.broker.authority.accept(cut(marker.kind === "prepared" ? "terminal" : "recovery", row.binding, epoch, terminal.at), () => {
       if (marker.kind === "fence" && !this.broker.authority.excludes(row.binding.epoch, epoch)) return Promise.resolve("unresolved" as const);
       return appendJoin(this.broker, history, terminal, marker.terminalId);
     });
@@ -148,8 +148,10 @@ export class JoinStore {
   async #clean(history: JoinHistory, row: Registration, ref: string, epoch: number): Promise<Resolution> {
     if (row.terminal?.outcome.kind !== "abort" || row.cleaned) return this.#receipt(history, row, ref, epoch);
     if (row.fence?.epoch !== epoch || !this.broker.authority.excludes(row.binding.epoch, epoch)) return { status: "unresolved" };
-    const result = await this.broker.authority.accept(cut("recovery", row.binding, epoch, Number.MAX_SAFE_INTEGER), () =>
-      appendJoin(this.broker, history, { kind: "cleanup", ref, epoch }, randomUUID()));
+    const result = await this.broker.authority.accept({ ...cut("recovery", row.binding, epoch), expires: Number.MAX_SAFE_INTEGER }, () => {
+      if (!this.broker.authority.excludes(row.binding.epoch, epoch)) return Promise.resolve("unresolved" as const);
+      return appendJoin(this.broker, history, { kind: "cleanup", ref, epoch }, randomUUID());
+    });
     if (result !== "landed") return { status: "unresolved" };
     return this.inspect(ref, epoch);
   }

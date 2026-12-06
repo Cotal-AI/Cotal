@@ -7,7 +7,7 @@ import type { JoinCreator, JoinStore } from "../src/channel-tag-join.js";
 import type { VerifiedTagOwner } from "../src/tag-store-records.js";
 import {
   at, defaultMessageSize, discardAck, dupeMs, input, intercept, latch, nextRevision, owner, person, reopen, restart, revision,
-  setup, target, until, using, writer, type Fixture,
+  setup, snapshot, target, until, using, writer, type Fixture,
 } from "./_channel-tag-join.js";
 
 const suite = createSuite();
@@ -198,17 +198,14 @@ async function quiet(f: Fixture, store: JoinStore) {
 
 async function restoreMissingSave(f: Fixture, store: JoinStore) {
   const creator = await admit(store);
-  const { cpSync } = await import("node:fs");
-  const { join } = await import("node:path");
-  const live = join(f.broker.dir, "js-primary"), saved = join(f.broker.dir, "checkpoint");
   f.authority.beforeTerminal = async () => {
     assert.deepEqual(events(await read(f)), ["genesis", "registration", "prepared"]);
-    cpSync(live, saved, { recursive: true });
+    snapshot(f);
   };
   intercept(f.nc, (send, body) => JSON.parse(Buffer.from(body).toString()).kind === "terminal" ? discardAck(send) : send());
   assert.deepEqual(await store.decide(creator), pending);
   assert.deepEqual(events(await read(f)), ["genesis", "registration", "prepared", "terminal"]);
-  await restart(f, "restore");
+  await restart(f, true);
   assert.deepEqual(events(await read(f)), ["genesis", "registration", "prepared"]);
   await assert.rejects(reopen(f), unavailable);
   f.authority.change(() => { f.authority.epoch = 2; f.authority.fenced = true; });
@@ -236,12 +233,23 @@ async function competingSuccessor(f: Fixture, store: JoinStore) {
   const creator = await admit(store);
   const peer = await openJoin(await f.dial(), f.placement, f.proofs);
   const entered = latch(), release = latch();
+  const ready = latch(), proceed = latch();
   f.authority.beforeTerminal = async () => { entered.release(); await release.wait; };
+  f.authority.beforeRegistration = async () => { ready.release(); await proceed.wait; };
   const decision = store.decide(creator);
   await Promise.race([entered.wait, decision.then(() => assert.fail("marker did not land"))]);
-  try { assert.equal((await peer.admit(input("other"), 1)).status, "admitted"); }
-  finally { release.release(); }
+  const other = peer.admit(input("other"), 1);
+  const sending = latch(), sent = latch();
+  const restore = intercept(f.nc, async send => { sending.release(); await sent.wait; return send(); });
+  try {
+    await Promise.race([ready.wait, other.then(() => assert.fail("peer did not read marker"))]);
+    release.release();
+    await Promise.race([sending.wait, decision.then(() => assert.fail("terminal did not reach native CAS"))]);
+    proceed.release();
+    assert.equal((await other).status, "admitted");
+  } finally { release.release(); proceed.release(); sent.release(); }
   assert.deepEqual(await decision, { status: "collision" });
+  restore();
   assert.deepEqual(await peer.inspect(creator.ref, 1), { status: "excluded" });
   assert.deepEqual(await peer.recover(creator.ref, 1), { status: "excluded" });
   assert.deepEqual(events(await read(f)), ["genesis", "registration", "prepared", "registration"]);

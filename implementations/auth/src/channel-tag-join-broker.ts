@@ -29,7 +29,8 @@ function shape(placement: JoinPlacement) {
 
 function verifyStream(placement: JoinPlacement, info: StreamInfo) {
   const { config } = info;
-  assertStoreShape(config as unknown as Record<string, unknown>, shape(placement), stream, "private join fixture");
+  try { assertStoreShape(config as unknown as Record<string, unknown>, shape(placement), stream, "private join fixture"); }
+  catch (cause) { throw new Error("join-placement: stream configuration changed", { cause }); }
   if (!info.created || !isDeepStrictEqual(config.subjects, [subject]) || config.metadata?.join_fixture !== placement.genesis
     || config.allow_msg_ttl || config.allow_msg_schedules || config.allow_msg_counter || config.allow_atomic || config.allow_batched
     || config.sealed || config.no_ack || config.mirror || config.sources?.length || config.subject_transform || config.republish
@@ -63,7 +64,8 @@ export async function bindJoinBroker(nc: NatsConnection, placement: JoinPlacemen
   checkSession();
   verifyStream(placement, info);
   const limits = { subject, maxMessageSize: placement.maxMessageSize, maxPayload: boundSession.payload };
-  return { jsm, placement, authority, witness, checkSession, limits, created: info.created, maxCharge: placement.maxMessageSize + fileOverhead };
+  const config = digest(Buffer.from(JSON.stringify([shape(placement), subject, placement.registrations, placement.revision])));
+  return { jsm, placement, authority, witness, checkSession, limits, config, created: info.created, maxCharge: placement.maxMessageSize + fileOverhead };
 }
 
 function validLimits(p: JoinPlacement) {
@@ -94,7 +96,7 @@ export function joinFits(bound: JoinBroker, event: RecordEvent, id: string, prev
 
 function nextPoint(bound: JoinBroker, state: JoinState, event: RecordEvent, body: Uint8Array, id: string, previous: JoinPoint | null): JoinPoint {
   const changes = event.kind === "terminal" && event.outcome.kind === "stored";
-  return Object.freeze({ account: bound.placement.account, stream, created: bound.created, genesis: bound.placement.genesis,
+  return Object.freeze({ account: bound.placement.account, stream, created: bound.created, genesis: bound.placement.genesis, config: bound.config,
     seq: (previous?.seq ?? 0) + 1, id, digest: digest(Buffer.from(JSON.stringify([previous?.digest ?? null, id, digest(body)]))),
     revision: changes ? event.outcome.revision : state.revision, auditSeq: state.auditSeq + (changes ? event.audit.length : 0), floor: 0 });
 }
@@ -164,19 +166,20 @@ export async function appendJoin(bound: JoinBroker, history: JoinHistory, event:
   if (!capacity(bound, history.state, point.seq, history.spent + body.byteLength + Buffer.byteLength(header.toString()) + fileOverhead))
     throw new Error("join-placement: append would spend reserved capacity");
   bound.checkSession();
-  if (!bound.witness.begin(previous, point)) return "collision";
+  if (!bound.witness.begin(previous, point)) return "unresolved";
+  let ack;
   try {
-    const ack = await bound.jsm.jetstream().publish(subject, body, { headers: header, retries: 1 });
-    if (!ack.duplicate && ack.stream === stream && ack.seq === point.seq) {
-      bound.witness.settle(point, "landed");
-      return "landed";
-    }
+    ack = await bound.jsm.jetstream().publish(subject, body, { headers: header, retries: 1 });
   } catch (error) {
     if (isCasLoss(error)) {
       bound.witness.settle(point, "excluded");
       return "collision";
     }
+    return "unresolved";
   }
-  bound.witness.settle(point, "unknown");
+  if (!ack.duplicate && ack.stream === stream && ack.seq === point.seq) {
+    bound.witness.settle(point, "landed");
+    return "landed";
+  }
   return "unresolved";
 }
