@@ -25,9 +25,10 @@ export const OFFSET_HEADER = "Cotal-Offset";
 /** Chunks acknowledged through a chunk. */
 export const CHUNK_HEADER = "Cotal-Chunk";
 const EXPECTED_LAST_SUBJECT_SEQ = "Nats-Expected-Last-Subject-Sequence";
+const PURGING_HEADER = "Cotal-Transfer-Purging";
 const HEX64 = /^[0-9a-f]{64}$/;
-/** A record's chunk subject token: this protocol's hex digest or the stock client's nuid, never a wildcard. */
-const STOCK_NUID = /^[0-9A-Za-z]{1,64}$/;
+/** A stock Object Store client uses a 22-character NUID in place of the transcript digest. */
+const STOCK_NUID = /^[0-9A-Za-z]{22}$/;
 
 function assertHex(hex: string): void {
   if (!HEX64.test(hex)) throw new Error(`transfer: ${JSON.stringify(hex)} is not a 64-character lowercase hex digest`);
@@ -162,14 +163,56 @@ export interface MetaHead {
   nuid?: string;
   chunks?: number;
   digest?: string;
+  /** Malformed metadata has a sequence but cannot identify a live object or a chunk subject. */
+  invalid?: string;
+  /** The manager has fenced writers and still has to purge this transfer's chunks. */
+  purging?: true;
 }
 
 export async function readMetaHead(jsm: JetStreamManager, bucket: string, hex: string, read: TransferRead): Promise<MetaHead> {
   const m = await lastOnSubject(jsm, objectStoreStream(bucket), transferMetaSubject(bucket, hex), read);
   if (m === null) return { seq: 0, live: false };
-  const info = JSON.parse(m.string()) as { deleted?: boolean; nuid?: string; chunks?: number; digest?: string };
-  if (info.deleted === true) return { seq: m.seq, live: false, nuid: info.nuid };
-  return { seq: m.seq, live: true, nuid: info.nuid, chunks: info.chunks, digest: info.digest };
+  const { seq } = m;
+  let value: unknown;
+  try {
+    value = m.json<unknown>();
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return { seq, live: false, invalid: "the metadata is not valid JSON" };
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    return { seq, live: false, invalid: "the metadata is not an object" };
+  const { name, bucket: recordedBucket, nuid, deleted, chunks, size, digest, options } = value as Record<string, unknown>;
+  if (name !== `sha256:${hex}` || recordedBucket !== bucket || typeof nuid !== "string"
+    || (nuid !== hex && !STOCK_NUID.test(nuid)) || (deleted !== undefined && typeof deleted !== "boolean"))
+    return { seq, live: false, invalid: "the metadata has an invalid name, bucket, chunk subject, or deletion flag" };
+  if (options != null && (typeof options !== "object" || Array.isArray(options) || ("link" in options && options.link != null)))
+    return { seq, live: false, invalid: "the metadata has invalid options or an object link" };
+  const purging = m.header.get(PURGING_HEADER) === "1";
+  if (purging || deleted === true) {
+    if (chunks !== 0 || size !== 0 || (digest !== undefined && digest !== ""))
+      return { seq, live: false, invalid: "the delete marker is not empty" };
+    return purging ? { seq, live: false, nuid, purging: true } : { seq, live: false, nuid };
+  }
+  if (typeof chunks !== "number" || !Number.isSafeInteger(chunks) || chunks < 0
+    || typeof size !== "number" || !Number.isSafeInteger(size) || size < 0 || (chunks === 0) !== (size === 0)
+    || typeof digest !== "string")
+    return { seq, live: false, invalid: "the metadata has an invalid chunk count, size, or digest" };
+  let recorded: string;
+  try {
+    recorded = fromObjectStoreDigest(digest);
+  } catch {
+    return { seq, live: false, invalid: "the metadata digest is not a SHA-256 digest" };
+  }
+  if (recorded !== `sha256:${hex}`) return { seq, live: false, invalid: `the record's digest is ${recorded}` };
+  return { seq, live: true, nuid, chunks, digest };
+}
+
+function metaRollupHeaders(seq: number): ReturnType<typeof headers> {
+  const h = headers();
+  h.set("Nats-Rollup", "sub");
+  h.set(EXPECTED_LAST_SUBJECT_SEQ, String(seq));
+  return h;
 }
 
 /** The connection's chunk size: the stock default, lowered to fit `max_payload`. */
@@ -199,6 +242,7 @@ export async function writeTransfer(nc: NatsConnection, bucket: string, bytes: U
   const jsm = await jetstreamManager(nc, { checkAPI: false });
   const js = jetstream(nc);
   const meta = await readMetaHead(jsm, bucket, hex, "direct");
+  if (meta.invalid !== undefined || meta.purging) return { state: "refused", sent: 0, chunks: 0 };
   if (meta.live) return { state: "live", sent: 0, chunks: 0 };
   const subject = transferChunkSubject(bucket, hex);
   const max = chunkSize(nc);
@@ -233,11 +277,8 @@ export async function writeTransfer(nc: NatsConnection, bucket: string, bytes: U
     options: { max_chunk_size: max },
     digest: `SHA-256=${paddedBase64Url(digest)}`,
   };
-  const h = headers();
-  h.set("Nats-Rollup", "sub");
-  h.set(EXPECTED_LAST_SUBJECT_SEQ, String(meta.seq));
   try {
-    await js.publish(transferMetaSubject(bucket, hex), JSON.stringify(record), { headers: h });
+    await js.publish(transferMetaSubject(bucket, hex), JSON.stringify(record), { headers: metaRollupHeaders(meta.seq) });
   } catch (e) {
     if (!isCasLoss(e)) throw e;
     return { state: "refused", sent, chunks: published };
@@ -251,30 +292,66 @@ async function subjectCount(jsm: JetStreamManager, stream: string, subject: stri
   return info.state.subjects?.[subject] ?? 0;
 }
 
-/**
- * Remove a transfer whole (design 4.5): the stock delete for a live record (its marker, then one
- * filtered purge of the record's chunk subject), otherwise the purge alone of each chunk subject that
- * holds a message: the chain's, and the one a delete marker names, whose chunks remain when a stop fell
- * between the marker and its purge (a stock put names a random one). A transfer with neither is already
- * removed and nothing is written, because a stock delete of a deleted record publishes another marker.
- */
-export async function removeTransfer(nc: NatsConnection, bucket: string, hex: string): Promise<void> {
+const activeRemovals = new WeakMap<NatsConnection, Map<string, Promise<void>>>();
+
+/** The instance's receiver serializes removals. A purge in progress stays fenced across a restart. */
+export async function removeTransfer(nc: NatsConnection, bucket: string, hex: string, onInvalid?: (reason: string) => void): Promise<void> {
+  const subject = transferMetaSubject(bucket, hex);
+  const removals = activeRemovals.get(nc) ?? new Map<string, Promise<void>>();
+  activeRemovals.set(nc, removals);
+  const active = removals.get(subject);
+  if (active) return active;
+  const removal = purgeTransfer(nc, bucket, hex, subject, onInvalid);
+  removals.set(subject, removal);
+  try { await removal; }
+  finally { removals.delete(subject); }
+}
+
+async function purgeTransfer(nc: NatsConnection, bucket: string, hex: string, subject: string, onInvalid?: (reason: string) => void): Promise<void> {
   const jsm = await jetstreamManager(nc);
   const meta = await readMetaHead(jsm, bucket, hex, "stream");
-  if (meta.live) {
-    await (await new Objm(jetstream(nc)).open(bucket)).delete(`sha256:${hex}`);
-    return;
-  }
+  if (meta.invalid !== undefined) onInvalid?.(meta.invalid);
   const stream = objectStoreStream(bucket);
-  const marked = meta.nuid !== undefined && STOCK_NUID.test(meta.nuid) ? [`$O.${bucket}.C.${meta.nuid}`] : [];
-  for (const subject of new Set([transferChunkSubject(bucket, hex), ...marked]))
-    if ((await subjectCount(jsm, stream, subject)) > 0) await jsm.streams.purge(stream, { filter: subject });
+  const chain = transferChunkSubject(bucket, hex);
+  const nuid = meta.nuid ?? hex;
+  const subjects = [...new Set([chain, `$O.${bucket}.C.${nuid}`])];
+  const marker = {
+    name: `sha256:${hex}`, bucket, nuid, size: 0, chunks: 0, digest: "", mtime: new Date().toISOString(), deleted: true,
+  };
+  const js = jetstream(nc);
+  if (!meta.purging && !meta.live && meta.invalid === undefined) {
+    const counts = await Promise.all(subjects.map((chunkSubject) => subjectCount(jsm, stream, chunkSubject)));
+    if (counts.every((count) => count === 0)) return;
+  }
+  let seq = meta.seq;
+  if (!meta.purging) {
+    const h = metaRollupHeaders(seq);
+    h.set(PURGING_HEADER, "1");
+    try {
+      // Older writers also wait: their hit check treats this record as live.
+      const ack = await js.publish(subject, JSON.stringify({ ...marker, deleted: false }), { headers: h });
+      seq = ack.seq;
+    } catch (error) {
+      if (!isCasLoss(error)) throw error;
+      return;
+    }
+  }
+  // Stop if the in-progress record was replaced before the purge.
+  if ((await lastOnSubject(jsm, stream, subject, "stream"))?.seq !== seq) return;
+  for (const chunkSubject of subjects)
+    await jsm.streams.purge(stream, { filter: chunkSubject });
+  try {
+    await js.publish(subject, JSON.stringify(marker), { headers: metaRollupHeaders(seq) });
+  } catch (error) {
+    if (!isCasLoss(error)) throw error;
+  }
 }
 
 /** One transfer the sweep found: its digest and when its last message was written. */
 export interface TransferEntry {
   hex: string;
   lastWrite: Date;
+  purging?: true;
 }
 
 /** Every transfer in the bucket, listed from the stream's subjects and the last message of each. */
@@ -284,7 +361,7 @@ export async function listTransfers(nc: NatsConnection, bucket: string): Promise
   const chunkPrefix = `$O.${bucket}.C.`;
   const metaPrefix = `$O.${bucket}.M.`;
   const info = await jsm.streams.info(stream, { subjects_filter: `$O.${bucket}.>` });
-  const last = new Map<string, Date>();
+  const transfers = new Map<string, TransferEntry>();
   for (const subject of Object.keys(info.state.subjects ?? {})) {
     let hex: string;
     if (subject.startsWith(chunkPrefix)) hex = subject.slice(chunkPrefix.length);
@@ -296,11 +373,12 @@ export async function listTransfers(nc: NatsConnection, bucket: string): Promise
     if (!HEX64.test(hex)) continue;
     const m = await lastOnSubject(jsm, stream, subject, "stream");
     if (m === null) continue;
-    const at = m.time;
-    const seen = last.get(hex);
-    if (!seen || at > seen) last.set(hex, at);
+    const entry = transfers.get(hex) ?? { hex, lastWrite: m.time };
+    if (m.time > entry.lastWrite) entry.lastWrite = m.time;
+    if (subject.startsWith(metaPrefix) && m.header.get(PURGING_HEADER) === "1") entry.purging = true;
+    transfers.set(hex, entry);
   }
-  return [...last].map(([hex, lastWrite]) => ({ hex, lastWrite }));
+  return [...transfers.values()];
 }
 
 /** What fetching a committed object found. */
@@ -318,18 +396,11 @@ export type FetchOutcome =
 export async function fetchTransfer(nc: NatsConnection, bucket: string, hex: string): Promise<FetchOutcome> {
   const jsm = await jetstreamManager(nc);
   const meta = await readMetaHead(jsm, bucket, hex, "stream");
+  if (meta.invalid !== undefined) return { state: "invalid", reason: meta.invalid };
   if (!meta.live) return { state: "absent" };
-  if (meta.nuid === undefined || !HEX64.test(meta.nuid) || meta.chunks === undefined)
-    return { state: "invalid", reason: "the record names no chunk subject or chunk count" };
-  const held = await subjectCount(jsm, objectStoreStream(bucket), `$O.${bucket}.C.${meta.nuid}`);
+  if (meta.nuid !== hex) return { state: "invalid", reason: "the record does not name this transfer's chunk subject" };
+  const held = await subjectCount(jsm, objectStoreStream(bucket), transferChunkSubject(bucket, hex));
   if (held !== meta.chunks) return { state: "invalid", reason: `the record names ${meta.chunks} chunks and ${held} are held` };
-  let recorded: string;
-  try {
-    recorded = fromObjectStoreDigest(meta.digest ?? "");
-  } catch (e) {
-    return { state: "invalid", reason: (e as Error).message };
-  }
-  if (recorded !== `sha256:${hex}`) return { state: "invalid", reason: `the record's digest is ${recorded}` };
   const os = await new Objm(jetstream(nc)).open(bucket);
   try {
     const bytes = await os.getBlob(`sha256:${hex}`);
