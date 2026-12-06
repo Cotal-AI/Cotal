@@ -57,7 +57,7 @@ import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { saveIdpSession } from "@cotal-ai/auth";
-import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, killAndAwaitExit, recordSmokeSandbox, skipSuite } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { daemonPathsFor, ensureStateDir } from "../daemon/endpoint.js";
 import { managerViaDaemon, queryDaemon } from "../daemon/client.js";
@@ -523,6 +523,7 @@ try {
     const stack = join(root, "stack"), stackHome = join(root, "stack-home"), reports = join(root, "seat-reports"), src = join(root, "seat-connector");
     for (const dir of [stack, stackHome, reports, join(src, "dist")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
     const stackEnv = { ...childEnv, COTAL_HOME: stackHome, PATH: `${dirname(process.execPath)}:/usr/bin:/bin:${process.env.HOME}/.local/bin`, NO_COLOR: "1" };
+    const stackAnchor = recordSmokeSandbox({ root: stack, cotalHome: stackHome, xdgConfigHome: config });
     writeFileSync(join(src, "package.json"), JSON.stringify({ name: "repair-seat-connector", version: "1.0.0", type: "module", main: "dist/index.js", peerDependencies: { "@cotal-ai/core": ">=0.1.0" } }));
     writeFileSync(join(src, "dist/seat.mjs"), "import {readFileSync,writeFileSync} from 'node:fs';import {fileURLToPath} from 'node:url';const me=fileURLToPath(import.meta.url);setInterval(()=>{let ok;try{readFileSync(me);ok=true}catch{ok=false}writeFileSync(process.env.SEAT_REPORT,JSON.stringify({entry:me,ok,t:Date.now()}))},300);process.on('SIGTERM',()=>process.exit(0));");
     writeFileSync(join(src, "dist/index.js"), `import {registry} from '@cotal-ai/core';import {fileURLToPath} from 'node:url';const SEAT=fileURLToPath(new URL('./seat.mjs',import.meta.url));registry.register({kind:'connector',name:'repair-seat',requires:['node'],buildLaunch:o=>({command:process.execPath,args:[SEAT],env:{PATH:process.env.PATH,HOME:process.env.HOME,SEAT_REPORT:${JSON.stringify(reports)}+'/'+o.name+'.json'}})});`);
@@ -587,7 +588,9 @@ try {
       assert.equal(report()?.ok, true, "the seat still reads its own files");
       assert.ok(managerPid && managerAfter === managerPid, "the Manager kept running");
     } finally {
-      cli(["down", "--yes", "--json"], stackEnv, stack);
+      const down = ["down", "--yes", "--json"];
+      assertSmokeSandboxDown(stackAnchor, down, { cwd: stack, env: stackEnv });
+      cli(down, stackEnv, stack);
     }
   });
   else console.log("SKIP R12: set COTAL_REPAIR_REAL_INSTALLED to an installed cotal-ai root (a source checkout keeps one connector copy)");
