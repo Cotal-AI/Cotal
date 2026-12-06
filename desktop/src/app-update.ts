@@ -149,6 +149,13 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
   if (!inventory.available || inventory.unreadable.some(inUse) || inventory.agents.some(agent => inUse(agent.space) && !ready(agent.space)) || !Array.isArray(status.managers) || (names.length === 0 && !managers.every(launchReady))) return { text: "Checking agent apps…" };
 }
 
+/** What the window says while an installed update waits for its background service. `waitedMs` is how long status requests
+ *  have failed as the service not running, or undefined when none has. */
+export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined): { text: string; failed?: true } | undefined {
+  if (waitedMs !== undefined && waitedMs >= 30_000) return { text: "Couldn't restart the background service.", failed: true };
+  return appliedUpdateProgress(receipt, status);
+}
+
 export type AutomaticUpdatePreference = boolean | "unreadable" | undefined;
 
 /** Only native manifest results supply a candidate. Registry availability cannot authorize installation. */
