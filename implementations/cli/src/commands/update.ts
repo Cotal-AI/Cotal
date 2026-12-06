@@ -25,6 +25,8 @@ import {
   recordOperationContext,
   recordUpdateCompletion,
   updateStep,
+  timeUpdatePart,
+  withChildUpdateParts,
   withUpdateTiming,
   recordUpdateDeferral,
   recordUpdateReleaseHold,
@@ -319,7 +321,9 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     return;
   }
   const run = () => withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => updateWithScratch(args, rt));
-  return args.values.check === true || childBinding(rt).kind !== "none" ? run() : withUpdateTiming(run);
+  if (args.values.check === true) return run();
+  const binding = childBinding(rt).kind;
+  return binding === "bound" ? withChildUpdateParts(run) : binding !== "none" ? run() : withUpdateTiming(run);
 }
 async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime): Promise<void> {
   let scratch: string | undefined;
@@ -726,7 +730,7 @@ async function reconcileCurrent(
 
   rt.out(c.bold("Built-in connectors and extensions"));
   try {
-    await rt.reconcile(selfUpdate);
+    await timeUpdatePart("reconcile-seed", () => rt.reconcile(selfUpdate));
   } catch (e) {
     rt.err(c.red(`✗ connector and extension reconciliation: ${refusal(e)}`));
     if (e instanceof Error && (e.cause === "unreachable" || e.cause === "timeout"))
@@ -748,7 +752,7 @@ async function reconcileCurrent(
   try {
     rt.out("Refreshing connector integrations");
     const refreshStarted = Date.now();
-    await rt.refreshConnectors((line) => rt.out(c.green(`✓ ${line}`)), selfUpdate);
+    await timeUpdatePart("reconcile-refresh", () => rt.refreshConnectors((line) => rt.out(c.green(`✓ ${line}`)), selfUpdate));
     rt.out(`✓ connector integrations refreshed (${((Date.now() - refreshStarted) / 1000).toFixed(1)} s)`);
   } catch (e) {
     rt.err(c.red(`✗ connector installs: ${message(e)}`));
@@ -772,7 +776,7 @@ async function reconcileCurrent(
     return finish(false);
   }
   try {
-    extensionsCurrent = await updateOperatorExtensions(rt, current);
+    extensionsCurrent = await timeUpdatePart("reconcile-replay", () => updateOperatorExtensions(rt, current));
     if (extensionsCurrent) reportManagedPiUpdate(rt);
     if (!selfUpdate) latest = latestVersion(rt);
   } finally {
@@ -791,7 +795,7 @@ async function replayWindowsExtensions(rt: UpdateRuntime, current: string): Prom
     return await withConnectorWrite(async () => {
       const release = rt.claimUpdatePass();
       try {
-        if (!await updateOperatorExtensions(rt, current)) throw incomplete;
+        if (!await timeUpdatePart("reconcile-replay", () => updateOperatorExtensions(rt, current))) throw incomplete;
         return true;
       } finally { release(); }
     });

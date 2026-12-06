@@ -34,12 +34,56 @@ try {
  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), lastAttemptTiming: timing }));
  recordUpdateCompletion("2.0.0", "updated to 2.0.0", true);
  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).lastAttemptTiming, timing, "a result record keeps the last timing");
- const { withUpdateTiming, updateStep, UPDATE_STEPS } = await import("@cotal-ai/workspace");
+ const { withUpdateTiming, withChildUpdateParts, updateStep, startUpdatePart, timeUpdatePart, updateSnapshotEntries, UPDATE_STEPS, UPDATE_PARTS } = await import("@cotal-ai/workspace");
  await assert.rejects(withUpdateTiming(async () => { updateStep("install"); throw new Error("boom"); }), /boom/);
  const failed = JSON.parse(readFileSync(path, "utf8"));
  assert.equal(failed.lastAttemptTiming.exitCode, 1, "a failed update records its timing");
  assert.deepEqual(Object.keys(failed.lastAttemptTiming.stepsMs), [...UPDATE_STEPS]);
  assert.equal(failed.result, "updated to 2.0.0", "timing leaves the attempt record's own fields alone");
+ // Parts: named pieces of the archives and reconcile steps. Additive: the step names and the existing fields are unchanged.
+ const partNames = ["archives-view", "archives-cache", "reconcile-seed", "reconcile-verify", "reconcile-refresh", "reconcile-replay"];
+ assert.deepEqual([...UPDATE_PARTS], partNames, "the part list is the six names");
+ const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+ assert.doesNotThrow(() => { startUpdatePart("reconcile-seed")(); updateSnapshotEntries(3); }, "a part outside a timed update does nothing");
+ await withUpdateTiming(async () => {
+  updateStep("reconcile");
+  await timeUpdatePart("reconcile-seed", () => wait(30));
+  const end = startUpdatePart("reconcile-verify"); await wait(20); end(); end();
+  await assert.rejects(timeUpdatePart("archives-cache", async () => { await wait(10); throw new Error("part failed"); }), /part failed/);
+  updateSnapshotEntries(7); updateSnapshotEntries(5);
+ });
+ const parted = JSON.parse(readFileSync(path, "utf8")).lastAttemptTiming;
+ assert.deepEqual(Object.keys(parted.partsMs), partNames, "every part name is present, in order");
+ assert.ok(parted.partsMs["reconcile-seed"] >= 25 && parted.partsMs["reconcile-verify"] >= 15 && parted.partsMs["archives-cache"] >= 5, "a timed part is charged, also when it throws");
+ assert.equal(parted.partsMs["archives-view"], 0, "a part this update did not reach is 0");
+ assert.ok(parted.partsMs["reconcile-verify"] < 40, "ending a part twice charges it once");
+ assert.equal(parted.snapshotEntries, 12, "snapshot entries add up");
+ assert.deepEqual(Object.keys(parted).filter(key => !["partsMs", "snapshotEntries"].includes(key)).sort(), ["exitCode", "startedAt", "stepsMs", "totalMs"], "the existing fields are unchanged");
+ assert.deepEqual(Object.keys(parted.stepsMs), [...UPDATE_STEPS], "the step names are unchanged");
+ await withUpdateTiming(async () => { updateStep("latest"); });
+ assert.equal("snapshotEntries" in JSON.parse(readFileSync(path, "utf8")).lastAttemptTiming, false, "an update that took no snapshot records no entry count");
+ // The reconcile of a global update runs in a child process that leaves its parts for its parent to add. A child has no timed update
+ // of its own, so it is called here outside one; inside a timed update the same call only charges that update.
+ await withChildUpdateParts(async () => { await timeUpdatePart("reconcile-seed", () => wait(40)); await timeUpdatePart("reconcile-refresh", () => wait(20)); });
+ const left = JSON.parse(readFileSync(path, "utf8")).lastAttemptTiming;
+ assert.ok(left.partsHandoff && left.partsHandoff.partsMs["reconcile-seed"] >= 35 && left.partsHandoff.partsMs["reconcile-refresh"] >= 15, "the child leaves its parts in the attempt record");
+ assert.deepEqual(Object.keys(left.stepsMs), [...UPDATE_STEPS], "the child leaves the parent's record fields as they were");
+ await withUpdateTiming(async () => {
+  updateStep("reconcile");
+  await timeUpdatePart("reconcile-seed", () => wait(10));
+  // The child ran after this update began.
+  const record = JSON.parse(readFileSync(path, "utf8"));
+  record.lastAttemptTiming.partsHandoff = { at: Date.now() + 1, partsMs: { "reconcile-seed": 40, "reconcile-refresh": 20 } };
+  writeFileSync(path, JSON.stringify(record));
+ });
+ const merged = JSON.parse(readFileSync(path, "utf8")).lastAttemptTiming;
+ assert.ok(merged.partsMs["reconcile-seed"] >= 50 && merged.partsMs["reconcile-refresh"] === 20, "the parent adds the child's parts to its own");
+ assert.equal("partsHandoff" in merged, false, "the hand-off is not kept in the final record");
+ writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), lastAttemptTiming: { ...merged, partsHandoff: { at: 1, partsMs: { "reconcile-seed": 99999 } } } }));
+ await withUpdateTiming(async () => { updateStep("reconcile"); await timeUpdatePart("reconcile-seed", () => wait(5)); });
+ assert.ok(JSON.parse(readFileSync(path, "utf8")).lastAttemptTiming.partsMs["reconcile-seed"] < 1000, "a hand-off from an earlier update is ignored");
+ await withUpdateTiming(async () => { updateStep("reconcile"); await withChildUpdateParts(async () => { await timeUpdatePart("reconcile-seed", () => wait(5)); }); });
+ assert.equal("partsHandoff" in JSON.parse(readFileSync(path, "utf8")).lastAttemptTiming, false, "a call inside a timed update leaves no hand-off");
  writeFileSync(path, "{");
  await withUpdateTiming(async () => { updateStep("latest"); });
  assert.equal(readFileSync(path, "utf8"), "{", "an unreadable attempt record is left as it is and the update still returns");

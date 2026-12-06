@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ensureDirNoSymlink, globalConfigDir } from "@cotal-ai/core";
-import { claimExtensionMutationLock, connectorConfigDir, copyConnectorTree, protectedResolvedDirectory, readUpdateRecovery, updateSnapshotConfig, writeUpdateRecovery } from "@cotal-ai/workspace";
+import { claimExtensionMutationLock, connectorConfigDir, copyConnectorTree, protectedResolvedDirectory, readUpdateRecovery, updateSnapshotConfig, updateSnapshotEntries, writeUpdateRecovery } from "@cotal-ai/workspace";
 import { claimExtensionMutation } from "./ext-mutation.js";
 import { acquireReconcileLock } from "../seed/lock.js";
 
@@ -36,6 +36,7 @@ export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
   let path: string;
   let created: string | undefined;
   const present = new Set<string>();
+  const copied = new Set<string>();
   try {
     if (existing && (dirname(resolve(existing)) !== resolve(config) || !basename(existing).startsWith(".update-snapshot-") || !lstatSync(existing).isDirectory() || lstatSync(existing).isSymbolicLink())) throw new Error("invalid update snapshot directory");
     release = claimWriter(snapshotRoot);
@@ -47,13 +48,18 @@ export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
       if (!existsSync(source)) continue;
       if (!lstatSync(source).isDirectory() || lstatSync(source).isSymbolicLink()) throw new Error(`cannot snapshot non-directory ${source}`);
       present.add(name);
-      copyConnectorTree(source, join(path, name), 0, candidate => !candidate.split(/[\\/]/).at(-1)!.startsWith("reconcile.lock"));
+      copyConnectorTree(source, join(path, name), 0, candidate => {
+        const keep = !candidate.split(/[\\/]/).at(-1)!.startsWith("reconcile.lock");
+        if (keep) copied.add(candidate);
+        return keep;
+      });
     }
   } catch (error) {
     if (process.platform === "win32" && created) try { rmSync(created, { recursive: true, force: true }); }
     catch { /* Preserve the original snapshot failure. */ }
     throw error;
   } finally { release(); lock.release(); }
+  if (!existing) updateSnapshotEntries(copied.size);
   let restored = false;
   return {
     path,

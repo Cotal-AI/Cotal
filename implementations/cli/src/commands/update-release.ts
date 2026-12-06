@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
-import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, updateStep, type OutputWarning } from "@cotal-ai/workspace";
+import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, timeUpdatePart, updateStep, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
 import { releaseArchiveMetadata } from "../lib/release-archive.js";
 import { readUpdatePending } from "../lib/update-pending.js";
@@ -232,7 +232,7 @@ export async function checkReleaseArchives(version: string, rt: UpdateRuntime): 
       const batch = names.slice(offset, offset + 3);
       // Settle every read before validating or removing its shared private cache. Validation below
       // stays in discovery order, including when independent registry requests finish out of order.
-      const manifests = await Promise.allSettled(batch.map(name => rt.npmAsync(["view", `${name}@${version}`, "--json", ...options], cache)));
+      const manifests = await timeUpdatePart("archives-view", () => Promise.allSettled(batch.map(name => rt.npmAsync(["view", `${name}@${version}`, "--json", ...options], cache))));
       offset += batch.length;
       for (const [index, name] of batch.entries()) {
         const spec = `${name}@${version}`;
@@ -258,7 +258,7 @@ export async function checkReleaseArchives(version: string, rt: UpdateRuntime): 
     // Its cache add accepts multiple specs. Bound each group rather than starting npm per archive.
     for (let offset = 0; offset < names.length; offset += 6) {
       const specs = names.slice(offset, offset + 6).map(name => `${name}@${version}`);
-      const archive = await rt.npmAsync(["cache", "add", ...specs, "--json", "--ignore-scripts", ...options], cache);
+      const archive = await timeUpdatePart("archives-cache", () => rt.npmAsync(["cache", "add", ...specs, "--json", "--ignore-scripts", ...options], cache));
       if (archive.status !== 0) throw releaseReadError(archive, `archives for ${specs.join(", ")} could not be downloaded and verified`);
     }
     return pending;
