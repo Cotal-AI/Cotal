@@ -64,6 +64,73 @@ async function ui(operation, ...args) {
 }
 const installed = () => JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version;
 const processBirth = async pid => (await run(node, ['--input-type=module', '-e', `const m = await import(${JSON.stringify(pathToFileURL(join(runtime, 'dist/daemon/lifetime.js')).href)}); process.stdout.write(String(m.processBirth(${Number(pid)}) ?? ''));`])).trim();
+const setupResult = () => {
+  if (!windows) return null;
+  try { return JSON.parse(readFileSync(join(process.env.LOCALAPPDATA, 'CotalSetup/result.json'), 'utf8')); }
+  catch { return null; }
+};
+
+async function observeUpdate({ before, row, originalAgent, identities, peer, first }) {
+  const serviceSamples = [{ at: new Date().toISOString(), value: before }], agentSamples = [], windowSamples = [];
+  let done = false;
+  const safe = async fn => { try { return await fn(); } catch (error) { return { error: error.message }; } };
+  const monitor = async (samples, observe, interval) => {
+    while (!done) {
+      const startedAt = new Date().toISOString();
+      const value = await safe(observe);
+      samples.push({ startedAt, at: new Date().toISOString(), value });
+      await delay(interval);
+    }
+  };
+  const monitors = [
+    monitor(serviceSamples, () => call('daemon', 'status'), 500),
+    monitor(agentSamples, async () => {
+      const text = `hosted-update:${Date.now()}`;
+      return { answered: await peer.exchangeMessage(originalAgent.id, text) === `${started.pid}:${text}` };
+    }, 350),
+    monitor(windowSamples, () => ui('dump'), 1000),
+  ];
+  let setup, version, pressError;
+  try {
+    try { record('occupied update requested', await ui('click', 'restart-update')); }
+    catch (error) { pressError = error; }
+    const deadline = Date.now() + 240_000;
+    do {
+      version = await safe(installed);
+      setup = setupResult();
+      if (pressError) break;
+      if (setup?.toVersion === target && setup.code !== 0) break;
+      const latest = serviceSamples.at(-1)?.value;
+      if (version === target && latest?.ok && latest.result?.state === 'ready' && latest.result.version === target) break;
+      await delay(500);
+    } while (Date.now() < deadline);
+    await delay(3000);
+  } finally { done = true; await Promise.all(monitors); }
+  const after = await safe(() => call('daemon', 'status'));
+  const afterRow = after.result?.managers?.find(item => item.space === fixture.space);
+  const afterAgent = after.result?.agents?.find(item => item.space === fixture.space)?.agents?.find(item => item.id === originalAgent.id);
+  const afterIds = await Promise.all([after.result?.pid, afterRow?.pid, started.pid].map(async pid => ({ pid, birth: pid ? await safe(() => processBirth(pid)) : null })));
+  const lastOld = serviceSamples.filter(sample => sample.value.ok && sample.value.result?.pid === identities[0].pid).at(-1)?.at;
+  const firstNew = serviceSamples.find(sample => sample.value.ok && sample.value.result?.pid !== identities[0].pid)?.at;
+  const repairSeen = windowSamples.some(sample => JSON.stringify(sample.value).includes("Couldn't restart the background service."));
+  const gap = { lastOldAnswer: lastOld ?? null, firstNewAnswer: firstNew ?? null, milliseconds: lastOld && firstNew ? Date.parse(firstNew) - Date.parse(lastOld) : null, repairSeen };
+  record('service answer gap', gap);
+  console.log(`PUBLISHED_UPDATE_SERVICE_GAP: ${JSON.stringify(gap)}`);
+  const finalApp = await safe(() => ui('describe'));
+  const same = (index) => identities[index].pid === afterIds[index].pid && identities[index].birth === afterIds[index].birth;
+  const finalEcho = await safe(async () => await peer.exchangeMessage(originalAgent.id, 'hosted-update:after') === `${started.pid}:hosted-update:after`);
+  const verdicts = [
+    { part: 'APP', green: version === target && finalApp.visible && finalApp.pid !== first.pid, before: { version: previous, app: first }, after: { version, app: finalApp }, reason: setup?.code === 20 ? 'setup refused, code 20, agents running' : undefined },
+    { part: 'AGENT', green: same(2) && afterAgent?.lifecycleUid === originalAgent.lifecycleUid && finalEcho === true && agentSamples.every(sample => sample.value.answered === true), before: { ...identities[2], id: originalAgent.id, lifecycleUid: originalAgent.lifecycleUid }, after: { ...afterIds[2], id: afterAgent?.id, lifecycleUid: afterAgent?.lifecycleUid, finalEcho, missedExchanges: agentSamples.filter(sample => sample.value.answered !== true).length } },
+    { part: 'MANAGER', green: same(1) && afterRow?.instanceId === row.instanceId && afterRow?.state === 'answering', before: { ...identities[1], instanceId: row.instanceId }, after: { ...afterIds[1], instanceId: afterRow?.instanceId, state: afterRow?.state } },
+    { part: 'SERVICE', green: same(0) && after.ok && after.result?.state === 'ready' && version === target, before: { ...identities[0], version: before.result.version }, after: { ...afterIds[0], version: after.result?.version, state: after.result?.state } },
+  ];
+  for (const verdict of verdicts) console.log(`PUBLISHED_UPDATE_${verdict.part}_${verdict.green ? 'GREEN' : 'RED'}: ${JSON.stringify(verdict)}`);
+  writeFileSync(join(out, 'continuity.json'), JSON.stringify({ verdicts, serviceSamples, agentSamples, windowSamples, gap, setup }, null, 2));
+  const red = verdicts.filter(verdict => !verdict.green);
+  if (pressError) { stage = 'prerequisite'; throw pressError; }
+  assert.equal(red.length, 0, red.map(verdict => `${verdict.part}: ${verdict.reason ?? JSON.stringify({ before: verdict.before, after: verdict.after })}`).join('; '));
+}
 
 async function publishedInstaller() {
   const name = windows ? `Cotal_${previous}_x64-setup.exe` : `Cotal_${previous}_${process.arch === 'arm64' ? 'aarch64' : 'x64'}.app.tar.gz`;
@@ -140,17 +207,8 @@ try {
   await until('published target offered', () => ui('text', 'settings-update-summary'), text => text.includes(target) && text.includes('Download update'));
   await ui('click', 'restart-update');
   await until('published target downloaded and verified', () => ui('text', 'settings-update-summary'), text => text.includes(target) && text.includes('downloaded and verified'));
-  record('occupied update requested', await ui('click', 'restart-update'));
   stage = 'product';
-  await until('published app installed while occupied', installed, value => value === target, 240_000);
-  await until('updated app visible', () => ui('describe'), value => value.visible && value.pid !== first.pid);
-  const after = await until('original service and Manager still answering', () => call('daemon', 'status'), reply => reply.ok && reply.result.pid === before.result.pid && reply.result.managers?.some(item => item.space === fixture.space && item.instanceId === manager.instanceId && item.pid === row.pid && item.state === 'answering'));
-  for (const identity of identities) assert.equal(await processBirth(identity.pid), identity.birth);
-  const agents = after.result.agents?.find(item => item.space === fixture.space);
-  assert.ok(agents?.state === 'read' && agents.agents.some(item => item.id === originalAgent.id && item.lifecycleUid === originalAgent.lifecycleUid), 'Original agent no longer appears connected');
-  assert.equal(await peer.exchangeMessage(originalAgent.id, 'hosted-update:after'), `${started.pid}:hosted-update:after`);
-  record('occupied process identities after update', identities);
-  record('published update continuity confirmed', { target, identities });
+  await observeUpdate({ before, row, originalAgent, identities, peer, first });
 } catch (error) {
   primaryError = error;
   let screen;
