@@ -268,7 +268,7 @@ async function suite(): Promise<void> {
   const malformedRun = startHost(malformed);
   const malformedCode = await Promise.race([malformedRun.exited, wait(15_000).then(() => "timeout" as const)]);
   check("a malformed manifest refuses before any lane is opened", typeof malformedCode === "number" && malformedCode !== 0
-    && malformedRun.text().includes("version must be 1") && lanesUp(malformedRun) === 0, { code: malformedCode });
+    && malformedRun.text().includes('a list of space names is version 1, so set "version": 1') && lanesUp(malformedRun) === 0, { code: malformedCode, tail: malformedRun.text().slice(-400) });
   const afterMalformed = await lease(look);
   check("malformed manifest startup leaves the live holder and its delivery intact", afterMalformed?.holder === holderOf(h1)
     && afterMalformed.incarnation === first?.incarnation && await ask());

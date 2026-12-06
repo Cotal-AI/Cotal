@@ -187,6 +187,9 @@ export interface DeliveryLaneOptions {
    *  of an eviction is kicked through the host (`kick-authority.ts`). Without it, the lane kicks with
    *  the space's own stored connection evictor, as a single-space daemon does. */
   kickAuthority?: KickAuthority;
+  /** The endpoints this lane serves besides delivery, as `--serve` names them for one space. Checked at
+   *  open, so an unknown name refuses this lane alone. */
+  serve?: readonly string[];
 }
 
 /** A delivery lane, with the native bindings of its data-account connections. */
@@ -207,7 +210,10 @@ export interface DeliveryLane extends SpaceLane {
  * releases the lease and closes every connection the lane holds.
  */
 export async function openDeliveryLane(options: DeliveryLaneOptions): Promise<DeliveryLane> {
-  const values: Values = { space: options.space, server: options.server, ...(options.rootNamed ? { root: options.root } : {}), ...(options.tls ? { tls: "" } : {}) };
+  const values: Values = {
+    space: options.space, server: options.server, ...(options.rootNamed ? { root: options.root } : {}), ...(options.tls ? { tls: "" } : {}),
+    ...(options.serve !== undefined && options.serve.length > 0 ? { serve: options.serve.join(",") } : {}),
+  };
   let releaseOnStartupFailure: (() => Promise<void>) | undefined;
   try {
     const started = await runStartedDelivery(

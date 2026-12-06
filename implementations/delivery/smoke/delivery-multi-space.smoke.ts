@@ -16,6 +16,9 @@
  *    manifest keeps the live lanes, and re-adding the space opens its lane again;
  *  - a lane whose lease another daemon takes stops alone, is retried, and reopens once the lease is
  *    free, with the other lanes serving throughout;
+ *  - a version 2 manifest gives each lane its own `serve`: a lane asked for artifacts binds it, a
+ *    changed `serve` reopens that lane alone, an unknown endpoint name or a store that refuses refuses
+ *    that lane alone, and a rewrite back to version 1 serves no endpoint;
  *  - SIGTERM releases every lane's lease before the process exits;
  *  - a space provisioned with no connection evictor evicts a live principal through the host's one
  *    kick authority, minted from the system-account signing seed another space on the root retained,
@@ -47,13 +50,13 @@ import { parseArgs } from "node:util";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator, NoRespondersError, RequestError, type NatsConnection } from "@nats-io/transport-node";
 import {
-  CotalEndpoint, CONTROL_DELIVERY, DEV_OWNER, MEMBERSHIP_INBOX_PREFIX, composeSpaceAuth, controlServiceSubject, createBrokerAuth,
+  ARTIFACTS_ENDPOINT, CotalEndpoint, CONTROL_DELIVERY, DEV_OWNER, MEMBERSHIP_INBOX_PREFIX, composeSpaceAuth, controlServiceSubject, createBrokerAuth,
   createSpaceAccountAuth, deliveryLeaseHolderFor, isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid,
   membershipBucket, mintMembershipObserverCreds, newIdentity, observePrincipalLivenessWithCreds, principalKey, probeServedCert, provisionAgent, reconcileSpaceMemoryBuckets,
   serverConfig, setupSpaceStreams, startMembershipFeed, type CotalMessage, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
-  DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, authDir, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey,
+  ARTIFACT_STORE_BINDING_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, authDir, bootstrapDaemonEndpoint, daemonEndpointKey, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey,
   membershipObserverCredsKey, membershipRwCredsKey, recordMesh, remintDaemonCreds, retainSystemSigningSeed, saveSpaceAuth, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { hostKickAuthority } from "../src/kick-authority.js";
@@ -409,6 +412,7 @@ async function suite(): Promise<void> {
   refused(["--spaces", manifest, "--server", servers, "--creds", join(root, "x.creds")], "--creds belongs to a single-space daemon", "--creds with --spaces refuses");
   refused(["--spaces", manifest, "--server", servers, "--dev-mint"], "--dev-mint belongs to a single-space daemon", "--dev-mint with --spaces refuses");
   refused(["--spaces", manifest, "--server", servers, "--shards", "2"], "--shards belongs to a single-space daemon", "--shards with --spaces refuses");
+  refused(["--spaces", manifest, "--server", servers, "--serve", "artifacts"], "a lane serves the endpoints its manifest entry names in \"serve\"", "--serve with --spaces refuses and names the manifest's serve field");
   refused(["pending", "scout", "--spaces", manifest, "--server", servers], "takes no \"pending\"", "deliver pending with --spaces refuses");
   const warned = cotalSync(["deliver", "--spaces", manifest]);
   check("the deprecation warning keeps cotal deliver for --spaces instead of naming the preset", warned.text.includes("`cotal service start delivery` has no --spaces yet, so keep `cotal deliver` for this run until it does."), warned.text);
@@ -584,6 +588,53 @@ async function suite(): Promise<void> {
   const dLines = host.text().slice(dMark).split("\n").filter((l) => l.startsWith(`[${D}] `));
   check("D's connections were untouched by A's renewal and B's churn", JSON.stringify(dAfter) === JSON.stringify(dBefore), { dBefore, dAfter });
   check("D logged nothing while A renewed and B churned", dLines.length === 0, dLines);
+
+  // ---- per-lane serve, through a version 2 manifest --------------------------------------------
+  {
+    const laneLines = (space: string) => host.text().split("\n").filter((line) => line.startsWith(`[${space}] `));
+    const opensOf = (space: string) => laneLines(space).filter((line) => line.includes("✓ delivery lane up")).length;
+    const serveState = async (i: number): Promise<{ ok: boolean; bound?: boolean; error?: string }> => {
+      const id = newIdentity();
+      const ep = new CotalEndpoint({ space: names[i]!, servers, creds: await mintCreds(auths[i]!, id, "endpoint-evictor", { expiresInSeconds: 120 }),
+        card: { id: id.id, name: "serve-probe", kind: "endpoint" }, channels: [], consume: false, watchChannels: false, watchPresence: false, registerPresence: false });
+      ep.on("error", () => {});
+      try {
+        await ep.start();
+        const r = await ep.requestDeliveryAdmin("serveState", { endpoint: ARTIFACTS_ENDPOINT }, 10_000);
+        return r.ok ? { ok: true, bound: (r.data as { bound?: boolean }).bound } : { ok: false, error: r.error };
+      } catch (e) { return { ok: false, error: (e as Error).message }; } finally { await ep.stop().catch(() => {}); }
+    };
+    const before = { a: opensOf(A), b: opensOf(B), d: opensOf(D) };
+    // A serves artifacts; B is the same as under version 1; D names an endpoint nobody serves.
+    writeManifest(JSON.stringify({ version: 2, spaces: [{ space: A, serve: ["artifacts"] }, { space: B }, { space: D, serve: ["nope"] }] }));
+    const aReopened = await until(() => opensOf(A) === before.a + 1, 60_000);
+    const dRefused = await until(() => host.text().includes(`delivery host: space "${D}" could not be served (`) && host.text().includes("--serve nope: this daemon serves only artifacts"), 60_000);
+    check("a version 2 manifest that changes only A's serve reopens A alone, and B, whose settings are the version 1 default, keeps its lane",
+      aReopened && opensOf(B) === before.b, { before, after: { a: opensOf(A), b: opensOf(B) } });
+    check("an unknown endpoint name refuses that lane alone, by name, at its open", dRefused, host.text().slice(-1500));
+    await bootstrapDaemonEndpoint({ auth: auths[0]!, servers, space: A, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+    const [stateA, stateB] = await Promise.all([serveState(0), serveState(1)]);
+    check("the lane asked to serve artifacts binds it, registered by the root's signer as for a single-space daemon; the other lane serves no artifacts",
+      stateA.ok && stateA.bound === true && !(stateB.ok && stateB.bound === true), { stateA, stateB });
+    check("the lanes not changed keep serving their control rails", await askB() && await askA());
+
+    // A store that refuses: B is bound to a store nobody registered and asked to serve artifacts.
+    await store.put(daemonEndpointKey(B, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_BINDING_KIND), "unregistered");
+    writeManifest(JSON.stringify({ version: 2, spaces: [{ space: A, serve: ["artifacts"] }, { space: B, serve: ["artifacts"] }, { space: D }] }));
+    const bRefused = await until(() => host.text().includes(`delivery host: space "${B}" could not be served (`) && host.text().includes('no artifact store "unregistered" is registered'), 60_000);
+    const dBack = await until(async () => await askD(), 60_000);
+    check("a lane whose artifact store refuses is refused alone, naming the store, while A keeps artifacts bound and D comes back",
+      bRefused && dBack && (await serveState(0)).bound === true, host.text().slice(-1500));
+    await store.delete(daemonEndpointKey(B, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_BINDING_KIND));
+
+    // Back to version 1: no lane serves an endpoint, and every lane is up again.
+    const aOpens = opensOf(A);
+    writeManifest(manifestOf([A, B, D]));
+    const allBack = await until(async () => opensOf(A) === aOpens + 1 && await askB() && await askD(), 90_000);
+    const stateAfter = await serveState(0);
+    check("rewriting the manifest back to version 1 removes A's serve, reopening A alone without artifacts, and every lane serves again",
+      allBack && !(stateAfter.ok && stateAfter.bound === true), { stateAfter, tail: host.text().slice(-800) });
+  }
 
   // ---- SIGTERM releases every lease --------------------------------------------------------------
   host.child.kill("SIGTERM");
