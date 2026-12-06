@@ -1,6 +1,8 @@
 name: Released app request timing
 on:
   workflow_dispatch:
+  push:
+    branches: [scratch/app-request-timing]
 permissions:
   contents: read
 jobs:
