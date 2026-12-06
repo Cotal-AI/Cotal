@@ -12,6 +12,7 @@ import { xmlText } from "./install-xml.js";
 import { windowsArgument } from "./install-win32.js";
 import { readWindowsActivation, saveWindowsActivation } from "./update-windows-result.js";
 import { installedGenerationVersion } from "./generation.js";
+import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
 interface WindowsUpdateReceipt {
   v: 1; nonce: string; name: string; source: string; sha256: string; argv: string[]; bootId: number; failures: number;
@@ -21,7 +22,7 @@ const receiptPath = () => join(homeCotalDir(), "update-windows.json");
 const pausePath = () => join(homeCotalDir(), "update-windows-paused.json");
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 const system32 = (...parts: string[]) => join(process.env.SystemRoot ?? "C:\\Windows", "System32", ...parts);
-const powershell = (script: string, env: Record<string, string> = {}): string => execFileSync(system32("WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { env: { ...process.env, ...env }, timeout: 20_000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true }).replace(/^\uFEFF/, "").trim();
+const powershell = (script: string, env: Record<string, string> = {}): string => execFileSync(system32("WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(windowsPowerShellModules("Utility", "Management", "Security") + script, "utf16le").toString("base64")], { env: { ...process.env, ...env }, timeout: 20_000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true }).replace(/^\uFEFF/, "").trim();
 
 /** Require physical private state and no broad write authority before reading a custody record. */
 function protect(path: string): void {

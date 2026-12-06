@@ -8,6 +8,7 @@ import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import { system32 } from "./install-win32.js";
 import { nativeRun } from "./install-native-run.js";
 import type { NativeResult } from "./install.js";
+import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
 const REFUSAL: Record<EndpointProblemCode, { code: "UNSUPPORTED" | "TARGET_UNAVAILABLE" | "CONFLICT" | "PERMISSION_DENIED"; remedy?: string | ((home?: string) => string) }> = {
   UNSUPPORTED_PLATFORM: { code: "UNSUPPORTED" },
@@ -131,7 +132,7 @@ function windowsServiceEnvironment(read: WindowsAccountValues | undefined): Map<
 
 /** Read raw registry values without expanding them against the calling shell. */
 const READ_WINDOWS_HOME = [
-  "$ErrorActionPreference = 'Stop'",
+  windowsPowerShellModules("Utility"),
   "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false, $true)",
   "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
   "$machine = [Microsoft.Win32.Registry]::LocalMachine",

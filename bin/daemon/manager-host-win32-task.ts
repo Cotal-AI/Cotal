@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { windowsUserSid } from "@cotal-ai/seat";
 import { system32, windowsArgument } from "./install-win32.js";
+import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
 const exec = promisify(execFile);
 
@@ -21,8 +22,7 @@ type Instance = { pid: number; invocation: string; session: number };
 
 /** Check the task definition before any action, including deletion of an inactive task. */
 export async function managerTask(task: ManagerTask, operation: "inspect" | "start" | "delete"): Promise<Instance[] | undefined> {
-  const script = `
-$ErrorActionPreference='Stop'
+  const script = `${windowsPowerShellModules("Utility", "Management")}
 $s=New-Object -ComObject Schedule.Service
 $s.Connect()
 $folder=$s.GetFolder('\\')
