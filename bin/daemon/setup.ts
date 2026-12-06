@@ -25,7 +25,7 @@ import { exchangeDesktopRequest } from "./desktop.js";
 import { reportWhileWaiting } from "./setup-wait.js";
 import type { PeerPid, PeerUid } from "./endpoint.js";
 import type { HostedManager, LoginPrompt, LoginResult, RegisterResult, ServiceConnectionState } from "./protocol.js";
-import { applyInstall, installationOwner, installedDaemonIdentity, planInstall, planUninstall, planInstalledPathRefresh, startInstalled, restartInstalled, unitReceiptFile } from "./install.js";
+import { applyInstall, installationOwner, installedDaemonIdentity, planInstall, planUninstall, planInstalledPathRefresh, resumeInterruptedServiceChange, startInstalled, restartInstalled, unitReceiptFile } from "./install.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { claimSuspendableDaemonClosure } from "./startup-recovery.js";
 import { fromRegister } from "./service.js";
@@ -151,6 +151,7 @@ async function refuseUnsupervisedDaemon(opts: InstallOptions): Promise<void> {
 }
 
 async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupStep[]) {
+  await resumeInterruptedServiceChange(opts.paths, opts.daemonHome);
   let unit = installedUnitForSetup(opts.paths, opts.daemonHome);
   let restartedForVersion = false;
   let outcome: string, detail: string;
@@ -324,6 +325,7 @@ export function listSavedSetupAccounts(dir: string) {
 
 /** Connect this computer to an account without changing any space intent. */
 export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSeconds"> & { idp: string; existingSignInOnly?: boolean }): Promise<AccountSetupResult> {
+  await resumeInterruptedServiceChange(opts.paths, opts.daemonHome);
   const steps: SetupStep[] = [];
   const reportSignIn = (outcome: string, detail: string) => {
     const step: SetupStep = { step: "sign-in", outcome, detail };
