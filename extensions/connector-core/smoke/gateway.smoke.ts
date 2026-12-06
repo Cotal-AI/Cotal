@@ -193,10 +193,11 @@ const http = createServer(async (req, res) => {
   const account = token ? BEARERS[token] : undefined;
   const auth: AuthInfo | undefined = account ? { token: token!, clientId: "smoke", scopes: [], extra: { account } } : undefined;
   // /mcp-selection is the same embedder with permission requests turned on, as Cotal Cloud serves it.
-  const selection = req.url === "/mcp-selection";
+  const selection = req.url === "/mcp-selection" || req.url === "/mcp-selection-labels";
   await handleGatewayRequest(req.url === "/mcp-viewer" ? viewerHost : host, {
     req, res, body: req.method === "POST" ? await readBody(req) : undefined,
     waitSeconds: WAIT, approvalHoldSeconds: 3, approvalResume: true, selection,
+    ...(req.url === "/mcp-selection-labels" ? { conversationDisplayLabels: true } : {}),
     ...(req.url === "/mcp-space" ? { space: true } : {}),
     ...(req.url === "/mcp-manager" ? { tools: managerTools } : {}), ...(auth ? { auth } : {}),
   });
@@ -218,6 +219,25 @@ const call = async (client: Client, name: string, args: Record<string, unknown>)
   const r = (await client.callTool({ name, arguments: args })) as { content?: { type: string; text?: string }[]; isError?: boolean };
   return { text: (r.content ?? []).map((c) => c.text ?? "").join("\n"), isError: r.isError === true };
 };
+
+async function checkDisplayLabelSelection() {
+  const proposal = { v: 1, channels: [{ channel: "lobby", access: "read" }], role: null, capabilities: ["tags"], endpoints: [] };
+  const args = { name: "approval_probe", channels: proposal.channels, capabilities: proposal.capabilities };
+  const withoutLabels = await clientFor("tok-a", selectionUrl);
+  const withLabels = await clientFor("tok-a", new URL("/mcp-selection-labels", selectionUrl));
+  const offered = async (client: Client) => {
+    const tool = (await client.listTools()).tools.find(t => t.name === "cotal_connect");
+    return (tool?.inputSchema.properties?.capabilities as { items?: { enum?: string[] } })?.items?.enum;
+  };
+  assert.deepEqual(await offered(withoutLabels), ["spawn", "run", "artifacts"]);
+  const before = opened.length;
+  const refused = await call(withoutLabels, "cotal_connect", args);
+  check("a gateway without issuer support refuses tags before opening", refused.isError && opened.length === before && refused.text.includes("capabilities"), refused);
+  assert.deepEqual(await offered(withLabels), ["spawn", "run", "artifacts", "tags"]);
+  const pending = await call(withLabels, "cotal_connect", args);
+  assert.deepEqual(selections.get("acct_a/approval_probe"), proposal);
+  check("an opted-in gateway passes tags only as a proposal", !pending.isError && pending.text.includes('"status":"pending"') && !idOf(pending), pending);
+}
 
 async function sleepingTools(client: Client, connectionId: string): Promise<void> {
   const nc = await connect({ servers });
@@ -1104,6 +1124,7 @@ try {
   check("the other account's connection keeps working", !stillB.isError && stillB.text.includes("ready"), stillB);
 
   await httpManagerTools();
+  await checkDisplayLabelSelection();
   console.log(`\nGATEWAY TESTS PASSED ✅  (${pass} checks)`);
 } catch (e) {
   failure = e;

@@ -36,6 +36,7 @@ type Selection = { channels: { channel: string; access: string }[]; role: string
 type Approval = { id: string; url: string; expiresAt: string; state: "pending" | "approved" | "denied" | "expired" | "issued" | "refused";
   digest: string; proposed: Selection | null; approved?: Selection; decidedAt?: string; material?: Record<string, any>; refusal?: Record<string, unknown> };
 let base = "", advertise: "v1" | "absent" | "old" = "v1", tamper = "";
+let advertiseDisplayLabels = false;
 let authenticated = 0, issued = 0, deletes = 0;
 let failure: { status: number; body: unknown } | undefined;
 let nonJsonFailure = false;
@@ -57,6 +58,7 @@ const bundle = () => ({ space: SPACE, server: "nats://127.0.0.1:1", tlsRequired:
   policy: { events: "required" as const }, sentinelCreds: "fixture-sentinel",
   cloudCapabilities: { conversationIdentity: { version: 1, url: `${base}/api/spaces/${SPACE}/conversation-identities` },
     conversationIdentitySelection: { version: 1 },
+    ...(advertiseDisplayLabels ? { conversationDisplayLabels: { version: 1 } } : {}),
     ...(advertise === "absent" ? {} : { connectionApproval: { version: advertise === "old" ? 2 : 1 } }) },
 });
 /** The person's decision in the authenticated page: the fixture records it, the client is never told. */
@@ -86,6 +88,8 @@ const server = createServer({ key, cert: ca }, async (req, res) => {
     const digest = canonicalJson(body);
     let a = approvals.get(body.requestId);
     if (a && a.digest !== digest) return send(409, { error: "requestId reused with a different request" });
+    if (tamper === "old-issuer" && body.selection?.capabilities.includes("tags"))
+      return send(400, { error: "unsupported capability" });
     const taken = enforceNames && [...approvals.values()].some((previous) => previous.material &&
       JSON.parse(previous.digest).label.toLowerCase() === body.label.toLowerCase() && !retiredActors.has(previous.material.actor));
     const terminal = terminalNameRefusals && req.headers["cotal-conversation-refusals"] === "1";
@@ -142,6 +146,7 @@ const server = createServer({ key, cert: ca }, async (req, res) => {
     if (tamper === "null-approved") answer.approval.approved = null, answer.grant = contractGrant(answer.actor, null);
     if (tamper === "second-precision") answer.approval.decidedAt = answer.approval.decidedAt.replace(/\.\d{3}Z$/, "Z");
     if (tamper === "pre-contract") delete answer.approval;
+    if (tamper === "drops-tags") answer.grant.scope = [];
     return send(status, answer);
   }
   if (req.method === "DELETE") {
@@ -783,7 +788,74 @@ try {
     assert.deepEqual(JSON.parse(readFileSync(preserved, "utf8")), record);
     enforceNames = false;
   });
-  assert.equal(assertions, 51);
+  movedRegistration = undefined;
+  recordMesh({ space: SPACE, server: target.server, root: target.root, mode: "user", origin: "manual", ts: new Date().toISOString(),
+    userAuth: target.userAuth, policy: target.policy });
+  saveIdpSession(home, `${base}/idp`, { token: "isolated-fixture-human-session", sub: "isolated-human", expiresAt: Math.floor(Date.now() / 1000) + 600 });
+  advertiseDisplayLabels = true;
+  const tags = { ...edited, capabilities: ["tags"] };
+  const tagRequest = () => provisionUserApp(target, "labels", "session-labels", true, tags);
+  const pendingTags = await pendingOf(tagRequest());
+  await check("an approval request carries the exact selected tags on the wire", () => {
+    assert.deepEqual(pendingTags.proposed, tags);
+    const body = posts.at(-1)!;
+    assert.match(body.tokenHash, /^[a-f0-9]{64}$/);
+    assert.deepEqual(body, { v: 1, label: "labels", requestId: pendingTags.requestId, tokenHash: body.tokenHash, selection: tags });
+  });
+  decide(pendingTags.requestId, { approve: tags });
+  await check("a saved tags request is retained without replay when discovery withdraws support", async () => {
+    advertiseDisplayLabels = false;
+    const before = { authenticated, issued };
+    try { await assert.rejects(tagRequest(), { message: "the selected mesh does not advertise display labels for conversation approval; no identity was requested" }); }
+    finally { advertiseDisplayLabels = true; }
+    assert.deepEqual({ authenticated, issued }, before);
+    assert(savedFor(pendingTags.requestId));
+  });
+  await check("an older approval issuer refuses the selected capability without issuing a grant", async () => {
+    tamper = "old-issuer";
+    const before = issued;
+    try { await assert.rejects(tagRequest(), { message: "conversation identity creation answered HTTP 400; its original request was retained" }); }
+    finally { tamper = ""; }
+    assert.equal(issued, before);
+    assert(savedFor(pendingTags.requestId));
+  });
+  await check("an issued grant that drops approved tags cannot report a successful connection", async () => {
+    tamper = "drops-tags";
+    try { await assert.rejects(tagRequest(), { message: "conversation identity grant is not the exact grant the person approved" }); }
+    finally { tamper = ""; }
+    const record = JSON.parse(readFileSync(savedFor(pendingTags.requestId)!, "utf8"));
+    assert.equal(record.state, "creating");
+    assert.deepEqual(record.remote.approval, { pending: pendingTags.approval });
+    assert.equal(record.remote.material, undefined);
+  });
+  await check("a deciding person can omit the proposed tags from the exact grant", async () => {
+    const request = () => provisionUserApp(target, "omit-labels", "session-omit-labels", true, tags);
+    const pending = await pendingOf(request());
+    decide(pending.requestId, { approve: edited });
+    const result = await connected(request());
+    assert.deepEqual(result.grant, contractGrant(result.env.COTAL_ACTOR!, edited));
+    assert.equal(result.env.COTAL_CAPABILITIES, undefined);
+    await retireUserApp(result.retire.dir);
+  });
+  await check("an old approval retry cannot gain tags from changed decision and grant fields", async () => {
+    advertiseDisplayLabels = false;
+    const request = () => provisionUserApp(target, "old-labels", "session-old-labels", true);
+    const { requestId } = await pendingOf(request());
+    decide(requestId, { approve: EMPTY });
+    const before = await connected(request());
+    advertiseDisplayLabels = true;
+    const material = approvals.get(requestId)!.material!;
+    const original = structuredClone(material);
+    material.approval.approved.capabilities = ["tags"];
+    material.grant.scope = ["tags"];
+    try {
+      await assert.rejects(request(), {
+        message: "conversation identity replay changed its saved lifecycle or grant",
+      });
+    } finally { approvals.get(requestId)!.material = original; }
+    assert.deepEqual(await connected(request()), before);
+  });
+  assert.equal(assertions, 57);
   console.log(`conversation-approval-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -1,19 +1,21 @@
 /** Run after building. Real device login, built CLI, auth daemon, and broker. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { toNodeHandler } from "better-auth/node";
 import { bearer, deviceAuthorization, jwt } from "better-auth/plugins";
 import { decodeJwt } from "jose";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { createSpaceAuth, dialerFor, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, resolveService, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
+import { AUTH_ENDPOINT, createSpaceAuth, dialerFor, epRequestSubject, invokeCommand, isPublishPermissionDenied,
+  mintLifecycleUid, newIdentity, registryListingCaller, resolveService, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
 import { authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
@@ -22,6 +24,9 @@ import { openAuthorityClient } from "../src/authority-client.js";
 import { loadAuthServiceInfo, loadCalloutAuth, loadServiceKeys } from "../src/store.js";
 import { approveDevice } from "./_device-approval.js";
 import { checkDisplayLabelBrokerFaults } from "./_display-label-broker-faults.js";
+import { labelPermissionDenied } from "../src/display-label-authority.js";
+import { chatHolderHash } from "../src/chat-session-authority.js";
+import { openPublishDenialWatch } from "../../../packages/core/src/endpoint-publish-denial.js";
 
 const suite = createSuite();
 const run = promisify(execFile);
@@ -81,22 +86,35 @@ async function connectAs(person: Awaited<ReturnType<typeof signUp>>, caller: EpC
 }
 
 async function connectIssued(caller: EpCaller, proof: Record<string, string>) {
-  const info = loadAuthServiceInfo(dir)!;
-  const exchange = await fetch(`${info.url}/exchange`, {
-    method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` },
-    body: JSON.stringify(proof),
-  });
-  assert.equal(exchange.status, 200, "the real auth exchange must accept the person");
-  const { token } = await exchange.json() as { token: string };
   const sentinelCreds = (await loadCalloutAuth(store, space))!.sentinelCreds;
-  const opts = standaloneConnectOpts({ bearer: token, sentinelCreds, tls: false });
-  const nc = await dialerFor(server)({ ...opts, servers: server, reconnect: false });
-  connections.push(nc);
+  const { token } = await postAuth<{ token: string }>("/exchange", proof);
+  const { nc, opts } = await connectBearer(token, sentinelCreds);
   const issued = await registryListingCaller(nc, space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
   assert.ok(issued, "ordinary user-auth listing issuance already exists");
   const service = await resolveService(nc, space, "auth", caller, { optionalCommands: commands, commands, deadlineMs });
   return { nc, issued, service, call: (command: string, args: Record<string, unknown>, useIssued = true) =>
     invokeCommand(nc, space, service, command, args, { deadlineMs, noInstanceRepair: true, ...(useIssued ? { caller: issued } : {}) }) };
+}
+
+function sendAuth(path: string, proof: Record<string, unknown>, headers?: Record<string, string>) {
+  const info = loadAuthServiceInfo(dir)!;
+  return fetch(`${info.url}${path}`, {
+    method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}`, ...headers },
+    body: JSON.stringify(proof),
+  });
+}
+
+async function postAuth<T>(path: string, proof: Record<string, unknown>): Promise<T> {
+  const response = await sendAuth(path, proof);
+  assert.equal(response.status, 200, `${path} must accept the fixture proof`);
+  return await response.json() as T;
+}
+
+async function connectBearer(token: string, sentinelCreds: string) {
+  const opts = standaloneConnectOpts({ bearer: token, sentinelCreds, tls: false });
+  const nc = await dialerFor(server)({ ...opts, servers: server, reconnect: false });
+  connections.push(nc);
+  return { nc, opts };
 }
 
 const connections: Awaited<ReturnType<ReturnType<typeof dialerFor>>>[] = [];
@@ -137,18 +155,85 @@ async function checkPrivateNamespace(nc: Awaited<ReturnType<typeof connectAs>>["
   }
 }
 
-async function checkManaged(parent: EpCaller) {
-  const { owner } = parent, actor = newIdentity().id, uid = mintLifecycleUid();
+async function checkManaged(parent: EpCaller, mode: "root" | "alias" | "conversation") {
+  const { owner } = parent;
+  const actor = mode === "conversation" ? `pa_${"b".repeat(26)}` : newIdentity().id;
+  const uid = mintLifecycleUid();
   const grant = await cotalAuthProvider.grantAgent({ store, dir, space, broker: { server }, owner, actor,
     lifecycleUid: uid, scope: ["tags"], allowSubscribe: [channel], allowPublish: [],
-    parent: `${owner}.${parent.actor}`, custody: { kind: "foreground" }, fresh: true });
+    ...(mode === "alias" ? { parent: `${owner}.${parent.actor}` } : {}), custody: { kind: "foreground" }, fresh: true });
   try {
     const managed = await connectIssued({ owner, actor, uid }, { owner, actor, actorToken: grant.actorToken });
-    const result = await managed.call("label-add", { channel, tag: "managed" });
-    suite.check("the real managed exchange can edit with delegated tags", result.reply.ok &&
-      (result.reply.data as { status?: unknown }).status === "stored", result.reply);
+    const { reply } = await managed.call("label-add", { channel, tag: mode === "conversation" ? "unapproved" : "managed" });
+    const expected = mode === "root"
+      ? { v: 1, id: reply.id, ok: true, data: { channel, labelVersion: 5, status: "stored" } }
+      : { v: 1, id: reply.id, ok: false, error: { code: "permission-denied", message: labelPermissionDenied, outcome: "not-executed" } };
+    const cells = {
+      root: "a managed caller rooted directly at the operator can edit with tags",
+      alias: "a managed caller with an alias-only parent cannot edit with tags",
+      conversation: "a conversation-shaped grant without an approval binding cannot edit with tags",
+    };
+    suite.check(cells[mode], isDeepStrictEqual(reply, expected), reply);
     await managed.nc.close();
   } finally { await cotalAuthProvider.revokeAgent({ dir, owner, actor, lifecycleUid: uid }); }
+}
+
+async function checkOldConversation({ owner, actor: parent }: EpCaller) {
+  const actor = `pa_${"a".repeat(26)}`;
+  const lifecycleUid = mintLifecycleUid();
+  const grant = { scope: [], role: null, allowSubscribe: [channel], allowPublish: [], subscribe: [], endpoints: [] };
+  const { actorToken } = await cotalAuthProvider.grantAgent({ store, dir, space, broker: { server }, owner, actor, lifecycleUid,
+    scope: grant.scope, allowSubscribe: grant.allowSubscribe, allowPublish: grant.allowPublish,
+    parent: `${owner}.${parent}`, custody: { kind: "foreground" }, fresh: true });
+  const proof = { owner, actor, actorToken };
+  try {
+    const managed = await connectIssued({ owner, actor, uid: lifecycleUid }, proof);
+    const label = managed.call("label-add", { channel, tag: "no-write" });
+    const refusal = await label.then(result => result.reply, (error: unknown) => {
+      const { code, outcome } = error as { code?: string; outcome?: string };
+      return { code, outcome };
+    });
+    suite.check("the existing pa_ lifecycle without tags cannot add a label", isDeepStrictEqual(refusal, { code: "permission-denied", outcome: "not-executed" }), refusal);
+    for (const [label, scope, status, result] of [
+      ["exact resume of a grant without tags mints nothing", [], 200, "resumed"],
+      ["resume cannot add tags to an existing grant", ["tags"], 401, "refused"],
+    ] as const) {
+      const response = await sendAuth("/exchange", { ...proof, conversationResume: { v: 1, lifecycleUid, grant: { ...grant, scope } } }, { "cotal-conversation-resume": "1" });
+      const answer = { status: response.status, body: await response.json() as unknown };
+      suite.check(label, isDeepStrictEqual(answer, { status, body: { v: 1, lifecycleUid, status: result } }));
+    }
+    await managed.nc.close();
+  } finally { await cotalAuthProvider.revokeAgent({ dir, owner, actor, lifecycleUid }); }
+}
+
+async function checkRestrictedBearers(parent: EpCaller, idpToken: string) {
+  const { sentinelCreds } = (await loadCalloutAuth(store, space))!;
+  const holderProof = randomBytes(32).toString("base64url");
+  const chat = await postAuth<{ actor: string; lifecycleUid: string }>("/chat-session/open", {
+    idpToken, holderHash: chatHolderHash(holderProof), read: [channel], post: [], ttlSec: 60,
+  });
+  try {
+    const bare = await postAuth<{ token: string }>("/chat-session/bearer", { idpToken, actor: chat.actor, holderProof });
+    const view = await postAuth<{ token: string }>("/exchange", { idpToken, actor: parent.actor, view: "admin" });
+    for (const [label, token, caller] of [
+      ["a bare channel-readable chat session", bare.token, { owner: parent.owner, actor: chat.actor, uid: chat.lifecycleUid }],
+      ["a dashboard admin view from an actor with tags", view.token, parent],
+    ] as const) {
+      const { nc, opts } = await connectBearer(token, sentinelCreds);
+      const issued = await registryListingCaller(nc, space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
+      const subject = epRequestSubject(space, { route: { mode: "one" }, endpoint: AUTH_ENDPOINT, command: "label-add", caller: issued ?? caller,
+        nonce: randomBytes(18).toString("base64url") });
+      const watch = openPublishDenialWatch(nc, subject, error => error, "display label publish");
+      try {
+        const denied = watch.denied.catch((error: unknown) => isPublishPermissionDenied(error));
+        nc.publish(subject, "{}");
+        const result = await Promise.race([denied, nc.flush().then(() => new Promise<false>(resolve => setImmediate(() => resolve(false))))]);
+        suite.check(`${label} cannot publish a label change`, result === true, result);
+      } finally { watch.release(); await nc.close(); }
+    }
+  } finally {
+    await postAuth("/chat-session/retire", { idpToken, actor: chat.actor, lifecycleUid: chat.lifecycleUid, holderProof });
+  }
 }
 
 async function checkHistory(expected: readonly EpCaller[]) {
@@ -239,7 +324,11 @@ try {
   await checkPrivateNamespace(first.nc);
   const forged = await first.call("label-add", { channel, tag: "forgery", owner: b.owner }).catch((e: unknown) => e);
   suite.check("label command rejects a body-supplied identity", (forged as { code?: string }).code === "bad-request");
-  await checkManaged(a);
+  await checkManaged(a, "alias");
+  await checkManaged(a, "root");
+  await checkManaged(a, "conversation");
+  await checkOldConversation(a);
+  await checkRestrictedBearers(a, await idpTokenFor(alpha));
   for (const command of commands) {
     const args = { channel, ...(command === "label-list" ? {} : { tag: "test:refused" }) };
     suite.check(`${command}: no tags, despite a live describe and channel access`, await refused(noTags.call(command, args)));
@@ -273,4 +362,6 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
+const count = suite.passed() + suite.failed();
+if (count !== 50) suite.check(`cell count: ran ${count}, expected 50`, false);
 suite.finish();

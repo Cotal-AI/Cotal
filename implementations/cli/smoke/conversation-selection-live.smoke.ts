@@ -143,7 +143,7 @@ try {
   });
   await check("a connection approval may propose the artifacts capability, and an unknown one is refused", () => {
     assert.deepEqual(conversationSelection({ capabilities: ["artifacts", "spawn"] }).capabilities, ["artifacts", "spawn"]);
-    assert.throws(() => checkConversationSelection({ v: 1, channels: [], role: null, capabilities: ["teleport"], endpoints: [] }), /is not run, spawn, artifacts or role/);
+    assert.throws(() => checkConversationSelection({ v: 1, channels: [], role: null, capabilities: ["teleport"], endpoints: [] }), /capability "teleport" is not/);
   });
   for (const mode of ["absent", "old"]) {
     selectionMode = mode;
@@ -226,7 +226,19 @@ try {
   createMode = "exact";
   for (const dir of [s.retire.dir, plain.retire.dir, recovered.retire.dir, narrower.retire.dir]) await retireUserApp(dir);
   await check("selected identities retire by the unchanged v1 wire", () => assert(!existsSync(s.retire.dir) && !existsSync(narrower.retire.dir)));
-  assert.equal(assertions, 24);
+
+  const tags = { ...selection, capabilities: ["role:default", "run", "spawn", "tags"] };
+  await check("the selection parser preserves tags and keeps endpoints empty", () => {
+    assert.deepEqual(checkConversationSelection(tags), tags);
+  });
+  await check("a selection-v1 authority without display label support receives no tags request", async () => {
+    const before = { authenticated, issued };
+    await assert.rejects(provisionUserApp(target, "labels", "session-labels", true, tags), {
+      message: "the selected mesh does not advertise display labels for conversation approval; no identity was requested",
+    });
+    assert.deepEqual({ authenticated, issued }, before);
+  });
+  assert.equal(assertions, 26);
   console.log(`conversation-selection-live: ${assertions} checks passed; isolated HTTPS only, no hosted selection server exists yet`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));
