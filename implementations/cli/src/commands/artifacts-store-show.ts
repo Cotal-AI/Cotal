@@ -4,13 +4,13 @@
  */
 import type { ArtifactStore, ArtifactStoreInspection } from "@cotal-ai/core";
 import {
-  readArtifactStoreBinding, readArtifactStoreProof, readArtifactStoreResidue, readArtifactStoreRetained, readDirectMaterialSnapshot, snapshotProofMismatch, presentationOf, writeResult,
+  directMaterialFingerprint, readArtifactStoreBinding, readArtifactStoreProof, readArtifactStoreResidue, readArtifactStoreRetained, readDirectMaterialSnapshot, snapshotProofMismatch, presentationOf, writeResult,
   type ArtifactStoreRetainedRecord, type Report,
 } from "@cotal-ai/workspace";
 import type { ArtifactsValues } from "./artifacts-store.js";
 import { askHolders, askServeState, assertLocalAuthority, neverStarted, storeProvider, storeTarget, type Holders } from "./artifacts-store-target.js";
 
-type Proof = { state: "does not parse" } | { at: string; store: string; configId: string; kinds: string[]; matchesStored: boolean | "not checked" };
+type Proof = { state: "does not parse" } | { at: string; store: string; configId: string; kinds: string[]; matchesStored: boolean; locationChecked?: false };
 
 /** The bound store's settings, read by the installed store's own `inspect`, or why they were not read. */
 async function settingsOf(provider: ArtifactStore | undefined, bound: string, space: string, read: (kind: string) => Promise<string | undefined>): Promise<ArtifactStoreInspection | { unread: string }> {
@@ -20,23 +20,29 @@ async function settingsOf(provider: ArtifactStore | undefined, bound: string, sp
   catch (error) { return { unread: (error as Error).message.replace(/; nothing was started$/, "") }; }
 }
 
-/** The bound direct store's settings and whether its bind record vouches for the stored material. Without
- *  the store installed, the record is shown as stored and the material is not read. */
+/** The bound direct store's settings and whether its bind record vouches for the stored material.
+ *  The bytes are checked from the record alone: a record that names the bound store lists its material
+ *  kinds in order, so the stored entries are read under those kinds and compared with the record's
+ *  fingerprint, with or without the store installed. The store's own `inspect`, when installed, adds
+ *  its settings and checks that the record's location is the one the material names. */
 async function boundView(t: { store: Parameters<typeof readDirectMaterialSnapshot>[0]; space: string }, bound: string): Promise<{ settings?: ArtifactStoreInspection | { unread: string }; proof?: Proof }> {
+  const record = await readArtifactStoreProof(t.store, t.space);
+  if (record === "does not parse") return { proof: { state: "does not parse" } };
   const provider = await storeProvider(bound).catch(() => undefined);
-  if (provider === undefined || provider.direct !== true) {
-    const p = await readArtifactStoreProof(t.store, t.space);
-    const proof: Proof | undefined = p === undefined ? undefined : p === "does not parse" ? { state: "does not parse" } : { at: p.at, store: p.store, configId: p.configId, kinds: p.kinds, matchesStored: "not checked" };
-    return { settings: provider === undefined ? { unread: `the ${bound} store is not installed here, so its settings were not read` } : undefined, proof };
-  }
-  const snapshot = await readDirectMaterialSnapshot(t.store, t.space, provider);
-  const read = async (kind: string) => snapshot.entries[kind];
-  const settings = await settingsOf(provider, bound, t.space, read);
-  const configId = "unread" in settings ? undefined : settings.configId;
-  const p = snapshot.proof;
-  const proof: Proof | undefined = p === undefined ? undefined : p === "does not parse" ? { state: "does not parse" }
-    : { at: p.at, store: p.store, configId: p.configId, kinds: p.kinds, matchesStored: snapshotProofMismatch(snapshot, configId) === undefined };
-  return { settings, proof };
+  // The kinds to read: the installed store's own, or else the record's when it names this store.
+  const kinds = provider?.direct === true ? provider.materialKinds : record?.store === bound ? record.kinds : undefined;
+  const snapshot = kinds === undefined ? undefined : await readDirectMaterialSnapshot(t.store, t.space, { name: bound, materialKinds: kinds }).catch(() => undefined);
+  const read = async (kind: string) => snapshot?.entries[kind];
+  const settings = provider === undefined ? { unread: `the ${bound} store is not installed here, so its settings were not read` }
+    : provider.direct === true ? await settingsOf(provider, bound, t.space, read) : undefined;
+  if (record === undefined) return { settings };
+  const bytesMatch = snapshot !== undefined && record.store === bound
+    && record.kinds.length === snapshot.kinds.length && record.kinds.every((k, n) => k === snapshot.kinds[n])
+    && directMaterialFingerprint(snapshot) === record.fingerprint;
+  // With the store installed, the whole check the daemon makes; without it, the bytes alone.
+  const configId = settings !== undefined && !("unread" in settings) ? settings.configId : undefined;
+  const matchesStored = provider?.direct === true ? snapshot !== undefined && snapshotProofMismatch(snapshot, configId) === undefined : bytesMatch;
+  return { settings, proof: { at: record.at, store: record.store, configId: record.configId, kinds: record.kinds, matchesStored, ...(provider?.direct === true ? {} : { locationChecked: false }) } };
 }
 
 export async function showStore(values: ArtifactsValues): Promise<void> {
@@ -92,7 +98,7 @@ function showBlocks(space: string, bound: string | undefined, settings: Artifact
   else {
     rows.push(["Last bind proof", `passed ${proof.at}`], ["Material kinds", proof.kinds.join(", ")]);
     if (proof.matchesStored === false) lines.push("The stored material and the last bind proof disagree; bind the store again.");
-    if (proof.matchesStored === "not checked") lines.push("The stored material was not checked against the last bind proof, because the store is not installed here.");
+    if (proof.locationChecked === false) lines.push("The store is not installed here, so the stored bytes were checked against the last bind proof but its location was not.");
   }
   if (residue !== undefined && residue !== "does not parse") {
     const direct = residue.left === "direct";

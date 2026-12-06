@@ -2,7 +2,7 @@
  * real stack and the reference direct store (a test double) on loopback.
  *
  * The install: before the store is installed, a space bound to it stops the delivery daemon with the
- * named refusal; `cotal ext add` of the package records what it provides; `cotal up --serve artifacts`
+ * named refusal, and `show` still checks the stored bytes against the bind record; `cotal ext add` of the package records what it provides; `cotal up --serve artifacts`
  * loads it from the extension manifest and binds; an agent puts and another fetches by link; the bytes
  * sit in the store.
  *
@@ -24,14 +24,14 @@ import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, DEV_OWNER, confirmAttach, fetchArtifact, mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, putArtifact,
 } from "@cotal-ai/core";
 import {
-  ARTIFACT_STORE_BINDING_KIND, DELIVERY_PIDFILE, acquireMaintenanceLock, canonicalLocalProcessPath, daemonEndpointKey, directMaterialFingerprint, getSpaceAuth, parsePid,
+  ARTIFACT_STORE_BINDING_KIND, DELIVERY_PIDFILE, acquireMaintenanceLock, artifactStoreMaterialKey, canonicalLocalProcessPath, daemonEndpointKey, directMaterialFingerprint, getSpaceAuth, parsePid,
   releaseMaintenanceLock, workspaceSecretStore, writeArtifactStoreBound,
 } from "@cotal-ai/workspace";
 import { REFERENCE_DIRECT_STORE, REFERENCE_MATERIAL_KIND, ReferenceObjectServer, referenceConfigId, referenceMaterial } from "@cotal-ai/reference-direct-store";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 19;
+const EXPECTED = 20;
 let passed = 0, failed = 0;
 const check = (name: string, ok: unknown, detail?: unknown) => {
   if (ok) { passed++; console.log(`  ✓ ${name}`); } else { failed++; console.log(`  ✗ FAIL: ${name}`, detail ?? ""); }
@@ -90,6 +90,18 @@ try {
   const before = await restart();
   check("before the install, a space bound to the direct store stops the delivery daemon with the named refusal",
     started && before.code !== 0 && new RegExp(`no artifact store "${REFERENCE_DIRECT_STORE}" is registered`).test(before.out + before.err), { code: before.code, err: before.err.slice(-600) });
+
+  // Without the store installed, show still checks the stored bytes against the bind record, from the
+  // record's own kinds; changed bytes read as not matching. The location needs the store's inspection.
+  const materialKey = artifactStoreMaterialKey(space, REFERENCE_DIRECT_STORE, REFERENCE_MATERIAL_KIND);
+  const preShow = json(await run(["artifacts", "store", "--json"]))?.result;
+  const kept = await store().get(materialKey);
+  await store().put(materialKey, JSON.stringify({ root: settings.root, port: settings.port }, null, 1));
+  const changedShow = json(await run(["artifacts", "store", "--json"]))?.result;
+  await store().put(materialKey, kept!);
+  check("without the store installed, show checks the stored bytes from the record's kinds: they match, and other bytes do not; the location is reported unchecked",
+    preShow?.lastBindProof?.matchesStored === true && preShow?.lastBindProof?.locationChecked === false && /not installed here/.test(preShow?.settings?.unread ?? "")
+      && changedShow?.lastBindProof?.matchesStored === false, { preShow: preShow?.lastBindProof, changed: changedShow?.lastBindProof });
 
   const built = spawnSync("pnpm", ["--filter", "@cotal-ai/reference-direct-store", "build"], { cwd: wt, encoding: "utf8", shell: process.platform === "win32" });
   const added = await run(["ext", "add", join(wt, "packages", "reference-direct-store")], 300_000);
