@@ -103,7 +103,6 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Download the installer to finish updating.`;
   const loss = continuityLoss(receipt);
   if (loss) return loss;
-  if (receipt.outcome === "started-unconfirmed" && status?.state === "ready" && status.version === receipt.target) return `Cotal ${receipt.target} is installed and service startup was requested, but readiness was not confirmed within 60 seconds.`;
   return appliedUpdateProgress(receipt, status)?.text ?? `Updated to Cotal ${receipt.target}.`;
 }
 
