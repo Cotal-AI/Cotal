@@ -98,13 +98,23 @@ const configFolderFacts = () => {
     return { self, folders };
   } catch (error) { return { error: String(error.message).slice(0, 200) }; }
 };
-// No assertion. What each command does while the config folder is owned by someone other than the account, which is the case
-// an elevated first run leaves: its exit code, its first stderr line and the config folder's owner before and after. It runs
-// only in that case. `ext seed --repair` is not read only: it is run because it is a command a person would try, and the
-// owner after it is recorded. `ext add` is not repeated here: the connector it adds does not exist yet, and the fixture's own
-// `ext add` is recorded as failedCommand when it refuses. Starting an agent needs the service this proof installs later, so
-// it is not in the cell, and nothing that needs a model or a signed-in agent app can be.
+// No assertion. What each command does once the proof has failed, while the config folder is owned by someone other than the
+// account, which is the case an elevated first run leaves: its exit code, its first stderr line and the owner of the config
+// folder and of its seed and extensions folders when they exist, before and after. It runs after the failure has been
+// recorded, so the proof's own failure is what it would have been without it. `ext seed --repair` is last, because it is the
+// one row that changes the machine. Left out: `ext add` (the fixture's own is recorded as failedCommand), starting an agent
+// (it needs the installed service, which this proof installs later) and anything that needs a model or a signed-in app.
 const commandCell = async () => {
+  const roots = () => {
+    const facts = configFolderFacts();
+    const owners = { config: facts.folders?.[0]?.owner ?? null };
+    for (const name of ['seed', 'extensions']) {
+      const folder = join(globalConfigDir(), name);
+      try { owners[name] = existsSync(folder) ? native.securityInfo(toNamespacedPath(folder)).owner : null; }
+      catch (error) { owners[name] = `unreadable: ${String(error.message).slice(0, 80)}`; }
+    }
+    return owners;
+  };
   const wanted = [
     ['status', ['status', '--plain']],
     ['ext list', ['ext', 'list', '--plain']],
@@ -113,13 +123,12 @@ const commandCell = async () => {
   ];
   const rows = [];
   for (const [name, args] of wanted) {
-    const before = configFolderFacts().folders?.[0];
+    const before = roots();
     const result = await run(args, fixture.participant);
-    const after = configFolderFacts().folders?.[0];
     const first = String(result.stderr ?? '').split(/\r?\n/).find(line => line.trim());
-    rows.push({ command: name, exit: result.code, firstStderrLine: first ? first.replace(/[A-Za-z]:\\[^\s"']+/g, '<path>').slice(0, 200) : null, ownerBefore: before?.owner ?? null, ownerAfter: after?.owner ?? null });
+    rows.push({ command: name, exit: result.code, firstStderrLine: first ? first.replace(/[A-Za-z]:\\[^\s"']+/g, '<path>').slice(0, 200) : null, ownersBefore: before, ownersAfter: roots() });
   }
-  note('commandCell', { self: native.userSid(), rows, left_out: ['ext add: recorded as failedCommand when the fixture adds its connector', 'agent start: needs the installed service, which comes later in the proof', 'anything that needs a model or a signed-in agent app'] });
+  note('commandCell', { self: native.userSid(), rows, left_out: ['ext add: recorded as failedCommand', 'agent start: needs the installed service, which comes later in the proof', 'anything that needs a model or a signed-in agent app'] });
 };
 // Read only. Polls the config folder while the update runs and records the owner of each update snapshot folder the
 // moment it appears, as the system reports it, so who made the folder is measured and not inferred.
@@ -453,8 +462,6 @@ try {
   assert.equal(JSON.parse(optOut.stdout).result.source, 'file');
   fixture = await createFixtureSpace({ root: join(scratch, 'f'), machineHome, runtime, node, env, seatBearerSeconds });
   note('configFolder', configFolderFacts());
-  const configNow = configFolderFacts();
-  if (configNow.folders?.[0]?.owner && configNow.folders[0].owner !== configNow.self) await commandCell();
   seat = await installFixtureSeat({ root: join(scratch, 'f'), runtime, node, env, cwd: fixture.participant, space: fixture.space, echo: verdict === 'live', seatBearerUrl: fixture.seatBearerUrl });
   const installed = await daemon('install');
   const receipt = JSON.parse(readFileSync(taskReceipt, 'utf8'));
@@ -594,7 +601,11 @@ try {
 } catch (error) {
   if (error.observation) note('failedCommand', { args: error.observation.args, code: error.observation.code, stdout: String(error.observation.stdout ?? '').slice(0, 2000), stderr: String(error.observation.stderr ?? '').slice(0, 4000) });
   if (fixture) {
-    note('configFolderAtFailure', configFolderFacts());
+    const atFailure = configFolderFacts();
+    note('configFolderAtFailure', atFailure);
+    if (atFailure.folders?.[0]?.owner && atFailure.folders[0].owner !== atFailure.self) {
+      try { await commandCell(); } catch (cellError) { note('commandCellError', String(cellError.message).slice(0, 300)); }
+    }
     const space = join(machineHome, 'daemon', spaceSegment(fixture.space));
     const manager = join(space, 'manager');
     const diagnostics = [join(machineHome, 'daemon', 'daemon.log'), join(space, 'manager-task.json.failure'), join(space, 'manager-task.json.startup.log'),
