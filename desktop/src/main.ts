@@ -2155,7 +2155,7 @@ async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<vo
     serviceAvailability = "stopped";
     refreshAfterAction = !watchActive;
   });
-  if (recheck) await recheckServicePower("stop", review);
+  if (recheck) { await recheckServicePower("stop", review); showStage(stage); }
   if (settingsOpen && stopRefusal?.action === "stop") el("stop-service-retry").focus();
 }
 el("stop-service").addEventListener("click", () => void stopBackgroundService());
