@@ -582,7 +582,7 @@ test('workflow bounds diagnostics and cancels only the replaced head of a pull r
     if (done.has(name)) return;
     const job = workflow.jobs[name];
     assert(job, `unknown dependency ${name}`);
-    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 55 : 6), `${name} exceeds its matrix bound`);
+    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 56 : 6), `${name} exceeds its matrix bound`);
     if (!['priority', 'scheduler-proof', 'installer-proof', 'transition-native', 'mac-controls-proof', 'windows-baseline', 'next-release-macos', 'windows-job-facts', 'select'].includes(name)) assert(job.needs, `${name} bypasses priority ordering`);
     visiting.add(name);
     for (const dependency of [job.needs ?? []].flat()) visit(dependency);
@@ -1056,4 +1056,16 @@ test('the sampler the driver starts for the rollback cell takes a tick against t
     assert.ok(restoreWindow.from, 'the tick read the recovery record and saw the restore');
     assert.deepEqual(failures, []);
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('the ACL rollback mode makes its folder before the update call and never reads the drive root', () => {
+  const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const make = driver.indexOf('report.windowsRollback.forced = forceUnsafeRetentionFolder(config)');
+  const call = driver.indexOf("await cotal('upgrade under test'", make);
+  assert.ok(make > 0 && call > make, 'the folder is made before the update call');
+  assert.ok(driver.includes("if (windowsRollbackAcl) report.windowsRollback = {};\n    else if (windowsRollback) {"), 'the drive root is read only outside ACL mode');
+  assert.ok(driver.includes("['true', 'acl'].includes(options['windows-rollback'])"), 'the option accepts only true or acl');
+  assert.ok(driver.includes("(!windowsRollback || windowsRollbackAcl)"), 'the ACL cell uses the profile placement, so the runner drive cannot refuse first');
+  const workflowText = readFileSync(new URL('../.github/workflows/automatic-update-platforms.yml', import.meta.url), 'utf8');
+  assert.ok(workflowText.includes("args.push('--windows-rollback', 'acl')"), 'the workflow passes acl for the ACL cell');
 });
