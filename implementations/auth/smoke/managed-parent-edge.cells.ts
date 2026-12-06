@@ -1,7 +1,7 @@
 import type { NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { actorLedgerSource, ensureIssuedStores, epRequestObservationFilter, epRequestSubject, issuedBucket, mintGeneration,
+import { actorLedgerSource, ensureIssuedStores, epAuthBucket, epRequestObservationFilter, epRequestSubject, issuedBucket, mintGeneration,
   mintLifecycleUid, openIssuedStore } from "@cotal-ai/core";
 import { assertWithinRunDelegation, findManagedActor, grantActor, ledgerActorSourceIsLive, withManagedGrantTransaction } from "../src/ledger.js";
 import { assertManagedParentContinuity, captureManagedParent, verifyIssuedSpawnDelegation } from "../src/managed-parent-edge.js";
@@ -20,16 +20,17 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
   const root = grantActor(dir, { owner, actor: "delegator", ...ceiling });
   const rootCaller = { owner, actor: root.actor, uid: root.lifecycleUid! };
   const rootOccurrence = captureGrantOccurrence(dir, rootCaller)?.grantOccurrence;
+  const handoffs = await kvm.open(epAuthBucket(space));
   let live = true;
   let checked = 0;
   const confirm = async () => { checked++; return live; };
   const handoffKey = "fixture-observed-start";
-  check("a live start durably admits its exact child", await authorizeChildHandoff(dir, space, handoffKey, { actor: "one" }, confirm));
+  check("a live start durably admits its exact child", await authorizeChildHandoff(handoffs, space, handoffKey, { actor: "one" }, confirm));
   live = false;
   check("an exact retry can use the completed handoff after admission closes",
-    await authorizeChildHandoff(dir, space, handoffKey, { actor: "one" }, confirm) && checked === 1);
-  check("another enrollment cannot claim the same start", !await authorizeChildHandoff(dir, space, handoffKey, { actor: "two" }, confirm));
-  check("an admission closed before handoff gets no edge", !await authorizeChildHandoff(dir, space, "closed", { actor: "one" }, confirm));
+    await authorizeChildHandoff(handoffs, space, handoffKey, { actor: "one" }, confirm) && checked === 1);
+  check("another enrollment cannot claim the same start", !await authorizeChildHandoff(handoffs, space, handoffKey, { actor: "two" }, confirm));
+  check("an admission closed before handoff gets no edge", !await authorizeChildHandoff(handoffs, space, "closed", { actor: "one" }, confirm));
   withManagedGrantTransaction(dir, tx => tx.relabelInteractive(owner, root.actor, "Display only"));
   check("relabel preserves the original authority occurrence", rootOccurrence !== undefined &&
     captureGrantOccurrence(dir, rootCaller)?.grantOccurrence === rootOccurrence);
