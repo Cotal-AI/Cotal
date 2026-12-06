@@ -7,20 +7,22 @@ import { withConversationLogoutSession, withIdpSessionDir } from "./session-cont
 export type ConversationCleanupResult = {
   unconfirmedConversations?: readonly UnconfirmedConversation[];
   conversationCheck?: "unavailable";
+  conversationCleanupRetried?: true;
 };
 
 export type SignOutIdpSessionResult =
   | { kind: "logout"; localLogin: "absent"; serverRevoked: null }
   | ({ kind: "logout"; serverRevoked: boolean; localLoginCleared: boolean; removedRegistrations: string[]; skippedServices: string[] } & ConversationCleanupResult);
 
-export async function retireConversations(dir: string, idp: string, session: IdpSession): Promise<ConversationCleanupResult> {
+export async function retireConversations(dir: string, idp: string, session: IdpSession, options?: { pendingOnly?: true; onProgress?: () => void; signal?: AbortSignal }): Promise<ConversationCleanupResult> {
   const hooks = registry.all<ConversationSignOut>("conversation-sign-out");
   const unconfirmedConversations: UnconfirmedConversation[] = [];
   let unavailable = hooks.length === 0;
   const normalized = normalizeIdpUrl(idp);
+  const signal = options?.signal ?? AbortSignal.timeout(12_000);
   for (const hook of hooks) {
     try {
-      const retire = () => hook.retire({ dir, idp: normalized, accountKey: conversationAccountKey(normalized, session.sub) });
+      const retire = () => hook.retire({ dir, idp: normalized, accountKey: conversationAccountKey(normalized, session.sub), ...options, signal });
       unconfirmedConversations.push(...await withIdpSessionDir(dir, () => withConversationLogoutSession(normalized, session, retire)));
     } catch { unavailable = true; }
   }
@@ -28,6 +30,10 @@ export async function retireConversations(dir: string, idp: string, session: Idp
     ...(unavailable ? { conversationCheck: "unavailable" } : {}),
     ...(unconfirmedConversations.length ? { unconfirmedConversations } : {}),
   };
+}
+
+export async function retryConversationCleanup(dir: string, idp: string, session: IdpSession): Promise<void> {
+  await retireConversations(dir, idp, session, { pendingOnly: true });
 }
 
 export function previousAccountConversationsNotice(dir: string, idp: string, sub: string): string | undefined {
@@ -57,17 +63,29 @@ export function conversationLogoutWarnings(result: ConversationCleanupResult): s
 }
 
 /** Revoke or locally forget one provider session and remove its discovered spaces. */
-export async function signOutIdpSession({ dir, idp, local, onCredentialKept }: {
+export async function signOutIdpSession({ dir, idp, local, onCredentialKept, onConversationCleanup }: {
   dir: string;
   idp: string;
   local: boolean;
   onCredentialKept?: (credential: KeptCatalogCredential) => void;
+  onConversationCleanup?: () => void;
 }): Promise<SignOutIdpSessionResult> {
   let session: ReturnType<typeof loadIdpSession>;
   try { session = loadIdpSession(dir, idp); }
   catch { throw new CommandFailure("refused", "SCHEMA_INVALID", "the cached login could not be read; nothing was cleared", { target: { idp } }); }
   if (!session) return { kind: "logout", localLogin: "absent", serverRevoked: null };
-  const conversations = local ? { conversationCheck: "unavailable" as const } : await retireConversations(dir, idp, session);
+  let conversations: ConversationCleanupResult = { conversationCheck: "unavailable" };
+  if (!local) {
+    let reported = false;
+    const onProgress = () => { if (!reported) { reported = true; onConversationCleanup?.(); } };
+    const signal = AbortSignal.timeout(12_000);
+    conversations = await retireConversations(dir, idp, session, { onProgress, signal });
+    if (conversations.unconfirmedConversations?.length || conversations.conversationCheck) {
+      conversations = await retireConversations(dir, idp, session, { onProgress, signal });
+      const pending = conversations.unconfirmedConversations;
+      if (pending?.length && pending.every(item => item.retryAtSignIn)) conversations.conversationCleanupRetried = true;
+    }
+  }
   if (!local) {
     try { await revokeIdpSession(idp, session.token); }
     catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", ["server-side session revocation was not confirmed; the local login is kept so it can be retried", ...conversationLogoutWarnings(conversations)].join("\n"), { target: { idp }, remedy: `retry logout for this provider, or revoke the session at the provider; to forget the login on this machine only, run \`cotal logout --idp ${idp} --local\`` }); }
