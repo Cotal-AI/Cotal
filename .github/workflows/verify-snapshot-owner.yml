@@ -1,0 +1,44 @@
+name: Verify snapshot owner
+on:
+  push:
+    branches:
+      - 'verify/windows-snapshot-created-owner-*'
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: 1
+  COTAL_TELEMETRY: 'off'
+jobs:
+  workspace-native:
+    uses: ./.github/workflows/workspace-native.yml
+    with:
+      architectures: '["x64"]'
+  cell:
+    needs: workspace-native
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: workspace-native-x64
+          path: packages/workspace/build/Release/win32-x64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: seat-native-win32-x64
+          path: packages/seat/build/Release/win32-x64
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build
+        run: pnpm --workspace-concurrency=3 --filter cotal-ai... build
+      - name: Created-folder owner unit cells
+        shell: bash
+        run: |
+          if [ -f packages/workspace/smoke/windows-created-folder-owner.smoke.ts ]; then pnpm smoke:windows-created-folder-owner; else echo "not on this head"; fi
+      - name: Update snapshot folder is owned by the updating account
+        run: pnpm exec tsx packages/workspace/smoke/windows-snapshot-created-owner-win32.smoke.ts
