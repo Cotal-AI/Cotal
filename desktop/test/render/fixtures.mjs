@@ -2378,6 +2378,17 @@ export const scenarios = [
     { space: "acme-team", desired: true, observed: "removed on this computer", lastRefusal: "The local space connection is held by https://old.example/api/auth.", custodyRecovery: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } },
   ] } }, act: async page => {
     await page.waitForFunction(() => window.__pushStatus && document.documentElement.dataset.watchMode === "push");
+    await page.evaluate(() => {
+      const state = window.__renderState;
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke = (command, args) => {
+        if (command === "daemon_request" && args.request.op === "space-recover") {
+          state.accountRequests.push({ ...args.request });
+          return Promise.resolve({ v: 1, event: "result", ok: true, result: { state: "ready" } });
+        }
+        return invoke(command, args);
+      };
+    });
     const move = page.getByRole("button", { name: "Move to this account for Acme team", exact: true });
     page.once("dialog", dialog => dialog.accept());
     await move.click();
@@ -2389,7 +2400,11 @@ export const scenarios = [
     assert.equal(await move.isEnabled(), true);
     assert.match(await row.locator(".space-state").textContent(), /another sign-in on this computer/);
     assert.equal(await page.getByRole("status").filter({ hasText: /^Moving Acme team…$/ }).count(), 0);
-    await page.evaluate(() => window.__pushStatus());
+    await page.evaluate(() => {
+      const recovered = window.__renderState.account.spaces[0];
+      delete recovered.custodyRecovery; delete recovered.lastRefusal; recovered.observed = "connected";
+      window.__pushStatus();
+    });
     await row.getByText("Connected", { exact: true }).waitFor();
     assert.equal(await move.count(), 0);
   } },
