@@ -81,7 +81,7 @@ The app supplies and updates Cotal. The installer leaves shell configuration alo
 replace an unrelated or edited launcher file or install a different version alongside the app.
 On macOS, the installer skips apps on read-only disk images. If it finds no usable app, it installs the command in your home directory.
 If you installed the shell command first, opening the app points the installer’s launcher at the app and keeps the original launcher beside it.
-If the background service still runs from the shell installation, the launcher stays where it is.
+If the background service still runs from the shell installation, use **Repair** in the app's Settings to move the service before moving the launcher. On Linux, if the system command belongs to another installation, the shell installer leaves it in place and tells you how to run the app's command using the user launcher.
 
 To install and open guided setup in one command instead, omit `--no-setup`:
 
