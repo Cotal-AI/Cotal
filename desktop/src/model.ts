@@ -495,6 +495,13 @@ export function initialSpace(spaces: readonly AccountSpace[], requested?: string
   return spaces.find(item => item.kind === "personal")?.space ?? (spaces.length === 1 ? spaces[0].space : undefined);
 }
 
+/** What a link to a space this account cannot reach says. With another space selected it names that space. */
+export function unavailableLinkNotice(spaces: readonly AccountSpace[], requested: string | undefined, selected: AccountSpace | undefined): string | undefined {
+  if (!requested || spaces.some(item => item.space === requested || item.catalogId === requested)) return undefined;
+  if (!selected) return "The requested space is not available to this account. Ask its owner for access, then refresh spaces.";
+  return `The requested space is not available to this account, so ${shownSpaceLabel(selected.label, selected.space)} is selected instead. Ask the requested space's owner for access, then open the link again.`;
+}
+
 export function connectionView(state: string): { title: string; description: string; connected: boolean } {
   switch (state) {
     case "launch-ready": return { title: "This computer is connected", description: "Manage the spaces that can launch agent applications on this computer.", connected: true };
