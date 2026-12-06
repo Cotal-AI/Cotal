@@ -1356,7 +1356,8 @@ async function executeDispatchedCommand(
       const targetError = isConnectRefusal(e) ? e.cause : e;
       const spaceRemedy = spaceChoiceRemedy(targetError, cmd.name, parsed, rest);
       const historyRead = cmd.name === "history" && !["clear", "limit"].includes(parsed.positionals[0] ?? "");
-      const recordedRestart = (cmd.name === "ps" || cmd.name === "watch" || historyRead) && isConnectRefusal(e) && e.parts?.restartRoot !== undefined;
+      const sendsToStoppedStack = cmd.name === "send" && isWorkspaceTargetError(targetError) && targetError.code === "not-started" && targetError.details.stopped !== undefined;
+      const recordedRestart = (cmd.name === "ps" || cmd.name === "watch" || historyRead || sendsToStoppedStack) && isConnectRefusal(e) && e.parts?.restartRoot !== undefined;
       const preparedRosterStart = cmd.name === "ps" && isWorkspaceTargetError(targetError) && targetError.code === "not-started" && typeof targetError.details.firstStartServer === "string";
       const explicitWhoDial = cmd.name === "who" && target.space !== undefined && target.server !== undefined;
       const renderRemedy = spaceRemedy !== undefined ? () => spaceRemedy
