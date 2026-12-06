@@ -250,19 +250,32 @@ At build time, pass `[authBrowserContractSource()]` from `@cotal-ai/auth` to
 `generateBrowserContracts`. Bundle the generated `contracts` export. Regenerate it when the auth
 cluster changes.
 
-Use the person's ordinary user-auth session from `/exchange` with `view` omitted. Use their broker
-WebSocket connection, authenticated with their bearer and the space's callout sentinel credential. Call
-`openBrowserEndpointCaller({ nc, space, endpoint: "auth", route: "class", caller, listing, contracts })`.
-Pass the session's `{ owner, actor, uid }` as `caller` and `{ connId, exp }` as `listing`. Use the
-connection's NATS name for `connId` and the bearer expiry in Unix seconds for `exp`. The caller
-checks the served cluster and reads the accepted generation through that connection.
+Have your backend forward the person's IdP proof to `/exchange` with `view` omitted and return that
+person's bearer to the page. The exchange rejects requests with `Origin`, so the backend sends its
+own request without forwarding that header. The backend's credential cannot replace the person's proof.
 
-Invoke `label-list` with `{ channel }`. Invoke `label-add`, `label-remove` or `label-set` with
+Open the broker WebSocket with the person's bearer and the space's callout sentinel credential.
+Derive `connId` with `userInboxConnId(owner, actor)`. Set the NATS connection `name` to `connId`
+and `inboxPrefix` to `_INBOX_${connId}`.
+Call `openBrowserEndpointCaller({ nc, space, endpoint: "auth", route: "class", caller, listing, contracts })`.
+Pass the session's `{ owner, actor, uid }` as `caller` and `{ connId, exp }` as `listing`, using the
+connection name and the bearer expiry in Unix seconds. The caller checks the served cluster and reads
+the accepted generation through that connection. The class queue may deliver a command to a different
+responder. The request names the instance and epoch that answered describe, and a different
+incarnation refuses before running the command.
+
+Invoke `label-list` with `{ channel }` or `label-list-many` with `{ channels }`. The batch takes 1 to
+50 distinct channel names and returns `{ channels: [{ channel, labelVersion, labels }, ...] }` in input
+order, omitting unreadable or absent channels. A batch that exceeds the reply limit returns
+`resource-exhausted` without any rows. Invoke `label-add`, `label-remove` or `label-set` with
 `{ channel, tag }`. The session needs the `tags` grant and read access to that channel. If the broker
-refuses the command, `invoke` throws `permission-denied` with outcome `not-executed`. If the service
-refuses channel read, `invoke` returns an error reply with `reply.error.code` set to `permission-denied`
-and `reply.error.outcome` set to `not-executed`. A cluster mismatch throws `unsupported-version`
-before any command is sent.
+refuses the command, `invoke` throws `permission-denied` with outcome `not-executed`. A service
+refusal of channel read before execution returns `error-reply` with `reply.error.code` set to
+`permission-denied` and `reply.error.outcome` set to `not-executed`. If read access is withdrawn
+after an edit commits, the same error code can carry `executed`. Use `reply.error.outcome` to decide
+whether to make another edit. For `unknown`, check the state before deciding. The top-level
+`refused-before-effect` is specific to a verified instance/epoch bind refusal. A cluster mismatch
+throws `unsupported-version` before any command is sent.
 
 ### Selected Manager caller
 
