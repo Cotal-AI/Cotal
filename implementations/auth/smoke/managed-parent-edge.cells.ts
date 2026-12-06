@@ -8,7 +8,8 @@ import { assertManagedParentContinuity, captureManagedParent, verifyIssuedSpawnD
 import { resolveRemoteSpawner } from "../src/managed-agent-enrollment.js";
 import type { RemoteManagedAgentEnrollmentRequest } from "@cotal-ai/core";
 import { captureGrantOccurrence, readParentAdmission, recordParentAdmission } from "../src/managed-parent-admission.js";
-import { authorizeChildHandoff } from "../src/managed-child-handoff.js";
+import { authorizeChildHandoff, consumeChildHandoff } from "../src/managed-child-handoff.js";
+import { assertParentAdmissionCeiling } from "../src/managed-parent-edge.js";
 
 export async function checkManagedParentEdge(nc: NatsConnection, space: string, dir: string,
   check: (label: string, passed: boolean) => void, rejects: (label: string, fn: () => unknown) => Promise<void>): Promise<void> {
@@ -31,6 +32,17 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
     await authorizeChildHandoff(handoffs, space, handoffKey, { actor: "one" }, confirm) && checked === 1);
   check("another enrollment cannot claim the same start", !await authorizeChildHandoff(handoffs, space, handoffKey, { actor: "two" }, confirm));
   check("an admission closed before handoff gets no edge", !await authorizeChildHandoff(handoffs, space, "closed", { actor: "one" }, confirm));
+  live = true;
+  check("closing after the first live read prevents handoff completion",
+    !await authorizeChildHandoff(handoffs, space, "closed-during-handoff", { actor: "one" }, async () => {
+      const current = live;
+      live = false;
+      return current;
+    }));
+  check("the admitted start can commit one grant", await consumeChildHandoff(handoffs, space, handoffKey));
+  check("a consumed start cannot create a replacement grant", !await consumeChildHandoff(handoffs, space, handoffKey));
+  await rejects("an admission cannot hand down a channel outside its own ceiling", () => assertParentAdmissionCeiling(
+    rootCaller, ceiling, { owner, actor: "one", ...ceiling, allowPublish: ["general"] }, false, assertWithinRunDelegation));
   withManagedGrantTransaction(dir, tx => tx.relabelInteractive(owner, root.actor, "Display only"));
   check("relabel preserves the original authority occurrence", rootOccurrence !== undefined &&
     captureGrantOccurrence(dir, rootCaller)?.grantOccurrence === rootOccurrence);
