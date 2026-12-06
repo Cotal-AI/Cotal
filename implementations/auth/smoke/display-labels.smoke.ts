@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,10 +18,9 @@ const suite = createSuite();
 const SPACE = "labels", BUCKET = `cotal_display_labels_${SPACE}`, STREAM = `KV_${BUCKET}`;
 const KIND = "channel-display-labels";
 const owner = `u_${"a".repeat(26)}`;
-const a: IssuedCaller = { owner, actor: "alpha", uid: mintLifecycleUid(), generation: mintLifecycleUid() };
+const a: IssuedCaller = { owner, actor: "alpha", uid: mintLifecycleUid(), generation: randomBytes(16).toString("hex") };
 const b: EpCaller = { owner, actor: "backend", uid: mintLifecycleUid() };
-const successor: EpCaller = { ...a, uid: mintLifecycleUid() };
-delete (successor as Partial<IssuedCaller>).generation;
+const successor: EpCaller = { owner, actor: a.actor, uid: mintLifecycleUid() };
 const ready = { mode: "user", authenticated: true, tags: true, read: { lifecycleUid: a.uid,
   current: [">"], issued: [">"], pluginChannelsEnabled: false } } satisfies DisplayLabelAccess;
 const grant = (caller: EpCaller): DisplayLabelAccess => ({ ...ready, read: { ...ready.read, lifecycleUid: caller.uid } });
@@ -96,10 +96,14 @@ async function shared({ cell, open }: Fixture, labels: Store) {
   await cell("remove absent", await labels.execute(b, t, remove("not-there")), result("unchanged", 6, ["status", "status:new"]), c, audit);
   await cell("set same single value", await labels.execute(b, t, set("status:new")), result("unchanged", 6, ["status", "status:new"]), c, audit);
   await cell("set refuses bare label", await labels.execute(a, t, set("status")), refused("category-value-required"), c, audit);
+  audit.push(row(c, 7, ["status", "status:final"], set("status:final"), a));
+  await cell("alpha replaces backend's value", await labels.execute(a, t, set("status:final")), result("stored", 7, ["status", "status:final"]), c, audit);
+  audit.push(row(c, 8, ["status:final"], remove("status"), b));
+  await cell("backend removes alpha's bare label", await labels.execute(b, t, remove("status")), result("stored", 8, ["status:final"]), c, audit);
   const other = target("other");
   await cell("other channel version starts at one", await labels.execute(b, other, add("other")), result("stored", 1, ["other"]), other.channel,
     [row(other.channel, 1, ["other"], add("other"))]);
-  await cell("another channel does not move original version", await labels.execute(a, t, list), result("listed", 6, ["status", "status:new"]), c, audit);
+  await cell("another channel does not move original version", await labels.execute(a, t, list), result("listed", 8, ["status:final"]), c, audit);
   const otherSpace = await open("other-space");
   await cell("same channel name in another space has no labels", await otherSpace.execute(a, t, list), result("listed", 0, []), c, [], "cotal_display_labels_other-space");
   await cell("remove last label keeps channel-local version and audit", await labels.execute(a, other, remove("other")), result("stored", 2, []), other.channel,
@@ -107,8 +111,16 @@ async function shared({ cell, open }: Fixture, labels: Store) {
 }
 
 function hold() {
-  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-  return { entered: entered.promise, release: () => release.resolve(), pause: () => { entered.resolve(); return release.promise; } };
+  let markEntered!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { markEntered = resolve; });
+  const released = new Promise<void>(resolve => { release = resolve; });
+  return {
+    release,
+    pause: () => { markEntered(); return released; },
+    expect: (mutation: Promise<unknown>) => Promise.race([entered, mutation.then(value => {
+      assert.fail(`mutation returned before its expected commit boundary: ${JSON.stringify(value)}`);
+    })]),
+  };
 }
 
 async function race({ cell, hook, open }: Fixture, labels: Store, first: EpCaller, second: EpCaller) {
@@ -117,7 +129,7 @@ async function race({ cell, hook, open }: Fixture, labels: Store, first: EpCalle
   let attempts = 0;
   hook(r => { if (r.phase === "commit" && r.caller.uid === second.uid && ++attempts === 1) return gap.pause(); });
   const pending = peer.execute(second, t, add("second"));
-  await gap.entered;
+  await gap.expect(pending);
   const one = row(c, 1, ["first"], add("first"), first);
   try { await cell(`race ${first.actor} wins first`, await labels.execute(first, t, add("first")), result("stored", 1, ["first"]), c, [one]); }
   finally { gap.release(); }
@@ -133,11 +145,11 @@ async function setRace({ cell, hook }: Fixture, labels: Store) {
   let attempts = 0;
   hook(r => { if (r.phase === "commit" && r.caller.uid === a.uid) return (++attempts === 1 ? before : retry).pause(); });
   const pending = labels.execute(a, t, set("state:new"));
-  await before.entered;
+  await before.expect(pending);
   const winner = row(c, 2, ["flag", "state:old"], add("flag"));
   try { await cell("competing add wins over stale set", await labels.execute(b, t, add("flag")), result("stored", 2, ["flag", "state:old"]), c, [old, winner]); }
   finally { before.release(); }
-  await retry.entered;
+  await retry.expect(pending);
   try { await cell("losing set did not remove the old value or write audit", attempts, 2, c, [old, winner]); }
   finally { retry.release(); }
   await cell("retried set replaces old value in one audit", await pending, result("stored", 3, ["flag", "state:new"]), c,
@@ -167,9 +179,16 @@ async function revoke({ access, cell, hook }: Fixture, labels: Store) {
   for (const [label, change, reason] of fences) {
     for (const phase of ["commit", "release"] as const) {
       const t = target(`revoke-${label}-${phase}`), c = t.channel, op = add("new");
-      hook(r => { if (r.phase === phase) access.set(a.uid, change(ready)); });
-      await cell(`${label} lost at ${phase}`, await labels.execute(a, t, op), refused(reason), c,
-        phase === "commit" ? [] : [row(c, 1, ["new"], op, a)]);
+      const gap = hold();
+      hook(r => { if (r.phase === phase && r.caller.uid === a.uid) return gap.pause(); });
+      const pending = labels.execute(a, t, op);
+      await gap.expect(pending);
+      const committed = phase === "commit" ? [] : [row(c, 1, ["new"], op, a)];
+      try {
+        assert.deepEqual(await labels.execute(b, t, list), phase === "commit" ? result("listed", 0, []) : result("listed", 1, ["new"]));
+        access.set(a.uid, change(ready));
+      } finally { gap.release(); }
+      await cell(`${label} lost at ${phase}`, await pending, refused(reason), c, committed);
       hook(undefined);
       access.set(a.uid, ready);
     }
@@ -230,14 +249,16 @@ async function bounds({ cell, jsm, nc }: Fixture, labels: Store) {
     const op = add(`n${String(i).padStart(2, "0")}`);
     expected.push(op.tag);
     audit.push(row(t.channel, i + 1, [...expected], op));
-    assert.deepEqual(await labels.execute(b, t, op), result("stored", i + 1, expected));
+    await cell(`count limit fill ${i + 1}/64`, await labels.execute(b, t, op), result("stored", i + 1, [...expected]), t.channel, audit);
   }
   await cell("65th label refused, past audit retained", await labels.execute(b, t, add("too-many")), refused("label-count-limit"), t.channel, audit);
+  await cell("at 64 an existing label still returns unchanged", await labels.execute(a, t, add("n00")), result("unchanged", 64, expected), t.channel, audit);
   const c = "byte-limit", byteAudit: unknown[] = [], long: string[] = [];
   const max = nc.info!.max_payload, streamLimit = (await jsm.streams.info(STREAM)).config.max_msg_size;
   assert.equal(max, 4096);
   assert.equal(streamLimit, 16_384);
   let version = 0;
+  let lastFitting = 0;
   for (let i = 0; i < 64; i++) {
     const op = add(`${String(i).padStart(2, "0")}${"a".repeat(62)}:${"b".repeat(64)}`);
     const labelsAfter = [...long, op.tag];
@@ -248,7 +269,7 @@ async function bounds({ cell, jsm, nc }: Fixture, labels: Store) {
     const actual = await labels.execute(b, target(c), op);
     if (bytes + overhead > max) {
       assert.ok(version > 0);
-      console.log(`  broker max_payload=${max}; stream max_msg_size=${streamLimit}; rejected ${bytes} JSON bytes + ${overhead} header bytes, ${version} labels stored`);
+      console.log(`  broker max_payload=${max}; stream max_msg_size=${streamLimit}; accepted ${lastFitting} wire bytes, rejected ${bytes} JSON bytes + ${overhead} header bytes, ${version} labels stored`);
       await cell("native value byte limit refuses before the 64 label limit", actual, refused("label-byte-limit"), c, byteAudit);
       return;
     }
@@ -256,6 +277,7 @@ async function bounds({ cell, jsm, nc }: Fixture, labels: Store) {
     long.push(op.tag);
     byteAudit.push(next);
     assert.deepEqual(actual, result("stored", version, long));
+    lastFitting = bytes + overhead;
   }
   throw new Error("fixture failed to reach the broker byte limit");
 }
@@ -327,7 +349,7 @@ try {
   await nc?.close();
   await killAndAwaitExit(broker);
   cleanup();
-  const expected = 75;
+  const expected = 142;
   const count = suite.passed() + suite.failed();
   if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
   suite.finish();
