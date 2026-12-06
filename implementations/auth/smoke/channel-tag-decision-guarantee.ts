@@ -158,6 +158,43 @@ async function guaranteeBeforeFit(broker: HostedAuthFixture, account: HostedAuth
     guarantee: (cut) => ({ position: cut.snapshot.revision, native: [proof], window, service: service(1) }) });
 }
 
+async function serviceBeforeFit(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const profile = native("worker", worker);
+  const proof = await nativeProof(profile, { signed: 16384, transport: 1000, outside: 2048 });
+  const replacement = { ...proof.replacement, candidate: { ...proof.replacement.candidate,
+    frames: [JSON.stringify({ jwt: proof.replacement.candidate.signed, framing: "x".repeat(1500) })] } };
+  for (const [capacity, stop] of [[null, "K"], [service(1), "K"], [service(2), "Zt"]] as const) {
+    await exercise(broker, account, { ...common, profiles: [profile], schedules: [memberSchedule()], stop,
+      guarantee: (cut) => ({ position: cut.snapshot.revision, native: [{ ...proof, replacement }], window, service: capacity }) });
+  }
+}
+
+async function prospectiveBound(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const row = `fixture.${"a".repeat(65)}`;
+  assert.equal(Buffer.byteLength(JSON.stringify(row)), 75);
+  const profile = native("worker", worker, "native", row);
+  const proof = await nativeProof(profile);
+  for (const outside of [99, 100]) {
+    await exercise(broker, account, { ...common, profiles: [profile], schedules: [memberSchedule()],
+      profileEffects: [gainProfileEffect(profile)], guarantee: (cut) => ({ position: cut.snapshot.revision,
+        native: [{ ...proof, limits: { ...proof.limits, outside } }], window, service: service(2) }),
+      ...(outside === 99 ? { stop: "K" } : { assurance: nativeAssurance(proof, row) }) });
+  }
+}
+
+async function offlineCapacity(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const profile = { ...native("offline", worker), state: "offline" } as const;
+  const proof = await nativeProof(profile);
+  const replacement = { ...proof.replacement, due: "connect" } as const;
+  const seed = { ...common, profiles: [profile], schedules: [memberSchedule()], profileEffects: [gainProfileEffect(profile)],
+    assurance: nativeAssurance(proof, subject) };
+  for (const units of [0, 1]) {
+    await exercise(broker, account, { ...seed, guarantee: (cut) => ({ position: cut.snapshot.revision, native: [{ ...proof, replacement }], window,
+      service: { outstanding: [], windows: [], offline: [{ placement: "offline", eligibleLineages: ["offline-lineage"], maxConcurrent: 1, units }] },
+    }), ...(units ? {} : { stop: "K" }) });
+  }
+}
+
 async function fitBeforeBalance(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const profile = native("worker", worker);
   const proof = await nativeProof(profile, { signed: 16384, transport: 16384, outside: 2048 });
@@ -217,6 +254,9 @@ export const guaranteeCells = [
   ["25 DecisionWindow: actual ordered slot (OWNER CHOICE 3)", measuredWindow],
   ["25 DecisionWindow: rollover, duration edit and stale schedule (OWNER CHOICE 3)", windowVariants],
   ["22 FutureGuarantee: deadline prefix, full batch and offline proof", futureGuaranteeVariants],
+  ["22 FutureGuarantee: service evidence before known transport excess", serviceBeforeFit],
+  ["22 FutureGuarantee: prospective protected bytes before acceptance", prospectiveBound],
+  ["22 FutureGuarantee: bounded next-connect service", offlineCapacity],
   ["23 WholeFit: signed before transport, evidence before both", wholeFitVariants],
   ["24 HeldOnly: unchanged accepted block and proved empty binding", heldOnlyVariants],
   ["13, 16, 17, 18(c): final private ready and one missing path census", finalMediated],
