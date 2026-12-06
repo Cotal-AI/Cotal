@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-Cotal's desktop app now says when the space in a link is not available to your account.
+When you sign in from a link to a space that is not available to your account, Cotal's desktop app now says so.
