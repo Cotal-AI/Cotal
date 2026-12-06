@@ -5,7 +5,7 @@ on:
       coordinate:
         description: Installed source and expected custody
         type: choice
-        options: [baseline, retained, '0.192.0', '0.193.1']
+        options: [baseline, retained, '0.192.0', '0.193.1', interrupted-service]
         default: baseline
       offline_operation:
         description: Operation to verify after a retained update and crash
@@ -19,6 +19,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   installed-service:
+    if: inputs.coordinate != 'interrupted-service'
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -72,3 +73,128 @@ jobs:
           name: macos-hosted-manager-update
           path: ${{ runner.temp }}/hosted-update-evidence
           if-no-files-found: error
+  interrupted-service:
+    if: inputs.coordinate == 'interrupted-service'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      DO_NOT_TRACK: '1'
+      COTAL_TELEMETRY: 'off'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile --child-concurrency=2
+      - if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
+          if not defined VS exit /b 1
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          node packages/workspace/scripts/build-native.mjs
+          if errorlevel 1 exit /b 1
+          node packages/seat/scripts/build-native.mjs --host
+      - run: pnpm --filter cotal-ai... --workspace-concurrency 3 build
+      - if: runner.os == 'macOS'
+        run: pnpm --filter @cotal-ai/seat build:native
+      - name: Interrupt a native definition change and recover through desktop Repair
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { spawnSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+          import { join, resolve } from 'node:path';
+          import { pathToFileURL } from 'node:url';
+          const mac = process.platform === 'darwin';
+          assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
+          assert(mac || process.platform === 'win32');
+          const root = mkdtempSync(join(process.env.RUNNER_TEMP, 'svc-intent-'));
+          const home = join(root, 'home');
+          mkdirSync(home, { mode: 0o700 });
+          const receipt = join(home, 'service-unit.json');
+          const intent = join(home, 'service-install.json');
+          const edit = join(home, 'service-source-edit.json');
+          const entry = resolve('bin/dist/cotal.js');
+          const env = { ...process.env, DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off' };
+          const run = (args, options = {}) => spawnSync(process.execPath, args, { env, encoding: 'utf8', timeout: 130000, ...options });
+          const daemon = (verb, ...args) => run([entry, 'daemon', verb, '--daemon-home', home, ...args]);
+          const json = file => JSON.parse(readFileSync(file, 'utf8'));
+          const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex');
+          function result(row) {
+            assert.equal(row.status, 0, `${row.error ?? ''}\n${row.stdout}\n${row.stderr}`);
+            return JSON.parse(row.stdout).result;
+          }
+          function app(request) {
+            const row = run([entry, 'daemon', 'desktop', '--daemon-home', home], { input: JSON.stringify(request) + '\n' });
+            assert.equal(row.status, 0, `${row.error ?? ''}\n${row.stdout}\n${row.stderr}`);
+            const frame = row.stdout.trim().split('\n').map(JSON.parse).at(-1);
+            assert(frame.ok, JSON.stringify(frame));
+            return frame.result;
+          }
+          function repair() {
+            const plan = app({ op: 'repair-plan' });
+            assert.equal(plan.steps[0]?.outcome, 'fix', JSON.stringify(plan));
+            const done = app({ op: 'repair-apply', digest: plan.digest, consent: [] });
+            assert(done.repaired && done.steps[0]?.changed, JSON.stringify(done));
+          }
+          const planned = result(daemon('install', '--dry-run', '--json'));
+          const fault = join(root, 'interrupt.mjs');
+          // Stop after publication, before writing the receipt. This loader runs in a proof child,
+          // never in the service. For create-only publication wait until its temp link is gone.
+          writeFileSync(fault, `import fs from 'node:fs';
+          import {syncBuiltinESMExports} from 'node:module';
+          const {linkSync,unlinkSync,renameSync}=fs;
+          let temp;
+          const target=process.env.PROOF_SOURCE;
+          fs.linkSync=(from,to)=>{linkSync(from,to);if(to===target)temp=from;};
+          fs.unlinkSync=(path)=>{unlinkSync(path);if(path===temp)process.exit(91);};
+          fs.renameSync=(from,to)=>{renameSync(from,to);if(to===target)process.exit(91);};
+          syncBuiltinESMExports();`);
+          try {
+            const interrupted = run([entry, 'daemon', 'install', '--daemon-home', home, '--json'], {
+              env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(fault).href}`, PROOF_SOURCE: planned.unitPath },
+            });
+            assert.equal(interrupted.status, 91, `${interrupted.stdout}\n${interrupted.stderr}`);
+            assert(existsSync(intent) && existsSync(planned.unitPath) && !existsSync(receipt));
+            repair();
+            const before = app({ op: 'status' });
+            assert.equal(before.state, 'ready');
+            assert(!existsSync(intent));
+            assert.equal(json(receipt).unitSha256, digest(planned.unitPath));
+            console.log('Native first-install interruption repaired: service answered ready');
+            if (mac) {
+              const module = pathToFileURL(resolve('bin/dist/daemon/install.js')).href;
+              const refresh = join(root, 'refresh.mjs');
+              const path = join(root, 'new-bin');
+              mkdirSync(path, { mode: 0o700 });
+              writeFileSync(refresh, `process.argv=[process.execPath,${JSON.stringify(entry)}];
+              const m=await import(${JSON.stringify(module)});
+              m.planInstalledPathRefresh({state:${JSON.stringify(home)}},${JSON.stringify(home)},${JSON.stringify(`${path}:/usr/bin:/bin`)})();`);
+              const refreshInterrupted = run([refresh], { env: { ...env, NODE_OPTIONS: `--import=${pathToFileURL(fault).href}`, PROOF_SOURCE: planned.unitPath } });
+              assert.equal(refreshInterrupted.status, 91, `${refreshInterrupted.stdout}\n${refreshInterrupted.stderr}`);
+              assert(existsSync(edit) && json(receipt).unitSha256 !== digest(planned.unitPath));
+              repair();
+              assert.equal(app({ op: 'status' }).pid, before.pid);
+              assert(!existsSync(edit));
+              assert.equal(json(receipt).unitSha256, digest(planned.unitPath));
+              console.log('LaunchAgent PATH interruption repaired without replacing the running daemon');
+            }
+          } finally {
+            if (existsSync(receipt)) {
+              const removed = daemon('uninstall', '--yes', '--json');
+              if (removed.status !== 0) console.error('Disposable service cleanup:', removed.stdout, removed.stderr);
+            }
+          }
+          JS
