@@ -8,9 +8,6 @@ import { serviceOperationId, type ServiceAdapterContext, type ServiceAdapterRead
 
 type StartupContext = Pick<ServiceAdapterContext, "space" | "instanceId" | "launchRequestId" | "stateDirectory">;
 
-export const STANDALONE_MANAGER_COPY_PROGRESS = "Copying the Manager runtime for this release…";
-export const MANAGER_SERVICE_READINESS_MS = 60_000;
-
 const name = (id: string, request: string) => `.${spaceKey(serviceOperationId(id))}.${spaceKey(serviceOperationId(request))}.ready.json`;
 export const serviceStartupPath = (context: StartupContext): string => join(context.stateDirectory, name(context.instanceId, context.launchRequestId));
 
@@ -66,27 +63,4 @@ export function observeServiceStartup(context: ServiceAdapterContext & { process
   const identity = row?.process as { pid?: unknown; token?: unknown } | undefined;
   if (!row || Object.keys(row).some((key) => !["schemaVersion", "phase", "space", "instanceId", "launchRequestId", "process", "observedAt"].includes(key)) || row.schemaVersion !== 1 || row.phase !== phase || row.space !== context.space || row.instanceId !== context.instanceId || row.launchRequestId !== context.launchRequestId || !identity || identity.pid !== context.process.pid || identity.token !== context.process.token || Object.keys(identity).length !== 2 || typeof row.observedAt !== "string" || !Number.isFinite(Date.parse(row.observedAt)) || Date.parse(row.observedAt) > Date.now() + 1000) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the startup receipt does not match this full owned launch; no other receipt or process was adopted");
   return { state: "ready", process: { ...context.process }, observedAt: new Date().toISOString() };
-}
-
-const runtimeWarningPath = (context: StartupContext): string => serviceStartupPath(context).replace(/\.ready\.json$/, ".runtime-warning.json");
-
-/** An optional diagnostic in its own file, so older CLIs can still read the readiness receipt. */
-export function publishManagerRuntimeWarning(context: StartupContext, warning: string): void {
-  validateServiceStartupPath(serviceStartupPath(context), context.instanceId, context.launchRequestId);
-  const identity = identityRecord(process.pid);
-  if (!("token" in identity)) return;
-  const { space, instanceId, launchRequestId } = context;
-  writeSecretFileCreateOnly(runtimeWarningPath(context), JSON.stringify({ schemaVersion: 1, space, instanceId, launchRequestId, process: identity, warning }) + "\n");
-}
-
-export function readManagerRuntimeWarning(context: StartupContext, process: { pid: number; token: string }): string | undefined {
-  const bytes = readLocalRecordSource(runtimeWarningPath(context), 8192, true);
-  if (!bytes) return;
-  const row = decodeLocalJson(bytes) as Record<string, unknown>;
-  const identity = row?.process as { pid?: unknown; token?: unknown } | undefined;
-  const warning = row?.warning;
-  if (row?.schemaVersion !== 1 || row.space !== context.space || row.instanceId !== context.instanceId || row.launchRequestId !== context.launchRequestId ||
-      identity?.pid !== process.pid || identity.token !== process.token || typeof warning !== "string" || warning.length > 640 || /[\u0000-\u001f\u007f]/u.test(warning))
-    throw new CommandFailure("refused", "SCHEMA_INVALID", "the runtime warning does not match this launch and process");
-  return warning;
 }
