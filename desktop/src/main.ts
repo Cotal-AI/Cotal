@@ -381,7 +381,7 @@ function renderSettings(): void {
   syncViewTabs();
   renderApps();
   renderServiceControls();
-  renderServiceManagement(settingsOpen);
+  renderServiceManagement(settingsOpen, serviceStatus);
   const offered = offeredVersion();
   const release = currentReleaseCheck();
   const notify = installerOnly() ? notifyUpdates ?? updateStatus?.notify ?? false : updateStatus?.notify;
