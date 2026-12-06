@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -26,6 +27,7 @@ assert.ok(npm, 'The setup-node installation must include npm');
 const packageRoot = join(prefix, ...(process.platform === 'win32' ? [] : ['lib']), 'node_modules', 'cotal-ai');
 const cli = join(packageRoot, 'dist', 'cotal.js');
 const args = ['daemon', 'desktop', '--daemon-home', daemonHome];
+const runtimeUrl = pathToFileURL(join(packageRoot, 'dist', 'daemon') + '/').href;
 
 function request(body) {
   return new Promise((resolve, reject) => {
@@ -81,6 +83,58 @@ function observe(body, frame) {
   return { state: frame.result.state };
 }
 
+async function measureCommand(label, argv) {
+  const samples = [];
+  await run(process.execPath, argv);
+  for (let i = 0; i < 30; i++) {
+    const started = performance.now();
+    await run(process.execPath, argv);
+    samples.push({ totalMs: performance.now() - started });
+  }
+  report.samples[label] = samples;
+}
+
+// The released CLI bridge reads exactly one request. Instead, import its released stock
+// client in one process and repeatedly use its authenticated socket functions. No product
+// code or peer verification is replaced. This measures a warm client with fresh sockets.
+const warmClient = `
+import { randomUUID } from 'node:crypto';
+const { queryDaemon, openVerified, readLine } = await import(new URL('client.js', ${JSON.stringify(runtimeUrl)}));
+const { daemonPathsFor } = await import(new URL('endpoint.js', ${JSON.stringify(runtimeUrl)}));
+const { runDesktopBridge } = await import(new URL('desktop.js', ${JSON.stringify(runtimeUrl)}));
+const { Readable, Writable } = await import('node:stream');
+const paths = daemonPathsFor(${JSON.stringify(daemonHome)});
+const responses = {};
+for (const body of [{op:'status'},{op:'spaces',refresh:false},{op:'service-status',space:'timing-unregistered'}]) {
+  for (const lane of ['socket','bridge']) {
+    const samples = responses[lane+'-'+body.op] = [];
+    for (let i=-1;i<30;i++) {
+      const start=performance.now();
+      let frame;
+      if (lane==='socket') {
+        if (body.op==='status') frame=await queryDaemon({paths});
+        else {
+          const socket=await openVerified({paths});
+          try {
+            const id=randomUUID();
+            socket.write(JSON.stringify({v:1,id,...body})+'\\n');
+            frame=JSON.parse(await readLine(socket,20000));
+            if(frame.id!==id) throw new Error('Mismatched response');
+          } finally { socket.destroy(); }
+        }
+      } else {
+        let output='';
+        await runDesktopBridge({version:${JSON.stringify(version)},resolveTarget:()=>({paths,home:${JSON.stringify(daemonHome)}}),input:Readable.from([JSON.stringify(body)+'\\n']),output:new Writable({write(chunk,encoding,done){output+=chunk;done();}})});
+        frame=JSON.parse(output.trim());
+      }
+      if(!frame.ok) throw new Error(JSON.stringify(frame.error));
+      if(i>=0) samples.push({totalMs:performance.now()-start});
+    }
+  }
+}
+process.stdout.write(JSON.stringify(responses));
+`;
+
 let installed = false;
 try {
   await run(process.execPath, [npm, 'install', '-g', '--prefix', prefix, '--no-audit', '--no-fund', `cotal-ai@${version}`]);
@@ -109,7 +163,26 @@ try {
       save();
     }
   }
-  const table = Object.entries(report.samples).map(([op, samples]) => ({ op, count: samples.length, 'start→first p50/p95/max ms': summary(samples, 'firstByteMs').join('/'), 'first→result p50/p95/max ms': summary(samples, 'firstByteToResultMs').join('/'), 'result→exit p50/p95/max ms': summary(samples, 'resultToExitMs').join('/'), 'total p50/p95/max ms': summary(samples, 'totalMs').join('/'), result: JSON.stringify(samples[0].observation) }));
+  await measureCommand('bare-node', ['-e', '0']);
+  await measureCommand('cli-version', [cli, '--version']);
+  const warm = await run(process.execPath, ['--input-type=module', '-e', warmClient]);
+  Object.assign(report.samples, JSON.parse(warm.stdout));
+  const fixture = `
+    const { recordMesh }=await import('@cotal-ai/workspace');
+    recordMesh({space:'timing-registered',server:'nats://127.0.0.1:1',root:${JSON.stringify(root)},mode:'user',origin:'manual',ts:new Date().toISOString(),userAuth:{provider:'cotal',remote:true,idp:{url:'https://example.invalid',issuer:'https://example.invalid',audience:'https://example.invalid'},endpoints:{url:'https://example.invalid'}}});
+  `;
+  try {
+    await run(process.execPath, ['--input-type=module', '-e', fixture], { cwd: packageRoot, env: { ...env, COTAL_HOME: daemonHome } });
+    const registered = await request({ op: 'spaces', refresh: false });
+    assert.ok(registered.result.ok && registered.result.result.spaces.some(space => space.space === 'timing-registered'), 'Registered fixture must be visible to service');
+    const samples = report.samples['status-registered-signed-out'] = [];
+    for (let i = 0; i < 30; i++) {
+      const { result, ...timings } = await request({ op: 'status' });
+      samples.push({ ...timings, observation: observe({ op: 'status' }, result) });
+    }
+    report.registeredFixture = 'confirmed';
+  } catch (error) { report.registeredFixture = `unavailable: ${error.message}`; }
+  const table = Object.entries(report.samples).filter(([, samples]) => samples.length).map(([op, samples]) => ({ op, count: samples.length, 'start→first p50/p95/max ms': samples[0].firstByteMs === undefined ? '-' : summary(samples, 'firstByteMs').join('/'), 'first→result p50/p95/max ms': samples[0].firstByteToResultMs === undefined ? '-' : summary(samples, 'firstByteToResultMs').join('/'), 'result→exit p50/p95/max ms': samples[0].resultToExitMs === undefined ? '-' : summary(samples, 'resultToExitMs').join('/'), 'total p50/p95/max ms': summary(samples, 'totalMs').join('/'), result: JSON.stringify(samples[0].observation) }));
   console.log(`${process.platform}: released ${version}, one fresh process per request, no GUI`);
   console.table(table);
   report.table = table;
