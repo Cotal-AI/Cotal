@@ -174,6 +174,11 @@ export function boundedCells(plan) {
   add("win32", "npm", "windows-rollback-acl-0.182.1", null, {
     sourceVersion: "0.182.1", sourceKind: "npm-exact-source", windowsRollback: true, windowsRollbackAcl: true, requiredAssertions: ["windows-rollback"],
   });
+  // A folder an elevated shell leaves owned by Administrators, from a release that does not create it: the update the
+  // refusal names must work from the state the first update leaves.
+  add("win32", "npm", "windows-admin-owned-0.183.0", null, {
+    sourceVersion: "0.183.0", sourceKind: "npm-exact-source", windowsAdminOwned: true, requiredAssertions: ["windows-admin-owned"],
+  });
   for (const platform of platforms) add(platform, "npm", "daemon-self");
   for (const platform of ["linux", "darwin"]) add(platform, "installer", "daemon-self");
   {

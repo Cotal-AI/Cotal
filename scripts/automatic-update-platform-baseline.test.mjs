@@ -582,7 +582,7 @@ test('workflow bounds diagnostics and cancels only the replaced head of a pull r
     if (done.has(name)) return;
     const job = workflow.jobs[name];
     assert(job, `unknown dependency ${name}`);
-    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 56 : 6), `${name} exceeds its matrix bound`);
+    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 57 : 6), `${name} exceeds its matrix bound`);
     if (!['priority', 'scheduler-proof', 'installer-proof', 'transition-native', 'mac-controls-proof', 'windows-baseline', 'next-release-macos', 'windows-job-facts', 'select'].includes(name)) assert(job.needs, `${name} bypasses priority ordering`);
     visiting.add(name);
     for (const dependency of [job.needs ?? []].flat()) visit(dependency);
@@ -1068,4 +1068,15 @@ test('the ACL rollback mode makes its folder before the update call and never re
   assert.ok(driver.includes("(!windowsRollback || windowsRollbackAcl)"), 'the ACL cell uses the profile placement, so the runner drive cannot refuse first');
   const workflowText = readFileSync(new URL('../.github/workflows/automatic-update-platforms.yml', import.meta.url), 'utf8');
   assert.ok(workflowText.includes("args.push('--windows-rollback', 'acl')"), 'the workflow passes acl for the ACL cell');
+});
+
+test('the administrator-owned cell makes its folder before the first update and runs the second only from a recovery record', () => {
+  const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const made = driver.indexOf('const made = windowsAdminOwned ? makeAdministratorsOwnedFolder(config)');
+  const first = driver.indexOf("update = await cotal('upgrade under test'", made);
+  const second = driver.indexOf("await cotal('update from the refused state', ['update', '--self'], callTimeout('upgrade under test'))", first);
+  assert.ok(made > 0 && first > made && second > first, 'folder, then first update, then the update from the refused state');
+  assert.ok(driver.includes('if (w.afterFirst.recovery !== null) {'), 'the second update runs only when the first left a recovery record');
+  assert.ok(driver.includes("(!windowsRollback || windowsRollbackAcl)"), 'the cell keeps the profile placement, so the config is the account\'s own');
+  assert.ok(!driver.includes("callTimeout = ") || driver.includes('? 300000 : 180000'), 'no time limit is changed');
 });
