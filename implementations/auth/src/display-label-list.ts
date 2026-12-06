@@ -48,7 +48,9 @@ async function mayRead(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, cal
     throw new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, "not-executed");
   });
   if (access.mode !== "user" || !access.authenticated || !access.tags) throw denied();
-  return access.read !== null;
+  return access.read !== null && access.read.lifecycleUid === caller.uid &&
+    channelInAllow(access.read.current, channel, access.read.pluginChannelsEnabled) &&
+    channelInAllow(access.read.issued, channel, access.read.pluginChannelsEnabled);
 }
 
 function assertReadAtRelease(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, channels: readonly string[]) {
