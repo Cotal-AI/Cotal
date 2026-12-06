@@ -1,22 +1,23 @@
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { nativeStub, scenarios } from "./fixtures.mjs";
 import { serveDist } from "./serve.mjs";
+import { sidebarScenarios } from "./sidebar.mjs";
 
-const cases = scenarios.filter(({ name }) => !process.env.CASES || process.env.CASES.split(",").includes(name));
-const server = await serveDist(fileURLToPath(new URL("../../dist/", import.meta.url)), {}, {});
-const browser = await chromium.launch({ args: ["--no-sandbox"] });
-const selectors = 'button, a[href], summary, select, input:not([type="hidden"]), [role="button"], [role="tab"]';
+const started = performance.now();
+const cases = [...scenarios, ...sidebarScenarios(scenarios)].filter(({ name }) => !process.env.CASES || process.env.CASES.split(",").includes(name));
+const selectors = 'button, a[href], summary, select, input[type="checkbox"], input[type="radio"], [role="button"], [role="tab"]';
 const failures = [];
 let clicked = 0;
+let held = 0;
 
-async function openScreen(scenario) {
+async function openScreen(browser, address, scenario) {
   const page = await browser.newPage({ viewport: { width: 880, height: 660 } });
-  page.on("dialog", dialog => void dialog.dismiss());
   try {
     await page.addInitScript(nativeStub, scenario.state);
-    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.goto(address);
     await page.waitForFunction(() => window.__renderState.paintReports === 1);
     await scenario.prepare?.(page);
     await scenario.act?.(page);
@@ -28,60 +29,113 @@ async function openScreen(scenario) {
   }
 }
 
-async function auditControl(page, selector, index) {
-  const control = page.locator(selector).nth(index);
-  await control.scrollIntoViewIfNeeded();
-  await page.waitForFunction(() => !document.querySelector("[data-click-feedback]"));
-  await page.evaluate(() => {
-    const invoke = window.__TAURI_INTERNALS__.invoke;
-    window.__TAURI_INTERNALS__.invoke = (command, args) => command === "daemon_request" || /^(app_update_|open_browser)/.test(command)
-      ? new Promise((resolve, reject) => setTimeout(() => Promise.resolve(invoke(command, args)).then(resolve, reject), 500))
-      : invoke(command, args);
+function availableControls(selectors) {
+  return [...document.querySelectorAll(selectors)].flatMap((element, index) => {
+    if (!element.getClientRects().length || element.matches(':disabled, [aria-disabled="true"], [role="tab"][aria-selected="true"]') || getComputedStyle(element).visibility === "hidden") return [];
+    const option = element instanceof HTMLSelectElement ? [...element.options].findIndex(item => item.value && !item.disabled && !item.selected) : undefined;
+    if (option === -1) return [];
+    const name = element.getAttribute("aria-label") || element.textContent.trim() || element.id || element.localName;
+    return [{ index, id: element.id, name, option }];
   });
-  const changed = await control.evaluate(element => {
-    const snapshot = () => {
-      const style = getComputedStyle(element);
-      return JSON.stringify([document.body.innerText.replace(/Waiting for \d+ (?:min \d+ )?s/g, "Waiting"), document.activeElement?.id, element.isConnected, element.getBoundingClientRect().width,
-        element.matches(":disabled"), element.getAttribute("aria-busy"), element.getAttribute("aria-pressed"),
-        style.backgroundColor, style.color, style.outlineStyle, style.filter, style.boxShadow]);
-    };
-    const before = snapshot();
-    return new Promise(resolve => {
-      const start = performance.now();
-      element.click();
-      // Check the synchronous response and the first paints before a service reply is possible.
-      function check() {
-        const elapsed = performance.now() - start;
-        const after = snapshot();
-        if (after !== before || elapsed >= 100) resolve(elapsed < 100 && after !== before);
-        else requestAnimationFrame(check);
-      }
-      check();
-    });
-  });
-  clicked++;
-  return changed;
 }
 
-try {
-  assert.ok(cases.length, "no render scenarios match");
-  for (const scenario of cases) {
-    const screen = await openScreen(scenario);
-    const controls = await screen.locator(selectors).evaluateAll(elements => elements.flatMap((element, index) => {
-      if (!element.getClientRects().length || element.matches(":disabled, [aria-disabled=true]")) return [];
-      return [{ index, name: element.getAttribute("aria-label") || element.textContent.trim() || element.id || element.localName }];
+function observePress(control) {
+  const calls = [];
+  const visible = element => element.isConnected && element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden";
+  const activePane = () => document.querySelector('main [role="tabpanel"]:not([hidden])');
+  const snapshot = () => JSON.stringify([
+    activePane()?.id, document.body.innerText.replace(/Waiting for \d+ (?:min \d+ )?s/g, "Waiting"),
+    [...document.querySelectorAll('details[open], form:not([hidden]), [aria-selected="true"]')].filter(visible).map(element => element.id),
+    control instanceof HTMLInputElement && control.checked,
+  ]);
+  const native = window.__TAURI_INTERNALS__;
+  const invoke = native.invoke;
+  const hold = name => { calls.push(name); return new Promise(() => {}); };
+  const passive = new Set(["about", "command-line", "status-watch"]);
+  let pressed = false;
+  native.invoke = (command, args) => {
+    if (pressed && command === "daemon_request" && !passive.has(args.request.op)) return hold(args.request.op);
+    if (pressed && (/^app_update_(check|apply|download)$/.test(command) || ["open_browser", "set_login_preference", "pin_to_taskbar", "dismiss_presence_offer", "move_to_applications", "open_installed_app", "open_codex_recovery"].includes(command))) return hold(command);
+    return invoke.call(native, command, args);
+  };
+  const writeText = navigator.clipboard.writeText;
+  navigator.clipboard.writeText = value => pressed ? hold("clipboard") : writeText.call(navigator.clipboard, value);
+
+  let before, label, firstFrame;
+  const capture = () => {
+    if (pressed) return;
+    before = snapshot(); label = control.textContent.trim();
+    pressed = true;
+    firstFrame = new Promise(resolve => requestAnimationFrame(() => {
+      const pane = activePane();
+      const status = [...pane?.querySelectorAll('[role="status"][data-action-progress]') ?? []].filter(element => visible(element) && element.textContent.trim());
+      const indicator = visible(control) ? control : status[0];
+      const spinner = indicator && (getComputedStyle(indicator, "::after").animationName === "spin" || [...indicator.querySelectorAll(".icon-spinner")].some(visible));
+      resolve({ changed: before !== snapshot(), pane: pane?.id, label, currentLabel: control.textContent.trim(), busy: control.getAttribute("aria-busy") === "true", controlVisible: visible(control), status: status.length, spinner });
     }));
-    await screen.close();
-    for (const { index, name } of controls) {
-      const page = await openScreen(scenario);
+  };
+  for (const event of ["click", "change"]) control.addEventListener(event, capture, { capture: true, once: true });
+  window.__controlFeedback = async () => {
+    const frame = await firstFrame;
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    return { frame, calls };
+  };
+}
+
+async function auditControl(page, target) {
+  const control = page.locator(selectors).nth(target.index);
+  const current = await page.evaluate(availableControls, selectors);
+  assert.deepEqual(current.find(item => item.index === target.index), target, "control changed while recreating fixture");
+  await control.evaluate(observePress);
+  page.on("dialog", dialog => dialog.type() === "confirm" ? void dialog.accept() : void dialog.dismiss());
+  if (target.option !== undefined) await control.selectOption({ index: target.option });
+  else await control.click(); // Native activation also submits forms and changes switches.
+  const { frame, calls } = await page.evaluate(() => window.__controlFeedback());
+  assert.ok(frame, "the control did not receive a click or change event");
+  if (target.id === "connection-status" && frame.pane !== "connection-view") return "sidebar status did not open Home";
+  if (calls.length) {
+    held++;
+    if (calls.every(name => name === "clipboard") && target.id === "copy-code") return frame.currentLabel === "Copied" ? undefined : "copy code did not say Copied in the first frame";
+    if (!frame.spinner || frame.status !== 1 || frame.controlVisible && (!frame.busy || frame.currentLabel !== frame.label)) {
+      return `${calls.join(", ")}: expected one pending sentence and a spinner in the first frame, with the control's label unchanged if visible`;
+    }
+    return;
+  }
+  if (!frame.changed && target.id !== "connection-status") return "no visible response in the first frame";
+}
+
+assert.ok(cases.length, "no control-feedback scenarios match");
+const server = await serveDist(fileURLToPath(new URL("../../dist/", import.meta.url)), {}, {});
+let browser;
+try {
+  browser = await chromium.launch({ args: ["--no-sandbox"] });
+  const address = `http://127.0.0.1:${server.address().port}`;
+  for (const scenario of cases) {
+    let controls;
+    try {
+      const screen = await openScreen(browser, address, scenario);
+      try { controls = await screen.evaluate(availableControls, selectors); }
+      finally { await screen.close(); }
+    } catch (error) {
+      failures.push(`${scenario.name}: fixture setup: ${error.message}`);
+      continue;
+    }
+    for (const target of controls) {
+      let page;
       try {
-        if (!await auditControl(page, selectors, index)) failures.push(`${scenario.name}: ${name}`);
-      } finally { await page.close(); }
+        page = await openScreen(browser, address, scenario);
+        const failure = await auditControl(page, target);
+        clicked++;
+        if (failure) failures.push(`${scenario.name}: ${target.name}: ${failure}`);
+      } catch (error) {
+        failures.push(`${scenario.name}: ${target.name}: ${error.message}`);
+      } finally { await page?.close(); }
     }
   }
 } finally {
-  await browser.close();
+  await browser?.close();
   server.close();
 }
-console.log(`Clicked ${clicked} controls across ${cases.length} screens; ${failures.length} had no visible change within 100 ms.`);
-assert.deepEqual(failures, []);
+console.log(`Activated ${clicked} controls across ${cases.length} screens (${held} with held calls) in ${((performance.now() - started) / 1000).toFixed(1)} s. ${failures.length} failures.`);
+for (const failure of failures) console.error(failure);
+assert.equal(failures.length, 0, "control feedback failures listed above");
