@@ -144,5 +144,5 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
   if (!evidence.effectDomain) throw new Error("ChannelTagGate4Unavailable: no whole-policy producer is configured");
   const analysis = analyzeChannelTagEffects(policy, cut, evidence, evidence.effectDomain(cut), consultation.parsed, owner);
   if (typeof analysis === "string") return stop("K");
-  throw new Error("ChannelTagGate4Unavailable: withdrawal, attribution and profile closure are required", { cause: analysis });
+  throw new Error("ChannelTagGate4Unavailable: pass five guarantee and fit proof is required", { cause: analysis });
 }

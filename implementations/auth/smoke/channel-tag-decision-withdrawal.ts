@@ -42,16 +42,17 @@ async function profiles(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const owner = fact(alice), reader = fact(worker);
   const common = { rules: [rule("01")], grants: [grant("owner", owner)], nowBefore: [owner], nowAfter: [owner, reader] };
   const offline: TagProfile = { id: "offline", principal: worker, state: "offline", lineage: "old-1", placements: ["native"], ceiling: [reader],
-    accepted: [], controlled: true };
+    accepted: [], controlled: true, acceptedBlock: null, paths: [{ placement: "native", kind: "native", generation: "g1",
+      controlled: true, downstream: true, rows: [{ fact: reader, subject: "fixture.read.build" }] }] };
   const obtainable: TagProfile = { ...offline, id: "future", state: "obtainable", lineage: null, accepted: [] };
-  const fixed: TagProfile = { ...offline, id: "fixed", lineage: "old-2", ceiling: [] };
-  const other: TagProfile = { ...offline, id: "current", state: "current", lineage: "old-3", ceiling: [] };
+  const fixed: TagProfile = { ...offline, id: "fixed", lineage: "old-2", ceiling: [], paths: [{ ...offline.paths![0]!, rows: [] }] };
+  const other: TagProfile = { ...fixed, id: "current", state: "current", lineage: "old-3" };
   const inventory = [offline, obtainable, fixed, other];
   await exercise(broker, account, { ...common, profiles: inventory, profileEffects: [
-    { ...offline, before: [], after: [reader], gained: [reader], lost: [], held: [], affected: true, outsideBefore: [], outsideAfter: [] },
-    { ...obtainable, before: [], after: [reader], gained: [reader], lost: [], held: [], affected: true, outsideBefore: [], outsideAfter: [] },
-    { ...fixed, before: [], after: [], gained: [], lost: [], held: [], affected: false, outsideBefore: [], outsideAfter: [] },
-    { ...other, before: [], after: [], gained: [], lost: [], held: [], affected: false, outsideBefore: [], outsideAfter: [] },
+    { ...offline, before: [], after: [reader], gained: [reader], lost: [], held: [], affected: true, outsideBefore: [], outsideAfter: [], compiledGains: [reader], compiledLosses: [], deferredNative: [] },
+    { ...obtainable, before: [], after: [reader], gained: [reader], lost: [], held: [], affected: true, outsideBefore: [], outsideAfter: [], compiledGains: [reader], compiledLosses: [], deferredNative: [] },
+    { ...fixed, before: [], after: [], gained: [], lost: [], held: [], affected: false, outsideBefore: [], outsideAfter: [], compiledGains: [], compiledLosses: [], deferredNative: [] },
+    { ...other, before: [], after: [], gained: [], lost: [], held: [], affected: false, outsideBefore: [], outsideAfter: [], compiledGains: [], compiledLosses: [], deferredNative: [] },
   ] });
   for (const invalid of [null, [{ ...offline, placements: null } as unknown as TagProfile], [{ ...offline, lineage: null }], [{ ...offline, accepted: null }]]) {
     await exercise(broker, account, { ...common, profiles: invalid, stop: "K" });
@@ -63,14 +64,16 @@ async function profiles(broker: HostedAuthFixture, account: HostedAuthAccount) {
 async function attribution(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const owner = fact(alice), outsideOwner = fact(bob), reader = fact(worker);
   const profile: TagProfile = { id: "held", principal: worker, state: "current", lineage: "held-1", placements: ["native"],
-    ceiling: [reader], accepted: [reader], controlled: true };
+    ceiling: [reader], accepted: [reader], controlled: true, paths: [{ placement: "native", kind: "native", generation: "g1", controlled: true,
+      downstream: true, rows: [{ fact: reader, subject: "fixture.read.build" }] }],
+    acceptedBlock: { lineage: "held-1", profile: "held", bytes: JSON.stringify({ sub: { allow: ["fixture.read.build"] }, pub: { allow: ["fixture.fixed"] } }) } };
   await exercise(broker, account, { workerOwner: bob.id, rules: [rule("01", { tags: [], except: ["team:eng"] })],
     grants: [grant("owner", owner), grant("outside-owner", outsideOwner), grant("outside", reader)],
     removable: ["outside"], sourceOwners: { "outside": bob.id },
     nowBefore: [owner, outsideOwner, reader], nowAfter: [owner, outsideOwner, reader], profiles: [profile],
     classification: { kind: "withdrawal-only", gains: [], losses: [], addedSupport: [], lostSupport: [reader], mixedHold: false },
     profileEffects: [{ ...profile, before: [reader], after: [reader], gained: [], lost: [], held: [reader], affected: true,
-      outsideBefore: [], outsideAfter: [reader] }] });
+      outsideBefore: [], outsideAfter: [reader], compiledGains: [], compiledLosses: [], deferredNative: [] }] });
 }
 
 // STAND-IN: complete restriction inventory over retained source coordinates and
@@ -106,6 +109,7 @@ async function nativePaths(broker: HostedAuthFixture, account: HostedAuthAccount
     compiledGains: [], compiledLosses: [reader], deferredNative: ["native"] }] });
   await exercise(broker, account, { ...common, profiles: [{ ...profile, paths: [{ ...profile.paths[0], controlled: null }] }], stop: "K" });
   await exercise(broker, account, { ...common, profiles: [{ ...profile, paths: [] }], stop: "K" });
+  await exercise(broker, account, { ...common, profiles: [{ ...profile, paths: undefined, acceptedBlock: undefined }], stop: "K" });
   await exercise(broker, account, { ...common, profiles: [{ ...profile, acceptedBlock: { ...profile.acceptedBlock, lineage: "wrong" } }], stop: "K" });
   await exercise(broker, account, { ...common, profiles: [{ ...profile, paths: [{ ...profile.paths[0], kind: "mediated", controlled: null }] }], stop: "K" });
 }

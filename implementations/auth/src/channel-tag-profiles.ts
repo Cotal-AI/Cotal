@@ -56,8 +56,7 @@ export function closeTagProfiles(domain: ProvedTagDomain, input: readonly TagPro
     const affected = attributionChanged || gained.length > 0 || lost.length > 0 || [...classification.addedSupport, ...classification.lostSupport]
       .some((fact) => ceiling.has(tagFactKey(fact)));
     if ((lost.length || classification.mixedHold && gained.length) && profile.controlled !== true) return undefined;
-    const paths = profile.paths === undefined && profile.acceptedBlock === undefined ? {}
-      : closeTagPaths(profile, classification, ceiling, accepted, gained, lost);
+    const paths = closeTagPaths(profile, classification, ceiling, accepted, gained, lost);
     if (!paths) return undefined;
     output.push({ ...profile, before, after, gained, lost, held, affected, outsideBefore, outsideAfter, ...paths });
   }
