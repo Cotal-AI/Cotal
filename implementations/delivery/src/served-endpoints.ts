@@ -46,6 +46,15 @@ export interface ServedEndpointContext {
   log: (line: string) => void;
 }
 
+/** Check a list of endpoint names, as a lane's manifest `serve` gives them: each one a name this daemon
+ *  serves, deduplicated. Every element is checked as it is, never split. */
+export function checkServeNames(names: readonly string[], known: readonly string[]): string[] {
+  const unknown = names.filter((n) => !known.includes(n));
+  if (unknown.length)
+    throw new Error(`delivery: serve ${unknown.map((n) => JSON.stringify(n)).join(", ")}: this daemon serves only ${known.join(", ") || "no endpoint"}`);
+  return [...new Set(names)];
+}
+
 /** Parse `--serve <a,b>` into endpoint names: deduplicated, each one a name this daemon serves. */
 export function parseServeFlag(raw: string | undefined, known: readonly string[]): string[] {
   if (raw === undefined) return [];

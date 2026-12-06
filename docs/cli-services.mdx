@@ -698,7 +698,9 @@ lane. Both are read by one parser, so a running host can be moved from one versi
 rewriting the file. A version 2 entry in a version 1 file is refused by name. A lane whose `serve`
 changes is reopened alone; a `serve` that names an endpoint the daemon does not serve refuses that lane
 alone, at its open, as does an artifact store that refuses. A lane that serves `artifacts` resolves its
-store and is registered by the root's signer as `deliver --space --serve artifacts` is. Naming both
+store at its open and starts with the endpoint unbound. The host registers nothing itself: the
+endpoint binds once the space's signer holder registers it and asks the lane to adopt its credential,
+and renewals reach the lane the same way, exactly as for `deliver --space --serve artifacts`. Naming both
 `--space` and `--spaces` refuses, and so does `--spaces` without `--server`, because every lane dials
 that one broker. `--creds`, `--dev-mint`, `--shard`, `--shards`, `--serve` and `deliver pending`
 refuse with `--spaces`: each lane reads its own space's credential from the root, at the location

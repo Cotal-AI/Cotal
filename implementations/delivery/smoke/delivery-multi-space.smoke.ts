@@ -17,8 +17,9 @@
  *  - a lane whose lease another daemon takes stops alone, is retried, and reopens once the lease is
  *    free, with the other lanes serving throughout;
  *  - a version 2 manifest gives each lane its own `serve`: a lane asked for artifacts binds it, a
- *    changed `serve` reopens that lane alone, an unknown endpoint name or a store that refuses refuses
- *    that lane alone, and a rewrite back to version 1 serves no endpoint;
+ *    changed `serve` reopens that lane alone, an unknown endpoint name refuses that lane alone, a lane
+ *    whose store refuses at its stage keeps serving delivery while another lane puts and fetches, and a
+ *    rewrite back to version 1 serves no endpoint;
  *  - SIGTERM releases every lane's lease before the process exits;
  *  - a space provisioned with no connection evictor evicts a live principal through the host's one
  *    kick authority, minted from the system-account signing seed another space on the root retained,
@@ -50,13 +51,13 @@ import { parseArgs } from "node:util";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator, NoRespondersError, RequestError, type NatsConnection } from "@nats-io/transport-node";
 import {
-  ARTIFACTS_ENDPOINT, CotalEndpoint, CONTROL_DELIVERY, DEV_OWNER, MEMBERSHIP_INBOX_PREFIX, composeSpaceAuth, controlServiceSubject, createBrokerAuth,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, CONTROL_DELIVERY, artifactBucket, confirmAttach, fetchArtifact, objectStoreStream, provisionAgentDurables, putArtifact, DEV_OWNER, MEMBERSHIP_INBOX_PREFIX, composeSpaceAuth, controlServiceSubject, createBrokerAuth,
   createSpaceAccountAuth, deliveryLeaseHolderFor, isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid,
   membershipBucket, mintMembershipObserverCreds, newIdentity, observePrincipalLivenessWithCreds, principalKey, probeServedCert, provisionAgent, reconcileSpaceMemoryBuckets,
   serverConfig, setupSpaceStreams, startMembershipFeed, type CotalMessage, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
-  ARTIFACT_STORE_BINDING_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, authDir, bootstrapDaemonEndpoint, daemonEndpointKey, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey,
+  DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, authDir, bootstrapDaemonEndpoint, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey,
   membershipObserverCredsKey, membershipRwCredsKey, recordMesh, remintDaemonCreds, retainSystemSigningSeed, saveSpaceAuth, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { hostKickAuthority } from "../src/kick-authority.js";
@@ -608,24 +609,58 @@ async function suite(): Promise<void> {
     // A serves artifacts; B is the same as under version 1; D names an endpoint nobody serves.
     writeManifest(JSON.stringify({ version: 2, spaces: [{ space: A, serve: ["artifacts"] }, { space: B }, { space: D, serve: ["nope"] }] }));
     const aReopened = await until(() => opensOf(A) === before.a + 1, 60_000);
-    const dRefused = await until(() => host.text().includes(`delivery host: space "${D}" could not be served (`) && host.text().includes("--serve nope: this daemon serves only artifacts"), 60_000);
+    const dRefused = await until(() => host.text().includes(`delivery host: space "${D}" could not be served (`) && host.text().includes('serve "nope": this daemon serves only artifacts'), 60_000);
     check("a version 2 manifest that changes only A's serve reopens A alone, and B, whose settings are the version 1 default, keeps its lane",
       aReopened && opensOf(B) === before.b, { before, after: { a: opensOf(A), b: opensOf(B) } });
     check("an unknown endpoint name refuses that lane alone, by name, at its open", dRefused, host.text().slice(-1500));
+    // The host registers nothing itself: the lane opens with artifacts unbound until the root's signer
+    // holder registers the endpoint and asks the lane to adopt its credential, as `cotal up` does for a
+    // single-space daemon. This suite plays the signer holder.
+    const unboundAtOpen = await serveState(0);
     await bootstrapDaemonEndpoint({ auth: auths[0]!, servers, space: A, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
     const [stateA, stateB] = await Promise.all([serveState(0), serveState(1)]);
-    check("the lane asked to serve artifacts binds it, registered by the root's signer as for a single-space daemon; the other lane serves no artifacts",
-      stateA.ok && stateA.bound === true && !(stateB.ok && stateB.bound === true), { stateA, stateB });
+    check("the lane asked to serve artifacts opens with it unbound, and binds it once the signer holder registers it; the other lane serves no artifacts",
+      unboundAtOpen.ok && unboundAtOpen.bound === false && stateA.ok && stateA.bound === true && !(stateB.ok && stateB.bound === true), { unboundAtOpen, stateA, stateB });
     check("the lanes not changed keep serving their control rails", await askB() && await askA());
 
-    // A store that refuses: B is bound to a store nobody registered and asked to serve artifacts.
-    await store.put(daemonEndpointKey(B, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_BINDING_KIND), "unregistered");
-    writeManifest(JSON.stringify({ version: 2, spaces: [{ space: A, serve: ["artifacts"] }, { space: B, serve: ["artifacts"] }, { space: D }] }));
-    const bRefused = await until(() => host.text().includes(`delivery host: space "${B}" could not be served (`) && host.text().includes('no artifact store "unregistered" is registered'), 60_000);
-    const dBack = await until(async () => await askD(), 60_000);
-    check("a lane whose artifact store refuses is refused alone, naming the store, while A keeps artifacts bound and D comes back",
-      bRefused && dBack && (await serveState(0)).bound === true, host.text().slice(-1500));
-    await store.delete(daemonEndpointKey(B, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_BINDING_KIND));
+    // A store that refuses at its stage: B serves artifacts on jetstream, but its object stream is gone,
+    // so its lane opens and serves delivery while the artifacts stage refuses when the signer registers
+    // it. A keeps artifacts bound and does a real put and fetch meanwhile.
+    {
+      const teardownId = newIdentity();
+      const td = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(await mintCreds(auths[1]!, teardownId, "teardown", { lifecycleUid: mintLifecycleUid() }))), inboxPrefix: `_INBOX_${teardownId.id}` });
+      const objectStream = objectStoreStream(artifactBucket(B));
+      const deleted = await (await jetstreamManager(td)).streams.delete(objectStream).catch((e: Error) => `!${e.message}`);
+      await td.close();
+      const bOpens = opensOf(B);
+      writeManifest(JSON.stringify({ version: 2, spaces: [{ space: A, serve: ["artifacts"] }, { space: B, serve: ["artifacts"] }, { space: D }] }));
+      const bOpened = await until(() => opensOf(B) === bOpens + 1, 60_000);
+      const bStage = await bootstrapDaemonEndpoint({ auth: auths[1]!, servers, space: B, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!())
+        .then(() => "bound", (e: Error) => e.message);
+      const stateB = await serveState(1);
+      check("a lane whose artifact store refuses at its stage opens and serves delivery; the signer's registration is refused naming the store's proof, and serveState reports artifacts unbound",
+        deleted === true && bOpened && await askB() && !/^bound$/.test(bStage) && /do not prove|object stream|stream not found/i.test(bStage) && stateB.ok && stateB.bound === false,
+        { deleted, bOpened, bStage, stateB });
+      const channel = "work.serve";
+      const agentOf = async (actor: string) => {
+        const uid = mintLifecycleUid();
+        const prov = new CotalEndpoint({ space: A, servers, creds: await mintCreds(auths[0]!, newIdentity(), "provisioner"), channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { name: "serve-prov", kind: "endpoint" } });
+        prov.on("error", () => {}); await prov.start(); endpoints.push(prov);
+        await provisionAgentDurables(prov, { owner: DEV_OWNER, actor, lifecycleUid: uid }, { subscribe: [], allowSubscribe: [channel] });
+        const id = newIdentity();
+        const creds = await mintCreds(auths[0]!, id, "agent", { principal: { owner: DEV_OWNER, actor }, lifecycleUid: uid, allowSubscribe: [channel], allowPublish: [channel], capabilities: [ARTIFACTS_CAPABILITY] });
+        const ep = new CotalEndpoint({ space: A, servers, creds, lifecycleUid: uid, channels: [], allowSubscribe: [channel], watchChannels: false, watchPresence: false, registerPresence: false, card: { id: id.id, owner: DEV_OWNER, actor, name: actor, kind: "agent" } });
+        ep.on("error", () => {}); await ep.start(); endpoints.push(ep);
+        return ep;
+      };
+      const [alice, bob] = [await agentOf("alice"), await agentOf("bob")];
+      const bytes = new TextEncoder().encode(`per-lane serve ${randomUUID()}`.repeat(200));
+      const put = await putArtifact(alice, bytes, { name: "f.bin", mediaType: "application/octet-stream" });
+      const post = await alice.multicastWithAck("f", { channel, parts: [{ kind: "artifact", name: "f.bin", mediaType: "application/octet-stream", digest: put.digest, size: put.size }] });
+      await confirmAttach(alice, { digest: put.digest, channel, seq: post.seq });
+      const got = await fetchArtifact(bob, put.digest, channel).then((r) => Buffer.from(r.bytes).equals(Buffer.from(bytes)), (e: Error) => e.message);
+      check("meanwhile A's lane serves artifacts for real: an agent puts, another fetches the same bytes", got === true, got);
+    }
 
     // Back to version 1: no lane serves an endpoint, and every lane is up again.
     const aOpens = opensOf(A);

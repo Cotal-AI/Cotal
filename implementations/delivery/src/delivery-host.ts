@@ -20,7 +20,7 @@
  * its open, and a changed `serve` reopens that lane alone.
  */
 import type { ParsedArgs } from "@cotal-ai/core";
-import { runSpaceHost, type SpaceSettings } from "@cotal-ai/workspace";
+import { parseSpaceManifest, runSpaceHost, type SpaceSettings, type SpaceSettingsManifest } from "@cotal-ai/workspace";
 import { openDeliveryLane, type DeliveryLog } from "./delivery.js";
 import { daemonRoot } from "./delivery-creds.js";
 import { hostKickAuthority } from "./kick-authority.js";
@@ -43,13 +43,21 @@ export const deliveryLaneSettings: SpaceSettings<DeliveryLaneSettings> = {
   parse(_space, fields) {
     const extra = Object.keys(fields).filter((k) => k !== "serve");
     if (extra.length) throw new Error(`unknown field(s) ${extra.join(", ")}; an entry takes space and serve`);
-    const serve = fields.serve ?? [];
-    if (!Array.isArray(serve) || !serve.every((n) => typeof n === "string" && n.trim() !== ""))
-      throw new Error(`serve must be a list of endpoint names, got ${JSON.stringify(fields.serve)}`);
-    return { serve: [...new Set((serve as string[]).map((n) => n.trim()))].sort() };
+    if (!("serve" in fields)) return { serve: [] };
+    const serve = fields.serve;
+    // Each element is one endpoint name, taken as it is: no list inside a string, no padding.
+    if (!Array.isArray(serve) || !serve.every((n) => typeof n === "string" && /^[a-z0-9][a-z0-9-]*$/.test(n)))
+      throw new Error(`serve must be a list of endpoint names (lowercase letters, digits and dashes), got ${JSON.stringify(serve)}`);
+    return { serve: [...new Set(serve as string[])].sort() };
   },
   version1: { serve: [] },
 };
+
+/** Parse a delivery host manifest with the host's own rules, or throw naming what is wrong, with the
+ *  message the host logs. A writer checks a manifest with it before renaming the file into place. */
+export function parseDeliveryHostManifest(text: string): SpaceSettingsManifest<DeliveryLaneSettings> {
+  return parseSpaceManifest(text, deliveryLaneSettings);
+}
 
 /** Refuse a `--spaces` run that is not one complete host invocation. Nothing is read or dialed yet. */
 function validateDeliveryHost(args: ParsedArgs): { manifest: string; server: string } {
