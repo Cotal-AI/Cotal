@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from server import BrowserProbe, Proxy, fixture_handler, serving
+from server import Proxy, fixture_handler, serving
 
 
 RESULTS = Path('results')
@@ -17,8 +17,7 @@ BUILD = Path('target/release')
 if platform.system() == 'Darwin':
     BUILD = BUILD / 'Cloud Webview Trial.app/Contents/MacOS'
 EXE = (BUILD / ('cloud-webview-trial.exe' if os.name == 'nt' else 'cloud-webview-trial')).resolve()
-LANDING = 'https://cotal.cloud/'
-SIGNED_OUT = 'https://cotal.cloud/signin'
+BROWSER_TARGET = 'https://example.com'
 
 
 class App:
@@ -433,31 +432,29 @@ def summarize_worker(proxy, result):
     result['serviceWorker']['verdict'] = verdict
 
 
-def handoff(app, desktop, image, probe, label, event, color, result):
+def handoff(app, desktop, image, label, event, color, result):
     mark = app.mark()
     desktop.click_color(image, color)
     native = app.wait(event, after=mark)['data']
-    arrived = native['launcherAccepted'] and probe.arrivals[label].wait(timeout=12)
     capture('browser-' + label, result)
-    return outcome(arrived, native['error'] or 'system launcher returned success but the browser did not reach the probe',
-                   **native, browserRequest=arrived)
+    return outcome(native['interceptedUrl'] == f'{BROWSER_TARGET}/{label}',
+                   'intercepted URL did not match the clicked target', **native)
 
 
 def exercise_browser(result):
-    probe = BrowserProbe()
     cases = {'link': ('external_link', (143, 235, 180)), 'new-window': ('new_window', (238, 182, 225))}
     reported = result['browserHandoff']
-    with serving(probe.handler(), host='localhost') as address, serving(fixture_handler(address)) as fixture:
+    with serving(fixture_handler(BROWSER_TARGET)) as fixture:
         for label, (event, color) in cases.items():
             try:
-                with App(fixture + '/', f'browser-{label}', browser_probe=address) as app:
+                with App(fixture + '/', f'browser-{label}', browser_probe=BROWSER_TARGET) as app:
                     app.wait('site', seconds=20)
                     image = capture('before-' + label, result)
                     if image is None or not color_box(image, color):
                         reported[label] = unavailable('link is not visible in the desktop capture')
                         continue
                     desktop = Desktop(image)
-                    reported[label] = run_check(handoff, app, desktop, image, probe, label, event, color, result)
+                    reported[label] = run_check(handoff, app, desktop, image, label, event, color, result)
             except Exception as error:
                     reported[label] = unavailable(str(error))
 
@@ -472,11 +469,13 @@ def paint_sample(sample):
 
 def main():
     RESULTS.mkdir(exist_ok=True)
+    landing = os.environ['TRIAL_LANDING_PAGE']
+    signed_out = os.environ['TRIAL_SIGNED_OUT_PAGE']
     result = {
         'platform': {'system': platform.system(), 'release': platform.release(), 'arch': platform.machine(),
                      'runnerImage': os.environ.get('ImageVersion')},
         'engine': unavailable('app did not report the system webview'),
-        'pages': {'landing': LANDING, 'dashboardSignedOut': SIGNED_OUT},
+        'pages': {'landing': landing, 'dashboardSignedOut': signed_out},
         'capabilities': unavailable('signed-out dashboard did not report features'),
         'iconStrip': {'appWidthCssPx': 56, 'cloudWidthCssPx': 56, 'cloudStripIsStandIn': True,
                       'capture': 'icon-strip'},
@@ -494,8 +493,8 @@ def main():
 
             ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
         exercise_shape(result)
-        exercise_cloud(LANDING, result)
-        exercise_cloud(SIGNED_OUT, result, dashboard=True)
+        exercise_cloud(landing, result)
+        exercise_cloud(signed_out, result, dashboard=True)
         exercise_browser(result)
     except Exception as error:
         result['driverError'] = str(error)

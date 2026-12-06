@@ -59,6 +59,9 @@ jobs:
           cp target/release/cloud-webview-trial "$app/MacOS/"
           cp Info.plist "$app/"
       - name: Drive webviews and capture results
+        env:
+          TRIAL_LANDING_PAGE: https://cotal.cloud/
+          TRIAL_SIGNED_OUT_PAGE: https://cotal.cloud/signin
         run: |
           if [[ "$RUNNER_OS" == Windows ]]; then
             source .deps/venv/Scripts/activate
@@ -66,13 +69,7 @@ jobs:
             source .deps/venv/bin/activate
           fi
           if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash -c '
-              openbox &
-              if command -v google-chrome >/dev/null; then
-                xdg-settings set default-web-browser google-chrome.desktop
-              fi
-              exec python driver.py
-            '
+            xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash -c 'openbox & exec python driver.py'
           else
             python driver.py
           fi

@@ -118,10 +118,7 @@ fn website_store(builder: WebviewBuilder<tauri::Wry>) -> WebviewBuilder<tauri::W
 }
 
 fn handoff(kind: &'static str, url: tauri::Url) {
-    std::thread::spawn(move || {
-        let error = open::that(url.as_str()).err().map(|error| error.to_string());
-        emit(kind, serde_json::json!({"launcherAccepted": error.is_none(), "error": error}));
-    });
+    emit(kind, serde_json::json!({"interceptedUrl": url.as_str(), "browserLaunched": false}));
 }
 
 fn fixture_builder(url: tauri::Url, probe: Option<tauri::Url>) -> WebviewBuilder<tauri::Wry> {

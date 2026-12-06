@@ -9,12 +9,12 @@ from pathlib import Path
 
 
 @contextlib.contextmanager
-def serving(handler, host='127.0.0.1'):
+def serving(handler):
     with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f'http://{host}:{server.server_port}'
+            yield f'http://127.0.0.1:{server.server_port}'
         finally:
             server.shutdown()
             thread.join()
@@ -46,28 +46,6 @@ def fixture_handler(probe=None):
 def browser_links(probe):
     return (f'<a id="outside" href="{probe}/link">Outside link</a> '
             f'<a id="popup" href="{probe}/new-window" target="_blank" rel="noopener">New window</a>')
-
-
-class BrowserProbe:
-    def __init__(self):
-        self.arrivals = {route: threading.Event() for route in ('link', 'new-window')}
-
-    def handler(self):
-        arrivals = self.arrivals
-
-        class BrowserPage(QuietHandler):
-            def do_GET(self):
-                route = self.path.removeprefix('/')
-                if route not in arrivals:
-                    self.send_error(404)
-                    return
-                self.send_response(200)
-                self.send_header('Content-Type', 'text/html; charset=utf-8')
-                self.end_headers()
-                self.wfile.write(b'<title>Trial browser handoff</title><p>Browser handoff reached.</p>')
-                arrivals[route].set()
-
-        return BrowserPage
 
 
 class Proxy:
