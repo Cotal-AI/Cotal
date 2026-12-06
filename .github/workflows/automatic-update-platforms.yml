@@ -955,7 +955,7 @@ jobs:
                 'aged-connector-generation': ok('aged hosted Managers use their own connector generation')
                   && report.agedState.desktopTarget?.version === finalTarget
                   && (plan.phase === 'candidate' ? report.agedState.desktopTarget.source === plan.sourceSHA : /^[a-f0-9]{64}$/.test(report.agedState.desktopTarget.sha256)),
-                'aged-seat': ok('aged hosted Manager starts a seat'),
+                'aged-seat': ok('CLI-hosted target Managers start seats'),
               };
               if (['agent-stop-consent', 'standalone-stop-consent', 'container-manager'].includes(cell.scenario)) assert(assertions['owned-stack-cleanup'], 'owned cleanup must succeed before grading');
               const refusal = cell.chain ? undefined : matchKnownRefusal(cell, report);
