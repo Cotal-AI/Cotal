@@ -1,5 +1,11 @@
 # @cotal-ai/connector-opencode
 
+## 0.199.0
+
+### Patch Changes
+
+- 536060d: OpenCode 2 agents receive their persona and shared briefing before the first turn. Cotal verifies the session instruction entry before starting the seat and reports a startup error if OpenCode cannot confirm it.
+
 ## 0.198.0
 
 No changes in this release.
