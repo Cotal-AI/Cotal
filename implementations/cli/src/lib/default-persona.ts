@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writePrivateRecord, writeSecretFileCreateOnly } from "@cotal-ai/core";
-import { personaDir } from "@cotal-ai/workspace";
+import { canonicalRoot, findMesh, personaDir } from "@cotal-ai/workspace";
 import { mkdirPrivate } from "./private-directory.js";
 
 /** The name the seeded default persona's agents launch under, as its template declares. */
@@ -83,6 +83,12 @@ export function seedDefaultPersona(root: string, userAuth = false): { what: stri
   const seeded = reconcileDefaultAgent(path, userAuth);
   if (seeded === "unchanged") return undefined;
   return { what: seeded === "seeded" ? "default persona" : "updated default persona permissions", path };
+}
+
+/** Setup selects the user template only when its project is the registered root for this space. */
+export function seedRegisteredDefaultPersona(root: string, space: string): ReturnType<typeof seedDefaultPersona> {
+  const registered = findMesh(space);
+  return seedDefaultPersona(root, registered?.mode === "user" && canonicalRoot(registered.root) === canonicalRoot(root));
 }
 
 /** Write the shipped default persona into `<root>/.cotal/agents/default.md` for a launch of the

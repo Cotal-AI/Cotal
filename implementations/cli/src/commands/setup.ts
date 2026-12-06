@@ -63,7 +63,7 @@ import { withInstallUmask } from "../lib/install-umask.js";
 import { openSetupLog, type SetupLog } from "../lib/setup-log.js";
 import { resolveNatsServer } from "../lib/nats-bin.js";
 import { isOnboarded, markOnboarded } from "../lib/onboard.js";
-import { seedDefaultPersona } from "../lib/default-persona.js";
+import { seedRegisteredDefaultPersona } from "../lib/default-persona.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { applyServiceHiddenApplication, connectorArgv, cotalOnPath, displayCmd, displayRemedy, isNpx, isPnpmDlx, selfArgv } from "../lib/self-exec.js";
 import { addExtension, ExtensionAddInterrupted, exitOnInterruptedAdd } from "./ext.js";
@@ -837,11 +837,8 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
   writeResult(opts.presentation, { command: "setup", target, result, warnings, ...(partial ? { partial } : { noOp: !startup.requested && written.length === 0 && actions.ran.length === 0 }) }, setupView);
 }
 
-function prepareDefaultPersona(inputs: SetupInputs, spaceState: SetupResult["spaceState"], written: readonly Written[]): ReturnType<typeof seedDefaultPersona> {
-  try {
-    const registered = findMesh(inputs.space);
-    return seedDefaultPersona(inputs.project, registered?.mode === "user" && canonicalRoot(registered.root) === canonicalRoot(inputs.project));
-  }
+function prepareDefaultPersona(inputs: SetupInputs, spaceState: SetupResult["spaceState"], written: readonly Written[]): ReturnType<typeof seedRegisteredDefaultPersona> {
+  try { return seedRegisteredDefaultPersona(inputs.project, inputs.space); }
   catch (error) {
     const dir = personaDir(inputs.project);
     const native = error instanceof Error ? error as NodeJS.ErrnoException : undefined;
