@@ -1,5 +1,13 @@
 # @cotal-ai/registry
 
+## 0.199.0
+
+### Patch Changes
+
+- Updated dependencies [285794c]
+- Updated dependencies [ffcbab5]
+  - @cotal-ai/core@0.199.0
+
 ## 0.198.0
 
 ### Patch Changes

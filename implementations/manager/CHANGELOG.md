@@ -1,5 +1,18 @@
 # @cotal-ai/manager
 
+## 0.199.0
+
+### Patch Changes
+
+- ffcbab5: Use a runnable roster lookup when all answering Managers confirm that a named agent is absent, even without a global CLI.
+- ffcbab5: A spawn refused by the static delegation bound now carries `permission-denied` with outcome `not-executed`, as `define-persona` already does for the same bound. Before, the refusal had no code, so it was reported as `failed-precondition` and `cotal spawn` printed `LIFECYCLE_BLOCKED`, which reads as a state to wait out rather than a grant the spawner lacks. The message, the exit code and the no-launch guarantee are unchanged.
+- Updated dependencies [285794c]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+  - @cotal-ai/core@0.199.0
+  - @cotal-ai/workspace@0.199.0
+  - @cotal-ai/seat@0.199.0
+
 ## 0.198.0
 
 ### Patch Changes
