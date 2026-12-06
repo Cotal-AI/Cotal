@@ -24,7 +24,10 @@ const method = process.argv[6] ?? 'manual';
 assert.ok(['manual', 'automatic', 'renewal-control'].includes(method));
 // The native release can take several minutes. Its first stock renewal would confound the update observation.
 const seatBearerSeconds = verdict === 'live' && method !== 'renewal-control' ? 900 : undefined;
-assert.ok(!published || verdict === 'defer' && ['0.192.0', '0.193.1'].includes(published));
+const releasePath = process.env.PROOF_RELEASE_PATH && process.env.PROOF_RELEASE_PATH !== 'none' ? process.env.PROOF_RELEASE_PATH : undefined;
+assert.ok(!releasePath || ['update-self', 'automatic', 'reinstall'].includes(releasePath));
+assert.ok(!published || verdict === 'defer' && (['0.192.0', '0.193.1'].includes(published) || published === '0.198.0' && releasePath));
+assert.ok(!releasePath || published === '0.198.0', 'a release path run starts from published 0.198.0');
 const scratch = mkdtempSync(join(process.env.LOCALAPPDATA, 'cu-'));
 const machineHome = homeCotalDir();
 const taskReceipt = join(machineHome, 'daemon', 'service-unit.json');
@@ -218,6 +221,66 @@ const settingsOwnerRun = async mode => {
     note('settingsOwnerExtAdd', { completed: false, code: seen?.code ?? null, stderr: scrub(String(seen?.stderr ?? error.message)).slice(0, 1200), owners: roots() });
   }
   await commandCell();
+  throw pairComplete;
+};
+// How an installation on an Administrators-owned settings folder gets a fixed build, from published 0.198.0 and with no agent and
+// no fixture seat. The checkout's build is served by the fixture registry as the newest release, so the fixed code is what the
+// route installs. Each dispatch runs ONE route, because the routes change the same machine: update-self runs `cotal update --self`;
+// automatic makes one automatic update due and watches the service; reinstall runs the global install a person would run and then
+// `ext seed --repair`. Every step records its exit code, the first error line, the installed version afterwards and the owners
+// of the settings folders. It asserts nothing and ends without an error.
+const installedRelease = () => { try { return JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version; } catch (error) { return `unreadable: ${error.code ?? error.message}`; } };
+const releaseStep = async (name, args) => {
+  const before = { version: installedRelease(), owners: roots() };
+  const result = await run(args, fixture.participant);
+  const first = String(result.stderr ?? '').split(/\r?\n/).find(line => line.trim());
+  const row = { step: name, exit: result.code, firstStderrLine: first ? scrub(first).slice(0, 300) : null, stdoutTail: scrub(String(result.stdout ?? '').trim().split(/\r?\n/).slice(-3).join(' | ')).slice(0, 300), versionBefore: before.version, versionAfter: installedRelease(), ownersBefore: before.owners, ownersAfter: roots() };
+  const fresh = await run(['--version'], fixture.participant);
+  row.newProcessVersion = scrub(String(fresh.stdout ?? '').trim()).slice(0, 80);
+  return row;
+};
+const releasePathRun = async mode => {
+  note('releasePathRun', { mode, source: published, fixedRelease: registry.after, before: { version: installedRelease(), owners: roots() } });
+  const rows = [];
+  if (mode === 'update-self') rows.push(await releaseStep('update --self', ['update', '--self', '--plain']));
+  if (mode === 'reinstall') {
+    const install = { step: `npm install -g cotal-ai@${registry.after}`, versionBefore: installedRelease() };
+    try { await fixtureNpm(['install', '-g', `cotal-ai@${registry.after}`], settings); install.exit = 0; }
+    catch (error) { install.exit = error.code ?? null; install.error = scrub(String(error.stderr ?? error.message)).slice(0, 600); }
+    install.versionAfter = installedRelease(); install.ownersAfter = roots();
+    rows.push(install);
+    rows.push(await releaseStep('ext seed --repair', ['ext', 'seed', '--repair']));
+    rows.push(await releaseStep('status', ['status', '--plain']));
+  }
+  if (mode === 'automatic') {
+    const automatic = { step: 'one automatic update attempt', versionBefore: installedRelease(), stamps: [] };
+    const config = join(process.env.USERPROFILE, '.npmrc');
+    const original = existsSync(config) ? readFileSync(config) : undefined;
+    try {
+      try { automatic.install = scrub(JSON.stringify(await daemon('install'))).slice(0, 400); }
+      catch (error) { automatic.installRefused = scrub(error.message).slice(0, 600); }
+      writeFileSync(config, Buffer.concat([original ?? Buffer.alloc(0), Buffer.from(`\nregistry=${registry.registry}\n`)]));
+      makeAutomaticUpdateDue(registry.after);
+      const deadline = Date.now() + 300_000;
+      let last;
+      while (Date.now() < deadline) {
+        const status = await run(['daemon', 'status', '--json']);
+        let seen;
+        try { const result = JSON.parse(status.stdout).result; seen = { version: result.version, pid: result.pid, lastResult: scrub(result.update?.lastResult ?? '').slice(0, 300), failures: result.update?.failures, automatic: result.update?.automatic }; }
+        catch { seen = { answers: false, exit: status.code }; }
+        if (JSON.stringify(seen) !== last) { last = JSON.stringify(seen); automatic.stamps.push({ at: new Date().toISOString().slice(11, 19), ...seen }); }
+        if (seen.version === registry.after || /paused|refus|not private|owned by another/i.test(seen.lastResult ?? '')) break;
+        await delay(3000);
+      }
+    } catch (error) { automatic.error = scrub(error.message).slice(0, 400); }
+    finally {
+      writeSecretFileAtomic(join(machineHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: false }));
+      if (original) writeFileSync(config, original); else if (existsSync(config)) unlinkSync(config);
+    }
+    automatic.versionAfter = installedRelease(); automatic.ownersAfter = roots();
+    rows.push(automatic);
+  }
+  note('releasePathResult', { mode, rows });
   throw pairComplete;
 };
 // Read only. Polls the config folder while the update runs and records the owner of each update snapshot folder the
@@ -622,6 +685,7 @@ try {
   fixture = await createFixtureSpace({ root: join(scratch, 'f'), machineHome, runtime, node, env, seatBearerSeconds });
   note('configFolder', configFolderFacts());
   if (process.env.PROOF_SETTINGS_OWNER && process.env.PROOF_SETTINGS_OWNER !== 'none') await settingsOwnerRun(process.env.PROOF_SETTINGS_OWNER);
+  if (releasePath) await releasePathRun(releasePath);
   seat = await installFixtureSeat({ root: join(scratch, 'f'), runtime, node, env, cwd: fixture.participant, space: fixture.space, echo: verdict === 'live', seatBearerUrl: fixture.seatBearerUrl });
   const installed = await daemon('install');
   const receipt = JSON.parse(readFileSync(taskReceipt, 'utf8'));
