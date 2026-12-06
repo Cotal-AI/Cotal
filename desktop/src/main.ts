@@ -537,6 +537,13 @@ function renderAccountActions(): void {
   el("account-confirmation").hidden = !pendingAccountAction;
   el("account-confirmation").setAttribute("aria-busy", String(busy));
 }
+async function adoptTerminalCommand(): Promise<void> {
+  try {
+    const result = await request({ op: "command-line" });
+    const blocked = Array.isArray(result.launchers) && result.launchers.some(launcher => launcher?.state === "service-runs-from-copy");
+    text("settings-repair-copy", blocked ? "Another Cotal installation on this computer runs the background service. Repair shows what stops before it moves the service and the cotal command to this app." : "Check the background service, your sign-in and your spaces, and fix what Repair can.");
+  } catch (error) { console.warn("Desktop launcher adoption:", error); }
+}
 function closeAccountConfirmation(): void {
   if (busy) return;
   const trigger = pendingAccountAction?.trigger;
@@ -1281,6 +1288,7 @@ async function applyRepair(plan: RepairPlanView): Promise<void> {
     const raw = await request({ op: "repair-apply", digest: plan.digest, consent, ...(space ? { space } : {}) });
     const result: RepairResultView = { steps: Array.isArray(raw.steps) ? raw.steps : [], repaired: raw.repaired === true, ...(Array.isArray(raw.remaining) ? { remaining: raw.remaining } : {}) };
     repairDone = true; repairApproved = plan;
+    if (consent.includes("takeover") && result.steps.some(step => step.step === "service-owner" && step.changed)) void adoptTerminalCommand();
     const failed = result.steps.find(step => step.failed);
     repairFailedDigest = failed ? plan.digest : undefined;
     problem = undefined; clearDetails();
@@ -2354,7 +2362,7 @@ async function start(): Promise<void> {
     // The download button names this copy's own package from the first render, not only after Check now.
     if (appPlatform === "linux") await readLinuxPackage();
     // One computer runs one Cotal: the terminal's cotal moves onto this app's command.
-    if (["linux", "darwin", "win32"].includes(appPlatform)) void commandLinePrepared.then(() => request({ op: "command-line" })).catch(error => console.warn("Desktop launcher adoption:", error));
+    if (["linux", "darwin", "win32"].includes(appPlatform)) void commandLinePrepared.then(adoptTerminalCommand);
     renderComputerName(String(info.machine)); text("version", `v${String(info.version)}`);
     const os = ({ darwin: "macOS", win32: "Windows", linux: "Linux" } as Record<string, string>)[String(info.platform)] ?? String(info.platform);
     const arch = info.platform === "darwin" && info.arch === "arm64" ? "Apple silicon" : ({ x64: "64-bit Intel / AMD", arm64: "ARM64", ia32: "32-bit Intel" } as Record<string, string>)[String(info.arch)] ?? String(info.arch);
