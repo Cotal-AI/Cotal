@@ -18,7 +18,9 @@ import { CorruptExtensionsManifestError, parseExtensionsManifestBytes } from "./
 import { localWriterGapBatchWin32, localWriterGapWin32 } from "./windows-writer-check.js";
 import { bootIdentity, holderDead, holderStart, type ConnectorHolder } from "./connector-holder-identity.js";
 import { claimDowngradeSource, sameConnectorTree } from "./connector-copy-source.js";
+import { hostedConnectorExecution, restoreHostedSelection } from "./hosted-connector-selection.js";
 import { parseSelection, UnreadableConnectorSelection, type Selection } from "./connector-selection-record.js";
+export { bindHostedConnectorVersion } from "./hosted-connector-selection.js";
 export { UnreadableConnectorSelection } from "./connector-selection-record.js";
 
 /** Every live or unproven holder in a set, as the copy it pins. `undefined` pins every copy: a holder with no
@@ -154,10 +156,10 @@ function inspectConnectorSetLock(set: string, name: ConnectorSetLock) {
 
 const SET_PIN_OPTIONS = { label: "a connector copy pin", waitMs: 60_000 };
 
-function withSetPin<T>(id: { path: string }, body: () => T): T {
+function withSetPin<T>(id: { path: string }, body: () => T, waitMs = SET_PIN_OPTIONS.waitMs): T {
   // Only for a set that exists (a selection was read from it): the lock never creates the set.
   ownedAncestors(id.path);
-  const lock = acquireLock(connectorSetLockPath(id.path, ".connector-pin.lock"), SET_PIN_OPTIONS);
+  const lock = acquireLock(connectorSetLockPath(id.path, ".connector-pin.lock"), { ...SET_PIN_OPTIONS, waitMs });
   try { return body(); } finally { lock.release(); }
 }
 
@@ -399,15 +401,14 @@ function desktopRuntimeWithoutRetention(loaded: string, logical: string): boolea
 }
 function identity(verifiedVersion?: string): { entry: string; version: string; path: string } | undefined {
   if (!retentionOs()) return;
-  const execution = executionIdentity();
+  const execution = hostedConnectorExecution?.execution ?? executionIdentity();
   if (!execution) return;
   const loaded = dirname(dirname(execution.loadedEntry));
   const logical = dirname(dirname(execution.logicalEntry));
   if ([loaded, logical].some(root => basename(root) === "bin" && (existsSync(join(dirname(root), "implementations")) || existsSync(join(dirname(root), "pnpm-workspace.yaml"))))) return;
   // On Linux and macOS a repair or an add from the app also works on a copy beside the one its running agents use.
   if (desktopRuntimeWithoutRetention(loaded, logical)) return;
-  const meta = JSON.parse(readFileSync(join(loaded, "package.json"), "utf8")) as { version?: unknown };
-  const version = verifiedVersion ?? meta.version;
+  const version: unknown = verifiedVersion ?? hostedConnectorExecution?.version ?? JSON.parse(readFileSync(join(loaded, "package.json"), "utf8")).version;
   if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) throw new Error("connector selection has no valid version");
   const entry = retentionEntryKey(execution.logicalEntry);
   const key = process.platform === "win32" ? windowsRetentionKey(entry) : retentionKey(entry);
@@ -767,8 +768,13 @@ export function pinConnectorConfig(): string {
     const root = inheritedWrite(id);
     if (root) { pinTo(id, root, true); return root; }
   }
-  const pinned = pinnedRoot(id) ?? inheritedWrite(id);
-  if (pinned) return pinned;
+  const pinned = pinnedRoot(id);
+  if (pinned) {
+    if (hostedConnectorExecution) restoreHostedSelection(id, pinned, { selectedRoot, withSetPin, currentConfig, writeSelection });
+    return pinned;
+  }
+  const inherited = inheritedWrite(id);
+  if (inherited) return inherited;
   const release = claimUpdateClosureAccess();
   try {
     if (currentConfig(id) === undefined) {
