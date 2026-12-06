@@ -1,0 +1,75 @@
+import { credsAuthenticator, tokenAuthenticator, wsconnect } from "@nats-io/nats-core";
+import { openBrowserEndpointCaller, unansweredRequest } from "@cotal-ai/core/browser-control";
+import { userInboxConnId } from "@cotal-ai/core/subjects";
+import { contracts } from "virtual:auth-contracts";
+import { contracts as oldContracts } from "virtual:old-auth-contracts";
+
+const violations = [];
+document.addEventListener("securitypolicyviolation", event => violations.push(event.blockedURI));
+
+async function observe(run) {
+  try { return await run(); }
+  catch (error) {
+    return { thrown: true, code: error.code, outcome: error.outcome, message: error.message, unanswered: unansweredRequest(error) };
+  }
+}
+
+async function session(kind, cfg, use) {
+  const res = await fetch(`/exchange/${kind}`, { method: "POST" });
+  if (!res.ok) throw new Error(`public exchange for ${kind} answered ${res.status}`);
+  const { token, owner, exp } = await res.json();
+  const claims = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+  const caller = { owner, actor: claims.act.actor, uid: claims.act.lifecycleUid };
+  const connId = userInboxConnId(caller.owner, caller.actor);
+  const nc = await wsconnect({ servers: cfg.wsServers, name: connId, inboxPrefix: `_INBOX_${connId}`,
+    authenticator: [credsAuthenticator(new TextEncoder().encode(cfg.sentinelCreds)), tokenAuthenticator(token)], maxReconnectAttempts: 0 });
+  const sent = { describe: 0, label: 0, nonClassLabel: 0 };
+  const publish = nc.publish.bind(nc);
+  nc.publish = (subject, data, opts) => {
+    if (subject.includes(".auth.describe.")) sent.describe++;
+    if (subject.includes(".auth.label-")) {
+      sent.label++;
+      if (!subject.includes(".ep.v1.one.auth.label-")) sent.nonClassLabel++;
+    }
+    return publish(subject, data, opts);
+  };
+  const options = { nc, space: cfg.space, endpoint: "auth", route: "class", caller, listing: { connId, exp }, deadlineMs: 5000 };
+  try { return await use({ options, sent }); }
+  finally { await nc.close(); }
+}
+
+async function calls(caller, channel) {
+  const rows = [["label-add", "status:old"], ["label-set", "status:new"], ["label-remove", "status:new"], ["label-list"]];
+  const result = {};
+  for (const [command, tag] of rows) {
+    result[command] = await observe(async () => {
+      const { reply, outcome } = await caller.invoke(command, tag === undefined ? { channel } : { channel, tag });
+      return { reply, outcome, valid: reply.ok && caller.service.commands.get(command).contract.output.validate(reply.data) };
+    });
+  }
+  return result;
+}
+
+async function exercise() {
+  const cfg = await (await fetch("/config")).json();
+  const allowed = await observe(() => session("allowed", cfg, async ({ options, sent }) => {
+    const mismatch = await observe(async () => {
+      await openBrowserEndpointCaller({ ...options, contracts: oldContracts });
+      return { opened: true };
+    });
+    const before = { ...sent };
+    const caller = await openBrowserEndpointCaller({ ...options, contracts });
+    return { mismatch, before, caller: caller.caller, calls: await calls(caller, cfg.channel), sent };
+  }));
+  const denied = {};
+  for (const kind of ["no-tags", "no-read"]) {
+    denied[kind] = await observe(() => session(kind, cfg, async ({ options, sent }) => {
+      const caller = await openBrowserEndpointCaller({ ...options, contracts });
+      return { calls: await calls(caller, cfg.channel), sent };
+    }));
+  }
+  return { allowed, denied, violations };
+}
+
+const result = await observe(exercise);
+await fetch("/result", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(result) });
