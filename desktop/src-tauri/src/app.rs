@@ -465,6 +465,8 @@ pub fn run() {
             set_connection_state,
             first_paint,
             crate::native_presence::desktop_presence,
+            crate::command_line::desktop_commands::prepare_command_line,
+            crate::command_line::desktop_commands::take_command_line_note,
             crate::native_presence::set_login_preference,
             crate::native_presence::dismiss_presence_offer,
             crate::native_presence::move_to_applications,
@@ -489,13 +491,7 @@ pub fn run() {
             window.set_background_color(Some(tauri::window::Color(255, 252, 238, 255)))?;
             #[cfg(target_os = "macos")]
             app.handle().set_activation_policy(tauri::ActivationPolicy::Accessory)?;
-            #[allow(unused_mut)]
-            let mut presence = native_presence::load(app.handle())?;
-            #[cfg(target_os = "macos")]
-            if let Err(reason) = crate::command_line::ensure_on_shell_path(app.handle()) {
-                presence.1 = Some(match presence.1.take() { Some(notice) => format!("{notice}\n{reason}"), None => reason });
-            }
-            app.manage(presence);
+            app.manage(native_presence::load(app.handle())?);
             let status = MenuItem::with_id(app, "status", "Starting", false, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
             let repair = MenuItem::with_id(app, "repair", "Repair…", true, None::<&str>)?;

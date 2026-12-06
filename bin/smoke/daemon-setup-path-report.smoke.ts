@@ -336,7 +336,7 @@ fetch(${JSON.stringify(`http://127.0.0.1:${controlPort}/enable-linger`)}).then(r
     const doc = JSON.parse(stdout) as { outcome: string; error?: { code: string; message: string } };
     assert.equal(doc.outcome, "unknown");
     assert.equal(doc.error?.code, "OPERATION_UNKNOWN");
-    assert.match(doc.error?.message ?? "", /the native daemon start did not confirm completion \(unit start denied by fixture\); it was not retried/);
+    assert.equal(doc.error?.message, "the native daemon start did not confirm completion (unit start denied by fixture. Last evidence: no startup checkpoint received); it was not retried");
     console.log(`  ✓ ${opts.name}: prints updating before rewrite, omits restarted on failure, and preserves refusal`);
   } finally {
     await new Promise<void>(resolve => daemon.close(() => resolve()));

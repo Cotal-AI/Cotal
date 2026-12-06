@@ -30,11 +30,8 @@
  *      offers it, and the apply sends the service 1 real `connectors-repair`.
  *      That repair refuses from a source checkout, so the step fails once and is answered failed (not
  *      waiting, so it is never retried by itself), no space is started and B's records are untouched;
- *  R9  a real `stale-registration` step: A's space refused with the stale-cleanup reason gives A one step
- *      that asks `remove-old-registration`, while B's space with the same reason is in no step of A's.
- *      An apply without the consent is refused needs-consent and runs nothing; with it the service runs
- *      `manager-repair-cleanup` for A's space only. With no cleanup record there is nothing to remove, so
- *      it removes nothing, and B's record is byte for byte unchanged;
+ *  R9  missing local hosting intent and a saved stale-cleanup refusal do not withdraw a space
+ *      the account still wants. Repair offers no cleanup and preserves both accounts' records;
  *  R10 another account's agent host does not hold the repair back: after A's plan offers the connectors step, B's
  *      agent host is started on this computer and is live (it arms its own retry). A's apply runs the service's
  *      real connector repair anyway (seeding allowed from this checkout, in this fixture only): 1 apply, no
@@ -403,40 +400,31 @@ try {
     assert.notEqual(applied.steps?.find(item => item.step === "spaces")?.changed, true, "no space was started after it");
     assert.deepEqual({ other: recordOf("other"), third: recordOf("third") }, before, "B's records are byte for byte unchanged");
   });
-  await cell("R9 a real stale-registration step runs for the account's own space only, and only with its consent", async () => {
+  await cell("R9 Repair leaves a wanted space with no local hosting intent alone", async () => {
     const STALE = "Manager cleanup identity differs from its recorded instance";
     await stopService();
     saveCustody();
-    // A disconnect the space refused: no hosting intent, so the service keeps the record and starts nothing.
-    // `team-second` loses its intent too, and its refusal is a plain one, not a failed first start the account
-    // still wants (which Repair offers to start again), so the plan's only fix for A is the stale registration.
+    // Both accounts still want these spaces. A missing local intent and a saved refusal do not prove Remove.
     for (const space of ["team", "team-second", "other"]) rmSync(join(machineHome, "daemon", spaceSegment(space), "manager-host.json"), { force: true });
     for (const space of ["team", "other"]) record(space, STALE);
     record("team-second", "a fixture refusal");
+    const before = { team: recordOf("team"), other: recordOf("other") };
     await serve();
-    await until(() => accounts.a.gets > 0, "a poll");
     const planned = await ask("a", { request: "plan" });
-    const stale = planned.steps?.filter(item => item.step === "stale-registration") ?? [];
-    assert.equal(stale.length, 1, `1 stale-registration step, A's (${JSON.stringify(planned.steps)})`);
-    assert.equal(stale[0]!.space, "sp_team", "for A's space, by its id");
-    assert.equal(stale[0]!.consent, "remove-old-registration", "it asks first");
-    assert.equal(planned.steps?.filter(item => item.outcome === "fix").map(item => item.step).join(), "stale-registration", "it is A's only fix");
-    const before = recordOf("other");
-    let ran = applies();
+    assert.equal(planned.state, "planned");
+    const observed = await queryDaemon({ paths });
+    assert.ok(observed.ok);
+    assert.equal(observed.result.account?.spaces?.find(row => row.space === "team")?.desired, true);
+    assert.equal(observed.result.managers?.find(row => row.space === "team")?.hostingIntent, false);
+    assert.deepEqual(planned.steps?.filter(item => item.step === "stale-registration"), []);
+    const ran = applies();
     const cleanups = refusedOps("manager-repair-cleanup");
-    const unasked = await ask("a", { request: "apply", digest: planned.digest, consent: [] });
-    assert.equal(unasked.reason, "needs-consent", "without the consent it is refused");
-    assert.equal(applies() - ran, 0, "and nothing runs");
-    ran = applies();
     const applied = await ask("a", { request: "apply", digest: planned.digest, consent: ["remove-old-registration"] });
-    const row = applied.steps?.find(item => item.step === "stale-registration");
-    console.log(`  R9 observed: answered ${applied.state}, stale-registration ${row?.changed ? "changed" : row?.failed ? "failed" : "not run"}, ${applies() - ran} apply, ${refusedOps("manager-repair-cleanup") - cleanups} refusal(s)`);
-    assert.equal(applies() - ran, 1, "1 apply ran");
-    assert.equal(row?.changed, true, "the service ran manager-repair-cleanup for A's space");
-    assert.equal(row?.space, "sp_team");
-    assert.equal(refusedOps("manager-repair-cleanup") - cleanups, 0, "the service refused nothing");
-    assert.equal(recordOf("other"), before, "B's stale space is byte for byte unchanged");
-    assert.match(recordOf("team"), new RegExp(STALE), "with no cleanup record there was nothing to remove: A's record is kept");
+    assert.equal(applied.state, "applied");
+    assert.equal(applies() - ran, 1);
+    assert.ok(applied.steps?.every(item => item.step !== "stale-registration" && !item.changed && !item.failed));
+    assert.equal(refusedOps("manager-repair-cleanup") - cleanups, 0);
+    assert.deepEqual({ team: recordOf("team"), other: recordOf("other") }, before);
   });
   const seedFile = (name: string) => join(config, "cotal", "seed", name);
   await cell("R10 another account's live agent host does not hold the account's connector repair back: it runs and succeeds", async () => {

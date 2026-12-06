@@ -2322,7 +2322,10 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       const file = join(home, "daemon", regFile(ON)!);
       const original = readFileSync(file);
       const marker = "PRIVATE_SETUP_RECORD_MARKER";
-      for (const phase of ["before-registration", "before-connect"]) {
+      for (const [phase, nativeCode] of [
+        ["before-registration", "SAVED_SERVICE_REQUEST"],
+        ["before-connect", "LOCAL_STATE_ERROR"],
+      ] as const) {
         await pauseFixtureConnection();
         const lines: string[] = [];
         let failure: Record<string, any> | undefined;
@@ -2334,7 +2337,11 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
               report: (line) => { lines.push(line); if (phase === "before-connect" && line.startsWith("register: ")) writeFileSync(file, marker); },
               onPrompt: () => { throw new Error("setup asked for an unnecessary sign-in"); } });
           } catch (e) { failure = e as Record<string, any>; }
-          check(`C17c ${phase} refuses local state without the approval wait`, failure?.outcome === "refused" && failure?.code === "CONFLICT" && failure?.native?.code === "LOCAL_STATE_ERROR" && Date.now() - started < 5000, failure && { outcome: failure.outcome, code: failure.code, native: failure.native });
+          check(`C17c ${phase} refuses with ${nativeCode} without the approval wait`, failure?.outcome === "refused" && failure?.code === "CONFLICT" && failure?.native?.code === nativeCode && Date.now() - started < 5000, failure && { outcome: failure.outcome, code: failure.code, native: failure.native });
+          if (phase === "before-registration") {
+            check("C17c before-registration explains why Setup cannot make a new request",
+              failure?.message === "Cotal couldn't read this computer's earlier registration request for this space, so it can't safely make a new one.");
+          }
           check(`C17c ${phase} keeps the damaged record private and creates no resume intent`, readFileSync(file, "utf8") === marker && !JSON.stringify({ lines, message: failure?.message }).includes(marker) && !existsSync(intentFile(ON)));
         } finally { writeFileSync(file, original); }
         const restored = await connectS(ON);
@@ -3879,7 +3886,12 @@ process.stdin.once('data', () => {
               if (process.argv.includes("--manager-identity-remove")) {
                 const removal = await bridge({ op: "service-disconnect", space: ON });
                 assert.equal(removal.state, "unavailable");
-                assert.equal((await observed()).account.spaces.find((row: any) => row.space === ON).desired, true);
+                const row = (await observed()).account.spaces.find((row: any) => row.space === ON);
+                assert.equal(row.desired, true);
+                assert.equal(row.observed, "removed on this computer");
+                const binding = JSON.parse(readFileSync(join(home, "daemon", "account-spaces.json"), "utf8")).spaces[ON];
+                assert.ok(Number.isSafeInteger(binding.removedAt) && binding.removedAt === binding.revision);
+                assert.equal(JSON.parse(readFileSync(cleanupPath, "utf8")).instanceId, old);
               }
               const plan = await bridge({ op: "repair-plan", space: ON });
               assert.equal(plan.steps.length, 1);
@@ -4790,13 +4802,21 @@ process.stdin.once('data', () => {
         if (pathRecovery) {
           check("P1 initial setup refuses without applications", setup.code === 2 && setup.doc.error?.cause?.code === "NO_AVAILABLE_CONNECTOR", setup);
           check("P1 remedy names applications in the setup terminal", setup.doc.error?.remedy?.includes("terminal") && !setup.doc.error?.remedy?.includes("daemon's PATH"), setup.doc.error);
-          const daemonBefore = child.pid;
+          const daemonBefore = desktopSetupOnly ? resultOf(await ask(paths.socket, { op: "status" })).pid : child.pid;
+          const unitBeforePickup = readFileSync(pathUnit, "utf8");
+          const pinFromUnit = (source: string): string => JSON.parse(/^Environment=PATH=(.+)$/m.exec(source)![1]!);
           writeFileSync(join(recoveryBin, "cotal-owned-first-app"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
           // The terminal has a new directory and no longer carries the old application's directory.
           env.PATH = env.PATH!.split(":").filter(entry => entry !== oldBin).join(":");
           const recovered = await cli("setup", "--space", ON);
           console.log("  P1 setup after PATH addition", JSON.stringify(recovered));
-          check("P1 Setup repairs the service PATH after a late install even while the account PATH read fails", recovered.code === 0 && recovered.doc.result?.launchReady === true && child.pid !== daemonBefore, recovered);
+          if (desktopSetupOnly) {
+            check("P1 desktop Setup becomes launch-ready after a late install", recovered.code === 0 && recovered.doc.result?.launchReady === true, recovered);
+            const daemonAfter = resultOf(await ask(paths.socket, { op: "status" })).pid;
+            check("P1 desktop Setup keeps the daemon running", typeof daemonBefore === "number" && daemonAfter === daemonBefore, { before: daemonBefore, after: daemonAfter });
+          } else {
+            check("P1 Setup repairs the service PATH after a late install even while the account PATH read fails", recovered.code === 0 && recovered.doc.result?.launchReady === true && child.pid !== daemonBefore, recovered);
+          }
           if (recovered.code !== 0) return;
           let manager = recovered.doc.result.manager;
           const target = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
@@ -4806,23 +4826,43 @@ process.stdin.once('data', () => {
           const secondBin = join(root, "second-application-bin"); mkdirSync(secondBin, { mode: 0o700 });
           writeFileSync(join(secondBin, "cotal-owned-second-app"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
           env.PATH = `${secondBin}:${env.PATH}`;
-          const beforeCalls = pathCalls.length, occupiedPid = child.pid;
+          const beforeCalls = pathCalls.length;
+          const occupiedPid = desktopSetupOnly ? resultOf(await ask(paths.socket, { op: "status" })).pid : child.pid;
           const beforeUnit = readFileSync(pathUnit, "utf8"), beforeReceipt = readFileSync(pathReceipt, "utf8");
-          const blocked = await cli("setup", "--space", ON);
-          console.log("  P2 occupied setup", JSON.stringify(blocked));
+          const occupiedSetup = await cli("setup", "--space", ON);
+          console.log("  P2 occupied setup", JSON.stringify(occupiedSetup));
+          const daemonAfter = desktopSetupOnly ? resultOf(await ask(paths.socket, { op: "status" })) : undefined;
+          const after = daemonAfter?.managers?.find((row: { space: string }) => row.space === ON);
           const status = await askManager(client, ON, servers, "managerStatus", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId });
-          check("P2 occupied seat prevents any service mutation or restart", launched.ok && blocked.code === 2 && child.pid === occupiedPid && pathCalls.length === beforeCalls && readFileSync(pathUnit, "utf8") === beforeUnit && readFileSync(pathReceipt, "utf8") === beforeReceipt && status.ok && (status.data as { agentCount?: number })?.agentCount === 1, blocked);
-          check("P2 refusal says stop seats then rerun setup", /after the seats stop/.test(blocked.doc.error?.message ?? "") && /setup/.test(blocked.doc.error?.remedy ?? ""), blocked);
+          if (desktopSetupOnly) {
+            check("P2 desktop Setup succeeds with an occupied seat", occupiedSetup.code === 0, occupiedSetup.doc.error);
+            check("P2 daemon PID is unchanged", typeof occupiedPid === "number" && daemonAfter?.pid === occupiedPid, { before: occupiedPid, after: daemonAfter?.pid });
+            check("P2 hosted Manager PID is unchanged", typeof manager.pid === "number" && after?.pid === manager.pid, { before: manager.pid, after: after?.pid });
+            check("P2 hosted Manager instance is unchanged", typeof manager.instanceId === "string" && after?.instanceId === manager.instanceId, { before: manager.instanceId, after: after?.instanceId });
+            check("P2 the Manager still reports one seat", status.ok && (status.data as { agentCount?: number })?.agentCount === 1, status);
+            check("P2 installed unit bytes are unchanged", readFileSync(pathUnit, "utf8") === beforeUnit);
+            check("P2 install receipt bytes are unchanged", readFileSync(pathReceipt, "utf8") === beforeReceipt);
+            check("P2 Setup issued no native service changes", pathCalls.length === beforeCalls, pathCalls.slice(beforeCalls));
+            check("P2 the new application is available with the seat still running", after?.connectors?.some((entry: { agent: string; state: string }) => entry.agent === "daemon-second" && entry.state === "available") === true, after?.connectors);
+          } else {
+            check("P2 occupied seat prevents any service mutation or restart", launched.ok && occupiedSetup.code === 2 && child.pid === occupiedPid && pathCalls.length === beforeCalls && readFileSync(pathUnit, "utf8") === beforeUnit && readFileSync(pathReceipt, "utf8") === beforeReceipt && status.ok && (status.data as { agentCount?: number })?.agentCount === 1, occupiedSetup);
+            check("P2 refusal says stop seats then rerun setup", /after the seats stop/.test(occupiedSetup.doc.error?.message ?? "") && /setup/.test(occupiedSetup.doc.error?.remedy ?? ""), occupiedSetup);
+          }
           await askManager(client, ON, servers, "stop", { name: "path_seat" }, target.auth, "owner", 10_000, { instanceId: manager.instanceId });
           const second = await cli("setup", "--space", ON);
           console.log("  P3 second application setup", JSON.stringify(second));
           manager = second.doc.result?.manager;
           check("P3 setup discovers second application while first was already available", second.code === 0 && manager?.connectors?.filter((entry: any) => entry.state === "available").length === 2, second);
-          const pin = JSON.parse(/^Environment=PATH=(.+)$/m.exec(readFileSync(pathUnit, "utf8"))![1]!) as string;
-          check("P4 terminal entries lead and old PATH entries survive", pin.startsWith([...new Set(env.PATH!.split(":"))].join(":")) && pin.split(":").includes(oldBin) && new Set(pin.split(":")).size === pin.split(":").length, pin);
-          check("P4 old application still executes through refreshed service PATH", spawnSync("old-application", [], { env: { ...env, PATH: pin } }).status === 0);
+          const pin = pinFromUnit(readFileSync(pathUnit, "utf8"));
+          if (desktopSetupOnly) {
+            check("P4 live pickup keeps the exact original service PATH order", pin === pinFromUnit(unitBeforePickup), pin);
+            check("P4 the account's new directories are not written into the service PATH", !pin.split(":").includes(recoveryBin) && !pin.split(":").includes(secondBin), pin);
+          } else {
+            check("P4 terminal entries lead and old PATH entries survive", pin.startsWith([...new Set(env.PATH!.split(":"))].join(":")) && pin.split(":").includes(oldBin) && new Set(pin.split(":")).size === pin.split(":").length, pin);
+          }
+          check("P4 old application still executes through the service PATH", spawnSync("old-application", [], { env: { ...env, PATH: pin } }).status === 0);
           const receipt = JSON.parse(readFileSync(pathReceipt, "utf8"));
-          check("P5 receipt digest names actual refreshed unit", receipt.unitPath === pathUnit && receipt.unitSha256 === createHash("sha256").update(readFileSync(pathUnit)).digest("hex"));
+          check("P5 receipt digest names the actual unit", receipt.unitPath === pathUnit && receipt.unitSha256 === createHash("sha256").update(readFileSync(pathUnit)).digest("hex"));
           const idlePid = child.pid, idleCalls = pathCalls.length;
           const repeated = await cli("setup", "--space", ON);
           check("P6 no new application leaves service running unchanged", repeated.code === 0 && child.pid === idlePid && pathCalls.length === idleCalls, repeated);
@@ -4838,7 +4878,7 @@ process.stdin.once('data', () => {
             if (launch.ok) await askManager(client, ON, servers, "stop", { name: "desktop_relaunch" }, resumedTarget.auth, "owner", 10_000, { instanceId });
           }
           const removed = await cli("uninstall", "--yes");
-          check("P5 uninstall accepts refreshed receipt and removes unit and daemon", removed.code === 0 && !existsSync(pathUnit) && !existsSync(pathReceipt) && !existsSync(paths.socket), removed);
+          check("P5 uninstall accepts the receipt and removes unit and daemon", removed.code === 0 && !existsSync(pathUnit) && !existsSync(pathReceipt) && !existsSync(paths.socket), removed);
           return;
         }
         if (process.argv.includes("--setup-no-connectors-repro")) {
@@ -7211,10 +7251,30 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             return;
           }
           let activeTarget: Awaited<ReturnType<typeof resolveControlTarget>> | undefined;
+          const watcherSeatRepro = process.argv.includes("--watcher-seat-repro");
+          const watcherCaller = { versionSkew: (text: string) => text, roster: async () => [] };
+          const readUpgradeCustody = async () => {
+            assert.ok(activeTarget);
+            const daemon = resultOf(await ask(paths.socket, { op: "status" }));
+            const hosted = daemon.managers?.find((row: { space: string }) => row.space === ON);
+            const target = { instanceId: manager.instanceId };
+            const health = await askManager(watcherCaller, ON, activeTarget.server, "managerStatus", undefined, activeTarget.auth, "owner", 5000, target);
+            const seats = await askManager(watcherCaller, ON, activeTarget.server, "ps", undefined, activeTarget.auth, "owner", 5000, target);
+            assert.ok(health.ok && seats.ok && hosted?.pid);
+            const { lifecycleUid } = health.data as { lifecycleUid?: string };
+            const seat = (seats.data as { name: string; id: string; pid: number; lifecycleUid: string }[]).find(row => row.name === "npm_upgrade_custody");
+            assert.ok(lifecycleUid && seat?.id && seat.pid && seat.lifecycleUid);
+            const managerBirth = processBirth(hosted.pid), seatBirth = processBirth(seat.pid);
+            assert.ok(managerBirth && seatBirth);
+            return { manager: { pid: hosted.pid, birth: managerBirth, instanceId: hosted.instanceId, epoch: health.managerEpoch, lifecycleUid },
+              seat: { id: seat.id, pid: seat.pid, birth: seatBirth, lifecycleUid: seat.lifecycleUid } };
+          };
+          let custodyBefore: Awaited<ReturnType<typeof readUpgradeCustody>> | undefined;
           if (process.argv.includes("--upgrade-active-repro")) {
             activeTarget = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
             const launched = await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "start", { name: "npm_upgrade_custody", agent: "daemon-smoke", events: false, persona: { prompt: "Owned direct upgrade custody smoke.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, activeTarget.auth, "owner", 40_000, { instanceId: manager.instanceId });
             check("U1 direct upgrade starts with a real legacy seat", launched.ok, launched.error);
+            if (watcherSeatRepro && launched.ok) custodyBefore = await readUpgradeCustody();
           }
           if (process.argv.includes("--notify-check-repro")) {
             writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: false, notify: true }));
@@ -7615,12 +7675,35 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             const held = await cli("status", "--space", ON);
             const status = await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "managerStatus", undefined, activeTarget.auth, "owner", 3000, { instanceId: manager.instanceId });
             check("U1 installed replacement waits without killing active legacy custody", held.doc.result?.version === "0.151.2" && status.ok && (status.data as { agentCount?: number }).agentCount === 1, { held, status });
-            if (process.argv.includes("--watcher-seat-repro")) {
+            if (watcherSeatRepro) {
               const waiting = held.doc.result?.generation;
               check("R2-1 occupied replacement is visible in daemon status", waiting?.installed === "0.151.3" && waiting?.waiting?.includes("1 seat(s)") && waiting?.waiting?.includes(ON), held);
               const admitted = await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "start", { name: "watcher_admission", agent: "daemon-smoke", events: false, persona: { prompt: "Owned admission during pending version.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, activeTarget.auth, "owner", 40_000, { instanceId: manager.instanceId });
               check("R2-1 waiting version does not block a new seat", admitted.ok, admitted);
+              const custodyAfter = await readUpgradeCustody();
+              assert.deepEqual(custodyAfter.manager, custodyBefore?.manager, "the original Manager PID and lifecycle survive the new start");
+              assert.deepEqual(custodyAfter.seat, custodyBefore?.seat, "the original agent PID and lifecycle survive the new start");
+              check("R2-1 new start preserves the Manager and running agent", true);
               await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "stop", { name: "watcher_admission" }, activeTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
+              if (admitted.ok) {
+                const entry = realpathSync(cliEntry);
+                const sets = join(root, "config", "cotal", "installs", createHash("sha256").update(entry).digest("hex"), "sets");
+                const selection = join(sets, "0.151.2", "selection.json");
+                const original = JSON.parse(readFileSync(selection, "utf8"));
+                const lineage = readFileSync(join(sets, "current.json"));
+                const managerLog = join(daemonManagerRoot(ON, home), "manager.log");
+                const recoveries = () => readFileSync(managerLog, "utf8").split("\n")
+                  .filter(line => line.endsWith("restored the connector selection for the release this Manager runs")).length;
+                const loggedBefore = recoveries();
+                rmSync(selection);
+                const repaired = await askManager(watcherCaller, ON, activeTarget.server, "start", { name: "watcher_repaired_selection", agent: "daemon-smoke", events: false, persona: { prompt: "Owned admission with a missing connector selection.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, activeTarget.auth, "owner", 40_000, { instanceId: manager.instanceId });
+                check("R2-1 a missing selection is repaired from the held connector copy", repaired.ok && existsSync(selection), repaired);
+                assert.deepEqual(JSON.parse(readFileSync(selection, "utf8")), original);
+                assert.deepEqual(readFileSync(join(sets, "current.json")), lineage);
+                assert.deepEqual(await readUpgradeCustody(), custodyBefore);
+                assert.equal(recoveries(), loggedBefore + 1);
+                if (repaired.ok) await askManager(watcherCaller, ON, activeTarget.server, "stop", { name: "watcher_repaired_selection" }, activeTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
+              }
             }
             await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "stop", { name: "npm_upgrade_custody" }, activeTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
           }

@@ -2,7 +2,7 @@
 import { registry, resolveAuthProvider, type Command } from "@cotal-ai/core";
 import { IdpSessionRejectedError, IdpUnreachableError, ManagerAuthorityTransportError, withIdpSessionDir } from "@cotal-ai/auth";
 import { runMachineManager, type ApplicationPathRead } from "@cotal-ai/manager";
-import { CommandFailure } from "@cotal-ai/workspace";
+import { bindHostedConnectorVersion, CommandFailure } from "@cotal-ai/workspace";
 import { checkDir, daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { ApplicationPathProbeError, discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { bindManagerCleanup, readManagerCleanup, STALE_MANAGER_CLEANUP } from "./manager-cleanup.js";
@@ -41,6 +41,7 @@ const command: Command = {
     catch (error) { report({ kind: "manager-start-failure", code: managerStartupCode(error) }); throw error; }
     const expected = args.values["expected-connector-generation"];
     if (typeof expected !== "string" || !expected.trim()) throw new CommandFailure("refused", "USAGE_INVALID", "the machine Manager requires its daemon's captured connector generation");
+    bindHostedConnectorVersion(expected);
     const provider = resolveAuthProvider();
     const authority = provider.managerServiceAuthority;
     if (!authority) throw new CommandFailure("refused", "UNSUPPORTED", "the auth provider does not support hosted Manager authority");

@@ -18,9 +18,11 @@ import { CorruptExtensionsManifestError, parseExtensionsManifestBytes } from "./
 import { localWriterGapBatchWin32, localWriterGapWin32 } from "./windows-writer-check.js";
 import { bootIdentity, holderDead, holderStart, type ConnectorHolder } from "./connector-holder-identity.js";
 import { claimDowngradeSource, sameConnectorTree } from "./connector-copy-source.js";
-import { restoreHeldSelection } from "./standalone-connector-selection.js";
+import { hostedConnectorExecution, restoreHostedSelection } from "./hosted-connector-selection.js";
 import { parseSelection, UnreadableConnectorSelection, type Selection } from "./connector-selection-record.js";
+export { bindHostedConnectorVersion } from "./hosted-connector-selection.js";
 export { UnreadableConnectorSelection } from "./connector-selection-record.js";
+
 /** Every live or unproven holder in a set, as the copy it pins. `undefined` pins every copy: a holder with no
  *  copy recorded, an unreadable holder, or a set from before holders were recorded. */
 function liveHolderRoots(path: string, unpublished = false): Set<string | undefined> {
@@ -53,13 +55,13 @@ function setHasHolders(path: string, unpublished = false): boolean {
 export async function retainConnectorSeat(manager: string, agent: string, localLaunch = false): Promise<SeatHolder> {
   if (!windowsPin()) {
     const id = identity();
-    if (!id || (pinnedRoot(id) ?? currentConfig(id)) === undefined) return inactiveSeatHolder;
+    if (!id || currentConfig(id) === undefined) return inactiveSeatHolder;
   }
   const release = await claimUpdateClosureAccessAsync(localLaunch);
   try {
     const pinned = windowsPin();
     const id = pinned ? undefined : identity();
-    if (!pinned && (!id || (pinnedRoot(id) ?? currentConfig(id)) === undefined)) return inactiveSeatHolder;
+    if (!pinned && (!id || currentConfig(id) === undefined)) return inactiveSeatHolder;
     const set = pinned ? dirname(pinned.root) : id!.path;
     ownedAncestors(set);
     const pin = await acquireLockAsync(connectorSetLockPath(set, ".connector-pin.lock"), SET_PIN_OPTIONS);
@@ -279,7 +281,7 @@ function pruneConnectorSets(holders?: readonly (string | undefined)[], kept?: Ma
       inspected = true;
       for (const { path, reason } of olderConnectorSets(id, holders)) {
         if (reason) { kept?.set(path, reason); continue; }
-        try { withSetPin({ path }, () => { if (!setHasHolders(path, true)) removeRetiredConnectorTree(path); }, 0); }
+        try { removeRetiredConnectorTree(path); }
         catch { console.error(`Connector cleanup could not remove ${basename(path)}. The current connectors remain selected.`); }
       }
     } finally { release(); }
@@ -371,6 +373,7 @@ function connectorNotes(kept?: ReadonlyMap<string, string>): string[] {
 }
 
 const selectionDiffers = "connector retention selection differs from this installation";
+
 function writeSelection(path: string, record: Selection): void {
   const pending = join(dirname(path), `.selection-${randomBytes(8).toString("hex")}`);
   try {
@@ -398,15 +401,14 @@ function desktopRuntimeWithoutRetention(loaded: string, logical: string): boolea
 }
 function identity(verifiedVersion?: string): { entry: string; version: string; path: string } | undefined {
   if (!retentionOs()) return;
-  const execution = executionIdentity();
+  const execution = hostedConnectorExecution?.execution ?? executionIdentity();
   if (!execution) return;
   const loaded = dirname(dirname(execution.loadedEntry));
   const logical = dirname(dirname(execution.logicalEntry));
   if ([loaded, logical].some(root => basename(root) === "bin" && (existsSync(join(dirname(root), "implementations")) || existsSync(join(dirname(root), "pnpm-workspace.yaml"))))) return;
   // On Linux and macOS a repair or an add from the app also works on a copy beside the one its running agents use.
   if (desktopRuntimeWithoutRetention(loaded, logical)) return;
-  const meta = JSON.parse(readFileSync(join(loaded, "package.json"), "utf8")) as { version?: unknown };
-  const version = verifiedVersion ?? meta.version;
+  const version: unknown = verifiedVersion ?? hostedConnectorExecution?.version ?? JSON.parse(readFileSync(join(loaded, "package.json"), "utf8")).version;
   if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) throw new Error("connector selection has no valid version");
   const entry = retentionEntryKey(execution.logicalEntry);
   const key = process.platform === "win32" ? windowsRetentionKey(entry) : retentionKey(entry);
@@ -768,7 +770,7 @@ export function pinConnectorConfig(): string {
   }
   const pinned = pinnedRoot(id);
   if (pinned) {
-    if (executionIdentity()?.standaloneManagerHome) restoreHeldSelection(id, pinned, { selectedRoot, withSetPin, currentConfig, writeSelection });
+    if (hostedConnectorExecution) restoreHostedSelection(id, pinned, { selectedRoot, withSetPin, currentConfig, writeSelection });
     return pinned;
   }
   const inherited = inheritedWrite(id);

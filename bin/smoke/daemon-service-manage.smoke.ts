@@ -8,7 +8,7 @@
  */
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +19,7 @@ import { lockExclusiveNb } from "@cotal-ai/seat";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { processBirth } from "../daemon/lifetime.js";
+import { verifyLinuxServiceNode } from "../daemon/service-node.js";
 
 const { check, finish } = createSuite();
 
@@ -107,13 +108,33 @@ if (process.platform !== "linux") {
     const argv = execLines.length === 1 ? systemdArgv(execLines[0]![1]!) : [];
     const daemonAt = argv.indexOf("daemon");
     const entry = daemonAt >= 2 ? argv[daemonAt - 1] : undefined;
+    const runningNode = readFileSync("/proc/self/exe");
+    const privateNode = join(resolvedHome, "service-node", `${createHash("sha256").update(runningNode).digest("hex")}-node`);
     check("install records one unit this CLI can identify", installed.status === 0 && installed.doc?.result?.state === "installed"
       && execLines.length === 1 && execLines[0]![0] === `ExecStart=${argv.map((part) => unitValue(part, true)).join(" ")}`
       && argv.includes("--max-semi-space-size=1") && argv[daemonAt + 1] === "serve" && argv[daemonAt + 2] === "--daemon-home" && argv[daemonAt + 3] === resolvedHome
-      && entry !== undefined && realpathSync(entry) === realpathSync(daemon) && realpathSync(argv[0]!) === realpathSync(process.execPath)
+      && entry !== undefined && realpathSync(entry) === realpathSync(daemon) && argv[0] === privateNode
       && unitBytes.includes("Environment=COTAL_DAEMON_NATIVE_SERVICE=1")
       && receipt?.mechanism === "systemd-user" && receipt.unit === unitName && receipt.unitPath === unitPath && receipt.daemonHome === resolvedHome
       && receipt.unitSha256 === createHash("sha256").update(unitBytes).digest("hex"), { status: installed.status, error: installed.doc?.error ?? installed.stderr, stdout: installed.stdout });
+    verifyLinuxServiceNode(resolvedHome, privateNode);
+    check("the verified private Node contains the running Node's exact bytes", readFileSync(privateNode).equals(runningNode));
+
+    const foreignNode = join(root, "foreign-node");
+    copyFileSync("/proc/self/exe", foreignNode);
+    const foreignSource = unitBytes.replace(execLines[0]![0], () => `ExecStart=${[foreignNode, ...argv.slice(1)].map(part => unitValue(part, true)).join(" ")}`);
+    const receiptBytes = readFileSync(receiptPath);
+    const foreignReceipt = `${JSON.stringify({ ...receipt, unitSha256: createHash("sha256").update(foreignSource).digest("hex") })}\n`;
+    try {
+      writeFileSync(unitPath, foreignSource);
+      writeFileSync(receiptPath, foreignReceipt);
+      const refused = run("install", ["--dry-run"]);
+      check("install refuses a byte-identical Node outside the recorded private store", refused.status === 2
+        && refused.doc?.error?.code === "CONFLICT" && refused.doc.error.message?.includes("pins a different Node runtime") === true, refused.doc ?? refused.stderr);
+    } finally {
+      writeFileSync(unitPath, unitBytes);
+      writeFileSync(receiptPath, receiptBytes);
+    }
 
     const packageVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
     const portrait = desktop({ op: "service" });

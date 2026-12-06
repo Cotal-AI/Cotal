@@ -182,9 +182,28 @@ if (process.platform === "linux") {
   check("install on an already-installed service leaves the stop marker", alreadyInstalled.status === 0 && existsSync(marker) && (alreadyInstalled.doc?.error?.message ?? "") === "", { status: alreadyInstalled.status, error: alreadyInstalled.doc?.error, marker: existsSync(marker) });
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const beforeSetup = operations().length;
-  const setupStart = spawnSync(process.execPath, ["--input-type=module", "-e", "import { readFileSync } from 'node:fs'; import { runSetup } from './bin/dist/daemon/setup.js'; import { daemonPathsFor } from './bin/dist/daemon/endpoint.js'; const home = process.argv[1]; const calls = JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTURE, 'utf8')).calls; const watch = setInterval(() => { const rows = readFileSync(calls, 'utf8'); if (rows.includes('\"start\"')) { clearInterval(watch); process.exit(0); } }, 100); await runSetup({ space: 'smoke', version: 'test', waitSeconds: 0, paths: daemonPathsFor(home, process.env), daemonHome: home, report() {} });", resolvedHome], { cwd: join(here, "../.."), env, encoding: "utf8", timeout: 30_000 });
+  const setupStart = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { existsSync } from 'node:fs';
+    import { runSetup } from './bin/dist/daemon/setup.js';
+    import { daemonPathsFor } from './bin/dist/daemon/endpoint.js';
+    const [home, marker] = process.argv.slice(1);
+    // The recording supervisor logs start before its reply reaches setup. Wait for setup to clear
+    // the marker after that reply, then exit without waiting for later requests to the fake daemon.
+    const deadline = performance.now() + 20_000;
+    const watch = setInterval(() => {
+      if (!existsSync(marker)) process.exit(0);
+      if (performance.now() >= deadline) {
+        console.error('setup did not clear the stop marker within 20 seconds');
+        process.exit(1);
+      }
+    }, 25);
+    try {
+      await runSetup({ space: 'smoke', version: 'test', waitSeconds: 0, paths: daemonPathsFor(home, process.env), daemonHome: home, report() {} });
+    } finally { clearInterval(watch); }
+  `, resolvedHome, marker], { cwd: join(here, "../.."), env, encoding: "utf8", timeout: 30_000 });
   const setupOps = operations().slice(beforeSetup);
-  check("setup after a stop enables before it starts and clears the marker", setupStart.status === 0 && setupOps.indexOf("enable") >= 0 && setupOps.indexOf("enable") < setupOps.lastIndexOf("start") && !existsSync(marker), { status: setupStart.status, stderr: setupStart.stderr, setupOps });
+  const markerRemains = existsSync(marker);
+  check("setup after a stop enables before it starts and clears the marker", setupStart.status === 0 && setupOps.indexOf("enable") >= 0 && setupOps.indexOf("enable") < setupOps.lastIndexOf("start") && !markerRemains, { status: setupStart.status, stderr: setupStart.stderr, setupOps, markerRemains });
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "disabled" })}\n`);
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const beforeDirectInstall = operations().length;

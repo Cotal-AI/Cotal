@@ -1,3 +1,5 @@
+import { WITHDRAWAL_NEEDED } from "../../bin/daemon/account-state.js";
+
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; fixPermissions?: boolean; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[] };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
@@ -26,7 +28,7 @@ export function machinesUrl(provider: string, spaceId: string, instanceId: strin
   return url.href;
 }
 
-export interface ComputerSpace { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; hostingNeedsRepair?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
+export interface ComputerSpace { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; withdrawalNeeded?: true; hostingNeedsRepair?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
 const SPAWN_SCOPE_REFUSAL = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 /** States a space passes through without anyone acting. A space that was just turned on reports `not-requested` while its Manager boots. */
 const PASSING_SPACE_STATE: Record<string, string> = {
@@ -107,6 +109,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   const saved = row.lastRefusal ?? "";
   const check = (text: string): SpaceRowRefusal => ({ text, action: "check", label: "Check again" });
   if (row.removalNeedsRepair || row.removal?.state === "failed") return REMOVAL_COPY.failed;
+  if (row.withdrawalNeeded) return { text: WITHDRAWAL_NEEDED, action: "remove", label: "Remove" };
   if (row.observed === "local-state-error" && !row.desired) return { ...REMOVAL_COPY.failed, action: "repair-removal" };
   if (saved === SPAWN_SCOPE_REFUSAL) return { text: "The space owner needs to allow this computer to start agents in this space.", action: "retry-manager", label: "Check again" };
   if (row.hostingNeedsRepair) return { text: "This space's agent host can't start until Repair removes an old registration.", action: "repair", label: "Repair" };
@@ -129,7 +132,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
 }
 export function computerSpaceState(row: ComputerSpace, ready = false): string {
   if (row.removal?.state === "running") return REMOVAL_COPY.running;
-  if (row.lastRefusal || row.removalNeedsRepair || row.hostingNeedsRepair || row.serviceIdentityNeedsRepair || row.removal?.state === "failed" || row.windowsActivationDeferred === true || (row.observed === "local-state-error" && !row.desired)) return spaceRowRefusal(row).text;
+  if (row.lastRefusal || row.removalNeedsRepair || row.withdrawalNeeded || row.hostingNeedsRepair || row.serviceIdentityNeedsRepair || row.removal?.state === "failed" || row.windowsActivationDeferred === true || (row.observed === "local-state-error" && !row.desired)) return spaceRowRefusal(row).text;
   if (row.observed === "connected" && row.machineService === "approval-pending") return `${AGENTS_KEEP_RUNNING} ${APPROVAL_REQUESTED}`;
   if (row.observed === "approval-pending" || row.machineService === "approval-pending") return APPROVAL_REQUESTED;
   if (row.observed === "connected") return ready ? "Connected" : "Starting";

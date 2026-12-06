@@ -19,7 +19,7 @@ const program = summary.split("<<'NODE'\n")[1].split('\nNODE')[0];
 test('all required release coordinates fit in the concurrency budget without waiting for macOS', () => {
   const plan = planRelease({ inputs: { phase: 'candidate', source_sha: 'a'.repeat(40), target_version: '0.195.1', profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion: '0.195.0' });
   const cells = workflow.jobs['release-cells'];
-  assert.equal(plan.matrix.include.length, 55);
+  assert.equal(plan.matrix.include.length, 56);
   assert.equal(cells.strategy['max-parallel'], plan.matrix.include.length);
   assert.deepEqual(cells.needs, ['select', 'release-pack', 'release-next']);
   assert.equal(cells.strategy['fail-fast'], false);
@@ -43,7 +43,7 @@ test('paired next-hop builders are explicit in both phases and stamp B and C bef
   assert(!next.steps.some(step => step.run?.includes('pnpm --workspace-concurrency 3 build')));
   assert(next.steps.some(step => step.run?.includes('node scripts/pack-candidate-next.mjs --source-root')));
   assert(next.steps.some(step => step.run?.includes('--offset 2000')));
-  assert.equal(workflow.jobs['release-cells'].strategy['max-parallel'], 55);
+  assert.equal(workflow.jobs['release-cells'].strategy['max-parallel'], 56);
   for (const job of ['release-native', 'release-pack', 'release-next']) assert(workflow.jobs[job]);
 });
 test('Corepack Node fallback runs on the frozen source independently of the upgrade coordinates', () => {
@@ -951,4 +951,78 @@ test('actual census counts a skipped cell by name and reason, and only a cell al
   const notAllowed = fixture(({ report }) => skipped(report));
   assert.equal(notAllowed.exit, 1);
   assert.match(readFileSync(join(notAllowed.root, 'summary.md'), 'utf8'), /linux-npm-configured: this cell cannot be skipped/);
+});
+
+test('actual census never counts a skipped cell as passed, even when its report still carries passing assertions', () => {
+  const reason = 'drive root D:\\ owned by S-1-5-18; refusal case not applicable';
+  const result = fixture(({ report }) => { report.result = 'skipped'; report.skipReason = reason; }, { mayReportSkip: true });
+  assert.equal(result.exit, 0, result.stderr);
+  const census = JSON.parse(readFileSync(join(result.root, 'upgrade-results/census.json')));
+  assert.deepEqual(census.skipped, [{ id: 'linux-npm-configured', reason }]);
+  assert.ok(!census.passed.includes('linux-npm-configured'), 'a skipped cell is not in the passed list');
+  assert.equal(census.passed.length, 0);
+  assert.equal(census.acceptance, true, 'a skip does not fail the summary');
+  assert.equal(census.upgradeAcceptance, false, 'a skip is never a full upgrade acceptance');
+  assert.ok(readFileSync(join(result.root, 'summary.md'), 'utf8').includes('0/1 genuine upgrade passes'), 'the pass count does not include the skip');
+});
+
+// Run the cell step's own script with the baseline module replaced by one whose matrixCell returns `report`.
+function runCellStep(cell, report, env = {}) {
+  const step = workflow.jobs['release-cells'].steps.find(candidate => candidate.name === 'Run one real product upgrade coordinate').run;
+  const root = mkdtempSync(join(tmpdir(), 'cell-step-'));
+  try {
+    const baseline = join(root, 'baseline.mjs');
+    writeFileSync(baseline, `export const matrixCell = async () => (${JSON.stringify(report)}); export const cellExitCode = report => (report.result === 'skipped' ? (report.skipReason?.trim() && report.cleanupSafety?.passed !== false ? 0 : 1) : (report.result === 'passed' ? 0 : 1));\n`);
+    const refusals = new URL('./upgrade-matrix-refusals.mjs', import.meta.url).href;
+    const script = step.slice(step.indexOf('\n') + 1, step.lastIndexOf('NODE'))
+      .replace("'./scripts/upgrade-matrix-refusals.mjs'", JSON.stringify(refusals))
+      .replace("pathToFileURL(process.cwd() + '/scripts/automatic-update-platform-baseline.mjs')", `pathToFileURL(${JSON.stringify(baseline)})`);
+    writeFileSync(join(root, 'step.mjs'), script);
+    const evidence = join(root, 'temp');
+    mkdirSync(evidence);
+    try {
+      const out = execFileSync(process.execPath, [join(root, 'step.mjs')], { cwd: new URL('..', import.meta.url), env: { ...process.env, RUNNER_TEMP: evidence, CELL: JSON.stringify(cell), PHASE: 'candidate', ...env }, stdio: 'pipe' });
+      return { exit: 0, stdout: out.toString(), stderr: '' };
+    } catch (error) { return { exit: error.status, stdout: error.stdout?.toString() ?? '', stderr: error.stderr?.toString() ?? '' }; }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+const rollbackCell = { id: 'win32-npm-windows-rollback-0.182.1', platform: 'win32', channel: 'npm', scenario: 'windows-rollback-0.182.1', phase: 'candidate', sourceVersion: '0.182.1', targetVersion: '0.197.2', sourceSHA: 'a'.repeat(40), windowsRollback: true, mayReportSkip: true };
+const skippedReport = { sourceRequested: '0.182.1', source: '0.182.1', target: '0.197.1', platform: 'win32', environment: { hostedDisposable: true }, result: 'skipped',
+  skipReason: 'drive root D:\\ owned by S-1-5-18, not by Network Service; refusal case not applicable.', cleanupSafety: { passed: true }, assertions: [] };
+
+test('the cell step exits zero and names a skip, without comparing the target a skipped cell never set', () => {
+  const result = runCellStep(rollbackCell, skippedReport);
+  assert.equal(result.exit, 0, result.stderr);
+  assert.ok(result.stdout.includes('SKIPPED win32-npm-windows-rollback-0.182.1: drive root D:\\ owned by S-1-5-18'), result.stdout);
+});
+
+test('the cell step still fails a skip without a reason, with unsafe cleanup, or for another coordinate', () => {
+  assert.equal(runCellStep(rollbackCell, { ...skippedReport, skipReason: '' }).exit, 1);
+  assert.equal(runCellStep(rollbackCell, { ...skippedReport, cleanupSafety: { passed: false } }).exit, 1);
+  assert.match(runCellStep(rollbackCell, { ...skippedReport, cleanupSafety: { passed: false } }).stderr, /cleanup must be confirmed/);
+  assert.match(runCellStep(rollbackCell, { ...skippedReport, sourceRequested: '0.164.6' }).stderr, /0\.164\.6|sourceRequested|Expected values/);
+  assert.match(runCellStep(rollbackCell, { ...skippedReport, platform: 'linux' }).stderr, /Expected values/);
+});
+
+test('the cell step keeps comparing source, target and candidate for a cell that ran', () => {
+  const ran = { ...skippedReport, result: 'passed', skipReason: undefined, target: '0.197.2', candidate: { source: 'a'.repeat(40) } };
+  assert.equal(runCellStep(rollbackCell, ran).exit, 0, 'a passing report for the planned versions is accepted');
+  assert.match(runCellStep(rollbackCell, { ...ran, target: '0.197.1' }).stderr, /0\.197\.1/, 'a wrong target still fails');
+  assert.match(runCellStep(rollbackCell, { ...ran, source: '0.164.6' }).stderr, /0\.164\.6/, 'a wrong source still fails');
+  assert.match(runCellStep(rollbackCell, { ...ran, candidate: { source: 'b'.repeat(40) } }).stderr, /Expected values/, 'a wrong candidate source still fails');
+});
+
+test('the census grades the ACL rollback cell on its own rows and not on the drive-root rows', () => {
+  const summary = workflow.jobs['release-summary'].steps.find(step => step.name === 'Verify expected coordinate census and assertion contract').run;
+  const start = summary.indexOf("'windows-rollback':");
+  const expression = summary.slice(start, summary.indexOf("'project-trust-migrated':", start)).replace(/^'windows-rollback':\s*/, '').replace(/,\s*$/, '');
+  const grade = (cell, passedRows) => new Function('cell', 'ok', `return (${expression});`)(cell, name => passedRows.includes(name));
+  const aclRows = ['unsafe retention folder made', 'update refused for the unsafe retention folder', 'refusal came after the package was replaced', 'previous version restored and reconciled', 'selected CLI is the source version', 'every extension is at the source version', 'cotal status exits zero after rollback', 'no paused recovery record after rollback', 'no temporary package folder left in the prefix'];
+  const driveRows = ['drive root owned by another account', 'update refused for the foreign drive root', 'previous version restored and reconciled', 'selected CLI is the source version', 'every extension is at the source version', 'cotal status exits zero after rollback', 'no paused recovery record after rollback', 'no temporary package folder left in the prefix'];
+  const acl = { windowsRollback: true, windowsRollbackAcl: true }, drive = { windowsRollback: true };
+  assert.equal(grade(acl, aclRows), true);
+  assert.equal(grade(drive, driveRows), true);
+  assert.equal(grade(acl, driveRows), false, 'drive-root rows do not satisfy the ACL cell');
+  for (const missing of aclRows) assert.equal(grade(acl, aclRows.filter(name => name !== missing)), false, `the ACL cell needs: ${missing}`);
+  assert.equal(grade({ windowsRollbackAcl: true }, aclRows), false, 'only a rollback cell can pass');
 });

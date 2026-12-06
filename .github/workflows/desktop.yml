@@ -192,6 +192,7 @@ jobs:
       - run: pnpm --dir desktop test
       - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
       - run: pnpm smoke:daemon-install-native
+      - run: pnpm smoke:daemon-repair-takeover
       - name: Verify Linux Manager runtime retention
         if: runner.os == 'Linux'
         run: |

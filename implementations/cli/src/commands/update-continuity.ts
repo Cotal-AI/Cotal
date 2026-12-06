@@ -29,7 +29,6 @@ import { entryScript } from "../seed/paths.js";
 import { c } from "../ui.js";
 import { assertEndpointUnreachable } from "../lib/endpoint-cut.js";
 import { isCliEntry, supervisorMayServe } from "../lib/manager-proc.js";
-import { standaloneManagerInstall } from "../lib/update-manager-state-linux.js";
 import { processGone, readStackJournal, stackScopeRefusals } from "../lib/stack-journal.js";
 import { observeServiceProcess, serviceInstances, serviceInstanceStore } from "../lib/service-instances.js";
 import { legacyManagerReport, legacySeatLabel, type LegacyManagerReport } from "../lib/legacy-manager-report.js";
@@ -254,12 +253,6 @@ export async function readUpdateManagerContinuity(
     pin();
     return "none";
   }
-  if (manager.runtimeWarning) console.log(`Manager ${manager.instanceId}: ${manager.runtimeWarning}`);
-  if (manager.retainedRuntime) {
-    const retained = manager.runtimeWarning ? "private runtime" : "private runtime and connector generation";
-    console.log(`Standalone Manager ${manager.instanceId} in ${JSON.stringify(manager.space)} keeps its ${retained}; no restart or seat stop is requested.`);
-    return "none";
-  }
   const token = manager.process?.token;
   const optionalMappedRead = isMappedInstallManager(manager) && token !== undefined && flags.on === undefined;
   if (optionalMappedRead && hasUnreadMappedUpdateManager(flags, manager)) return "none";
@@ -304,10 +297,8 @@ function isForeignStackManager(target: ControlTarget, status: { instanceId?: unk
     const verb = argv.indexOf("__service-manager");
     const launch = argv[verb - (argv[verb - 1] === "--no-color" ? 2 : 1)];
     if (!launch || !isAbsolute(launch)) return false;
-    const own = realpathSync(installedEntry ?? logicalExecutionEntry() ?? entryScript());
-    const retained = standaloneManagerInstall(instance.process.pid, argv);
-    if (retained) return retained !== own && assertRecordIdentity(instance.process).kind === "match";
     const entry = realpathSync(launch);
+    const own = realpathSync(installedEntry ?? logicalExecutionEntry() ?? entryScript());
     return entry !== own && isCliEntry(entry) && assertRecordIdentity(instance.process).kind === "match";
   } catch {
     // An unreadable record or launch entry cannot prove a different installation.

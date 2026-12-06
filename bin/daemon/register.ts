@@ -22,7 +22,7 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { lstatSync, readdirSync, unlinkSync } from "node:fs";
 import { decodeJwt } from "jose";
-import { contractDigest, parseServiceRegistrationWitness, resolveAuthProvider, serviceWitnessDigest, ServiceAuthorityTransportError, singleDocumentClosure, VOID_SCHEMA_DIGEST, writeSecretFileAtomic, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceRegistrationWitness } from "@cotal-ai/core";
+import { assertLifecycleToken, contractDigest, parseServiceRegistrationWitness, resolveAuthProvider, serviceWitnessDigest, ServiceAuthorityTransportError, singleDocumentClosure, VOID_SCHEMA_DIGEST, writeSecretFileAtomic, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceRegistrationWitness } from "@cotal-ai/core";
 import { claimIdentityRecord, codeSpan, findMesh, FsSecretStore, homeCotalDir, isDiskFull, readLocalRecordSource, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { ACCOUNT_MISMATCH_MESSAGE, connectCheck, readDaemonServiceIdentity } from "./connect.js";
 import type { RegisterResult } from "./protocol.js";
@@ -50,6 +50,16 @@ const parseRecord = (space: string) => (raw: unknown): RegisterRecord | undefine
   if (typeof o.requestId !== "string" || !/^[0-9a-f]{32}$/.test(o.requestId)) return undefined;
   return o as unknown as RegisterRecord;
 };
+
+export function hasCheckableServiceRegistration(space: string, home: string): boolean {
+  try {
+    const bytes = readLocalRecordSource(daemonRegisterFile(space, home), 4096, true);
+    const record = bytes && parseRecord(space)(JSON.parse(bytes.toString()));
+    if (!record || !/^sha256:[0-9a-f]{64}$/.test(record.bodyDigest)) return false;
+    assertLifecycleToken(record.instanceId, "instanceId");
+    return true;
+  } catch { return false; }
+}
 
 /** Read the local request without creating or replaying one. Only a missing file means no request. */
 export function storedServiceState(space: string, home: string): "not-requested" | "disconnected" | "local-state-error" {

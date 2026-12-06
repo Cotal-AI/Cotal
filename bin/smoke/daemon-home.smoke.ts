@@ -138,7 +138,7 @@ const lockFree = (d: string): boolean => {
 const childEnv: NodeJS.ProcessEnv = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
   HOME: user, XDG_CONFIG_HOME: join(user, "config"), XDG_STATE_HOME: join(user, "state"), XDG_CACHE_HOME: join(user, "cache"),
-  XDG_RUNTIME_DIR: rt, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", NO_COLOR: "1", DO_NOT_TRACK: "1",
+  XDG_RUNTIME_DIR: rt, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", NO_COLOR: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off",
 };
 const native = join(root, "native"), emptyPath = join(root, "empty-path");
 for (const dir of [native, emptyPath]) mkdirSync(dir, { mode: 0o700 });
@@ -395,7 +395,8 @@ try {
       const after = await cli(["status", ...args, "--json"], 30_000, env);
       check("H0e status reaches the foreground daemon", after.status === 0 && after.doc.result?.pid === daemon.child.pid, after);
       check("H0e keeps the configured runtime at 0755 and protects the socket directory at 0700", (lstatSync(nearLimit).mode & 0o777) === 0o755 && daemon.socket !== undefined && (lstatSync(dirname(daemon.socket)).mode & 0o777) === 0o700);
-      check("H0e only the published socket remains", daemon.socket !== undefined && readdirSync(dirname(daemon.socket)).join() === "daemon.sock", daemon.err);
+      const entries = daemon.socket === undefined ? [] : readdirSync(dirname(daemon.socket)).sort();
+      check("H0e only the published socket and endpoint lock remain", entries.length === 2 && entries[0] === "daemon.sock" && entries[1] === "daemon.sock.lock", entries);
     } finally {
       await stop(daemon);
     }
@@ -412,7 +413,8 @@ try {
       const invalid = await builtCli([mode, "--space", "bad.space", "--json"]);
       check(`H0 running ${mode} reports the same malformed space as status`, invalid.status === 1 && invalid.doc.error?.code === "USAGE_INVALID" && invalid.doc.error.cause?.code === "BAD_FIELD" && invalid.doc.error.remedy === undefined && invalid.doc.error.message === invalidSpace.doc.error?.message, invalid);
     }
-    check("H0 the runtime dir holds exactly the legacy socket", JSON.stringify(runtimeEntries()) === JSON.stringify(["daemon.sock"]), runtimeEntries());
+    const entries = runtimeEntries();
+    check("H0 the runtime dir holds exactly the legacy socket and endpoint lock", entries.length === 2 && entries[0] === "daemon.sock" && entries[1] === "daemon.sock.lock", entries);
   });
 
   await cell("H0b a default daemon's COTAL_HOME mismatch has actionable recovery advice", async () => {

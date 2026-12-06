@@ -1,5 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { inspectInstalledUpdateRoute } from './daemon-cell-diagnostics.mjs';
@@ -24,6 +24,17 @@ export function foreignRootApplicability(path, read = target => execFileSync(...
   const drive = win32.parse(path).root;
   const owner = read(drive);
   return { drive, owner, applicable: owner === NETWORK_SERVICE };
+}
+
+/** Make the layout the product's own check refuses without depending on the runner image: a folder inside the
+ *  config that the Users group may delete from. The account owns the folder it makes, so it can grant that right
+ *  to itself without administrator rights. Returns the folder and the access list `icacls` reads back. */
+export function forceUnsafeRetentionFolder(config, { icacls = args => execFileSync('icacls.exe', args, { encoding: 'utf8', windowsHide: true }) } = {}) {
+  const installs = join(config, 'installs');
+  mkdirSync(installs, { recursive: true });
+  icacls([installs, '/grant', '*S-1-5-32-545:(DC)']);
+  const acl = icacls([installs]).split(/\r?\n/).map(line => line.replace(installs, '<folder>').trim()).filter(line => line && !/^Successfully processed/i.test(line));
+  return { folder: relative(config, installs), acl };
 }
 
 /** Why the cell did not run, for a release reader: the runner no longer has the drive root it needs. */
@@ -146,26 +157,50 @@ export async function windowsRollbackResult({ report, update, extensionsAfter, p
   const observations = { leftoverTempFolders: prefixLeftovers(prefix), mapping: report.windowsRollback.mapping };
   const status = await cotal('status assertion', ['status']);
   const rows = rollbackAssertions({
-    update, source: report.source, owner: report.windowsRollback.owner, selected: inspectInstalledUpdateRoute(pkg).selectedCliVersion,
+    update, source: report.source, owner: report.windowsRollback.owner, forced: report.windowsRollback.forced, selected: inspectInstalledUpdateRoute(pkg).selectedCliVersion,
     extensionsBefore: report.extensionsBefore, extensionsAfter: extensionsAfter.extensions, status,
     recovery: recoveryRecord(cotalHome), leftovers: observations.leftoverTempFolders,
   });
   for (const row of rows) check(row.name, row.passed, row.observed);
+  if (report.windowsRollback.forced) {
+    const refusalRow = rows.find(row => row.name === 'update refused for the unsafe retention folder');
+    const switchRow = rows.find(row => row.name === 'refusal came after the package was replaced');
+    report.windowsRollback.driveRootOwnerBranch = 'unit test only';
+    report.windowsRollback.verdict = refusalVerdict({ refused: refusalRow.passed, afterSwitch: switchRow.passed, beforeSwitch: switchRow.observed.beforeSwitch });
+  }
   report.windowsRollback.observations = observations;
   writeFileSync(join(output, `${id}-windows-rollback-observations.json`), `${JSON.stringify(observations, null, 2)}\n`, { mode: 0o600 });
-  console.log(JSON.stringify({ cell: id, windowsRollback: observations }));
+  console.log(JSON.stringify({ cell: id, windowsRollback: observations, verdict: report.windowsRollback.verdict }));
   report.result = report.assertions.every(row => row.passed) ? 'passed' : 'failed';
-  report.refusal = report.assertions.filter(row => !row.passed).map(row => row.name).join('\n') || undefined;
+  report.refusal = [...report.assertions.filter(row => !row.passed).map(row => row.name), ...(report.result === 'failed' && report.windowsRollback.verdict ? [report.windowsRollback.verdict] : [])].join('\n') || undefined;
   return report;
 }
 
+/** What the forced-refusal cell tells a reader about when the product refused. The drive-root owner branch of the
+ *  access check is not exercised by this cell. */
+export function refusalVerdict({ refused, afterSwitch, beforeSwitch }) {
+  if (!refused) return 'not refused: the product did not refuse the unsafe retention folder; drive-root-owner branch: unit test only';
+  if (beforeSwitch) return 'refused before replacement, no rollback exercised; drive-root-owner branch: unit test only';
+  if (!afterSwitch) return 'refused, but the output does not show the package was replaced first; drive-root-owner branch: unit test only';
+  return 'refused after replacement, rollback exercised; drive-root-owner branch: unit test only';
+}
+
 /** The graded result of a refused and rolled-back update. The mapped-file and leftover readings are not graded. */
-export function rollbackAssertions({ update, source, owner, selected, extensionsBefore, extensionsAfter, status, recovery, leftovers }) {
+export function rollbackAssertions({ update, source, owner, forced, selected, extensionsBefore, extensionsAfter, status, recovery, leftovers }) {
   const text = `${update.stdout}${update.stderr}`;
-  const refusal = new RegExp(`connector retention path is not private: ${escapeRegExp(owner.drive)} is owned by another account`, 'i').exec(text)?.[0];
+  const refused = text.split(/\r?\n/).filter(line => line.startsWith('\u2717')).slice(0, 3);
+  const refusal = forced
+    ? /connector retention path is not private: .*\\installs lets another account delete its contents/i.exec(text)?.[0]
+    : new RegExp(`connector retention path is not private: ${escapeRegExp(owner?.drive ?? '')} is owned by another account`, 'i').exec(text)?.[0];
   return [
-    { name: 'drive root owned by another account', passed: owner.applicable, observed: owner },
-    { name: 'update refused for the foreign drive root', passed: update.exit === 1 && refusal !== undefined, observed: { exit: update.exit, refusal } },
+    ...(forced ? [
+      { name: 'unsafe retention folder made', passed: forced.acl.some(line => /\\Users:\(DC\)/i.test(line)), observed: forced },
+      { name: 'update refused for the unsafe retention folder', passed: update.exit === 1 && refusal !== undefined, observed: { exit: update.exit, refusal, refusalLines: refused } },
+      { name: 'refusal came after the package was replaced', passed: text.includes('installed globally, but its reconcile failed'), observed: { beforeSwitch: /no changes were made/.test(text), refusalLines: refused } },
+    ] : [
+      { name: 'drive root owned by another account', passed: owner.applicable, observed: owner },
+      { name: 'update refused for the foreign drive root', passed: update.exit === 1 && refusal !== undefined, observed: { exit: update.exit, refusal } },
+    ]),
     { name: 'previous version restored and reconciled', passed: text.includes(`cotal-ai@${source} was restored and reconciled`), observed: source },
     { name: 'selected CLI is the source version', passed: selected === source, observed: selected },
     { name: 'every extension is at the source version', passed: extensionsAfter.length > 0 && extensionsAfter.length === extensionsBefore.length && extensionsAfter.every(entry => entry.version === source), observed: extensionsAfter.map(({ pkg, version }) => ({ pkg, version })) },
