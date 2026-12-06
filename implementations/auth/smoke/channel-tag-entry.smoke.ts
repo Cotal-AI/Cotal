@@ -8,7 +8,7 @@ import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { credsFromJwt, isCasLoss, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
-import type { Registration, RegistrationHead } from "../src/channel-tag-store.js";
+import type { RegistrationHead } from "../src/channel-tag-store.js";
 import type { EntryAuthority, EntryResult, Requester } from "../src/channel-tag-entry.js";
 
 const { check, finish, passed, failed } = createSuite();
@@ -71,9 +71,7 @@ async function fixture(capacity: number | null = 20, maxValueSize?: number) {
     assert(row, "fixture head must exist in the broker");
     return { revision: row.seq, head: row.json<RegistrationHead>() };
   };
-  const edit = async (patch: Partial<Omit<RegistrationHead, "registrations">> & {
-    registrations?: Record<string, Omit<Registration, "stop"> & { stop?: "A" | "F" }>;
-  }) => {
+  const edit = async (patch: Partial<RegistrationHead>) => {
     const { head, revision } = await read();
     await kv.update("entry.v1", JSON.stringify({ ...head, ...patch }), revision);
   };
@@ -523,8 +521,10 @@ async function rulingRegistrationCells() {
   await cell("Ruling2: absent key with unreadable capacity refuses without append", async ({ call, beforeWrite, read, abandoned, projections }) => {
     const before = await read();
     assert.equal(before.head.capacity, null);
-    beforeWrite(async () => assert.fail("unproved capacity must not reach append"));
+    let appends = 0;
+    beforeWrite(async () => { appends++; return assert.fail("unproved capacity must not reach append"); });
     await call(args(), "V", 0);
+    assert.equal(appends, 0);
     assert.deepEqual(await read(), before);
     assert.deepEqual(abandoned, []);
     assert.deepEqual(projections, []);
@@ -538,11 +538,9 @@ async function rulingFreshProjectionCells() {
     const row = (await read()).head.registrations[original.key]!;
     await edit({ registrations: { [original.key]: { ...row, stop: "F" } } });
     const decided = await read();
-    const continueFailed: (authority: EntryAuthority, coordinate: typeof original, cut: "failed-projection") => Promise<EntryResult> =
-      entry.continueOriginalChannelTagEntry;
-    assert.deepEqual(await continueFailed(authority, original, "failed-projection"), expectedReply(original.transportId, "F"));
+    assert.deepEqual(await entry.continueOriginalChannelTagEntry(authority, original, "failed-projection"), expectedReply(original.transportId, "F"));
     route(false);
-    assert.deepEqual(await continueFailed(authority, original, "failed-projection"), { kind: "silent" });
+    assert.deepEqual(await entry.continueOriginalChannelTagEntry(authority, original, "failed-projection"), { kind: "silent" });
     assert.deepEqual(projections, []);
     assert.deepEqual(await read(), decided);
   });
@@ -550,17 +548,15 @@ async function rulingFreshProjectionCells() {
     const original = await call(args(), "registered", 1);
     assert.equal(original.kind, "registered");
     const row = (await read()).head.registrations[original.key]!;
-    const continueFailed: (authority: EntryAuthority, coordinate: typeof original, cut: "failed-projection") => Promise<EntryResult> =
-      entry.continueOriginalChannelTagEntry;
     await edit({ registrations: { [original.key]: { ...row, stop: "F" } } });
     const decided = await read();
     history(false);
     beforeHandoff(async () => { history(true); });
-    assert.deepEqual(await continueFailed(authority, original, "failed-projection"), expectedReply(original.transportId, "U"));
+    assert.deepEqual(await entry.continueOriginalChannelTagEntry(authority, original, "failed-projection"), expectedReply(original.transportId, "U"));
     history(false);
     route(false);
     beforeHandoff(async () => { history(true); });
-    assert.deepEqual(await continueFailed(authority, original, "failed-projection"), { kind: "silent" });
+    assert.deepEqual(await entry.continueOriginalChannelTagEntry(authority, original, "failed-projection"), { kind: "silent" });
     assert.deepEqual(projections, []);
     route(true);
     await call(observe(), "F", 1);
@@ -678,7 +674,17 @@ async function rulingClockCells() {
     await edit({ now: 999 });
     const contradicted = await read();
     route(true, person);
+    const registrationStore = authority.store;
+    authority.store = { ...registrationStore, read: async () => {
+      const snapshot = await registrationStore.read();
+      assert(snapshot);
+      const registrations = new Proxy(snapshot.head.registrations, {
+        get: () => assert.fail("fresh C5 must refuse before looking up its key"),
+      });
+      return { ...snapshot, head: { ...snapshot.head, registrations } };
+    } };
     await call(args({ operationId: uuid(1000, 1) }), "V", 1);
+    authority.store = registrationStore;
     assert.deepEqual(await entry.continueOriginalChannelTagEntry(authority, original), expectedReply(original.transportId, "U"));
     route(true, other);
     assert.deepEqual(await entry.continueOriginalChannelTagEntry(authority, original), { kind: "silent" });
