@@ -13,6 +13,8 @@ import {
   validateBackupStreamState,
   validatePersistentConsumerInventory,
   validateSpaceBackupInventory,
+  displayLabelStream,
+  restoredDisplayLabelCut,
   wfjStreamName,
   type ParsedArgs,
   type FlagSpec,
@@ -202,6 +204,8 @@ async function inspectionConnection(broker: IsolatedBroker, space: string, selec
 async function collectInventory(nc: NatsConnection, space: string, selected: SpaceBackupSelection, mode: MaintenanceReadyRecord["mode"], pluginChannels: boolean): Promise<{
   held: readonly string[];
   checkpoints: PersistentConsumerCheckpoint[];
+  displayLabels: "absent" | "snapshot" | "omitted";
+  displayLabelCutAt?: string;
 }> {
   const requestPage = async <T>(subject: string, offset: number): Promise<T & { total: number; offset: number; limit: number }> => {
     const msg = await nc.request(subject, JSON.stringify({ offset }), { timeout: 10_000 });
@@ -219,15 +223,28 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
   const streamNames: string[] = [];
   for (let offset = 0;;) {
     const page = await requestPage<{ streams?: string[] }>("$JS.API.STREAM.NAMES", offset);
+    if (page.offset !== offset || page.streams?.some((name) => typeof name !== "string"))
+      throw new Error("JetStream stream inventory returned an invalid page");
     streamNames.push(...(page.streams ?? []));
-    const next = page.offset + (page.streams?.length ?? 0);
-    if (next >= page.total) break;
-    if (next <= offset) throw new Error("JetStream stream inventory pagination made no progress");
-    offset = next;
+    if (streamNames.length === page.total) break;
+    if (streamNames.length <= offset || streamNames.length > page.total)
+      throw new Error("JetStream stream inventory pagination is incomplete");
+    offset = streamNames.length;
   }
   // The clone is a stopped store on a fresh broker, so the memory-backed presence bucket is gone.
-  const inventory = validateSpaceBackupInventory(space, streamNames, { atRest: true, pluginChannels, displayLabels: false });
-  const held = artifactStreams({ format: BACKUP_MANIFEST_FORMAT, space, selection: selected, mode }, inventory);
+  const inventory = validateSpaceBackupInventory(space, streamNames, { atRest: true, pluginChannels });
+  const labelStream = displayLabelStream(space);
+  const present = inventory.full.includes(labelStream);
+  const displayLabels = selected === "registry" ? "omitted" : present ? "snapshot" : "absent";
+  let displayLabelCutAt: string | undefined;
+  if (present) {
+    const message = await nc.request(`$JS.API.STREAM.INFO.${labelStream}`, "{}", { timeout: 10_000 });
+    const info = JSON.parse(message.string()) as { config?: Record<string, unknown> };
+    if (!info.config) throw new Error(`${labelStream}: broker did not return stream config`);
+    validateCanonicalBackupStreamConfig(space, labelStream, info.config, { allowRestoredDisplayLabels: true });
+    if (displayLabels === "snapshot") displayLabelCutAt = restoredDisplayLabelCut(info.config);
+  }
+  const held = artifactStreams({ format: BACKUP_MANIFEST_FORMAT, space, selection: selected, mode, displayLabels }, inventory);
   const consumersByStream: Record<string, ConsumerInfo[]> = {};
   const statesByStream: Record<string, BackupStreamState> = {};
   for (const stream of held) {
@@ -259,7 +276,7 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
     const consumers = consumersByStream[registry] ?? [];
     if (consumers.some((consumer) => !isStoppedKvWatcher(registry, consumer)))
       throw new Error(`${registry} has an unsupported consumer`);
-    return { held, checkpoints: [] };
+    return { held, checkpoints: [], displayLabels };
   }
   const backedConsumers = Object.fromEntries(held.map((stream) => {
     const consumers = consumersByStream[stream] ?? [];
@@ -268,7 +285,7 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
         throw new Error(`${stream}/${consumer.name} has an unsupported stopped KV watcher config: ${JSON.stringify(consumer.config)}`);
     return [stream, consumers.filter((consumer) => !isStoppedKvWatcher(stream, consumer))];
   }));
-  return { held, checkpoints: validatePersistentConsumerInventory(space, backedConsumers, statesByStream, held, mode === "open") };
+  return { held, displayLabels, displayLabelCutAt, checkpoints: validatePersistentConsumerInventory(space, backedConsumers, statesByStream, held, mode === "open") };
 }
 
 export function isStoppedKvWatcher(stream: string, consumer: ConsumerInfo): boolean {
@@ -494,10 +511,10 @@ async function snapshotStream(
         return queue.push(chunk);
       },
     });
-    validateCanonicalBackupStreamConfig(space, stream, metadata.config);
+    const canonical = validateCanonicalBackupStreamConfig(space, stream, metadata.config, { allowRestoredDisplayLabels: true });
     queue.close();
     const file = await write;
-    return { file, stream: { stream, snapshot: name, config: metadata.config, state: metadata.state } };
+    return { file, stream: { stream, snapshot: name, config: stream === displayLabelStream(space) ? canonical : metadata.config, state: metadata.state } };
   } catch (error) {
     queue.close(error instanceof Error ? error : new Error(String(error)));
     await write.catch(() => {});
@@ -522,6 +539,8 @@ interface BackupCreateResult {
   /** Whether it holds the workflow runs. A registry or user-mode artifact does not, so a restore
    *  from it starts them empty. */
   readonly workflowRuns: boolean;
+  readonly displayLabels: "absent" | "snapshot" | "omitted";
+  readonly displayLabelNote?: string;
   readonly restored: false;
 }
 interface BackupObservation {
@@ -631,6 +650,7 @@ function backupCreateView(result: BackupCreateResult & { cleanupConfirmed: boole
   return { sections: [{ title: "Private backup artifact published", blocks: [
     { kind: "fields", rows: [["Artifact", result.directory], ["Space", result.space], ["Selection", result.selection], ...(result.trustBound ? [["Restores into", TRUST_BOUND_TEXT] as [string, string]] : []), ["Created", result.createdAt], ["Streams", String(result.streamCount)], ["Files", String(result.fileCount)], ["Original attempt", result.attemptId], ["Source generation", result.sourceGeneration], ["Maintenance cleanup", result.cleanupConfirmed ? "native cleanup completed" : { text: "not confirmed", tone: "waiting" }], ["Restore", { text: "not attempted or proved", tone: "waiting" }]] },
     ...(result.workflowRuns ? [] : [{ kind: "lines" as const, lines: ["Workflow runs are not in this artifact, so a restore from it starts them empty."] }]),
+    ...(result.displayLabelNote ? [{ kind: "lines" as const, lines: [result.displayLabelNote] }] : []),
     { kind: "lines", lines: [{ text: "The artifact's completion manifest was published from the native preserved cut. Creation does not prove restoration or future authority continuity. Snapshot bytes, checkpoint contents and credentials remain private and are not printed or uploaded.", tone: "hint" }] },
   ] }] };
 }
@@ -790,7 +810,7 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
     lock = undefined as never;
 
     const { nc: inspect, pluginChannels } = await inspectionConnection(broker, ready.space, selected, ready.mode === "open");
-    const { held, checkpoints } = await collectInventory(inspect, ready.space, selected, ready.mode, pluginChannels).finally(() => drainAndClose(inspect).catch(() => {}));
+    const { held, checkpoints, displayLabels, displayLabelCutAt } = await collectInventory(inspect, ready.space, selected, ready.mode, pluginChannels).finally(() => drainAndClose(inspect).catch(() => {}));
     if (process.env.COTAL_SMOKE_FAIL_BACKUP_STAGE === "initiation")
       throw new Error("smoke-injected failure at snapshot initiation");
     const files: BackupFileRecord[] = [];
@@ -809,13 +829,16 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
     const published = writer.publish({
       space: ready.space,
       selection: selected,
+      displayLabels,
+      sourceCutAt: ready.cutCompletion.observedAt,
+      ...(displayLabelCutAt === undefined ? {} : { displayLabelCutAt }),
       mode: ready.mode,
       source: ready.source,
       ...(authority ? { authority } : {}),
       streams,
       checkpoints: checkpointName,
     }, files);
-    observed.published = { kind: "backup-created", directory: writer.directory, space: ready.space, selection: selected, createdAt: published.createdAt, streamCount: streams.length, fileCount: files.length, attemptId, sourceGeneration: ready.source.generation, trustBound: isTrustBound(selected, ready.mode), workflowRuns: held.includes(wfjStreamName(ready.space)), restored: false };
+    observed.published = { kind: "backup-created", directory: writer.directory, space: ready.space, selection: selected, createdAt: published.createdAt, streamCount: streams.length, fileCount: files.length, attemptId, sourceGeneration: ready.source.generation, trustBound: isTrustBound(selected, ready.mode), workflowRuns: held.includes(wfjStreamName(ready.space)), displayLabels, ...(selected === "registry" ? { displayLabelNote: "This registry backup contains channel settings only; it contains no display label history." } : {}), restored: false };
   } finally {
     // Ownership is surrendered ONLY once every owned resource is proven stopped and removed (or
     // published). Any cleanup failure keeps the claim so retry/stale-recovery finishes it — attempt

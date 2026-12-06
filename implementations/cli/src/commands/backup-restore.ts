@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import type { ParsedArgs } from "@cotal-ai/core";
 import { brokerAddressForDisplay, CommandFailure, isCommandFailure, presentationOf, writeResult, type Report } from "@cotal-ai/workspace";
 import { cotalRoot } from "../lib/paths.js";
-import { heldRestoreAttempt, leftOutNotes, restoreComposition, restoreHistory } from "../lib/restore.js";
+import { heldRestoreAttempt, leftOutNotes, restoreComposition, restoreDisplayLabelReceipt, restoreHistory } from "../lib/restore.js";
 import { assertStoreDirArgument } from "../lib/store-dir.js";
 import { startRestore, type RestoreStartupResult } from "./up.js";
 
@@ -42,7 +42,8 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
   const { onlyCopy, emptyNote } = restoreHistory(result.root, result.attemptId);
   const previousStore = onlyCopy?.previousStore;
   const leftOutLines = leftOutNotes(result.attemptId, result.selection, onlyCopy);
-  const composition = restoreComposition(result.space, result.restoredStreams, result.mode);
+  const displayLabels = restoreDisplayLabelReceipt(result.root, result.attemptId);
+  const composition = restoreComposition(result.space, result.restoredStreams, result.mode, displayLabels?.cut);
   // The native activation throws on a degraded control plane or auth service before this point, so
   // a returned result is a healthy one. A static or open mesh has no auth service to report.
   const data = {
@@ -55,6 +56,7 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
     selection: result.selection,
     restored: composition.restored,
     recreatedEmpty: composition.recreatedEmpty,
+    ...(displayLabels ? { displayLabels } : {}),
     store: result.targetPath,
     runtime: result.runtime,
     brokerPid: result.brokerPid,
@@ -85,6 +87,7 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
       { kind: "fields", rows: [["Space", row.space], ["Root", row.root], ["Restore attempt", row.attemptId], ["Selection", row.selection], ["Restored", composition.restoredWords], ["Recreated empty", composition.emptyWords], ["Store", row.store], ["Broker", row.server], ["Broker PID", String(row.brokerPid)], ["Manager", row.manager ? "started" : "not started"], ["Delivery", row.delivery ? "started" : "not started"], ["Seat resume", row.seatResume], ["Journal", "active"]] },
       ...(row.seatResume === "requested" ? [] : [{ kind: "lines" as const, lines: ["A registry-only restore resumes no seat."] }]),
       ...(composition.note ? [{ kind: "lines" as const, lines: [composition.note] }] : []),
+      ...(row.displayLabels ? [{ kind: "lines" as const, lines: row.displayLabels.notes }] : []),
       ...(emptyNote ? [{ kind: "lines" as const, lines: [emptyNote] }] : []),
     ] },
     { title: "Next", blocks: [{ kind: "commands", items: [

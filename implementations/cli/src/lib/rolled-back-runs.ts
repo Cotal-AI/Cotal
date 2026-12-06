@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { jetstreamManager, type MsgRequest } from "@nats-io/jetstream";
 import {
-  CHANNEL_DEFAULTS_KEY, GOVERN_HEAD, RECORD_KINDS, channelBucket, historyLimitOf, historyLimitStreamOf, isStreamNotFound, parseRecordKey, parseRunJournalRecord,
+  CHANNEL_DEFAULTS_KEY, GOVERN_HEAD, RECORD_KINDS, channelBucket, displayLabelStream, historyLimitOf, historyLimitStreamOf, isStreamNotFound, parseRecordKey, parseRunJournalRecord,
   recordsBucket, recordsKvStreamName, spacePrefix, validateBackupStreamState,
   validateCanonicalBackupStreamConfig, validateSpaceBackupInventory, wfjStreamName, type SpaceAuth,
 } from "@cotal-ai/core";
@@ -112,7 +112,7 @@ async function previousStoreHasNoUniqueState(broker: IsolatedBroker, space: stri
       for (const { name, class: kind } of inventory.backedUp) {
         const info = await jsm.streams.info(name, name === records ? { subjects_filter: ">" } : undefined);
         const config = info.config as unknown as Record<string, unknown>;
-        validateCanonicalBackupStreamConfig(space, name, config);
+        validateCanonicalBackupStreamConfig(space, name, config, { allowRestoredDisplayLabels: true });
         if (historyLimitStreamOf(space, name)) {
           const recorded = recordedStreams.find((entry) => entry.stream === name)?.config;
           if (typeof recorded?.max_age !== "number" || typeof recorded.max_msgs_per_subject !== "number" ||
@@ -132,6 +132,7 @@ async function previousStoreHasNoUniqueState(broker: IsolatedBroker, space: stri
             compareDefault = true;
             break;
           case "authorization":
+          case "display-labels":
             if (state.last_seq !== 0) return false;
             break;
           case "messages":
@@ -151,6 +152,21 @@ async function previousStoreHasNoUniqueState(broker: IsolatedBroker, space: stri
     // An unsuccessful inspection cannot authorize deletion.
     return false;
   }
+}
+
+/** Absence or a verified initial, empty label stream is the only result that waives consent. */
+async function previousLabelsEmpty(broker: IsolatedBroker, space: string): Promise<boolean> {
+  const name = displayLabelStream(space);
+  const login = await broker.addLogin({ profile: "restore", scope: { operation: "validate", stream: name } });
+  const nc = await connectIsolatedBroker(broker, login);
+  try {
+    const manager = await jetstreamManager(nc, { checkAPI: false });
+    const { config, state } = await manager.streams.info(name);
+    validateCanonicalBackupStreamConfig(space, name, { ...config }, { allowRestoredDisplayLabels: true });
+    const observed = validateBackupStreamState({ ...state });
+    return observed.last_seq === 0 && !observed.lost && !observed.consumer_count;
+  } catch (error) { return isStreamNotFound(error); }
+  finally { await nc.close(); }
 }
 
 function hasOnlyManagerRegistration(state: ReturnType<typeof validateBackupStreamState>, space: string): boolean {
@@ -174,9 +190,11 @@ export async function inspectPreviousStore(options: {
   auth?: SpaceAuth;
   restoredDefault: string | undefined;
   recordedStreams: readonly BackupStreamRecord[];
+  labelsOmitted?: boolean;
+  compareNewer?: boolean;
   deadline: Date;
   record: (input: { owners?: readonly ProcessOwner[]; ownedPaths?: readonly AttemptOwnedPath[] }) => void;
-}): Promise<{ noUniqueState: boolean; runs: Map<string, RunJournalView> }> {
+}): Promise<{ noUniqueState: boolean; runs: Map<string, RunJournalView>; labelsEmpty?: boolean }> {
   options.record({ ownedPaths: [{ label: "clone", path: join(ensurePrivateAttemptsDir(options.root).path, `${options.attemptId}-clone`) }] });
   const clone = createAttemptClone(options.root, options.previousStore, options.attemptId);
   options.record({ ownedPaths: [{ label: "clone", path: clone.path, dev: clone.identity.dev.toString(), ino: clone.identity.ino.toString() }] });
@@ -194,9 +212,11 @@ export async function inspectPreviousStore(options: {
       attemptId: options.attemptId,
     });
     options.record({ owners: [broker.brokerOwner, broker.watchdogOwner], ownedPaths: broker.runFiles.map((file) => ({ label: "config" as const, ...file })) });
+    const labelsEmpty = options.labelsOmitted ? await previousLabelsEmpty(broker, options.space) : undefined;
+    if (!options.compareNewer) return { noUniqueState: false, runs: new Map(), labelsEmpty };
     if (options.mode !== "open") await restoredPluginState(broker, options.space);
     const runs = await readRunJournals(broker, options.space);
-    return { noUniqueState: runs.size === 0 && await previousStoreHasNoUniqueState(broker, options.space, options.restoredDefault, options.recordedStreams), runs };
+    return { noUniqueState: runs.size === 0 && await previousStoreHasNoUniqueState(broker, options.space, options.restoredDefault, options.recordedStreams), runs, labelsEmpty };
   } finally {
     if (broker) await broker.stop();
     clone.cleanup();

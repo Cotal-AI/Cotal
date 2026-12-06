@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { wfjStreamName } from "@cotal-ai/core";
+import { displayLabelStream, wfjStreamName } from "@cotal-ai/core";
 import { foreignStoreEntries, STORE_ENTRY_NAMES, storeAccounts } from "./store-entries.js";
 import {
   ATTEMPT_ID,
@@ -992,9 +992,12 @@ export function restoreLeftOut(record: LeftOutRecord): string | undefined {
   const theirs = accounts.length ? `streams of ${accounts.length === 1 ? "account" : "accounts"} ${accounts.join(", ")}` : undefined;
   const restored = record.launch?.restoredStreams;
   const runs = Array.isArray(restored) && restored.includes(wfjStreamName(record.space));
-  const own = record.restore.selection === "registry" ? "chat and DM history and workflow runs"
+  const labels = record.restore.previousSource && record.launch?.displayLabelCut !== undefined &&
+    !(Array.isArray(restored) && restored.includes(displayLabelStream(record.space))) && record.launch.previousLabelsEmpty !== true;
+  const history = record.restore.selection === "registry" ? "chat and DM history and workflow runs"
     : restoreReplacedNewerCut(record) ? (runs ? "newer space state" : "workflow runs and newer space state")
     : runs ? undefined : "workflow runs";
+  const own = labels ? [history, "possible display label history"].filter(Boolean).join(" and ") : history;
   return own && theirs ? `${own} and the ${theirs}` : own ?? theirs;
 }
 
@@ -1027,6 +1030,7 @@ export function restoreLeftOutReason(record: LeftOutRecord): string | undefined 
   const accounts = restoreOtherAccounts(record).length ? ["held only one of the accounts in the store it replaced"] : [];
   if (record.restore.selection === "registry") return `this restore was registry-only${accounts.length ? ` and its artifact ${accounts[0]}` : ""}`;
   const why = [...(restoreReplacedNewerCut(record) ? ["was made before the state it replaced was preserved"] : []), ...(leftOut.startsWith("workflow runs") ? ["held no workflow runs"] : []), ...accounts];
+  if (leftOut.includes("possible display label history")) why.push("did not restore display labels and the previous store was not proved empty of them");
   return `this restore's artifact ${why.join(" and ")}`;
 }
 

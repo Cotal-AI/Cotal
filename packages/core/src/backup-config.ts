@@ -335,6 +335,18 @@ export function displayLabelStreamConfig(space: string): CanonicalBackupStreamCo
   };
 }
 
+/** Durable restore status in the sealed stream's description. */
+export const DISPLAY_LABEL_RESTORE_PREFIX = "Cotal restored display labels; read-only; cut ";
+
+export function restoredDisplayLabelCut(config: Readonly<Record<string, unknown>>): string | undefined {
+  if (config.sealed !== true) return undefined;
+  const cut = typeof config.description === "string" && config.description.startsWith(DISPLAY_LABEL_RESTORE_PREFIX)
+    ? config.description.slice(DISPLAY_LABEL_RESTORE_PREFIX.length) : "";
+  if (!Number.isFinite(Date.parse(cut)) || new Date(cut).toISOString() !== cut)
+    throw new Error("sealed display label stream has no valid restored cut");
+  return cut;
+}
+
 /** A KV bucket with one value per key, as the KV client creates it. */
 function kvStoreConfig(name: string, bucket: string): CanonicalBackupStreamConfig {
   return {
@@ -393,7 +405,7 @@ export function validateCanonicalBackupStreamConfig(
   space: string,
   stream: string,
   actual: Readonly<Record<string, unknown>>,
-  opts: { restoreStagingFor?: HistoryLimit } = {},
+  opts: { restoreStagingFor?: HistoryLimit; allowRestoredDisplayLabels?: boolean } = {},
 ): CanonicalBackupStreamConfig {
   const limitStream = historyLimitStreamOf(space, stream);
   let limit: HistoryLimit | undefined;
@@ -403,6 +415,12 @@ export function validateCanonicalBackupStreamConfig(
       throw new Error(`${stream} config is not canonical: max_age=${JSON.stringify(actual.max_age)}, max_msgs_per_subject=${JSON.stringify(actual.max_msgs_per_subject)} is not a history limit it may hold`);
   }
   const expected = canonicalBackupStreamConfig(space, stream, limit);
+  if (opts.allowRestoredDisplayLabels && stream === displayLabelStream(space) && actual.sealed === true) {
+    try { restoredDisplayLabelCut(actual); }
+    catch (error) { throw new Error(`${stream}: ${(error as Error).message}`, { cause: error }); }
+    validateStreamReadConfig(stream, { ...actual, description: "" }, { ...expected, sealed: true });
+    return expected;
+  }
   validateStreamReadConfig(stream, actual, { ...expected, ...INERT_CONFIG_DEFAULTS });
   return expected;
 }

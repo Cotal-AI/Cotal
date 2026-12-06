@@ -318,7 +318,7 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
     }
     assert.ok(existsSync(join(artifact, "manifest.json")));
     const fullManifest = JSON.parse(readFileSync(join(artifact, "manifest.json"), "utf8")) as BackupManifest;
-    assert.equal(fullManifest.format, "cotal-space-backup/v3");
+    assert.equal(fullManifest.format, "cotal-space-backup/v4");
     assert.equal(fullManifest.streams.find((entry) => entry.stream === eventPayloadStream(space))?.state.messages, 1);
     const registryManifest = JSON.parse(readFileSync(join(registryArtifact, "manifest.json"), "utf8")) as BackupManifest;
     assert.ok(!registryManifest.streams.some((entry) => entry.stream === eventPayloadStream(space)));
@@ -544,7 +544,7 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
     const restoreArtifact = mode === "open" ? registryArtifact : artifact;
     if (mode === "open") await checkOpenFullRestore(root, server, artifact, dmCheckpoint, run);
     // Adapt real CLI snapshots to the precise v2 inventory. This is not an old-producer artifact.
-    // A v3 with that missing stream must refuse; the same bytes declared as v2 must restore.
+    // A v4 with that missing stream must refuse; the same bytes declared as v2 must restore.
     if (mode === "auth") {
       const legacyArtifact = join(root, "legacy-v2-backup");
       cpSync(artifact, legacyArtifact, { recursive: true });
@@ -560,6 +560,8 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
       assert.match(missingPayload.stdout + missingPayload.stderr, /stream inventory does not match its selection/);
       assert.equal(readMaintenanceJournal(root)?.state, "ready");
       legacy.format = "cotal-space-backup/v2";
+      delete legacy.displayLabels;
+      delete legacy.sourceCutAt;
       writeFileSync(join(legacyArtifact, "manifest.json"), `${JSON.stringify(legacy, null, 2)}\n`);
       must("verify adapted v2 artifact", run("backup", "verify", legacyArtifact));
       must("restore adapted v2 artifact", run("backup", "restore", legacyArtifact));
@@ -2482,7 +2484,8 @@ require('node:module').syncBuiltinESMExports();
     must(["up", "--detach", "--server", server, "--space", space]);
     must(["down", "--preserve-state"]);
     must(["backup", "create", artifact, "--plain"]);
-    const first = restore("same-cut", 0, 2);
+    // The artifact omits labels, so the prior store is inspected before waiving discard consent.
+    const first = restore("same-cut", 1, 3);
     must(["backup", "cleanup-fallback", first, "--yes"]);
     must(["down", "--preserve-state"]);
     restore("newer-cut", 1, 3);

@@ -585,6 +585,7 @@ export type BackupPermissionScope =
   | { operation: "inspect"; selection: SpaceBackupSelection; pluginChannels?: boolean };
 
 export type RestorePermissionScope =
+  | { operation: "inventory" }
   | { operation: "initiate"; stream: string }
   | { operation: "upload"; stream: string; deliverSubject: string }
   | { operation: "validate"; stream: string }
@@ -652,6 +653,7 @@ export function restoreProfilePermissions(
 ): Record<string, unknown> {
   assertInboxConnId(connId);
   const inbox = `_INBOX_${connId}.>`;
+  if (scope.operation === "inventory") return { pub: { allow: ["$JS.API.STREAM.NAMES"] }, sub: { allow: [inbox] } };
   if (scope.operation === "checkpoint") {
     const { subject } = checkpointCreateSubject(space, scope.checkpoint);
     return {
