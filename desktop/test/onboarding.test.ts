@@ -9,6 +9,23 @@ import type { UpdateStatus } from "../src/updates";
 import { COTAL_CLOUD_IDP, refusalView, type Frame, type Request } from "../src/model.ts";
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
+test("Desktop explains why it cannot adopt the terminal command yet", async () => {
+  const commandLine = process.env.COTAL_COMMAND_LINE_FIXTURE
+    ? JSON.parse(readFileSync(process.env.COTAL_COMMAND_LINE_FIXTURE, "utf8")).result
+    : { launchers: [{ state: "service-runs-from-copy", launcher: "/home/person/.local/bin/cotal" }] };
+  let adoptionRequests = 0;
+  const a = await app({ installed: true, connected: true, platform: "linux", recovery: true,
+    serviceControl: request => request.op === "command-line" ? (++adoptionRequests === 1 ? commandLine : { launchers: [] }) : undefined });
+  try {
+    await a.click("view-settings");
+    assert.equal(a.node("settings-repair-copy").textContent, "Another Cotal installation on this computer runs the background service. Repair shows what stops before it moves the service and the cotal command to this app.");
+    await a.click("settings-repair");
+    assert.ok(a.calls.some(request => request.op === "repair-plan"));
+    await a.click("repair-apply");
+    assert.equal(adoptionRequests, 2);
+    assert.doesNotMatch(a.node("settings-repair-copy").textContent ?? "", /Another Cotal installation/);
+  } finally { a.dom.window.close(); }
+});
 
 test("Settings confirms a live disconnect whose refreshed status is not-requested", async () => {
   const { space, disconnected, status } = process.env.SETTINGS_DISCONNECT_FIXTURE ? JSON.parse(readFileSync(process.env.SETTINGS_DISCONNECT_FIXTURE, "utf8")) : {
