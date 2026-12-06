@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { accountPickerLabels, conversationLogoutNotice } from "../src/model.ts";
-import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
+import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, unavailableLinkNotice, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
 
 test("the account picker distinguishes two unlabeled providers on one host", () => {
   const accounts = ["first", "second"].map(path => ({ provider: `https://provider.example/${path}`, host: "provider.example" }));
@@ -48,6 +48,22 @@ test("Cloud identity recognizes only the canonical and legacy auth URLs", () => 
   for (const provider of [undefined, "https://cotal.cloud/other", "https://cloud.cotal.ai/other", "http://cotal.cloud/api/auth", "https://cotal.cloud.evil.test/api/auth", "https://example.com/api/auth"]) {
     assert.equal(isCotalCloudIdp(provider), false);
   }
+});
+
+test("a link to a space the account cannot reach says so, and names the space selected instead", () => {
+  const personal = { space: "mine", catalogId: "sp_mine", label: "My space", kind: "personal" };
+  const team = { space: "team", catalogId: "sp_team", label: "Team", kind: "team" };
+  const bare = { space: "bare", label: " " };
+  assert.equal(unavailableLinkNotice([team], undefined, team), undefined, "no link, no notice");
+  assert.equal(unavailableLinkNotice([team, personal], "sp_team", team), undefined, "a reachable linked space, by catalog id");
+  assert.equal(unavailableLinkNotice([team], "team", team), undefined, "a reachable linked space, by name");
+  assert.equal(unavailableLinkNotice([team, { ...team, space: "other" }], "sp_gone", undefined),
+    "The requested space is not available to this account. Ask its owner for access, then refresh spaces.");
+  assert.equal(unavailableLinkNotice([team], "sp_gone", team),
+    "The requested space is not available to this account, so Team is selected instead. Ask the requested space's owner for access, then open the link again.");
+  assert.equal(unavailableLinkNotice([personal, team], "sp_gone", personal),
+    "The requested space is not available to this account, so My space is selected instead. Ask the requested space's owner for access, then open the link again.");
+  assert.match(unavailableLinkNotice([bare], "sp_gone", bare)!, /, so bare is selected instead\./, "a space with no label shows its id");
 });
 
 test("account targeting prefers the link, personal space, only space, then asks", () => {
