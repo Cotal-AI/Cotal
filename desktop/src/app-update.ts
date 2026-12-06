@@ -120,6 +120,10 @@ export function connectorRepairProgress(status: Record<string, unknown> | undefi
   if (manager) return { text: `Updating agent app connectors for ${manager.space}`, startedAt: Date.parse(manager.startupPhase.startedAt) };
 }
 
+const RESTARTING = "Restarting the background service…";
+const RESTARTING_KEPT = "Restarting the background service… Your agents keep running.";
+const RESTARTING_SLOWLY = "Restarting the background service is taking longer than usual.";
+
 export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined): { text: string; failed?: true } | undefined {
   if (receipt?.phase !== "installed") return;
   if (continuityLoss(receipt)) return;
@@ -127,7 +131,7 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
   if (generation?.reason || generation?.waiting?.startsWith("activation failed:")) return { text: "Couldn't restart the background service.", failed: true };
   if (generation?.waiting && /workflow run/.test(generation.waiting)) return { text: "Waiting for a workflow to finish before restarting the background service." };
   if (generation?.waiting && /running agents|seat\(s\)/.test(generation.waiting)) return { text: "Waiting for running agents to finish before restarting the background service." };
-  if (generation?.waiting || status?.state !== "ready" || status.version !== receipt.target) return { text: receipt.continuity?.state === "pending" ? "Restarting the background service… Your agents keep running." : "Restarting the background service…" };
+  if (generation?.waiting || status?.state !== "ready" || status.version !== receipt.target) return { text: receipt.continuity?.state === "pending" ? RESTARTING_KEPT : RESTARTING };
   if (receipt.continuity && receipt.continuity.state !== "preserved") return;
   const account = status.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;
   const rows = (account?.accounts ?? (account ? [account] : [])).flatMap(item => item.spaces).filter(row => row.desired && row.observed !== "removed on this computer");
@@ -150,10 +154,13 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
 }
 
 /** What the window says while an installed update waits for its background service. `waitedMs` is how long status requests
- *  have failed as the service not running, or undefined when none has. */
+ *  have failed as the service not running, or undefined when none has. The wait alone never makes the restart failed:
+ *  only a fact from the updater does (a recorded activation failure, a generation reason). After 30 s the ordinary
+ *  restarting line says it is taking longer; a more specific line from the daemon is kept as it is. */
 export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined): { text: string; failed?: true } | undefined {
-  if (waitedMs !== undefined && waitedMs >= 30_000) return { text: "Couldn't restart the background service.", failed: true };
-  return appliedUpdateProgress(receipt, status);
+  const progress = appliedUpdateProgress(receipt, status);
+  if (progress && !progress.failed && progress.text === RESTARTING && waitedMs !== undefined && waitedMs >= 30_000) return { text: RESTARTING_SLOWLY };
+  return progress;
 }
 
 export type AutomaticUpdatePreference = boolean | "unreadable" | undefined;
