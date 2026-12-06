@@ -34,6 +34,7 @@ export function nativeStub(scenario) {
         state.appChecks = [...(state.appChecks ?? []), { manual: args?.manual === true }];
         if (state.nativeCheckError) throw new Error("Native check unavailable");
         if (state.nativeCheckPending) await new Promise(() => {});
+        if (state.nativeManualCheckHold && args?.manual === true) await new Promise(resolve => { window.__releaseCheck = resolve; });
         // A cell can model the updater learning of a release only when someone checks by hand.
         if (state.appUpdateAfterCheck && args?.manual === true) state.appUpdate = state.appUpdateAfterCheck;
         return state.appUpdate ?? { phase: "unconfigured" };
@@ -190,6 +191,7 @@ export function nativeStub(scenario) {
       }
       if (request.op === "service" || request.op === "restart" || request.op === "remove-service") {
         (state.serviceRequests ??= []).push(request);
+        if (state.serviceHold && request.op === "service") await new Promise(resolve => { window.__releaseService = resolve; });
         if (state.serviceReadFails && request.op === "service") return fail("OPERATION_FAILED", "The background service could not be read.");
         if (state.serviceManageFails && request.op !== "service") return fail(state.serviceManageCode ?? "OPERATION_UNKNOWN", state.serviceManageMessage ?? (request.op === "restart" ? "The background service could not be restarted." : "The background service could not be removed."), state.serviceManageNative);
         const portrait = state.servicePortrait ?? (state.installed ? { availability: state.serviceStopped ? "stopped" : "running", version: "0.185.3", kind: "app", own: true, agents: state.serviceAgents ?? [] } : { availability: "absent", version: null, kind: null, own: false, agents: [] });
@@ -552,7 +554,7 @@ const appsScenarios = [
           button.click();
           return { before, disabled: button.disabled, text: button.textContent, update: document.querySelector('[data-app="codex"] button')?.textContent };
         });
-        assert.deepEqual(check, { before: check.before, disabled: true, text: "Checking…", update: "Install" });
+        assert.deepEqual(check, { before: check.before, disabled: true, text: "Check again", update: "Install" });
         await page.evaluate(() => window.__finishApps());
         await page.waitForFunction(n => window.__renderState.appsRequests.length > n && !document.querySelector("#apps-refresh").disabled, check.before);
         assert.deepEqual(await page.evaluate(n => window.__renderState.appsRequests.slice(n), check.before), [true]);
@@ -1972,7 +1974,7 @@ export const scenarios = [
     },
     expect: async page => {
       assert.deepEqual(await page.evaluate(() => window.__terminalRequest), { op: 'agent-terminal', space: 'acme-team', lifecycleUid: 'test-0' });
-      assert.equal(await page.getByRole('button', { name: 'Opening terminal… writer-1' }).isDisabled(), true);
+      assert.equal(await page.getByRole('button', { name: 'Open in Terminal writer-1', exact: true }).isDisabled(), true);
       const chip = page.locator('.agent-row .application-chip').first();
       assert.equal(await chip.getAttribute('title'), await chip.textContent(), 'pending terminal chip exposes its full text');
       assert.equal(await page.getByRole('button', { name: 'Open in Terminal writer-2' }).isEnabled(), true);
@@ -2007,7 +2009,7 @@ export const scenarios = [
     expect: async page => {
       assert.equal(await page.evaluate(() => window.__selectedAgent), 'test-0');
       assert.equal(await page.getByRole('button', { name: /Open in Terminal/ }).count(), 0);
-      assert.equal(await page.getByRole('button', { name: 'Stopping… writer-1' }).isDisabled(), true);
+      assert.equal(await page.getByRole('button', { name: 'Stop writer-1', exact: true }).isDisabled(), true);
       assert.equal(await page.getByRole('button', { name: 'Stop writer-2' }).isEnabled(), true);
       assert.equal(await page.locator('#view-settings').isEnabled(), true);
       if (outcome === 'exited') {
@@ -2018,7 +2020,7 @@ export const scenarios = [
           window.__pushStatus();
         });
         await page.getByText('Codex · updated-model').waitFor();
-        assert.equal(await page.getByRole('button', { name: 'Stopping… writer-1' }).isDisabled(), true);
+        assert.equal(await page.getByRole('button', { name: 'Stop writer-1', exact: true }).isDisabled(), true);
       }
       await page.evaluate(() => window.__finishStop());
       if (outcome !== 'success') {
@@ -2325,6 +2327,88 @@ export const scenarios = [
     assert.equal(await removed.locator("strong").textContent(), "Personal space");
     assert.equal(await removed.locator("button").textContent(), "Add");
     assert.deepEqual(await main.locator("strong").allTextContents(), ["Acme team"]);
+  } },
+  ...["removed", "connected", "refused"].map(outcome => ({ name: outcome === "removed" ? "remove-space-awaits-status" : `remove-space-awaits-status-${outcome}`, state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "acme-team", desired: true, observed: "connected" },
+  ] } }, act: async page => {
+    await page.waitForFunction(() => window.__pushStatus && document.documentElement.dataset.watchMode === "push");
+    await page.evaluate(() => {
+      const state = window.__renderState;
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke = (command, args) => {
+        if (command === "daemon_request" && args.request.op === "service-disconnect") {
+          state.removeReplySent = true;
+          const manager = { space: "acme-team", state: "answering", instanceId: "machine-1", connectors: [{ agent: "claude", state: "available" }] };
+          return Promise.resolve({ v: 1, event: "result", ok: true, result: { state: "disconnected", manager } });
+        }
+        return invoke(command, args);
+      };
+      state.holdSelectionStatus = true;
+    });
+    page.once("dialog", dialog => dialog.accept());
+    await page.getByRole("button", { name: "Remove Acme team", exact: true }).click();
+    await page.waitForFunction(() => window.__renderState.removeReplySent);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }, expect: async page => {
+    const row = page.getByTestId("connected-space-row");
+    assert.equal(await row.locator(".space-state").textContent(), "Connected");
+    assert.doesNotMatch(await row.textContent(), /Removed on this computer/);
+    assert.equal(await page.getByRole("status").filter({ hasText: /^Removing Acme team from this computer…$/ }).isVisible(), true);
+    await page.waitForFunction(() => typeof window.__releaseSelectionStatus === "function");
+    await page.evaluate(outcome => {
+      const state = window.__renderState;
+      if (outcome === "removed") state.account.spaces = [];
+      if (outcome === "refused") state.account.spaces[0].lastRefusal = "local removal could not stop the space; inspect daemon status";
+      state.holdSelectionStatus = false;
+      window.__releaseSelectionStatus();
+    }, outcome);
+    await page.getByRole("status").filter({ hasText: /^Removing Acme team from this computer…$/ }).waitFor({ state: "hidden" });
+    if (outcome === "removed") {
+      await row.waitFor({ state: "detached" });
+    } else {
+      assert.doesNotMatch(await row.textContent(), /Removed on this computer/);
+      if (outcome === "connected") {
+        assert.equal(await row.locator(".space-state").textContent(), "Connected");
+        assert.equal(await row.getByRole("button", { name: "Remove Acme team", exact: true }).isEnabled(), true);
+      } else {
+        assert.equal(await row.locator(".space-state").textContent(), "Couldn't remove this space from this computer.");
+        assert.equal(await row.getByRole("button", { name: "Check again for Acme team", exact: true }).isEnabled(), true);
+      }
+    }
+  } })),
+  { name: "space-recovery-reply-before-watch", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "acme-team", desired: true, observed: "removed on this computer", lastRefusal: "The local space connection is held by https://old.example/api/auth.", custodyRecovery: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } },
+  ] } }, act: async page => {
+    await page.waitForFunction(() => window.__pushStatus && document.documentElement.dataset.watchMode === "push");
+    await page.evaluate(() => {
+      const state = window.__renderState;
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      window.__TAURI_INTERNALS__.invoke = (command, args) => {
+        if (command === "daemon_request" && args.request.op === "space-recover") {
+          state.accountRequests.push({ ...args.request });
+          return Promise.resolve({ v: 1, event: "result", ok: true, result: { state: "ready" } });
+        }
+        return invoke(command, args);
+      };
+    });
+    const move = page.getByRole("button", { name: "Move to this account for Acme team", exact: true });
+    page.once("dialog", dialog => dialog.accept());
+    await move.click();
+    await page.waitForFunction(() => window.__renderState.accountRequests.some(request => request.op === "space-recover"));
+  }, expect: async page => {
+    const row = page.getByTestId("connected-space-row");
+    const move = row.getByRole("button", { name: "Move to this account for Acme team", exact: true });
+    await page.waitForFunction(() => [...document.querySelectorAll("#connected-spaces button")].some(button => button.textContent === "Move to this account" && !button.disabled));
+    assert.equal(await move.isEnabled(), true);
+    assert.match(await row.locator(".space-state").textContent(), /another sign-in on this computer/);
+    assert.equal(await page.getByRole("status").filter({ hasText: /^Moving Acme team…$/ }).count(), 0);
+    await page.evaluate(() => {
+      const recovered = window.__renderState.account.spaces[0];
+      delete recovered.custodyRecovery; delete recovered.lastRefusal; recovered.observed = "connected";
+      window.__pushStatus();
+    });
+    await row.getByText("Connected", { exact: true }).waitFor();
+    assert.equal(await move.count(), 0);
   } },
   // A failed removal is still on this computer. The row stays in the main list with its fix, and the pill names it.
   { name: "removed-refusal-main", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
@@ -3225,10 +3309,59 @@ export const scenarios = [
       assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), ["Repair"]);
     } else await page.getByRole("tab", { name: "Home" }).click();
   } })),
+  { name: "settings-tab-press-no-progress", state: { installed: true, signedIn: true, connected: true, serviceHold: true }, act: async page => {
+    const before = await page.locator("#view-settings").evaluate(el => { const box = el.getBoundingClientRect(); return [box.width, box.height]; });
+    await page.evaluate(box => { window.__tabBefore = box; }, before);
+    await page.click("#view-settings");
+  }, expect: async page => {
+    await page.getByRole("tabpanel").locator("#service-portrait").getByText("Checking the background service…", { exact: true }).waitFor();
+    const tab = page.locator("#view-settings");
+    assert.equal(await tab.getAttribute("aria-busy"), null, "a pressed tab is never busy");
+    assert.equal(await tab.getAttribute("data-progress-control"), null, "a pressed tab is never a progress control");
+    assert.deepEqual(await tab.evaluate(el => { const box = el.getBoundingClientRect(); return [box.width, box.height]; }), await page.evaluate(() => window.__tabBefore), "the tab keeps its box");
+    assert.equal(await page.locator(".sidebar").evaluate(el => el.scrollWidth <= el.clientWidth && el.querySelector("#desktop-views").scrollWidth <= el.querySelector("#desktop-views").clientWidth), true, "the sidebar does not scroll sideways");
+    await page.evaluate(() => window.__releaseService());
+  } },
+  { name: "sign-in-line-ends-when-the-browser-opens", state: { waiting: true }, act: async page => {
+    await page.click("#login");
+    await page.locator("#approval").waitFor();
+    await page.waitForFunction(() => !document.body.textContent.includes("Opening your browser to sign in…"));
+  }, expect: async page => {
+    assert.equal(await page.getByText("Opening your browser to sign in…").count(), 0, "no stale line on Home once the approval stage shows");
+    await page.click("#view-settings");
+    assert.equal(await page.locator("#settings-panel [data-action-progress]").count(), 0, "no progress line in Settings for work started on Home");
+    assert.equal(await page.locator("#settings-panel .action-progress").count(), 0);
+    await page.click("#view-connection");
+    assert.equal(await page.locator("#connection-title").textContent(), "Approve sign-in in your browser");
+    assert.equal(await page.locator("#approval").isVisible(), true);
+    assert.equal(await page.getByText("Opening your browser to sign in…").count(), 0, "no stale line after coming back");
+  } },
+  { name: "settings-check-now-line-stays-in-settings", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, nativeManualCheckHold: true, appUpdate: { phase: "current", checkedAt: Date.now() }, update }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#check-updates");
+    await page.waitForFunction(() => document.querySelector("#settings-update-summary").hasAttribute("data-action-progress"));
+    await page.click("#view-connection");
+  }, expect: async page => {
+    assert.equal(await page.locator("[data-action-progress]:visible").count(), 0, "no progress line on Home for work started in Settings");
+    await page.click("#view-settings");
+    await page.waitForFunction(() => document.querySelector("#settings-update-summary").hasAttribute("data-action-progress"));
+    await page.evaluate(() => window.__releaseCheck());
+    await page.waitForFunction(() => !document.querySelector("#settings-update-summary").hasAttribute("data-action-progress"));
+  } },
+  { name: "tab-then-repair-in-one-task", state: { installed: true, signedIn: true, connected: true, holdRepairPlan: true }, act: async page => {
+    await page.evaluate(() => { document.querySelector("#view-settings").click(); document.querySelector("#settings-repair").click(); });
+  }, expect: async page => {
+    const tab = page.locator("#view-settings");
+    assert.equal(await tab.getAttribute("aria-busy"), null, "the tab is not credited with the repair");
+    assert.equal(await tab.getAttribute("data-progress-control"), null);
+    assert.equal(await page.locator("#repair-progress").textContent(), "Checking this computer…");
+    assert.equal(await page.locator("#repair-progress").getAttribute("data-action-progress"), "", "the repair line carries the progress");
+    await page.evaluate(() => window.__finishRepairPlan());
+  } },
   { name: "disconnected", state: { installed: true, signedIn: true, connected: true }, act: page => page.click("#connected-spaces button"), expect: async page => { assert.equal(await page.locator("#notice").isVisible(), false); assert.equal(await page.locator("#spaces-heading").isVisible(), false); assert.equal(await page.locator(".connected-spaces-scroll").isVisible(), false); assert.equal(await page.locator("#another-space").textContent(), "Add a space"); } },
   { name: "notice", state: { waiting: true, copyFailure: true }, prepare: page => page.click("#login"), act: page => page.click("#copy-code") },
   { name: "details-open", state: { noApp: true }, prepare: connect, act: page => page.locator("#details summary").click() },
-  { name: "audit-service-install", state: { installWait: true }, act: page => page.click("#login"), expect: async page => { assert.equal(await page.locator("#connection-title").textContent(), "Preparing your sign-in"); assert.match(await page.locator("#notice").textContent(), /Preparing the background service/); } },
+  { name: "audit-service-install", state: { installWait: true }, act: page => page.click("#login"), expect: async page => { assert.equal(await page.locator("#connection-title").textContent(), "Preparing your sign-in"); assert.equal(await page.getByRole("status").filter({ hasText: /^Preparing the background service…$/ }).count(), 1); } },
   { name: "audit-credential-expired", state: { loginError: "CREDENTIAL_EXPIRED" }, act: page => page.click("#login"), expect: async page => { assert.equal(await page.locator("#connection-title").textContent(), "Sign in again"); assert.equal(await page.locator("#recover").textContent(), "Sign in again"); } },
   { name: "audit-unreachable", state: { loginError: "UNREACHABLE" }, act: page => page.click("#login"), expect: async page => { assert.equal(await page.locator("#connection-title").textContent(), "We cannot reach your connection"); assert.equal(await page.locator("#recover").textContent(), "Try again"); } },
   { name: "audit-approval-refusal", state: { installed: true, offline: true, offlineCode: "APPROVAL_PENDING" }, expect: async page => { assert.equal(await page.locator("#connection-title").textContent(), "Waiting for owner approval"); assert.equal(await page.locator("#recover").textContent(), "Check approval"); } },

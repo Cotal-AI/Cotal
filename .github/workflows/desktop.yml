@@ -90,9 +90,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --dir desktop exec playwright-core install --with-deps chromium
       - run: pnpm --dir desktop test:render
-      - run: pnpm --dir desktop test:control-feedback
-        env:
-          CASES: welcome,waiting,ready,connecting,agent-apps-before-setup,home-mixed-spaces,repair-while-checking,repair-while-checking-failed,repair-registration-used,repair-registration-unused,update-starting-spaces,update-starting-spaces-failed,update-setup-running
       - name: Verify desktop motion
         run: pnpm --dir desktop test:render
         env:
@@ -107,6 +104,20 @@ jobs:
           path: desktop/test/render/artifacts
           if-no-files-found: error
           retention-days: 7
+  control-feedback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --dir desktop exec playwright-core install --with-deps chromium
+      - run: pnpm --dir desktop build
+      - run: pnpm --dir desktop test:control-feedback
   native-build:
     strategy:
       fail-fast: false

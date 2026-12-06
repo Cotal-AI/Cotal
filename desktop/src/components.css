@@ -218,3 +218,26 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 }
 
 .space-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+
+.action-progress { margin: 0 0 12px; }
+[data-progress-control]::after, [data-progress-spinner]::after {
+  content: "";
+  display: inline-block;
+  vertical-align: middle;
+  width: 12px;
+  height: 12px;
+  margin-inline-start: 6px;
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+  animation: spin 1s linear infinite;
+}
+.switch:has(input[data-progress-control]) > span::before {
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  background: transparent;
+  animation: spin 1s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-progress-control]::after, [data-progress-spinner]::after, .switch:has(input[data-progress-control]) > span::before { animation: none; }
+}
