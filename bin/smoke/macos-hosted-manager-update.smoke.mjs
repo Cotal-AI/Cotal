@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -8,8 +8,10 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { partsToText } from '@cotal-ai/core';
+import { cotalAuthProvider } from '@cotal-ai/auth';
+import { CotalEndpoint, endpointToken, partsToText, spacePrefix } from '@cotal-ai/core';
 import { darwinLaunchdJob, processStartTime } from '@cotal-ai/seat';
+import { userAuthStateDir, workspaceSecretStore } from '@cotal-ai/workspace';
 import { prepareUpdateParticipant } from '../../implementations/auth/smoke/update-participant.fixture.ts';
 import { configureCandidateRegistry } from '../../scripts/automatic-update-platform-baseline.mjs';
 import { redactDiagnostic } from '../../scripts/hosted-consent-diagnostics.mjs';
@@ -18,8 +20,10 @@ const [packages, output, mode = 'baseline', offlineOperation] = process.argv.sli
 assert(packages && output);
 assert.equal(process.platform, 'darwin');
 assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
-assert(['baseline', 'retained', '0.192.0', '0.193.1'].includes(mode));
-assert(!offlineOperation || mode === 'retained' && ['stop', 'remove', 'sign-out'].includes(offlineOperation));
+assert(['baseline', 'retained', 'service-connections', '0.192.0', '0.193.1'].includes(mode));
+const connections = mode === 'service-connections';
+const retained = mode === 'retained' || connections;
+assert(!offlineOperation || retained && !connections && ['stop', 'remove', 'sign-out'].includes(offlineOperation));
 const published = /^\d/.test(mode);
 const home = homedir();
 const cotalHome = join(home, '.cotal');
@@ -228,7 +232,7 @@ async function capture(space, instance, reader) {
   assert(lease, 'Manager must hold its broker lease');
   assert.equal(lease.info.instanceId, instance);
   assert.equal(lease.info.pid, manager.pid);
-  const launch = mode === 'retained' ? managerJob(space, manager.pid) : undefined;
+  const launch = retained ? managerJob(space, manager.pid) : undefined;
   return { service: { ...identity(service.pid), version: service.version }, manager: { ...identity(manager.pid), instance, ...(launch ? { launch } : {}) },
     seat: { ...identity(seats[0].pid), id: seats[0].id, lifecycleUid: seats[0].lifecycleUid },
     lease: { holder: lease.info.holder, instance: lease.info.instanceId, revision: lease.revision, created: lease.created } };
@@ -288,7 +292,7 @@ async function observeUpdate(reader, peer, before, runUpdate) {
   const events = readFileSync(join(root, 'seat-events.log'), 'utf8').trimEnd().split('\n');
   (report.seatTransport ??= []).push(events);
   assert.deepEqual(events.filter(line => line.startsWith('start ')), [`start ${before.seat.pid}`]);
-  if (mode === 'retained') {
+  if (retained) {
     const cut = samples.findIndex(row => row.serviceAlive === false);
     assert(cut > 0, 'must sample the native service transition');
     const first = samples[cut - 1].sentAt;
@@ -370,6 +374,93 @@ async function rejectStalePid(space, snapshot, other) {
   return waitForReplacement(snapshot.service, space, snapshot.service.version);
 }
 
+// ---- service-connections: what the service's own space connection and machine endpoint do across an update that keeps Managers ----
+let machine;
+const machineSubjects = instanceId => ['ep', 'ep.v1'].flatMap(rail => ['describe', 'machine-status'].flatMap(command =>
+  ['one', 'all', 'inst'].map(kind => `${spacePrefix(machine.space)}.${rail}.${kind}.${endpointToken('ai.cotal.machine')}.${kind === 'inst' ? `${instanceId}.` : ''}${command}.>`)));
+const rid = () => randomBytes(16).toString('hex');
+const operator = { kind: 'operator', auditId: 'service-connections-cell' };
+
+async function registerAndConnectMachineService() {
+  const hostCall = request => machine.host({ v: 1, kind: 'service-endpoint-host', requestId: rid(), ...request });
+  const registered = result(await cli('daemon', 'register', '--space', space, '--json'));
+  assert.equal(registered.outcome, 'approval-required', `machine registration should wait for approval: ${JSON.stringify(registered)}`);
+  const name = await hostCall({ operation: 'name-read', granter: operator, input: { endpoint: 'ai.cotal.machine' } });
+  const bound = name.state === 'present' ? { revision: name.record.value.revision }
+    : (await hostCall({ operation: 'name-bind', granter: operator, input: { endpoint: 'ai.cotal.machine', owner: machine.owner, expectedRevision: 0, claimReference: 'service-connections-cell' } })).binding;
+  const proposal = await hostCall({ operation: 'proposal-read', granter: operator, input: { proposalId: registered.proposalId } });
+  const decided = await hostCall({ operation: 'decide', granter: { kind: 'owner', owner: machine.owner },
+    input: { proposalId: registered.proposalId, expectedProposalRevision: proposal.record?.revision ?? 0, expectedNameRevision: bound?.revision ?? 0, decision: 'approve',
+      callerCeiling: [{ endpoint: registered.endpoint, command: 'machine-status', instanceId: registered.instanceId, instanceOnly: true }] } });
+  assert.equal(decided.state, 'approved', JSON.stringify(decided));
+  const connected = result(await cli('daemon', 'service-connect', '--space', space, '--json'));
+  assert.equal(connected.state, 'connected', JSON.stringify(connected));
+  const authority = await cotalAuthProvider.serviceEndpointAuthority({ store: workspaceSecretStore(project), dir: userAuthStateDir(project, space, { readOnly: true }),
+    request: { v: 1, kind: 'service-endpoint-authority', operation: 'status', requestId: rid(), space, accountPublicKey: machine.accountPublicKey,
+      endpoint: registered.endpoint, instanceId: registered.instanceId, target: { kind: 'instance' } } });
+  assert.equal(authority.result.state, 'status', JSON.stringify(authority.result));
+  const grantee = { owner: machine.owner, actor: 'probe', lifecycleUid: machine.probeLifecycleUid };
+  const policy = await hostCall({ operation: 'caller-policy-read', granter: { kind: 'owner', owner: machine.owner }, input: { grantee, service: null } });
+  const granted = await hostCall({ operation: 'caller-grant', granter: { kind: 'owner', owner: machine.owner },
+    input: { grantee, service: { endpoint: registered.endpoint, instanceId: registered.instanceId, approvalDigest: authority.result.status.witness.approvalDigest },
+      capabilities: [{ endpoint: registered.endpoint, command: 'machine-status', instanceId: registered.instanceId, instanceOnly: true }], expectedPolicyRevision: policy.state === 'present' ? policy.record.revision : 0 } });
+  assert.equal(granted.state, 'granted', JSON.stringify(granted));
+  return { instanceId: registered.instanceId, endpoint: registered.endpoint };
+}
+
+/** A peer that asks the machine endpoint about once a second, and the broker's own list of the connections holding its subjects. */
+async function observeMachineService(target) {
+  const caller = new CotalEndpoint({ space, servers: machine.servers, sentinelCreds: machine.sentinelCreds, bearer: () => machine.bearerFor('probe'),
+    card: { name: 'service-connections-peer', kind: 'endpoint', owner: machine.owner, actor: 'probe' }, lifecycleUid: machine.probeLifecycleUid,
+    channels: [], registerPresence: false, watchPresence: false, watchChannels: false, consume: false });
+  caller.on('warning', () => {}); caller.on('error', () => {});
+  await caller.start();
+  const wanted = new Set(machineSubjects(target.instanceId));
+  const broker = [], peerCalls = [];
+  let running = true;
+  const sampleBroker = async () => {
+    const row = { at: Date.now() };
+    try {
+      const response = await fetch(`http://127.0.0.1:${machine.monitorPort}/connz?subs=detail&limit=8192`, { signal: AbortSignal.timeout(3000) });
+      const { connections } = await response.json();
+      const holding = connections.map(connection => ({ cid: connection.cid, subjects: (connection.subscriptions_list_detail ?? []).filter(sub => wanted.has(sub.subject)).length }))
+        .filter(connection => connection.subjects > 0);
+      Object.assign(row, { subjects: holding.reduce((total, connection) => total + connection.subjects, 0), cids: holding.map(connection => connection.cid) });
+    } catch (error) { Object.assign(row, { subjects: 0, cids: [], error: String(error) }); }
+    broker.push(row);
+  };
+  const sampleLoop = (async () => { while (running) { await sampleBroker(); await delay(500); } })();
+  const peerLoop = (async () => {
+    while (running) {
+      const startedAt = Date.now();
+      try {
+        const answer = await caller.invokeService(target.endpoint, 'machine-status', undefined, { instanceId: target.instanceId, deadlineMs: 3000 });
+        peerCalls.push({ at: startedAt, endedAt: Date.now(), ok: answer.reply.ok === true });
+      } catch (error) { peerCalls.push({ at: startedAt, endedAt: Date.now(), ok: false, error: String(error?.message ?? error).slice(0, 160) }); }
+      await delay(1000);
+    }
+  })();
+  return {
+    broker, peerCalls,
+    async stop() { running = false; await Promise.all([sampleLoop, peerLoop]); await caller.stop(); },
+  };
+}
+
+/** The first run of consecutive failing rows, from the last good row before it to the first good row after it. */
+function gapOf(rows, failing) {
+  const first = rows.findIndex(failing);
+  if (first < 0) return { gap: false };
+  let last = first;
+  while (last + 1 < rows.length && failing(rows[last + 1])) last++;
+  const from = rows[Math.max(0, first - 1)].at, ended = rows[last + 1];
+  const to = ended ? ended.at : undefined;
+  return { gap: true, from: new Date(from).toISOString(), ...(to ? { to: new Date(to).toISOString(), seconds: (to - from) / 1000 } : { to: 'not restored before sampling ended' }), failingRows: last - first + 1 };
+}
+
+function describeGap(label, found) {
+  return found.gap ? `${label}: gap of ${found.seconds ?? 'unknown'} seconds from ${found.from} to ${found.to}` : `${label}: no gap`;
+}
+
 const npm = await registry();
 const restoreRegistry = configureCandidateRegistry(home, npm.url);
 env.npm_config_registry = npm.url;
@@ -382,7 +473,7 @@ try {
     ...(published ? ['--registry=https://registry.npmjs.org/'] : [])]));
   assert.equal(result(await cli('telemetry', 'off', '--json')).source, 'file');
   ok(await cli('ext', 'seed'));
-  closeParticipant = await prepareUpdateParticipant({ env, project, cotalHome, report, observeHostedManager: (leaseReader, messagingPeer, watch) => {
+  closeParticipant = await prepareUpdateParticipant({ env, project, cotalHome, report, ...(connections ? { machineService: fixture => { machine = fixture; } } : {}), observeHostedManager: (leaseReader, messagingPeer, watch) => {
     reader = leaseReader;
     peer = messagingPeer;
     watchLease = watch;
@@ -417,7 +508,38 @@ try {
     report.scheduler = await until(() => json(attempt), row => row.result !== 'fixture due');
     console.log('OCCUPIED SCHEDULER', JSON.stringify(report.scheduler));
   };
-  if (mode === 'retained') {
+  if (connections) {
+    const target = await registerAndConnectMachineService();
+    report.machine = { ...target, testedHead: process.env.GITHUB_SHA, checkout: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() };
+    console.log('TREE', JSON.stringify({ githubSha: process.env.GITHUB_SHA, checkout: report.machine.checkout, source: A, target: B }));
+    const observation = await observeMachineService(target);
+    try {
+      await until(() => observation.peerCalls.length >= 2 && observation.broker.length >= 2, rows => rows, 20_000);
+      assert(observation.peerCalls.every(row => row.ok) && observation.broker.every(row => row.subjects > 0), 'the machine endpoint must answer and hold its broker bindings before the update');
+      const baseline = observation.broker.at(-1);
+      await observeUpdate(reader, peer, report.before, async () => {
+        await startScheduler();
+        assert.equal(report.scheduler.result, `updating to ${B}`);
+        return waitForReplacement(report.before.service, space, B);
+      });
+      const settled = Date.now() + 90_000;
+      while (Date.now() < settled && !(observation.broker.slice(-6).every(row => row.subjects === baseline.subjects) && observation.peerCalls.slice(-3).every(row => row.ok))) await delay(1000);
+      report.serviceConnections = { baselineSubjects: baseline.subjects, baselineCids: baseline.cids, brokerSamples: observation.broker, peerCalls: observation.peerCalls };
+      const brokerGap = gapOf(observation.broker, row => row.subjects < baseline.subjects);
+      const peerGap = gapOf(observation.peerCalls, row => !row.ok);
+      const cidsAfter = observation.broker.at(-1).cids;
+      const ended = report.samples.at(-1).find(row => row.serviceAlive === false);
+      const swapAt = ended ? new Date(ended.answeredAt).toISOString() : undefined;
+      report.serviceConnections.summary = { broker: brokerGap, peer: peerGap, cidsBefore: baseline.cids, cidsAfter, oldServiceProcessGoneBy: swapAt };
+      console.log('SERVICE CONNECTIONS', `the old service process was gone by ${swapAt ?? 'a time the update samples did not catch'}`);
+      console.log('SERVICE CONNECTIONS', describeGap('broker bindings of the machine endpoint', brokerGap));
+      console.log('SERVICE CONNECTIONS', describeGap('peer requests to the machine endpoint', peerGap));
+      console.log('SERVICE CONNECTIONS', `service connection ids before ${JSON.stringify(baseline.cids)} after ${JSON.stringify(cidsAfter)}`);
+      assert(!brokerGap.gap && !peerGap.gap, `service connections dropped during the update: ${describeGap('broker', brokerGap)}; ${describeGap('peer', peerGap)}`);
+      report.verdict = 'the service kept its space connection and machine endpoint across a retained update';
+      console.log('GREEN', report.verdict);
+    } finally { await observation.stop(); }
+  } else if (mode === 'retained') {
     await observeUpdate(reader, peer, report.before, async () => {
       await startScheduler();
       assert.equal(report.scheduler.result, `updating to ${B}`);

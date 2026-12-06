@@ -4,15 +4,29 @@ import { createServer, request as httpRequest, type Server } from "node:http";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
-import { CotalEndpoint, managerBucket, managerLeaseKey, mintCreds, mintLifecycleUid, nativeNkeySigner, newIdentity, provisionAgentDurables, setupSpaceStreams, standaloneConnectOpts, type ManagerLeaseInfo } from "@cotal-ai/core";
+import { CotalEndpoint, SERVICE_AUTHORITY_MAX_BYTES, managerBucket, managerLeaseKey, mintCreds, mintLifecycleUid, nativeNkeySigner, newIdentity, provisionAgentDurables, setupSpaceStreams, standaloneConnectOpts, type ManagerLeaseInfo } from "@cotal-ai/core";
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import { Kvm } from "@nats-io/kv";
 import { fromPublic } from "@nats-io/nkeys";
 import { connect } from "@nats-io/transport-node";
 import { checkDiscoveryDocument, discoveryDocumentUrl, findMesh, getCurrent, recordMesh, refreshRegistrationPolicy, setCurrent, userAuthStateDir } from "@cotal-ai/workspace";
-import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, saveIdpSession, startAuthService } from "../src/index.js";
+import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, mintServiceCallerPayloadObserverCreds, saveIdpSession, startAuthService } from "../src/index.js";
+import type { ServiceEndpointHost } from "../src/service-host-contract.js";
 import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
+
+/** What a cell needs to register, approve and call the daemon's own machine endpoint against this space. */
+export interface MachineServiceFixture {
+  host: ServiceEndpointHost;
+  owner: string;
+  space: string;
+  accountPublicKey: string;
+  servers: string;
+  monitorPort: number;
+  sentinelCreds: string;
+  probeLifecycleUid: string;
+  bearerFor: (actor: string) => Promise<string>;
+}
 
 export interface UpdateParticipantContext {
   env: NodeJS.ProcessEnv;
@@ -24,6 +38,8 @@ export interface UpdateParticipantContext {
   participantRoute?: (broker: string) => Promise<{ url: string; close: () => Promise<void> }>;
   prepareRecords?: (context: { server: string; space: string; auth: Parameters<typeof mintCreds>[0]; owner: string }) => Promise<void>;
   observeHostedManager?: (reader: CotalEndpoint, peer: CotalEndpoint, watchLease: WatchLease) => void;
+  /** Serve the stock service-endpoint host, give the broker a loopback monitor port, and hand the cell what it needs. */
+  machineService?: (fixture: MachineServiceFixture) => void;
 }
 
 type WatchLease = (instance: string, record: (row: { operation: string; revision: number; lease?: ManagerLeaseInfo }) => void) => Promise<() => Promise<void>>;
@@ -74,7 +90,7 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     if (errors.length) throw new AggregateError(errors, "update participant cleanup failed");
   };
   try {
-    fixture = await startHostedAuthFixture(context.label ?? "update-participant", 1);
+    fixture = await startHostedAuthFixture(context.label ?? "update-participant", 1, context.machineService ? { monitor: true, maxPayload: SERVICE_AUTHORITY_MAX_BYTES + 1024 } : {});
     const account = fixture.accounts[0]!;
     const key = await generateKeyPair("EdDSA");
     const jwk = { ...await exportJWK(key.publicKey), kid: "update-participant-idp" };
@@ -137,7 +153,9 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     });
     await new Promise<void>((resolve, reject) => { exchange!.once("error", reject); exchange!.listen(0, "127.0.0.1", resolve); });
     exchangeUrl = `http://127.0.0.1:${(exchange.address() as { port: number }).port}`;
-    service = await startAuthService({ context: { accountPublicKey: account.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: account.space, servers: fixture.servers, store: account.store, storeIdentity: account.store.identity, stateDir: account.stateDir, publicFace: { port: 0, trustedProxy: false } });
+    service = await startAuthService({ context: { accountPublicKey: account.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: account.space, servers: fixture.servers, store: account.store, storeIdentity: account.store.identity, stateDir: account.stateDir, publicFace: { port: 0, trustedProxy: false },
+      ...(context.machineService ? { serviceEndpoints: { startup: { kind: "normal" as const },
+        callerPayload: { observerCreds: () => mintServiceCallerPayloadObserverCreds({ pub: account.auth.sys.pub, signingSeed: account.auth.sys.signingSeed! }) } } } : {}) });
     assert(service.publicUrl, "fixture requires the real public listener");
     upstream = service.publicUrl;
     const checked = await checkDiscoveryDocument(await fetch(discoveryDocumentUrl(new URL(exchangeUrl))));
@@ -156,6 +174,22 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     assert.equal(selected?.space, account.space, "participant is selected");
     assert.equal(selected?.userAuth?.remote, true, "selected participant uses remote user sign-in");
     report.participant = { space: account.space, server: fixture.servers, owner, idp: `${origin}/api/auth`, remote: true, selected: true, localManagerStarted: false };
+    const bearerFor = async (actor: string) => {
+      const token = await fetch(`${origin}/api/auth/token`, { headers: { authorization: `Bearer ${session}` } });
+      assert(token.ok, "fixture IdP must issue a token to the peer");
+      const { token: idpToken } = await token.json() as { token: string };
+      const exchanged = await fetch(`${exchangeUrl}/exchange`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, actor }),
+      });
+      assert(exchanged.ok, `fixture messaging exchange returned ${exchanged.status}`);
+      return (await exchanged.json() as { token: string }).token;
+    };
+    if (context.machineService) {
+      assert(service.serviceEndpointHost && fixture.monitorPort !== undefined, "fixture serves the stock service-endpoint host and a monitor port");
+      const probeLifecycleUid = grantActor(account.stateDir, { owner, actor: "probe", scope: [], allowSubscribe: [], allowPublish: [] }).lifecycleUid!;
+      context.machineService({ host: service.serviceEndpointHost, owner, space: account.space, accountPublicKey: account.accountPublicKey, servers: fixture.servers,
+        monitorPort: fixture.monitorPort, sentinelCreds: bundle.sentinelCreds, probeLifecycleUid, bearerFor });
+    }
     await context.prepareRecords?.({ server: fixture.servers, space: account.space, auth: account.auth, owner });
     if (observeHostedManager) {
       const writer = new CotalEndpoint({ space: account.space, servers: fixture.servers, creds: provisioner, channels: [],
@@ -169,16 +203,7 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
         channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
         card: { name: "update-lease-reader", kind: "endpoint" } });
       await reader.start();
-      const bearer = async () => {
-        const token = await fetch(`${origin}/api/auth/token`, { headers: { authorization: `Bearer ${session}` } });
-        assert(token.ok, "fixture IdP must issue a token to the peer");
-        const { token: idpToken } = await token.json() as { token: string };
-        const exchanged = await fetch(`${exchangeUrl}/exchange`, {
-          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, actor: "cli" }),
-        });
-        assert(exchanged.ok, `fixture messaging exchange returned ${exchanged.status}`);
-        return (await exchanged.json() as { token: string }).token;
-      };
+      const bearer = () => bearerFor("cli");
       peer = new CotalEndpoint({ space: account.space, servers: fixture.servers, sentinelCreds: bundle.sentinelCreds, bearer,
         lifecycleUid: cliLifecycle, channels: [], registerPresence: false, watchPresence: false, watchChannels: false,
         card: { name: "update-mesh-peer", kind: "endpoint", owner, actor: "cli" } });

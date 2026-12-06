@@ -32,6 +32,8 @@ export interface HostedAuthFixture {
   servers: string;
   /** The broker's loopback websocket listener (`ws://`), present only when asked for. */
   wsServers?: string;
+  /** The broker's loopback monitoring port (`/connz`), present only when asked for. */
+  monitorPort?: number;
   dir: string;
   accounts: HostedAuthAccount[];
   /** Provision one more injected store for an EXISTING space slug under a freshly created account
@@ -49,9 +51,10 @@ export interface HostedAuthFixture {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-export async function startHostedAuthFixture(label: string, count = 2, opts: { websocket?: boolean; maxPayload?: number; clusterPort?: number; clusterName?: string; fullResolver?: boolean; keepFiles?: boolean; idpUrl?: string } = {}): Promise<HostedAuthFixture> {
+export async function startHostedAuthFixture(label: string, count = 2, opts: { websocket?: boolean; monitor?: boolean; maxPayload?: number; clusterPort?: number; clusterName?: string; fullResolver?: boolean; keepFiles?: boolean; idpUrl?: string } = {}): Promise<HostedAuthFixture> {
   const port = await pickFreePort();
   const wsPort = opts.websocket ? await pickFreePort() : undefined;
+  const monitorPort = opts.monitor ? await pickFreePort() : undefined;
   const servers = `nats://127.0.0.1:${port}`;
   const broker = await createBrokerAuth(`${label}-broker`);
   const stamp = Date.now();
@@ -81,7 +84,7 @@ export async function startHostedAuthFixture(label: string, count = 2, opts: { w
     transport: { kind: "plaintext" }, port: clientPort, storeDir: join(dir, `js-${node}`), extraAccounts: calloutAccounts,
     ...(opts.fullResolver ? { accountResolver: { kind: "full" as const, directory: join(dir, `resolver-${node}`), limit: Math.max(64, count * 2 + 8), intervalMs: 120_000 } } : {}),
     ...(maxPayload === undefined ? {} : { maxPayload }), ...(wsPort !== undefined ? { wsPort } : {}),
-  }) + (route === undefined ? "" : `\nserver_name: "owned-payload-${node}"\ncluster {\n name: ${JSON.stringify(opts.clusterName ?? "owned-fixture")}\n host: 127.0.0.1\n port: ${route}\n routes: ["nats://127.0.0.1:${opts.clusterPort}", "nats://127.0.0.1:${clusterPeer!.route}"]\n}\n`);
+  }) + (monitorPort === undefined ? "" : `\nhttp: "127.0.0.1:${monitorPort}"\n`) + (route === undefined ? "" : `\nserver_name: "owned-payload-${node}"\ncluster {\n name: ${JSON.stringify(opts.clusterName ?? "owned-fixture")}\n host: 127.0.0.1\n port: ${route}\n routes: ["nats://127.0.0.1:${opts.clusterPort}", "nats://127.0.0.1:${clusterPeer!.route}"]\n}\n`);
   writeFileSync(join(dir, "server.conf"), render(port, "primary", opts.clusterPort));
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
   let peer: ChildProcess | undefined, releasePeer: (() => void) | undefined;
@@ -110,6 +113,7 @@ export async function startHostedAuthFixture(label: string, count = 2, opts: { w
   return {
     servers, dir, accounts,
     ...(wsPort !== undefined ? { wsServers: `ws://127.0.0.1:${wsPort}` } : {}),
+    ...(monitorPort !== undefined ? { monitorPort } : {}),
     async stopBroker() {
       await killAndAwaitExit(nats, "SIGTERM");
       nats.unref();

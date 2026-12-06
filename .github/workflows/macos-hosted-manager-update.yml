@@ -5,7 +5,7 @@ on:
       coordinate:
         description: Installed source and expected custody
         type: choice
-        options: [baseline, retained, '0.192.0', '0.193.1']
+        options: [baseline, retained, service-connections, '0.192.0', '0.193.1']
         default: baseline
       offline_operation:
         description: Operation to verify after a retained update and crash
@@ -58,6 +58,10 @@ jobs:
           versions=0.151.2,0.151.3
           if [[ "$COORDINATE" == 0.19* ]]; then versions=0.151.2,0.193.2; fi
           COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true COTAL_TEST_UPGRADE_FIXTURE_VERSIONS="$versions" node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/hosted-update-packages" --workspace-source
+      - name: Name the tree this run tests
+        shell: bash
+        run: |
+          echo "dispatched sha: $GITHUB_SHA"; echo "checked out: $(git rev-parse HEAD)"; git log -1 --format='%h %s'
       - name: Update an occupied installed LaunchAgent
         shell: bash
         env:
