@@ -28,7 +28,8 @@ export async function installFixtureSeat({ root, runtime, node, env: callerEnv, 
   writeFileSync(join(connector, 'seat.mjs'), `import {CotalEndpoint,partsToText} from ${JSON.stringify(core)};import {appendFileSync,readFileSync,writeFileSync,existsSync} from 'node:fs';import {execFile} from 'node:child_process';import {setTimeout as delay} from 'node:timers/promises';
 const readText=p=>readFileSync(p,'utf8').replace(/\\r\\n/g,'\\n');
 const command=JSON.parse(process.env.COTAL_BEARER_CMD);const bearer=async()=>{
-  let token=await new Promise((resolve,reject)=>execFile(command[0],command.slice(1),{env:{...process.env,...${JSON.stringify(smokeTelemetryOff)}},windowsHide:true},(error,out)=>error?reject(error):resolve(out.trim())));
+  const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.toUpperCase().startsWith('COTAL_')));
+  let token=await new Promise((resolve,reject)=>execFile(command[0],command.slice(1),{env:{...env,...${JSON.stringify(smokeTelemetryOff)}},windowsHide:true},(error,out)=>error?reject(error):resolve(out.trim())));
   ${seatBearerUrl ? `const response=await fetch(${JSON.stringify(seatBearerUrl)},{method:'POST',headers:{authorization:'Bearer '+token}});if(!response.ok)throw new Error('Fixture bearer exchange: '+response.status);token=(await response.json()).token;` : ''}
   ${echo ? `const {iat,exp}=JSON.parse(Buffer.from(token.split('.')[1],'base64url'));appendFileSync(${JSON.stringify(transport)},JSON.stringify({at:Date.now(),bearerIssued:iat,bearerExpires:exp})+'\\n');` : ''}
   return token;
