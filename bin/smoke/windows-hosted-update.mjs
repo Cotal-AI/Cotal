@@ -98,6 +98,28 @@ const configFolderFacts = () => {
     return { self, folders };
   } catch (error) { return { error: String(error.message).slice(0, 200) }; }
 };
+// Send one request to `<node> <cotal.js> daemon desktop` as the app does (desktop/src-tauri/src/app.rs:167): one JSON line on
+// stdin, one JSON frame per line on stdout. The result frame is kept whole with drive paths and URLs hidden; the other frames
+// are only counted by event name, because a login prompt can carry a code. The proof's own environment is used, not the app's
+// cleared one, and the service this proof installs later is not running yet, so the frame is whatever the bridge gives.
+const scrub = text => String(text).replace(/[A-Za-z]:\\[^\s"',;]+/g, '<path>').replace(/https?:\/\/[^\s"',;]+/g, '<url>');
+const desktopRequest = (request, timeoutMs) => new Promise(resolve => {
+  const child = spawn(node, [cli, 'daemon', 'desktop'], { cwd: scratch, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let out = '', err = '', timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; child.kill(); }, timeoutMs);
+  child.stdout.on('data', chunk => { out += chunk; });
+  child.stderr.on('data', chunk => { err += chunk; });
+  child.on('close', code => {
+    clearTimeout(timer);
+    const frames = [];
+    for (const line of out.split(/\r?\n/).filter(Boolean)) { try { frames.push(JSON.parse(line)); } catch { frames.push({ unparsed: scrub(line).slice(0, 200) }); } }
+    const result = frames.findLast(frame => frame.event === 'result');
+    const events = {};
+    for (const frame of frames) events[frame.event ?? 'unparsed'] = (events[frame.event ?? 'unparsed'] ?? 0) + 1;
+    resolve({ request: request.op, exit: code, timedOut, events, result: result ? JSON.parse(scrub(JSON.stringify(result))) : null, stderr: scrub(err).slice(0, 600) });
+  });
+  child.stdin.end(`${JSON.stringify(request)}\n`);
+});
 // No assertion. What each command does once the proof has failed, while the config folder is owned by someone other than the
 // account, which is the case an elevated first run leaves: its exit code, its first stderr line and the owner of the config
 // folder and of its seed and extensions folders when they exist, before and after. It runs after the failure has been
@@ -128,7 +150,18 @@ const commandCell = async () => {
     const first = String(result.stderr ?? '').split(/\r?\n/).find(line => line.trim());
     rows.push({ command: name, exit: result.code, firstStderrLine: first ? first.replace(/[A-Za-z]:\\[^\s"']+/g, '<path>').slice(0, 200) : null, ownersBefore: before, ownersAfter: roots() });
   }
-  note('commandCell', { self: native.userSid(), rows, left_out: ['ext add: recorded as failedCommand', 'agent start: needs the installed service, which comes later in the proof', 'anything that needs a model or a signed-in agent app'] });
+  const desktop = [];
+  for (const [request, timeoutMs] of [
+    // `setup` installs the background service and signs in against the fixture's identity provider; the proof's cleanup
+    // removes the service when it ends. OpenCode has no Windows installer, so its install is refused before any download.
+    [{ op: 'setup', space: fixture.space, idp: fixture.idpUrl }, 150_000],
+    [{ op: 'agent-app-install', name: 'opencode' }, 60_000],
+  ]) {
+    const before = roots();
+    const frame = await desktopRequest(request, timeoutMs);
+    desktop.push({ ...frame, ownersBefore: before, ownersAfter: roots() });
+  }
+  note('commandCell', { self: native.userSid(), rows, desktop, left_out: ['ext add: recorded as failedCommand', 'agent start: needs the installed service, which comes later in the proof', 'anything that needs a model or a signed-in agent app'] });
 };
 // Read only. Polls the config folder while the update runs and records the owner of each update snapshot folder the
 // moment it appears, as the system reports it, so who made the folder is measured and not inferred.
