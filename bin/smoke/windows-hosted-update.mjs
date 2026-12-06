@@ -82,11 +82,21 @@ const readAcl = folder => {
       .split(/\r?\n/).map(line => line.split(folder).join('<folder>').trim()).filter(line => line && !/^Successfully processed/i.test(line));
   } catch (error) { return `unreadable: ${String(error.message).slice(0, 120)}`; }
 };
-// Read only. The account's Cotal config folder as the system reports it: owner and access list against the account's SID.
+// Read only. The account's Cotal config folder and every folder above it up to the profile folder, as the system reports
+// them: each owner and access list, against the account's SID. Paths are given relative to the profile folder.
 const configFolderFacts = () => {
-  const folder = globalConfigDir();
-  try { return { owner: native.securityInfo(toNamespacedPath(folder)).owner, self: native.userSid(), acl: readAcl(folder) }; }
-  catch (error) { return { error: String(error.message).slice(0, 200) }; }
+  const profile = resolve(process.env.USERPROFILE);
+  try {
+    const self = native.userSid();
+    const folders = [];
+    for (let folder = resolve(globalConfigDir()); folder.startsWith(profile) ; folder = dirname(folder)) {
+      const label = folder === profile ? '<profile>' : `<profile>${folder.slice(profile.length)}`;
+      try { folders.push({ folder: label, owner: native.securityInfo(toNamespacedPath(folder)).owner, acl: readAcl(folder) }); }
+      catch (error) { folders.push({ folder: label, error: String(error.message).slice(0, 120) }); }
+      if (folder === profile) break;
+    }
+    return { self, folders };
+  } catch (error) { return { error: String(error.message).slice(0, 200) }; }
 };
 // Read only. Polls the config folder while the update runs and records the owner of each update snapshot folder the
 // moment it appears, as the system reports it, so who made the folder is measured and not inferred.
