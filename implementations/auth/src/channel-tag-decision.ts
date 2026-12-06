@@ -153,20 +153,20 @@ async function stageDecision(original: Registered, cut: GateCut, proof: CreatorP
   const installed = await acquireTagControls(authority, operation, controls);
   await authority.beforeRevalidate?.(cut);
   const final = decisionCut(await readCut(store), original, proof, operation.owner, initial.basis);
-  if (final.kind === "expiry") return closeExpired(store, final);
+  const cleanup = controls.length ? async (snapshot: RegistrationSnapshot, fence: number) => {
+    const { owned } = inspectTagControls(authority, operation, controls, { ...cut, snapshot });
+    for (const intent of owned) await authority.retire(operation, intent, fence);
+  } : undefined;
+  if (final.kind === "expiry") return closeExpired(store, final, cleanup && ((fence) => cleanup(final.snapshot, fence)));
   if (final.kind !== "live") return final;
   const finalCut = { ...cut, snapshot: final.snapshot };
-  const release = async (fence: number) => {
-    const { owned } = inspectTagControls(authority, operation, controls, finalCut);
-    for (const intent of owned) await authority.retire(operation, intent, fence);
-  };
-  const cleanup = controls.length ? release : undefined;
-  if (final.admission !== "continues") return appendTerminal(store, final, original.key, continuityStop(final), cleanup);
+  const release = cleanup && ((fence: number) => cleanup(final.snapshot, fence));
+  if (final.admission !== "continues") return appendTerminal(store, final, original.key, continuityStop(final), release);
   if (final.snapshot.head.fence !== operation.fence) return { kind: "unresolved", basis: final.basis };
   if (final.policy.revision !== ready.revision) {
     const earlier = selectTagGates(final.policy, finalCut, evidence, expected, { revision: null, position: final.basis }, "revised");
     if (earlier === "unresolved" || earlier.kind === "prepared") return { kind: "unresolved", basis: final.basis };
-    return appendTerminal(store, final, original.key, earlier, cleanup);
+    return appendTerminal(store, final, original.key, earlier, release);
   }
   const current = authority.generations(finalCut);
   const installedProof = inspectTagControls(authority, operation, controls, finalCut);
@@ -189,10 +189,17 @@ async function stageDecision(original: Registered, cut: GateCut, proof: CreatorP
   throw new Error("ChannelTagSaveUnavailable: installed and revalidated registration requires Save", { cause: maySave });
 }
 
-async function closeExpired(store: ChannelTagEntryStore, cut: Extract<ReturnType<typeof decisionCut>, { kind: "expiry" }>): Promise<Selection> {
+async function closeExpired(store: ChannelTagEntryStore, cut: Extract<ReturnType<typeof decisionCut>, { kind: "expiry" }>,
+  cleanup?: (fence: number) => Promise<void>,
+): Promise<Selection> {
   const { snapshot, floor, at, basis } = cut;
   const { head } = snapshot;
-  if (head.floor !== floor && await appendCut(store, snapshot, { ...head, floor, lastTime: at }) !== "landed") return { kind: "unresolved", basis };
+  const fence = head.fence + Number(cleanup !== undefined);
+  if (!Number.isSafeInteger(fence)) return { kind: "unresolved", basis };
+  if ((cleanup || head.floor !== floor) && await appendCut(store, snapshot, { ...head, floor, lastTime: at, fence }) !== "landed") {
+    return { kind: "unresolved", basis };
+  }
+  await cleanup?.(fence);
   return { kind: "expired" };
 }
 

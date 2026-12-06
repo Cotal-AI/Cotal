@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import type { DecisionCut } from "../src/channel-tag-gates.js";
 import type { TagProfile } from "../src/channel-tag-profiles.js";
-import { agent, decide, operationId, pin, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { agent, decide, memberKey, operationId, pin, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { alice, child, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
 import { gainProfileEffect, memberSchedule, native, nativeAssurance, nativeProof } from "./channel-tag-decision-guarantee.js";
 
@@ -165,6 +165,7 @@ export const stagingCells = [
   ["G6 first-use change beats unreadability", firstUse],
   ["G6 revision movement uses the current early gates", revisionMovement],
   ["G6 deciding-slot ledger and fresh ID after W", decidingLedger],
+  ["G6 expiry and continuity outrank staged effects", expiryAndContinuity],
 ] as const;
 
 function mixedInventory() {
@@ -394,6 +395,58 @@ async function decidingLedger(broker: HostedAuthFixture, account: HostedAuthAcco
         }
       }
       assert.deepEqual(trace, Array.from({ length: variant === "spent" ? 4 : 2 }, () => ["generations"]));
+    } finally { await f.close(); }
+  }
+}
+
+async function expiryAndContinuity(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { controls, profile, rules, grants } = mixedInventory();
+  for (const variant of ["expire", "both", "lost", "unknown", "clock"] as const) {
+    const trace: Trace[] = [];
+    let moved: Awaited<ReturnType<Fixture["read"]>> | undefined;
+    const expires = variant === "expire" || variant === "both";
+    const paths = pathAuthority(trace, { beforeRetire: async (fence) => {
+      const { head } = await f.read();
+      assert.equal(head.fence, fence);
+      if (expires) assert.equal(head.floor, 1001);
+    } });
+    const gate6 = { ...paths, beforeRevalidate: async () => {
+      await f.editHere((head) => ({ ...head,
+        ...(expires ? { now: 1100, lastTime: 1100 } : {}), ...(variant === "clock" ? { now: 999 } : {}),
+        ...(variant === "lost" || variant === "both" ? { members: { [memberKey]: null } } : {}),
+        ...(variant === "unknown" ? { members: {} } : {}),
+      }));
+      moved = await f.read();
+    } };
+    const { f } = await effectFixture(broker, account, { profiles: [profile], rules, grants, childOwner: alice.id, guarantee: emptyGuarantee,
+      extraEvidence: { gate6 } });
+    try {
+      const original = await f.register(alice, "7");
+      const basis = await pin(f), before = await f.read();
+      const operation = operationOf(f, original, before);
+      const seen = await decide(f, original, basis);
+      assert(moved);
+      const initialTrace = [["generations"], ...controls.map((intent) => ["register", intent, operation]),
+        ...controls.map((intent) => ["acquire", intent, operation])];
+      if (variant === "clock") {
+        assert.deepEqual(seen, { kind: "unresolved", application: reply(original.transportId, "U") });
+        assert.deepEqual(await f.read(), moved);
+        assert.deepEqual(f.relinquished, [original.attempt]);
+        assert.deepEqual(trace, initialTrace);
+        await assertNoEdit(f, moved, 0);
+      } else {
+        const reason = variant === "lost" ? "A" : "K";
+        const terminal = { kind: "stop", reason, phase: "continuity", at: moved.head.now, predecessor: moved.position, revision: "7" };
+        assert.deepEqual(seen, expires ? { kind: "expired", application: variant === "expire" ? reply(original.transportId, "T") : silent }
+          : { kind: "stopped", reason, application: silent, terminal });
+        assert.deepEqual(await f.read(), { position: moved.position + 1, head: { ...moved.head, fence: moved.head.fence + 1,
+          ...(expires ? { floor: 1001 } : { registrations: { [original.key]: { ...moved.head.registrations[original.key], terminal } } }),
+        } });
+        assert.deepEqual(trace, [...initialTrace, ...controls.map((intent) => ["inspect", intent]),
+          ...controls.map((intent) => ["retire", intent, operation])]);
+        await assertNoEdit(f, moved, 1);
+      }
+      assert.deepEqual(f.projections, []);
     } finally { await f.close(); }
   }
 }
