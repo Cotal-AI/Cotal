@@ -1,31 +1,23 @@
-import { AUTHORITY_STORE_IMMUTABLE_FLAGS, assertStoreShape, isCasLoss, parseAgentUid, token } from "@cotal-ai/core";
-import { DiscardPolicy, RetentionPolicy, StorageType, jetstreamManager, type JetStreamManager, type StreamInfo } from "@nats-io/jetstream";
-import { Kvm, type KV } from "@nats-io/kv";
-import { headers, type NatsConnection } from "@nats-io/transport-node";
-import { decodeTagHead, MAX_TAGS_PER_OWNER, type TagHead } from "./tag-store-head.js";
+import { createHash, randomUUID } from "node:crypto";
+import { isCasLoss, parseAgentUid } from "@cotal-ai/core";
+import type { NatsConnection } from "@nats-io/transport-node";
+import {
+  assertTagPlacement, bindTagStore, isTagSuccessor, readTagHead, readTagMessage,
+  tagAppendFits, tagAppendHeaders, tagEncoder, type BoundTagStore, type TagHeadMessage, type TagStorePin,
+} from "./tag-store-broker.js";
+import { MAX_TAGS_PER_OWNER, storedTerminal, type TagHead, type TagStored } from "./tag-store-head.js";
 import {
   parseTag, parseTagObjectKey, parseTagOwner, parseTagWriter, positiveInteger, sameTagObject, sameTagOwner,
   type TagAssignment, type TagAuditEntry, type VerifiedRetiredTagWriter, type VerifiedTagObject, type VerifiedTagOwner, type VerifiedTagWriter,
 } from "./tag-store-records.js";
 
-const HEAD_KEY = "head.v1";
-const encoder = new TextEncoder();
-const storeShape = {
-  ...AUTHORITY_STORE_IMMUTABLE_FLAGS,
-  allow_direct: false,
-  storage: StorageType.File,
-  retention: RetentionPolicy.Limits,
-  discard: DiscardPolicy.New,
-  max_age: 0,
-  max_msgs: -1,
-  max_bytes: -1,
-  max_msgs_per_subject: -1,
-};
+export { initializeTagStore, type TagStorePin } from "./tag-store-broker.js";
 
 declare const storeBrand: unique symbol;
 export type TagStore = { readonly [storeBrand]: true };
-type BoundStore = { nc: NatsConnection; jsm: JetStreamManager; kv: KV; stream: string; subject: string; maxMessageSize: number };
-const bindings = new WeakMap<TagStore, BoundStore>();
+const bindings = new WeakMap<TagStore, BoundTagStore>();
+
+type FixtureTimeMs = number;
 
 export type TagWrite = {
   op: "add" | "remove" | "set";
@@ -33,7 +25,8 @@ export type TagWrite = {
   owner: VerifiedTagOwner;
   writer: VerifiedTagWriter;
   tag: string;
-  at: number;
+  /** Private fixture or internal time sampled before publish; never broker commit time. */
+  fixtureTimeMs: FixtureTimeMs;
   operationRef: string;
   expectedRevision: number;
   /** Authority proof that this exact permanent writer ID was retired at the decision cut. */
@@ -41,96 +34,72 @@ export type TagWrite = {
 };
 
 export type TagWriteResult =
-  | { status: "stored" | "unchanged"; revision: number; assignment: TagAssignment | null; removed: TagAssignment[] }
+  | TagStored
+  | { status: "unchanged"; revision: number; assignment: TagAssignment | null; removed: TagAssignment[] }
   | { status: "refused"; reason: "stale-revision" | "tag-owner-quota" | "tag-store-capacity" | "tag-store-sequence-exhausted"; revision: number }
   | { status: "cas-lost" }
-  | { status: "unknown"; operationRef: string; previousKvRevision: number };
+  | { status: "unknown"; attempt: TagAttempt };
 
-function bucketName(space: string): string {
-  if (!space || space !== token(space)) throw new Error("tag-store-space: expected a canonical space token");
-  return `cotal_tags_${space}`;
-}
+export type TagAttempt = Readonly<{
+  pin: TagStorePin;
+  operationRef: string;
+  attemptId: string;
+  intendedDigest: string;
+  previous: Readonly<{ seq: number; revision: number; attemptId: string; digest: string }>;
+}>;
 
-function requireBinding(store: TagStore): BoundStore {
+function requireBinding(store: TagStore): BoundTagStore {
   const binding = bindings.get(store);
   if (!binding) throw new Error("tag-store-binding: expected a bound tag store");
   return binding;
 }
 
-function verifyConfig(info: StreamInfo, stream: string, subject: string): number {
-  const cfg = info.config;
-  assertStoreShape(cfg as unknown as Record<string, unknown>, storeShape, stream, "private tag store");
-  if (cfg.name !== stream || cfg.subjects?.length !== 1 || cfg.subjects[0] !== subject || cfg.mirror || cfg.sources?.length
-    || cfg.subject_transform || cfg.republish || cfg.sealed || cfg.no_ack || cfg.allow_msg_ttl || cfg.allow_msg_schedules || cfg.allow_msg_counter
-    || cfg.allow_atomic || cfg.allow_batched || !positiveInteger(cfg.max_msg_size))
-    throw new Error("tag-store-config: expected a dedicated append-only KV subject and an explicit message size limit");
-  return cfg.max_msg_size;
-}
-
-/** Explicit first-use provisioning; an existing head or deletion marker wins the create-only CAS. */
-export async function initializeTagStore(nc: NatsConnection, space: string, maxMessageSize: number): Promise<void> {
-  if (!positiveInteger(maxMessageSize)) throw new Error("tag-store-config: expected a positive broker message size limit");
-  const bucket = bucketName(space), stream = `KV_${bucket}`, subject = `$KV.${bucket}.${HEAD_KEY}`;
-  const jsm = await jetstreamManager(nc);
-  const info = await jsm.streams.add({ ...storeShape, name: stream, subjects: [subject], max_msg_size: maxMessageSize });
-  verifyConfig(info, stream, subject);
-  const kv = await new Kvm(nc).open(bucket, { allow_direct: false });
-  const head: TagHead = { v: 1, revision: 0, auditSeq: 0, assignments: [], change: null };
-  const body = encoder.encode(JSON.stringify(head));
-  if (!fits(nc, maxMessageSize, subject, body, 0)) throw new Error("tag-store-capacity: initial head would not fit");
-  await kv.put(HEAD_KEY, body, { previousSeq: 0 });
-}
-
-/** Bind only through the trusted account connection. This does not provision or repair a missing head. */
-export async function openTagStore(nc: NatsConnection, space: string): Promise<TagStore> {
-  const bucket = bucketName(space), stream = `KV_${bucket}`, subject = `$KV.${bucket}.${HEAD_KEY}`;
-  const jsm = await jetstreamManager(nc);
-  const maxMessageSize = verifyConfig(await jsm.streams.info(stream), stream, subject);
-  const kv = await new Kvm(nc).open(bucket, { allow_direct: false });
-  const bound = { nc, jsm, kv, stream, subject, maxMessageSize };
-  await readHead(bound);
+export async function openTagStore(nc: NatsConnection, space: string, pin: TagStorePin, user: string): Promise<TagStore> {
+  const bound = await bindTagStore(nc, space, pin, { user, account: pin?.account });
   const store = {} as TagStore;
   bindings.set(store, bound);
   return store;
 }
 
-async function readHead({ jsm, stream, subject }: BoundStore): Promise<{ head: TagHead; kvRevision: number }> {
-  let message;
-  try { message = await jsm.streams.getMessage(stream, { last_by_subj: subject }); }
-  catch (cause) { throw new Error("tag-store-head-unavailable: leader could not read the tag head", { cause }); }
-  if (!message || message.subject !== subject || !positiveInteger(message.seq) || message.header?.get("KV-Operation"))
-    throw new Error("tag-store-invalid-head: wrong subject, missing revision, or KV operation marker");
-  return { head: decodeTagHead(message.data), kvRevision: message.seq };
-}
-
 export async function readObjectTags(store: TagStore, verifiedObject: VerifiedTagObject): Promise<{ revision: number; assignments: TagAssignment[] }> {
   const object = parseTagObjectKey(verifiedObject);
-  const { head } = await readHead(requireBinding(store));
+  const bound = requireBinding(store);
+  const { head } = await readTagHead(bound);
+  await assertTagPlacement(bound);
   return { revision: head.revision, assignments: head.assignments.filter(assignment => sameTagObject(assignment.object, object)) };
 }
 
-const base64Size = (length: number) => 4 * Math.ceil(length / 3);
+const digest = (body: Uint8Array) => createHash("sha256").update(body).digest("hex");
 
-/** Size the publish and the leader's base64-encoded readback. The reply envelope uses the longest
- * supported sequence/time encodings; the argument to KV is the very body measured here. */
-function fits(nc: NatsConnection, maxMessageSize: number, subject: string, body: Uint8Array, previous: number): boolean {
-  const maxPayload = nc.info?.max_payload;
-  if (!positiveInteger(maxPayload)) throw new Error("tag-store-payload-limit: broker max_payload is unavailable");
-  const h = headers();
-  h.set("Nats-Expected-Last-Subject-Sequence", String(previous));
-  const headerSize = Buffer.byteLength(h.toString());
-  const replyEnvelope = JSON.stringify({ type: "io.nats.jetstream.api.v1.stream_msg_get_response", message: {
-    subject, seq: Number.MAX_SAFE_INTEGER, data: "", time: "2000-01-01T00:00:00.000000000Z", hdrs: "",
-  } });
-  const replySize = Buffer.byteLength(replyEnvelope) + base64Size(body.byteLength) + base64Size(headerSize);
-  return body.byteLength + headerSize <= Math.min(maxPayload, maxMessageSize) && replySize <= maxPayload;
+// Search only the prefix under the observed CAS. A concurrent append either wins after that prefix or loses the same CAS.
+async function findTerminal(bound: BoundTagStore, current: TagHeadMessage, operationRef: string): Promise<TagStored | null> {
+  for (;;) {
+    const change = current.head.change;
+    if (change?.operationRef === operationRef) return storedTerminal(current.head, change);
+    if (current.message.seq === 1) {
+      if (current.head.revision !== 0 || current.attemptId !== bound.pin.incarnation)
+        throw new Error("tag-store-incarnation: invalid first head");
+      return null;
+    }
+    const previous = await readTagMessage(bound, { seq: current.message.seq - 1 });
+    if (!previous || !isTagSuccessor(bound, previous, current))
+      throw new Error("tag-store-history: missing or invalid decision predecessor");
+    current = previous;
+  }
+}
+
+export async function readTagTerminal(store: TagStore, operationRef: string): Promise<TagStored | null> {
+  const bound = requireBinding(store);
+  const terminal = await findTerminal(bound, await readTagHead(bound), operationRef);
+  await assertTagPlacement(bound);
+  return terminal;
 }
 
 function prepareWrite(input: TagWrite) {
-  const { op, expectedRevision, at, operationRef } = input;
+  const { op, expectedRevision, fixtureTimeMs, operationRef } = input;
   if (op !== "add" && op !== "remove" && op !== "set") throw new Error("tag-operation: expected add, remove or set");
   if (expectedRevision !== 0 && !positiveInteger(expectedRevision)) throw new Error("tag-revision: expected a nonnegative safe integer");
-  if (!positiveInteger(at)) throw new Error("tag-time: expected positive Unix milliseconds");
+  if (!positiveInteger(fixtureTimeMs)) throw new Error("tag-time: expected positive Unix milliseconds");
   if (typeof operationRef !== "string") throw new Error("tag-operation-reference: expected an opaque string");
   const tag = parseTag(input.tag), object = parseTagObjectKey(input.object);
   const owner = parseTagOwner(input.owner), writer = parseTagWriter(input.writer);
@@ -140,25 +109,26 @@ function prepareWrite(input: TagWrite) {
   if (op === "set" && categoryEnd === -1) throw new Error("tag-set-requires-value: expected category:value");
   const retiredWriter = input.retiredWriter === undefined ? undefined : parseAgentUid(input.retiredWriter);
   if (writer.kind === "agent" && writer.agentUid === retiredWriter) throw new Error("tag-writer: a retired writer cannot be the live writer");
-  return { op, expectedRevision, at, operationRef, tag, object, owner, writer, categoryEnd, retiredWriter };
+  return { op, expectedRevision, fixtureTimeMs, operationRef, tag, object, owner, writer, categoryEnd, retiredWriter };
 }
 
 function propose(head: TagHead, input: ReturnType<typeof prepareWrite>) {
-  const { op, tag, object, owner, writer, at, retiredWriter, categoryEnd } = input;
+  const { op, tag, object, owner, writer, fixtureTimeMs, retiredWriter, categoryEnd } = input;
   const owned = head.assignments.filter(a => sameTagObject(a.object, object) && sameTagOwner(a.writerOwner, owner));
   const existing = owned.find(a => a.tag === tag);
   const replace = existing?.addedBy.kind === "agent" && existing.addedBy.agentUid === retiredWriter;
   const desired: TagAssignment | null = op === "remove" ? null : existing && !replace ? existing : {
-    v: 1, object, tag, writerOwner: owner, addedBy: writer, addedAt: existing?.addedAt ?? at,
+    v: 1, object, tag, writerOwner: owner, addedBy: writer, addedAt: existing?.addedAt ?? fixtureTimeMs,
   };
   const category = tag.slice(0, categoryEnd + 1);
-  const removed = owned.filter(a => op === "remove" ? a === existing : op === "set" && a !== existing && a.tag.startsWith(category));
+  const removed = owned.filter(a => op === "remove" ? a === existing : op === "set" && a !== existing && a.tag.startsWith(category))
+    .sort((a, b) => a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0);
   return { desired, removed, existing, ownerCount: owned.length - removed.length + (desired !== null && !existing ? 1 : 0) };
 }
 
 function nextHead(head: TagHead, input: ReturnType<typeof prepareWrite>, plan: ReturnType<typeof propose>): TagHead {
   const { desired, removed, existing } = plan;
-  const writer = input.writer, at = input.at;
+  const { writer, fixtureTimeMs: at } = input;
   let auditSeq = head.auditSeq;
   const entries: TagAuditEntry[] = removed.map(before => ({ v: 1, seq: ++auditSeq, op: "remove", writer, at, before, after: null }));
   if (desired !== null && desired !== existing)
@@ -166,16 +136,20 @@ function nextHead(head: TagHead, input: ReturnType<typeof prepareWrite>, plan: R
   const removedSet = new Set(removed);
   const assignments = head.assignments.filter(a => !removedSet.has(a)).map(a => a === existing && desired !== null ? desired : a);
   if (desired !== null && !existing) assignments.push(desired);
-  return { v: 1, revision: head.revision + 1, auditSeq, assignments, change: { operationRef: input.operationRef, entries } };
+  const terminal = { status: "stored" as const, assignmentIndex: desired === null ? null : assignments.indexOf(desired) };
+  return { v: 2, revision: head.revision + 1, auditSeq, assignments, change: { operationRef: input.operationRef, entries, terminal } };
 }
 
-/** One pinned attempt. A physical CAS loss requires a fresh decision; after an unknown outcome,
- * reconcile the retained change by reference and predecessor. A caller must use an occurrence-
- * unique reference and must not retry an uncertain publish. */
+/** An unknown outcome is resolved by its attempt, never by submitting it again. */
 export async function writeTag(store: TagStore, request: TagWrite): Promise<TagWriteResult> {
   const input = prepareWrite(request);
   const bound = requireBinding(store);
-  const { head, kvRevision } = await readHead(bound);
+  await assertTagPlacement(bound);
+  const current = await readTagHead(bound);
+  const { head, message, attemptId: previousId } = current;
+  const replay = await findTerminal(bound, current, input.operationRef);
+  await assertTagPlacement(bound);
+  if (replay !== null) return replay;
   if (head.revision !== input.expectedRevision) return { status: "refused", reason: "stale-revision", revision: head.revision };
   const plan = propose(head, input);
   const { desired, removed, existing, ownerCount } = plan;
@@ -183,17 +157,47 @@ export async function writeTag(store: TagStore, request: TagWrite): Promise<TagW
     return { status: "unchanged", revision: head.revision, assignment: desired, removed };
   if (ownerCount > MAX_TAGS_PER_OWNER) return { status: "refused", reason: "tag-owner-quota", revision: head.revision };
   const next = nextHead(head, input, plan);
-  if (!positiveInteger(next.revision) || !positiveInteger(next.auditSeq))
+  if (!positiveInteger(next.revision) || !positiveInteger(next.auditSeq) || !positiveInteger(message.seq + 1))
     return { status: "refused", reason: "tag-store-sequence-exhausted", revision: head.revision };
-  const body = encoder.encode(JSON.stringify(next));
-  if (!fits(bound.nc, bound.maxMessageSize, bound.subject, body, kvRevision))
-    return { status: "refused", reason: "tag-store-capacity", revision: head.revision };
-  const unknown: TagWriteResult = { status: "unknown", operationRef: input.operationRef, previousKvRevision: kvRevision };
+  const body = tagEncoder.encode(JSON.stringify(next)), attemptId = randomUUID();
+  const h = tagAppendHeaders(bound.pin.stream, attemptId, message.seq, previousId);
+  if (!tagAppendFits(bound, body, h)) return { status: "refused", reason: "tag-store-capacity", revision: head.revision };
+  const attempt = {
+    pin: Object.freeze({ ...bound.pin }), operationRef: input.operationRef, attemptId, intendedDigest: digest(body),
+    previous: Object.freeze({ seq: message.seq, revision: head.revision, attemptId: previousId, digest: digest(message.data) }),
+  };
   try {
-    const revision = await bound.kv.update(HEAD_KEY, body, kvRevision);
-    if (!positiveInteger(revision) || revision <= kvRevision) return unknown;
+    const ack = await bound.jsm.jetstream().publish(bound.subject, body, { headers: h, retries: 1 });
+    if (!ack.duplicate && ack.stream === bound.pin.stream && ack.seq === message.seq + 1)
+      return storedTerminal(next, next.change!);
   } catch (error) {
-    return isCasLoss(error) ? { status: "cas-lost" } : unknown;
+    if (isCasLoss(error)) return { status: "cas-lost" };
   }
-  return { status: "stored", revision: next.revision, assignment: desired, removed };
+  return { status: "unknown", attempt: Object.freeze(attempt) };
+}
+
+/** A verified different successor fences only this append. The original owner must revalidate before a new CAS. */
+export async function resolveTagAttempt(store: TagStore, attempt: TagAttempt): Promise<
+  { status: "committed"; terminal: TagStored } | { status: "cas-lost" } | { status: "unresolved" }
+> {
+  const bound = requireBinding(store), { pin } = bound;
+  const unresolved = { status: "unresolved" } as const;
+  if (attempt.pin.account !== pin.account || attempt.pin.stream !== pin.stream || attempt.pin.created !== pin.created
+    || attempt.pin.incarnation !== pin.incarnation) return unresolved;
+  try {
+    await assertTagPlacement(bound);
+    const previous = await readTagMessage(bound, { seq: attempt.previous.seq });
+    if (!previous || previous.message.seq !== attempt.previous.seq || previous.head.revision !== attempt.previous.revision
+      || previous.attemptId !== attempt.previous.attemptId || digest(previous.message.data) !== attempt.previous.digest) return unresolved;
+    const successor = await readTagMessage(bound, { seq: attempt.previous.seq + 1 });
+    await assertTagPlacement(bound);
+    if (!successor || !isTagSuccessor(bound, previous, successor)) return unresolved;
+    if (successor.attemptId !== attempt.attemptId) return { status: "cas-lost" };
+    const { head, message } = successor;
+    if (head.revision !== previous.head.revision + 1 || head.change?.operationRef !== attempt.operationRef
+      || digest(message.data) !== attempt.intendedDigest) return unresolved;
+    return { status: "committed", terminal: storedTerminal(head, head.change) };
+  } catch {
+    return unresolved;
+  }
 }

@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { credsFromJwt, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
+import { createHash, randomUUID } from "node:crypto";
+import { BROKER_USER_INFO_SUBJECT, credsFromJwt, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { jetstreamManager, type JetStreamManager, type MsgRequest } from "@nats-io/jetstream";
+import { jetstreamManager, PubHeaders, type JetStreamManager, type MsgRequest } from "@nats-io/jetstream";
 import { encodeUser } from "@nats-io/jwt";
 import { Kvm } from "@nats-io/kv";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
-import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { connect, headers, type NatsConnection } from "@nats-io/transport-node";
 import {
-  initializeTagStore, openTagStore, readObjectTags, writeTag, type TagStore, type TagWrite, type TagWriteResult,
+  initializeTagStore, openTagStore, readObjectTags, readTagTerminal, resolveTagAttempt, writeTag,
+  type TagAttempt, type TagStore, type TagStorePin, type TagWrite, type TagWriteResult,
 } from "../src/tag-store.js";
-import * as tagStore from "../src/tag-store.js";
 import {
   parseTag, parseTagObjectKey, type TagAssignment, type TagAuditEntry, type TagObjectKey,
   type VerifiedRetiredTagWriter, type VerifiedTagObject, type VerifiedTagOwner, type VerifiedTagWriter,
@@ -35,54 +35,64 @@ const otherObject = ({ kind: "person", id: bob } as TagObjectKey) as VerifiedTag
 const firstTime = 1000;
 
 type Fixture = { store: TagStore; nc: NatsConnection; jsm: JetStreamManager; bucket: string; subject: string; stream: string };
-type Scope = Fixture & { admin: NatsConnection; peer: NatsConnection; space: string };
-type ExpectedChange = { operationRef: string; entries: TagAuditEntry[] };
-const { readTagTerminal, resolveTagAttempt } = tagStore as typeof tagStore & {
-  readTagTerminal: (store: TagStore, operationRef: string) => Promise<unknown>;
-  resolveTagAttempt: (store: TagStore, attempt: unknown) => Promise<unknown>;
+type Dialed = { nc: NatsConnection; user: string };
+type Scope = Fixture & { admin: Dialed; peer: Dialed; space: string; pin: TagStorePin };
+type ExpectedChange = {
+  operationRef: string;
+  entries: TagAuditEntry[];
+  desired: TagAssignment | null;
 };
 
-async function dial(publish: string[]): Promise<NatsConnection> {
+async function dial(publish: string[]): Promise<Dialed> {
   const id = newIdentity();
   const jwt = await encodeUser("tag-store-fixture", fromPublic(id.id), fromPublic(account.auth.account.pub), {
-    pub: { allow: publish }, sub: { allow: [`_INBOX_${id.id}.>`] },
+    pub: { allow: [...publish, BROKER_USER_INFO_SUBJECT] }, sub: { allow: [`_INBOX_${id.id}.>`] },
   }, { signer: fromSeed(new TextEncoder().encode(account.auth.account.signingSeed)), exp: Math.floor(Date.now() / 1000) + 600 });
-  return connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: credsFromJwt(jwt, id), tls: false }), reconnect: false });
+  const nc = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: credsFromJwt(jwt, id), tls: false }), reconnect: false });
+  return { nc, user: id.id };
 }
 
-async function cell(observer: JetStreamManager, admin: NatsConnection, name: string, run: (f: Scope) => Promise<void>): Promise<void> {
+async function cell(observer: JetStreamManager, admin: Dialed, name: string, run: (f: Scope) => Promise<void>): Promise<void> {
   const space = `${account.space}-${suite.passed() + suite.failed()}`;
   const bucket = `cotal_tags_${space}`, stream = `KV_${bucket}`, subject = `$KV.${bucket}.${headKey}`;
   const grants = ["$JS.API.INFO", `$JS.API.STREAM.INFO.${stream}`, `$JS.API.STREAM.MSG.GET.${stream}`, subject];
-  let nc: NatsConnection | undefined, peer: NatsConnection | undefined;
+  let caller: Dialed | undefined, peer: Dialed | undefined;
   try {
-    await initializeTagStore(admin, space, maxMessageSize);
-    nc = await dial(grants);
+    const pin = await initializeTagStore(admin.nc, space, maxMessageSize, { user: admin.user, account: account.accountPublicKey });
+    caller = await dial(grants);
     peer = await dial(grants);
-    await run({ store: await openTagStore(nc, space), nc, jsm: observer, bucket, subject, stream, admin, peer, space });
+    const store = await openTagStore(caller.nc, space, pin, caller.user);
+    await run({ store, nc: caller.nc, jsm: observer, bucket, subject, stream, admin, peer, space, pin });
     suite.check(name, true);
   } catch (error) {
     suite.check(name, false, error instanceof Error ? error.stack : error);
   } finally {
-    await nc?.close();
-    await peer?.close();
+    await caller?.nc.close();
+    await peer?.nc.close();
   }
 }
 
 function request(operationRef: string, expectedRevision: number, tag: string, fields: Partial<TagWrite> = {}): TagWrite {
-  return { op: "add", object, owner: alice, writer: person(alice), tag, at: firstTime, operationRef, expectedRevision, ...fields };
+  return { op: "add", object, owner: alice, writer: person(alice), tag, fixtureTimeMs: firstTime, operationRef, expectedRevision, ...fields };
 }
 
-function assignment(input: TagWrite, addedAt = input.at): TagAssignment {
+function assignment(input: TagWrite, addedAt = input.fixtureTimeMs): TagAssignment {
   return { v: 1, object: input.object, tag: input.tag, writerOwner: input.owner, addedBy: input.writer, addedAt };
 }
 
 function audit(input: TagWrite, seq: number, before: TagAssignment | null, after: TagAssignment | null): TagAuditEntry {
-  return { v: 1, seq, op: after === null ? "remove" : "write", writer: input.writer, at: input.at, before, after };
+  return { v: 1, seq, op: after === null ? "remove" : "write", writer: input.writer, at: input.fixtureTimeMs, before, after };
 }
 
 function change(input: TagWrite, ...entries: TagAuditEntry[]): ExpectedChange {
-  return { operationRef: input.operationRef, entries };
+  return { operationRef: input.operationRef, entries, desired: entries.at(-1)!.after };
+}
+
+function storedChange(change: ExpectedChange, assignments: TagAssignment[]) {
+  const { desired, ...event } = change;
+  const assignmentIndex = desired === null ? null : assignments.findIndex(assignment => JSON.stringify(assignment) === JSON.stringify(desired));
+  assert.notEqual(assignmentIndex, -1);
+  return { ...event, terminal: { status: "stored", assignmentIndex } };
 }
 
 function result(revision: number, current: TagAssignment | null, removed: TagAssignment[] = [], status = "stored") {
@@ -104,22 +114,22 @@ async function checkState(f: Fixture, assignments: TagAssignment[], changes: Exp
   const info = await f.jsm.streams.info(f.stream);
   assert.equal(info.state.messages, 1 + changes.length + physicalCopies);
   const initial = await stored(f, { seq: 1 });
-  assert.deepEqual(initial.json(), { v: 1, revision: 0, auditSeq: 0, assignments: [], change: null });
+  assert.deepEqual(initial.json(), { v: 2, revision: 0, auditSeq: 0, assignments: [], change: null });
   let revision = 0, auditCount = 0;
   for (let seq = 2; seq <= info.state.last_seq; seq++) {
     const raw = await stored(f, { seq });
-    const head = raw.json<{ revision: number; auditSeq: number; change: ExpectedChange }>();
+    const head = raw.json<{ revision: number; auditSeq: number; assignments: TagAssignment[]; change: unknown }>();
     if (head.revision === revision) continue;
     assert.equal(head.revision, ++revision);
     const expected = changes[revision - 1]!;
-    assert.deepEqual(head.change, expected);
+    assert.deepEqual(head.change, storedChange(expected, head.assignments));
     auditCount += expected.entries.length;
     assert.equal(head.auditSeq, auditCount);
   }
   assert.equal(revision, changes.length);
   assert.equal(auditCount, changes.reduce((count, item) => count + item.entries.length, 0));
   assert.deepEqual((await stored(f)).json(), {
-    v: 1, revision, auditSeq: auditCount, assignments, change: changes.at(-1) ?? null,
+    v: 2, revision, auditSeq: auditCount, assignments, change: changes.length ? storedChange(changes.at(-1)!, assignments) : null,
   });
   const targets = new Map([object, otherObject, ...assignments.map(entry => entry.object as VerifiedTagObject)]
     .map(target => [JSON.stringify(target), target]));
@@ -203,13 +213,13 @@ async function identical(f: Scope) {
   const add = request("add", 0, "tag");
   const a = assignment(add);
   await checkWrite(f.store, add, result(1, a));
-  await checkWrite(f.store, request("again", 1, "tag", { writer: agent, at: firstTime + 1 }), result(1, a, [], "unchanged"));
+  await checkWrite(f.store, request("again", 1, "tag", { writer: agent, fixtureTimeMs: firstTime + 1 }), result(1, a, [], "unchanged"));
   await checkState(f, [a], [change(add, audit(add, 1, null, a))]);
 }
 
 async function removeAdd(f: Scope) {
-  const add = request("add", 0, "tag"), remove = request("remove", 1, "tag", { op: "remove", writer: person(bob), at: 1100 });
-  const readd = request("readd", 2, "tag", { at: 1200 });
+  const add = request("add", 0, "tag"), remove = request("remove", 1, "tag", { op: "remove", writer: person(bob), fixtureTimeMs: 1100 });
+  const readd = request("readd", 2, "tag", { fixtureTimeMs: 1200 });
   const a = assignment(add), b = assignment(readd);
   await checkWrite(f.store, add, result(1, a));
   await checkWrite(f.store, remove, result(2, null, [a]));
@@ -244,8 +254,7 @@ async function quota(f: Scope) {
 }
 
 async function race(f: Scope, reversed: boolean) {
-  const space = f.bucket.slice("cotal_tags_".length);
-  const competitor = await openTagStore(f.peer, space);
+  const competitor = await openTagStore(f.peer.nc, f.space, f.pin, f.peer.user);
   const a = request("alice", 0, "x"), b = request("bob", 0, "y", { owner: bob, writer: person(bob) });
   const [winner, loser] = reversed ? [b, a] : [a, b];
   const first = assignment(winner), second = assignment(loser);
@@ -261,8 +270,12 @@ async function physicalOnly(f: Scope) {
   const input = request("first", 0, "x"), a = assignment(input);
   const lost = await duringPublish(f, input, async () => {
     const old = await stored(f);
-    const kv = await new Kvm(f.peer).open(f.bucket, { allow_direct: false });
-    await kv.update(headKey, old.data, old.seq);
+    const h = headers();
+    h.set(PubHeaders.ExpectedStreamHdr, f.stream);
+    h.set(PubHeaders.ExpectedLastSubjectSequenceHdr, String(old.seq));
+    h.set(PubHeaders.ExpectedLastMsgIdHdr, old.header!.get(PubHeaders.MsgIdHdr));
+    h.set(PubHeaders.MsgIdHdr, randomUUID());
+    await (await jetstreamManager(f.peer.nc)).jetstream().publish(f.subject, old.data, { headers: h });
   });
   assert.deepEqual(lost, { status: "cas-lost" });
   await checkState(f, [], [], 1);
@@ -282,12 +295,12 @@ async function setValues(f: Scope) {
   const changes = inputs.map((input, i) => change(input, audit(input, i + 1, null, records[i]!)));
   for (const [i, input] of inputs.entries()) await checkWrite(f.store, input, result(i + 1, records[i]!));
   const [red, blue, bare, foreign, otherCategory] = records as [TagAssignment, TagAssignment, TagAssignment, TagAssignment, TagAssignment];
-  const keep = request("keep-blue", 5, "team:blue", { op: "set", at: 1100, writer: agent });
+  const keep = request("keep-blue", 5, "team:blue", { op: "set", fixtureTimeMs: 1100, writer: agent });
   await checkWrite(f.store, keep, result(6, blue, [red]));
-  changes.push(change(keep, audit(keep, 6, red, null)));
+  changes.push({ ...change(keep, audit(keep, 6, red, null)), desired: blue });
   await checkState(f, [blue, bare, foreign, otherCategory], changes);
   await checkWrite(f.store, { ...keep, expectedRevision: 6, operationRef: "keep-again" }, result(6, blue, [], "unchanged"));
-  const replace = request("replace", 6, "team:green", { op: "set", at: 1200 });
+  const replace = request("replace", 6, "team:green", { op: "set", fixtureTimeMs: 1200 });
   const green = assignment(replace);
   await checkWrite(f.store, replace, result(7, green, [blue]));
   changes.push(change(replace, audit(replace, 7, blue, null), audit(replace, 8, null, green)));
@@ -299,30 +312,38 @@ async function interruptedSet(f: Scope) {
   await checkWrite(f.store, add, result(1, a));
   const attempt = request("interrupted-set", 1, "team:new", { op: "set" });
   const expected = [change(add, audit(add, 1, null, a))];
-  assert.deepEqual(await duringPublish(f, attempt, () => checkState(f, [a], expected), "interrupt"), {
-    status: "unknown", operationRef: attempt.operationRef, previousKvRevision: 2,
-  });
+  const interrupted = await duringPublish(f, attempt, () => checkState(f, [a], expected), "interrupt");
+  assert.equal(interrupted.status, "unknown");
+  assertAttempt(f, interrupted.attempt, attempt.operationRef, await stored(f), 1);
   await checkState(f, [a], expected);
 }
 
 async function retiredWriter(f: Scope) {
   const add = request("old-writer", 0, "tag", { writer: agent });
-  const replace = request("new-writer", 1, "tag", { retiredWriter: retiredId, at: 1100 });
-  const before = assignment(add), after = assignment(replace, add.at);
+  const replace = request("new-writer", 1, "tag", { retiredWriter: retiredId, fixtureTimeMs: 1100 });
+  const before = assignment(add), after = assignment(replace, add.fixtureTimeMs);
   await checkWrite(f.store, add, result(1, before));
   await checkWrite(f.store, replace, result(2, after));
   await checkState(f, [after], [change(add, audit(add, 1, null, before)), change(replace, audit(replace, 2, before, after))]);
+}
+
+function assertAttempt(f: Scope, attempt: TagAttempt, operationRef: string, previous: Awaited<ReturnType<typeof stored>>, revision: number) {
+  assert.match(attempt.attemptId, /^[0-9a-f-]{36}$/);
+  assert.match(attempt.intendedDigest, /^[0-9a-f]{64}$/);
+  assert.deepEqual(attempt, { pin: f.pin, operationRef, attemptId: attempt.attemptId, intendedDigest: attempt.intendedDigest,
+    previous: { seq: previous.seq, revision, attemptId: previous.header!.get(PubHeaders.MsgIdHdr),
+      digest: createHash("sha256").update(previous.data).digest("hex") } });
 }
 
 async function lostAck(f: Scope) {
   const add = request("opaque:original\u0000←", 0, "x"), a = assignment(add);
   const reply = await duringPublish(f, add, async () => {}, "lose-ack");
   assert.equal(reply.status, "unknown");
-  assert.deepEqual(reply, { status: "unknown", operationRef: add.operationRef, previousKvRevision: 1 });
+  assertAttempt(f, reply.attempt, add.operationRef, await stored(f, { seq: 1 }), 0);
   const remove = request("next", 1, "x", { op: "remove" });
   await checkWrite(f.store, remove, result(2, null, [a]));
-  const committed = await stored(f, { seq: reply.previousKvRevision + 1 });
-  assert.deepEqual(committed.json<{ change: unknown }>().change, change(add, audit(add, 1, null, a)));
+  const committed = await stored(f, { seq: reply.attempt.previous.seq + 1 });
+  assert.deepEqual(committed.json<{ change: unknown }>().change, storedChange(change(add, audit(add, 1, null, a)), [a]));
   await checkState(f, [], [change(add, audit(add, 1, null, a)), change(remove, audit(remove, 2, a, null))]);
 }
 
@@ -333,7 +354,7 @@ async function capacity(f: Scope) {
     const owner = ["\u0001".repeat(1024), `${i}`.padEnd(1024, "\u0002")] as const as VerifiedTagOwner;
     const input = request(`capacity-${i}`, i, "x", { object: bigObject, owner, writer: person(owner) });
     const a = assignment(input), event = change(input, audit(input, i + 1, null, a));
-    const candidate = Buffer.byteLength(JSON.stringify({ v: 1, revision: i + 1, auditSeq: i + 1, assignments: [...assignments, a], change: event }));
+    const candidate = Buffer.byteLength(JSON.stringify({ v: 2, revision: i + 1, auditSeq: i + 1, assignments: [...assignments, a], change: storedChange(event, [...assignments, a]) }));
     const outcome = await writeTag(f.store, input);
     if (outcome.status === "refused") {
       assert.deepEqual(outcome, { status: "refused", reason: "tag-store-capacity", revision: i });
@@ -353,7 +374,7 @@ async function capacity(f: Scope) {
 }
 
 async function malformed(f: Scope) {
-  const kv = await new Kvm(f.peer).open(f.bucket, { allow_direct: false });
+  const kv = await new Kvm(f.peer.nc).open(f.bucket, { allow_direct: false });
   const old = await stored(f);
   const bad = JSON.stringify({ ...old.json<object>(), assignments: [{ v: 1, object, tag: "x", addedBy: person(alice), addedAt: firstTime }] });
   await kv.update(headKey, bad, old.seq);
@@ -361,7 +382,7 @@ async function malformed(f: Scope) {
   await assert.rejects(writeTag(f.store, request("bad-head", 0, "x")), /tag-store-invalid-head/);
   assert.equal((await f.jsm.streams.info(f.stream)).state.messages, 2);
   assert.equal((await stored(f)).string(), bad);
-  assert.deepEqual(old.json(), { v: 1, revision: 0, auditSeq: 0, assignments: [], change: null });
+  assert.deepEqual(old.json(), { v: 2, revision: 0, auditSeq: 0, assignments: [], change: null });
 }
 
 async function sortedSet(f: Scope) {
@@ -385,7 +406,7 @@ async function replayTerminal(f: Scope) {
   await checkWrite(f.store, a, result(2, second));
   await checkWrite(f.store, set, terminal);
   await checkWrite(f.store, remove, result(4, null, [desired]));
-  const reopened = await openTagStore(f.peer, f.space);
+  const reopened = await openTagStore(f.peer.nc, f.space, f.pin, f.peer.user);
   await checkWrite(reopened, set, terminal);
   await checkWrite(reopened, { ...set, expectedRevision: 4 }, terminal);
   assert.deepEqual(await readTagTerminal(reopened, set.operationRef), terminal);
@@ -423,7 +444,7 @@ async function shrinkingSetCapacity(f: Scope) {
   const set = request("shrink", 5, "team:new", { ...fields, op: "set" });
   const desired = assignment(set);
   const entries = [...assignments.map((a, i) => audit(set, 6 + i, a, null)), audit(set, 11, null, desired)];
-  const candidate = Buffer.byteLength(JSON.stringify({ v: 1, revision: 6, auditSeq: 11, assignments: [desired], change: change(set, ...entries) }));
+  const candidate = Buffer.byteLength(JSON.stringify({ v: 2, revision: 6, auditSeq: 11, assignments: [desired], change: storedChange(change(set, ...entries), [desired]) }));
   assert.ok(candidate > maxMessageSize);
   await checkWrite(f.store, set, { status: "refused", reason: "tag-store-capacity", revision: 5 });
   assert.equal(await readTagTerminal(f.store, set.operationRef), null);
@@ -432,10 +453,10 @@ async function shrinkingSetCapacity(f: Scope) {
 }
 
 async function smallStreamCapacity(f: Scope) {
-  const manager = await jetstreamManager(f.admin);
+  const manager = await jetstreamManager(f.admin.nc);
   const old = await manager.streams.update(f.stream, { max_msg_size: 1_000 });
   assert.equal(old.config.max_msg_size, 1_000);
-  const reopened = await openTagStore(f.peer, f.space);
+  const reopened = await openTagStore(f.peer.nc, f.space, f.pin, f.peer.user);
   const first = request("small", 0, "x"), a = assignment(first);
   await checkWrite(reopened, first, result(1, a));
   const tooBig = request("big", 1, "x", { object: channel("x".repeat(600)) });
@@ -457,7 +478,7 @@ async function heldAtBound(f: Scope) {
     assignments.push(a);
     changes.push(change(add, audit(add, i + 1, null, a)));
   }
-  const peer = await openTagStore(f.peer, f.space);
+  const peer = await openTagStore(f.peer.nc, f.space, f.pin, f.peer.user);
   const remove = request("admitted-remove", 5, "x", { op: "remove", object, owner: large(0).owner });
   assert.deepEqual(await duringPublish(f, remove, async () => {
     await checkWrite(peer, large(5), { status: "refused", reason: "tag-store-capacity", revision: 5 });
@@ -471,14 +492,15 @@ async function heldAtBound(f: Scope) {
 async function resolveLost(f: Scope, winner: "this" | "other" | "none") {
   const add = request("attempted", 0, "x"), a = assignment(add);
   const other = request("other-attempt", 0, "y"), b = assignment(other);
-  const peer = await openTagStore(f.peer, f.space);
+  const peer = await openTagStore(f.peer.nc, f.space, f.pin, f.peer.user);
   let intended = "";
   const resultAfterLoss = await duringPublish(f, add, async () => {
     if (winner === "other") await checkWrite(peer, other, result(1, b));
   }, winner === "this" ? "lose-ack" : "interrupt", body => { intended = createHash("sha256").update(body).digest("hex"); });
   assert.equal(resultAfterLoss.status, "unknown");
-  const { attempt } = resultAfterLoss as unknown as { attempt: { intendedDigest: string } };
-  assert.equal(attempt?.intendedDigest, intended);
+  const { attempt } = resultAfterLoss;
+  assertAttempt(f, attempt, add.operationRef, await stored(f, { seq: 1 }), 0);
+  assert.equal(attempt.intendedDigest, intended);
   if (winner === "this") {
     const remove = request("remove-after-ack-loss", 1, "x", { op: "remove" });
     await checkWrite(peer, remove, result(2, null, [a]));
@@ -511,8 +533,7 @@ async function gapInSuccessors(f: Scope) {
     return original.call(this, subject, body, options);
   };
   try {
-    const { attempt } = lost as unknown as { attempt: unknown };
-    assert.deepEqual(await resolveTagAttempt(f.store, attempt), { status: "unresolved" });
+    assert.deepEqual(await resolveTagAttempt(f.store, lost.attempt), { status: "unresolved" });
   } finally { f.nc.request = original; }
   await checkState(f, [a, b], [change(add, audit(add, 1, null, a)), change(next, audit(next, 2, null, b))]);
 }
@@ -522,15 +543,15 @@ async function replacedStream(f: Scope) {
   const reply = await duringPublish(f, add, async () => {}, "interrupt");
   assert.equal(reply.status, "unknown");
   await checkState(f, [], []);
-  const manager = await jetstreamManager(f.admin);
+  const manager = await jetstreamManager(f.admin.nc);
   const original = await manager.streams.info(f.stream);
   assert.equal(await manager.streams.delete(f.stream), true);
   const replacement = await manager.streams.add(original.config);
   assert.notEqual(replacement.created, original.created);
-  await assert.rejects(initializeTagStore(f.admin, f.space, maxMessageSize), /tag-store-(already-provisioned|incarnation)/);
-  assert.deepEqual(await resolveTagAttempt(f.store, (reply as unknown as { attempt: unknown }).attempt), { status: "unresolved" });
+  await assert.rejects(initializeTagStore(f.admin.nc, f.space, maxMessageSize, { user: f.admin.user, account: account.accountPublicKey }), /tag-store-(already-provisioned|incarnation)/);
+  assert.deepEqual(await resolveTagAttempt(f.store, reply.attempt), { status: "unresolved" });
   await assert.rejects(writeTag(f.store, add), /tag-store-incarnation/);
-  await assert.rejects(openTagStore(f.peer, f.space), /tag-store-incarnation/);
+  await assert.rejects(openTagStore(f.peer.nc, f.space, f.pin, f.peer.user), /tag-store-incarnation/);
   assert.equal((await manager.streams.info(f.stream)).state.messages, 0);
 }
 
@@ -564,15 +585,15 @@ const cells: [string, (f: Scope) => Promise<void>][] = [
   ["A replacement under the same name is refused and never filled in", replacedStream],
 ];
 
-let admin: NatsConnection | undefined, observer: NatsConnection | undefined;
+let admin: Dialed | undefined, observer: Dialed | undefined;
 try {
   admin = await dial(["$JS.API.INFO", "$JS.API.STREAM.INFO.*", "$JS.API.STREAM.CREATE.*", "$JS.API.STREAM.UPDATE.*", "$JS.API.STREAM.DELETE.*", "$KV.>"]);
   observer = await dial(["$JS.API.INFO", "$JS.API.STREAM.INFO.*", "$JS.API.STREAM.MSG.GET.*"]);
-  const jsm = await jetstreamManager(observer);
+  const jsm = await jetstreamManager(observer.nc);
   for (const [name, run] of cells) await cell(jsm, admin, name, run);
 } finally {
-  await admin?.close();
-  await observer?.close();
+  await admin?.nc.close();
+  await observer?.nc.close();
   await fx.close();
   const count = suite.passed() + suite.failed();
   if (count !== 27) suite.check(`cell count: ran ${count}, expected 27`, false);

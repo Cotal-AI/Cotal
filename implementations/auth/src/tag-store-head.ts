@@ -4,12 +4,23 @@ import {
 } from "./tag-store-records.js";
 
 export type TagHead = {
-  v: 1;
+  v: 2;
   revision: number;
   auditSeq: number;
   assignments: TagAssignment[];
-  change: { operationRef: string; entries: TagAuditEntry[] } | null;
+  change: { operationRef: string; entries: TagAuditEntry[]; terminal: { status: "stored"; assignmentIndex: number | null } } | null;
 };
+
+export type TagStored = { status: "stored"; revision: number; assignment: TagAssignment | null; removed: TagAssignment[] };
+
+export function storedTerminal(head: TagHead, change: NonNullable<TagHead["change"]>): TagStored {
+  const { status, assignmentIndex } = change.terminal;
+  return {
+    status, revision: head.revision,
+    assignment: assignmentIndex === null ? null : head.assignments[assignmentIndex]!,
+    removed: change.entries.flatMap(entry => entry.op === "remove" && entry.before !== null ? [entry.before] : []),
+  };
+}
 
 export const MAX_TAGS_PER_OWNER = 64;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -43,13 +54,32 @@ function readAuditEntry(raw: unknown, seq: number): TagAuditEntry {
   return { v: 1, seq, op: "write", writer, at: raw.at, before, after };
 }
 
-function readChange(raw: unknown, auditSeq: number): NonNullable<TagHead["change"]> {
-  if (!closedFields(raw, "operationRef", "entries") || typeof raw.operationRef !== "string" || !Array.isArray(raw.entries)
+function readChange(raw: unknown, auditSeq: number, assignments: TagAssignment[]): NonNullable<TagHead["change"]> {
+  if (!closedFields(raw, "operationRef", "entries", "terminal") || typeof raw.operationRef !== "string" || !Array.isArray(raw.entries)
     || raw.entries.length === 0 || raw.entries.length > MAX_TAGS_PER_OWNER + 1 || raw.entries.length > auditSeq)
     throw new Error("tag-audit-group: invalid operation reference or entry count");
   const firstSeq = auditSeq - raw.entries.length + 1;
   const entries = raw.entries.map((entry, i) => readAuditEntry(entry, firstSeq + i));
-  return { operationRef: raw.operationRef, entries };
+  const terminal = raw.terminal;
+  if (!closedFields(terminal, "status", "assignmentIndex") || terminal.status !== "stored")
+    throw new Error("tag-terminal: missing stored outcome");
+  const { assignmentIndex } = terminal;
+  const last = entries.at(-1)!;
+  if (assignmentIndex === null) {
+    if (last.after !== null || entries.length !== 1) throw new Error("tag-terminal: unexpected null resulting assignment");
+  } else {
+    if (typeof assignmentIndex !== "number" || !Number.isSafeInteger(assignmentIndex) || assignmentIndex < 0 || assignmentIndex >= assignments.length)
+      throw new Error("tag-terminal: invalid resulting assignment reference");
+    const assignment = assignments[assignmentIndex]!;
+    const before = (last.after ?? last.before)!;
+    if (last.after !== null ? JSON.stringify(assignment) !== JSON.stringify(last.after) :
+      !sameTagObject(before.object, assignment.object) || !sameTagOwner(before.writerOwner, assignment.writerOwner)
+      || !assignment.tag.includes(":") || entries.some(entry => {
+        const tag = entry.before!.tag;
+        return !tag.startsWith(assignment.tag.slice(0, assignment.tag.indexOf(":") + 1));
+      })) throw new Error("tag-terminal: inconsistent resulting assignment");
+  }
+  return { operationRef: raw.operationRef, entries, terminal: { status: "stored", assignmentIndex } };
 }
 
 function assignmentIdentity(a: TagAssignment): string {
@@ -77,17 +107,17 @@ export function decodeTagHead(bytes: Uint8Array): TagHead {
     const raw: unknown = JSON.parse(text);
     // The writer uses JSON.stringify. A re-encoding mismatch catches duplicate keys or a foreign encoding.
     if (JSON.stringify(raw) !== text) throw new Error("unsupported head encoding");
-    if (!closedFields(raw, "v", "revision", "auditSeq", "assignments", "change") || raw.v !== 1 || !Array.isArray(raw.assignments))
+    if (!closedFields(raw, "v", "revision", "auditSeq", "assignments", "change") || raw.v !== 2 || !Array.isArray(raw.assignments))
       throw new Error("unsupported head schema");
     if (raw.revision === 0 && raw.auditSeq === 0 && raw.change === null && raw.assignments.length === 0)
-      return { v: 1, revision: 0, auditSeq: 0, assignments: [], change: null };
+      return { v: 2, revision: 0, auditSeq: 0, assignments: [], change: null };
     if (!positiveInteger(raw.revision) || !positiveInteger(raw.auditSeq) || raw.auditSeq < raw.revision)
       throw new Error("invalid tag revision or audit sequence");
     const assignments = readAssignments(raw.assignments);
-    const change = readChange(raw.change, raw.auditSeq);
+    const change = readChange(raw.change, raw.auditSeq, assignments);
     if (raw.auditSeq - change.entries.length < raw.revision - 1) throw new Error("tag-audit-group: invalid starting sequence");
     assertChangeProjection(assignments, change.entries);
-    return { v: 1, revision: raw.revision, auditSeq: raw.auditSeq, assignments, change };
+    return { v: 2, revision: raw.revision, auditSeq: raw.auditSeq, assignments, change };
   } catch (cause) {
     throw new Error("tag-store-invalid-head: cannot read the complete tag head", { cause });
   }
