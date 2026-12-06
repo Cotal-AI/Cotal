@@ -36,7 +36,10 @@ function liveBridgeProcesses(survivors: ProcessEntry[], bridgePid: number, bridg
 }
 
 export function assertNoBridgeSurvivors(label: string, survivors: ProcessEntry[], bridgePid: number, bridgeExited: boolean): void {
-  assert.deepEqual(liveBridgeProcesses(survivors, bridgePid, bridgeExited), [], `${label} left processes running after the bridge exited`);
+  const live = liveBridgeProcesses(survivors, bridgePid, bridgeExited);
+  assert.equal(live.length, 0, `${label} left processes running after the bridge exited: ${JSON.stringify(
+    live.map(({ pid, parentPid, name, startedAt }) => ({ pid, parentPid, name, startedAt })),
+  )}`);
 }
 
 /** Record process ancestry while the bridge is open; parent PIDs survive in Windows after exit. */
