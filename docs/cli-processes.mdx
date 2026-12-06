@@ -1634,8 +1634,12 @@ read is another shutdown observation, not proof of absence. Removal still requir
 absence and lifetime exclusion. Other identity refusals retain the source and receipt.
 
 On Linux, `install`, `--dry-run` included, needs the intended user's running user manager.
-When `XDG_RUNTIME_DIR` is absent, daemon commands use `/run/user/<effective uid>` only if it already
-exists as a real directory owned by that user with mode 0700. They never create or repair it.
+When `XDG_RUNTIME_DIR` is absent, or names a path that is not a directory, does not exist or is too long
+for the socket, daemon commands use `/run/user/<effective uid>` only if it already exists as a real
+directory owned by that user with mode 0700. They never create or repair it. The service, the command
+line and the app's bridge all apply this one rule, so they reach the same socket. When the service
+replaces the variable it logs one line saying which directory it used. With no such directory the
+refusal is `NO_RUNTIME_DIR`.
 The validated runtime is also passed to native user-service tools, so non-login sessions can reach
 the existing manager without exporting runtime variables.
 It reads that user from `USER`, or from `LOGNAME` when `USER` is unset, and the user manager's config

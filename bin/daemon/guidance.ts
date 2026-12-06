@@ -32,7 +32,7 @@ const REFUSAL: Record<EndpointProblemCode, { code: "UNSUPPORTED" | "TARGET_UNAVA
 export function daemonEndpointFailure(e: EndpointRefusal, home?: string): CommandFailure {
   const r = REFUSAL[e.code];
   const remedy = e.remedy ?? (typeof r.remedy === "function" ? r.remedy(home) : r.remedy);
-  return new CommandFailure("refused", r.code, e.message, { ...(remedy ? { remedy } : {}), native: { code: e.code } });
+  return new CommandFailure("refused", r.code, e.message, { ...(remedy ? { remedy } : {}), native: { code: e.code, ...(e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}) } });
 }
 
 /** An unavailable systemd installation is different from an unreachable systemd user manager. */
