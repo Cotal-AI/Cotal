@@ -182,8 +182,9 @@ overlap share the same daily record. `cotal docs` leaves that event for another 
 can run without reading the extension inventory. If another process is still creating the install
 ID, the command runs without sending telemetry. Each event
 is one `POST` of JSON, `content-type: application/json`, to `https://cotal.ai/v1/telemetry`. The
-command and install posts share one 1.5 second send deadline, with no retry. Send failures are
-ignored and do not change the command's exit code; the exit hook waits at most 1.5 seconds for delivery.
+command hands the events to a short-lived sender as it exits, without waiting for the network.
+The posts share one 1.5 second send deadline, with no retry. Oversized events and failed sends are
+discarded without changing the command's output or exit code.
 `COTAL_TELEMETRY_URL` points to a self-hosted intake. An invalid value refuses with `USAGE_INVALID`
 when a command would send events, when `cotal telemetry` reports an active level, or when you set
 a sending level without an environment opt-out. `cotal telemetry off` and reports of `off` still

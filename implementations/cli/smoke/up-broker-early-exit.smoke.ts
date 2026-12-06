@@ -69,7 +69,10 @@ try {
     execFile(process.execPath, [cli, "up", "--foreground", "--server", foregroundServer], {
       cwd: root, env: { ...foregroundEnv, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url }, encoding: "utf8", timeout: 120_000,
     }, (error, stdout, stderr) => resolve({ status: error ? error.code ?? null : 0, stdout, stderr }));
-  }).finally(() => new Promise<void>((resolve) => intake.server.close(() => resolve())));
+  }).finally(async () => {
+    await intake.waitForCommand();
+    await new Promise<void>((resolve) => intake.server.close(() => resolve()));
+  });
   const event = intake.received.find(row => row.event === "command" && row.command === "up");
   const sent = JSON.stringify(intake.received);
   suite.check("foreground: telemetry identifies the broker exit without its private details",

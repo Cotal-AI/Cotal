@@ -737,7 +737,10 @@ try {
     const intake = await openTelemetryIntake();
     const result = await cliAsync(["status", "--components", "--space", SPACE, "--server", server], {
       ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
-    }).finally(() => intake.server.close());
+    }).finally(async () => {
+      await intake.waitForCommand();
+      intake.server.close();
+    });
     return { ...result, events: intake.received.filter((body) => body.event === "command") };
   };
   const present = await captureHealth();
@@ -913,6 +916,7 @@ try {
         stopped.status === 3 && new RegExp(`broker\\s+not-serving[^\\n]*is served by process ${pid}, which is stopped`).test(health) &&
         stopped.stdout.includes(`broker process ${pid} is stopped`) && stopped.stdout.includes(`kill -CONT ${pid} `),
         `${stopped.stdout}${stopped.stderr}`);
+      await intake.waitForCommand();
       const events = intake.received.filter(row => row.event === "command" && row.command === "status"), [event] = events;
       check("suspended broker telemetry keeps the verdict and omits local process details",
         events.length === 1 && event?.exitCode === 3 && event.outcome === "refused" &&

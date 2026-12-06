@@ -193,7 +193,7 @@ function cotal(args: string[], timeout = 120_000) {
 const out = (r: ReturnType<typeof cotal>) => `${r.stdout ?? ""}${r.stderr ?? ""}`;
 
 async function checkForegroundManagerSignal(space: string): Promise<void> {
-  const { server: intake, url, received } = await openTelemetryIntake();
+  const { server: intake, url, received, waitForCommand } = await openTelemetryIntake();
   const child = spawnProc(process.execPath, ["--import", TSX_LOADER, BIN, "manager", "start", "--foreground", "--space", space], {
     cwd: root, env: { ...env, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: url, DO_NOT_TRACK: undefined, CI: undefined }, stdio: ["ignore", "pipe", "pipe"],
   });
@@ -212,6 +212,7 @@ async function checkForegroundManagerSignal(space: string): Promise<void> {
     check("SIGTERM keeps the foreground Manager exit 143 and native stop receipt",
       code === 143 && row?.state === "stopped" && row.nativeStop?.nativeStop === "returned",
       { exit: code, stopped: row?.state === "stopped", native: row?.nativeStop?.nativeStop === "returned" });
+    await waitForCommand();
     const events = received.filter(event => event.event === "command" && event.command === "manager"), [event] = events;
     check("foreground Manager SIGTERM records a fixed signal diagnostic without service details",
       events.length === 1 && event?.subcommand === "start" && event.outcome === "error" && event.exitCode === 143 &&
