@@ -203,11 +203,9 @@ async function recoverInterruptedCopy() {
   const priorDownloads = requests.filter(item => item.path === '/update.exe').length;
   await ui('click', 'recover');
   try {
-    await until('Install again completes setup and restores service', async () => {
-      const setup = readSetupResult();
-      const service = await call('daemon', 'status');
-      return { setup, service, handover: readHandover() };
-    }, value => value.setup?.toVersion === '0.164.9' && value.setup.code === 0 && value.service.ok && value.service.result.version === '0.164.9' && value.service.result.state === 'ready' && (!value.handover || value.handover.phase === 'ready'), 240_000);
+    // Starting the installed CLI during setup would hold the very runtime being replaced.
+    await until('Install again completes setup', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 0, 240_000);
+    await until('Install again restores service', () => call('daemon', 'status'), value => value.ok && value.result.version === '0.164.9' && value.result.state === 'ready' && (!readHandover() || readHandover().phase === 'ready'), 240_000);
   } finally {
     record('Install again download requests', { before: priorDownloads, after: requests.filter(item => item.path === '/update.exe').length });
     record('Install again final setup', { setup: readSetupResult(), handover: readHandover(), version: installed() });
@@ -583,7 +581,7 @@ proof: try {
   writeFileSync(join(out, 'failure.json'), JSON.stringify(failure, null, 2));
   throw error;
 } finally {
-  for (const file of ['helper.log', 'service-update.json', 'result.json', 'message.txt']) {
+  for (const file of ['helper.log', 'service-update.json', 'result.json', 'message.txt', 'stopped-partway.txt']) {
     const path = join(setupHome, file);
     if (existsSync(path)) writeFileSync(join(out, `setup-${file}`), readFileSync(path));
   }
