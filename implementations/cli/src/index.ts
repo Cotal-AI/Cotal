@@ -117,6 +117,7 @@ const baseCommands: Command[] = [
       { name: "seed", flagNames: ["repair", "reset", "force"], summary: "reconcile the built-in connectors", examples: [{ command: "cotal ext seed", note: "install or update the built-in connectors" }, { command: "cotal ext seed --repair", note: "recover the seed record from its backup" }], usage: "cotal ext seed [--repair|--reset|--force]" },
       { name: "__update-add", summary: "re-add one extension for a running update", hidden: true },
       { name: "__stage-verify", summary: "verify one extension in its parent's staged prefix", hidden: true },
+      { name: "__stage-verify-entry", summary: "verify one extension in its parent's staged prefix and print its entry", hidden: true },
     ],
     flags: extFlags,
     flagNames: ["json", "plain"],

@@ -1,0 +1,1 @@
+smoke:extension-verify-set

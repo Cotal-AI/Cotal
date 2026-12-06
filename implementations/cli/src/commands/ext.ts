@@ -16,11 +16,13 @@ import { readUpdatePending } from "../lib/update-pending.js";
 import { offlineRemovalNeedsCache } from "../lib/extension-remove-cache.js";
 import { assertSeedRemovalIdle, runSeed } from "../seed/reconcile.js";
 import { assertStageVerifier, createExtensionScratch, stageExtensions } from "../lib/extension-stage.js";
+import { STAGE_ENTRY_MARKER } from "../lib/extension-verify-pool.js";
+import { verifyStagedSet } from "../lib/extension-verify-set.js";
+import { stagedIdentity } from "../lib/extension-verify-entry.js";
 import { connectorConfigDir, connectorInventoryOrigin, copyConnectorTree, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, withConnectorWrite } from "@cotal-ai/workspace";
 import { extensionInventoryNote } from "../lib/version.js";
 import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, ExtensionLoadError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
 import { displayCmd, displayRemedy, selfArgv } from "../lib/self-exec.js";
-import { spawnSync } from "node:child_process";
 import { isAuthenticSeedChild, markSeedChildLive, clearChildMarker } from "../seed/lock.js";
 import { cliVersion, seedStoreDir } from "../seed/paths.js";
 import { localDiagnostic } from "../telemetry.js";
@@ -108,11 +110,22 @@ export async function ext(args: ParsedArgs): Promise<void> {
       throw new Error("internal update extension replay requires its parent to own the extension update pass");
     return addExtension(rest[1], rest[0], true).catch(exitOnInterruptedAdd);
   }
+  // A parent from an earlier release spawns this child by its entry path, which an update can replace under it. Its contract is
+  // that the child writes the manifest, so this branch stays as it was; the parent in this release calls `__stage-verify-entry`.
   if (sub === "__stage-verify" && rest.length === 6) {
     const [pkg, spec, ownerConfig, nonce, parent, source] = rest as [string, string, string, string, string, string];
     assertStageVerifier(Number(parent), ownerConfig, nonce);
     const lines = await verifyCandidate(pkg, spec, extensionsDir(), loadExtensionsManifest().extensions, source === "seeded", false, console.error);
     for (const line of lines) console.log(line);
+    return;
+  }
+  if (sub === "__stage-verify-entry" && rest.length === 6) {
+    const [pkg, spec, ownerConfig, nonce, parent, source] = rest as [string, string, string, string, string, string];
+    assertStageVerifier(Number(parent), ownerConfig, nonce);
+    const entry: { value?: InstalledExtension } = {};
+    const lines = await verifyCandidate(pkg, spec, extensionsDir(), loadExtensionsManifest().extensions, source === "seeded", false, console.error, found => { entry.value = found; });
+    for (const line of lines) console.log(line);
+    console.log(`${STAGE_ENTRY_MARKER}${JSON.stringify({ v: 1, name: pkg, entry: entry.value, ...stagedIdentity(pkg) })}`);
     return;
   }
   if (sub === "remove") return remove(rest[0]!);
@@ -534,18 +547,12 @@ async function installExtensionSetOnCopy(
       }
     }
     const invocation = requests.length > 1 || opts?.isolate ? selfArgv() : undefined;
-    for (const request of requests) {
-      if (!invocation) {
-        closing.push(...await verifyCandidate(request.pkg, request.spec, stage.prefix, loadExtensionsManifest().extensions, request.source === "seeded", false, console.error));
-        continue;
-      }
-      const [file, ...argv] = invocation;
-      const child = spawnSync(file!, [...argv, "ext", "__stage-verify", request.pkg, request.spec, ownerConfig, owner.owner.nonce, String(process.pid), request.source ?? "operator"], {
-        encoding: "utf8", env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, windowsHide: true,
-      });
-      if (child.stderr) process.stderr.write(child.stderr);
-      if (child.status !== 0) throw new Error(`extension set verification failed for ${request.pkg}: ${child.stderr || child.error?.message || child.status}`);
-      if (child.stdout) closing.push(child.stdout.trimEnd());
+    if (!invocation) {
+      for (const request of requests) closing.push(...await verifyCandidate(request.pkg, request.spec, stage.prefix, loadExtensionsManifest().extensions, request.source === "seeded", false, console.error));
+    } else {
+      const verified = await verifyStagedSet(requests, invocation, { ownerConfig, nonce: owner.owner.nonce, pid: process.pid }, () => interrupted);
+      if (verified.interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg);
+      closing.push(...verified.closing);
     }
     // The verifiers wrote one complete inventory inside the stage. Rebind every retained package,
     // including packages not changed by this pass, just as each former individual add did.
@@ -725,7 +732,7 @@ async function installCandidate(pkg: string, resolved: string, dir: string, reco
   return verifyCandidate(pkg, resolved, dir, recorded, seeding, staged, note);
 }
 
-async function verifyCandidate(pkg: string, resolved: string, dir: string, recorded: readonly InstalledExtension[], seeding: boolean, staged: boolean, note: (line: string) => void): Promise<string[]> {
+async function verifyCandidate(pkg: string, resolved: string, dir: string, recorded: readonly InstalledExtension[], seeding: boolean, staged: boolean, note: (line: string) => void, claim?: (entry: InstalledExtension) => void): Promise<string[]> {
   // The spec's package must now be a prefix dependency — anything else is a failed install.
   let deps: Record<string, string>;
   try {
@@ -752,7 +759,7 @@ async function verifyCandidate(pkg: string, resolved: string, dir: string, recor
   // npm mutates the shared prefix, so restore every package's private shared-peer links, not only
   // the candidate's. All extensions resolve the exact same host package instances.
   try {
-    linkExtensionPeers(staged ? [] : recorded.filter((entry) => entry.pkg !== pkg), pkg, note, true, pkgMeta);
+    linkExtensionPeers(staged || claim ? [] : recorded.filter((entry) => entry.pkg !== pkg), pkg, note, true, pkgMeta);
   } catch (e) {
     fail(pkg, (e as Error).message);
   }
@@ -763,7 +770,8 @@ async function verifyCandidate(pkg: string, resolved: string, dir: string, recor
   const version = pkgMeta.version;
   await importExtensionEntry(pkg, version, "the add was rolled back; replace this build", pkgMeta);
   const contributed = registry.all().filter((ext) => !before.has(`${ext.kind}:${ext.name}`));
-  const entry = recordExtension(pkg, resolved, version, recorded, seeding, contributed);
+  const entry = recordExtension(pkg, resolved, version, recorded, seeding, contributed, claim === undefined);
+  claim?.(entry);
   const providers = contributed.filter((ext) => ext.kind !== "commands");
   const pluralCommands = contributed.filter((ext) => ext.kind === "commands");
   return [
@@ -791,7 +799,7 @@ export async function recordSeededCopy(pkg: string, spec: string, version: strin
   }
 }
 
-function recordExtension(pkg: string, resolved: string, version: string, recorded: readonly InstalledExtension[], seeding: boolean, contributed: Extension[]): InstalledExtension {
+function recordExtension(pkg: string, resolved: string, version: string, recorded: readonly InstalledExtension[], seeding: boolean, contributed: Extension[], write = true): InstalledExtension {
   if (!contributed.length) {
     fail(pkg, `imported cleanly but registered no extensions in THIS CLI's registry - if it bundles its own @cotal-ai/core, make core a peerDependency`);
   }
@@ -833,6 +841,7 @@ function recordExtension(pkg: string, resolved: string, version: string, recorde
     servicePresets,
     serviceMetadata: cacheExtensionServiceMetadata(pkg, version, localProcesses, servicePresets),
   };
+  if (!write) return entry;
   try {
     saveExtensionsManifest({ extensions: [...recorded.filter((e) => e.pkg !== pkg), entry] });
   } catch (e) {
