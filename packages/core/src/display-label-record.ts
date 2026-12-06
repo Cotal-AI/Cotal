@@ -47,10 +47,10 @@ function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-function validAudit(value: unknown, labels: string[], version: number, generation: number): boolean {
+function validAudit(value: unknown, labels: string[], version: number, labelGeneration: number): boolean {
   const audit = object(value);
-  if (audit?.operation === "purge") return Object.keys(audit).length === 1 && labels.length === 0 && generation === version;
-  if (generation === version) return false;
+  if (audit?.operation === "purge") return Object.keys(audit).length === 1 && labels.length === 0 && labelGeneration === version;
+  if (labelGeneration === version) return false;
   if (!audit || Object.keys(audit).length !== 3 || !validDisplayLabel(audit.tag)) return false;
   const { operation, tag } = audit;
   if (operation === "remove") {
