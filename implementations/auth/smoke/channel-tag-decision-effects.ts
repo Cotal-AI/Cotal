@@ -67,12 +67,13 @@ type Scenario = {
   beforeDecision?: (fixture: Fixture) => Promise<void>;
   schedules?: string[];
   missingWorld?: "policy" | "paths" | "withdrawals" | "nativeScope";
+  extraEvidence?: Partial<ChannelTagDecisionEvidence>;
 };
 
 // STAND-IN: complete bounded policy domain, standing identities, ceilings, launch lineage and common
 // non-read removal inventory at the exact ordered cut. Broker-seeded rules and grants supply the inputs, not verdicts.
-export async function exercise(broker: HostedAuthFixture, account: HostedAuthAccount, scenario: Scenario) {
-  const { tag = "team:eng", expectedRevision = "7", rules, grants = [], assignments = [] } = scenario;
+export async function effectFixture(broker: HostedAuthFixture, account: HostedAuthAccount, scenario: Scenario) {
+  const { rules, grants = [], assignments = [] } = scenario;
   const principals = [{ actor: alice, owner: alice.id, live: true, parent: null }, { actor: bob, owner: bob.id, live: true, parent: null },
     { actor: worker, owner: scenario.workerOwner ?? alice.id, live: true, parent: null },
     { actor: child, owner: scenario.childOwner ?? bob.id, live: !scenario.retirement, parent: scenario.choice6 ? worker : null }];
@@ -106,10 +107,16 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
   const evidence = { effectDomain, tagGuarantee: scenario.guarantee, retirement: () => scenario.retirement ?? false, delegationFacts: (row: { id: string }) => {
     checked.push(row.id);
     return { recordedSideAuthority: row.id !== scenario.refuseRule, entireReachAuthority: true, eligibleFutureReachAuthority: true };
-  } };
+  }, ...scenario.extraEvidence };
   const f = await fixture(broker, account, { evidence, policy: { revision: "7", rules, directGrants: [...visibleGrants, ...grants], assignments,
     ...(scenario.schedules ? { schedules: scenario.schedules } : {}) },
     base: scenario.replacementOnly ? { prohibited: "replacement" } : {} });
+  return { f, withVisibility, checked, domainReads: () => domainReads };
+}
+
+export async function exercise(broker: HostedAuthFixture, account: HostedAuthAccount, scenario: Scenario) {
+  const { tag = "team:eng", expectedRevision = "7" } = scenario;
+  const { f, withVisibility, checked, domainReads } = await effectFixture(broker, account, scenario);
   try {
     await scenario.beforeRegistration?.(f);
     const seed = await f.read();
@@ -137,7 +144,7 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
       } } });
       if (blocking) {
         assert.deepEqual(checked, [blocking.id]);
-        assert.equal(domainReads, 0, "G2 runs without peer or effect evidence");
+        assert.equal(domainReads(), 0, "G2 runs without peer or effect evidence");
       }
     } else {
       const boundary = scenario.guarantee ? /ChannelTagGate6Unavailable/ : /ChannelTagGate4Unavailable/;
@@ -159,7 +166,7 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
       assert.deepEqual(await f.read(), before);
       assert.deepEqual(await f.call(person, "observe", "pending-check", undefined, expectedRevision, "build", tag), reply("pending-check", "U"));
       assert.deepEqual(await f.read(), before);
-      assert.equal(domainReads, 1);
+      assert.equal(domainReads(), 1);
     }
     const after = await f.read();
     if (scenario.consulted) assert.deepEqual(checked, scenario.consulted);

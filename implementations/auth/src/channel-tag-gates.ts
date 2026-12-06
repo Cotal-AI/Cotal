@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { TagEffectDomain } from "./channel-tag-effect-domain.js";
-import { analyzeChannelTagEffects } from "./channel-tag-effects.js";
+import { analyzeChannelTagEffects, type TagEffectAnalysis } from "./channel-tag-effects.js";
+import type { TagGate6Authority, TagPrerequisiteGenerations } from "./channel-tag-staging.js";
 import { checkTagGuarantees, type TagGuaranteeProof } from "./channel-tag-guarantee.js";
 import { consultsChannelTag, readTagRule, type TagActor, type TagRule } from "./channel-tag-match.js";
 import { rowObject, type AssignmentRecord, type ChannelTagPolicy } from "./channel-tag-policy.js";
@@ -34,9 +35,15 @@ export interface ChannelTagDecisionEvidence {
   firstFormGeneration(cut: DecisionCut, preliminaryPosition: number): string | null;
   effectDomain?(cut: DecisionCut): TagEffectDomain | null;
   tagGuarantee?(cut: DecisionCut): TagGuaranteeProof | null;
+  gate6?: TagGate6Authority;
 }
 
-type GateResult = ChannelTagTerminal | "unresolved";
+type Assurance = Extract<ReturnType<typeof checkTagGuarantees>, { kind: "assured" }>;
+export type TagPreparation = { kind: "ready"; at: number; predecessor: number; revision: string;
+  key: string; attempt: string; ceiling: string; analysis: TagEffectAnalysis; assurance: Assurance; application: { kind: "silent" } };
+type GateResult = ChannelTagTerminal | "unresolved" | {
+  kind: "prepared"; ready: TagPreparation; generations: TagPrerequisiteGenerations; ownerAfter: ReadonlySet<string>;
+};
 
 function assignmentEdit(cut: DecisionCut, evidence: ChannelTagDecisionEvidence, rows: ChannelTagPolicy["assignments"], owner: PersonId) {
   if (!rows) return "unknown";
@@ -143,6 +150,8 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
   const consultation = rules ?? ruleConsultation(policy, cut, evidence, owner, projection.ceiling, false);
   if (!consultation.complete || !consultation.consultingRead || !supported(evidence.baseSupport(cut))) return stop("K");
   if (edit === "unchanged") return { ...projected, kind: "unchanged" };
+  const generations = evidence.gate6?.generations(cut);
+  if (generations && ![generations.authority, generations.sources, generations.effect].every(boundedTagReference)) return stop("K");
   if (!evidence.effectDomain) throw new Error("ChannelTagGate4Unavailable: no whole-policy producer is configured");
   let ownerAfter: ReadonlySet<string> | undefined;
   const analysis = analyzeChannelTagEffects(policy, cut, evidence, evidence.effectDomain(cut), consultation.parsed, owner,
@@ -154,7 +163,8 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
   if (assurance.kind === "stop") {
     return assurance.reason === "W" ? { ...projected, ...assurance } : { ...projected, kind: "stop", reason: assurance.reason };
   }
-  const ready = { ...position, kind: "ready", key: cut.key, attempt: cut.attempt, ceiling: projection.ceiling,
-    analysis, assurance, application: { kind: "silent" } } as const;
+  const ready: TagPreparation = { ...position, revision: policy.revision, kind: "ready", key: cut.key, attempt: cut.attempt,
+    ceiling: projection.ceiling, analysis, assurance, application: { kind: "silent" } };
+  if (generations) return { kind: "prepared", ready, generations: { ...generations }, ownerAfter };
   throw new Error("ChannelTagGate6Unavailable: controlled closes and final revalidation are required", { cause: ready });
 }

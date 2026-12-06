@@ -1,11 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
 import { continueOriginalChannelTagEntry, firstCreatorProof, type EntryResult, type Registered } from "./channel-tag-entry.js";
 import { selectTagGates, type ChannelTagDecisionEvidence } from "./channel-tag-gates.js";
+import { checkTagGuarantees } from "./channel-tag-guarantee.js";
 import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
 import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, readChannelTagPolicy, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
 import { isAgentId, isPersonId, liveFloor, nonempty, registrationKey, terminalRefusal,
   type ChannelTagEntryStore, type RegistrationHead, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
-import { verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
+import { boundedTagReference, verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
 
 type Cut = { kind: "prior"; reason: "A" | "K" | "P" | "F" } | { kind: "expired" } | { kind: "unresolved" }
   | { kind: "prior"; terminal: ChannelTagTerminal }
@@ -29,6 +30,7 @@ function continuity(head: RegistrationHead, writer: Standing): "continues" | "lo
 }
 
 const relinquished = new WeakSet<Registered>();
+const atSaveSeam = new WeakSet<Registered>();
 
 type CreatorProof = NonNullable<ReturnType<typeof firstCreatorProof>>;
 
@@ -46,6 +48,7 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
   }
   return bound.withExclusiveSelection(async (owner) => {
     if (relinquished.has(original)) throw new Error("ChannelTagDecisionRelinquished: recovery owns the original attempt");
+    if (atSaveSeam.has(original)) throw new Error("ChannelTagSaveUnavailable: this preparation already reached the Save seam");
     const cut = await selectCut(original, pinned, proof, owner, bound.decisionEvidence);
     const relinquish = (basis: number) => {
       relinquished.add(original);
@@ -111,15 +114,40 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace, pr
   }
   const policy = readChannelTagPolicy(head);
   const admission = continuity(head, original.writer);
-  let chosen: ChannelTagTerminal | "unresolved";
+  let chosen: ReturnType<typeof selectTagGates>;
   if (admission !== "continues") {
     chosen = { kind: "stop", phase: "continuity", reason: admission === "lost" ? "A" : "K",
       at: head.now, predecessor: revision, revision: policy.revision };
   } else {
     if (!isChannelTagTuple(row.input) || !evidence) return unresolved;
     const [, channel, tag, expected] = row.input;
-    chosen = selectTagGates(policy, { snapshot, writer: original.writer, channel, tag, registrationCeiling: row.ceiling,
-      key: original.key, attempt: original.attempt }, evidence, expected, pinned);
+    const cut = { snapshot, writer: original.writer, channel, tag, registrationCeiling: row.ceiling,
+      key: original.key, attempt: original.attempt };
+    chosen = selectTagGates(policy, cut, evidence, expected, pinned);
+    if (chosen !== "unresolved" && chosen.kind === "prepared") {
+      const final = await store.read().catch((cause: unknown) => {
+        if (cause instanceof ChannelTagStoreUnavailable) return undefined;
+        throw cause;
+      });
+      if (!final || final.revision !== revision || !store.historyProved(final)) return unresolved;
+      const { ready, generations, ownerAfter } = chosen;
+      const finalCut = { ...cut, snapshot: final };
+      const current = evidence.gate6!.generations(finalCut);
+      const { at, predecessor, ceiling } = ready;
+      const checks = (["authority", "sources", "effect"] as const).map((key) => ({ before: generations[key], after: current[key] }));
+      if (checks.some(({ before, after }) => boundedTagReference(after) && after !== before)) {
+        chosen = { at, predecessor, revision: ready.revision, kind: "stop", phase: "before-target", reason: "A" };
+      } else {
+        const assurance = checks.some(({ after }) => !boundedTagReference(after)) ? { kind: "stop", reason: "K" } as const
+          : checkTagGuarantees(ready.analysis, policy.schedules, finalCut, evidence.tagGuarantee!(finalCut), ownerAfter);
+        if (assurance.kind === "assured") {
+          const maySave = { ...ready, kind: "may-save", fence: head.fence, assurance, controls: [] } as const;
+          atSaveSeam.add(original);
+          throw new Error("ChannelTagSaveUnavailable: installed and revalidated registration requires Save", { cause: maySave });
+        }
+        chosen = { at, predecessor, revision: ready.revision, phase: "projected", ceiling, ...assurance };
+      }
+    }
   }
   if (chosen === "unresolved") return unresolved;
   const fence = head.fence + (chosen.phase === "continuity" || chosen.kind === "stop" && chosen.reason === "A" ? 1 : 0);
