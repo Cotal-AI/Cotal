@@ -21,13 +21,18 @@ on:
       source:
         description: Optional published legacy source for a bridge build
         type: choice
-        options: [fixture, '0.192.0', '0.193.1']
+        options: [fixture, '0.192.0', '0.193.1', '0.198.0']
         default: fixture
       method:
         description: Update trigger for the live case
         type: choice
         options: [manual, automatic, renewal-control]
         default: manual
+      release_path:
+        description: How an installation on an Administrators-owned settings folder gets this build, from published 0.198.0 (source must be 0.198.0, verdict defer). One route per run.
+        type: choice
+        options: [none, update-self, automatic, reinstall]
+        default: none
       settings_owner:
         description: Settings owner run. account makes the Cotal settings folders the account's own first, administrators leaves them as the elevated fixture made them. Either one stops before the update.
         type: choice
@@ -46,6 +51,7 @@ jobs:
       SOURCE: ${{ inputs.source || 'fixture' }}
       METHOD: ${{ inputs.method || 'manual' }}
       PROOF_SETTINGS_OWNER: ${{ inputs.settings_owner || 'none' }}
+      PROOF_RELEASE_PATH: ${{ inputs.release_path || 'none' }}
       DO_NOT_TRACK: '1'
       COTAL_TELEMETRY: 'off'
     steps:
@@ -91,7 +97,8 @@ jobs:
           (Join-Path $env:RUNNER_TEMP "nats/nats-server-v$version-windows-amd64") >> $env:GITHUB_PATH
       - name: Pack two complete npm releases
         run: |
-          if ($env:SOURCE -ne 'fixture') { $env:COTAL_TEST_UPGRADE_FIXTURE_VERSIONS = '0.193.1000,0.193.1001' }
+          if ($env:SOURCE -eq '0.198.0') { $env:COTAL_TEST_UPGRADE_FIXTURE_VERSIONS = '0.198.1000,0.198.1001' }
+          elseif ($env:SOURCE -ne 'fixture') { $env:COTAL_TEST_UPGRADE_FIXTURE_VERSIONS = '0.193.1000,0.193.1001' }
           node bin/smoke/build-daemon-upgrade-fixture.mjs "$env:RUNNER_TEMP/hosted-update-pack" --workspace-source
       - name: Exercise the installed scheduled task and update
         run: pnpm exec tsx bin/smoke/windows-hosted-update.mjs "$env:RUNNER_TEMP/hosted-update-pack" "$env:VERDICT" "$env:RUNNER_TEMP/hosted-update.json" "$env:SOURCE" "$env:METHOD"
