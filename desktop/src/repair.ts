@@ -34,7 +34,7 @@ export function consentCopy(plan: RepairPlanView): string {
     if (unfinished.length) parts.push(`Repair finishes disconnecting ${list(unfinished)} from this computer.`);
   }
   if (plan.steps.some(step => step.outcome === "fix" && step.consent === "replace-service-registration"))
-    parts.push("Repair closes the old registration request and sends a new one for the space owner to approve.");
+    parts.push("Repair closes the old registration request and sends a new one. The space owner will be asked to approve this computer again.");
   return parts.join(" ");
 }
 
