@@ -19,7 +19,7 @@ const program = summary.split("<<'NODE'\n")[1].split('\nNODE')[0];
 test('all required release coordinates fit in the concurrency budget without waiting for macOS', () => {
   const plan = planRelease({ inputs: { phase: 'candidate', source_sha: 'a'.repeat(40), target_version: '0.195.1', profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion: '0.195.0' });
   const cells = workflow.jobs['release-cells'];
-  assert.equal(plan.matrix.include.length, 55);
+  assert.equal(plan.matrix.include.length, 56);
   assert.equal(cells.strategy['max-parallel'], plan.matrix.include.length);
   assert.deepEqual(cells.needs, ['select', 'release-pack', 'release-next']);
   assert.equal(cells.strategy['fail-fast'], false);
@@ -43,7 +43,7 @@ test('paired next-hop builders are explicit in both phases and stamp B and C bef
   assert(!next.steps.some(step => step.run?.includes('pnpm --workspace-concurrency 3 build')));
   assert(next.steps.some(step => step.run?.includes('node scripts/pack-candidate-next.mjs --source-root')));
   assert(next.steps.some(step => step.run?.includes('--offset 2000')));
-  assert.equal(workflow.jobs['release-cells'].strategy['max-parallel'], 55);
+  assert.equal(workflow.jobs['release-cells'].strategy['max-parallel'], 56);
   for (const job of ['release-native', 'release-pack', 'release-next']) assert(workflow.jobs[job]);
 });
 test('Corepack Node fallback runs on the frozen source independently of the upgrade coordinates', () => {
@@ -1010,4 +1010,19 @@ test('the cell step keeps comparing source, target and candidate for a cell that
   assert.match(runCellStep(rollbackCell, { ...ran, target: '0.197.1' }).stderr, /0\.197\.1/, 'a wrong target still fails');
   assert.match(runCellStep(rollbackCell, { ...ran, source: '0.164.6' }).stderr, /0\.164\.6/, 'a wrong source still fails');
   assert.match(runCellStep(rollbackCell, { ...ran, candidate: { source: 'b'.repeat(40) } }).stderr, /Expected values/, 'a wrong candidate source still fails');
+});
+
+test('the census grades the ACL rollback cell on its own rows and not on the drive-root rows', () => {
+  const summary = workflow.jobs['release-summary'].steps.find(step => step.name === 'Verify expected coordinate census and assertion contract').run;
+  const start = summary.indexOf("'windows-rollback':");
+  const expression = summary.slice(start, summary.indexOf("'project-trust-migrated':", start)).replace(/^'windows-rollback':\s*/, '').replace(/,\s*$/, '');
+  const grade = (cell, passedRows) => new Function('cell', 'ok', `return (${expression});`)(cell, name => passedRows.includes(name));
+  const aclRows = ['unsafe retention folder made', 'update refused for the unsafe retention folder', 'refusal came after the package was replaced', 'previous version restored and reconciled', 'selected CLI is the source version', 'every extension is at the source version', 'cotal status exits zero after rollback', 'no paused recovery record after rollback', 'no temporary package folder left in the prefix'];
+  const driveRows = ['drive root owned by another account', 'update refused for the foreign drive root', 'previous version restored and reconciled', 'selected CLI is the source version', 'every extension is at the source version', 'cotal status exits zero after rollback', 'no paused recovery record after rollback', 'no temporary package folder left in the prefix'];
+  const acl = { windowsRollback: true, windowsRollbackAcl: true }, drive = { windowsRollback: true };
+  assert.equal(grade(acl, aclRows), true);
+  assert.equal(grade(drive, driveRows), true);
+  assert.equal(grade(acl, driveRows), false, 'drive-root rows do not satisfy the ACL cell');
+  for (const missing of aclRows) assert.equal(grade(acl, aclRows.filter(name => name !== missing)), false, `the ACL cell needs: ${missing}`);
+  assert.equal(grade({ windowsRollbackAcl: true }, aclRows), false, 'only a rollback cell can pass');
 });

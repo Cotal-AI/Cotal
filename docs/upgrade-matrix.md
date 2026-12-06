@@ -69,6 +69,7 @@ product coordinates:
 | Linux npm upgrade followed by interruption during a connector snapshot copy and two self-update retries | 1 |
 | Existing project `.cotal` trust across `status`, foreground `spawn`, background Manager `spawn --detach`, prepared spaces, symlinks and untrusted-project refusals on all three platforms, from the frozen predecessor and from pinned 0.182.1 | 6 |
 | Windows npm self-update from pinned source 0.182.1 on a drive root another account owns, refused and rolled back | 1 |
+| Windows npm self-update from pinned source 0.182.1 with a config folder the Users group may delete from, refused and rolled back | 1 |
 | The target release's own manual updater to a synthetic next version, with the service installed, on all three platforms | 3 |
 | The target release's own manual updater to a synthetic next version after stopping the installed native service, on all three platforms | 3 |
 | POSIX manual updater to a synthetic next version with the recorded user service disabled (`systemctl --user disable --now` on Linux, `launchctl disable` + `launchctl bootout` on macOS), staying stopped and reporting `service is disabled; not started` | 2 |
@@ -112,6 +113,16 @@ acceptance. Only this cell may report a skip, and only the cell itself sets it.
 Every Windows npm cell that runs an update also records the temporary package folders npm left in the
 prefix after its last update call, with the version each declares and the native files inside. The
 record is in the cell's report and log, is not graded, and cannot fail a cell.
+
+A second Windows rollback cell does not depend on the runner image. Before the update it makes a folder in
+the config that the Users group may delete from, with `icacls` on a folder the account owns, which needs no
+administrator right. The published CLI refuses that folder through the same access check as the drive root,
+and the cell requires that refusal, that it came after the package was replaced, and the same restore results
+as the drive-root cell. Its report says when the product refused: after replacement with the rollback run, or
+before replacement with no rollback run, which fails the cell. It also states that the drive-root owner case is a
+unit test only. It never skips. It proves the refusal and the restore for an unsafe folder inside the
+config. The drive-root owner case is covered by the unit test of the access check and by the first cell
+when the runner's drive root is owned by Network Service.
 
 The killed-updater cells use the installed target's public updater and native service. They hold the
 snapshot owner alive with `SIGSTOP`, verify that custody remains held, then kill that owner.
@@ -263,7 +274,7 @@ Both public latest resolutions must match the frozen target. The published next-
 explicit paired synthetic target while retaining the public source bytes. If a newer release supersedes
 the frozen public target, the cell fails rather than certifying the wrong version.
 
-Each cell runs in a fresh disposable hosted runner. The release matrix admits up to 55 required
+Each cell runs in a fresh disposable hosted runner. The release matrix admits up to 56 required
 product cells concurrently. GitHub runner availability still controls when a job starts. The six native builders
 retain their separate concurrency limit. Artifact timestamps record actual durations; neither the
 workflow limit nor the per-job timeout is a publication-time guarantee.

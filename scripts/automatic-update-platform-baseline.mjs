@@ -23,7 +23,7 @@ export { hostedManagerRetryAfter } from './candidate-next-evidence.mjs';
 import { matchSource16410Refusal } from './source-16410-refusal.mjs';
 import { matchKnownRefusal } from './upgrade-matrix-refusals.mjs';
 import { prepareProjectTrustMigration } from './project-trust-upgrade.mjs';
-import { foreignRootApplicability, prefixLeftovers, recoveryRecord, skipReason, startMappingSampler, windowsRollbackResult } from './windows-rollback-cell.mjs';
+import { forceUnsafeRetentionFolder, foreignRootApplicability, prefixLeftovers, recoveryRecord, skipReason, startMappingSampler, windowsRollbackResult } from './windows-rollback-cell.mjs';
 
 export function candidateNextOptions(options, disposable = hosted) {
   if (options['candidate-next'] === undefined) {
@@ -495,8 +495,9 @@ export async function matrixCell(options) {
   const projectTrustMigration = options['project-trust-migration'] === 'true';
   if (options['project-trust-migration'] !== undefined) assert.equal(options['project-trust-migration'], 'true', 'project-trust-migration accepts only true');
   if (projectTrustMigration) assert(['linux', 'darwin', 'win32'].includes(process.platform) && layout === 'npm' && state === 'configured' && method === 'self' && options.prepare === undefined, 'project trust migration requires configured npm self-update without a competing composition');
-  const windowsRollback = options['windows-rollback'] === 'true';
-  if (options['windows-rollback'] !== undefined) assert.equal(options['windows-rollback'], 'true', 'windows-rollback accepts only true');
+  const windowsRollbackAcl = options['windows-rollback'] === 'acl';
+  const windowsRollback = options['windows-rollback'] === 'true' || windowsRollbackAcl;
+  if (options['windows-rollback'] !== undefined) assert(['true', 'acl'].includes(options['windows-rollback']), 'windows-rollback accepts only true or acl');
   if (windowsRollback) assert(hosted && process.platform === 'win32' && layout === 'npm' && state === 'configured' && method === 'self' && options.prepare === undefined && !projectTrustMigration && !options.configHome, 'Windows rollback cell requires hosted Windows configured npm self-update with no composition');
   const containerManager = options['container-manager'] === 'true';
   if (containerManager) assert(hosted && process.platform === 'linux' && state === 'configured', 'container Manager cell requires disposable hosted Linux configured state');
@@ -507,7 +508,7 @@ export async function matrixCell(options) {
   if (windowsPolicy) assert(hosted && process.platform === 'win32' && !options.candidate && source === '0.164.6' && layout === 'npm' && state === 'daemon' && method === 'scheduler', 'Windows policy baseline requires hosted published 0.164.6 npm daemon scheduler');
   const output = resolve(options.output ?? join(process.env.RUNNER_TEMP ?? localMatrixRoot(), 'upgrade-evidence'));
   const variant = [options['stale-version'] ? `stale-${options['stale-version']}` : '', options['prior-status'] === 'true' ? 'prior-status' : '', options['desktop-runtime'] ? 'desktop-beside-cli' : '', options['stopped-daemon-before-update'] === 'true' ? 'stopped-daemon' : '', options['disabled-daemon-before-update'] === 'true' ? 'disabled-daemon' : '', options['stop-agents'] === 'true' ? 'stop-agents' : '', daemonHostedManager ? 'daemon-hosted-manager' : '', options['other-home-auth'] === 'true' ? 'other-home-auth' : '', options['first-install'] === 'true' ? 'first-install' : '', options['follow-on-action'] ? `follow-on-${options['follow-on-action']}` : '', launchdProof ?? '', windowsPolicy ? 'windows-policy' : ''].filter(Boolean).join('-');
-  const id = `${nextHopMode ? 'candidate-next-' : options.candidate ? `candidate-${options.direction ?? 'B'}-` : 'published-'}${process.platform}-${source}-${layout}-${state}-${method}${variant ? `-${variant}` : ''}${interruptedSnapshot ? '-interrupted-snapshot-copy' : ''}${projectTrustMigration ? '-project-trust-migration' : ''}${windowsRollback ? '-windows-rollback' : ''}`;
+  const id = `${nextHopMode ? 'candidate-next-' : options.candidate ? `candidate-${options.direction ?? 'B'}-` : 'published-'}${process.platform}-${source}-${layout}-${state}-${method}${variant ? `-${variant}` : ''}${interruptedSnapshot ? '-interrupted-snapshot-copy' : ''}${projectTrustMigration ? '-project-trust-migration' : ''}${windowsRollback ? `-windows-rollback${windowsRollbackAcl ? '-acl' : ''}` : ''}`;
   const report = { tier: nextHopMode ? 'candidate-next (synthetic registry, real native processes)' : options.candidate ? `candidate-${options.direction ?? 'B'} (synthetic registry, real native processes)` : 'published', id, sourceRequested: source, platform: process.platform, layout, state, method, calls: [], assertions: [], startedAt: new Date().toISOString(), harnessSource: process.env.GITHUB_SHA ?? execFileSync('git', ['rev-parse', 'HEAD'], { cwd: resolve(import.meta.dirname, '..'), encoding: 'utf8' }).trim(), harnessSha256: digest(readFileSync(import.meta.filename)) };
   report.agentHost = state === 'agent' ? daemonHostedManager ? 'daemon' : 'standalone' : undefined;
   const omit = aged ? undefined : exclusion({ layout, method, state });
@@ -526,8 +527,9 @@ export async function matrixCell(options) {
   }
   // A Windows cell that does not use the runner profile gets its own folder under that profile,
   // so its config and retention path resolve where a user's do. The runner temp root stays the evidence dir.
-  // The rollback cell stays on the runner temp drive on purpose: that drive root is the refusal.
-  const windowsCell = process.platform === 'win32' && !aged && !windowsRollback && !(hosted && (state === 'daemon' || daemonHostedManager))
+  // The drive-root rollback cell stays on the runner temp drive on purpose: that drive root is the refusal. The ACL
+  // rollback cell makes its own refusal in the config, so it uses the profile placement and the drive plays no part.
+  const windowsCell = process.platform === 'win32' && !aged && (!windowsRollback || windowsRollbackAcl) && !(hosted && (state === 'daemon' || daemonHostedManager))
     ? join(process.env.USERPROFILE || homedir(), '.cotal-cells', basename(root)) : undefined;
   const home = hosted && (state === 'daemon' || daemonHostedManager) ? homedir() : windowsCell ?? join(root, 'home');
   const prefix = layout === 'installer' ? (launchdProof ? join(root, 'installer') : join(home, '.local/share/cotal')) : join(root, 'prefix');
@@ -684,7 +686,8 @@ export async function matrixCell(options) {
     report.resolvedBeforeCell = report.target;
     if (nextHopMode) assertPublishedPairTarget(options, report.resolvedBeforeCell, json(join(options.candidate,'bootstrap.json')).version);
     report.source = source === 'latest' ? report.target : source;
-    if (windowsRollback) {
+    if (windowsRollbackAcl) report.windowsRollback = {};
+    else if (windowsRollback) {
       const owner = foreignRootApplicability(root);
       report.windowsRollback = { owner };
       if (!owner.applicable) {
@@ -1066,6 +1069,7 @@ export async function matrixCell(options) {
     if (options['first-install'] === 'true') update = sourceInstall;
     else if (aged) update = await compositionCleanup.automaticUpdate();
     else if (method === 'self') {
+      if (windowsRollbackAcl) report.windowsRollback.forced = forceUnsafeRetentionFolder(config);
       if (windowsRollback) rollbackSampler = startMappingSampler(prefix, undefined, () => recoveryRecord(cotalHome)?.phase);
       update = await cotal('upgrade under test', ['update', '--self', ...(options['stop-agents'] === 'true' ? ['--stop-agents'] : [])]);
       if (windowsRollback) report.windowsRollback.mapping = await rollbackSampler.stop();
