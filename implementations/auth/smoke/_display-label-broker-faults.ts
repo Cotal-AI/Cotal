@@ -154,7 +154,7 @@ async function checkHeldRead(writer: NatsConnection, a: Account, alpha: Caller, 
 }
 
 export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToken: string, betaToken: string, check: Check) {
-  const fixture = await startHostedAuthFixture("tags-fault", 1);
+  const fixture = await startHostedAuthFixture("tags-fault", 1, { maxPayload: 65_536 });
   const a = fixture.accounts[0]!;
   let service: Service | undefined;
   let writer: NatsConnection | undefined;
@@ -187,7 +187,6 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
     grant(betaToken, ["tags"], beta.uid, [">"]);
     const broad = await connectPerson(a, fixture.servers, service, beta, betaToken); callers.push(broad);
     await checkDisplayLabelBatch({ check, channel, space: a.space, writer, server: fixture.servers, dataAccount, narrow: first, broad, hold,
-      lowerPayload: () => fixture.reloadBroker({ maxPayload: 16_384 }),
       setNarrow: (tags, read) => { grant(alphaToken, tags ? ["tags"] : [], alpha.uid, read ? [channel] : ["elsewhere"]); },
       setBroadRead: names => { grant(betaToken, ["tags"], beta.uid, names); } });
   } finally {

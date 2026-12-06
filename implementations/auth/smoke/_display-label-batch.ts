@@ -14,14 +14,14 @@ type Fixture = {
   narrow: Caller;
   broad: Caller;
   hold(): { paused: Promise<void>; release(): void; wait(): Promise<void> };
-  lowerPayload(): Promise<void>;
   setNarrow(tags: boolean, read: boolean): void;
   setBroadRead(names: string[]): void;
 };
 
 const batch = "label-list-many";
 const id = "display-label-batch-smoke";
-const hidden = ["batch.hidden-a", "batch.hidden-b", "batch.hidden-broken"];
+const hidden = Array.from({ length: 8 }, (_, index) => `batch.hidden-${index}`);
+const brokenName = "batch.hidden-broken";
 const phantom = "batch.phantom";
 
 function ask(f: Fixture, c: Caller, command: string, args: Record<string, unknown>, useIssued = true): Promise<EndpointReply> {
@@ -39,13 +39,13 @@ async function seed(f: Fixture, caller: EpCaller) {
   const visibleHistory = chatSubject(space, caller.owner, caller.actor, "batch.history");
   const client = await openAuthorityClient({ server: f.server, space, dataAccount: f.dataAccount, log: console.error,
     label: "smoke:label-batch-fixture", grants: inbox => ({ publish: [phantomSubject, visibleHistory,
-      ...hidden.flatMap(name => [registryKey(name), labelKey(name)])], subscribe: [`_INBOX_${inbox}.>`] }) });
+      ...[...hidden, brokenName].flatMap(name => [registryKey(name), labelKey(name)])], subscribe: [`_INBOX_${inbox}.>`] }) });
   const labels = Array.from({ length: 64 }, (_, index) => `${String(index).padStart(2, "0")}${"a".repeat(62)}:${"b".repeat(64)}`);
   const put = async (subject: string, data: unknown) => client.nc.request(subject, new TextEncoder().encode(JSON.stringify(data)), { timeout: 3000 });
   try {
-    for (const [index, channel] of hidden.entries()) {
+    for (const channel of [...hidden, brokenName]) {
       await put(registryKey(channel), {});
-      await put(labelKey(channel), index === 2 ? {} : { kind: "channel-display-labels", v: 1, space, channel, version: 1, labels,
+      await put(labelKey(channel), channel === brokenName ? {} : { kind: "channel-display-labels", v: 1, space, channel, version: 1, labels,
         audit: { operation: "add", tag: labels.at(-1), principal: { kind: "person", ...caller } } });
     }
     await put(phantomSubject, {});
@@ -91,8 +91,7 @@ export async function checkDisplayLabelBatch(f: Fixture) {
   const { check, channel, narrow, broad } = f;
   const observer = observe(f);
   try {
-    await f.lowerPayload();
-    const args = { channels: [hidden[0], channel, hidden[1], hidden[2]] };
+    const args = { channels: [hidden[0], channel, ...hidden.slice(1), brokenName] };
     const single = await ask(f, narrow, "label-list", { channel });
     observer.seen.length = 0;
     const absent = await ask(f, narrow, batch, args);
@@ -101,19 +100,19 @@ export async function checkDisplayLabelBatch(f: Fixture) {
     check("same correlation and visible bytes with absent vs oversized and unreadable hidden rows", absent.ok && invisible.ok &&
       JSON.stringify(absent) === JSON.stringify(invisible) && JSON.stringify(invisible.data) === JSON.stringify({ channels: [single.data] }), { absent, invisible });
     check("unreadable names make zero registry, history or display label reads", absent.ok &&
-      observer.seen.filter(mark => hidden.some(name => mark.body.includes(name))).length === 0 &&
+      observer.seen.filter(mark => [...hidden, brokenName].some(name => mark.body.includes(name))).length === 0 &&
       observer.seen.filter(mark => mark.subject.includes(".MSG.GET.KV_cotal_display_labels_")).length === 2, observer.seen);
     const visible = await ask(f, broad, batch, { channels: [hidden[0], "batch.history", channel, "batch.absent"] });
     const data = visible.data as { channels?: Array<{ channel: string; labelVersion: number; labels: string[] }> } | undefined;
     check("authorized control sees the same labeled row and retained-only channel in request order", visible.ok &&
       data?.channels?.map(row => row.channel).join() === [hidden[0], "batch.history", channel].join() &&
       data.channels[0]?.labels.length === 64 && data.channels[1]?.labelVersion === 0, visible);
-    const oversize = await ask(f, broad, batch, { channels: [hidden[0], channel, hidden[1]] });
+    const oversize = await ask(f, broad, batch, { channels: [channel, ...hidden] });
     check("visible-only overflow refuses the whole batch with its own detail", oversize.error?.code === "resource-exhausted" &&
       oversize.error.details?.some(detail => detail.kind === "ai.cotal.tags.channel-label-batch-limit") === true && oversize.data === undefined, oversize);
-    const broken = await ask(f, broad, batch, { channels: [channel, hidden[2]] });
+    const broken = await ask(f, broad, batch, { channels: [channel, brokenName] });
     check("unavailable visible label evidence fails the entire call without a named channel", broken.error?.code === "unavailable" &&
-      !broken.error.message.includes(hidden[2]!) && broken.data === undefined, broken);
+      !broken.error.message.includes(brokenName) && broken.data === undefined, broken);
     const phantomSingle = await ask(f, broad, "label-list", { channel: phantom });
     const phantomBatch = await ask(f, broad, batch, { channels: [phantom] });
     check("stock principal-owner validation rejects phantom retained channel in single and batch", phantomSingle.error?.code === "not-found" &&
