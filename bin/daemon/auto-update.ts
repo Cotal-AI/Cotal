@@ -22,7 +22,7 @@ function reconciliationPending(version: string): boolean {
   }
 }
 
-interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; linuxInterrupted?: boolean; fallback?: UpdateFallback; }
+interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; linuxInterrupted?: boolean; fallback?: UpdateFallback; lastAttemptTiming?: unknown; }
 function idleAttempt(state: Attempt, error: unknown): Attempt {
   const reason = error instanceof Error ? error.message : String(error);
   return { ...state, result: isWorkflowUpdateWait(reason) ? reason : `waiting for idle Managers: ${reason}`, next: Date.now() + 60_000 };
@@ -242,7 +242,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     if (!latest || !restoring && cached?.error) { state = { ...state, result: cached?.error ?? "registry check unavailable", next: Date.now() + UPDATE_HOUR_MS }; persist(); return; }
     if (!restoring) {
       const reconciling = !retiring && !newerUpdate(latest, host.version) && reconciliationPending(host.version);
-      if (state.version !== latest) state = { version: latest, failures: 0, result: "new release observed", next: 0, ...(state.fallback ? { fallback: state.fallback } : {}) };
+      if (state.version !== latest) state = { version: latest, failures: 0, result: "new release observed", next: 0, ...(state.fallback ? { fallback: state.fallback } : {}), lastAttemptTiming: state.lastAttemptTiming };
       if (state.failures >= 2) { state = { ...state, result: state.result.startsWith(linuxUpdateTimeout) || fallbackFor(state, latest) ? state.result : failureLimit(latest), next: Date.now() + UPDATE_DAY_MS }; persist(); return; }
       if (!retiring && !reconciling && !newerUpdate(latest, host.version)) { state = { ...state, result: "up to date", next: Date.now() + UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS }; persist(); return; }
       if (!retiring && !reconciling && Date.now() - (cached?.firstSeenAt ?? Date.now()) < UPDATE_HOUR_MS) { state = { ...state, result: "waiting for release hold", next: (cached?.firstSeenAt ?? Date.now()) + UPDATE_HOUR_MS }; persist(); return; }

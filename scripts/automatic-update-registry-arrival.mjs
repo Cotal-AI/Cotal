@@ -6,6 +6,22 @@ import { join, resolve } from 'node:path';
 import { isMainEntry } from './main-entry.mjs';
 import { candidateRegistry } from './automatic-update-platform-baseline.mjs';
 
+const timingSteps = ['latest', 'archives', 'closure', 'stage-install', 'stage-verify', 'stage-retain', 'stage-preinstall', 'stage-manager', 'replacement-prep', 'snapshot', 'install', 'reconcile', 'activation', 'cleanup', 'rollback'];
+
+/** A real update leaves one bounded record: every step name, numbers only, and the steps it ran add up to its wall time. */
+export function assertUpdateTiming(timing, wallMs) {
+  assert(timing && typeof timing === 'object', 'update-attempt.json has no lastAttemptTiming');
+  assert.deepEqual(Object.keys(timing).sort(), ['exitCode', 'startedAt', 'stepsMs', 'totalMs']);
+  assert.deepEqual(Object.keys(timing.stepsMs), timingSteps);
+  for (const value of [timing.startedAt, timing.totalMs, timing.exitCode, ...Object.values(timing.stepsMs)]) assert(Number.isFinite(value) && value >= 0, `timing value ${value}`);
+  assert.equal(timing.exitCode, 0);
+  for (const step of ['latest', 'archives', 'snapshot', 'reconcile']) assert(timing.stepsMs[step] > 0, `step ${step} was not timed`);
+  for (const step of ['stage-install', 'stage-verify', 'stage-retain', 'stage-preinstall']) assert(timing.stepsMs[step] > 0, `step ${step} was not timed`);
+  assert.equal(timing.stepsMs.rollback, 0);
+  const sum = Object.values(timing.stepsMs).reduce((a, b) => a + b, 0);
+  assert(sum <= timing.totalMs + timingSteps.length && timing.totalMs <= wallMs, `steps ${sum} ms, total ${timing.totalMs} ms, wall ${wallMs} ms`);
+}
+
 /** Upgrade two normal packed closures through the installed entry while the target archive propagates. */
 export async function registryArrivalUpgrade({ oldDirectory, targetDirectory, root }) {
   root = resolve(root);
@@ -66,7 +82,9 @@ export async function registryArrivalUpgrade({ oldDirectory, targetDirectory, ro
     try { recovery = JSON.parse(readFileSync(join(root, 'cotal/update-recovery.json'), 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
     assert.equal(recovery, null);
-    return { old: old.identity, target: target.identity, calls, requests, misses, recovery };
+    const timing = JSON.parse(readFileSync(join(root, 'cotal/update-attempt.json'), 'utf8')).lastAttemptTiming;
+    assertUpdateTiming(timing, updated.elapsedMs);
+    return { old: old.identity, target: target.identity, calls, requests, misses, recovery, timing };
   } finally {
     writeFileSync(join(root, 'calls.json'), JSON.stringify({ calls, requests, misses }, null, 2));
     if (gate) await new Promise(done => gate.close(done));

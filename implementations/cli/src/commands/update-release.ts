@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
-import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, type OutputWarning } from "@cotal-ai/workspace";
+import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, updateStep, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
 import { releaseArchiveMetadata } from "../lib/release-archive.js";
 import { readUpdatePending } from "../lib/update-pending.js";
@@ -372,10 +372,12 @@ export async function waitForReleasePreflight(version: string, current: string, 
   for (;;) {
     try {
       if (!releasePackages) {
+        updateStep("archives");
         releasePackages = await checkReleaseArchives(version, rt);
         if (!prepareExtensions()) return "refused";
         rt.out(`Checking installed extension dependencies for ${version}`);
       }
+      updateStep("closure");
       await checkInstalledClosure(version, releasePackages, rt);
       return "ready";
     } catch (error) {

@@ -39,6 +39,7 @@ export * from "./local-write.js";
 export * from "./preferences.js";
 export * from "./updates.js";
 export * from "./update-fallback.js";
+export * from "./update-timing.js";
 export * from "./update-windows-state.js";
 export * from "./update-recovery.js";
 export * from "./execution-identity.js";

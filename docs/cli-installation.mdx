@@ -218,6 +218,13 @@ the command installs and starts nothing.
 After a failed installation, automatic updates wait before trying again. After two failures
 for the same release, automatic installation waits for a newer release or a manual update.
 `cotal update --auto` and `cotal daemon status` show why there is no scheduled attempt.
+Every manual and automatic update also records how long it took in `update-attempt.json`, under
+`lastAttemptTiming`. The record holds only numbers: when the update started, its total time, its exit
+code, and the milliseconds spent in each of fifteen steps: `latest`, `archives`, `closure`, the staging
+steps `stage-install`, `stage-verify`, `stage-retain`, `stage-preinstall` and `stage-manager`,
+`replacement-prep`, `snapshot`, `install`, `reconcile`, `activation`, `cleanup` and `rollback`. A step the
+update did not reach is 0. It is written after the update saves its own result, on success and on failure, and
+a failure to write it never fails the update.
 `cotal update --notify off` silences notices independently, and `--notify on` enables them.
 Both preferences can be read or changed even if the extension manifest is corrupt.
 Both `--auto` and `--notify` refuse `--on`, even with an empty value, without changing preferences.
