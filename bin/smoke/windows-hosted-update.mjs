@@ -120,36 +120,20 @@ const desktopRequest = (request, timeoutMs) => new Promise(resolve => {
   });
   child.stdin.end(`${JSON.stringify(request)}\n`);
 });
-// No assertion. What each command does once the proof has failed, while the config folder is owned by someone other than the
-// account, which is the case an elevated first run leaves: its exit code, its first stderr line and the owner of the config
-// folder and of its seed and extensions folders when they exist, before and after. It runs after the failure has been
-// recorded, so the proof's own failure is what it would have been without it. `ext seed --repair` is last, because it is the
-// one row that changes the machine. Left out: `ext add` (the fixture's own is recorded as failedCommand), starting an agent
-// (it needs the installed service, which this proof installs later) and anything that needs a model or a signed-in app.
-const commandCell = async () => {
-  const roots = () => {
-    const facts = configFolderFacts();
-    const owners = { config: facts.folders?.[0]?.owner ?? null };
-    for (const name of ['seed', 'extensions']) {
-      const folder = join(globalConfigDir(), name);
-      try { owners[name] = existsSync(folder) ? native.securityInfo(toNamespacedPath(folder)).owner : null; }
-      catch (error) { owners[name] = `unreadable: ${String(error.message).slice(0, 80)}`; }
-    }
-    return owners;
-  };
-  const wanted = [
-    ['status', ['status', '--plain']],
-    ['ext list', ['ext', 'list', '--plain']],
-    ['update --check', ['update', '--check', '--plain']],
-    ['ext seed --repair', ['ext', 'seed', '--repair']],
-  ];
-  const rows = [];
-  for (const [name, args] of wanted) {
-    const before = roots();
-    const result = await run(args, fixture.participant);
-    const first = String(result.stderr ?? '').split(/\r?\n/).find(line => line.trim());
-    rows.push({ command: name, exit: result.code, firstStderrLine: first ? first.replace(/[A-Za-z]:\\[^\s"']+/g, '<path>').slice(0, 200) : null, ownersBefore: before, ownersAfter: roots() });
+// The owner of the config folder and of its seed and extensions folders when they exist, by name.
+const roots = () => {
+  const facts = configFolderFacts();
+  const owners = { config: facts.folders?.[0]?.owner ?? null };
+  for (const name of ['seed', 'extensions']) {
+    const folder = join(globalConfigDir(), name);
+    try { owners[name] = existsSync(folder) ? native.securityInfo(toNamespacedPath(folder)).owner : null; }
+    catch (error) { owners[name] = `unreadable: ${String(error.message).slice(0, 80)}`; }
   }
+  return owners;
+};
+// The two desktop requests and the stub-app setup, each with the owners of the config, seed and extensions folders before and
+// after. Used by the cell that runs after a failure and by the pair of runs that compares the settings folder's owner.
+const desktopRows = async () => {
   const desktop = [];
   for (const [request, timeoutMs] of [
     // `setup` installs the background service and signs in against the fixture's identity provider; the proof's cleanup
@@ -183,7 +167,58 @@ const commandCell = async () => {
     try { unlinkSync(stub); } catch { /* the stub folder is in the runner's scratch */ }
     note('userPathRestored', (await userPathValue().catch(() => 'unreadable')) === originalUserPath);
   }
+  return desktop;
+};
+// No assertion. What each command does once the proof has failed, while the config folder is owned by someone other than the
+// account, which is the case an elevated first run leaves: its exit code, its first stderr line and the owner of the config
+// folder and of its seed and extensions folders when they exist, before and after. It runs after the failure has been
+// recorded, so the proof's own failure is what it would have been without it. `ext seed --repair` is last, because it is the
+// one row that changes the machine. Left out: `ext add` (the fixture's own is recorded as failedCommand), starting an agent
+// (it needs the installed service, which this proof installs later) and anything that needs a model or a signed-in app.
+const commandCell = async () => {
+  const wanted = [
+    ['status', ['status', '--plain']],
+    ['ext list', ['ext', 'list', '--plain']],
+    ['update --check', ['update', '--check', '--plain']],
+    ['ext seed --repair', ['ext', 'seed', '--repair']],
+  ];
+  const rows = [];
+  for (const [name, args] of wanted) {
+    const before = roots();
+    const result = await run(args, fixture.participant);
+    const first = String(result.stderr ?? '').split(/\r?\n/).find(line => line.trim());
+    rows.push({ command: name, exit: result.code, firstStderrLine: first ? first.replace(/[A-Za-z]:\\[^\s"']+/g, '<path>').slice(0, 200) : null, ownersBefore: before, ownersAfter: roots() });
+  }
+  const desktop = await desktopRows();
   note('commandCell', { self: native.userSid(), rows, desktop, left_out: ['ext add: recorded as failedCommand', 'agent start: needs the installed service, which comes later in the proof', 'anything that needs a model or a signed-in agent app'] });
+};
+// The settings owner run. It makes the Cotal settings folder, and the seed and extensions folders under it, owned by the account
+// ('account') or leaves them as the elevated fixture made them, owned by Administrators ('administrators'), then adds the
+// fixture's connector the way the proof always does and records what the common commands and the desktop requests do, with a stub
+// agent app on the path. It runs against whatever code this checkout holds, so the same two inputs on a checkout with and without
+// the owner change are the control and the comparison. It stops before the update and does not assert.
+const settingsOwnerRun = async mode => {
+  const self = native.userSid();
+  note('settingsOwnerRun', { mode, self, before: roots() });
+  if (mode === 'account') {
+    const changed = [];
+    for (const name of ['', 'seed', 'extensions']) {
+      const folder = name ? join(globalConfigDir(), name) : globalConfigDir();
+      if (!existsSync(folder)) { changed.push({ folder: name || 'config', skipped: 'does not exist' }); continue; }
+      try { execFileSync(join(process.env.SystemRoot, 'System32', 'icacls.exe'), [folder, '/setowner', `*${self}`], { windowsHide: true, stdio: 'pipe' }); changed.push({ folder: name || 'config', ok: true }); }
+      catch (error) { changed.push({ folder: name || 'config', error: scrub(error.message).slice(0, 200) }); }
+    }
+    note('settingsOwnerSet', { changed, after: roots() });
+  }
+  try {
+    seat = await installFixtureSeat({ root: join(scratch, 'f'), runtime, node, env, cwd: fixture.participant, space: fixture.space, echo: verdict === 'live', seatBearerUrl: fixture.seatBearerUrl });
+    note('settingsOwnerExtAdd', { completed: true, owners: roots() });
+  } catch (error) {
+    const seen = error.observation;
+    note('settingsOwnerExtAdd', { completed: false, code: seen?.code ?? null, stderr: scrub(String(seen?.stderr ?? error.message)).slice(0, 1200), owners: roots() });
+  }
+  await commandCell();
+  throw pairComplete;
 };
 // Read only. Polls the config folder while the update runs and records the owner of each update snapshot folder the
 // moment it appears, as the system reports it, so who made the folder is measured and not inferred.
@@ -238,6 +273,36 @@ const observedUpdate = async (label, args, cwd) => {
 };
 
 let fixture, seat, seatProcess, originalManager;
+// What the proof records when it fails: the failing command, the config folder, the common commands and the desktop rows, and
+// the diagnostics of the service and the agent host.
+const recordFailure = async error => {
+  if (error.observation) note('failedCommand', { args: error.observation.args, code: error.observation.code, stdout: String(error.observation.stdout ?? '').slice(0, 2000), stderr: String(error.observation.stderr ?? '').slice(0, 4000) });
+  if (fixture) {
+    const atFailure = configFolderFacts();
+    note('configFolderAtFailure', atFailure);
+    if (atFailure.folders?.[0]?.owner && atFailure.folders[0].owner !== atFailure.self) {
+      try { await commandCell(); } catch (cellError) { note('commandCellError', String(cellError.message).slice(0, 300)); }
+    }
+    const space = join(machineHome, 'daemon', spaceSegment(fixture.space));
+    const manager = join(space, 'manager');
+    const diagnostics = [join(machineHome, 'daemon', 'daemon.log'), join(space, 'manager-task.json.failure'), join(space, 'manager-task.json.startup.log'),
+      ...(existsSync(manager) ? readdirSync(manager).filter(name => /^manager(?:-[a-f0-9]+)?\.log$/.test(name)).map(name => join(manager, name)) : [])];
+    for (const file of diagnostics) if (existsSync(file)) note(`diagnostic ${file}`, readFileSync(file, 'utf8').slice(-4000));
+    const ticketFile = join(space, 'manager-task.json');
+    if (existsSync(ticketFile)) {
+      const { name, argv, cwd } = JSON.parse(readFileSync(ticketFile, 'utf8')).native.task;
+      const command = `$task=Get-ScheduledTask -TaskName $env:PROOF_TASK -ErrorAction Stop; $info=$task | Get-ScheduledTaskInfo; @{state=[string]$task.State;result=$info.LastTaskResult;lastRun=$info.LastRunTime.ToUniversalTime().ToString('o')} | ConvertTo-Json -Compress`;
+      try {
+        const { stdout } = await exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', command], { ...options, env: { ...env, PROOF_TASK: name }, timeout: 15_000 });
+        note('managerTaskFailure', { name, argv, cwd, task: JSON.parse(stdout) });
+      } catch (taskError) { note('managerTaskFailure', { name, argv, cwd, error: taskError.message }); }
+      try { await compareRetainedNodeNames(argv, cwd); }
+      catch (probeError) { note('retainedNodeNamesError', probeError.message); }
+    }
+  }
+};
+// Thrown to leave the proof's try block when a settings owner run has recorded what it was asked to, so it is not an error.
+const pairComplete = new Error('settings owner run complete');
 async function observeTask(unit, pid) {
   const command = `
     $ErrorActionPreference='Stop'
@@ -556,6 +621,7 @@ try {
   assert.equal(JSON.parse(optOut.stdout).result.source, 'file');
   fixture = await createFixtureSpace({ root: join(scratch, 'f'), machineHome, runtime, node, env, seatBearerSeconds });
   note('configFolder', configFolderFacts());
+  if (process.env.PROOF_SETTINGS_OWNER && process.env.PROOF_SETTINGS_OWNER !== 'none') await settingsOwnerRun(process.env.PROOF_SETTINGS_OWNER);
   seat = await installFixtureSeat({ root: join(scratch, 'f'), runtime, node, env, cwd: fixture.participant, space: fixture.space, echo: verdict === 'live', seatBearerUrl: fixture.seatBearerUrl });
   const installed = await daemon('install');
   const receipt = JSON.parse(readFileSync(taskReceipt, 'utf8'));
@@ -693,31 +759,10 @@ try {
   }
   }
 } catch (error) {
-  if (error.observation) note('failedCommand', { args: error.observation.args, code: error.observation.code, stdout: String(error.observation.stdout ?? '').slice(0, 2000), stderr: String(error.observation.stderr ?? '').slice(0, 4000) });
-  if (fixture) {
-    const atFailure = configFolderFacts();
-    note('configFolderAtFailure', atFailure);
-    if (atFailure.folders?.[0]?.owner && atFailure.folders[0].owner !== atFailure.self) {
-      try { await commandCell(); } catch (cellError) { note('commandCellError', String(cellError.message).slice(0, 300)); }
-    }
-    const space = join(machineHome, 'daemon', spaceSegment(fixture.space));
-    const manager = join(space, 'manager');
-    const diagnostics = [join(machineHome, 'daemon', 'daemon.log'), join(space, 'manager-task.json.failure'), join(space, 'manager-task.json.startup.log'),
-      ...(existsSync(manager) ? readdirSync(manager).filter(name => /^manager(?:-[a-f0-9]+)?\.log$/.test(name)).map(name => join(manager, name)) : [])];
-    for (const file of diagnostics) if (existsSync(file)) note(`diagnostic ${file}`, readFileSync(file, 'utf8').slice(-4000));
-    const ticketFile = join(space, 'manager-task.json');
-    if (existsSync(ticketFile)) {
-      const { name, argv, cwd } = JSON.parse(readFileSync(ticketFile, 'utf8')).native.task;
-      const command = `$task=Get-ScheduledTask -TaskName $env:PROOF_TASK -ErrorAction Stop; $info=$task | Get-ScheduledTaskInfo; @{state=[string]$task.State;result=$info.LastTaskResult;lastRun=$info.LastRunTime.ToUniversalTime().ToString('o')} | ConvertTo-Json -Compress`;
-      try {
-        const { stdout } = await exec(powershell, ['-NoProfile', '-NonInteractive', '-Command', command], { ...options, env: { ...env, PROOF_TASK: name }, timeout: 15_000 });
-        note('managerTaskFailure', { name, argv, cwd, task: JSON.parse(stdout) });
-      } catch (taskError) { note('managerTaskFailure', { name, argv, cwd, error: taskError.message }); }
-      try { await compareRetainedNodeNames(argv, cwd); }
-      catch (probeError) { note('retainedNodeNamesError', probeError.message); }
-    }
+  if (error !== pairComplete) {
+    await recordFailure(error);
+    throw error;
   }
-  throw error;
 } finally {
   try {
     // Cleanup occurs only after the update has returned and all continuity observations were made.
