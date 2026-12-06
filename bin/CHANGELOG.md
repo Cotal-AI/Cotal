@@ -1,5 +1,70 @@
 # cotal-ai
 
+## 0.198.0
+
+### Minor Changes
+
+- 8d7f825: Cotal now goes back to the version it replaced when a new release cannot start its background service. On Linux and macOS, a release the update selected is unconfirmed until its service has answered once. Three starts in a row that end with an error run the previous version again, record the update as failed with the version and the reason in `cotal daemon status`, and keep the failed version from being installed again by the automatic update. A start that the service manager or a person stopped is never counted, and a release that has answered is never left. The record, the status line and the update writers keep the fallback until a newer release installs, and the store keeps only the selected release and the one it replaced. The guard runs in a release that contains it, so it protects the update after the release that ships it.
+
+### Patch Changes
+
+- 0642359: Desktop lets you know when Cotal leaves files from a previous account in place after you switch accounts.
+- bc9952f: Desktop keeps agent app sign-in open for the full approval window and lets you check again when it cannot confirm your sign-in. Open sign-in page uses the full approval URL.
+- 3477df0: Desktop offers Repair when a space's saved registration cannot be used. Connection progress explains the problem without asking you to inspect local files.
+- b76ff3f: Desktop keeps an in-progress sign-in available from Home and lets you retry when the sign-in service doesn't answer.
+- f1b8309: Cotal now adds its terminal command for Nushell, and shows a one-time note instead of an error when it can't add the command for your shell. It also respects ZDOTDIR and XDG_CONFIG_HOME.
+- d2f3f59: Desktop confirms when you signed out and offers Repair if space cleanup still needs to finish. Repair opens the sign-in page for the account that needs it.
+- ebf899c: Cotal Desktop keeps working spaces visible, lets you remove a space with a problem, and lets you ask its owner again for background service approval after a request expires or is declined. The Home agent inventory excludes spaces being removed.
+- 1d52166: Cotal now tries to finish removing a space automatically when an old registration blocks the removal. Desktop shows progress and offers Repair if removal still needs help.
+- 345e673: Cotal Desktop offers Repair when an old registration blocks removing a space from this computer. Repair from that space's row checks and fixes only its removal.
+- 123c5d3: Repair can reconnect a space whose saved computer registration is damaged. Cotal keeps the damaged entry aside when repairing or removing that space.
+- 9d37521: Hosted Managers start on Linux when the systemd user environment is larger than 16 KiB. The check that systemd is running now reads the whole environment instead of refusing at 16 KiB.
+- 96c89da: New and repaired Linux background services start from a verified private copy of Node.js, so the service still starts after the Node.js used to install it is removed.
+- d60b8d3: Linux automatic updates keep working after the Node that installed the service is removed. The updater runs on the Node the running service already holds.
+- 1ec212a: Recover Linux global npm downgrades by verifying connectors for the installed release in a separate set before switching the selection. Keep the newer connector copy while its processes hold it.
+- a5de413: The background service can start again when a crashed daemon leaves a socket behind without a lifetime record. Startup checks that the current user owns the socket and that nothing listens on it, while a shared endpoint lock keeps concurrent daemon starts from replacing one another.
+  
+  The desktop app explains when another program is already using the service's place on this computer, and Repair checks the conflict without stopping that program.
+- e088aa7: Repair can restore a space's connection to this computer when an old registration blocks it. Cotal checks that the old registration is gone before replacing the local identity, and leaves registrations it cannot verify in place.
+- 6b14328: Desktop Repair now shows when it could not finish removing a space and what still needs attention.
+- 02df99c: Desktop Settings explains which saved connection records Disconnect removes and confirms when the spaces are disconnected.
+- b333106: Choose which saved account to sign out of in Desktop Settings, even when it has no spaces or its local sign-in expiry estimate has passed.
+- 63adb60: Setup keeps saying what it is waiting for when the sign-in provider or the agent host is slow. It prints a line before each wait and another every 10 seconds, and the app shows the same lines.
+- 261d0ba: Sign-out reports make clear when spaces were removed from this computer.
+- d26323f: Desktop tells you when a space's connection could not be saved for the next restart and offers Repair to save it again.
+- c6d0a59: Desktop keeps a space visible if removal is incomplete and lets you finish it from its row. If a space requires the owner to grant spawn permission, Desktop explains the grant and can start the space after it is given.
+- edb6664: New agents now start on a running Manager while an installed update is waiting to activate. Before, that start could be refused with a message about a missing connector set.
+- 29e32ed: Usage telemetry no longer includes your space names and project folders when a command can't tell which space you mean. It also masks a path with a single folder after `~` or a drive letter, such as `~/notes` or `C:\project`.
+- 3ca0795: Desktop reports when saved conversation access could not be retired at sign-out. Cotal refuses redirects from the provider's sign-out endpoint and keeps the local sign-in if revocation was not confirmed.
+- f1141ef: `cotal update --self` no longer reports a Manager hosted by the background service as outside it, and no longer prints a command to stop that Manager.
+- eb0c3eb: After an update replaces a hosted Manager, `cotal update` also names the replacement that is answering and its seat count. It no longer names only the Manager it replaced.
+- fd3fae2: Windows background service helpers explicitly load the system PowerShell modules they need so that automatic module discovery does not stall hosted Manager startup or other service operations.
+- 52e027c: When a Windows hosted Manager cannot start, Cotal reports the task helper's actual error and exit status instead of its encoded PowerShell command.
+- d0a69e4: A refused and rolled-back Windows update with no background service installed no longer leaves a temporary package folder in the npm prefix. The update's npm worker mapped the installed `creation.node` while npm replaced the package, so Windows refused to delete npm's retired copy. The worker now maps a private copy instead, made in the update's own scratch folder after the installed file matches the build receipt beside it, and the update stops with a plain message if that check or the private folder fails. An update from an earlier release still runs its old worker for its first npm step.
+- Updated dependencies [b8f0fef]
+- Updated dependencies [1f18c48]
+- Updated dependencies [b76ff3f]
+- Updated dependencies [1ec212a]
+- Updated dependencies [8d7f825]
+- Updated dependencies [e088aa7]
+- Updated dependencies [261d0ba]
+- Updated dependencies [edb6664]
+- Updated dependencies [3ca0795]
+- Updated dependencies [b05210b]
+- Updated dependencies [012a127]
+- Updated dependencies [d0a69e4]
+  - @cotal-ai/core@0.198.0
+  - @cotal-ai/workspace@0.198.0
+  - @cotal-ai/delivery@0.198.0
+  - @cotal-ai/connector-core@0.198.0
+  - @cotal-ai/auth@0.198.0
+  - @cotal-ai/cli@0.198.0
+  - @cotal-ai/manager@0.198.0
+  - @cotal-ai/registry@0.198.0
+  - @cotal-ai/runtime@0.198.0
+  - @cotal-ai/owner-session@0.198.0
+  - @cotal-ai/seat@0.198.0
+
 ## 0.197.1
 
 ### Patch Changes

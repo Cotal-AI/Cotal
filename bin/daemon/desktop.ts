@@ -9,7 +9,7 @@ import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMe
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
-import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
+import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
 import { InvalidServiceReceipt } from "./install-receipt.js";
 import { holdServiceAgents, manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
@@ -344,6 +344,7 @@ export function sanitizeDesktopLogoutResult(raw: unknown, memberSpaces?: Readonl
     ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
     ...(r.conversationCheck === "unavailable" ? { conversationCheck: "unavailable" } : {}),
     ...(unconfirmed.length ? { unconfirmedConversationCount: unconfirmed.length } : {}),
+    ...(r.conversationCleanupRetried === true ? { conversationCleanupRetried: true } : {}),
     ...(allMemberSpaces ? { unconfirmedConversationsAllMemberSpaces: true } : {}),
   };
 }
@@ -491,6 +492,7 @@ async function desktopLogout(
   client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">,
   home: string | undefined,
   version: string,
+  onConversationCleanup: () => void,
 ): Promise<unknown> {
   const memberSpaces = home === undefined || home === homeCotalDir() ? logoutMemberSpaces(homeCotalDir(), req.idp) : undefined;
   let status: Awaited<ReturnType<typeof queryDaemon>>;
@@ -508,6 +510,7 @@ async function desktopLogout(
         stopAgents: req.stopAgents,
         fixPermissions: req.fixPermissions,
         localOnly: req.localOnly,
+        onConversationCleanup,
       });
       return outcome.ok
         ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(outcome.result, memberSpaces) }
@@ -519,7 +522,7 @@ async function desktopLogout(
   if (!desktopProtocolMatches(status.result, version)) {
     return { v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } };
   }
-  const reply = await exchangeDesktopRequest(client, req);
+  const reply = await exchangeDesktopRequest(client, req, status.result.logoutCleanupProgress ? onConversationCleanup : undefined);
   if (!reply.ok) {
     if (unsupportedDesktopRequest(reply.error.code)) return desktopUnsupported();
     return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
@@ -805,6 +808,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       return;
     }
     if (req.op === "install") return await withAppMutation(paths, async () => {
+      await resumeInterruptedServiceChange(paths, home);
       let existing = false;
       try { planUninstall(paths, home); existing = true; }
       catch (e) { if (!(e instanceof CommandFailure) || e.code !== "TARGET_NOT_FOUND") throw e; }
@@ -838,7 +842,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       }
     });
     if (req.op === "status-watch") { await watchDesktopStatus(client, home, opts.version, emit); return; }
-    if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version)); return; }
+    if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version, () => emit({ v: 1, event: "logout-cleanup" }))); return; }
     const status = await queryDaemon(client);
     if (!status.ok) { emit({ ...status, event: "result" }); return; }
     if (req.op === "status") { emit({ ...status, event: "result", result: { ...status.result, ...desktopActivation(status.result, opts.version), ...ownershipRecovery(paths, home) } }); return; }
@@ -905,7 +909,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const message = (req.op === "setup" || req.op === "install") && omittedRelativePathEntries.length
       ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.`
       : baseMessage;
-    emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : {}),
+    emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : e instanceof EndpointRefusal && e.runtimeCause ? { detail: { runtimeCause: e.runtimeCause } } : {}),
       ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native } : {}),
     } });
   }
@@ -915,14 +919,42 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
 export async function exchangeDesktopRequest(
   opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">,
   request: Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" } | { readonly space: string }>, { readonly op: "setup" }>,
+  onConversationCleanup?: () => void,
 ): Promise<DaemonResponse> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });
   try {
     const id = randomUUID().replaceAll("-", "");
+    if (request.op === "logout" && onConversationCleanup) {
+      sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, ...request, cleanupProgress: true }));
+      return await readLogoutReply(sock, id, onConversationCleanup);
+    }
     sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, ...request }));
     // Service connection includes the same cold-readiness exchange as the ordinary CLI client.
     const reply = JSON.parse(await readLine(sock, request.op === "manager-start" ? 730_000 : 160_000)) as DaemonResponse;
     if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || "event" in reply) throw new Error("mismatched daemon reply");
     return reply;
   } finally { sock.destroy(); }
+}
+
+async function readLogoutReply(sock: Awaited<ReturnType<typeof openVerified>>, id: string, onConversationCleanup: () => void): Promise<DaemonResponse> {
+  const timer = setTimeout(() => sock.destroy(new Error("timed out waiting for the daemon's reply")), 160_000);
+  try {
+    sock.setEncoding("utf8");
+    let buffer = "";
+    for await (const chunk of sock) {
+      buffer += chunk;
+      let end: number;
+      while ((end = buffer.indexOf("\n")) !== -1) {
+        if (Buffer.byteLength(buffer.slice(0, end)) > MAX_LINE_BYTES) throw new Error("daemon reply exceeds the line limit");
+        const reply = JSON.parse(buffer.slice(0, end)) as DaemonResponse;
+        buffer = buffer.slice(end + 1);
+        if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id) throw new Error("mismatched daemon reply");
+        if (!("event" in reply)) return reply;
+        if (reply.event !== "logout-cleanup") throw new Error("unexpected daemon reply");
+        onConversationCleanup();
+      }
+      if (Buffer.byteLength(buffer) > MAX_LINE_BYTES) throw new Error("daemon reply exceeds the line limit");
+    }
+    throw new Error("the daemon closed before confirming sign-out");
+  } finally { clearTimeout(timer); }
 }

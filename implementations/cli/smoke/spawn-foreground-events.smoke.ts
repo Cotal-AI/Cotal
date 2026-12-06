@@ -248,6 +248,7 @@ async function checkPersonaRefusals() {
       ...env, HOME: home, TMPDIR: longDir, COTAL_CODEX_BIN: process.execPath,
       DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
     }, ["spawn", "--foreground", "--agent", "codex", "--file", persona, ...selectors]);
+    await intake.waitForCommand();
     const event = intake.received.find(body => body.event === "command");
     check("an overlong control socket path stays in the local launch refusal", result.code === 1 &&
       result.err.includes(marker) && /Point TMPDIR at a shorter directory/.test(result.err.replace(/\s+/g, " ")) &&
@@ -264,6 +265,7 @@ async function checkPersonaRefusals() {
       const error = preview ? JSON.parse(result.out).error : undefined;
       const local = preview ? error?.code === "TARGET_NOT_FOUND" && error.message.includes(`${parentFile} is not a directory`) && error.remedy === remedy
         : result.err.replace(/\s+/g, " ").includes(`${parentFile} is not a directory`) && result.err.replace(/\s+/g, " ").includes(remedy) && !result.err.includes("ENOTDIR");
+      await intake.waitForCommand();
       const event = intake.received.find(body => body.event === "command");
       check(`foreground ${preview ? "preview" : "launch"} identifies the blocking persona path only locally`, local && result.code === (preview ? 2 : 1) &&
         event?.outcome === "refused" && event.errorCode === "TARGET_NOT_FOUND" && event.errorMessage === null && event.errorStack === null &&

@@ -10,6 +10,7 @@ import { updateActivationBlocked } from "@cotal-ai/workspace";
 assert.equal(process.platform, "linux");
 assert.ok(process.argv.includes("--real-systemd"), "pass --real-systemd in a disposable account with a systemd user manager");
 const home = mkdtempSync(join(tmpdir(), "autoupd-linux-timeout-"));
+for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 process.env.COTAL_HOME = home;
 process.env.COTAL_SKIP_CONNECTOR_SEED = "1";
 process.env.COTAL_NO_UPDATE_CHECK = "1";
@@ -230,7 +231,7 @@ require('node:module').syncBuiltinESMExports();`);
   assert.ok(!existsSync(linuxUpdateReceipt()), "unsupported custody refuses before launching any update work");
   rmSync(journal);
   const manualLegacy = spawnSync(process.execPath, ["--require", legacyView, "bin/dist/cotal.js", "update", "--self", "--plain"], {
-    encoding: "utf8", timeout: 20_000, env: { ...process.env, npm_config_registry: "http://127.0.0.1:1" },
+    encoding: "utf8", timeout: 20_000, env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", npm_config_registry: "http://127.0.0.1:1" },
   });
   assert.equal(manualLegacy.error, undefined);
   assert.doesNotMatch(manualLegacy.stdout + manualLegacy.stderr, /automatic updates require|automatic update custody unresolved/i);

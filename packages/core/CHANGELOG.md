@@ -1,5 +1,22 @@
 # @cotal-ai/core
 
+## 0.198.0
+
+### Minor Changes
+
+- b8f0fef: Artifact bytes now sit behind a registered store. Core adds the `artifact-store` extension kind
+  and its contract (`ArtifactStore`, `ArtifactStoreSpace`): verified put, stat, ranged read, a
+  two-step removal and a names-only inventory. The delivery daemon's handlers and sweep reach the
+  bytes only through it, and today's object code is its first store, `jetstream`, moved as it is.
+  Workspace adds the per-space binding (`ARTIFACT_STORE_BINDING_KIND`, `readArtifactStoreBinding`):
+  one key beside the artifacts endpoint material, read once when the daemon starts. No binding
+  means `jetstream`. A binding that is not a store name, or names an unregistered store, stops the
+  delivery daemon before it connects, with no fallback. Nothing on the wire changes.
+
+### Patch Changes
+
+- 012a127: A failed wake can return a seat to sleep when the Manager proves no process started or proves that the process it started has exited. If the record is `waking`, no process started, and writing it back to `asleep` fails, the Manager keeps custody and replies `OPERATION_UNKNOWN`. For a proved launch refusal that leaves the seat `asleep` without starting a process during the wake, the reply says “`<name>`'s wake did not start; `<name>` is still asleep: `<cause>`” (`DEPENDENCY_UNAVAILABLE`, `not-executed`). The did-not-start reply can also report a failed custody reservation clear. When the broker refuses the clear, an unused reservation can stay on the seat's slot until a later wake replaces it; no shipped runtime reserves custody on a wake. If a wake leaves the seat `waking` with no tracked process or recorded process identity, later wake and stop refuse with `OPERATION_UNKNOWN` and say that custody was kept. Recovery from that state is tracked in [#12194](https://github.com/Cotal-AI/Cotal/issues/12194).
+
 ## 0.197.1
 
 No changes in this release.

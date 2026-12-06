@@ -162,6 +162,8 @@ This does not change the Node running Cotal or the caller's `PATH`.
 A timestamp-only change to the npm package manifest keeps the verified release in use.
 After a staged update, npm's listing can be behind; `cotal --version` is the version in use, and
 `cotal status --verbose` and `cotal status --json` report both (`npm lists <old>; in use <new>`).
+On Linux, after a staged Cotal update, `volta list cotal-ai` still shows the version Volta installed.
+`cotal --version` shows the release Cotal runs. A difference does not mean the staged update failed.
 Native ownership checks retain the bootstrap's validated logical installation identity when they
 run in a worker, so a restarted retained daemon still matches its recorded native launch source.
 A standalone Manager can keep its

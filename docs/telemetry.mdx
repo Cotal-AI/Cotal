@@ -117,7 +117,7 @@ When `run answer` reports `TARGET_NOT_FOUND`, the event uses a fixed diagnostic.
 When a command refuses because several recorded spaces match and none is selected, the event reports `TARGET_AMBIGUOUS` with a fixed diagnostic. The space names, project paths and stack stay local.
 If the selected manager does not answer a `ps` roster read before the deadline, the event reports `TARGET_UNAVAILABLE`. If the local stack manager does not answer, the event reports that with fixed text. The instance ID, PID, native diagnostic and stack stay local.
 If a Manager registry read times out before `ps` submits a roster request, including with `--slots`, the event reports `TARGET_UNAVAILABLE` with a fixed diagnostic. The registry key and stack stay local.
-If the roster is incomplete, `ps` reports `OPERATION_PARTIAL` with a fixed diagnostic. Manager instance IDs, warnings and recovery instructions stay local.
+When `ps` or `status <agent>` receives an incomplete Manager roster, regular telemetry reports `OPERATION_PARTIAL` with a fixed diagnostic. The requested name, Manager instance IDs, warnings and recovery instructions stay local.
 When a legacy shutdown preview can only inspect local records, its `OPERATION_PARTIAL` event says that no stop was attempted. The records stay local.
 If `down` refuses because another project owns the stack, space names and paths stay in the local diagnostic. If `space add` refuses an explicit registration root, its path stays in the local remedy.
 When a project name is already prepared elsewhere, another space already uses the root, or self-hosted setup requests a different folder than the registration, the local conflict names the folders involved. The event reports `CONFLICT` without that diagnostic text or stack.
@@ -139,6 +139,7 @@ Cancelling a guided prompt with Ctrl-C or Esc exits 130. The command event recor
 If `setup` saves preparation while the chosen application is unavailable, the `OPERATION_PARTIAL` event reports that with fixed text. The application name, project path and stack stay out of the diagnostic.
 If `update` refuses an unprotected parent of the config folder, the event records `refused` and `PERMISSION_DENIED`. The folder path and repair instructions stay local.
 If `update --self` finds a malformed extensions inventory, the event reports `SCHEMA_INVALID` with fixed text. If the account lacks read access, the event reports `PERMISSION_DENIED` without the diagnostic. The file path, contents and stack stay local.
+If `update --self` cannot find npm, it records `DEPENDENCY_UNAVAILABLE` at regular level without sending the search path.
 If npm returns a non-network error or an invalid version for the latest-release lookup, `update --self` records `OPERATION_FAILED` and distinguishes the two cases. The npm output and stack stay local.
 If npm cannot resolve its global installation directory or returns an invalid path, `update --self` reports `OPERATION_FAILED` with separate fixed diagnostics. The path, npm output and stack stay local.
 If `update` cannot read the mesh registry while checking Manager continuity, the event reports a registry refusal without the file name, local diagnostic or stack.
@@ -150,10 +151,11 @@ If refreshing connector integrations fails without a typed reason, `update` repo
 If `update` cannot reserve the extension update pass, the event reports `OPERATION_FAILED` with fixed text. Lock paths, owner details and the stack stay local.
 If client integration refreshes fail without a shared typed reason, `update` reports `OPERATION_FAILED` with fixed text. Client names, local settings details and stacks stay local.
 When npm completes an extension install without putting the package in the managed folder, the event reports `OPERATION_FAILED`. If npm leaves a candidate with an invalid `package.json`, the event reports `SCHEMA_INVALID`. For both, package names, diagnostics and stacks stay local.
+If `service list` cannot read a local process record, its `OPERATION_PARTIAL` event reports that reason. The process name, path and warning details stay local.
 If `models` cannot read every catalog, the event reports `OPERATION_PARTIAL` and says a catalog could not be read. The application names, catalog details and stack stay local.
 If `who` cannot read the full presence roster or the Manager census, the `OPERATION_PARTIAL` event names the failed read with fixed text. `endpoint list --live` does the same for an incomplete live inventory. The caller's space, warnings and stack stay local.
 For infrastructure `status` without `--components`, an `OPERATION_PARTIAL` event names an unreadable default launch persona, saved agent defaults or mesh registry. Other incomplete infrastructure reports use a fixed diagnostic. Warning details, names, paths and stacks stay local.
-If `status --components` has no selected mesh or refuses an unregistered space, the event reports `TARGET_NOT_FOUND` and distinguishes the two cases. An unstarted target reports `TARGET_UNAVAILABLE`. When components are absent, not serving or refuse a probe, the event names only the components that determined the exit code, using fixed labels. A more specific diagnostic, such as a suspended broker process, takes precedence. Infrastructure warnings do not replace the component verdict. Space names, paths, process details, restart advice and stacks stay local.
+If `status --components` has no selected mesh or refuses an unregistered space, the event reports `TARGET_NOT_FOUND` and distinguishes the two cases. An unstarted target reports `TARGET_UNAVAILABLE`. If the mesh registry cannot be read, regular telemetry says so and keeps the refusal code. When components are absent, not serving or refuse a probe, the event names only the components that determined the exit code, using fixed labels. A more specific diagnostic, such as a suspended broker process, takes precedence. Infrastructure warnings do not replace the component verdict. Space names, paths, process details, restart advice and stacks stay local.
 For `whoami`, an `OPERATION_PARTIAL` event distinguishes a broker address where the space is not registered from a registration whose mode was never verified. Neither message includes the space, broker address or local path.
 For `doctor auth`, an `OPERATION_PARTIAL` event distinguishes missing local credential scope from an unreadable renewal record. Paths, record contents and stacks stay local.
 Use `minimal` to exclude all error text or `off` to send nothing.
@@ -180,8 +182,9 @@ overlap share the same daily record. `cotal docs` leaves that event for another 
 can run without reading the extension inventory. If another process is still creating the install
 ID, the command runs without sending telemetry. Each event
 is one `POST` of JSON, `content-type: application/json`, to `https://cotal.ai/v1/telemetry`. The
-command and install posts share one 1.5 second send deadline, with no retry. Send failures are
-ignored and do not change the command's exit code; the exit hook waits at most 1.5 seconds for delivery.
+command hands the events to a short-lived sender as it exits, without waiting for the network.
+The posts share one 1.5 second send deadline, with no retry. Oversized events and failed sends are
+discarded without changing the command's output or exit code.
 `COTAL_TELEMETRY_URL` points to a self-hosted intake. An invalid value refuses with `USAGE_INVALID`
 when a command would send events, when `cotal telemetry` reports an active level, or when you set
 a sending level without an environment opt-out. `cotal telemetry off` and reports of `off` still

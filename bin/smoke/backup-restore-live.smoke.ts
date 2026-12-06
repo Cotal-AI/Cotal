@@ -197,6 +197,7 @@ async function checkRestoreTelemetry(root: string, env: NodeJS.ProcessEnv, cases
       const child = spawn(tsx, [cliPath, ...args], { cwd: root, stdio: "ignore", timeout: 30_000,
         env: { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url } });
       const exit = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+      await intake.waitForCommand(before);
       const events = intake.received.slice(before).filter(body => body.event === "command");
       assert.deepEqual([exit, events.map(body => [body.command, body.errorCode, body.errorMessage === null, body.errorStack === null])], [status, [[args[0], code, true, true]]]);
     }

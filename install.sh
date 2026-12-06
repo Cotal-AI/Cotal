@@ -1275,6 +1275,7 @@ desktop_command() {
     return $?
   fi
   [ "$OS" = darwin ] || return 1
+  _mounts=$(/sbin/mount) || return 1
   _record="$HOME/Library/Application Support/ai.cotal.desktop/command-line.json"
   _record_bin=$(/usr/bin/plutil -extract bin raw -o - -- "$_record" 2>/dev/null) || _record_bin=""
   for _candidate in "$_record_bin" "$HOME/Applications/Cotal.app/Contents/Resources/bin" /Applications/Cotal.app/Contents/Resources/bin; do
@@ -1282,10 +1283,19 @@ desktop_command() {
     _resources=$(cd -P "$_candidate/.." 2>/dev/null && pwd -P) || continue
     case "$_resources/" in */AppTranslocation/*) continue ;; esac
     [ -e "$_resources/runtime/desktop-runtime.json" ] || continue
-    _mount=$(/usr/bin/stat -f %m "$_resources" 2>/dev/null) || continue
-    if [ "$_mount" != / ] && /sbin/mount | awk -v where="$_mount" '
-      { start = index($0, " on " where " ("); if (start && substr($0, start) ~ /[, (]read-only[,)]/) found = 1 }
-      END { exit !found }'; then continue; fi
+    # Match the deepest enclosing mount, including names with spaces. On macOS,
+    # the sealed root is read-only even when Applications reaches writable Data.
+    if ! printf '%s\n' "$_mounts" | COTAL_APP_RESOURCES="$_resources" awk '
+      BEGIN { path = ENVIRON["COTAL_APP_RESOURCES"] }
+      / on \// && / \([^()]*\)$/ {
+        at = substr($0, index($0, " on /") + 4); sub(/ \([^()]*\)$/, "", at)
+        if (at != "/" && path != at && index(path, at "/") != 1) next
+        if (length(at) <= deepest) next
+        deepest = length(at)
+        flags = $0; sub(/^.* \(/, "", flags); sub(/\)$/, "", flags)
+        read_only = at != "/" && flags ~ /(^|, *)read-only(,|$)/ && flags !~ /(^|, *)sealed(,|$)/
+      }
+      END { exit (!deepest || read_only) }'; then continue; fi
     printf '%s\n' "$_resources/bin/cotal"
     return 0
   done
@@ -1331,15 +1341,20 @@ use_desktop_command() {
     :
   elif [ -e "$BIN_DIR/cotal" ] || [ -L "$BIN_DIR/cotal" ]; then
     die "This computer has two Cotal installations: the Cotal app and $(tildify "$BIN_DIR/cotal")." \
-      "Open the Cotal app; it moves the terminal command onto its own installation."
+      "Open the Cotal app and choose Repair in Settings to move the background service first. Then run this installer again." \
+      "The existing launcher was left in place."
   else
     _write_app_launcher=1
   fi
   if [ "$OS" = linux ]; then
     _linked=$(resolved_target /usr/bin/cotal) || _linked=""
     if [ -z "$_linked" ] || [ "$_linked" != "$_app_entry" ]; then
-      die "The Cotal app is installed, but /usr/bin/cotal does not run it." \
-        "Reinstall the Cotal app package so it links /usr/bin/cotal, then run this installer again."
+      if [ ! -e /usr/bin/cotal ] && [ ! -L /usr/bin/cotal ]; then
+        die "The Cotal app is installed, but /usr/bin/cotal does not run it." \
+          "Reinstall the Cotal app package so it links /usr/bin/cotal, then run this installer again."
+      fi
+      warn_line "/usr/bin/cotal belongs to another installation and was left in place."
+      dim_line "Use $(shquote "$BIN_DIR/cotal") to run the Cotal app's command."
     fi
   fi
   if [ "$_write_app_launcher" = 1 ]; then

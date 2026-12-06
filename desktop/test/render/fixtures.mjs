@@ -195,7 +195,13 @@ export function nativeStub(scenario) {
         if (state.serviceReadFails && request.op === "service") return fail("OPERATION_FAILED", "The background service could not be read.");
         if (state.serviceManageFails && request.op !== "service") return fail(state.serviceManageCode ?? "OPERATION_UNKNOWN", state.serviceManageMessage ?? (request.op === "restart" ? "The background service could not be restarted." : "The background service could not be removed."), state.serviceManageNative);
         const portrait = state.servicePortrait ?? (state.installed ? { availability: state.serviceStopped ? "stopped" : "running", version: "0.185.3", kind: "app", own: true, agents: state.serviceAgents ?? [] } : { availability: "absent", version: null, kind: null, own: false, agents: [] });
-        if (request.op === "service") return ok(state.serviceBusyAfterRestart && state.serviceRequests.some((item) => item.op === "restart") ? state.serviceBusyAfterRestart : portrait);
+        if (request.op === "service") {
+          if (state.holdNextServiceRead) {
+            state.holdNextServiceRead = false;
+            await new Promise(resolve => { window.__releaseServiceRead = resolve; });
+          }
+          return ok(state.serviceBusyAfterRestart && state.serviceRequests.some((item) => item.op === "restart") ? state.serviceBusyAfterRestart : portrait);
+        }
         const names = portrait.agents ?? [];
         const lines = Array.isArray(portrait.lines) ? portrait.lines : null;
         const ids = lines ? lines.map((line) => line.id) : names;
@@ -2745,6 +2751,39 @@ export const scenarios = [
     assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false);
     assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart")), [{ op: "restart", confirm: true, agents: [] }]);
   } },
+  { name: "settings-agents-follow-status", state: { installed: true, connected: true, signedIn: true, serviceAgents: [] }, act: async page => {
+    await page.click("#view-settings");
+    await page.waitForFunction(() => window.__pushStatus && document.querySelector("#service-agents")?.textContent === "No agents are running.");
+    await page.evaluate(() => {
+      window.__renderState.serviceAgents = ["reviewer in Acme"];
+      window.__renderState.agents = [{ space: "acme-team", state: "read", agents: [{ name: "reviewer", state: "running", application: "codex", cwd: "/projects/acme", startedAt: new Date().toISOString() }] }];
+      window.__pushStatus();
+    });
+    await page.locator("#service-agent-names").getByText("reviewer in Acme", { exact: true }).waitFor({ timeout: 5000 });
+    await page.evaluate(() => {
+      window.__renderState.serviceAgents = [];
+      window.__renderState.agents = [];
+      window.__pushStatus();
+    });
+    await page.waitForFunction(() => document.querySelector("#service-agents")?.textContent === "No agents are running.");
+  } },
+  { name: "settings-agents-coalesce-status", state: { installed: true, connected: true, signedIn: true, serviceAgents: [], holdNextServiceRead: true }, act: async page => {
+    await page.click("#view-settings");
+    await page.waitForFunction(() => window.__pushStatus && window.__releaseServiceRead);
+    for (const name of ["reviewer", "writer"]) {
+      await page.evaluate(name => {
+        window.__renderState.serviceAgents = [`${name} in Acme`];
+        window.__renderState.agents = [{ space: "acme-team", state: "read", agents: [{ name, state: "running", application: "codex", cwd: "/projects/acme", startedAt: new Date().toISOString() }] }];
+        window.__pushStatus();
+      }, name);
+      await page.waitForFunction(name => document.querySelector("#agent-list")?.textContent?.includes(name), name, { timeout: 5000 });
+      assert.equal(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "service").length), 1);
+    }
+    await page.evaluate(() => window.__releaseServiceRead());
+    await page.locator("#service-agent-names").getByText("writer in Acme", { exact: true }).waitFor({ timeout: 5000 });
+    assert.deepEqual(await page.locator("#service-agent-names li").allTextContents(), ["writer in Acme"]);
+    assert.equal(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "service").length), 2);
+  } },
   { name: "service-restart-emptied", state: { installed: true, connected: true, signedIn: true, serviceAgents: ["alpha in Acme"], restartDropsAgents: true }, act: async page => {
     await page.click("#view-settings");
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Running \u00b7 version 0.185.3 \u00b7 set up by this app.");
@@ -3155,6 +3194,26 @@ export const scenarios = [
   { name: "spaces", state: { multiple: true }, act: signIn },
   { name: "personal", state: { multiple: true, personal: true }, act: signIn },
   { name: "add-space", state: { installed: true, signedIn: true, connected: true, multiple: true }, act: async page => { await page.click('#another-space'); await page.selectOption('#space', 'research'); } },
+  { name: "add-space-with-unreachable-peer", state: { installed: true, signedIn: true, connected: true, multiple: true, connecting: true,
+    account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "unreachable" }] } },
+  act: async page => {
+    await page.click("#another-space");
+    await page.selectOption("#space", "research");
+    const add = page.locator("#connect");
+    assert.equal(await add.isEnabled(), true);
+    await add.click();
+    await page.waitForFunction(() => typeof window.__advanceSetup === "function", null, { timeout: 5000 });
+  } },
+  { name: "add-space-while-offline", state: { installed: true, signedIn: true, connected: true, multiple: true, connecting: true,
+    account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "offline" }] } },
+  act: async page => {
+    await page.click("#another-space");
+    await page.selectOption("#space", "research");
+    const add = page.locator("#connect");
+    assert.equal(await add.isDisabled(), true);
+    await add.evaluate(button => button.click());
+    assert.equal(await page.evaluate(() => typeof window.__advanceSetup), "undefined");
+  } },
   { name: "add-space-held-status", state: { installed: true, signedIn: true, connected: true, multiple: true }, act: async page => {
     await page.click("#another-space");
     await page.locator('#space option[value="research"]').waitFor({ state: "attached" });

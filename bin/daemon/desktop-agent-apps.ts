@@ -2,13 +2,13 @@
  *  account's PATH finds it, and its maker's installer and sign-in. The webview names a connector and
  *  nothing else; every command comes from that connector's cached install declaration. */
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import type { HarnessInstall, HarnessInstaller } from "@cotal-ai/core";
-import { checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, readCodexReplacementJournal, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
+import { alternateCodexIdentity, checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandFailure, extensionConnectors, extensionsManifestPath, loadExtensionsManifest, OFFICIAL_CONNECTORS, ownedAlternateWindowsCodexFolder, readCodexReplacementJournal, reserveAlternateWindowsCodexFolder, resolveOnPath, saveCodexSelection, verifiedCodexReplacementVersion, windowsCodexSelection } from "@cotal-ai/workspace";
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "./worker-protocol.js";
@@ -189,6 +189,8 @@ function canReplaceCodex(app: Declared, installer: HarnessInstaller | undefined)
 }
 
 function pendingCodexReplacement(folder: string) {
+  const alternate = alternateCodexIdentity();
+  if (alternate) return alternate;
   const root = readCodexReplacementJournal(folder);
   if (!root) return;
   const identity = codexReplacementIdentity(folder, root);
@@ -275,7 +277,7 @@ export function serviceAgentAppBinDirs(os: "darwin" | "linux", home = userHome()
  *  that checks the PATH it runs with does not stop to ask about it with no terminal. One that reads
  *  the stored user PATH (Codex on Windows) still adds its folder there itself.
  *  curl and the shell are still found on the account's own PATH. */
-async function runInstaller(installer: HarnessInstaller, path: string, emit?: Emit, replacement?: Emit): Promise<Ran> {
+async function runInstaller(installer: HarnessInstaller, path: string, emit?: Emit, replacement?: Emit, alternate?: string): Promise<Ran> {
   const env = { ...process.env, PATH: path, ...installer.env };
   const dir = folder(installer.binDir);
   const installerEnv = { ...env, PATH: process.platform === "win32" ? `${path.replace(/;+$/, "")};${dir}` : `${dir}:${path}` };
@@ -302,6 +304,7 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
       Object.assign(replaceEnv, { CODEX_NON_INTERACTIVE: "0", CODEX_INSTALL_DIR: dir, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" });
       return await replaceStandaloneCodex(powershell, win32.join(root, "System32", "taskkill.exe"), command, dir, replaceEnv, timeoutMs, replacement, shownLine);
     }
+    if (alternate) Object.assign(windowsEnv, { CODEX_NON_INTERACTIVE: "1", CODEX_INSTALL_DIR: alternate, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" });
     return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: windowsEnv, timeoutMs, ...(emit ? { emit } : {}) });
   }
   const curl = resolveOnPath("curl", env);
@@ -385,12 +388,19 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
   const canReplace = canReplaceCodex(app, installer);
   if (replace && !canReplace) throw codexReplacementFailure("This installation of Cotal cannot replace the older Codex. Choose Check again.", "", "check-again");
   if (!app.install || !installer) throw new CommandFailure("refused", "UNSUPPORTED", `${app.install?.title ?? name} has no installer for this operating system`);
+  if (canReplace) {
+    const dir = folder(installer.binDir);
+    const alternate = ownedAlternateWindowsCodexFolder();
+    const savedVersion = alternate && verifiedCodexReplacementVersion(alternate);
+    if (savedVersion) return { app: await row(app, await accountPath(), savedVersion) };
+    const resumed = pendingCodexReplacement(dir);
+    if (resumed && (replace || resumed.folder === alternate)) return await finishCodexReplacement(app, resumed.folder, "", download, resumed.identity);
+    if (alternate || mixedCodexFolder(dir)) return await installSeparateCodex(app, installer, download);
+  }
   if (replace) {
     const dir = folder(installer.binDir);
     const savedVersion = verifiedCodexReplacementVersion(dir);
     if (savedVersion) return { app: await row(app, await accountPath(), savedVersion) };
-    const resumed = pendingCodexReplacement(dir);
-    if (resumed) return await finishCodexReplacement(app, dir, "", download, resumed.identity);
     requireOlderCodexFolder(dir);
   }
   const before = await accountPath();
@@ -431,6 +441,34 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
     if (unresolved().length) throw new CommandFailure("failed", "OPERATION_FAILED", `${app.install.title} is installed in ${dir} and Cotal added it to PATH in ${pathAdded}, but your login shell still does not find it`, { remedy: `add ${dir} to PATH in the startup file your login shell reads, then choose Check again` });
   }
   return { app: await row(app, path), ...(pathAdded ? { pathAdded } : {}) };
+}
+
+function mixedCodexFolder(dir: string): boolean {
+  const folder = lstatSync(dir, { throwIfNoEntry: false });
+  if (!folder?.isDirectory() || folder.isSymbolicLink()) return false;
+  const known = new Set(["codex.exe", "rg.exe", "codex-command-runner.exe", "codex-windows-sandbox.exe", "codex-windows-sandbox-setup.exe"]);
+  const entries = readdirSync(dir, { withFileTypes: true });
+  return entries.some(entry => !entry.isFile() || !known.has(entry.name.toLowerCase()));
+}
+
+async function installSeparateCodex(app: Declared, installer: HarnessInstaller, progress: Emit) {
+  let dir: string;
+  try { dir = reserveAlternateWindowsCodexFolder(); }
+  catch (error) { throw separateCodexFailure(String(error), (error as NodeJS.ErrnoException).code === "ENOSPC"); }
+  const path = await accountPath();
+  progress("Downloading the Codex installer from chatgpt.com");
+  progress("Installing Codex in its own folder, so your other files stay where they are.");
+  let ran: Ran;
+  try { ran = await runInstaller(installer, path, undefined, undefined, dir); }
+  catch (error) { throw separateCodexFailure(String(error), (error as NodeJS.ErrnoException).code === "ENOSPC"); }
+  if (ran.code !== 0 || ran.timedOut) throw separateCodexFailure(ran.tail.join("\n"), false, ran.timedOut);
+  return await finishCodexReplacement(app, dir, ran.tail.join("\n"), progress, alternateCodexIdentity()?.identity);
+}
+
+function separateCodexFailure(detail: string, diskFull = false, stoppedUnconfirmed = false) {
+  const reason = diskFull || /disk is full|not enough space|ENOSPC/i.test(detail) ? "There is not enough free disk space."
+    : /could not download|download failed|connection.*(?:failed|closed|reset)|internet connection/i.test(detail) ? "The download failed." : "The installer stopped before finishing.";
+  return codexReplacementFailure(`Cotal couldn't finish installing Codex. ${reason}`, detail, stoppedUnconfirmed ? "check-again" : undefined);
 }
 
 async function finishCodexReplacement(app: Declared, dir: string, detail: string, progress: Emit, identity: ReturnType<typeof codexReplacementIdentity>) {

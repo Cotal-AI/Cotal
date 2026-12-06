@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, symlinkSync, chmodSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, lstatSync, symlinkSync, chmodSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -21,12 +21,17 @@ test('only the observed native macOS /var/folders alias is canonicalized', () =>
   ]) assert.throws(() => canonicalSocketPath(path, parent, platform));
 });
 
-function fixture() {
+function fixture(t) {
   const home = mkdtempSync(join(tmpdir(), 'daemon-diagnostics-'));
+  const children = new Set();
+  t.after(() => {
+    assert.equal(children.size, 0, 'all fixture children have finished');
+    rmSync(home, { recursive: true, force: true });
+  });
   const dirs = Object.fromEntries(['cotalHome', 'daemonHome', 'config', 'output', 'pkg', 'tmp', 'globalRoot'].map(key => [key, join(home, key)]));
   for (const path of Object.values(dirs)) mkdirSync(path, { mode: 0o700 });
   const env = { PATH: '/usr/bin:/bin', HOME: home, USERPROFILE: home, COTAL_HOME: dirs.cotalHome, XDG_CONFIG_HOME: dirs.config, TMPDIR: dirs.tmp, TMP: dirs.tmp, TEMP: dirs.tmp };
-  const calls = [], children = new Set();
+  const calls = [];
   const child = (code, bounds) => new Promise(resolve => {
     const proc = execFile(process.execPath, ['-e', code], { env, cwd: home, encoding: 'utf8', timeout: bounds.timeoutMs, maxBuffer: bounds.maxBuffer, killSignal: 'SIGKILL' }, (error, stdout, stderr) => {
       children.delete(proc);
@@ -44,8 +49,8 @@ function fixture() {
 }
 const row = (report, kind) => report.observations.find(item => item.kind === kind);
 
-test('pretty JSON sensitive sections suppress nested values and retain following safe lines', async () => {
-  const f = fixture();
+test('pretty JSON sensitive sections suppress nested values and retain following safe lines', async t => {
+  const f = fixture(t);
   const raw = [JSON.stringify({ argv: ['--password', 'CANARY_PRIVATE', { nested: ['CANARY_PRIVATE', 'bracket ] in string'] }], message: 'safe-after-argv' }, null, 2), JSON.stringify({ environment: { TOKEN: 'CANARY_PRIVATE', nested: { array: ['CANARY_PRIVATE'] } }, message: 'safe-after-env' }, null, 2), 'safe-final-marker'].join('\n');
   writeFileSync(join(f.daemonHome, 'daemon.log'), raw, { mode: 0o600 });
   const report = await captureDaemonDiagnostics({ ...f.options, platform: 'darwin' });
@@ -57,8 +62,8 @@ test('pretty JSON sensitive sections suppress nested values and retain following
   assert.equal(f.children.size, 0);
 });
 
-test('socket metadata uses recorded generation without making a connection', async () => {
-  const f = fixture(), socket = join(f.home, 'daemon.sock');
+test('socket metadata uses recorded generation without making a connection', async t => {
+  const f = fixture(t), socket = join(f.home, 'daemon.sock');
   let connections = 0;
   const server = createServer(peer => { connections++; peer.destroy(); });
   server.listen(socket);
@@ -77,8 +82,8 @@ test('socket metadata uses recorded generation without making a connection', asy
   assert.equal(f.children.size, 0);
 });
 
-test('oversized source and output symlink cannot publish, public status still runs', async () => {
-  const f = fixture();
+test('oversized source and output symlink cannot publish, public status still runs', async t => {
+  const f = fixture(t);
   writeFileSync(join(f.daemonHome, 'daemon.log'), Buffer.alloc(256 * 1024 + 1), { mode: 0o600 });
   const report = await captureDaemonDiagnostics(f.options);
   assert.equal(row(report, 'daemon.log').state, 'error');
@@ -92,8 +97,8 @@ test('oversized source and output symlink cannot publish, public status still ru
   assert.equal(f.children.size, 0);
 });
 
-test('before and after collect fixed native observations, private hashes, records and redaction', async () => {
-  const f = fixture();
+test('before and after collect fixed native observations, private hashes, records and redaction', async t => {
+  const f = fixture(t);
   writeFileSync(join(f.daemonHome, 'daemon.log'), 'console #t=consoleToken eyJabc.def.ghi\nEnvironment=DO_NOT_ARCHIVE\n{"argv":["--password","DO_NOT_ARCHIVE"]}\n{"environment":{"TOKEN":"DO_NOT_ARCHIVE"}}\nAuthorization: Bearer DO_NOT_ARCHIVE\n', { mode: 0o600 });
   writeFileSync(join(f.daemonHome, 'daemon.log.1'), 'older daemon\n', { mode: 0o600 });
   writeFileSync(join(f.daemonHome, 'daemon.lock'), JSON.stringify({ v: 1, pid: 123, start: 'birth', argv: ['DO_NOT_ARCHIVE'] }), { mode: 0o600 });
@@ -127,8 +132,8 @@ test('before and after collect fixed native observations, private hashes, record
   assert.equal(f.children.size, 0);
 });
 
-test('failed and timed-out child observations do not replace verdict or prevent independent status', async () => {
-  const f = fixture(), verdict = new Error('raw update timeout');
+test('failed and timed-out child observations do not replace verdict or prevent independent status', async t => {
+  const f = fixture(t), verdict = new Error('raw update timeout');
   const report = await captureDaemonDiagnostics({ ...f.options, verdict, run: (file, args, bounds) => f.child(file === 'systemctl' ? 'process.exit(7)' : file === 'journalctl' ? 'setTimeout(()=>{},10000)' : 'console.log("{\\"result\\":{\\"state\\":\\"ready\\"}}")', bounds) });
   assert.equal(report.verdict, verdict);
   assert.equal(row(report, 'systemctl-show').state, 'failed');
@@ -138,8 +143,8 @@ test('failed and timed-out child observations do not replace verdict or prevent 
   assert.equal(f.children.size, 0);
 });
 
-test('symlink files, parent escapes, unsafe files and create-only collisions are explicit', async () => {
-  const f = fixture();
+test('symlink files, parent escapes, unsafe files and create-only collisions are explicit', async t => {
+  const f = fixture(t);
   const foreign = join(f.home, 'foreign'); mkdirSync(foreign, { mode: 0o700 });
   writeFileSync(join(foreign, 'daemon.log'), 'FOREIGN_BYTES', { mode: 0o600 });
   symlinkSync(join(foreign, 'daemon.log'), join(f.daemonHome, 'daemon.log'));
@@ -160,24 +165,24 @@ test('symlink files, parent escapes, unsafe files and create-only collisions are
   assert.equal(f.children.size, 0);
 });
 
-test('macOS and Windows without native plan still collect public status; missing runners explicit', async () => {
+test('macOS and Windows without native plan still collect public status; missing runners explicit', async t => {
   for (const platform of ['darwin', 'win32']) {
-    const f = fixture();
+    const f = fixture(t);
     const report = await captureDaemonDiagnostics({ ...f.options, platform });
     assert.equal(f.calls.length, 1);
     assert.equal(row(report, 'daemon-status').state, 'observed');
     assert.equal(row(report, 'socket').state, platform === 'win32' ? 'unavailable' : 'missing');
     assert.equal(f.children.size, 0);
   }
-  const f = fixture();
+  const f = fixture(t);
   const result = await captureDaemonDiagnostics({ ...f.options, run: undefined });
   assert.equal(row(result, 'daemon-status').state, 'error');
   assert.equal(row(result, 'journal').state, 'error');
 });
 
-test('macOS supervisor adapters archive only scoped native state and disabled flag', async () => {
+test('macOS supervisor adapters archive only scoped native state and disabled flag', async t => {
   for (const [token, disabled] of [['false', false], ['true', true], ['enabled', false], ['disabled', true]]) {
-    const f = fixture(), unit = 'ai.cotal.daemon';
+    const f = fixture(t), unit = 'ai.cotal.daemon';
     const calls = [];
     const report = await captureDaemonDiagnostics({ ...f.options, platform: 'darwin', plan: { unit }, run: (file, args, bounds) => {
       calls.push({ file, args });
@@ -197,9 +202,9 @@ test('macOS supervisor adapters archive only scoped native state and disabled fl
   }
 });
 
-test('unknown and duplicate native disabled entries stay explicit errors', async () => {
+test('unknown and duplicate native disabled entries stay explicit errors', async t => {
   for (const entry of ['"ai.cotal.daemon" => unknown', '"ai.cotal.daemon" => false\n"ai.cotal.daemon" => enabled']) {
-    const f = fixture();
+    const f = fixture(t);
     const report = await captureDaemonDiagnostics({ ...f.options, platform: 'darwin', plan: { unit: 'ai.cotal.daemon' }, run: (file, args, bounds) => f.child(`console.log(${JSON.stringify(args[0] === 'print-disabled' ? `disabled services = {\n${entry}\n}` : '{}')})`, bounds) });
     assert.equal(row(report, 'launchctl-disabled').state, 'error');
     assert.match(row(report, 'launchctl-disabled').error, /invalid native disabled entry:|duplicate native disabled entry/);
@@ -208,8 +213,8 @@ test('unknown and duplicate native disabled entries stay explicit errors', async
   }
 });
 
-test('Windows supervisor adapter selects only task facts with validated literal task name', async () => {
-  const f = fixture(), unit = 'cotal-daemon-S-1-5-21-123';
+test('Windows supervisor adapter selects only task facts with validated literal task name', async t => {
+  const f = fixture(t), unit = 'cotal-daemon-S-1-5-21-123';
   const prior = process.env.SystemRoot;
   process.env.SystemRoot = 'C:\\Windows';
   try {
@@ -237,8 +242,8 @@ test('Windows supervisor adapter selects only task facts with validated literal 
   }
 });
 
-test('native supervisor adapter failures do not prevent independent public status', async () => {
-  const f = fixture();
+test('native supervisor adapter failures do not prevent independent public status', async t => {
+  const f = fixture(t);
   const report = await captureDaemonDiagnostics({ ...f.options, platform: 'darwin', plan: { unit: 'ai.cotal.daemon' }, run: (file, _args, bounds) => f.child(file === '/bin/launchctl' ? 'process.exit(7)' : 'console.log("{}")', bounds) });
   assert.equal(row(report, 'launchctl-print').exit, 7);
   assert.equal(row(report, 'launchctl-disabled').state, 'failed');
@@ -246,8 +251,9 @@ test('native supervisor adapter failures do not prevent independent public statu
   assert.equal(f.children.size, 0);
 });
 
-test('inspectInstalledUpdateRoute distinguishes in-place and staged routes and fails closed on mixed state', () => {
+test('inspectInstalledUpdateRoute distinguishes in-place and staged routes and fails closed on mixed state', t => {
   const root = mkdtempSync(join(tmpdir(), 'route-inspect-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const libDir = join(root, 'lib');
   const modulesDir = join(libDir, 'node_modules');
   const pkgRoot = join(modulesDir, 'cotal-ai');

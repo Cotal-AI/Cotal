@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, constants, existsSync, linkSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type Stats } from "node:fs";
+import { accessSync, constants, existsSync, linkSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
@@ -143,24 +143,54 @@ export function adoptInstallerCommands(home: string, appCommand: string, service
  */
 export function adoptLauncher(launcher: string, appCommand: string, service: ServiceObservation): CommandLineResult {
   const found = readInstallerLauncher(launcher);
-  if (found === undefined) return { state: "app" };
-  return replaceLauncher(launcher, found, service, staged => {
+  if (found === undefined) return process.platform === "darwin" ? { state: "app" } : fallbackToKeptLauncher(launcher, appCommand);
+  return replaceLauncher(launcher, found, service, (staged, kept) => {
     if (process.platform === "darwin") {
       writeFileSync(staged, `#!/bin/sh\n# Cotal app command\nexec ${shellLiteral(appCommand)} "$@"\n`, { flag: "wx", mode: 0o755 });
-    } else symlinkSync(appCommand, staged);
+    } else writeFileSync(staged, appCommandWithFallback(appCommand, kept), { flag: "wx", mode: 0o755 });
   });
 }
 
 const shellLiteral = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
-function replaceLauncher(launcher: string, found: { root: string; stat: Stats }, service: ServiceObservation, stage: (file: string) => void): CommandLineResult {
+/** The Linux launcher: the app's command while the app is installed, otherwise the launcher it replaced. */
+function appCommandWithFallback(appCommand: string, kept: string): string {
+  return `#!/bin/sh\n# Cotal app command\n# Runs the app's command while the app is installed, and the launcher it replaced otherwise.\n` +
+    `if [ -x ${shellLiteral(appCommand)} ]; then exec ${shellLiteral(appCommand)} "$@"; fi\nexec ${shellLiteral(kept)} "$@"\n`;
+}
+
+/**
+ * A launcher an earlier release moved onto the app is a symlink to the app's command, with the replaced
+ * launcher kept beside it. The kept name was not recorded, so it is accepted only when exactly one kept
+ * installer launcher is there; anything else is left as it is.
+ */
+function fallbackToKeptLauncher(launcher: string, appCommand: string): CommandLineResult {
+  const link = lstatSync(launcher, { throwIfNoEntry: false });
+  if (!link?.isSymbolicLink() || readlinkSync(launcher) !== appCommand) return { state: "app" };
+  const dir = dirname(launcher);
+  const kept = readdirSync(dir).filter(name => /^\.cotal-before-app\.\d+\.[0-9a-f]{12}$/.test(name)).map(name => join(dir, name))
+    .filter(file => { try { return readInstallerLauncher(file) !== undefined; } catch { return false; } });
+  if (kept.length !== 1) return { state: "app" };
+  const staged = join(dir, `.cotal-app.${process.pid}.${randomBytes(6).toString("hex")}`);
+  writeFileSync(staged, appCommandWithFallback(appCommand, kept[0]!), { flag: "wx", mode: 0o755 });
+  try {
+    const now = lstatSync(launcher, { throwIfNoEntry: false });
+    if (!now?.isSymbolicLink() || now.ino !== link.ino || now.dev !== link.dev || readlinkSync(launcher) !== appCommand) {
+      throw new Error(`${launcher} changed while Cotal was moving it onto the app; nothing was replaced`);
+    }
+    renameSync(staged, launcher);
+  } catch (error) { rmSync(staged, { force: true }); throw error; }
+  return { state: "moved", launcher, kept: kept[0]! };
+}
+
+function replaceLauncher(launcher: string, found: { root: string; stat: Stats }, service: ServiceObservation, stage: (file: string, kept: string) => void): CommandLineResult {
   if (service !== undefined && "busy" in service) return { state: "service-busy", launcher };
   if (service !== undefined && inside(service.entry, found.root)) return { state: "service-runs-from-copy", launcher };
   const suffix = `${process.pid}.${randomBytes(6).toString("hex")}`;
   const staged = join(dirname(launcher), `.cotal-app.${suffix}`);
   // The replaced launcher is kept beside it, edits and all, so nothing the person wrote is lost.
   const kept = join(dirname(launcher), `.cotal-before-app.${suffix}`);
-  stage(staged);
+  stage(staged, kept);
   let linked = false;
   try {
     linkSync(launcher, kept);

@@ -87,11 +87,12 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // 27 → 28 on 2026-11-30: the live conformance suite drives every installed harness CLI.
 // 28 → 24 on 2026-12-01: backup-usermode, backup-perms, backup-conservation and manager-singleton were
 // run alone in a private home, passed, and were gated through `ci-suites.d` fragments.
-// 25 → 34 on 2026-12-05: nine suites that need an installed harness CLI, a uv, or a Browser Use key
+// 25 → 34 on 2026-12-05: nine suites that need an installed harness CLI, a uv, or a vendor API key
 // file joined the list; the fixture arms of the same forks and saved sessions were gated instead.
 // 34 → 35 on 2026-12-05: the Linux updater timeout suite starts real transient systemd user units and
 // refuses to run without --real-systemd, which no CI job passes.
-const EXPECTED_EXEMPTIONS = 35;
+// 35 → 34 on 2026-12-06: a live suite that called a vendor API left with the package it tested.
+const EXPECTED_EXEMPTIONS = 34;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -118,7 +119,6 @@ const UNGATED: Record<string, UngatedExemption> = {
   "smoke:jcode-live-fork-host": standing("drives two real jcode seats (COTAL_JCODE_FORK_BIN) on a local broker with a mock provider; the fixture arm is gated as smoke:jcode-live-fork"),
   "smoke:jcode-saved-sessions-live": standing("drives an installed jcode (COTAL_JCODE_FORK_BIN) against a mock model; the fixture arm is gated as smoke:jcode-saved-sessions"),
   "smoke:pi-live-fork-host": standing("drives two real pi seats (COTAL_PI_FORK_BIN) in terminals on a local broker with a mock provider; the fixture arm is gated as smoke:pi-live-fork"),
-  "smoke:browser-use:live": standing("calls the real Browser Use API and needs a project key file (--key-file) that no CI job holds"),
   "smoke:down-manifest-usermode:live": rerunOwed("boots a real claude connector child, so a claude CLI must be on PATH; the CI live job puts Claude Code 2.1.326, not signed in, on PATH for its smoke:claude-presence:live step only; this suite has not been run with one"),
   "smoke:claude-plugin-refresh:live": standing("drives the real claude CLI on PATH against a scratch Claude config"),
   "smoke:claude-registration-home:live": standing("drives the real claude CLI against isolated profiles and Cotal homes"),

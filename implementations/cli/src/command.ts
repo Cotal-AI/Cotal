@@ -206,6 +206,8 @@ function debugStacks(failure: Error): void {
 function failureExit(cmd: Command, failure: CommandFailure, json: boolean, plain = false, scope?: OperationScope, words: readonly string[] = [], validationArgs?: ParsedArgs): never {
   const warnings = scope ? scope.warnings ?? [] : operationWarnings();
   recordTelemetryFailure(failure.outcome, failure.code, failure);
+  if (cmd.name === "run" && failure.native?.code === "L6001" && failure.remedy)
+    failure = new CommandFailure(failure.outcome, failure.code, failure.message, { ...failure, cause: failure, remedy: crossFolderRemedy(failure.remedy) });
   // A command's own usage refusal reads as the parser's: the error, its remedy, then the help. A
   // missing --yes, a missing scripted input or a removed working folder is not a grammar mistake,
   // and its remedy says the whole fix. A file the command cannot use is reported like one that does
@@ -222,8 +224,10 @@ function failureExit(cmd: Command, failure: CommandFailure, json: boolean, plain
     const shown = message === failure.message && remedy === failure.remedy ? failure : new CommandFailure(failure.outcome, failure.code, message, { ...failure, remedy });
     return renderReport(commandFailureReport(shown), plain ? "plain" : "rich", process.stderr);
   };
-  const writeReport = () => writeSync(2, `${scope ? runOperation(scope, report) : report()}
-`);
+  const writeReport = () => {
+    const line = `${scope ? runOperation(scope, report) : report()}\n`;
+    try { writeSync(2, line); } catch { /* stderr is unavailable; preserve the classified exit code */ }
+  };
   // Under --json the envelope alone reports the failure. Its text report goes to stderr only when the
   // envelope cannot be written for a reason other than a closed pipe. The exit status stands either way.
   if (!json) writeReport();
@@ -320,6 +324,7 @@ function skipsSeed(name: string, sub: string | undefined, argv: readonly string[
   if (name === "persona" || (name === "personas" && !argv.includes("--running"))) return true; // local files or existing native manager routes; neither installs connectors
   if (name === "telemetry") return true; // one local settings file; never installs connectors
   if (name === "trust") return true; // one local trust record; never installs connectors
+  if (name === "artifacts") return true; // the space's artifact store entries; never installs connectors
   if (["__service-feedback-intake", "__service-delivery", "__service-manager", "__service-auth", "__service-linear", "__service-web", "__service-exec-endpoint"].includes(name)) return true; // explicit native service child; never repairs the installation
   if (name === "team" && (sub === "deploy" || sub === "remove")) return true; // existing native manager/channel operations never install local connectors
   // `backup restore` is excluded: it starts the restored stack and resumes its seats through `up
@@ -591,6 +596,7 @@ function operandLimit(cmd: Command, selected: Command | Subcommand, first: strin
     case "feedback": case "manager": case "pending": case "telemetry": return 1;
     case "backup": case "invoke": case "persona": case "reset": case "service-endpoint": case "space":
       return 2;
+    case "artifacts": return 2;
     case "config": return mode === "set" ? 3 : 2;
     case "actor": return mode === "list" ? 1 : mode === "label" ? 3 : 2;
     case "auth": return mode === "grants" || mode === "signer" ? 1 : mode === "inspect" ? 3 : 2;
@@ -1350,7 +1356,8 @@ async function executeDispatchedCommand(
       const targetError = isConnectRefusal(e) ? e.cause : e;
       const spaceRemedy = spaceChoiceRemedy(targetError, cmd.name, parsed, rest);
       const historyRead = cmd.name === "history" && !["clear", "limit"].includes(parsed.positionals[0] ?? "");
-      const recordedRestart = (cmd.name === "ps" || historyRead) && isConnectRefusal(e) && e.parts?.restartRoot !== undefined;
+      const sendsToStoppedStack = cmd.name === "send" && isWorkspaceTargetError(targetError) && targetError.code === "not-started" && targetError.details.stopped !== undefined;
+      const recordedRestart = (cmd.name === "ps" || cmd.name === "watch" || historyRead || sendsToStoppedStack) && isConnectRefusal(e) && e.parts?.restartRoot !== undefined;
       const preparedRosterStart = cmd.name === "ps" && isWorkspaceTargetError(targetError) && targetError.code === "not-started" && typeof targetError.details.firstStartServer === "string";
       const explicitWhoDial = cmd.name === "who" && target.space !== undefined && target.server !== undefined;
       const renderRemedy = spaceRemedy !== undefined ? () => spaceRemedy

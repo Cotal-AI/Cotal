@@ -658,28 +658,6 @@ importers:
         specifier: ^1.6.23
         version: 1.6.23(@opentelemetry/api@1.9.0)(react-dom@19.3.1(react@19.3.1))(react@19.2.7)(solid-js@1.9.17)
 
-  implementations/browser-use:
-    dependencies:
-      '@nats-io/kv':
-        specifier: 3.4.0
-        version: 3.4.0
-      '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
-    devDependencies:
-      '@cotal-ai/auth':
-        specifier: workspace:*
-        version: link:../auth
-      '@cotal-ai/core':
-        specifier: workspace:*
-        version: link:../../packages/core
-      '@cotal-ai/smoke-kit':
-        specifier: workspace:*
-        version: link:../../packages/smoke-kit
-      '@cotal-ai/workspace':
-        specifier: workspace:*
-        version: link:../../packages/workspace
-
   implementations/cli:
     dependencies:
       '@clack/prompts':
@@ -734,6 +712,9 @@ importers:
       '@cotal-ai/auth':
         specifier: workspace:*
         version: link:../auth
+      '@cotal-ai/reference-direct-store':
+        specifier: workspace:*
+        version: link:../../packages/reference-direct-store
       '@cotal-ai/smoke-kit':
         specifier: workspace:*
         version: link:../../packages/smoke-kit
@@ -784,6 +765,9 @@ importers:
         specifier: 3.4.0
         version: 3.4.0
     devDependencies:
+      '@cotal-ai/reference-direct-store':
+        specifier: workspace:*
+        version: link:../../packages/reference-direct-store
       '@cotal-ai/smoke-kit':
         specifier: workspace:*
         version: link:../../packages/smoke-kit
@@ -1167,6 +1151,12 @@ importers:
       esbuild:
         specifier: ^0.28.1
         version: 0.28.1
+
+  packages/reference-direct-store:
+    devDependencies:
+      '@cotal-ai/core':
+        specifier: workspace:*
+        version: link:../core
 
   packages/seat:
     dependencies:

@@ -53,6 +53,7 @@ if (process.argv[2] === "child-renewal") {
   const modes = process.argv.includes("--startup-conflict") ? ["startup-conflict"]
     : availabilityOnly ? restartModes
     : process.argv.includes("--restart-matrix") ? [...startupModes, ...restartModes]
+    : process.argv.includes("--retry-signout") ? ["retry-signout"]
     : process.argv.includes("--resume-approval") ? ["resume"]
     : process.argv.includes("--cleanup-review") ? ["cleanup"] : ["basic", "resume", ...startupModes, ...restartModes];
   let restartChecks = 0;
@@ -69,6 +70,8 @@ if (process.argv[2] === "child-renewal") {
   mkdirSync(root);
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
   process.env.COTAL_HOME = home;
+  process.env.COTAL_TELEMETRY = "off";
+  process.env.DO_NOT_TRACK = "1";
   const { acquireLock, CotalEndpoint, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity, registry, serverConfig, setupSpaceStreams } = await import("@cotal-ai/core");
   const { authDir, assertUserAuthInfo, findMesh, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
   const { cotalAuthProvider, grantActor, grantManagedActor, findManagedActor, loadCalloutAuth, managedActorLedgerDir, newActorToken, revokeActor, revokeManagedActor } = await import("@cotal-ai/auth");
@@ -108,6 +111,9 @@ if (process.argv[2] === "child-renewal") {
   const nativeEnv = { ...childEnv, HOME: deviceHome, USERPROFILE: deviceHome, LOCALAPPDATA: deviceHome };
   const jwks = JSON.stringify({ keys: [generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" })] });
   let idpSignOuts = 0;
+  let idpUrl: string;
+  const { SignJWT, generateKeyPair } = await import("jose");
+  const loginSigner = await generateKeyPair("EdDSA");
   let retirementAttemptsAtRevocation = 0;
   const idp = createServer((req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
@@ -117,10 +123,14 @@ if (process.argv[2] === "child-renewal") {
       authority.availability.humanSession = false;
       res.end("{}");
     }
-    else res.end(jwks);
+    else if (mode === "retry-signout" && req.url === "/auth/device/code") res.end(JSON.stringify({ device_code: "test-device", user_code: "TEST", verification_uri: `${idpUrl}/approve`, verification_uri_complete: `${idpUrl}/approve?user_code=TEST`, expires_in: 30, interval: 1 }));
+    else if (mode === "retry-signout" && req.url === "/auth/device/token") res.end(JSON.stringify({ access_token: human, expires_in: 900 }));
+    else if (mode === "retry-signout" && req.url === "/auth/token") {
+      void new SignJWT({ sub: "recovery-fixture-human" }).setProtectedHeader({ alg: "EdDSA" }).setIssuedAt().setExpirationTime("10m").sign(loginSigner.privateKey).then(token => res.end(JSON.stringify({ token })));
+    } else res.end(jwks);
   });
   await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
-  const idpUrl = `http://127.0.0.1:${(idp.address() as import("node:net").AddressInfo).port}/auth`;
+  idpUrl = `http://127.0.0.1:${(idp.address() as import("node:net").AddressInfo).port}/auth`;
   let broker: Child | undefined;
   let openBroker: Child | undefined;
   let releaseOpenBroker: (() => void) | undefined;
@@ -702,6 +712,38 @@ if (process.argv[2] === "child-renewal") {
         assert(!existsSync(join(recordDir(stoppedSession), "actor.token")), "reconnect retried the release");
         console.log("  ✓ Claude SessionEnd release failure retries release without retiring the saved approval");
       } finally { saveIdpSession(home, idpUrl, login); await host.closeAll(); }
+      continue;
+    }
+
+    if (mode === "retry-signout") {
+      const session = "recovery-session-1";
+      const g = await gateway([session]);
+      const connected = await g.connect("logout_retry_fixture", session);
+      assert(connected.id, connected.text);
+      const actor = actorOf(session)!;
+      await stopped(g.child);
+      retirement.driverRan = true;
+      const signInCase = process.argv.includes("--next-sign-in");
+      authority.availability.retirement = false;
+      authority.availability.retirementFailures = signInCase ? 100 : 1;
+      const attempts = counts.retirementAttempts;
+      const receipt = await signOut();
+      console.log(JSON.stringify({ attemptsBeforeRevoke: retirementAttemptsAtRevocation - attempts, revoked: receipt.includes('"serverRevoked":true'), retained: Boolean(record(session)), live: await granted(actor) }));
+      if (signInCase) {
+        assert(record(session) && await granted(actor));
+        authority.availability.retirement = true;
+        authority.availability.humanSession = true;
+        const before = counts.retirementAttempts;
+        const fresh = spawn(process.execPath, ["bin/dist/cotal.js", "login", "--idp", idpUrl, "--no-browser", "--plain"],
+          { cwd: new URL("../../../", import.meta.url), env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+        let output = "";
+        fresh.stdout.on("data", chunk => { output += chunk; });
+        fresh.stderr.on("data", chunk => { output += chunk; });
+        assert.equal((await once(fresh, "exit"))[0], 0, output);
+        console.log(JSON.stringify({ freshLogin: Boolean(loadIdpSession(home, idpUrl)), retirementAttemptsAtNextSignIn: counts.retirementAttempts - before, retained: Boolean(record(session)), live: await granted(actor) }));
+        assert.equal(counts.retirementAttempts - before, 1, "the next sign-in must retry the kept request");
+      } else assert.equal(retirementAttemptsAtRevocation - attempts, 2, "a temporary refusal must be retried before the provider revokes");
+      assert(!record(session) && !await granted(actor));
       continue;
     }
 

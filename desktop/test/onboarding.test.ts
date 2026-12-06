@@ -9,6 +9,23 @@ import type { UpdateStatus } from "../src/updates";
 import { COTAL_CLOUD_IDP, refusalView, type Frame, type Request } from "../src/model.ts";
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
+test("Desktop explains why it cannot adopt the terminal command yet", async () => {
+  const commandLine = process.env.COTAL_COMMAND_LINE_FIXTURE
+    ? JSON.parse(readFileSync(process.env.COTAL_COMMAND_LINE_FIXTURE, "utf8")).result
+    : { launchers: [{ state: "service-runs-from-copy", launcher: "/home/person/.local/bin/cotal" }] };
+  let adoptionRequests = 0;
+  const a = await app({ installed: true, connected: true, platform: "linux", recovery: true,
+    serviceControl: request => request.op === "command-line" ? (++adoptionRequests === 1 ? commandLine : { launchers: [] }) : undefined });
+  try {
+    await a.click("view-settings");
+    assert.equal(a.node("settings-repair-copy").textContent, "Another Cotal installation on this computer runs the background service. Repair shows what stops before it moves the service and the cotal command to this app.");
+    await a.click("settings-repair");
+    assert.ok(a.calls.some(request => request.op === "repair-plan"));
+    await a.click("repair-apply");
+    assert.equal(adoptionRequests, 2);
+    assert.doesNotMatch(a.node("settings-repair-copy").textContent ?? "", /Another Cotal installation/);
+  } finally { a.dom.window.close(); }
+});
 
 test("Settings confirms a live disconnect whose refreshed status is not-requested", async () => {
   const { space, disconnected, status } = process.env.SETTINGS_DISCONNECT_FIXTURE ? JSON.parse(readFileSync(process.env.SETTINGS_DISCONNECT_FIXTURE, "utf8")) : {
@@ -890,6 +907,22 @@ test("a refused hosted Manager shows its reason without the command it names, an
     const detail = a.node("refusal-detail").textContent ?? "";
     assert.match(detail, /The agent host for this space stopped\. The background service said: Manager cleanup identity differs from its recorded instance/, "Details keeps the reason after a plain sentence");
     assert.doesNotMatch(detail, /`|cotal\s|deregister/, "the terminal next step stays out of Details");
+  } finally { a.dom.window.close(); }
+});
+
+test("a Manager refused because the service manager was silent shows its own sentence and Check again", async () => {
+  const raw = "The user service manager did not answer the check that hosted Managers need before they start";
+  const a = await app({ installed: true }, [{ space: "team", state: "refused", restarts: 3, hostingIntent: true, startupFailure: "service-manager-silent", reason: raw, lastRefusal: raw, next: "correct the cause and run `cotal daemon setup --space team`" }]);
+  try {
+    await a.click("login"); await a.login();
+    await a.tick();
+    assert.equal(a.node("connection-title").textContent, "The agent host can't start yet");
+    assert.equal(a.node("connection-description").textContent, "This computer's service manager didn't answer in time, so the agent host for this space can't start yet.");
+    assert.equal(a.node("recovery-panel").hidden, false);
+    assert.equal(a.node("recover").textContent, "Check again");
+    assert.equal(a.node("recover").dataset.action, "refresh");
+    const shown = `${a.node("connection-title").textContent} ${a.node("connection-description").textContent} ${a.node("refusal-detail").textContent}`;
+    assert.doesNotMatch(shown, /systemd-run|`|cotal daemon/, "the window names no command and does not claim systemd is missing");
   } finally { a.dom.window.close(); }
 });
 

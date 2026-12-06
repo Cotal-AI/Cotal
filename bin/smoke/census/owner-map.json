@@ -235,6 +235,25 @@
   "cli:app-identity--session": "internal:plumbing the Claude app connector's local server runs per conversation",
   "cli:app-identity--space": "internal:plumbing the Claude app connector's local server runs per conversation",
   "cli:app-identity--watch-approval": "internal:observes an approval without claiming issued material",
+  "cli:artifacts": [
+   "current:artifacts store",
+   "current:artifacts store unbind"
+  ],
+  "cli:artifacts store": "current:artifacts store",
+  "cli:artifacts store unbind": "current:artifacts store unbind",
+  "cli:artifacts--json": [
+   "current:artifacts store --json",
+   "current:artifacts store unbind --json"
+  ],
+  "cli:artifacts--plain": [
+   "current:artifacts store --plain",
+   "current:artifacts store unbind --plain"
+  ],
+  "cli:artifacts--space": [
+   "current:artifacts store --space",
+   "current:artifacts store unbind --space"
+  ],
+  "cli:artifacts--yes": "current:artifacts store unbind --yes",
   "cli:attach": "current:attach",
   "cli:attach--creds": "current:attach",
   "cli:attach--name": "current:attach --name",
@@ -1422,6 +1441,7 @@
   "env:COTAL_SUBSCRIBE": "current:spawn --subscribe",
   "env:COTAL_TELEMETRY": "current:telemetry",
   "env:COTAL_TELEMETRY_DISABLED": "current:telemetry",
+  "env:COTAL_TELEMETRY_HANDOFF": "internal:child-only input to the one-shot telemetry sender",
   "env:COTAL_TELEMETRY_URL": "current:telemetry",
   "env:COTAL_TLS": "pending:config",
   "env:COTAL_TOKEN": "current:join --token",
@@ -1490,6 +1510,7 @@
   "ep:artifacts:put-begin.mediaType": "pending:artifacts put --media-type",
   "ep:artifacts:put-begin.size": "pending:artifacts put",
   "ep:artifacts:put-begin.digest": "pending:artifacts put",
+  "ep:artifacts:put-begin.accept": "pending:artifacts put",
   "ep:artifacts:put-chunk": "pending:artifacts put",
   "ep:artifacts:put-chunk#ephemeral/artifacts.put": "pending:artifacts put",
   "ep:artifacts:put-chunk.uploadId": "pending:artifacts put",
@@ -1507,6 +1528,7 @@
   "ep:artifacts:fetch-chunk.digest": "pending:artifacts fetch",
   "ep:artifacts:fetch-chunk.channel": "pending:artifacts fetch --channel",
   "ep:artifacts:fetch-chunk.offset": "pending:artifacts fetch",
+  "ep:artifacts:fetch-chunk.accept": "pending:artifacts fetch",
   "ep:artifacts:confirm-attach": "pending:artifacts attach",
   "ep:artifacts:confirm-attach#ephemeral/artifacts.attach": "pending:artifacts attach",
   "ep:artifacts:confirm-attach.digest": "pending:artifacts attach",

@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { resolveOnPath } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
 
@@ -73,6 +73,9 @@ install_cotal() {
   mkdir -p "$pkg" "$INSTALL_DIR/bin"
   cp "$FIXTURE_PACKAGE/package.json" "$pkg/package.json"
   cp -R "$FIXTURE_PACKAGE/dist" "$pkg/dist"
+  if [ -d "$FIXTURE_PACKAGE/seeded-connectors" ]; then
+    cp -R "$FIXTURE_PACKAGE/seeded-connectors" "$pkg/seeded-connectors"
+  fi
   ln -s "$FIXTURE_PACKAGE/node_modules" "$pkg/node_modules"
   chmod 755 "$pkg/dist/cotal.js"
   ln -s "$pkg/dist/cotal.js" "$INSTALL_DIR/bin/cotal"
@@ -95,13 +98,15 @@ const completedSetupSeed = (config: string): boolean => {
   const canonical = join(config, "cotal");
   let connectorRoot = canonical;
   if (process.platform === "linux" || process.platform === "darwin") {
-    // Installed POSIX executions retain seed state per installation and release, not canonically.
+    // Reconcile publishes a working copy as the selected root for this installation and release.
     const set = join(canonical, "installs", installKey, "sets", version);
-    connectorRoot = join(set, "cotal");
     const selectionPath = join(set, "selection.json");
     if (!existsSync(selectionPath) || existsSync(join(canonical, "seed/stamp.json"))) return false;
     const selection = JSON.parse(readFileSync(selectionPath, "utf8"));
-    if (selection.v !== 1 || selection.entry !== installedEntry || selection.version !== version || selection.root !== connectorRoot) return false;
+    if (selection.v !== 1 || selection.entry !== installedEntry || selection.version !== version ||
+        typeof selection.root !== "string" || dirname(selection.root) !== set ||
+        !/^cotal(?:-[a-f0-9]{16})?$/.test(basename(selection.root))) return false;
+    connectorRoot = selection.root;
   }
   const stamp = join(connectorRoot, "seed/stamp.json");
   if (!existsSync(stamp)) return false;
@@ -125,6 +130,12 @@ const space = "command-display";
 let attempted = false;
 try {
   suite.check("fixture PATH has no cotal, pnpm, npm or node", ["cotal", "pnpm", "npm", "node"].every((name) => !resolveOnPath(name, env)));
+  const unknown = run(["help", "stauts"], outside);
+  const listHelp = /run `([^`]+)` to list commands/.exec(unknown.output)?.[1];
+  if (unknown.code !== 1 || !unknown.output.includes("did you mean status?") || !listHelp) throw new Error("missing help listing for unknown topic");
+  const copiedHelp = spawnSync("/bin/sh", ["-c", listHelp], { cwd: outside, env, encoding: "utf8", timeout: 60_000 });
+  const expectedHelp = run(["help"], outside);
+  suite.check("the unknown-topic help listing runs without a global CLI", copiedHelp.status === 0 && expectedHelp.code === 0 && copiedHelp.stdout === expectedHelp.stdout);
   const customCache = join(sandbox, "custom-pnpm-cache"), empty = join(sandbox, "empty-project");
   mkdirSync(empty);
   // pnpm 11 links a dlx package from its global virtual store, so the entry names the store, and it
@@ -212,7 +223,7 @@ try {
       suite.check("pnpm 11 dlx status uses the same runner in the stopped-stack footer and Next rows", stopped.status === 0 &&
         stopped.stdout.includes(`  ${prefix} space `) && stopped.stdout.includes(`run \`${prefix} up\` there to restart`) &&
         ps.status === 2 && ps.stderr.includes(`run \`${prefix} up\` there to restart`) &&
-        whoami.status === 2 && whoami.stderr.includes(`see \`${prefix} space\``) &&
+        whoami.status === 2 && whoami.stderr.includes(`see \`${prefix} space --plain\``) &&
         space.status === 0 && space.stdout.includes(`with \`${prefix} up\` in ${preparedRoot}`) &&
         preparedIdentity.status === 0 && preparedIdentity.stdout.includes(`with \`${prefix} up\` in ${preparedRoot}`) &&
         permanent.status === 0 && permanent.stdout.includes("run `cotal up` there to restart"), { stopped, ps, whoami, space, preparedIdentity, permanent });

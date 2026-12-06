@@ -46,6 +46,8 @@ cotal run simulate <file> [--handler <results.json>] [--json|--plain]
 | `plan <file>` | Print the static call sites declared in a workflow file without running it. |
 | `simulate <file>` | Execute a workflow offline using explicit JSON results from `--handler <results.json>`. No JavaScript handler code runs. |
 
+If a scripted result is missing, correct the results file and run the suggested command from the same folder. It works without a global CLI and keeps the requested output format.
+
 ## Agent turn commands
 
 Managed agent seats use these subcommands during workflow turns.
