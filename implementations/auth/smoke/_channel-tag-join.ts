@@ -40,7 +40,11 @@ export class FixtureWitness implements JoinWitness {
   private claimPlacement: JoinPlacement | undefined;
   private tip: JoinPoint | undefined;
   private pending = new Map<string, JoinPoint>();
-  drainedAt: number | undefined;
+  private drained = new Map<string, number>();
+
+  attestDrainedPrefix(epoch: number): void {
+    for (const id of this.pending.keys()) this.drained.set(id, epoch);
+  }
 
   claim(placement: JoinPlacement): boolean {
     if (this.claimPlacement) return false;
@@ -62,9 +66,10 @@ export class FixtureWitness implements JoinWitness {
     const old = this.tip?.seq ?? 0;
     if (prefix.slice(old).some(point => !samePoint(point, this.pending.get(point.id)))) return false;
     const missing = [...this.pending.values()].filter(point => point.seq > tip.seq);
-    if (missing.length && this.drainedAt !== epoch) return false;
+    if (missing.some(point => this.drained.get(point.id) !== epoch)) return false;
     this.tip = tip;
     this.pending.clear();
+    this.drained.clear();
     return true;
   }
 

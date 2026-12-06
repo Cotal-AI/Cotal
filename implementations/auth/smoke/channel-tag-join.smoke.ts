@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
+import { createHash, randomUUID } from "node:crypto";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { PubHeaders, type StoredMsg } from "@nats-io/jetstream";
+import { jetstream, PubHeaders, type StoredMsg } from "@nats-io/jetstream";
+import { headers } from "@nats-io/transport-node";
 import { openJoin, provisionJoin } from "../src/channel-tag-join.js";
 import type { JoinCreator, JoinStore } from "../src/channel-tag-join.js";
 import type { VerifiedTagOwner } from "../src/tag-store-records.js";
 import {
   at, defaultMessageSize, discardAck, dupeMs, input, intercept, latch, nextRevision, owner, person, reopen, restart, revision,
-  setup, snapshot, target, until, using, writer, type Fixture,
+  setup, snapshot, target, until, using, writer, FixtureWitness, type Fixture,
 } from "./_channel-tag-join.js";
 
 const suite = createSuite();
@@ -78,6 +80,7 @@ async function crashAfterPublish(f: Fixture, store: JoinStore) {
   assert.deepEqual(events(before), ["genesis", "registration", "prepared", "terminal"]);
   const last = before[3]!.json<Record<string, unknown>>();
   assert.deepEqual(last.outcome, success);
+  assert.deepEqual(last.assignments, [success.assignment]);
   assert.deepEqual(last.audit, [{ v: 1, seq: 1, op: "write", writer, at, before: null, after: success.assignment }]);
   assert.deepEqual(last.work, { kind: "save", ref: creator.ref });
   assert.equal(last.charge, 1);
@@ -88,6 +91,7 @@ async function crashAfterPublish(f: Fixture, store: JoinStore) {
 
 async function lostMarker(f: Fixture, store: JoinStore) {
   const creator = await admit(store);
+  assert.deepEqual(await store.decide({ ...creator }), { status: "authority" });
   const sends: string[] = [];
   intercept(f.nc, (send, body) => {
     const kind = JSON.parse(Buffer.from(body).toString()).kind as string;
@@ -191,7 +195,7 @@ async function quiet(f: Fixture, store: JoinStore) {
   assert.deepEqual(events(await read(f)), ["genesis", "registration", "prepared"]);
   f.authority.change(() => { f.authority.epoch = 2; f.authority.fenced = true; });
   await assert.rejects(reopen(f), unavailable);
-  f.witness.drainedAt = 2;
+  f.witness.attestDrainedPrefix(2);
   assert.deepEqual(await (await reopen(f)).recover(creator.ref, 2), recovered(creator.ref));
   assert.deepEqual(events(await read(f)), ["genesis", "registration", "prepared", "fence", "terminal", "cleanup"]);
 }
@@ -218,6 +222,7 @@ async function firstUse() {
   try {
     await assert.rejects(reopen(f), unavailable);
     await assert.rejects(provisionJoin(f.nc, f.placement, { authority: f.authority }), unavailable);
+    await assert.rejects(provisionJoin(f.nc, { ...f.placement, maxMessageSize: 1024 }, f.proofs), /join-placement/);
     const restore = intercept(f.nc, () => { throw new Error("fixture interrupted genesis dispatch"); });
     await assert.rejects(provisionJoin(f.nc, f.placement, f.proofs), unavailable);
     restore();
@@ -227,6 +232,17 @@ async function firstUse() {
     await assert.rejects(provisionJoin(f.nc, f.placement, f.proofs), unavailable);
     await assert.rejects(reopen(f), unavailable);
   } finally { await f.close(); }
+}
+
+async function provisionOnce(f: Fixture, store: JoinStore) {
+  const before = await read(f);
+  assert.deepEqual(events(before), ["genesis"]);
+  assert.deepEqual(before[0]!.json(), { kind: "genesis", revision, floor: 0 });
+  assert.equal(before[0]!.header?.get(PubHeaders.MsgIdHdr), f.placement.genesis);
+  await assert.rejects(provisionJoin(await f.dial(), { ...f.placement, genesis: randomUUID() }, f.proofs), unavailable);
+  await assert.rejects(reopen(f, { witness: new FixtureWitness(), authority: f.authority }), unavailable);
+  assert.deepEqual((await read(f)).map(message => message.data), before.map(message => message.data));
+  assert.deepEqual(await store.inspect(f.placement.genesis, 1), pending);
 }
 
 async function competingSuccessor(f: Fixture, store: JoinStore) {
@@ -290,6 +306,26 @@ async function corruptSuccessor(f: Fixture, store: JoinStore) {
   assert.deepEqual((await read(f)).map(msg => msg.data), before.map(msg => msg.data));
 }
 
+async function gappedRead(f: Fixture, store: JoinStore) {
+  const creator = await admit(store);
+  const restore = intercept(f.nc, (send, body) => JSON.parse(Buffer.from(body).toString()).kind === "terminal" ? discardAck(send) : send());
+  assert.deepEqual(await store.decide(creator), pending);
+  restore();
+  const original = f.nc.request;
+  let skipped = false;
+  f.nc.request = function(subject, data, options) {
+    if (subject !== `$JS.API.STREAM.MSG.GET.${stream}` || !(data instanceof Uint8Array)
+      || JSON.parse(Buffer.from(data).toString()).seq !== 3) return original.call(this, subject, data, options);
+    skipped = true;
+    return original.call(this, subject, Buffer.from(JSON.stringify({ seq: 4 })), options);
+  };
+  await assert.rejects(reopen(f), unavailable);
+  assert.equal(skipped, true);
+  f.nc.request = original;
+  assert.deepEqual(await (await reopen(f)).inspect(creator.ref, 1), stored(creator.ref));
+  assert.deepEqual(events(await read(f)), ["genesis", "registration", "prepared", "terminal"]);
+}
+
 async function size(f: Fixture, store: JoinStore) {
   const wide = ["\\\"\u0001".repeat(150), "é".repeat(125)] as const as VerifiedTagOwner;
   const mutation = { ...input("x").mutation, owner: wide, writer: person(wide) };
@@ -305,6 +341,28 @@ async function size(f: Fixture, store: JoinStore) {
   assert.deepEqual(await (await reopen(f)).inspect(entry.creator.ref, 1), result);
 }
 
+async function nativeLimit(f: Fixture, store: JoinStore) {
+  const first = await admit(store);
+  const prefix = await read(f);
+  const header = headers();
+  header.set(PubHeaders.MsgIdHdr, randomUUID());
+  header.set(PubHeaders.ExpectedStreamHdr, stream);
+  header.set(PubHeaders.ExpectedLastSubjectSequenceHdr, String(prefix.length));
+  header.set(PubHeaders.ExpectedLastMsgIdHdr, prefix.at(-1)!.header!.get(PubHeaders.MsgIdHdr));
+  const tooLarge = Buffer.alloc(defaultMessageSize - Buffer.byteLength(header.toString()) + 1);
+  await assert.rejects(jetstream(f.nc).publish(subject, tooLarge, { headers: header, retries: 1 }), /maximum|message size/i);
+  assert.deepEqual((await read(f)).map(message => message.data), prefix.map(message => message.data));
+  assert.deepEqual(await store.decide(first), stored(first.ref));
+  const records = await read(f);
+  assert.deepEqual(events(records), ["genesis", "registration", "prepared", "terminal"]);
+  const [marker, terminal] = records.slice(2);
+  const digest = createHash("sha256").update(terminal!.data).digest("hex");
+  assert.equal(marker!.json<{ digest: string }>().digest, digest);
+  const raw = await f.nc.request(`$JS.API.STREAM.MSG.GET.${stream}`, Buffer.from(JSON.stringify({ seq: 4 })));
+  assert.ok(raw.data.byteLength <= f.nc.info!.max_payload);
+  assert.equal(raw.json<{ message: { data: string } }>().message.data, Buffer.from(terminal!.data).toString("base64"));
+}
+
 const cells: readonly [string, () => Promise<void>][] = [
   ["J11: lost Save ack survives restart; original successor is still exact after later Reg", () => using(crashAfterPublish)],
   ["J11: uncertain marker acknowledgement cannot authorize any terminal send", () => using(lostMarker)],
@@ -318,9 +376,12 @@ const cells: readonly [string, () => Promise<void>][] = [
   ["J13: beyond dedup with a missing successor only independent continuity and drain can reopen", () => using(quiet)],
   ["J14: restore exactly to last witnessed marker across the Save/checkpoint gap", () => using(restoreMissingSave)],
   ["J15: interrupted first use cannot claim a second genesis even if the stream disappears", firstUse],
+  ["J15: known genesis survives repeat provisioning; a fresh witness cannot adopt it", () => using(provisionOnce)],
   ["J06/J14: exact decimal stale is durably distinct; missing and stale proofs close release", () => using(staleAndMissingAuthority)],
   ["J12: a native successor with altered terminal bytes cannot prove the attempted Save", () => using(corruptSuccessor)],
+  ["J12: a skipped leader position is unproved; the intact broker history proves the original result", () => using(gappedRead)],
   ["J16: escaped UTF-8 input fits Reg but complete mutation does not; typed refusal is retained", () => using(size, { maxMessageSize: 4700 })],
+  ["J16: native message cap includes headers and the leader returns the exact frozen terminal", () => using(nativeLimit)],
 ];
 
 for (const [label, run] of cells) {
@@ -328,5 +389,5 @@ for (const [label, run] of cells) {
   catch (error) { suite.check(label, false, error instanceof Error ? error.stack : error); }
 }
 const count = suite.passed() + suite.failed();
-if (count !== 15) suite.check(`cell count: ran ${count}, expected 15`, false);
+if (count !== 18) suite.check(`cell count: ran ${count}, expected 18`, false);
 suite.finish();

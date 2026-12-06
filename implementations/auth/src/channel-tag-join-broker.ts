@@ -14,6 +14,8 @@ import type { JoinPlacement, JoinPoint, JoinProofs } from "./channel-tag-join-pr
 const stream = "JOIN_FIXTURE";
 const subject = "$KV.join_fixture.entry.v1";
 const fileOverhead = Buffer.byteLength(subject) + 34;
+// Every recovery-only body contains only UUIDs, bounded integers/revisions and fixed field names.
+const controlBodyLimit = 1024;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export type JoinBroker = Awaited<ReturnType<typeof bindJoinBroker>>;
@@ -53,6 +55,10 @@ export async function bindJoinBroker(nc: NatsConnection, placement: JoinPlacemen
     return { server: info.server_id, client: info.client_id, payload: info.max_payload };
   };
   const boundSession = session();
+  const limits = { subject, maxMessageSize: placement.maxMessageSize, maxPayload: boundSession.payload };
+  const maxHeaders = tagAppendHeaders(stream, placement.genesis, placement.maxMessages, placement.genesis);
+  if (!tagRecordFits(limits, controlBodyLimit, Buffer.byteLength(maxHeaders.toString())))
+    throw new Error("join-placement: insufficient envelope for reserved controls");
   const checkSession = () => {
     if (!isDeepStrictEqual(session(), boundSession)) throw new Error("join-placement: connection changed");
   };
@@ -63,7 +69,6 @@ export async function bindJoinBroker(nc: NatsConnection, placement: JoinPlacemen
   const info = first ? await createStream(jsm, placement, witness) : await jsm.streams.info(stream).catch(placementUnavailable);
   checkSession();
   verifyStream(placement, info);
-  const limits = { subject, maxMessageSize: placement.maxMessageSize, maxPayload: boundSession.payload };
   const config = digest(Buffer.from(JSON.stringify([shape(placement), subject, placement.registrations, placement.revision])));
   return { jsm, placement, authority, witness, checkSession, limits, config, created: info.created, maxCharge: placement.maxMessageSize + fileOverhead };
 }
