@@ -1,0 +1,163 @@
+use std::io::{self, BufRead, Write};
+use std::sync::Mutex;
+use tauri::webview::{NewWindowResponse, WebviewBuilder};
+use tauri::window::WindowBuilder;
+use tauri::{LogicalPosition, LogicalSize, Webview, WebviewUrl, Window};
+
+const SPLIT: f64 = 360.0;
+const WIDTH: f64 = 900.0;
+const HEIGHT: f64 = 530.0;
+const REPORT_PREFIX: &str = "trial:";
+
+fn emit(kind: &str, data: serde_json::Value) {
+    let mut stdout = io::stdout().lock();
+    let _ = writeln!(stdout, "{}", serde_json::json!({"kind": kind, "data": data}));
+    let _ = stdout.flush();
+}
+
+fn record_title(view: Webview, title: String) {
+    if let Some(json) = title.strip_prefix(REPORT_PREFIX) {
+        if let Ok(state) = serde_json::from_str(json) {
+            emit(view.label(), state);
+        }
+    }
+}
+
+fn geometry(window: &Window) -> tauri::Result<()> {
+    let position = window.inner_position()?;
+    let size = window.inner_size()?;
+    let scale = window.scale_factor()?;
+    let logical = size.to_logical::<f64>(scale);
+    emit("geometry", serde_json::json!({
+        "x": position.x, "y": position.y, "width": size.width, "height": size.height,
+        "logicalWidth": logical.width, "logicalHeight": logical.height, "scale": scale,
+    }));
+    Ok(())
+}
+
+fn attach_resize(window: &Window, local: Webview, site: Webview) {
+    let win = window.clone();
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::Resized(size) = event {
+            let result = (|| -> tauri::Result<()> {
+                let size = size.to_logical::<f64>(win.scale_factor()?);
+                local.set_size(size)?;
+                site.set_size(LogicalSize::new((size.width - SPLIT).max(1.0), size.height))?;
+                geometry(&win)
+            })();
+            if let Err(error) = result {
+                emit("error", serde_json::json!(error.to_string()));
+            }
+        }
+    });
+}
+
+fn commands(window: Window, site: Webview) {
+    let dispatch = window.clone();
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            let window = window.clone();
+            let site = site.clone();
+            let _ = dispatch.run_on_main_thread(move || {
+                let result = match line.as_str() {
+                    "geometry" => geometry(&window),
+                    "resize" => window
+                        .set_size(LogicalSize::new(970.0, 590.0))
+                        .and_then(|_| window.center()),
+                    "offline" => site.eval("window.__trialOffline?.()"),
+                    "quit" => window.close(),
+                    _ => return,
+                };
+                if let Err(error) = result {
+                    emit("error", serde_json::json!(error.to_string()));
+                }
+            });
+        }
+    });
+}
+
+fn cloud_builder(url: tauri::Url, proxy: tauri::Url) -> WebviewBuilder<tauri::Wry> {
+    let origin = url.origin();
+    let start = Mutex::new(true);
+    let public_path = url.path().to_owned();
+    let script = format!(
+        "if (location.origin === {}) {{\n{}\n}}",
+        serde_json::json!(origin.ascii_serialization()),
+        include_str!("../cloud.js")
+    );
+    WebviewBuilder::new("site", WebviewUrl::External(url))
+        .proxy_url(proxy)
+        .initialization_script(script)
+        .on_navigation(move |target| {
+            let allowed = target.origin() == origin && target.path() == public_path
+                && target.query().is_none() && target.fragment().is_none();
+            if !allowed {
+                // A redirect off the supplied public page is evidence, not an auth flow.
+                emit("navigation_blocked", serde_json::json!(true));
+            } else {
+                let mut first = start.lock().unwrap();
+                if *first {
+                    *first = false;
+                    emit("navigation_started", serde_json::json!(true));
+                }
+            }
+            allowed
+        })
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_document_title_changed(record_title)
+}
+
+fn website_store(builder: WebviewBuilder<tauri::Wry>) -> WebviewBuilder<tauri::Wry> {
+    #[cfg(target_os = "macos")]
+    if let Ok(store) = std::env::var("TRIAL_STORE") {
+        if let Ok(bytes) = <[u8; 16]>::try_from(store.as_bytes()) {
+            return builder.data_store_identifier(bytes);
+        }
+    }
+    builder
+}
+
+fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let profile = std::env::var("TRIAL_PROFILE")?;
+    let window = WindowBuilder::new(app, "trial")
+        .title("Cloud Webview Trial")
+        .inner_size(WIDTH, HEIGHT)
+        .min_inner_size(760.0, 460.0)
+        .center()
+        .visible(false)
+        .build()?;
+    let local = window.add_child(
+        WebviewBuilder::new("local", WebviewUrl::App("index.html".into()))
+            .on_document_title_changed(record_title),
+        LogicalPosition::new(0.0, 0.0),
+        LogicalSize::new(WIDTH, HEIGHT),
+    )?;
+    let url = std::env::var("TRIAL_PAGE")?.parse::<tauri::Url>()?;
+    let site = if let Ok(proxy) = std::env::var("TRIAL_PROXY") {
+        cloud_builder(url, proxy.parse()?)
+    } else {
+        WebviewBuilder::new("site", WebviewUrl::External(url))
+            .on_document_title_changed(record_title)
+            .disable_drag_drop_handler()
+    };
+    let site = window
+        .add_child(
+            website_store(site).data_directory(profile.into()),
+            LogicalPosition::new(SPLIT, 0.0),
+            LogicalSize::new(WIDTH - SPLIT, HEIGHT),
+        )
+        .inspect_err(|error| emit("second_view_error", serde_json::json!(error.to_string())))?;
+    attach_resize(&window, local, site.clone());
+    window.show()?;
+    window.set_focus()?;
+    geometry(&window)?;
+    commands(window, site);
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(setup)
+        .run(tauri::generate_context!())
+        .expect("could not run the trial window");
+}

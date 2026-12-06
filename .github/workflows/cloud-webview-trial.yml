@@ -1,0 +1,91 @@
+name: Cloud webview trial
+
+on:
+  workflow_dispatch:
+    inputs:
+      public_page:
+        description: Public Cloud HTTPS page, final URL with no query or fragment
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  webview:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: trials/cloud-webview
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install Linux system webview and virtual desktop
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libxdo-dev xvfb xauth openbox dbus-x11
+      - name: Prepare trial assets and desktop input driver
+        run: |
+          mkdir -p .deps icons assets/vendor results
+          cp ../../desktop/src-tauri/icons/icon.png ../../desktop/src-tauri/icons/icon.ico icons/
+          cp ../../desktop/src-tauri/Cargo.lock Cargo.lock
+          npm install --prefix .deps --no-audit --no-fund --ignore-scripts @xterm/xterm@5.5.0 @xterm/addon-fit@0.10.0
+          cp .deps/node_modules/@xterm/xterm/lib/xterm.js assets/vendor/
+          cp .deps/node_modules/@xterm/xterm/css/xterm.css assets/vendor/
+          cp .deps/node_modules/@xterm/addon-fit/lib/addon-fit.js assets/vendor/
+          python -m venv .deps/venv
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            source .deps/venv/Scripts/activate
+          else
+            source .deps/venv/bin/activate
+          fi
+          python -m pip install 'PyAutoGUI==0.9.54' 'Pillow==12.2.0'
+      - name: Build trial app
+        run: cargo build --release
+      - name: Give the macOS app a separate bundle identity
+        if: runner.os == 'macOS'
+        run: |
+          app='target/release/Cloud Webview Trial.app/Contents'
+          mkdir -p "$app/MacOS"
+          cp target/release/cloud-webview-trial "$app/MacOS/"
+          cp Info.plist "$app/"
+      - name: Drive webviews and capture results
+        env:
+          PUBLIC_PAGE: ${{ inputs.public_page }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            source .deps/venv/Scripts/activate
+          else
+            source .deps/venv/bin/activate
+          fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash -c 'openbox & exec python driver.py'
+          else
+            python driver.py
+          fi
+      - name: Record job failure if the driver could not write results
+        if: always()
+        env:
+          TRIAL_JOB_STATUS: ${{ job.status }}
+        run: |
+          mkdir -p results
+          if [[ ! -f results/result.json ]]; then
+            printf '{"platform":{"runner":"%s"},"driverError":"Build or driver did not produce evidence; job status: %s. See step logs."}\n' \
+              '${{ matrix.runner }}' "$TRIAL_JOB_STATUS" > results/result.json
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: webview-trial-${{ matrix.runner }}
+          path: trials/cloud-webview/results/
+          if-no-files-found: error
+          retention-days: 7

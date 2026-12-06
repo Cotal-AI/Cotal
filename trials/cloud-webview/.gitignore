@@ -1,0 +1,7 @@
+/target/
+/Cargo.lock
+/icons/
+/assets/vendor/
+/results/
+/.deps/
+/__pycache__/

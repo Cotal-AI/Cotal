@@ -1,0 +1,61 @@
+(() => {
+  let sequence = 0;
+  let ready = {};
+  const workers = navigator.serviceWorker;
+  const workerState = async () => {
+    const state = {
+      supported: Boolean(workers),
+      secureContext: isSecureContext,
+      registration: false,
+      active: null,
+      controller: null,
+      cacheCount: null,
+      errors: [],
+    };
+    try {
+      const registration = await workers?.getRegistration();
+      state.registration = Boolean(registration);
+      state.active = registration?.active?.state ?? null;
+      state.controller = workers?.controller?.state ?? null;
+    } catch (error) {
+      state.errors.push(`registration: ${error.name}`);
+    }
+    try {
+      if ('caches' in window) state.cacheCount = (await caches.keys()).length;
+    } catch (error) {
+      state.errors.push(`caches: ${error.name}`);
+    }
+    return state;
+  };
+  const emit = (kind, state) => {
+    document.title = `trial:${JSON.stringify({ sequence: ++sequence, kind, ...state })}`;
+  };
+  const reportWorker = async () => emit('worker', await workerState());
+  function begin() {
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const nav = performance.getEntriesByType('navigation')[0];
+      const paints = performance.getEntriesByType('paint');
+      const content = document.querySelector('main, [role=main]') || document.body;
+      ready = {
+        readinessMs: Math.round(performance.now()),
+        firstContentfulPaintMs: paints.find(entry => entry.name === 'first-contentful-paint')?.startTime ?? null,
+        workerStartMs: nav?.workerStart ?? null,
+        responseStatus: nav?.responseStatus || null,
+        hasVisibleContent: Boolean(content?.innerText.trim()),
+        contentLength: content?.innerText.trim().length ?? 0,
+        userAgent: navigator.userAgent,
+      };
+      // Some pages fill their root asynchronously after their document is ready.
+      if (!ready.hasVisibleContent && ready.readinessMs < 12000) {
+        setTimeout(begin, 100);
+        return;
+      }
+      emit('ready', ready);
+      setInterval(reportWorker, 1000);
+      workers?.addEventListener('controllerchange', reportWorker);
+    }));
+  }
+  if (document.readyState === 'loading') addEventListener('DOMContentLoaded', begin, { once: true });
+  else begin();
+  window.__trialOffline = () => location.reload();
+})();

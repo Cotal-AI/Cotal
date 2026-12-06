@@ -1,0 +1,11 @@
+{
+  "productName": "Cloud Webview Trial",
+  "identifier": "invalid.trial.cloud-webview",
+  "build": { "frontendDist": "assets" },
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; object-src 'none'; base-uri 'none'; frame-src 'none'; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.png", "icons/icon.ico"] }
+}
