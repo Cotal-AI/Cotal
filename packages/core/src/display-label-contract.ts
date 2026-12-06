@@ -9,6 +9,7 @@ const tag = { anyOf: [bare, valued] };
 const labelVersion = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
 export const DISPLAY_LABEL_BATCH_LIMIT = 50;
 export const DISPLAY_LABEL_BATCH_LIMIT_DETAIL = "ai.cotal.tags.channel-label-batch-limit";
+export const DISPLAY_LABEL_READ_FAILED_DETAIL = "ai.cotal.tags.channel-label-read-failed";
 
 function closed(properties: Record<string, unknown>) {
   return { type: "object", additionalProperties: false, required: Object.keys(properties), properties };

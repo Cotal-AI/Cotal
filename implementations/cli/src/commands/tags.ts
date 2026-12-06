@@ -1,4 +1,4 @@
-import { assertValidChannel, dialerFor, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_UPGRADE, EpEnvelopeError, isConcreteChannel,
+import { assertValidChannel, dialerFor, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_READ_FAILED_DETAIL, DISPLAY_LABEL_UPGRADE, EpEnvelopeError, isConcreteChannel,
   resolveDisplayLabelCall, standaloneConnectOpts, unansweredRequest, validDisplayLabel, type Command, type EpAttributedReply,
   type FlagValues, type ParsedArgs, type Subcommand } from "@cotal-ai/core";
 import { CommandFailure, connectUserControlOrThrow, isConnectRefusal, jsonFlag, nativeEndpointRefusal, plainFlag, presentationOf,
@@ -46,6 +46,8 @@ function failure(error: unknown, target: { space: string; channel: string }, act
     return new CommandFailure("refused", "TARGET_UNAVAILABLE", "The auth service for display labels did not answer discovery.", { target, native: detail });
   if (native?.outcome === "executed" && native.code === "permission-denied")
     return new CommandFailure("refused", "PERMISSION_DENIED", native.message, { target, native: detail });
+  if (invoked && action === "list" && native?.details?.some(item => item.kind === DISPLAY_LABEL_READ_FAILED_DETAIL))
+    return new CommandFailure("failed", "OPERATION_FAILED", "The display label request did not complete.", { target, native: detail });
   if (!invoked || native?.outcome === "not-executed") {
     const code = native?.code === "resource-exhausted" ? "LIFECYCLE_BLOCKED"
       : native?.code === "conflict" ? "CONFLICT" : nativeEndpointRefusal(native?.code);

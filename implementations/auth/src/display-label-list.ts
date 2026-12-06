@@ -1,5 +1,5 @@
 import { channelBucket, channelInAllow, chatStream, chatSubject, displayLabelChannel, DISPLAY_LABEL_BATCH_LIMIT,
-  DISPLAY_LABEL_BATCH_LIMIT_DETAIL, EpEnvelopeError, isJetStreamMissing, isPrincipalOwnerToken, isStreamNotFound,
+  DISPLAY_LABEL_BATCH_LIMIT_DETAIL, DISPLAY_LABEL_READ_FAILED_DETAIL, EpEnvelopeError, isJetStreamMissing, isPrincipalOwnerToken, isStreamNotFound,
   parseSubject, subjectMatches, TAGS_CAPABILITY, validateChannelConfig, type EpServeContext, type IssuedCaller } from "@cotal-ai/core";
 import { JetStreamApiCodes, type JetStreamManager } from "@nats-io/jetstream";
 import { labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
@@ -74,7 +74,7 @@ async function listRow(deps: DisplayLabelAuthorityDeps, store: Store, channel: s
     const row = await store.read(channel);
     if (typeof row !== "string") return { channel, labelVersion: row.version, labels: row.labels };
   } catch { /* Dependency errors must not carry a channel name or store diagnostic. */ }
-  throw new EpEnvelopeError("unavailable", "The display label state could not be read.", undefined, "not-executed");
+  throw new EpEnvelopeError("unavailable", "The display label state could not be read.", [{ kind: DISPLAY_LABEL_READ_FAILED_DETAIL }], "not-executed");
 }
 
 export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, many: boolean) {
