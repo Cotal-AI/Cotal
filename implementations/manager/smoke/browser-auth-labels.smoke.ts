@@ -17,6 +17,7 @@ import { authClusterArtifacts } from "../../auth/src/auth-service-contract.js";
 import { openAuthorityClient } from "../../auth/src/authority-client.js";
 import { startHostedAuthFixture, type HostedAuthAccount } from "../../auth/smoke/_hosted-auth-fixture.js";
 import { HIDDEN, LARGE, MAX_PAYLOAD, seedBatchRows, watchBatchReads } from "./browser-auth-labels-batch.js";
+import { stageRetirementTarget } from "./browser-auth-labels-retirement.js";
 
 const suite = createSuite();
 const CHANNEL = "labels.shared";
@@ -35,7 +36,7 @@ suite.check("build-time generation includes each command's input and output clos
     return row?.inputDigest === contract.input.closureDigest && row.outputDigest === contract.output.closureDigest;
   }));
 await live();
-assert.equal(suite.passed() + suite.failed(), 23);
+assert.equal(suite.passed() + suite.failed(), 24);
 suite.finish();
 
 function browserExecutable() {
@@ -95,16 +96,17 @@ async function readJson<T>(request: IncomingMessage): Promise<T> {
 type Observation = { thrown?: boolean; code?: string; outcome?: string; message?: string; unanswered?: boolean;
   valid?: boolean; reply?: { ok: boolean; data?: unknown; error?: { code: string; outcome?: string; message: string; details?: { kind: string }[] } } };
 type Batch = { absent: Observation; hidden: Observation; wire: number[][]; large: Observation; over: Observation; publishedOver: number };
+type Retirement = Awaited<ReturnType<typeof stageRetirementTarget>>;
 type BatchPrincipal = Parameters<typeof seedBatchRows>[2];
 type Calls = Partial<Record<string, Observation>>;
 type Sent = { label: number; nonClassLabel: number };
 type BrowserResult = Observation & {
-  allowed?: Observation & { mismatch: Observation; before: { describe: number; label: number }; caller: unknown; calls: Calls; sent: Sent; batch: Batch };
+  allowed?: Observation & { mismatch: Observation; before: { describe: number; label: number }; caller: unknown; calls: Calls; sent: Sent; batch: Batch; retirement: Observation };
   denied?: Record<string, Observation & { calls?: Calls; sent?: Sent }>;
   violations?: string[];
 };
 
-async function driveBrowser(browser: string, script: string, config: { space: string; wsServers: string; sentinelCreds: string; channel: string },
+async function driveBrowser(browser: string, script: string, config: { space: string; wsServers: string; sentinelCreds: string; channel: string; retirement: Retirement["config"] },
   exchange: (kind: string) => Promise<Response>, seedBatch: (principal: BatchPrincipal) => Promise<void>): Promise<BrowserResult> {
   const csp = `default-src 'none'; script-src 'self'; connect-src 'self' ${config.wsServers}; base-uri 'none'; form-action 'none'`;
   let resolve!: (result: BrowserResult) => void;
@@ -275,14 +277,30 @@ async function live() {
           return fetch(`${service.publicUrl}/exchange`, { method: "POST", headers: { "content-type": "application/json" },
             body: JSON.stringify({ idpToken: person.token, actor: "web" }) });
         };
-        const result = await driveBrowser(browser, script, { space, wsServers, sentinelCreds, channel: CHANNEL }, exchange, principal => seedBatchRows(account, fx.servers, principal));
-        grade(result);
-        gradeBatch(result.allowed?.batch, reads);
         const expected = people.get("allowed")!;
-        await checkAudit(account, fx.servers, result, { owner: expected.owner, actor: "web", uid: expected.uid });
+        const retirement = await stageRetirementTarget(account, fx.servers, expected.owner);
+        try {
+          const result = await driveBrowser(browser, script, { space, wsServers, sentinelCreds, channel: CHANNEL, retirement: retirement.config },
+            exchange, principal => seedBatchRows(account, fx.servers, principal));
+          grade(result);
+          gradeBatch(result.allowed?.batch, reads);
+          await gradeRetirement(result, retirement);
+          await checkAudit(account, fx.servers, result, { owner: expected.owner, actor: "web", uid: expected.uid });
+        } finally { await retirement.close(); }
       } finally { await service.close(); }
     } finally { await fx.close(); }
   } finally { await close(idp); }
+}
+
+async function gradeRetirement(result: BrowserResult, fixture: Retirement) {
+  const refusal = result.allowed?.retirement;
+  const after = await fixture.read();
+  const { target } = fixture.config;
+  suite.check("tags-only browser can edit a label but its exact native retirement is broker-refused and leaves the lifecycle unchanged",
+    result.allowed?.calls?.["label-add"]?.reply?.ok === true && refusal?.thrown === true &&
+    refusal.code === "permission-denied" && refusal.outcome === "not-executed" && refusal.unanswered === false &&
+    !!refusal.message?.includes(`.ep.one.auth.retire-lifecycle.exact.${target.owner}.${target.actor}.${target.lifecycleUid}.`) &&
+    refusal.message.includes("REFUSED BY THE BROKER") && JSON.stringify(after) === JSON.stringify(fixture.before), { refusal, after });
 }
 
 async function checkAudit(account: HostedAuthAccount, server: string, result: BrowserResult, expected: { owner: string; actor: string; uid: string }) {

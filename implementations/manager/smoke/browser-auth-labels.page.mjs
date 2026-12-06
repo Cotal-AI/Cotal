@@ -4,6 +4,7 @@ import { userInboxConnId } from "@cotal-ai/core/subjects";
 import { contracts } from "virtual:auth-contracts";
 import { contracts as oldContracts } from "virtual:old-auth-contracts";
 import { batchCalls } from "./browser-auth-labels-batch.page.mjs";
+import { attemptRetirement } from "./browser-auth-labels-retirement.page.mjs";
 
 const violations = [];
 document.addEventListener("securitypolicyviolation", event => violations.push(event.blockedURI));
@@ -62,7 +63,8 @@ async function exercise() {
     const caller = await openBrowserEndpointCaller({ ...options, contracts });
     const edits = await calls(caller, cfg.channel);
     const batch = await batchCalls(caller, options.nc, cfg, sent, observe);
-    return { mismatch, before, caller: caller.caller, calls: edits, sent, batch };
+    const retirement = await observe(() => attemptRetirement(options.nc, cfg, options.caller, caller));
+    return { mismatch, before, caller: caller.caller, calls: edits, sent, batch, retirement };
   }));
   const denied = {};
   for (const kind of ["no-tags", "no-read"]) {
