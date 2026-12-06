@@ -8,7 +8,6 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { cotalAuthProvider } from '@cotal-ai/auth';
 import { CotalEndpoint, endpointToken, partsToText, spacePrefix } from '@cotal-ai/core';
 import { darwinLaunchdJob, processStartTime } from '@cotal-ai/seat';
 import { userAuthStateDir, workspaceSecretStore } from '@cotal-ai/workspace';
@@ -395,7 +394,7 @@ async function registerAndConnectMachineService() {
   assert.equal(decided.state, 'approved', JSON.stringify(decided));
   const connected = result(await cli('daemon', 'service-connect', '--space', space, '--json'));
   assert.equal(connected.state, 'connected', JSON.stringify(connected));
-  const authority = await cotalAuthProvider.serviceEndpointAuthority({ store: workspaceSecretStore(project), dir: userAuthStateDir(project, space, { readOnly: true }),
+  const authority = await machine.authorityStatus({ store: workspaceSecretStore(project), dir: userAuthStateDir(project, space, { readOnly: true }),
     request: { v: 1, kind: 'service-endpoint-authority', operation: 'status', requestId: rid(), space, accountPublicKey: machine.accountPublicKey,
       endpoint: registered.endpoint, instanceId: registered.instanceId, target: { kind: 'instance' } } });
   assert.equal(authority.result.state, 'status', JSON.stringify(authority.result));

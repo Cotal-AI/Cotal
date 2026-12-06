@@ -4,13 +4,13 @@ import { createServer, request as httpRequest, type Server } from "node:http";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SignJWT, exportJWK, generateKeyPair } from "jose";
-import { CotalEndpoint, SERVICE_AUTHORITY_MAX_BYTES, managerBucket, managerLeaseKey, mintCreds, mintLifecycleUid, nativeNkeySigner, newIdentity, provisionAgentDurables, setupSpaceStreams, standaloneConnectOpts, type ManagerLeaseInfo } from "@cotal-ai/core";
+import { CotalEndpoint, SERVICE_AUTHORITY_MAX_BYTES, managerBucket, managerLeaseKey, mintCreds, mintLifecycleUid, nativeNkeySigner, newIdentity, provisionAgentDurables, setupSpaceStreams, standaloneConnectOpts, type AuthProvider, type ManagerLeaseInfo } from "@cotal-ai/core";
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import { Kvm } from "@nats-io/kv";
 import { fromPublic } from "@nats-io/nkeys";
 import { connect } from "@nats-io/transport-node";
 import { checkDiscoveryDocument, discoveryDocumentUrl, findMesh, getCurrent, recordMesh, refreshRegistrationPolicy, setCurrent, userAuthStateDir } from "@cotal-ai/workspace";
-import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, mintServiceCallerPayloadObserverCreds, saveIdpSession, startAuthService } from "../src/index.js";
+import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, mintServiceCallerPayloadObserverCreds, saveIdpSession, startAuthService } from "../src/index.js";
 import type { ServiceEndpointHost } from "../src/service-host-contract.js";
 import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -18,6 +18,8 @@ import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 /** What a cell needs to register, approve and call the daemon's own machine endpoint against this space. */
 export interface MachineServiceFixture {
   host: ServiceEndpointHost;
+  /** The space's own view of the daemon's instance, through the one auth provider this process loaded. */
+  authorityStatus: NonNullable<AuthProvider["serviceEndpointAuthority"]>;
   owner: string;
   space: string;
   accountPublicKey: string;
@@ -187,7 +189,7 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
     if (context.machineService) {
       assert(service.serviceEndpointHost && fixture.monitorPort !== undefined, "fixture serves the stock service-endpoint host and a monitor port");
       const probeLifecycleUid = grantActor(account.stateDir, { owner, actor: "probe", scope: [], allowSubscribe: [], allowPublish: [] }).lifecycleUid!;
-      context.machineService({ host: service.serviceEndpointHost, owner, space: account.space, accountPublicKey: account.accountPublicKey, servers: fixture.servers,
+      context.machineService({ host: service.serviceEndpointHost, authorityStatus: input => cotalAuthProvider.serviceEndpointAuthority!(input), owner, space: account.space, accountPublicKey: account.accountPublicKey, servers: fixture.servers,
         monitorPort: fixture.monitorPort, sentinelCreds: bundle.sentinelCreds, probeLifecycleUid, bearerFor });
     }
     await context.prepareRecords?.({ server: fixture.servers, space: account.space, auth: account.auth, owner });
