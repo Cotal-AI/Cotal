@@ -17,6 +17,10 @@ on:
         description: 'Run debug Mac and Windows app updates with real native services and an occupied fixture PTY'
         type: boolean
         default: false
+      codex_windows_preserve_files:
+        description: 'Verify the real Windows Codex update preserves unrelated files without manual sorting'
+        type: boolean
+        default: false
       updater_fixture_head:
         description: 'Immutable reviewed source head containing the shared real-seat fixture'
         type: string
@@ -76,6 +80,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   render:
+    if: '!inputs.codex_windows_preserve_files'
     runs-on: ubuntu-24.04
     # The render suite takes 10 to 25 minutes on a hosted runner, depending on the runner, and grows with
     # every case. At 25 the job was cancelled with every case so far passing.
@@ -111,15 +116,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            bundles: deb,rpm
-          - os: macos-15
-            bundles: app,dmg
-          - os: macos-15-intel
-            bundles: app,dmg
-          - os: windows-2022
-            bundles: nsis,msi
+        include: ${{ fromJSON(inputs.codex_windows_preserve_files && '[{"os":"windows-2022","bundles":"nsis,msi"}]' || '[{"os":"ubuntu-24.04","bundles":"deb,rpm"},{"os":"macos-15","bundles":"app,dmg"},{"os":"macos-15-intel","bundles":"app,dmg"},{"os":"windows-2022","bundles":"nsis,msi"}]') }}
     runs-on: ${{ matrix.os }}
     # A tag's macOS build waits for Apple's notary service inside the build step, which can take well over an hour.
     timeout-minutes: ${{ startsWith(matrix.os, 'macos') && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 180 || 60 }}
@@ -186,6 +183,8 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 12
         run: pnpm exec tsx bin/smoke/daemon-desktop-codex-replace.smoke.ts
+        env:
+          CODEX_SMOKE_PRESERVE_FILES: ${{ inputs.codex_windows_preserve_files && '1' || '0' }}
       - name: Verify the saved Codex selection on Windows
         if: runner.os == 'Windows'
         run: pnpm exec tsx packages/workspace/smoke/codex-selection.smoke.ts
