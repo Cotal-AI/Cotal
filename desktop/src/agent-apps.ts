@@ -3,6 +3,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { DaemonRefusal, requireResult, type Frame } from "./model";
 import { icon } from "./icons";
+import { progressCopy, showActionProgress } from "./action-progress";
 import { appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
 import claudeLogo from "../../assets/agents/claude-code.svg";
 import codexLogo from "../../assets/agents/codex.svg";
@@ -320,12 +321,12 @@ export class AgentApps {
 
   private act(app: AgentApp, kind: NonNullable<RowView["action"]>["kind"]): void {
     if (kind === "open-page") { const activity = this.activity.get(app.name); if (activity && "url" in activity && activity.url) this.host.openUrl(activity.url); return; }
-    if (kind === "check-again") { void this.load(true); return; }
+    if (kind === "check-again") { void showActionProgress(progressCopy.readApps, () => this.load(true)); return; }
     if (kind === "open-codex-folder") {
-      void this.openRecovery(app.name);
-    } else if (kind === "retry-update") void this.install(app.name, true);
-    else if (kind === "update") void this.install(app.name, true);
-    else void (kind === "install" ? this.install(app.name) : this.signIn(app.name));
+      void showActionProgress(progressCopy.openCodexFolder, () => this.openRecovery(app.name));
+    } else if (kind === "retry-update" || kind === "update") void showActionProgress(progressCopy.replaceCodex, () => this.install(app.name, true));
+    else if (kind === "install") void showActionProgress(progressCopy.installAgentApp(app.install?.source ?? "its maker"), () => this.install(app.name));
+    else void showActionProgress(progressCopy.signInAgentApp(app.title), () => this.signIn(app.name));
   }
 
   renderPanel(list: HTMLElement, message: HTMLElement, refresh: HTMLButtonElement): void {
@@ -334,7 +335,7 @@ export class AgentApps {
     message.classList.toggle("error", !!this.error);
     message.classList.toggle("warning", !this.error && this.servicePending && !this.waitingForAgents && !!text);
     refresh.disabled = this.busy || this.checkingAgain;
-    refresh.textContent = this.checkingAgain ? "Checking…" : "Check again";
+    refresh.textContent = "Check again";
     list.setAttribute("aria-busy", String(this.checkingAgain));
     refresh.hidden = !this.showCheckAgain;
     if (!this.apps) { if (!list.children.length) list.replaceChildren(); return; }

@@ -82,7 +82,7 @@ export function renderAgents(status: Record<string, unknown>, root: HTMLElement,
       const terminal = button.dataset.op === "agent-terminal";
       button.hidden = pending !== button.dataset.op && (agent.state !== "running" || terminal && status.agentTerminal !== true);
       button.disabled = pending !== undefined;
-      button.textContent = terminal ? pending === "agent-terminal" ? "Opening terminal…" : "Open in Terminal" : pending === "agent-stop" ? "Stopping…" : "Stop";
+      button.textContent = terminal ? "Open in Terminal" : "Stop";
       button.setAttribute("aria-label", `${button.textContent} ${shown}`);
     }
     if (agent.lifecycleUid) row.setAttribute("aria-busy", String(pending !== undefined));
