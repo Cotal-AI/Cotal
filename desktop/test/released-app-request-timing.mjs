@@ -105,7 +105,11 @@ const { daemonPathsFor } = await import(new URL('endpoint.js', ${JSON.stringify(
 const { runDesktopBridge } = await import(new URL('desktop.js', ${JSON.stringify(runtimeUrl)}));
 const { Readable, Writable } = await import('node:stream');
 process.argv[1]=${JSON.stringify(entry)};
+// The probe was launched with -e, not with the CLI's durable invocation. The native
+// identity reader rejects transient loader options, so use the real entry's empty options.
+process.execArgv=[];
 const paths = daemonPathsFor(${JSON.stringify(daemonHome)});
+const { installedDaemonIdentity } = await import(new URL('install.js', ${JSON.stringify(runtimeUrl)}));
 const responses = {};
 for (const body of ${JSON.stringify(statusOnly ? [{op:'status'}] : [{op:'status'},{op:'spaces',refresh:false},{op:'service-status',space:'timing-unregistered'}])}) {
   for (const lane of ${JSON.stringify(statusOnly ? ['bridge'] : ['socket','bridge'])}) {
@@ -134,12 +138,21 @@ for (const body of ${JSON.stringify(statusOnly ? [{op:'status'}] : [{op:'status'
     }
   }
 }
+if (${JSON.stringify(statusOnly)}) {
+  try { const value=installedDaemonIdentity(paths,${JSON.stringify(daemonHome)}); process.stdout.write('COTAL_TIMING_IDENTITY '+JSON.stringify({same:value.same})+'\\n'); }
+  catch(error) { process.stdout.write('COTAL_TIMING_IDENTITY '+JSON.stringify({error:error.message})+'\\n'); }
+}
 process.stdout.write('COTAL_TIMING_RESULT '+JSON.stringify(responses)+'\\n');
 `;
 
 async function warmSamples(label, source) {
   try {
     const { stdout } = await run(process.execPath, ['--input-type=module', '-e', source]);
+    const identity = stdout.split(/\r?\n/).find(value => value.startsWith('COTAL_TIMING_IDENTITY '));
+    if (identity) {
+      report.checkoutIdentity = JSON.parse(identity.slice('COTAL_TIMING_IDENTITY '.length));
+      console.log('Checkout identity observation:', JSON.stringify(report.checkoutIdentity));
+    }
     const line = stdout.split(/\r?\n/).findLast(value => value.startsWith('COTAL_TIMING_RESULT '));
     if (!line) throw new Error(`No timing result: ${stdout.slice(0, 300)}`);
     const result = JSON.parse(line.slice('COTAL_TIMING_RESULT '.length));
