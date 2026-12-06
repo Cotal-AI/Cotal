@@ -15,7 +15,7 @@ const deniedDelegation = { recordedSideAuthority: false, entireReachAuthority: t
 
 type Seed = Parameters<typeof fixture>[2];
 type Phase = "before-target" | "failed-target" | "projected";
-type Stop = "P" | "K" | "F" | "Q" | "S" | "B";
+type Stop = "A" | "P" | "K" | "F" | "Q" | "S" | "B";
 type Expected = { phase?: Phase; application?: unknown; revision?: string | null } & (
   | { reason: Exclude<Stop, "B">; blocker?: never; unchanged?: never }
   | { reason: "B"; blocker: { id: string; incarnation: string }; unchanged?: never }
@@ -67,6 +67,7 @@ async function terminal(f: Fixture, expected: Expected, requester = person as ty
     ? { kind: "unchanged", terminal: payload, application }
     : { kind: "stopped", reason, terminal: payload, application });
   const selected = { position: before.position + 1, head: { ...before.head, lastTime: before.head.now,
+    fence: before.head.fence + (reason === "A" ? 1 : 0),
     registrations: { ...before.head.registrations, [original.key]: { ...before.head.registrations[original.key], terminal: payload } } } };
   const handoff = afterHandoff?.();
   if (handoff) assert.deepEqual(handoff.head.registrations, selected.head.registrations);
@@ -97,6 +98,23 @@ async function formBeforeTarget(broker: HostedAuthFixture, account: HostedAuthAc
     async (f) => { await terminal(f, { reason: "K", phase: "before-target" }, agent); });
   await scenario(broker, account, { policy: { revision: null } },
     async (f) => { await terminal(f, { reason: "K" }); });
+}
+
+async function checkedFormGeneration(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const [generation, reason] of [["form-2", "A"], [null, "K"]] as const) {
+    await scenario(broker, account, { evidence: {
+      // STAND-IN: the original first-use evidence and the deciding-slot generation differ or the latter is unreadable.
+      firstFormGeneration: () => "form-1", formTags: () => ({ persona: true, global: true, generation }),
+      projectTarget: () => assert.fail("first-use generation refusal projected the target"),
+    } }, async (f) => {
+      const selected = await terminal(f, { reason, phase: "before-target" }, agent);
+      assert.deepEqual(f.projections, []);
+      assert.equal(f.releases(), 1);
+      assert.equal(f.terminalSends(), 1);
+      assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.stream]);
+      assert.equal((await f.manager.streams.info(f.stream)).state.last_seq, selected.position);
+    });
+  }
 }
 
 async function targetProjection(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -402,6 +420,7 @@ async function handoff(broker: HostedAuthFixture, account: HostedAuthAccount) {
 }
 
 export const g2Cells = [
+  ["R25 first-use form generation: changed fences, unreadable refuses", checkedFormGeneration],
   ["03 FormBeforeTarget", formBeforeTarget], ["04 TargetProjection", targetProjection],
   ["05 EffectiveTags", effectiveTags], ["06 ExactStale", exactStale], ["07 NewKeyQuota", newKeyQuota],
   ["08 SameKey (WORKING RULE)", sameKey], ["09 BaseSupport", baseSupport], ["10 Takeover (WORKING RULE)", takeover],
