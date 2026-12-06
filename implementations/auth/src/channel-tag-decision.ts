@@ -101,7 +101,7 @@ function decisionCut(snapshot: RegistrationSnapshot | undefined, original: Regis
   if (!isDeepStrictEqual(registration, proof.row)) return unresolved;
   const prior = verifiedTagTerminal(row, snapshot);
   if (prior === "unknown") return unresolved;
-  if (prior) return { kind: "terminal", basis, chosen: prior, result: "prior" } as const;
+  if (prior) return { kind: "terminal", basis, chosen: prior, result: "prior", snapshot } as const;
   const refusal = terminalRefusal(row, snapshot);
   if (refusal === "unknown") return unresolved;
   if (refusal) return { kind: "legacy-prior", reason: refusal } as const;
@@ -158,6 +158,12 @@ async function stageDecision(original: Registered, cut: GateCut, proof: CreatorP
     for (const intent of owned) await authority.retire(operation, intent, fence);
   } : undefined;
   if (final.kind === "expiry") return closeExpired(store, final, cleanup && ((fence) => cleanup(final.snapshot, fence)));
+  if (final.kind === "terminal" && cleanup) {
+    if (final.chosen.kind !== "stop" || final.snapshot.head.fence <= operation.fence) {
+      return { kind: "unresolved", basis: final.basis };
+    }
+    await cleanup(final.snapshot, final.snapshot.head.fence);
+  }
   if (final.kind !== "live") return final;
   const finalCut = { ...cut, snapshot: final.snapshot };
   const release = cleanup && ((fence: number) => cleanup(final.snapshot, fence));
@@ -214,6 +220,15 @@ async function appendTerminal(store: ChannelTagEntryStore, cut: LiveCut, key: st
   const result = await appendCut(store, snapshot, { ...head, lastTime: at, fence,
     registrations: { ...head.registrations, [key]: { ...row, terminal: chosen } } });
   if (result === "landed") await cleanup?.(fence);
+  if (result !== "landed" && cleanup) {
+    const current = await readCut(store);
+    const stored = current?.head.registrations[key];
+    if (current && stored?.attempt === row.attempt && store.historyProved(current) && current.head.fence >= fence
+      && isDeepStrictEqual(verifiedTagTerminal(stored, current), chosen)) {
+      await cleanup(current.head.fence);
+      return { kind: "terminal", basis, chosen, result: "landed" };
+    }
+  }
   if (result === "unavailable" && chosen.phase !== "continuity") return { kind: "unresolved", basis };
   return { kind: "terminal", basis, chosen, result: result === "landed" ? result : "unknown" };
 }

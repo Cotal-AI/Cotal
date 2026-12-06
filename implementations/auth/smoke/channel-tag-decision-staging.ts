@@ -466,12 +466,19 @@ async function expiryAndContinuity(broker: HostedAuthFixture, account: HostedAut
 
 async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const { controls, profile, rules, grants } = mixedInventory();
-  for (const variant of ["owner", "ack"] as const) {
+  for (const variant of ["owner", "ack", "ack-readable", "earlier-terminal"] as const) {
     const trace: Trace[] = [];
-    const paths = pathAuthority(trace, { hidden: variant === "ack" ? "mediated" : undefined });
+    const paths = pathAuthority(trace, { hidden: variant.startsWith("ack") ? "mediated" : undefined });
     const gate6 = { ...paths, beforeRevalidate: async () => {
       if (variant === "owner") f.loseOwner();
-      else f.loseTerminalAck(false);
+      else if (variant === "earlier-terminal") {
+        await f.editHere((head, predecessor) => {
+          const [key, row] = Object.entries(head.registrations)[0]!;
+          return { ...head, fence: head.fence + 1, registrations: { [key]: { ...row,
+            terminal: { kind: "stop", phase: "projected", reason: "K", revision: "7", at: head.now!, predecessor, ceiling: "cap-2" },
+          } } };
+        });
+      } else f.loseTerminalAck(variant === "ack-readable");
     } };
     const { f } = await effectFixture(broker, account, { profiles: [profile], rules, grants, childOwner: alice.id, guarantee: emptyGuarantee,
       extraEvidence: { gate6 } });
@@ -481,12 +488,21 @@ async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
       const operation = operationOf(f, original, before);
       const installed = [["generations"], ...controls.map((intent) => ["register", intent, operation]),
         ...controls.map((intent) => ["acquire", intent, operation])];
-      const selected = variant === "ack" ? [...installed, ["generations"], ...controls.map((intent) => ["inspect", intent])] : installed;
+      const selected = variant.startsWith("ack") ? [...installed, ["generations"], ...controls.map((intent) => ["inspect", intent])] : installed;
       const terminal = { kind: "stop", revision: "7", at: before.head.now, predecessor: before.position,
         ...(variant === "owner" ? { phase: "before-target", reason: "A" } : { phase: "projected", ceiling: "cap-2", reason: "K" }) };
       const decided = { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1, registrations: {
         [original.key]: { ...before.head.registrations[original.key], terminal },
       } } };
+      if (variant === "ack-readable" || variant === "earlier-terminal") {
+        assert.deepEqual(await decide(f, original, basis), { ...(variant === "earlier-terminal" ? { kind: "prior" } : { kind: "stopped", reason: "K" }),
+          terminal, application: reply(original.transportId, "K") });
+        assert.deepEqual(await f.read(), decided);
+        assert.deepEqual(trace, [...selected, ...(variant === "earlier-terminal" ? controls.map((intent) => ["inspect", intent]) : []),
+          ...(variant === "earlier-terminal" ? controls : controls.slice(0, 2)).map((intent) => ["retire", intent, operation])]);
+        await assertNoEdit(f, before, 1);
+        continue;
+      }
       assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") });
       assert.deepEqual(await f.read(), variant === "ack" ? decided : before);
       assert.deepEqual(trace, selected);
