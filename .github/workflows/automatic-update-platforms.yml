@@ -603,15 +603,21 @@ jobs:
           }
           const report = await matrixCell(options);
           assert.equal(report.environment?.hostedDisposable, true);
-          assert.equal(report.source, cell.sourceVersion, report.refusal);
           assert.equal(report.sourceRequested, cell.sourceVersion);
-          assert.equal(report.target, cell.finalTargetVersion ?? cell.targetVersion);
           assert.equal(report.platform, cell.platform);
           assert.equal(report.cleanupSafety?.passed, true, 'cleanup must be confirmed before matching');
           assert(!report.cleanupFailure && !report.error, 'harness or cleanup error cannot be an expected refusal');
+          if (report.result === 'skipped') {
+            // A skip stops before the candidate overlay sets the target, so it has no target or candidate to compare.
+            console.log(`SKIPPED ${cell.id}: ${report.skipReason}`);
+            process.exitCode = cellExitCode(report);
+          } else {
+          assert.equal(report.source, cell.sourceVersion, report.refusal);
+          assert.equal(report.target, cell.finalTargetVersion ?? cell.targetVersion);
           if (cell.phase === 'candidate' || paired) assert.equal(report.candidate?.source, cell.sourceSHA);
-          const refusal = cell.chain || report.result === 'skipped' ? undefined : matchKnownRefusal(cell, report);
+          const refusal = cell.chain ? undefined : matchKnownRefusal(cell, report);
           process.exitCode = refusal ? 0 : cellExitCode(report);
+          }
           }
           NODE
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
