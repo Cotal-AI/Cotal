@@ -794,7 +794,7 @@ class CotalSeat {
     if (this.workPending()) void this.drive();
   }
 
-  private wireSeat(meshReady: Promise<unknown>): Hooks {
+  private async wireSeat(meshReady: Promise<unknown>): Promise<Hooks> {
     const seat = this;
   // A once seat that must end itself, because its task's handoff could not be reported, leaves
   // through the same teardown as every other stop.
@@ -908,8 +908,10 @@ class CotalSeat {
 
   const intake = this.intakeHooks();
 
+  const offersLabels = this.config.userAuth && await this.agent.waitUntilConnected(3000)
+    .then(() => this.agent.displayLabels.offersLabels(), () => false);
   const hooks: Hooks = {
-    tool: fenceTools(buildCotalTools(this.agent, this.config)),
+    tool: fenceTools(buildCotalTools(this.agent, this.config, offersLabels)),
     ...fence(intake),
 
     // THE PROMPT HOOK IS REFUSED BY REJECTING, because a hook that returns lets the prompt through.

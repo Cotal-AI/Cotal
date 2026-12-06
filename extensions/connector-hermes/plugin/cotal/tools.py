@@ -93,6 +93,13 @@ def _load_descriptors() -> list[dict]:
     return data
 
 
+def _offers_display_labels() -> bool:
+    try:
+        return get_client().call_tool("display-label-eligibility", {}, timeout=8.0) == "true"
+    except Exception:
+        return False
+
+
 def register_tools(ctx: Any) -> None:
     for descriptor in _load_descriptors():
         name = descriptor["name"]
@@ -101,4 +108,5 @@ def register_tools(ctx: Any) -> None:
             toolset="cotal",
             schema=_spec(descriptor),
             handler=_handler(name),
+            **({"check_fn": _offers_display_labels} if name == "cotal_tags" else {}),
         )

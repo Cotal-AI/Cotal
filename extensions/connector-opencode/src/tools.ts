@@ -22,9 +22,10 @@ const INBOX_DESCRIPTION =
   "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic stays queued; in focus mode, normal channel recall is also shown read-only. With peek, also shows the queued automatic messages without clearing anything; they still arrive at the end of your turn.";
 
 /** Build the cotal_* tool map wired to one mesh agent, rendered from the shared specs. */
-export function buildCotalTools(agent: MeshAgent, config: AgentConfig): Record<string, ToolDefinition> {
+export function buildCotalTools(agent: MeshAgent, config: AgentConfig, offersLabels = false): Record<string, ToolDefinition> {
   const tools: Record<string, ToolDefinition> = {};
   for (const spec of cotalToolSpecs(config, "opencode")) {
+    if (spec.name === "cotal_tags" && !offersLabels) continue;
     if (spec.name === "cotal_inbox") {
       tools.cotal_inbox = {
         description: INBOX_DESCRIPTION,
@@ -81,9 +82,11 @@ export function buildCotalTools2(
   agent: MeshAgent,
   config: AgentConfig,
   succeeded: (tool: string) => void,
+  offersLabels = false,
 ): Parameters<OpenCode2ToolEditor["add"]>[0][] {
   const defs: Parameters<OpenCode2ToolEditor["add"]>[0][] = [];
   for (const spec of cotalToolSpecs(config, "opencode")) {
+    if (spec.name === "cotal_tags" && !offersLabels) continue;
     if (spec.name === "cotal_inbox") {
       defs.push({
         name: "cotal_inbox",

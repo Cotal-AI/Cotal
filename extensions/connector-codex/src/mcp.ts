@@ -31,10 +31,15 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
-import { cotalToolSpecs, DOCS_VERSION, type MeshAgent, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
+import { cotalToolSpecs, DOCS_VERSION, scopeDisplayLabelToolList, type MeshAgent, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
 
 /** The env var the codex child reads the bearer token from (`mcp_servers.cotal.bearer_token_env_var`). */
 export const MCP_TOKEN_ENV = "COTAL_MCP_TOKEN";
+
+const INBOX_DESCRIPTION = "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic " +
+  "stays queued; in focus mode, normal channel recall is also shown read-only. With peek, " +
+  "also shows the queued automatic messages without clearing anything; they still arrive " +
+  "at the end of your turn.";
 /** The MCP server name, and therefore the `mcp_servers.<name>` config prefix. */
 export const MCP_SERVER_NAME = "cotal";
 /** The path the endpoint answers on. */
@@ -92,6 +97,7 @@ export async function startCotalMcp(
    *  tool wiring, not a second mesh identity. */
   const build = (): McpServer => {
     const server = new McpServer({ name: MCP_SERVER_NAME, version: DOCS_VERSION });
+    const listed: Parameters<typeof scopeDisplayLabelToolList>[1][number][] = [];
     for (const spec of specs) {
       const toContent = (r: ToolResult) => {
         const content = [{ type: "text" as const, text: r.text }];
@@ -117,30 +123,19 @@ export async function startCotalMcp(
       // automatic items would ack messages the loop is still accountable for delivering. A peek
       // clears nothing, so it may show that queue too (#5688): a turn the operator started, or a
       // plain channel post, is never steered in, and would otherwise be unreadable until it ends.
-      if (spec.name === "cotal_inbox") {
-        server.registerTool(
-          spec.name,
-          {
-            title: spec.title,
-            description:
-              "Pull and clear quiet-channel ambient waiting for you. Connector-managed automatic traffic " +
-              "stays queued; in focus mode, normal channel recall is also shown read-only. With peek, " +
-              "also shows the queued automatic messages without clearing anything; they still arrive " +
-              "at the end of your turn.",
-            inputSchema: spec.schema,
-          },
-          async (args: { peek?: boolean }, extra) => run({ peek: args.peek, scope: "pull-only" }, extra._meta),
-        );
-        continue;
-      }
+      const inbox = spec.name === "cotal_inbox";
       // Always with the closed `inputSchema`, empty ones included — a tool registered without one
       // has nothing for the host to check against and forwards whatever the model sent.
+      const tool = { name: spec.name, title: spec.title, description: inbox ? INBOX_DESCRIPTION : spec.description,
+        inputSchema: spec.schema, annotations: inbox ? undefined : spec.annotations };
+      listed.push(tool);
       server.registerTool(
         spec.name,
-        { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
-        async (args: Record<string, unknown>, extra) => run(args, extra._meta),
+        tool,
+        async (args: Record<string, unknown>, extra) => run(inbox ? { peek: args.peek, scope: "pull-only" } : args, extra._meta),
       );
     }
+    scopeDisplayLabelToolList(server, listed, () => config.userAuth ? agent.displayLabels.offersLabels() : false);
     return server;
   };
 

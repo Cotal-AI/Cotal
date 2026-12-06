@@ -33,10 +33,13 @@ export function registerCotalTools(server: McpServer, agent: MeshAgent, config: 
   // whatever arrived. Every spec now carries a closed object, empty ones included, and the host
   // refuses the extras for us.
   const specs = cotalToolSpecs(config, source, env, undefined, emptyInboxNote);
+  const listed: ListedTool[] = [];
   for (const spec of specs) {
+    const tool = { name: spec.name, title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations };
+    listed.push(tool);
     server.registerTool(
       spec.name,
-      { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
+      tool,
       async (args: Record<string, unknown>, extra) => {
         const input = inboxScope && spec.name === "cotal_inbox" ? { ...args, scope: inboxScope } : args;
         const result = toContent(await spec.run(agent, config, input, inboxScope ? { signal: extra.signal } : undefined));
@@ -48,12 +51,19 @@ export function registerCotalTools(server: McpServer, agent: MeshAgent, config: 
       },
     );
   }
-  const listed = specs.map(spec => ({ name: spec.name, title: spec.title, description: spec.description,
-    annotations: spec.annotations, inputSchema: z.toJSONSchema(spec.schema, { target: "draft-7", io: "input" }) as Tool["inputSchema"],
+  scopeDisplayLabelToolList(server, listed, () => config.userAuth ? agent.displayLabels.offersLabels() : false);
+}
+
+type ListedTool = Pick<Tool, "name" | "title" | "description" | "annotations"> & { inputSchema: z.ZodObject };
+
+/** A hidden tool can still be called by name; Auth checks the grant independently of discovery. */
+export function scopeDisplayLabelToolList(server: McpServer, tools: readonly ListedTool[],
+  offersLabels: () => boolean | Promise<boolean>): void {
+  const listed = tools.map(tool => ({ ...tool,
+    inputSchema: z.toJSONSchema(tool.inputSchema, { target: "draft-7", io: "input" }) as Tool["inputSchema"],
   }));
-  // Keep the tool callable by name; Auth rechecks the grant on every call independently of discovery.
   server.server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const offersLabels = config.userAuth && await agent.displayLabels.offersLabels();
-    return { tools: offersLabels ? listed : listed.filter(tool => tool.name !== "cotal_tags") };
+    const allowed = await Promise.resolve().then(offersLabels).catch(() => false);
+    return { tools: listed.filter(tool => tool.name !== "cotal_tags" || allowed) };
   });
 }

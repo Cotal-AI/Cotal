@@ -381,7 +381,8 @@ class BridgeClient:
                 frame["contextId"] = context_id
             if peer_id:
                 frame["peerId"] = peer_id
-            self._send(frame)
+            if not self._send(frame):
+                raise ConnectionError("cotal tool bridge is disconnected")
             if not ev.wait(timeout):
                 raise TimeoutError(f"cotal tool '{name}' timed out")
             if not box.get("ok"):

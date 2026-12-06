@@ -665,6 +665,15 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     log(error.message);
     process.exit(1);
   });
+  if (config.userAuth) void meshReady.then(async () => {
+    await agent.waitUntilConnected();
+    if (controller.signal.aborted || !await agent.displayLabels.offersLabels()) return;
+    const tagTool = buildCotalTools2(agent, config, (tool) => replyCheck.toolSucceeded(tool), true)
+      .find(tool => tool.name === "cotal_tags");
+    if (tagTool && !controller.signal.aborted) await ctx.tool.transform(ed => ed.add(tagTool));
+  }).catch((error: Error) => {
+    if (!controller.signal.aborted) log(`Could not list display labels: ${error.message}`);
+  });
 
   const sessionReady: Promise<string | undefined> = resolveManagedSession({
     meshReady,

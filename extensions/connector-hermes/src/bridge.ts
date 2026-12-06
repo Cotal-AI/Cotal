@@ -482,6 +482,10 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
       case "tool": {
         const id = frame.id;
         try {
+          if (frame.name === "display-label-eligibility") {
+            sendFrame(sock, { t: "tool_result", id, ok: true, text: String(await agent.displayLabels.offersLabels()) });
+            return;
+          }
           const { text, isError } = await onTool(String(frame.name), (frame.args ?? {}) as Record<string, unknown>, {
             contextId: str(frame.contextId),
             peerId: str(frame.peerId),

@@ -282,6 +282,10 @@ export async function startRelay(agent: MeshAgent, config: AgentConfig, endpoint
         try {
           const frame = JSON.parse(input.slice(0, newline)) as { token?: unknown; name?: unknown; args?: unknown };
           if (!constantTokenMatches(frame.token, endpoint.token)) return socket.destroy();
+          if (frame.name === "display-label-eligibility") {
+            socket.end(JSON.stringify({ result: { text: String(await agent.displayLabels.offersLabels()) } }) + "\n");
+            return;
+          }
           if (typeof frame.name !== "string" || !specs.has(frame.name)) throw new Error("unknown cotal tool");
           const spec = specs.get(frame.name)!;
           const args = parseToolArgs(spec, frame.args);

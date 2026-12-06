@@ -4,7 +4,7 @@ import { z } from "zod";
 import { ReadBuffer, serializeMessage } from "@modelcontextprotocol/sdk/shared/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage, RequestId } from "@modelcontextprotocol/sdk/types.js";
-import { cotalToolSpecs, DOCS_VERSION, parseToolArgs, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
+import { cotalToolSpecs, DOCS_VERSION, parseToolArgs, scopeDisplayLabelToolList, type AgentConfig, type ToolResult } from "@cotal-ai/connector-core";
 
 const MAX_REPLY_BYTES = 4 * 1024 * 1024;
 
@@ -147,6 +147,7 @@ async function invoke(name: string, args: Record<string, unknown>): Promise<Tool
 export async function runMcpBridge(): Promise<void> {
   const config = relayConfig();
   const server = new McpServer({ name: "cotal", version: DOCS_VERSION });
+  const listed: Parameters<typeof scopeDisplayLabelToolList>[1][number][] = [];
   for (const spec of cotalToolSpecs(config, "jcode")) {
     // Jcode's MCP executor injects these two harness-owned fields *before validating against the
     // advertised input schema*. The shared Cotal schema remains closed; this bridge widens only its
@@ -155,9 +156,11 @@ export async function runMcpBridge(): Promise<void> {
       accept_large_output: z.boolean().optional(),
       intent: z.string().optional(),
     }).strict();
+    const tool = { name: spec.name, title: spec.title, description: spec.description, inputSchema };
+    listed.push(tool);
     server.registerTool(
       spec.name,
-      { title: spec.title, description: spec.description, inputSchema },
+      tool,
       async (args: Record<string, unknown>) => {
         try {
           // Jcode currently adds `accept_large_output` / `intent` to MCP arguments. They are
@@ -178,5 +181,10 @@ export async function runMcpBridge(): Promise<void> {
       },
     );
   }
+  scopeDisplayLabelToolList(server, listed, async () => {
+    if (!config.userAuth) return false;
+    const reply = await invoke("display-label-eligibility", {});
+    return !reply.isError && reply.text === "true";
+  });
   await server.connect(new ClosedStdioServerTransport());
 }

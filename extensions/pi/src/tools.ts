@@ -78,6 +78,7 @@ export function registerCotalTools(pi: ExtensionAPI, mesh: MeshAgent, config: Ag
   // nowhere — a reply EXISTS only if the model sends it through a tool.
   const guidelines = briefing(config, "pi").split("\n\n");
   for (const spec of cotalToolSpecs(config, "pi")) {
+    if (spec.name === "cotal_tags" && !config.userAuth) continue;
     const readonlyInbox = spec.name === "cotal_inbox";
     pi.registerTool({
       name: spec.name,
@@ -103,4 +104,13 @@ export function registerCotalTools(pi: ExtensionAPI, mesh: MeshAgent, config: Ag
       },
     });
   }
+  if (!config.userAuth) return;
+  const refreshTags = async () => {
+    const allowed = await mesh.displayLabels.offersLabels();
+    const active = pi.getActiveTools();
+    if (allowed && !active.includes("cotal_tags")) pi.setActiveTools([...active, "cotal_tags"]);
+    if (!allowed && active.includes("cotal_tags")) pi.setActiveTools(active.filter(name => name !== "cotal_tags"));
+  };
+  pi.on("session_start", refreshTags);
+  pi.on("before_agent_start", refreshTags);
 }
