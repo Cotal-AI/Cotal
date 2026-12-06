@@ -893,6 +893,22 @@ test("a refused hosted Manager shows its reason without the command it names, an
   } finally { a.dom.window.close(); }
 });
 
+test("a Manager refused because the service manager was silent shows its own sentence and Check again", async () => {
+  const raw = "The user service manager did not answer the check that hosted Managers need before they start";
+  const a = await app({ installed: true }, [{ space: "team", state: "refused", restarts: 3, hostingIntent: true, startupFailure: "service-manager-silent", reason: raw, lastRefusal: raw, next: "correct the cause and run `cotal daemon setup --space team`" }]);
+  try {
+    await a.click("login"); await a.login();
+    await a.tick();
+    assert.equal(a.node("connection-title").textContent, "Managers can't start yet");
+    assert.equal(a.node("connection-description").textContent, "This computer's service manager didn't answer in time, so Managers can't start here yet.");
+    assert.equal(a.node("recovery-panel").hidden, false);
+    assert.equal(a.node("recover").textContent, "Check again");
+    assert.equal(a.node("recover").dataset.action, "refresh");
+    const shown = `${a.node("connection-title").textContent} ${a.node("connection-description").textContent} ${a.node("refusal-detail").textContent}`;
+    assert.doesNotMatch(shown, /systemd-run|`|cotal daemon/, "the window names no command and does not claim systemd is missing");
+  } finally { a.dom.window.close(); }
+});
+
 test("a Manager that is still starting shows the Starting card and no Repair", async () => {
   const a = await app({ installed: true, managerStarting: { reason: "waiting for the hosted Manager to initialize and register", startedAgoMs: 1_000 } });
   try {
