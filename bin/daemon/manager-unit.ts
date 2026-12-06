@@ -281,14 +281,15 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
   const identity = { ...native, pid: process.pid, birth, launch: launchId(ticket) };
   writeSecretFileCreateOnly(where.identity, JSON.stringify(identity));
   const startup = new ManagerStartProgress();
-  const flushLog = logManagerUnit(process.cwd(), line => {
+  const log = logManagerUnit(process.cwd(), line => {
     if (startup.line(line)) observations.set("manager-startup-line", { kind: "manager-startup-line", line });
   });
   process.once("exit", (code) => {
-    try { writeSecretFileCreateOnly(exitFile(where), JSON.stringify({ pid: identity.pid, birth, launch: identity.launch, code, stderr: flushLog() })); }
+    try { writeSecretFileCreateOnly(exitFile(where), JSON.stringify({ pid: identity.pid, birth, launch: identity.launch, code, stderr: log.flush() })); }
     catch { /* Exit diagnostics cannot affect the Manager's exit. */ }
   });
   return {
+    executorLog: log.executor,
     withdrawalTarget: (): ManagerInvocation | undefined => ticket.binding && native.invocation ? { unit, invocation: native.invocation, launch: launchId(ticket), binding: ticket.binding } : undefined,
     send(frame: object) {
       const { attemptId, kind } = frame as Frame;

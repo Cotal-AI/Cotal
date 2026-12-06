@@ -14,15 +14,17 @@ const VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.
 
 /** A Linux hosted Manager starts one executor in its native unit and owns that process for the
  * lifetime of the front. Node's inherited IPC descriptor is the only control route. */
-export async function startHostedExecutor(space: string, version: string): Promise<HostedExecution> {
+export async function startHostedExecutor(space: string, version: string, log: { stdout: (text: string, end?: boolean) => void; stderr: (text: string, end?: boolean) => void }): Promise<HostedExecution> {
   const identity = executionIdentity();
   if (!identity) throw new Error("Hosted Manager executor requires a verified installed runtime");
   const env = { ...process.env };
   // The execution process has no update-writer capability. The front owns the service identity.
   for (const key of Object.keys(env)) if (/^COTAL_(UPDATE_CLOSURE_|DAEMON_WORKER_|DAEMON_NATIVE_SERVICE$)/.test(key)) delete env[key];
   const child = fork(join(dirname(identity.loadedEntry), "daemon", "manager-executor-entry.js"), [], {
-    stdio: ["ignore", "inherit", "inherit", "ipc"], serialization: "advanced", execArgv: process.execArgv, env,
+    stdio: ["ignore", "pipe", "pipe", "ipc"], serialization: "advanced", execArgv: process.execArgv, env,
   });
+  child.stdout!.setEncoding("utf8").on("data", log.stdout).once("end", () => log.stdout("", true));
+  child.stderr!.setEncoding("utf8").on("data", log.stderr).once("end", () => log.stderr("", true));
   const channel = executorChannel((frame, done) => { child.send(frame, done); }, () => child.kill("SIGKILL"));
   const runtime = executorRuntimeClient(channel.call, error => console.error(`Manager executor: ${error instanceof Error ? error.message : String(error)}`));
   let ready = false;

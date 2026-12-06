@@ -75,7 +75,7 @@ const command: Command = {
     const { "session-directory": _, ...values } = args.values;
     const machineSetup = typeof values.space === "string" ? daemonCommandCopy("setup", home, [["--space", values.space]]) : undefined;
     try {
-      const execution = typeof space === "string" && unit && process.platform === "linux" ? await startHostedExecutor(space, expected).catch(error => {
+      const execution = typeof space === "string" && unit && process.platform === "linux" ? await startHostedExecutor(space, expected, unit.executorLog).catch(error => {
         control.send({ kind: "manager-refusal", reason: error.message, code: "start-failed", terminal: true });
         throw error;
       }) : undefined;

@@ -65,7 +65,7 @@ export function managerStartupLine(line: string): string | undefined {
   return /^manager (?:startup|registration):/.test(line) ? statusLine(line) : undefined;
 }
 
-export function logManagerUnit(root: string, startup: (line: string) => void): () => string {
+export function logManagerUnit(root: string, startup: (line: string) => void) {
   const file = join(root, "manager.log");
   const stderr = managerStderrTail();
   const append = (line: string) => {
@@ -88,5 +88,12 @@ export function logManagerUnit(root: string, startup: (line: string) => void): (
       return true;
     }) as typeof stream.write;
   }
-  return () => { stdoutLine("", true); stderrLine("", true); return stderr.read(); };
+  const executor = { stdout: managerLogLines(append), stderr: managerLogLines(append) };
+  return {
+    executor,
+    flush() {
+      for (const receive of [stdoutLine, stderrLine, executor.stdout, executor.stderr]) receive("", true);
+      return stderr.read();
+    },
+  };
 }
