@@ -28,7 +28,7 @@ import { DeliveryTransportHealth } from "./transport-health.js";
 import { executeEviction, executeEvictions, executePlaneLiveness, executePrincipalLiveness, validateScanTargetAdmission, type ScanTarget } from "./evict-exec.js";
 import { healConnectionEvictor } from "./sys-creds.js";
 import { acquireShardLease, ownLeaseReader, requireReachableBroker } from "./delivery-startup.js";
-import { parseServeFlag, resolveArtifactStore, SERVED_ENDPOINT_NAMES, ServedEndpoints } from "./served-endpoints.js";
+import { checkServeNames, parseServeFlag, resolveArtifactStore, SERVED_ENDPOINT_NAMES, ServedEndpoints } from "./served-endpoints.js";
 import { artifactsServedEndpoint } from "./artifacts-endpoint.js";
 // The default artifact store registers itself when this module loads, so every entry into the daemon
 // (index, this module, a hosted composition) finds it without importing the package index.
@@ -187,6 +187,9 @@ export interface DeliveryLaneOptions {
    *  of an eviction is kicked through the host (`kick-authority.ts`). Without it, the lane kicks with
    *  the space's own stored connection evictor, as a single-space daemon does. */
   kickAuthority?: KickAuthority;
+  /** The endpoints this lane serves besides delivery, as `--serve` names them for one space. Checked at
+   *  open, so an unknown name refuses this lane alone. */
+  serve?: readonly string[];
 }
 
 /** A delivery lane, with the native bindings of its data-account connections. */
@@ -214,7 +217,7 @@ export async function openDeliveryLane(options: DeliveryLaneOptions): Promise<De
       { values, positionals: [], raw: [] } as unknown as ParsedArgs,
       undefined,
       (release) => { releaseOnStartupFailure = release; },
-      { kind: "lane", root: options.root, log: options.log, ...(options.kickAuthority !== undefined ? { kickAuthority: options.kickAuthority } : {}) },
+      { kind: "lane", root: options.root, log: options.log, ...(options.kickAuthority !== undefined ? { kickAuthority: options.kickAuthority } : {}), ...(options.serve !== undefined ? { serve: options.serve } : {}) },
     );
     // A release the close could not confirm is reported, never thrown at the host: the bucket TTL
     // expires a row left behind, as it does for a single-space daemon.
@@ -239,7 +242,7 @@ type DeliveryStatus = { state: "ready" | "draining" } | { state: "unavailable"; 
 type DeliveryOwner =
   | { kind: "cli" }
   | { kind: "hosted"; inputs: HostedContextInputs }
-  | { kind: "lane"; root: string; log: DeliveryLog; kickAuthority?: KickAuthority };
+  | { kind: "lane"; root: string; log: DeliveryLog; kickAuthority?: KickAuthority; serve?: readonly string[] };
 
 /** Every entry gets the same result, so a start-up path that hands back nothing fails to compile.
  * The hosted entry stamps the status with its context; the CLI runner owns its own wait; a lane
@@ -270,7 +273,10 @@ async function runStartedDelivery(
   assertNoLocalCredSourceFlags(v, store);
   // `--serve` (or hosted `endpoints`) is parsed here, before anything is read or dialed, so an unknown
   // endpoint name is refused without touching the broker. Not asked means nothing new is served.
-  const serveNames = parseServeFlag(hosted?.endpoints !== undefined ? hosted.endpoints.join(",") || undefined : v.serve, SERVED_ENDPOINT_NAMES);
+  // A lane's names come from its manifest entry as a list and are checked element by element.
+  const serveNames = owner.kind === "lane"
+    ? checkServeNames(owner.serve ?? [], SERVED_ENDPOINT_NAMES)
+    : parseServeFlag(hosted?.endpoints !== undefined ? hosted.endpoints.join(",") || undefined : v.serve, SERVED_ENDPOINT_NAMES);
   // Every workstation read below (cred, registry, $SYS pair, membership feed, pidfile) uses this one
   // root. A hosted context names its own state directory and borrows no cwd.
   const root = hosted?.stateDir ?? (owner.kind === "lane" ? owner.root : daemonRoot(v, store));
