@@ -324,6 +324,7 @@ function skipsSeed(name: string, sub: string | undefined, argv: readonly string[
   if (name === "persona" || (name === "personas" && !argv.includes("--running"))) return true; // local files or existing native manager routes; neither installs connectors
   if (name === "telemetry") return true; // one local settings file; never installs connectors
   if (name === "trust") return true; // one local trust record; never installs connectors
+  if (name === "artifacts") return true; // the space's artifact store entries; never installs connectors
   if (["__service-feedback-intake", "__service-delivery", "__service-manager", "__service-auth", "__service-linear", "__service-web", "__service-exec-endpoint"].includes(name)) return true; // explicit native service child; never repairs the installation
   if (name === "team" && (sub === "deploy" || sub === "remove")) return true; // existing native manager/channel operations never install local connectors
   // `backup restore` is excluded: it starts the restored stack and resumes its seats through `up
@@ -595,6 +596,7 @@ function operandLimit(cmd: Command, selected: Command | Subcommand, first: strin
     case "feedback": case "manager": case "pending": case "telemetry": return 1;
     case "backup": case "invoke": case "persona": case "reset": case "service-endpoint": case "space":
       return 2;
+    case "artifacts": return 2;
     case "config": return mode === "set" ? 3 : 2;
     case "actor": return mode === "list" ? 1 : mode === "label" ? 3 : 2;
     case "auth": return mode === "grants" || mode === "signer" ? 1 : mode === "inspect" ? 3 : 2;

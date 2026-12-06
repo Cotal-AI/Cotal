@@ -38,6 +38,7 @@
     "access": "public"
   },
   "devDependencies": {
+    "@cotal-ai/reference-direct-store": "workspace:*",
     "@cotal-ai/smoke-kit": "workspace:*"
   }
 }

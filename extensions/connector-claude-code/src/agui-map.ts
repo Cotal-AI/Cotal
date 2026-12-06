@@ -125,6 +125,18 @@ export interface ClaudeEntry {
   isSidechain?: boolean;
   origin?: { kind?: string; name?: string; asUser?: boolean };
   /**
+   * Which part of the harness wrote a `user` entry. `"hook"` is a hook's output, written inside the
+   * turn that ran the hook, and it begins none. MEASURED on 2.1.333: the feedback of a blocked Stop
+   * is a `user` entry with `rowSource: "hook"`, no `origin` and no `promptSource`, and the same turn
+   * goes on after it. Read as a turn that opened no run, it would take that turn's terminal, and
+   * the run would stay open.
+   */
+  rowSource?: string;
+  /** What an `attachment` entry carries. `"plugin_note"` is a row a plugin appended. */
+  attachment?: { type?: string };
+  /** The plugin, the row's name and the data it was appended with, on a `plugin_note` entry. */
+  pluginRow?: { plugin?: string; name?: string; data?: unknown };
+  /**
    * Present on every submitted prompt and absent on tool results. **Not the run-opening gate** —
    * it is `"system"` on task-notifications and caveats too. Read ONLY where `origin` is absent,
    * against the values `ABSENT_ORIGIN_RULE` enumerates.
@@ -398,6 +410,13 @@ export interface ClaudeMapper {
    * send. A run that is not the one named is left exactly as it is.
    */
   forgetOpenRun: (runId: string) => void;
+  /**
+   * The run open now with the id of the prompt whose record opened it: what `steer` checks a named
+   * run against, and the guard it hands the command mod (`steer.ts`). Undefined with no run open,
+   * and for a run no prompt record of this mapper opened: one a task notification began, and one
+   * the write-ahead log held open when the mapper was built.
+   */
+  openTurn: () => { runId: string; promptId: string } | undefined;
 }
 
 /** Parse the entry timestamp, or say honestly that we used arrival time. */
@@ -439,9 +458,32 @@ function mapWork(opts: ClaudeMapperOptions, state: RunState, events: AguiEvent[]
   };
 }
 
+/**
+ * The owner's words for the running turn (`steer`, SPEC 13.22), which the command mod appends as
+ * this plugin's row `cotal.steer` (hooks/commands.js), as a user message; no event for any other
+ * entry. MEASURED on 2.1.333: the row is saved as an `attachment` entry of type `plugin_note` with
+ * `pluginRow` {plugin, name, data}, and `data` is what the mod appended. They are the owner's own
+ * words, as an owner's `turn` is, so the open run carries them. Every other plugin row stays
+ * unpublished: this plugin's other rows carry peers' messages, and another plugin's author is not
+ * known.
+ */
+function steerWords(entry: ClaudeEntry, uuid: string, ts: number, arrivalMeta: { tsSource: "arrival" } | undefined): AguiEvent[] {
+  const row = entry.pluginRow;
+  const words = (row?.data as { text?: unknown } | undefined)?.text;
+  if (entry.attachment?.type !== "plugin_note" || row?.plugin !== "cotal" || row.name !== "cotal.steer") return [];
+  if (typeof words !== "string" || words === "") return [];
+  const messageId = `${uuid}#0`;
+  return [
+    textMessageStart({ messageId, timestamp: ts, role: "user", ...(arrivalMeta ? { cotal: arrivalMeta } : {}) }),
+    textMessageContent({ messageId, delta: words, timestamp: ts }),
+    textMessageEnd({ messageId, timestamp: ts }),
+  ];
+}
+
 export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
   const now = opts.now ?? (() => Date.now());
   const state: RunState = { open: opts.resumeRunId ?? null, notified: false };
+  let opener: { runId: string; promptId: string } | undefined; // the prompt whose record opened `state.open`
   const unmeasured = opts.onUnmeasured ?? (() => undefined);
 
   const map: RecordMapper<ClaudeEntry> = (entry) => {
@@ -450,7 +492,9 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
     const uuid = entry.uuid ?? "";
     const events: AguiEvent[] = [];
 
+    if (entry.type === "attachment") return mapWork(opts, state, steerWords(entry, uuid, ts, arrivalMeta), ts, arrivalMeta);
     if (entry.type === "user") {
+      if (entry.rowSource === "hook") return null; // a hook's output begins no turn (see `rowSource`)
       // A user interrupt ends the open run as an interrupt. No hook reports it, so no later terminal
       // closes this run, and a record with no run open begins nothing.
       const interrupt = userInterrupt(entry);
@@ -458,6 +502,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
         if (state.open === null) return null;
         const runId = state.open;
         state.open = null;
+        opener = undefined;
         const reason = interrupt.slice(1, -1);
         return {
           runId,
@@ -561,6 +606,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       const prior = state.open;
       const runId = opts.mintRunId();
       state.open = runId;
+      opener = entry.promptId ? { runId, promptId: entry.promptId } : undefined;
       state.notified = false;
       const messageId = `${uuid}#0`;
 
@@ -668,6 +714,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
   const forgetOpenRun = (runId: string): void => {
     if (state.open === runId) state.open = null;
   };
+  const openTurn = (): { runId: string; promptId: string } | undefined => (state.open !== null && opener?.runId === state.open ? opener : undefined);
 
   const mapMerged: RecordMapper<Merged<ClaudeEntry>> = (record) => {
     if (!("harness" in record)) return opts.stream ? mapStreamLine(opts.stream, state.open, record) : null;
@@ -675,5 +722,5 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
     return map(record.harness);
   };
 
-  return { map, mapMerged, forgetOpenRun };
+  return { map, mapMerged, forgetOpenRun, openTurn };
 }

@@ -18,7 +18,7 @@
  * connector's own launch config injects, as 2.2.5 does, and the reply leaves them out; one sent
  * anyway ends `refused` with `failed-precondition` and never reaches OpenCode. `command` answers an id at once, and
  * `command-state` reads how far each command got. A listed command and a listed skill each run under
- * that name as an idle turn of their own; the first turn carries the persona's `system` field when
+ * that name as an idle turn of their own; the persona is verified on the session before a turn when
  * that turn is a command; a command sent while a turn runs is queued and can be cancelled, and after
  * that turn a waiting message goes before the next queued command, which then runs; an unknown name
  * ends `refused` with `not-found`, another 4xx `refused` with `failed-precondition` and a 5xx `unknown`
@@ -747,6 +747,9 @@ const calls: string[] = [];
 const bodies: Record<string, unknown>[] = [];
 const unexpected: string[] = [];
 const basic = `Basic ${Buffer.from("opencode:smoke-secret").toString("base64")}`;
+const instructions = `/api/experimental/session/${SID}/instructions/entries`;
+let instructionValue: string | undefined;
+let instructionsRead = false;
 const json = (res: ServerResponse, status: number, body: unknown) => void res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
 const oc = createServer((req, res) => {
   if (req.headers.authorization !== basic) return void res.writeHead(401).end();
@@ -755,6 +758,14 @@ const oc = createServer((req, res) => {
   req.on("data", (d) => (raw += d));
   req.on("end", () => {
     if (req.method === "POST" && req.url === "/api/session") return json(res, 200, { data: { id: SID, location } });
+    if (req.method === "PUT" && req.url === `${instructions}/cotal-persona`) {
+      instructionValue = (JSON.parse(raw) as { value: string }).value;
+      return void res.writeHead(204).end();
+    }
+    if (req.method === "GET" && req.url === instructions) {
+      instructionsRead = true;
+      return json(res, 200, { data: [{ key: "cotal-persona", value: instructionValue }] });
+    }
     if (req.method === "GET" && req.url === "/api/command") return json(res, 200, { location, data: answerList(req.url, COMMANDS) });
     if (req.method === "GET" && req.url === "/api/mcp") return json(res, 200, { data: [] });
     if (req.method === "GET" && req.url === "/api/config") return json(res, 500, { message: "never-forward-this-value" });
@@ -1047,7 +1058,8 @@ try {
   check("a listed command is accepted and runs under the listed name: it reads started, and OpenCode got POST /command",
     ran.verdict === "ok" && ran.label === "started" && same(calls, ["command review"]), [ran.verdict, ran.label, calls]);
   const first = bodies[0] as { name?: string; text?: string; system?: string } | undefined;
-  check("the first turn is that command, and it carries the persona", first?.name === "review" && first.text === "src/" && typeof first.system === "string" && first.system.startsWith(PERSONA), first);
+  check("the first turn is that command, with the persona already verified on the session",
+    first?.name === "review" && first.text === "src/" && first.system === undefined && instructionsRead && instructionValue?.startsWith(PERSONA), first);
   feed("session.execution.started");
   await webEp.unicast(`${A}.cody`, "hello from the inbox");
   const dropped = await queue({ target: "command", name: "init" });

@@ -15,6 +15,15 @@ const { opencodeConnector } = await import(bundle) as { opencodeConnector: typeo
 
 const brokerBin = process.env.NATS_SERVER_BIN || "nats-server";
 const bin = process.env.OPENCODE_BIN ? resolve(process.env.OPENCODE_BIN) : "opencode";
+const refuseInstructions = process.argv.includes("--instruction-404");
+const commandFirst = process.argv.includes("--command-first");
+const personaMarker = "The violet compass points to Wednesday.";
+const defaultSystem = "You are an AI agent running in OpenCode, a coding agent harness.";
+const compactSummary = [
+  "## Objective\n- Answer the smoke probe.", "## Requirements\n- (none)", "## Decisions\n- (none)",
+  "## Work State\n### Completed\n- Answered the earlier probes.\n### Active\n- (none)\n### Blocked\n- (none)",
+  "## Next Move\n1. (none)", "## Relevant Files\n- (none)", "## Important Context\n- (none)",
+].join("\n\n");
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 
 async function until(predicate: () => unknown, label: string, ms = 20_000): Promise<void> {
@@ -23,24 +32,37 @@ async function until(predicate: () => unknown, label: string, ms = 20_000): Prom
 }
 
 // Invoke the real plugin tool on each DM, then finish the turn once the tool result comes back.
-function modelFixture() {
+type ModelRequest = { model: string; messages: { role: string; content: unknown }[]; tools?: { function: { name: string } }[] };
+
+function instructionContext({ messages }: ModelRequest): string {
+  const firstUser = messages.findIndex((message) => message.role === "user");
+  return firstUser < 0 ? "" : JSON.stringify(messages.slice(0, firstUser).filter((message) => message.role === "system"));
+}
+
+function isCompactionRequest({ messages }: ModelRequest): boolean {
+  const prompt = messages.at(-1);
+  return prompt?.role === "user" && JSON.stringify(prompt).includes("Return only the structured summary in the requested format");
+}
+
+function modelFixture(requests: ModelRequest[]) {
   return createServer(async (req, res) => {
     if (req.method !== "POST" || req.url !== "/v1/chat/completions") return void res.writeHead(404).end();
     let raw = "";
     for await (const chunk of req) raw += chunk;
-    const body = JSON.parse(raw) as {
-      model: string;
-      messages: { role: string; content: unknown }[];
-      tools?: { function: { name: string } }[];
-    };
+    const body = JSON.parse(raw) as ModelRequest;
+    requests.push(body);
     const user = body.messages.findLast((message) => message.role === "user");
     const marker = /IDLE_PROBE_[A-Z]+/.exec(JSON.stringify(user ?? {}))?.[0];
-    const reply = marker && body.messages.at(-1)?.role === "user" &&
+    const compaction = isCompactionRequest(body);
+    const reply = !compaction && marker && body.messages.at(-1)?.role === "user" &&
       body.tools?.some((tool) => tool.function.name === "execute");
-    const args = JSON.stringify({ to: "observer", text: `ack ${marker}` });
+    const system = instructionContext(body);
+    const hasInstructions = system.includes(defaultSystem) && system.includes("You are connected to the Cotal mesh") &&
+      system.split(personaMarker).length === 2;
+    const args = JSON.stringify({ to: "observer", text: `ack ${marker}${hasInstructions && marker === "IDLE_PROBE_BEFORE" ? `: ${personaMarker}` : ""}` });
     const delta = reply ? { role: "assistant", tool_calls: [{ index: 0, id: `call_${marker}`, type: "function",
       function: { name: "execute", arguments: JSON.stringify({ code: `return await tools.cotal_dm(${args})` }) } }] }
-      : { role: "assistant", content: "done" };
+      : { role: "assistant", content: compaction ? compactSummary : "done" };
     const base = { id: "chatcmpl_idle_smoke", object: "chat.completion.chunk", created: 1, model: body.model };
     const frame = (part: unknown, finish_reason: string | null) =>
       `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: part, finish_reason }] })}\n\n`;
@@ -74,6 +96,13 @@ plugin_entry_default.setup = async (context) => {
   };
 };
 `);
+  if (refuseInstructions) appendFileSync(entry, `
+const originalFetch = globalThis.fetch;
+globalThis.fetch = (input, init) =>
+  init?.method === "PUT" && String(input).includes("/instructions/entries/")
+    ? Promise.resolve(new Response(null, { status: 404 }))
+    : originalFetch(input, init);
+`);
   return entry;
 }
 
@@ -94,7 +123,8 @@ async function main(): Promise<void> {
   const space = "oc2-idle";
   const broker = spawn(brokerBin, ["-js", "-n", SMOKE_BROKER_TOKEN, "-a", "127.0.0.1", "-p", String(port), "-sd", join(root, "js")], { stdio: "ignore" });
   const release = teardownOnSignal(broker, root);
-  const model = modelFixture();
+  const requests: ModelRequest[] = [];
+  const model = modelFixture(requests);
   const observer = new CotalEndpoint({ space, servers, card: { name: "observer", kind: "agent", id: "observer" }, channels: [] });
   observer.on("error", console.error);
   const replies: string[] = [];
@@ -115,17 +145,24 @@ async function main(): Promise<void> {
     writeFileSync(join(cwd, "opencode.json"), JSON.stringify({
       experimental: { location_idle_timeout: "1 second" },
       provider: { smoke: { npm: "@ai-sdk/openai-compatible", name: "Smoke", options: { baseURL: `http://127.0.0.1:${modelPort}/v1` },
-        models: { echo: { name: "Echo", tool_call: true, limit: { context: 16384, output: 2048 } } } } },
+        models: {
+          echo: { name: "Echo", tool_call: true, limit: { context: 16384, output: 2048 } },
+          alternate: { name: "Alternate", tool_call: true, limit: { context: 16384, output: 2048 } },
+        } } },
       small_model: "smoke/echo",
       model: "smoke/echo",
+      command: { "persona-check": { template: "IDLE_PROBE_BEFORE: What sentence does your persona ask you to remember?" } },
     }));
     await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
     await seedChannelRegistry({ servers, space, file: { defaults: { replay: false }, channels: {} } });
     await observer.start();
     // Launch artifacts follow tmpdir(), so pin that before the connector creates any.
     process.env.TMPDIR = root;
+    const configPath = join(root, "persona.md");
+    writeFileSync(configPath, `---\nname: idle_seat\n---\nRemember this sentence: ${personaMarker}\n`);
     const launch = opencodeConnector.buildLaunch({ name: "idle_seat", id: "idle_seat", space, servers, workspaceRoot: root,
-      events: false, model: "smoke/echo", lifecycleUid: mintLifecycleUid() });
+      events: false, model: "smoke/echo", configPath, lifecycleUid: mintLifecycleUid(),
+      ...(refuseInstructions ? { prompt: "This kickoff must never reach the model." } : {}) });
     artifacts = launch.artifacts ?? [];
     const childEnv = { ...launch.env, ...env };
     const pluginEntry = prepareReload(childEnv, root);
@@ -134,15 +171,24 @@ async function main(): Promise<void> {
     for (const stream of [seat.stdout!, seat.stderr!]) stream.on("data", (chunk) => { output += String(chunk); });
     const handshake = () => /\[cotal-serve\] (.+)/.exec(output)?.[1];
     const row = () => observer.getRoster().find((presence) => presence.card.name === "idle_seat" && presence.status !== "offline");
+    if (refuseInstructions) {
+      await until(() => child.exitCode !== null || handshake(), "instruction refusal", 40_000);
+      assert.equal(child.exitCode, 1);
+      assert.match(output, /OpenCode .*instructions could not be given.*404/i);
+      assert.ok(!handshake() && !row(), "a refused seat never becomes ready or joins the roster");
+      assert.equal(requests.length, 0, "a refused seat never calls the model");
+      return;
+    }
     await until(() => (handshake() && row()) || child.exitCode !== null, "seat boot", 40_000);
     assert.ok(handshake() && row(), "seat joined the roster");
     const { port: servePort, session } = JSON.parse(handshake()!) as { port: number; session: string };
     const auth = `Basic ${Buffer.from(`opencode:${env.OPENCODE_SERVER_PASSWORD}`).toString("base64")}`;
-    const api = (path: string, method = "GET") => fetch(`http://127.0.0.1:${servePort}${path}`, {
-      method, headers: { authorization: auth }, signal: AbortSignal.timeout(15_000),
+    const api = (path: string, method = "GET", body?: object) => fetch(`http://127.0.0.1:${servePort}${path}`, {
+      method, headers: { authorization: auth, "content-type": "application/json" },
+      body: body && JSON.stringify(body), signal: AbortSignal.timeout(15_000),
     });
     async function dm(marker: string) {
-      await observer.unicast(row()!.card.id, marker);
+      await observer.unicast(row()!.card.id, `${marker}: What sentence does your persona ask you to remember?`);
       try { await until(() => replies.includes(`ack ${marker}`), `${marker} DM reply`); }
       catch (error) {
         console.error(await (await api(`/api/session/${session}/message`)).text());
@@ -151,7 +197,46 @@ async function main(): Promise<void> {
       await until(() => row()?.status === "idle", `${marker} turn completed`);
       console.log(`roster=idle_seat DM="ack ${marker}" session=${session}`);
     }
-    await dm("IDLE_PROBE_BEFORE");
+    function assertInstructions(marker: string, modelID: string) {
+      const request = requests.find(({ messages, tools }) => tools?.some((tool) => tool.function.name === "execute") &&
+        JSON.stringify(messages.findLast((message) => message.role === "user") ?? {}).includes(marker));
+      assert.ok(request, `the model received ${marker}`);
+      assert.equal(request.model, modelID);
+      const system = instructionContext(request);
+      assert.ok(system.includes(defaultSystem), "OpenCode's default system text still reaches the model");
+      assert.ok(system.includes("You are connected to the Cotal mesh"), "the shared briefing reaches the model");
+      assert.equal(system.split(personaMarker).length - 1, 1, "the persona reaches the model once before the user message");
+    }
+    if (commandFirst) {
+      const catalog = await api("/api/command");
+      assert.ok(catalog.ok, `OpenCode returned the command catalog: ${catalog.status}`);
+      const result = await api(`/api/session/${session}/command`, "POST", { name: "persona-check", text: "" });
+      assert.ok(result.ok, `OpenCode accepted the first command: ${result.status}`);
+    } else await observer.unicast(row()!.card.id, "IDLE_PROBE_BEFORE: What sentence does your persona ask you to remember?");
+    await until(() => replies.some((reply) => reply.startsWith("ack IDLE_PROBE_BEFORE")), "first turn reply");
+    assertInstructions("IDLE_PROBE_BEFORE", "echo");
+    assert.ok(replies.includes(`ack IDLE_PROBE_BEFORE: ${personaMarker}`), "the first turn answers with the persona marker");
+    if (commandFirst) return;
+    await until(() => row()?.status === "idle", "first turn completed");
+    const switched = await api(`/api/session/${session}/model`, "POST", { model: { providerID: "smoke", id: "alternate" } });
+    assert.equal(switched.status, 204);
+    await dm("IDLE_PROBE_SWITCHED");
+    assertInstructions("IDLE_PROBE_SWITCHED", "alternate");
+    const beforeCompact = requests.length;
+    const compacted = await api(`/api/session/${session}/compact`, "POST", {});
+    assert.ok(compacted.ok, `OpenCode accepted compaction: ${compacted.status}`);
+    await until(() => requests.slice(beforeCompact).some(isCompactionRequest), "the model received the compaction summary prompt");
+    const compactDeadline = Date.now() + 20_000;
+    for (;;) {
+      const state = await api(`/api/session/${session}/context`);
+      assert.ok(state.ok, `OpenCode returned the session context: ${state.status}`);
+      const { data } = await state.json() as { data: { type?: string; status?: string }[] };
+      if (data.some((message) => message.type === "compaction" && message.status === "completed")) break;
+      assert.ok(Date.now() < compactDeadline, "OpenCode completed compaction before the next turn");
+      await sleep(100);
+    }
+    await dm("IDLE_PROBE_COMPACTED");
+    assertInstructions("IDLE_PROBE_COMPACTED", "alternate");
     // The binary sweeps every minute. No requests or session traffic during this window.
     await sleep(65_000);
     const evicted = output.split("\n").find((line) => line.includes('message="location services evicted"') && line.includes(cwd));

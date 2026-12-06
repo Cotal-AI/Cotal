@@ -32,7 +32,7 @@ import { Kvm, type KV } from "@nats-io/kv";
 import {
   ARTIFACT_ATTACHMENT_TTL_MS, ARTIFACT_MAX_STAGED_UPLOADS, ARTIFACT_RESERVATION_TTL_MS, ARTIFACTS_ENDPOINT, artifactAttachBucket,
   artifactBucket, artifactPossessBucket, artifactReserveBucket, artifactsClusterArtifacts, isReachable, objectStoreStream, principalKey,
-  setupSpaceStreams, type EpServeContext,
+  setupSpaceStreams, type ArtifactsFetchChunkOutput, type EpServeContext,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { ArtifactIndex, type AttachmentRow, type Caller } from "../src/artifact-index.js";
@@ -157,7 +157,7 @@ try {
     await verbs.fetchBegin(s)(ctx(c, { digest, channel }));
     const parts: Buffer[] = [];
     for (let off = 0; ;) {
-      const r = await verbs.fetchChunk(s)(ctx(c, { digest, channel, offset: off }));
+      const r = await verbs.fetchChunk(s)(ctx(c, { digest, channel, offset: off })) as ArtifactsFetchChunkOutput;
       const b = Buffer.from(r.data, "base64");
       parts.push(b); off += b.byteLength;
       if (r.complete) return Buffer.concat(parts);
@@ -404,7 +404,7 @@ try {
     const bytes = bytesOf(300_000, 29);
     const d = await put(bob, bytes);
     await confirm(bob, "team.e", d);
-    const first = await verbs.fetchChunk(s)(ctx(alice, { digest: d, channel: "team.e", offset: 0 }));
+    const first = await verbs.fetchChunk(s)(ctx(alice, { digest: d, channel: "team.e", offset: 0 })) as ArtifactsFetchChunkOutput;
     const got = Buffer.from(first.data, "base64").byteLength;
     await sweep(ARTIFACT_ATTACHMENT_TTL_MS + 60_000);
     const next = await refusal(verbs.fetchChunk(s)(ctx(alice, { digest: d, channel: "team.e", offset: got })));

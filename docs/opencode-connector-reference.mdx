@@ -107,9 +107,13 @@ OpenCode's answer, the plugin stops waiting for one and sends what waits. OpenCo
 only once its template's shell snippets finish, and a client that leaves first cancels it, so the
 plugin waits for that answer with no timeout until it stops. The command reads `taken` until then,
 and `started` once OpenCode answers. Right after a command, waiting messages go before the next
-queued command. The first turn the plugin submits carries the agent's persona in the `system` field,
-also when that turn is a command. OpenCode 2.2.5 does not pass that field to the model, for a message
-or a command. An unknown name ends `refused` with `not-found`, any other 4xx answer ends `refused`
+queued command. Before a seat with a persona starts, the plugin stores the persona and shared
+briefing as one instruction entry on its OpenCode session and reads it back. OpenCode includes the
+entry alongside its default instructions, including after compaction and model changes. This applies
+to new, reopened, and forked sessions. If the installed OpenCode cannot store and return the entry,
+or the entry exceeds 256 KiB when encoded as JSON, launch refuses before submitting a turn.
+Seats without a persona do not add an instruction entry.
+An unknown command name ends `refused` with `not-found`, any other 4xx answer ends `refused`
 with `failed-precondition`, and any other failure ends `unknown`. `interrupt` posts
 `/api/session/:id/interrupt` and answers what OpenCode answers: `interrupted`, or `idle` when no
 execution ran. A stopped execution ends as `session.execution.interrupted`, which the plugin handles
@@ -145,8 +149,9 @@ On both lines the agent takes its owner's `turn` with images and answers `usage`
 the same queue as a command and runs as a turn of its own, with the owner's words as the user's
 message and nothing from the inbox. On 1.x it posts `/session/:id/prompt_async` with a text part
 and each image as a `file` part whose `url` is a `data:` URL. On 2.x it posts
-`/api/session/:id/prompt` with the text and each image in `files` as a `data:` URI. When the turn
-is the first one the plugin submits, it carries the persona in the `system` field. A 4xx answer
+`/api/session/:id/prompt` with the text and each image in `files` as a `data:` URI. On 1.x the first
+message turn the plugin submits carries the persona in the `system` field. On 2.x the verified
+session instruction entry supplies it. A 4xx answer
 ends it `refused` with `failed-precondition`. OpenCode takes an image whatever the model. A model
 without image input reads an error note in its place and tells the user it cannot see the image.
 `usage` reports what T3 Code's OpenCode provider shows. `context.used` is the input, cache read,
