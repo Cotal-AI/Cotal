@@ -22,6 +22,10 @@ on:
         options: [bounded, extended]
         default: bounded
         required: true
+      three_copy_diagnostics:
+        description: Record the released Linux desktop, shell and npm installation side by side
+        type: boolean
+        default: false
   push:
     branches: [test/upgrade-matrix]
     paths:
@@ -41,7 +45,36 @@ permissions:
 env:
   PRODUCT_SOURCE: 252d3a03f3550a784c7784efc57155e70a7e5d83
 jobs:
+  three-copy-diagnostics:
+    if: github.event_name == 'workflow_dispatch' && inputs.three_copy_diagnostics
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile --child-concurrency=2
+      - run: pnpm --filter @cotal-ai/auth... --workspace-concurrency 3 build
+      - name: Prepare pinned releases and the native user manager
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/three-copy-diagnostics.sh prepare
+      - name: Record release versions, app adoption and agent connection
+        shell: bash
+        run: bash scripts/three-copy-diagnostics.sh observe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: three-copy-diagnostics
+          path: ${{ runner.temp }}/three-copy-diagnostics/evidence
+          if-no-files-found: warn
   select:
+    if: github.event_name != 'workflow_dispatch' || !inputs.three_copy_diagnostics
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
