@@ -1,5 +1,5 @@
 import { registry, type Connector, type ConnectorSetupProvider } from "@cotal-ai/core";
-import { connectorInstallHint, executionIdentity, manifestExtensionNames, materializeFromManifest } from "@cotal-ai/workspace";
+import { connectorInstallHint, manifestExtensionNames, materializeFromManifest } from "@cotal-ai/workspace";
 
 type ExecutionHooks = "buildLaunch" | "launchUnavailable" | "seatModes" | "eventChannel" | "waitsForOperator";
 
@@ -25,7 +25,7 @@ export class ConnectorNotInstalled extends Error {}
  * pins the provider to the executing release before it loads any connector code. */
 export async function resolveExecutionConnector(name: string, installed: boolean, version: string): Promise<Connector> {
   if (!installed) return registry.resolve<Connector>("connector", name);
-  if (!executionIdentity()?.standaloneManagerHome && !manifestExtensionNames("connector").includes(name)) throw new ConnectorNotInstalled(connectorInstallHint(name));
+  if (!manifestExtensionNames("connector").includes(name)) throw new ConnectorNotInstalled(connectorInstallHint(name));
   return materializeFromManifest<Connector>({ kind: "connector", name }, { hint: ref => connectorInstallHint(ref.name), expectedGeneration: version });
 }
 

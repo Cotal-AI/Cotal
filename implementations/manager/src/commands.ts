@@ -34,7 +34,7 @@ import {
   accountInventory, assertManagerName, authDir, canonicalLocalProcessPath, canonicalRoot, claimServicePid, consumeManagerShutdownIntent, findCotalRoot, getSpaceAuth, hasUserAuthState, isWorkspaceTargetError, listenForLocalStop, loadManagerInstanceIdentity, loadSpaceAccountAuth, parsePositiveIntegerFlag, parseSeatCapFlag, publishManagerSpareCapability, readManagerName, readManagerSeatCap, reclaimDeadPreUpgradeRecord, recordManagerName, recordManagerSeatCap, removePidPair, resolveMeshTarget, userAuthStateDir, workspaceSecretStore, writePidPair,
   c, MANAGER_DELIVERY_AWARE_MARKER, MANAGER_PIDFILE, stderrLines, UNTRUSTED_CERTIFICATE, untilInputEnds,
   brokerAddressForDisplay, brokerUrlCredentialRefusal, brokerUrlHasUserinfo, CommandFailure, exitCode, inputDisabledByFlag, isCommandFailure, jsonFlag, plainFlag, presentationOf, renderReport, resolveNativeServiceTarget, writeResult, type Report,
-  refreshRegistrationPolicy, publishServiceIdleExit, publishServiceStartup, publishManagerRuntimeWarning, serviceStartupPath, publishServiceStopReceipt, publishServedContract, protectedCredentialReference, readLocalRecordSource, type NativeServiceStopRequest,
+  refreshRegistrationPolicy, publishServiceIdleExit, publishServiceStartup, serviceStartupPath, publishServiceStopReceipt, publishServedContract, protectedCredentialReference, readLocalRecordSource, type NativeServiceStopRequest,
   ConfirmationRequired, findMesh, folderSpace, folderSpaceHeld, getCurrent, targetErrorCode, targetErrorSpace, workspaceErrorParts, type MeshEntry, type MeshTargetError, type SeatCap,
   deprecatedDaemonEntry, DEPRECATED_MANAGER_ENTRY, loadRoster, migrateProjectTrust,
   managerMaxAgentsFlag, parseManagerMaxAgentsFlag, inspectManagerMaxAgents, recordManagerMaxAgents,
@@ -349,15 +349,6 @@ function unconfirmedStart(cause: unknown, message = "the native manager child di
 // the cmux-tab manager.
 /** Leave the idle-exit receipt once the idle stop completed. A failed write is reported, never turned
  *  into a failed stop: the stop itself completed. */
-function publishManagerStartup(context: ManagerServiceChild["context"]): void {
-  const warning = Reflect.get(globalThis, Symbol.for("cotal.manager.runtime.warning"));
-  if (typeof warning === "string") {
-    try { publishManagerRuntimeWarning(context, warning); }
-    catch { /* The warning already reached startup output; it must not prevent service. */ }
-  }
-  publishServiceStartup(serviceStartupPath(context), { phase: "manager-serving", ...context });
-}
-
 function recordIdleExit(service: ManagerServiceChild): void {
   try { publishServiceIdleExit(service.context, service.idleExitSeconds!); }
   catch (e) { console.error(c.yellow(`! the idle-exit receipt was not written, so status shows this exit with no recorded stop: ${rejectionText(e)}`)); }
@@ -946,7 +937,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     // The served-contract binding precedes the serving receipt, so a serving child always has it.
     const served = managerClusterArtifacts();
     publishServedContract(service.context, { endpoint: MANAGER_ENDPOINT, clusterDigest: served.closureDigest, document: served.document });
-    publishManagerStartup(service.context);
+    publishServiceStartup(serviceStartupPath(service.context), { phase: "manager-serving", ...service.context });
     disposeObserver = armManagerServiceObserver(mgr, service);
   }
   // Declarative boot: bring up each rostered agent through the same spawn path as a detached spawn.

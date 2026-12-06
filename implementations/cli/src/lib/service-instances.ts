@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { hostname } from "node:os";
-import { assertRecordIdentity, CommandFailure, darwinProcessBinding, osMachineId, type OsMachineId, SYSTEM_ID_SOURCES, type Win32SystemIdSource, MAX_IDLE_EXIT_SECONDS, readServiceIdleExit, readManagerRuntimeWarning, isCustodyPipe, win32ProcessBinding, homeCotalDir, identityRecord, localRecordAccess, oneLine, protectedLocalDirectory, serviceAdapterKernelStopResult, serviceAdapterReadiness, serviceAdapterStopResult, type ServiceAdapterKernelStopResult, type ServiceAdapterStopResult, serviceOperationId, spaceFromSegment, type ServiceAdapterReadiness, type ProcessIdentityRecord, spaceKey } from "@cotal-ai/workspace";
+import { assertRecordIdentity, CommandFailure, darwinProcessBinding, osMachineId, type OsMachineId, SYSTEM_ID_SOURCES, type Win32SystemIdSource, MAX_IDLE_EXIT_SECONDS, readServiceIdleExit, isCustodyPipe, win32ProcessBinding, homeCotalDir, identityRecord, localRecordAccess, oneLine, protectedLocalDirectory, serviceAdapterKernelStopResult, serviceAdapterReadiness, serviceAdapterStopResult, type ServiceAdapterKernelStopResult, type ServiceAdapterStopResult, serviceOperationId, spaceFromSegment, type ServiceAdapterReadiness, type ProcessIdentityRecord, spaceKey } from "@cotal-ai/workspace";
 import { serviceSupervisorProjection } from "./service-supervision.js";
 import type { ServiceAdapterPin } from "./service-adapters.js";
 import { localRecordObject, localRecordText, ProtectedRecordStore, type LocalRecordSnapshot } from "./protected-records.js";
@@ -263,21 +263,11 @@ function idleExitReceipt(value: ServiceInstance): { idleSeconds: number; observe
   return stateDirectory ? readServiceIdleExit({ space: value.space, instanceId: value.instanceId, launchRequestId: value.launchRequestId, stateDirectory }, value.process!) : undefined;
 }
 
-export function managerRuntimeWarning(value: ServiceInstance): string | undefined {
-  if (value.adapter?.name !== "manager-service" || value.state !== "running" || !value.process) return;
-  try {
-    const stateDirectory = serviceInstanceStore(value.space).directory();
-    if (stateDirectory) return readManagerRuntimeWarning({ ...value, stateDirectory }, value.process);
-  } catch { return "The Manager's startup receipt could not be read; runtime retention could not be verified."; }
-}
-
 export function instanceProjection(row: ServiceInstanceSnapshot) {
   const value = row.record.value;
   const supervisorRecord = serviceSupervisorProjection(value, processServiceHost());
   const idleExited = idleExitReceipt(value);
-  const runtimeWarning = managerRuntimeWarning(value);
-  const runtime = runtimeWarning ? { runtimeWarning } : {};
-  return { ...runtime, instanceId: value.instanceId, definition: value.definition, definitionRevision: value.definitionRevision, revision: row.record.revision, space: value.space, executionHost: value.host.name, observedProcess: observeServiceProcess(value), recordedState: value.state, startInterrupted: startInterrupted(value), pid: value.process?.pid ?? null, readinessObservation: value.readiness, readinessAsOf: value.updatedAt, servingResponse: value.adapterReadiness?.native ? value.adapterReadiness.evidence === "local-process-receipt" ? "child-local-receipt-as-of" : "adapter-checked-as-of" : "not-checked", nativeEvidence: value.adapterReadiness?.evidence ?? null, adapter: value.adapter ?? null, nativeEndpoint: value.adapterReadiness?.native ?? null, reportedListener: value.adapterReadiness?.listener ?? null, adapterObservedAt: value.adapterReadiness?.observedAt ?? null, nativeStop: value.nativeStop ?? null, kernelStop: value.kernelStop ?? null, processStop: value.processStop ?? null, stopPolicy: value.nativeStopRequired ? "native" as const : value.kernelStopRequired ? "kernel-exit" as const : "process" as const, supervisor: supervisorRecord.mechanism === "none-recorded" ? value.supervisor : supervisorRecord.mechanism, supervisorRecord, supervisorInvocationId: value.supervisorInvocationId ?? null, supervisorObservation: "not-checked" as const, requestId: value.requestId, launchRequestId: value.launchRequestId, foreground: value.foreground, exit: value.exit ?? null, managerIdleExit: value.managerIdleExit ?? null, idleExited: idleExited ?? null };
+  return { instanceId: value.instanceId, definition: value.definition, definitionRevision: value.definitionRevision, revision: row.record.revision, space: value.space, executionHost: value.host.name, observedProcess: observeServiceProcess(value), recordedState: value.state, startInterrupted: startInterrupted(value), pid: value.process?.pid ?? null, readinessObservation: value.readiness, readinessAsOf: value.updatedAt, servingResponse: value.adapterReadiness?.native ? value.adapterReadiness.evidence === "local-process-receipt" ? "child-local-receipt-as-of" : "adapter-checked-as-of" : "not-checked", nativeEvidence: value.adapterReadiness?.evidence ?? null, adapter: value.adapter ?? null, nativeEndpoint: value.adapterReadiness?.native ?? null, reportedListener: value.adapterReadiness?.listener ?? null, adapterObservedAt: value.adapterReadiness?.observedAt ?? null, nativeStop: value.nativeStop ?? null, kernelStop: value.kernelStop ?? null, processStop: value.processStop ?? null, stopPolicy: value.nativeStopRequired ? "native" as const : value.kernelStopRequired ? "kernel-exit" as const : "process" as const, supervisor: supervisorRecord.mechanism === "none-recorded" ? value.supervisor : supervisorRecord.mechanism, supervisorRecord, supervisorInvocationId: value.supervisorInvocationId ?? null, supervisorObservation: "not-checked" as const, requestId: value.requestId, launchRequestId: value.launchRequestId, foreground: value.foreground, exit: value.exit ?? null, managerIdleExit: value.managerIdleExit ?? null, idleExited: idleExited ?? null };
 }
 
 /** Called only while ext remove holds the extension writer lock. Enumerate the case-safe service
