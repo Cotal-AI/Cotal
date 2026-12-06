@@ -134,7 +134,7 @@ try {
       if (alive(agent.pid)) await seat.stop(manager.instanceId).catch(error => console.error('fixture seat stop:', error.message));
       seat.release();
     }
-  }, daemonHome);
+  }, daemonHome, daemonHome);
 } finally {
   if (existsSync(override)) {
     rmSync(override, { recursive: true });
