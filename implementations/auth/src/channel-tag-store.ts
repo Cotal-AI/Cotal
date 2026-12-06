@@ -18,7 +18,7 @@ export interface Registration {
   attempt: string;
   owner: string;
   fence: number;
-  stop?: "A";
+  stop?: "A" | "F";
 }
 
 export interface RegistrationHead {
@@ -182,7 +182,7 @@ export async function recoverChannelTagEntries(store: ChannelTagEntryStore,
     const fenceAppend = "basis" in abandoned && abandoned.basis === revision;
     const own = recoveryRows(head, abandoned);
     if (!fenceAppend && !own.length) return "reconciled";
-    if (own.some(([, row]) => row.stop !== undefined && row.stop !== "A")) return "owed";
+    if (own.some(([, row]) => row.stop !== undefined && row.stop !== "A" && row.stop !== "F")) return "owed";
     const stillLive = own.filter(([, row]) => row.stop === undefined && floor !== undefined && operationStamp(row.operationId)! >= floor);
     if (!fenceAppend && floor === undefined) return "owed";
     if (!fenceAppend && !stillLive.length) return "reconciled";

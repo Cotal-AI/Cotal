@@ -129,7 +129,7 @@ function observe(authority: EntryAuthority, snapshot: RegistrationSnapshot, requ
     const projection = projectTargets(authority, current, request, input[1], stored[1], row.ceiling, "handoff");
     if (projection) return projection;
     if (input.some((value, index) => value !== stored[index])) return "C";
-    return outcome.stop === "A" ? "A" : "U";
+    return outcome.stop === "A" || outcome.stop === "F" ? outcome.stop : "U";
   });
 }
 
@@ -146,10 +146,10 @@ async function create(authority: EntryAuthority, request: Scope, writer: Standin
     const existing = head.registrations[coordinate];
     if (existing) return observe(authority, snapshot, request, writer, coordinate, existing, input);
     const capacity = head.capacity;
-    if (typeof capacity !== "number" || !Number.isSafeInteger(capacity) || capacity < 0) {
-      throw new Error("Free registration capacity is unproved for an absent key");
+    if (typeof capacity !== "number" || !Number.isSafeInteger(capacity) || capacity < 0
+      || Object.keys(head.registrations).length >= capacity) {
+      return handoff(authority, request, phase, () => "V");
     }
-    if (Object.keys(head.registrations).length >= capacity) return handoff(authority, request, phase, () => "V");
     const ceiling = authority.registrationCeiling(writer, snapshot);
     if (!nonempty(ceiling) || !nonempty(authority.owner)) throw new Error("Registration authority or ceiling is unproved");
     const attempt = globalThis.crypto.randomUUID();
@@ -159,12 +159,7 @@ async function create(authority: EntryAuthority, request: Scope, writer: Standin
     if (result === "unavailable") return handoff(authority, request, phase, () => "V");
     if (result === "unknown") {
       authority.relinquish({ key: coordinate, attempt, basis: snapshot.revision });
-      return handoff(authority, request, phase, (current) => {
-        // The table leaves a verified different winner arriving within this invocation open.
-        const winner = authority.store.historyProved(current) ? current.head.registrations[coordinate] : undefined;
-        if (winner && winner.attempt !== attempt) throw new Error("Uncertain registration with a proved competing winner at handoff");
-        return "U";
-      });
+      return handoff(authority, request, phase, () => "U");
     }
     snapshot = await authority.store.read();
   }
@@ -194,10 +189,20 @@ export async function enterChannelTagWrite(authority: EntryAuthority, request: R
   return create(authority, request, writer, id, stamp, coordinate, input, snapshot);
 }
 
-/** E1 has no policy decision writer. The continuation can prove expiry only in this non-dispatch
- * store; possession of a coordinate alone must never authorize an effect. */
-export function continueOriginalChannelTagEntry(authority: EntryAuthority, original: Registered): Promise<EntryResult> {
-  return handoff(authority, original, { phase: "original", writer: original.writer }, (snapshot) => {
+/** The trusted failed-projection cut follows a proved fresh target refusal with mutation dispatch
+ * excluded. Select F only from durable proof at this cut; the handoff verifies delivery separately. */
+export async function continueOriginalChannelTagEntry(authority: EntryAuthority, original: Registered,
+  cut?: "failed-projection",
+): Promise<EntryResult> {
+  const phase = { phase: "original", writer: original.writer } as const;
+  if (cut === "failed-projection") {
+    const snapshot = await authority.store.read();
+    const row = snapshot && authority.store.historyProved(snapshot) ? snapshot.head.registrations[original.key] : undefined;
+    const selected = row?.attempt === original.attempt && row.stop === "F"
+      && typeof boundInput(row, original.writer, row.operationId) !== "string" ? "F" : "U";
+    return handoff(authority, original, phase, () => selected);
+  }
+  return handoff(authority, original, phase, (snapshot) => {
     if (!authority.store.historyProved(snapshot)) return "U";
     const row = snapshot.head.registrations[original.key];
     if (!row || row.attempt !== original.attempt) return "U";
