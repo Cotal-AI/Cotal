@@ -1,6 +1,7 @@
 import { actorKey, readTagFact, tagFactKey, type ProvedTagDomain, type TagFact } from "./channel-tag-effect-domain.js";
 import { isTagActor, type TagActor } from "./channel-tag-match.js";
 import { boundedTagReference } from "./channel-tag-terminal.js";
+import { closeTagPaths, type TagPath, type TagAcceptedBlock } from "./channel-tag-paths.js";
 import type { TagClassification } from "./channel-tag-support.js";
 
 /** STAND-IN: complete independently authenticated profile, placement and accepted-block inventory. */
@@ -8,6 +9,7 @@ export type TagProfile = {
   id: string; principal: TagActor; state: "current" | "offline" | "obtainable";
   lineage: string | null; placements: readonly string[]; ceiling: readonly TagFact[];
   accepted: readonly TagFact[] | null; controlled: boolean | null;
+  paths?: readonly TagPath[]; acceptedBlock?: TagAcceptedBlock | null;
 };
 
 function profileFacts(raw: readonly TagFact[], profile: TagProfile, domain: ProvedTagDomain) {
@@ -54,7 +56,10 @@ export function closeTagProfiles(domain: ProvedTagDomain, input: readonly TagPro
     const affected = attributionChanged || gained.length > 0 || lost.length > 0 || [...classification.addedSupport, ...classification.lostSupport]
       .some((fact) => ceiling.has(tagFactKey(fact)));
     if ((lost.length || classification.mixedHold && gained.length) && profile.controlled !== true) return undefined;
-    output.push({ ...profile, before, after, gained, lost, held, affected, outsideBefore, outsideAfter });
+    const paths = profile.paths === undefined && profile.acceptedBlock === undefined ? {}
+      : closeTagPaths(profile, classification, ceiling, accepted, gained, lost);
+    if (!paths) return undefined;
+    output.push({ ...profile, before, after, gained, lost, held, affected, outsideBefore, outsideAfter, ...paths });
   }
   return output;
 }

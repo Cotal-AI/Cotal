@@ -91,7 +91,27 @@ async function sourceRestrictions(broker: HostedAuthFixture, account: HostedAuth
     removals: [{ source: JSON.stringify(["channel", "build", "team:eng", alice.id]), kind: "assignment", member: alice.id, requires: [owner] }] });
 }
 
+// STAND-IN: exact accepted native block, finite placement paths and generation evidence.
+async function nativePaths(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const owner = fact(alice), reader = fact(worker);
+  const common = { rules: [rule("01", { tags: [], except: ["team:eng"] })], grants: [grant("owner", owner)],
+    nowBefore: [owner, reader], nowAfter: [owner] };
+  const profile = { id: "native", principal: worker, state: "current", lineage: "native-1", placements: ["native"],
+    ceiling: [reader], accepted: [reader], controlled: true, paths: [{ placement: "native", kind: "native", generation: "g1", controlled: true,
+      downstream: null, rows: [{ fact: reader, subject: "fixture.read.build" }] }],
+    acceptedBlock: { lineage: "native-1", profile: "native", bytes: JSON.stringify({ sub: { allow: ["fixture.read.build"] }, pub: { allow: ["fixture.fixed"] } }) } } as const;
+  const classification = { kind: "withdrawal-only", gains: [], losses: [reader], addedSupport: [], lostSupport: [], mixedHold: false };
+  await exercise(broker, account, { ...common, classification, profiles: [profile], profileEffects: [{ ...profile,
+    before: [reader], after: [], gained: [], lost: [reader], held: [], affected: true, outsideBefore: [], outsideAfter: [],
+    compiledGains: [], compiledLosses: [reader], deferredNative: ["native"] }] });
+  await exercise(broker, account, { ...common, profiles: [{ ...profile, paths: [{ ...profile.paths[0], controlled: null }] }], stop: "K" });
+  await exercise(broker, account, { ...common, profiles: [{ ...profile, paths: [] }], stop: "K" });
+  await exercise(broker, account, { ...common, profiles: [{ ...profile, acceptedBlock: { ...profile.acceptedBlock, lineage: "wrong" } }], stop: "K" });
+  await exercise(broker, account, { ...common, profiles: [{ ...profile, paths: [{ ...profile.paths[0], kind: "mediated", controlled: null }] }], stop: "K" });
+}
+
 export const g4Cells = [
+  ["20–21 Native block and controlled versus downstream paths", nativePaths],
   ["19 Support: rule and assignment restrictions and alternative actors", sourceRestrictions],
   ["19 Support: common lawful transitions and shared prerequisites", support],
   ["19 Support: outside attribution on unchanged accepted rows", attribution],
