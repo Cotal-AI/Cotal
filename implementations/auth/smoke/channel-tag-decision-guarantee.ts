@@ -77,11 +77,15 @@ async function futureGuaranteeVariants(broker: HostedAuthFixture, account: Hoste
     service: { outstanding: [], windows: [], offline: [] },
   }) });
   // The issuer's future credential may not silently change a fixed restriction in a held block.
-  const held = { ...profile, acceptedBlock: { profile: profile.id, lineage: profile.lineage!, bytes: JSON.stringify({
-    pub: { allow: [fixed], deny: ["fixture.restricted"] }, sub: { allow: ["fixture.unrelated"] },
-  }) } };
-  await exercise(broker, account, { ...seed, profiles: [held], stop: "K", guarantee: (cut) => ({
-    position: cut.snapshot.revision, native: [proof], window, service: service(2),
+  const heldRead = fact(worker, "read", "other"), heldSubject = "fixture.other";
+  const held = { ...profile, ceiling: [workerRead, heldRead], accepted: [heldRead], paths: [{ ...profile.paths![0]!,
+    rows: [...profile.paths![0]!.rows, { fact: heldRead, subject: heldSubject }] }],
+    acceptedBlock: { profile: profile.id, lineage: profile.lineage!, bytes: JSON.stringify({
+      pub: { allow: [fixed], deny: ["fixture.restricted"] }, sub: { allow: [heldSubject] },
+    }) } };
+  const heldProof = await nativeProof(held);
+  await exercise(broker, account, { ...seed, profiles: [held], grants: [...seed.grants, grant("held-other", heldRead)], stop: "K",
+    guarantee: (cut) => ({ position: cut.snapshot.revision, native: [heldProof], window, service: service(2),
   }) });
 }
 
@@ -148,6 +152,19 @@ async function heldOnlyVariants(broker: HostedAuthFixture, account: HostedAuthAc
   }) });
   await exercise(broker, account, { ...seed, profiles: [{ ...profile, acceptedBlock: undefined }], stop: "K",
     guarantee: (cut) => ({ position: cut.snapshot.revision, native: [proof], window: null, service: noIssue }) });
+  const extraAccepted = { ...profile, acceptedBlock: { ...profile.acceptedBlock,
+    bytes: JSON.stringify({ pub: { allow: [fixed] }, sub: { allow: [row, "fixture.unclassified"] } }) } };
+  await exercise(broker, account, { ...seed, profiles: [extraAccepted], stop: "K",
+    guarantee: (cut) => ({ position: cut.snapshot.revision, native: [proof], window: null, service: noIssue }) });
+  const denied = "fixture.unclassified";
+  const deniedExtra = { ...profile, acceptedBlock: { ...profile.acceptedBlock,
+    bytes: JSON.stringify({ pub: { allow: [fixed] }, sub: { allow: [row, denied], deny: [denied] } }) } };
+  const deniedSigned = Math.ceil(4 * (350 + 76 + 16 + Buffer.byteLength(JSON.stringify(denied)) + 1) / 3) + 90;
+  await exercise(broker, account, { ...seed, profiles: [deniedExtra], profileEffects: [{ ...heldEffect, ...deniedExtra }],
+    guarantee: (cut) => ({ position: cut.snapshot.revision, native: [{ ...proof,
+      reserve: { ...proof.reserve, fixedSubjects: { ...proof.reserve.fixedSubjects, denySub: [denied] } } }], window: null, service: noIssue }),
+    assurance: { ...noNative, native: [{ profile: "held", placement: "held", fit: null, outside: 0, priorShare: 100,
+      bound: { signed: deniedSigned, transport: deniedSigned + 128, outside: 100 } }] } });
   const empty = { ...profile, accepted: [], acceptedBlock: null };
   const signed = Math.ceil(4 * (350 + 16) / 3) + 90;
   await exercise(broker, account, { ...seed, profiles: [empty], profileEffects: [{ ...heldEffect, ...empty, held: [], outsideBefore: [], outsideAfter: [] }],

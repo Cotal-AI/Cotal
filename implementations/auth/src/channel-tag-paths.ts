@@ -55,6 +55,8 @@ export function closeTagPaths(profile: TagProfile, classification: TagClassifica
         if (permissions && issuedPermitsSubject(permissions.subscribe, row.subject)) coveredAccepted.add(key);
       } else if (accepted.has(key)) coveredAccepted.add(key);
     }
+    if (path.kind === "native" && permissions?.subscribe.allow.mode === "patterns"
+      && permissions.subscribe.allow.patterns.some((subject) => !subjects.has(subject) && !permissions.subscribe.deny.includes(subject))) return undefined;
     if ([...ceiling].some((key) => !covered.has(key)) || (!deferredBlock || path.kind !== "native") &&
       (coveredAccepted.size !== accepted.size || [...coveredAccepted].some((key) => !accepted.has(key)))) return undefined;
     const holdsGain = classification.mixedHold && (gained.length || classification.addedSupport.some((fact) => covered.has(tagFactKey(fact))));
