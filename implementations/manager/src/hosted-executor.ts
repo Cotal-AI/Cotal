@@ -73,7 +73,7 @@ export function serveHostedExecutor(): void {
       if (!entry) throw new Error("Manager executor has no installed identity");
       process.argv[1] = entry.loadedEntry;
       bindHostedConnectorVersion(VERSION);
-      runtime = executorRuntimes(space, VERSION, createRuntime("pty", `cotal-${space}`), channel.event);
+      runtime = executorRuntimes(space, VERSION, createRuntime("pty", `cotal-${space}`), channel.event, channel.terminalEvent);
       return { pid: process.pid, version: VERSION, runtime: runtime.facts };
     }
     if (!runtime) throw new Error("Manager executor has not booted");

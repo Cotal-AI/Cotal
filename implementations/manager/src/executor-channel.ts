@@ -1,6 +1,7 @@
 import { serialize } from "node:v8";
 
 const MAX_BYTES = 8 * 1024 * 1024;
+const MAX_TERMINAL_QUEUE_BYTES = 2 * 1024 * 1024;
 const MAX_CALLS = 256;
 const CALL_TIMEOUT_MS = 90_000;
 
@@ -28,13 +29,15 @@ export function executorChannel(send: (frame: Frame, done: (error: Error | null)
     close(error);
     onFault(error);
   };
-  const write = (frame: Frame) => {
+  const write = (frame: Frame, terminal = false): boolean => {
     try {
       const bytes = serialize(frame).length;
+      if (terminal && queued + bytes > MAX_TERMINAL_QUEUE_BYTES) return false;
       if (bytes > MAX_BYTES || queued + bytes > 4 * MAX_BYTES) throw new Error("Manager executor output exceeds its byte limit");
       queued += bytes;
       send(frame, error => { queued -= bytes; if (error) fault(error); });
-    } catch (error) { fault(error instanceof Error ? error : new Error(String(error))); }
+      return true;
+    } catch (error) { fault(error instanceof Error ? error : new Error(String(error))); return false; }
   };
   return {
     call(method: string, ...args: unknown[]): Promise<unknown> {
@@ -54,6 +57,7 @@ export function executorChannel(send: (frame: Frame, done: (error: Error | null)
       });
     },
     event(event: unknown) { if (!closed) write({ v: 1, kind: "event", event }); },
+    terminalEvent(event: unknown) { return !closed && write({ v: 1, kind: "event", event }, true); },
     receive(raw: unknown, invoke: (method: string, args: unknown[]) => unknown, event: (value: unknown) => void) {
       if (closed) return;
       const frame = raw as Partial<Frame> | null;

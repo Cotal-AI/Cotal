@@ -26,16 +26,18 @@ type HandleFacts = Pick<AgentHandle, "name" | "kind" | "reference" | "headless">
   terminal: { cols: number; rows: number } | { error: string };
 };
 
-type HandleEvent = { id: number; state?: HandleFacts["state"]; data?: Buffer; geometry?: { cols: number; rows: number } };
+type HandleEvent = { id: number; state?: HandleFacts["state"]; data?: Buffer; droppedBytes?: number; geometry?: { cols: number; rows: number } };
+type TerminalSession = AttachSession & { onOutputDrop?: (callback: (bytes: number) => void) => () => void };
 type Call = (method: string, ...args: unknown[]) => Promise<unknown>;
 
-export function executorRuntimes(space: string, version: string, runtime: Runtime, publish: (event: HandleEvent) => void) {
+export function executorRuntimes(space: string, version: string, runtime: Runtime, publish: (event: HandleEvent) => void, publishTerminal: (event: HandleEvent) => boolean) {
   const runtimes = new Map([[runtime.kind, runtime]]);
-  const seats = new Map<number, { handle: AgentHandle; terminal?: AttachSession; unsubscribe?: () => void; exit?: () => void; last?: string; endedAt?: number }>();
+  const seats = new Map<number, { handle: AgentHandle; terminal?: AttachSession; unsubscribe?: () => void; exit?: () => void; last?: string; endedAt?: number; droppedBytes?: number }>();
   let next = 0;
   const timer = setInterval(() => {
     for (const [id, row] of seats) {
       try {
+        if (row.droppedBytes && publishTerminal({ id, droppedBytes: row.droppedBytes })) row.droppedBytes = 0;
         const state = observe(row.handle);
         const current = JSON.stringify(state);
         if (row.last !== current) { row.last = current; publish({ id, state }); }
@@ -106,13 +108,22 @@ export function executorRuntimes(space: string, version: string, runtime: Runtim
         row.exit?.();
         seats.delete(id);
         return;
-      case "seat-backlog": return terminal!.backlog();
+      case "seat-backlog": return Promise.resolve(terminal!.backlog()).then(bytes => {
+        // An oversized screen cannot be reconstructed by this attach. Leave the seat running.
+        if (bytes.length > 4 * 1024 * 1024) throw new Error("Manager executor terminal backlog exceeds its byte limit");
+        return bytes;
+      });
       case "seat-stream":
-        row.unsubscribe ??= terminal!.onData(data => publish({ id, data, geometry: { cols: terminal!.cols, rows: terminal!.rows } }));
+        row.unsubscribe ??= terminal!.onData(data => {
+          // Avoid serializing a huge chunk just to reject it against the transport budget.
+          if (row.droppedBytes || data.length > 1024 * 1024 || !publishTerminal({ id, data, geometry: { cols: terminal!.cols, rows: terminal!.rows } }))
+            row.droppedBytes = Math.min(Number.MAX_SAFE_INTEGER, (row.droppedBytes ?? 0) + data.length);
+        });
         return;
       case "seat-unstream":
         row.unsubscribe?.();
         row.unsubscribe = undefined;
+        row.droppedBytes = 0;
         return;
       case "seat-input": return terminal!.write(a);
       case "seat-resize": return terminal!.resize(a, b);
@@ -149,20 +160,23 @@ export function executorRuntimeClient(call: Call, failed: (error: unknown) => vo
     let geometry = "error" in terminal ? undefined : terminal;
     let stopping: Promise<unknown> | undefined;
     const data = new Set<(chunk: Buffer) => void>(), exit = new Set<() => void>();
+    const drops = new Set<(bytes: number) => void>();
     events.set(id, event => {
       if (event.geometry) geometry = event.geometry;
       if (event.data) for (const callback of data) callback(event.data);
+      if (event.droppedBytes) for (const callback of drops) callback(event.droppedBytes);
       if (!event.state) return;
       const ended = state.status !== "exited" && event.state.status === "exited";
       state = event.state;
       if (ended) {
         for (const callback of [...exit]) callback();
         data.clear();
+        drops.clear();
         exit.clear();
         events.delete(id);
       }
     });
-    const proxy: AgentHandle = {
+    const proxy: AgentHandle & { attach(): TerminalSession } = {
       name: facts.name, kind: facts.kind, reference: facts.reference, headless: facts.headless,
       get pid() { return state.pid; },
       status: () => state.status,
@@ -187,6 +201,10 @@ export function executorRuntimeClient(call: Call, failed: (error: unknown) => vo
             if (!data.size) send("seat-stream", id);
             data.add(callback);
             return () => { if (data.delete(callback) && !data.size) send("seat-unstream", id); };
+          },
+          onOutputDrop: callback => {
+            drops.add(callback);
+            return () => { drops.delete(callback); };
           },
           onExit: callback => {
             if (state.status === "exited") queueMicrotask(callback);

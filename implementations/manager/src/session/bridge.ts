@@ -45,7 +45,7 @@ export interface ServeSessionBridgeOpts {
   /** The VERIFIED session grant (subjects/window/epoch); the bridge grants nothing, it only frames. */
   grant: SessionGrant;
   /** The live pty to bridge. */
-  session: AttachSession;
+  session: AttachSession & { onOutputDrop?: (callback: (bytes: number) => void) => () => void };
   /** Fires once with the distinct end reason when the session tears down (either side). */
   onEnd?(reason: AttachEndReason): void;
   /** Passthrough rail timer knobs (testability). */
@@ -197,6 +197,11 @@ export function serveSessionBridge(opts: ServeSessionBridgeOpts): SessionBridge 
     // Before the first `ready`, the session's canonical backlog is the bounded source of truth. No
     // raw pre-ready byte queue is needed: goLive snapshots it, then buffers only post-boundary bytes.
   });
+  const offOutputDrop = session.onOutputDrop?.((bytes) => {
+    if (ended || (!live && !repainting)) return;
+    droppedBytes += bytes;
+    scheduleDropNotice();
+  });
   // The pty exit surfaces `process-exit`, deferred through an opening/repaint snapshot so the caller
   // receives the final canonical screen before the distinct terminal reason.
   let pendingExit = false;
@@ -294,6 +299,7 @@ export function serveSessionBridge(opts: ServeSessionBridgeOpts): SessionBridge 
     repaintBuffer = [];
     repaintBufferBytes = 0;
     offData();
+    offOutputDrop?.();
     offExit();
     let endSeq: number | undefined;
     try {
