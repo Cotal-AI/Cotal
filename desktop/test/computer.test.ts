@@ -41,7 +41,7 @@ test("computer rows use observed account state and actionable refusal", () => {
   assert.equal(computerSpaceState({ ...row, observed: "unreachable" }), "Can't reach this space");
   // A saved refusal is the service's own sentence; the row says the cause in plain words instead.
   assert.equal(computerSpaceState({ ...row, lastRefusal: "The local space connection is held by https://cloud.cotal.ai/api/auth." }), "This space is set up under another sign-in on this computer.");
-  assert.equal(computerSpaceState({ ...row, observed: "refused", lastRefusal: "a refusal this app has never seen" }), "This space needs attention.");
+  assert.equal(computerSpaceState({ ...row, observed: "refused", lastRefusal: "a refusal this app has never seen" }), "Can't connect this space.");
 });
 
 /** Every saved refusal the background service writes for an account space (bin/daemon/account-reconcile.ts). */
@@ -58,14 +58,14 @@ const SAVED_REFUSALS: Record<string, { text: string; action: string; label: stri
   "account space is currently unavailable": { text: "Can't reach this space. Cotal keeps trying by itself.", action: "check", label: "Check again" },
   "disconnect refused; inspect daemon status before retrying": { text: "Couldn't remove this space from this computer. Cotal keeps trying by itself.", action: "check", label: "Check again" },
   "local removal could not stop the space; inspect daemon status": { text: "Couldn't remove this space from this computer.", action: "check", label: "Check again" },
-  "space connection refused; inspect daemon status": { text: "This space needs attention.", action: "repair", label: "Repair" },
-  "not-registered": { text: "This space needs attention.", action: "repair", label: "Repair" },
-  "refused": { text: "This space needs attention.", action: "repair", label: "Repair" },
-  "local-state-error": { text: "This space needs attention.", action: "repair", label: "Repair" },
-  "account-mismatch": { text: "This space needs attention.", action: "repair", label: "Repair" },
-  "ended": { text: "This space needs attention.", action: "repair", label: "Repair" },
+  "space connection refused; inspect daemon status": { text: "Can't connect this space.", action: "repair", label: "Repair" },
+  "not-registered": { text: "Can't connect this space.", action: "repair", label: "Repair" },
+  "refused": { text: "Can't connect this space.", action: "repair", label: "Repair" },
+  "local-state-error": { text: "Can't connect this space.", action: "repair", label: "Repair" },
+  "account-mismatch": { text: "Can't connect this space.", action: "repair", label: "Repair" },
+  "ended": { text: "Can't connect this space.", action: "repair", label: "Repair" },
   // A refusal code no version of this app has mapped still ends in a true sentence and one action.
-  "NEVER_SEEN_REFUSAL: run `cotal daemon setup --space mine` at https://example.test/x": { text: "This space needs attention.", action: "repair", label: "Repair" },
+  "NEVER_SEEN_REFUSAL: run `cotal daemon setup --space mine` at https://example.test/x": { text: "Can't connect this space.", action: "repair", label: "Repair" },
 };
 const RAW = /`|\bcotal [a-z]|https?:\/\/|\bdaemon\b|\bManager\b|inspect |;/;
 
@@ -140,7 +140,7 @@ test("one state feeds the window, the pill, the dot and the tray", () => {
   const words: SurfaceWord[] = ["Connected", "Starting", "Offline", "Can't connect", "Sign in required", "Service stopped", "Updating", "Not set up", "Disk full", "Repair needed"];
   const cases: { name: string; input: Parameters<typeof surfaceState>[0]; word: SurfaceWord; dot: "ok" | "waiting" | "problem" }[] = [
     { name: "a space answers", input: { rows: [row], anyConnected: true }, word: "Connected", dot: "ok" },
-    { name: "a ready row keeps the computer connected beside a refused space", input: { rows: [row, { space: "other", desired: true, observed: "connected", lastRefusal: "The connector could not start." }], anyConnected: true }, word: "Connected", dot: "ok" },
+    { name: "a ready row does not hide a refused space", input: { rows: [row, { space: "other", desired: true, observed: "connected", lastRefusal: "The connector could not start." }], anyConnected: true }, word: "Can't connect", dot: "problem" },
     { name: "every desired row is refused", input: { rows: [{ space: "one", desired: true, observed: "connected", lastRefusal: "Held by another sign-in." }, { space: "two", desired: true, observed: "connected", lastRefusal: "Held by another sign-in." }], anyConnected: true }, word: "Can't connect", dot: "problem" },
     { name: "a space is starting", input: { rows: [{ ...row, observed: "starting" }], anyConnected: false }, word: "Starting", dot: "waiting" },
     { name: "the network is off", input: { rows: [{ ...row, observed: "offline" }], anyConnected: false }, word: "Offline", dot: "problem" },
