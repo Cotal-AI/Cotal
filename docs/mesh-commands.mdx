@@ -5253,7 +5253,7 @@ Output schema:
 
 ## auth
 
-Cluster `ai.cotal.auth`, revision 2. 5 commands.
+Cluster `ai.cotal.auth`, revision 3. 6 commands.
 
 | Command                                      | Capability   | Class     | Target modes |
 | -------------------------------------------- | ------------ | --------- | ------------ |
@@ -5262,6 +5262,7 @@ Cluster `ai.cotal.auth`, revision 2. 5 commands.
 | [`label-remove`](#auth-label-remove)         | `tags`       | ephemeral | untargeted   |
 | [`label-set`](#auth-label-set)               | `tags`       | ephemeral | untargeted   |
 | [`label-list`](#auth-label-list)             | `tags`       | ephemeral | untargeted   |
+| [`label-list-many`](#auth-label-list-many)   | `tags`       | ephemeral | untargeted   |
 
 ### auth retire-lifecycle
 
@@ -5662,6 +5663,106 @@ Output schema:
       },
       "maxItems": 64,
       "uniqueItems": true
+    }
+  }
+}
+```
+
+### auth label-list-many
+
+Registered declaration:
+
+```json
+{
+  "name": "label-list-many",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:5c4caf37e23d69b2ec749a0880f2e1b1807434993f8d596764789a703f5ecc58",
+  "outputDigest": "sha256:4a431504924fe69cb8da9f0fa5b8a2d0d291603c3ae4ca8760f6a2d7005b7d9e"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channels"
+  ],
+  "properties": {
+    "channels": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096,
+        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+      },
+      "minItems": 1,
+      "maxItems": 50,
+      "uniqueItems": true
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channels"
+  ],
+  "properties": {
+    "channels": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "channel",
+          "labelVersion",
+          "labels"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+          },
+          "labelVersion": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 64,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                },
+                {
+                  "type": "string",
+                  "maxLength": 129,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+                }
+              ]
+            },
+            "maxItems": 64,
+            "uniqueItems": true
+          }
+        }
+      },
+      "maxItems": 50
     }
   }
 }
