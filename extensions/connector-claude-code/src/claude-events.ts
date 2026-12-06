@@ -71,7 +71,15 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
       order: await (streamPrimer ??= new ClaudeStreamPrimer(transcriptPath)).at(cursor === undefined ? undefined : merged.harnessOf(cursor)),
       parts: new StreamedParts(await streamSeed(s.journalPath, cursor, brackets ?? null)),
     };
-    mapper = createClaudeMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, stream });
+    // Said once per value: every prompt of that provenance would repeat it.
+    const unmeasured = new Set<string>();
+    mapper = createClaudeMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, stream,
+      onUnmeasured: (what) => {
+        if (unmeasured.has(what)) return;
+        unmeasured.add(what);
+        process.stderr.write(`[cotal-connector] AG-UI source: a prompt carries an unmeasured ${what}; its turn is published as "unknown" with its text withheld\n`);
+      },
+    });
     return AguiEmitter.start<Merged<ClaudeEntry>>({ endpoint: agent.ep, withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier, source: merged, map: mapper.mapMerged,
       onUnreadable: (gap) => process.stderr.write(
         `[cotal-connector] AG-UI source: skipped an unreadable transcript record at offset ${gap.offset} ` +
