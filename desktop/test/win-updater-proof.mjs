@@ -158,6 +158,7 @@ const drainCount = () => {
 async function interruptCopy(previousApp) {
   const target = join(runtime, 'package.json');
   const previousDrains = drainCount();
+  const requestsBeforeInterruption = requests.length;
   const script = `$f=[IO.File]::Open('${target.replaceAll("'", "''")}','Open','Read','None'); try { Start-Sleep -Seconds 600 } finally { $f.Close() }`;
   let holder;
   let cancelled = false;
@@ -193,6 +194,7 @@ async function interruptCopy(previousApp) {
   assert.ok(!(service.ok && service.result?.state === 'ready'), 'Service must remain off during a partial installation');
   await until('main card offers Install again', () => ui('text', 'recover'), text => text === 'Install again');
   assert.equal(requests.filter(item => item.path === '/update.exe').length, downloadsBeforePress, 'Relaunch must wait for Install again before downloading');
+  assert.equal(requests.length, requestsBeforeInterruption, 'Relaunch must wait for Install again before checking or downloading');
   record('interrupted update main view', await ui('dump'));
   return reopened;
 }

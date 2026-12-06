@@ -180,6 +180,9 @@ mod configured {
                             }
                         }
                     }
+                    if crate::update_receipt::stopped_partway(&receipt) {
+                        if let Err(error) = write_receipt(app, &receipt) { eprintln!("{error}"); }
+                    }
                     receipt
                 };
                 Some(Ok(receipt))
@@ -424,7 +427,8 @@ mod configured {
                 return waiting(&app, state, &reason);
             }
         }
-        clear_failed_receipt(&app)?;
+        let recovery_reason = receipt_path(&app).and_then(|path| crate::update_receipt::read(&path))?.filter(crate::update_receipt::stopped_partway).and_then(|receipt| receipt.reason);
+        if recovery_reason.is_none() { clear_failed_receipt(&app)?; }
         *state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")? = None;
         if !with_pending(state, |pending| pending.bytes.is_some())? {
             // No replacement admission during network activity: Open, app operations and Quit still work.
@@ -469,7 +473,7 @@ mod configured {
                 Ok::<_, String>((pending.update.clone().ok_or("The verified update is unavailable.")?, pending.bytes.take().ok_or("The verified download is unavailable.")?))
             })??;
             crate::app::stop_watch(&app);
-            let mut receipt = Receipt { schema: 1, from: app.package_info().version.to_string(), target: update.version.clone(), phase: "installing".into(), reopen: explicit || activity.take_show_request()?, relaunch_pending: true, reason: None };
+            let mut receipt = Receipt { schema: 1, from: app.package_info().version.to_string(), target: update.version.clone(), phase: "installing".into(), reopen: explicit || activity.take_show_request()?, relaunch_pending: true, reason: recovery_reason };
             #[cfg(target_os = "windows")]
             let update = {
                 let quit = activity.finish()?;
@@ -483,7 +487,7 @@ mod configured {
             publish(&app, state)?;
             let install = tauri::async_runtime::spawn_blocking(move || update.install(&bytes)).await.map_err(|error| error.to_string())?;
             if let Err(error) = install {
-                receipt.phase = "failed".into(); receipt.relaunch_pending = false; receipt.reason = Some(error.to_string());
+                receipt.phase = "failed".into(); receipt.relaunch_pending = false; if !crate::update_receipt::stopped_partway(&receipt) { receipt.reason = Some(error.to_string()); }
                 write_receipt(&app, &receipt)?;
                 return Err(error.to_string());
             }

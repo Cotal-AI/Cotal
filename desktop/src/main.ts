@@ -192,7 +192,7 @@ function renderConnectionTitle(title: string, surface: SurfaceState): void {
 }
 async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   if (tick && Date.now() < nextAppApplyTick) return;
-  if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || (!explicit && autoUpdates !== true) || !appUpdate?.version || appUpdate.moveRequired) return;
+  if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || (!explicit && (autoUpdates !== true || stoppedUpdate)) || !appUpdate?.version || appUpdate.moveRequired) return;
   if (!explicit && !["available", "ready"].includes(appUpdate.phase)) return;
   appApplyRunning = true;
   if (explicit) { appliedUpdate = undefined; text("settings-message", ""); }
@@ -261,6 +261,7 @@ async function readUpdatePolicy(): Promise<void> {
 function appUpdaterConfigured(): boolean { return appUpdate !== undefined && appUpdate.phase !== "unconfigured"; }
 function installerOnly(): boolean { return appUpdate?.phase === "unconfigured" && ["darwin", "win32"].includes(appPlatform); }
 async function checkAppUpdates(manual = false): Promise<void> {
+  if (!manual && stoppedUpdate) return;
   if (appCheckRunning || appApplyRunning || appMoveRunning || (!manual && (manualCheckRunning || Date.now() < nextAppCheck))) return;
   appCheckRunning = true;
   renderSettings();
@@ -2382,12 +2383,6 @@ async function start(): Promise<void> {
       appliedUpdate = await invoke<AppUpdateReceipt | undefined>("app_update_receipt") ?? undefined;
       if (updateStoppedPartway(appliedUpdate)) stoppedUpdate = appliedUpdate;
       if (appliedUpdate?.phase === "failed") nextAppApplyTick = Date.now() + 600_000;
-      // Setup stopped partway, so the background service is off: finish the update once by itself, with
-      // the card showing its progress. Once per stopped version, so a second stop waits for the button.
-      if (stoppedUpdate && localStorage.getItem("finished-stopped-update") !== stoppedUpdate.target) {
-        localStorage.setItem("finished-stopped-update", stoppedUpdate.target);
-        void reinstallAfterStop();
-      }
     }
     catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
     void checkAppUpdates();
