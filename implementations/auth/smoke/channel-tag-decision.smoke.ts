@@ -233,7 +233,7 @@ try {
     try { await run(); check(name, true); }
     catch (error) { check(name, false, error instanceof Error ? error.stack : String(error)); }
   }
-  check("cell count: 28 behavior cells", passed() + failed() === 28, passed() + failed());
+  check("cell count: 29 behavior cells", passed() + failed() === 29, passed() + failed());
 } finally {
   await broker.close();
   finish();

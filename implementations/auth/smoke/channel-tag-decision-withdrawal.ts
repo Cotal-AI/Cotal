@@ -142,7 +142,17 @@ async function unsupportedMixedBytes(broker: HostedAuthFixture, account: HostedA
     childOwner: alice.id, grants: [grant("owner", owner)], profiles: [lossProfile, gainProfile], stop: "K" });
 }
 
+async function incompleteWorld(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const owner = fact(alice), reader = fact(worker);
+  const common = { rules: [rule("01")], grants: [grant("owner", owner)], nowBefore: [owner], nowAfter: [owner, reader] };
+  await exercise(broker, account, common);
+  for (const missingWorld of ["policy", "paths", "withdrawals", "nativeScope"] as const) {
+    await exercise(broker, account, { ...common, missingWorld, stop: "K" });
+  }
+}
+
 export const g4Cells = [
+  ["G5 B: finite shape without completeness proof", incompleteWorld],
   ["G5 A: omitted narrowing equivalence", unsupportedNarrowing],
   ["G5 A: unproved pattern path partition", unsupportedPath],
   ["G5 A: mixed ambiguous exact accepted rows", unsupportedMixedBytes],

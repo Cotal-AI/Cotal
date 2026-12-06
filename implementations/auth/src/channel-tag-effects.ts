@@ -7,6 +7,7 @@ import type { ChannelTagDecisionEvidence, DecisionCut } from "./channel-tag-gate
 import { isTagActor, withinTagRuleReach, type TagActor, type TagRule } from "./channel-tag-match.js";
 import { rowObject, type AssignmentRecord, type ChannelTagPolicy } from "./channel-tag-policy.js";
 import { isPersonId, nonempty, type PersonId } from "./channel-tag-store.js";
+import { provedTagWorld } from "./channel-tag-world.js";
 
 type Overlay = {
   before: AssignmentRecord | null;
@@ -113,7 +114,7 @@ export function analyzeChannelTagEffects(policy: ChannelTagPolicy, cut: Decision
   const ownerBefore = tagFixedPoint(domain, parsed, ownerGrants, assignments, new Set(), owner);
   const ownerAfter = tagFixedPoint(domain, parsed, ownerGrants, prospective, new Set(), owner);
   const profiles = closeTagProfiles(domain, domainInput!.profiles, classification, left, right, ownerBefore, ownerAfter);
-  if (!profiles) return "profiles-unproved";
+  if (!profiles || !provedTagWorld(domainInput!, classification, profiles, domain.facts)) return "profiles-unproved";
   return { classification, profiles, overlay, before: domain.facts.filter((fact) => left.has(tagFactKey(fact))),
     after: domain.facts.filter((fact) => right.has(tagFactKey(fact))) };
 }

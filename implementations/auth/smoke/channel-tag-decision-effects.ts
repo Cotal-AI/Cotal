@@ -58,6 +58,7 @@ type Scenario = {
   nowBefore?: Fact[];
   nowAfter?: Fact[];
   stop?: "K" | "B";
+  missingWorld?: "policy" | "paths" | "withdrawals" | "nativeScope";
 };
 
 // STAND-IN: complete bounded policy domain, standing identities, ceilings, launch lineage and common
@@ -79,12 +80,20 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
   let domainReads = 0;
   const effectDomain: NonNullable<ChannelTagDecisionEvidence["effectDomain"]> = (cut): TagEffectDomain => {
     domainReads++;
+    const profiles = scenario.profiles === undefined ? [] : scenario.profiles;
+    // STAND-IN: the fixture creates no other profiles, release paths, authorities or source restrictions.
+    const world: TagEffectDomain["world"] = { position: cut.snapshot.revision, policy: "all-retained-inputs", withdrawals: "whole-only-complete",
+      profiles: profiles?.map(({ id, state, paths }) => ({ id, state, paths: paths?.map(({ placement, generation, kind }) => ({ placement, generation, kind })) ?? [] })) ?? [],
+      nativeScope: "complete-concrete", policyReadPath: { generation: "policy-reader-1", controlled: true },
+    };
+    if (scenario.missingWorld) Reflect.deleteProperty(world, scenario.missingWorld === "paths" ? "profiles" : scenario.missingWorld);
     return { position: cut.snapshot.revision, spaceOwner: alice.id, principals, ceilings, channels,
       actions, sourceOwners: Object.fromEntries([...visibleGrants, ...grants].map((raw) => {
         const id = (JSON.parse(raw) as { id: string }).id;
         return [id, scenario.sourceOwners?.[id] ?? alice.id];
-      })), profiles: scenario.profiles === undefined ? [] : scenario.profiles, mode: scenario.choice6 === true ? "OWNER CHOICE 6" : scenario.choice6 || "subject-only",
-      removals: scenario.removals ?? (scenario.removable === null ? null : (scenario.removable ?? []).map((source) => ({ source, member: bob.id }))) };
+      })), profiles, mode: scenario.choice6 === true ? "OWNER CHOICE 6" : scenario.choice6 || "subject-only",
+      removals: scenario.removals ?? (scenario.removable === null ? null : (scenario.removable ?? []).map((source) => ({ source, member: bob.id }))),
+      world };
   };
   const evidence = { effectDomain, retirement: () => scenario.retirement ?? false, delegationFacts: (row: { id: string }) => {
     checked.push(row.id);

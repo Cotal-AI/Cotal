@@ -4,6 +4,7 @@ import type { DecisionCut } from "./channel-tag-gates.js";
 import { isChannelTagName } from "./channel-tag-input.js";
 import { isTagActor, type TagActor } from "./channel-tag-match.js";
 import { isPersonId, type PersonId } from "./channel-tag-store.js";
+import type { TagFiniteWorld } from "./channel-tag-world.js";
 
 const supportedActions = ["read", "post", "access", "tags", "discover"] as const;
 export type TagAction = typeof supportedActions[number];
@@ -15,6 +16,7 @@ export type TagSourceRemoval = { source: string; kind?: "grant" | "rule" | "assi
 /** STAND-IN: complete finite policy, identity, scope, profile ceiling and non-read withdrawal evidence. */
 export type TagEffectDomain = {
   position: number;
+  world: TagFiniteWorld | null;
   spaceOwner: PersonId;
   principals: readonly TagPrincipal[];
   channels: readonly string[];
@@ -44,7 +46,7 @@ export function readTagFact(row: Record<string, unknown> | undefined): TagFact |
 export function readTagDomain(domain: TagEffectDomain, cut: DecisionCut) {
   if (domain.position !== cut.snapshot.revision || !isPersonId(domain.spaceOwner) || !Array.isArray(domain.principals)
     || !Array.isArray(domain.channels) || !Array.isArray(domain.actions) || !Array.isArray(domain.ceilings)
-    || !domain.channels.every(isChannelTagName) || !domain.channels.includes(cut.channel) || !domain.actions.every(isTagAction)
+    || domain.ceilings.length > 256 || !domain.channels.every(isChannelTagName) || !domain.channels.includes(cut.channel) || !domain.actions.every(isTagAction)
     || !domain.actions.includes("read") || new Set(domain.channels).size !== domain.channels.length
     || new Set(domain.actions).size !== domain.actions.length || domain.principals.length * domain.channels.length * domain.actions.length > 256
     || !domain.principals.every((entry) => entry && isTagActor(entry.actor) && isPersonId(entry.owner) && typeof entry.live === "boolean"
