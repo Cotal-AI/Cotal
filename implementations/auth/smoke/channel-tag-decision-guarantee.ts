@@ -104,6 +104,10 @@ async function wholeFitVariants(broker: HostedAuthFixture, account: HostedAuthAc
     schedules: [memberSchedule()], stop: "K", guarantee: (cut) => ({ position: cut.snapshot.revision,
       native: [{ ...oversizedA, replacement: { ...oversizedA.replacement, candidate: { ...oversizedA.replacement.candidate, frames: [] } } }, oversizedB],
       window, service: { ...service(2), outstanding: [] } }) });
+  const unusable = { ...a, paths: [{ ...a.paths![0]!, rows: [{ fact: workerRead, subject: "fixture.required.build" }] }] };
+  await exercise(broker, account, { ...common, profiles: [unusable, b], childOwner: alice.id, rules: [rule("01"), rule("02", { who: child })],
+    schedules: [memberSchedule()], stop: "K", guarantee: (cut) => ({ position: cut.snapshot.revision,
+      native: [oversizedA, oversizedB], window, service: { ...service(2), outstanding: [] } }) });
   const seed = { ...common, profiles: [a, b], childOwner: alice.id, rules: [rule("01"), rule("02", { who: child })],
     schedules: [memberSchedule()], nowAfter: [ownerRead, workerRead, childRead], profileEffects: [gainProfileEffect(a), gainProfileEffect(b, childRead)] };
   await exercise(broker, account, { ...seed, stop: "Zt", guarantee: (cut) => ({ position: cut.snapshot.revision,
@@ -149,6 +153,32 @@ async function heldOnlyVariants(broker: HostedAuthFixture, account: HostedAuthAc
   await exercise(broker, account, { ...seed, profiles: [empty], profileEffects: [{ ...heldEffect, ...empty, held: [], outsideBefore: [], outsideAfter: [] }],
     guarantee: (cut) => ({ position: cut.snapshot.revision, native: [proof], window: null, service: noIssue }), assurance: { ...noNative,
       native: [{ profile: "held", placement: "held", fit: null, outside: 0, priorShare: 0, bound: { signed, transport: signed + 128, outside: 0 } }] } });
+}
+
+async function outsideHeldOnly(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const grants = [grant("owner", ownerRead), grant("outside-owner", bobRead), grant("retained", workerRead)];
+  const retained = [ownerRead, bobRead, workerRead];
+  const seed = { ...common, rules: [rule("01", { author: bob })], workerOwner: bob.id, grants,
+    sourceOwners: { retained: bob.id }, removable: ["retained"], nowBefore: retained, nowAfter: retained,
+    classification: { kind: "support-addition", gains: [], losses: [], addedSupport: [workerRead], lostSupport: [], mixedHold: false },
+    schedules: [memberSchedule(0), JSON.stringify({ v: 1, kind: "outside", revision: "1", anchor: 0, duration: 2, limit: 0 })] };
+  const capacity = { outstanding: [], windows: [], offline: [] };
+  for (const [extra, service, stop] of [["", capacity, undefined], ["a", capacity, "K"], ["", null, "K"]] as const) {
+    const row = `fixture.${"a".repeat(65)}${extra}`;
+    assert.equal(Math.ceil(Buffer.byteLength(JSON.stringify(row)) * 4 / 3), extra ? 102 : 100);
+    const profile = { ...native("held", worker, "held", row), accepted: [workerRead],
+      acceptedBlock: { profile: "held", lineage: "held-lineage", bytes: block(row) } };
+    const draft = await nativeProof(profile);
+    const proof = { ...draft, replacement: null, limits: { ...draft.limits, outside: 100 } };
+    const signed = Math.ceil(4 * (350 + 76 + 16) / 3) + 90;
+    await exercise(broker, account, { ...seed, profiles: [profile], stop, guarantee: (cut) => ({
+      position: cut.snapshot.revision, native: [proof], window: { ...window, spent: 1 }, service,
+      outsideWindow: { ...window, spent: 1 },
+    }), profileEffects: [{ ...profile, before: [workerRead], after: [workerRead], gained: [], lost: [], held: [workerRead], affected: true,
+      outsideBefore: [workerRead], outsideAfter: [workerRead], compiledGains: [], compiledLosses: [], deferredNative: [] }],
+      assurance: { ...noNative, native: [{ profile: "held", placement: "held", fit: null, outside: 100, priorShare: 100,
+        bound: { signed, transport: signed + 128, outside: 100 } }] } });
+  }
 }
 
 async function guaranteeBeforeFit(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -259,5 +289,6 @@ export const guaranteeCells = [
   ["22 FutureGuarantee: bounded next-connect service", offlineCapacity],
   ["23 WholeFit: signed before transport, evidence before both", wholeFitVariants],
   ["24 HeldOnly: unchanged accepted block and proved empty binding", heldOnlyVariants],
+  ["24 HeldOnly: new outside support, exact byte cap and service evidence", outsideHeldOnly],
   ["13, 16, 17, 18(c): final private ready and one missing path census", finalMediated],
 ] as const;
