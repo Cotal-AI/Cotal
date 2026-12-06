@@ -1,0 +1,338 @@
+import assert from "node:assert/strict";
+import { recoverChannelTagEntries } from "../src/channel-tag-store.js";
+import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
+import { agent, decide, fixture, memberKey, person, pin, reply, revision, silent, type Fixture } from "./_channel-tag-decision-fixture.js";
+
+const previousRevision = "9007199254740992";
+const owner = person.id;
+const subject = { kind: "channel", id: "build" } as const;
+const decisionCap = "cap-2";
+const originalId = "first-transport";
+const priorAgent = `ag_${"b".repeat(26)}`;
+const otherOwner = ["https://id.example", "bob"] as const;
+
+type Seed = Parameters<typeof fixture>[2];
+type Phase = "before-target" | "failed-target" | "projected";
+type Stop = "P" | "K" | "F" | "Q" | "S" | "B";
+type Expected = { reason?: Stop; phase?: Phase; blocker?: { id: string; incarnation: string }; unchanged?: true;
+  application?: unknown; revision?: string | null };
+
+const formReady = /ChannelTagGate4Unavailable/;
+const blocked = (id: string, transport = originalId) => ({ kind: "reply", reply: { v: 1, id: transport, ok: false,
+  error: { code: "permission-denied", message: `tag edit blocked by rule ${id}`, outcome: "not-executed",
+    details: [{ kind: "ai.cotal.access.tag-edit-rule", ruleId: id }] } } });
+const unchanged = (id = originalId, full = true) => ({ kind: "reply", reply: { v: 1, id, ok: true,
+  data: full ? { mutation: "unchanged", enforcement: "not-required", replacement: "not-required" } : { mutation: "unchanged" } } });
+
+function assignment(tag: string, writer = { kind: "agent", id: priorAgent } as { kind: "person" | "agent"; id: unknown },
+  writerOwner: readonly [string, string] = owner, legacy = false) {
+  return { object: subject, tag, owner: writerOwner, record: JSON.stringify({ v: 1, object: subject, tag,
+    ...(legacy ? {} : { writerOwner }), addedBy: writer, addedAt: 850 }, null, 2) };
+}
+function assignments(count: number, writerOwner: readonly [string, string] = owner) {
+  return Array.from({ length: count }, (_, index) => assignment(`team:t${index}`, undefined, writerOwner));
+}
+
+function rule(id: string, overrides: Record<string, unknown> = {}) {
+  return { id, record: JSON.stringify({ v: 1, incarnation: `rule-${id}`, action: "read", side: "subject", reach: "all-eligible",
+    target: "build", tags: ["team:eng"], except: [], trustedOwners: [owner], ...overrides }) };
+}
+
+// STAND-IN: broker-seeded rule/assignment evidence, authority facts and controlled delivery.
+// These feed individual proof reads; neither the fixture nor the rows select a gate result.
+async function scenario(broker: HostedAuthFixture, account: HostedAuthAccount, seed: Seed, run: (f: Fixture) => Promise<void>) {
+  const f = await fixture(broker, account, seed);
+  try { await run(f); }
+  finally { await f.close(); }
+}
+
+async function terminal(f: Fixture, expected: Expected, requester = person as typeof person | typeof agent,
+  supplied = revision, prepare?: (original: Awaited<ReturnType<Fixture["register"]>>) => Promise<void>,
+  afterHandoff?: () => Awaited<ReturnType<Fixture["read"]>> | undefined) {
+  const original = await f.register(requester, supplied);
+  const basis = await pin(f);
+  await prepare?.(original);
+  const before = await f.read();
+  const { reason, blocker, phase = "projected" } = expected;
+  const proof = { phase, revision: expected.revision === undefined ? basis?.revision : expected.revision,
+    at: before.head.now, predecessor: before.position, ...(phase === "projected" ? { ceiling: decisionCap } : {}) };
+  const payload = expected.unchanged ? { kind: "unchanged", ...proof } : { kind: "stop", reason, ...proof, ...(blocker ? { blocker } : {}) };
+  const application = expected.application ?? (expected.unchanged ? unchanged() : blocker ? blocked(blocker.id) : reply(originalId, reason!));
+  assert.deepEqual(await decide(f, original, basis), expected.unchanged
+    ? { kind: "unchanged", terminal: payload, application }
+    : { kind: "stopped", reason, terminal: payload, application });
+  const selected = { position: before.position + 1, head: { ...before.head, lastTime: before.head.now,
+    registrations: { ...before.head.registrations, [original.key]: { ...before.head.registrations[original.key], terminal: payload } } } };
+  const handoff = afterHandoff?.();
+  if (handoff) assert.deepEqual(handoff.head.registrations, selected.head.registrations);
+  assert.deepEqual(await f.read(), handoff ?? selected, "single terminal; original Reg, policy bytes, revision and all effect state preserved");
+  return selected;
+}
+
+async function reachesG4(f: Fixture, requester = person as typeof person | typeof agent, supplied = revision) {
+  const original = await f.register(requester, supplied);
+  const before = await f.read();
+  const basis = await pin(f);
+  await assert.rejects(() => decide(f, original, basis), formReady);
+  assert.deepEqual(await f.read(), before);
+  assert.equal(f.releases(), 0);
+}
+
+async function formBeforeTarget(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const [persona, global, reason] of [[false, true, "P"], [true, false, "P"], [null, true, "K"]] as const) {
+    await scenario(broker, account, { policy: { revision: persona === false ? null : revision },
+      evidence: { formTags: () => ({ persona, global, generation: "form-1" }), projectTarget: () => assert.fail("early form denial projected") } }, async (f) => {
+      await terminal(f, { reason, phase: "before-target" }, agent);
+      assert.deepEqual(f.projections, []);
+    });
+  }
+  await scenario(broker, account, { evidence: { formTags: () => assert.fail("person has no agent prerequisite") } }, reachesG4);
+}
+
+async function targetProjection(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const live of ["never-used", "deleted"] as const) {
+    await scenario(broker, account, { evidence: { projectTarget: () => ({ visibility: "visible", ceiling: decisionCap, live }) } }, reachesG4);
+  }
+  await scenario(broker, account, { evidence: { projectTarget: () => ({ visibility: "absent" }) } },
+    async (f) => { await terminal(f, { reason: "F", phase: "failed-target" }); assert.deepEqual(f.projections, []); });
+  await scenario(broker, account, { evidence: { projectTarget: () => ({ visibility: "unknown" }) } }, async (f) => {
+    const original = await f.register();
+    const before = await f.read();
+    assert.deepEqual(await decide(f, original, await pin(f)), { kind: "unresolved", application: reply(originalId, "U") });
+    assert.deepEqual(await f.read(), before);
+    assert.deepEqual(f.relinquished, [original.attempt]);
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
+    assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1,
+      registrations: { [original.key]: { ...before.head.registrations[original.key], stop: "A" } } } });
+    assert.deepEqual(await f.call(person, "observe", "recover"), reply("recover", "A"));
+  });
+}
+
+async function effectiveTags(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const [proof, reason, requester] of [[false, "P", person], [false, "P", agent], [null, "K", person]] as const) {
+    await scenario(broker, account, { policy: { assignments: null, rules: null }, evidence: { effectiveTags: () => proof } },
+      (f) => terminal(f, { reason }, requester, previousRevision).then(() => {}));
+  }
+}
+
+async function exactStale(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const [current, expected] of [[revision, previousRevision], [previousRevision, revision]]) {
+    await scenario(broker, account, { policy: { revision: current, assignments: assignments(64) },
+      evidence: { baseSupport: () => assert.fail("stale preempted base") } }, async (f) => { await terminal(f, { reason: "S" }, person, expected); });
+  }
+  await scenario(broker, account, {}, reachesG4);
+  await scenario(broker, account, {}, async (f) => {
+    await terminal(f, { reason: "S", revision: "9007199254740994" }, person, revision, async () => {
+      await f.editPolicy({ revision: "9007199254740994" });
+    });
+  });
+  await scenario(broker, account, { policy: { revision: previousRevision } }, async (f) => {
+    const original = await f.register();
+    const basis = await pin(f);
+    await f.editPolicy({ revision });
+    const before = await f.read();
+    await assert.rejects(() => decide(f, original, basis), formReady);
+    assert.deepEqual(await f.read(), before);
+  });
+}
+
+async function newKeyQuota(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  await scenario(broker, account, { policy: { assignments: [...assignments(63), ...assignments(64, otherOwner)] } }, reachesG4);
+  await scenario(broker, account, { policy: { assignments: assignments(64) }, evidence: { baseSupport: () => assert.fail("quota preempts base") } },
+    async (f) => { await terminal(f, { reason: "Q" }); });
+  await scenario(broker, account, { policy: { assignments: assignments(64) } },
+    async (f) => { await terminal(f, { reason: "S" }, person, previousRevision); });
+  await scenario(broker, account, { evidence: { assignmentInventory: () => false } },
+    async (f) => { await terminal(f, { reason: "K" }); });
+}
+
+async function sameKey(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const row of [assignment("team:eng"), assignment("team:eng", person), assignment("team:eng", undefined, owner, true)]) {
+    await scenario(broker, account, { policy: { assignments: [...assignments(63), row] }, evidence: {
+      retirement: () => false, historicalOwner: () => true, delegate: () => assert.fail("no-op must not consult delegation"),
+    } }, async (f) => {
+      await terminal(f, { unchanged: true });
+      await f.editPolicy({ revision: "9007199254740994", assignments: [] });
+      const removed = await f.read();
+      assert.deepEqual(await f.call(person, "observe", "observe-noop"), unchanged("observe-noop"));
+      assert.deepEqual(await f.read(), removed);
+    });
+  }
+  await scenario(broker, account, { policy: { assignments: [assignment("team:eng", person)] } },
+    async (f) => { await terminal(f, { reason: "S" }, person, previousRevision); });
+}
+
+async function baseSupport(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const policy = { assignments: [assignment("team:eng", person)] };
+  for (const incomplete of [{ userAuthenticated: false }, { hidingOff: false }, { ordinaryChannel: false }, { ownerKeys: false },
+    { ruleSemantics: false }, { atomicDecisionAudit: false }, { prohibited: "form" as const }, { recovery: null }, { boundReply: null }]) {
+    await scenario(broker, account, { policy, base: incomplete }, async (f) => { await terminal(f, { reason: "K" }); });
+  }
+  await scenario(broker, account, { policy, base: { prohibited: "replacement" } }, async (f) => { await terminal(f, { unchanged: true }); });
+  await scenario(broker, account, { policy: { rules: [rule("01", { trustedOwners: [otherOwner] })] } },
+    async (f) => { await terminal(f, { reason: "K" }); });
+  await scenario(broker, account, { policy: { rules: [rule("01", { trustedOwners: [otherOwner] })] } },
+    async (f) => { await terminal(f, { reason: "S" }, person, previousRevision); });
+}
+
+async function takeover(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const legacy = assignment("team:eng", undefined, owner, true);
+  await scenario(broker, account, { policy: { assignments: [...assignments(63), legacy] }, evidence: {
+    historicalOwner: () => true, retirement: () => true,
+  } }, reachesG4);
+  const unknownKind = assignment("team:eng", { kind: "other" as "person", id: "unproved" });
+  for (const [row, verified, retirement] of [[legacy, null, true], [unknownKind, true, true], [legacy, true, null]] as const) {
+    await scenario(broker, account, { policy: { assignments: [row] }, evidence: {
+      historicalOwner: () => verified, retirement: () => retirement,
+    } }, async (f) => { await terminal(f, { reason: "K" }); });
+  }
+}
+
+async function blockerOrder(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const items = [rule("01"), rule("02"), rule("03")];
+  for (const rules of [items, [...items].reverse()]) {
+    await scenario(broker, account, { policy: { rules }, evidence: { ruleInventory: () => false,
+      delegate: () => false, readRule: (key) => key.id !== "01" } }, async (f) => {
+      await terminal(f, { reason: "B", blocker: { id: "02", incarnation: "rule-02" } }, person, previousRevision);
+    });
+  }
+  for (const denied of [true, false]) {
+    await scenario(broker, account, { policy: { rules: items }, evidence: { ruleInventory: () => denied,
+      delegate: () => !denied, readRule: () => null } }, async (f) => { await terminal(f, { reason: "K" }, person, previousRevision); });
+  }
+  await scenario(broker, account, { policy: { rules: [rule("01")] }, evidence: { delegate: () => false } }, async (f) => {
+    await terminal(f, { reason: "B", revision: "9007199254740994", blocker: { id: "02", incarnation: "rule-02" } }, person, revision,
+      async () => f.editPolicy({ revision: "9007199254740994", rules: [rule("02")] }));
+  });
+}
+
+async function allConsulting(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const extra of [rule("02", { action: "post", tags: ["team:eng", "team:ops"] }),
+    rule("02", { action: "post", tags: ["team:ops"], except: ["team:eng"] }),
+    rule("02", { action: "post", side: "object", reach: "future-owner-agents", forbid: true })]) {
+    const checks: unknown[] = [];
+    await scenario(broker, account, { policy: { rules: [rule("01"), extra] }, evidence: {
+      delegate: (entry, cut) => { checks.push([entry.id, entry.side, entry.reach, cut.writer.kind]); return entry.id === "01"; },
+    } }, async (f) => {
+      await terminal(f, { reason: "B", blocker: { id: "02", incarnation: "rule-02" } }, agent);
+      const { side, reach } = JSON.parse(extra.record);
+      assert.deepEqual(checks, [["01", "subject", "all-eligible", "agent"], ["02", side, reach, "agent"]]);
+    });
+  }
+  await scenario(broker, account, { policy: { rules: [rule("01"), rule("02", { action: "post", trustedOwners: [otherOwner] })] },
+    evidence: { delegate: (entry) => { assert.equal(entry.id, "01"); return true; } } }, reachesG4);
+}
+
+async function decisionAck(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const readable of [true, false]) {
+    await scenario(broker, account, {}, async (f) => {
+      f.loseTerminalAck(readable);
+      const original = await f.register(person, previousRevision);
+      const before = await f.read();
+      const payload = { kind: "stop", reason: "S", phase: "projected", revision, ceiling: decisionCap,
+        at: before.head.now, predecessor: before.position };
+      assert.deepEqual(await decide(f, original, await pin(f)), readable
+        ? { kind: "stopped", reason: "S", terminal: payload, application: reply(originalId, "S") }
+        : { kind: "unresolved", application: reply(originalId, "U") });
+      const after = { position: before.position + 1, head: { ...before.head, lastTime: before.head.now,
+        registrations: { [original.key]: { ...before.head.registrations[original.key], terminal: payload } } } };
+      assert.deepEqual(await f.read(), after);
+      assert.equal(f.terminalSends(), 1);
+      if (!readable) {
+        const [ticket] = f.abandoned;
+        assert(ticket);
+        f.restoreHistory();
+        assert.equal(await recoverChannelTagEntries(f.authority.store, ticket), "reconciled");
+      }
+      assert.deepEqual(await f.call(person, "observe", "ack-observer", undefined, previousRevision), reply("ack-observer", "S"));
+      assert.deepEqual(await f.read(), after);
+    });
+  }
+  await scenario(broker, account, { capacity: 1 }, async (f) => {
+    f.routeTo(agent);
+    const contenders = await Promise.all([f.call(person, "submit", "a", undefined, previousRevision),
+      f.call(agent, "submit", "b", undefined, previousRevision)]);
+    const [first, second] = contenders;
+    assert(first?.kind === "registered");
+    assert.deepEqual(second, reply("b", "V"));
+    const before = await f.read();
+    f.routeTo(person);
+    f.loseOwner();
+    assert.deepEqual(await decide(f, first, await pin(f)), { kind: "unresolved", application: reply("a", "U") });
+    assert.deepEqual(await f.read(), before);
+    assert.equal(f.terminalSends(), 0);
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
+    assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1,
+      registrations: { [first.key]: { ...before.head.registrations[first.key], stop: "A" } } } });
+  });
+}
+
+async function handoff(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const change of ["none", "delete", "replace", "unreadable"] as const) {
+    let readable = true;
+    await scenario(broker, account, { policy: { rules: [rule("01"), rule("02")] },
+      evidence: { delegate: () => false, readRule: () => readable } }, async (f) => {
+      let handoffHead: Awaited<ReturnType<Fixture["read"]>> | undefined;
+      f.beforeHandoff(async () => {
+        if (change === "delete") await f.editPolicyHere({ revision: "9007199254740994", rules: [rule("02")] });
+        if (change === "replace") await f.editPolicyHere({ rules: [rule("01", { incarnation: "replacement" }), rule("02")] });
+        if (change === "unreadable") readable = false;
+        handoffHead = await f.read();
+      });
+      const expect = change === "none" ? blocked("01") : reply(originalId, "U");
+      await terminal(f, { reason: "B", blocker: { id: "01", incarnation: "rule-01" }, application: expect }, person, revision, undefined,
+        () => handoffHead);
+      const before = await f.read();
+      assert.deepEqual(await f.call(person, "observe", "block-observe"), change === "none" ? blocked("01", "block-observe") : reply("block-observe", "U"));
+      assert.deepEqual(await f.read(), before);
+    });
+  }
+  for (const visibility of ["absent", "unknown"] as const) {
+    await scenario(broker, account, { evidence: { effectiveTags: () => false } }, async (f) => {
+      f.beforeHandoff(() => { f.setVisibility(visibility); });
+      await terminal(f, { reason: "P", application: silent });
+      const before = await f.read();
+      assert.deepEqual(await f.call(person, "observe", "projection"), reply("projection", visibility === "absent" ? "F" : "U"));
+      assert.deepEqual(await f.read(), before);
+    });
+  }
+  for (const scope of [true, false, null]) {
+    await scenario(broker, account, { policy: { assignments: [assignment("team:eng", person)] }, evidence: {
+      reportScope: () => ({ registration: true, decision: true, current: scope }),
+    } }, async (f) => {
+      await terminal(f, { unchanged: true, application: unchanged(originalId, scope === true) });
+      const before = await f.read();
+      assert.deepEqual(await f.call(person, "observe", "equal"), unchanged("equal", scope === true));
+      assert.deepEqual(await f.read(), before);
+    });
+  }
+  await scenario(broker, account, { evidence: { delegate: () => false } }, async (f) => {
+    await terminal(f, { reason: "B", blocker: { id: "01", incarnation: "rule-01" } });
+    const before = await f.read();
+    assert.deepEqual(await f.call(person, "observe", "mismatch", undefined, previousRevision), reply("mismatch", "C"));
+    for (const visibility of ["absent", "unknown"] as const) {
+      f.setVisibility(visibility);
+      f.projections.length = 0;
+      const response = await f.call(person, "observe", "invisible", undefined, previousRevision, "other");
+      assert.deepEqual(response, reply("invisible", visibility === "absent" ? "F" : "U"));
+      assert.deepEqual(f.projections, ["entry:other:cap-1"]);
+    }
+    f.setVisibility("visible");
+    f.routeTo(agent);
+    assert.deepEqual(await f.call(person, "observe", "unsafe"), silent);
+    assert.deepEqual(await f.read(), before);
+    await f.editFixtureHead((head) => ({ ...head, members: { [memberKey]: "interval-2" } }));
+    f.routeTo(person);
+    const readmitted = await f.read();
+    assert.deepEqual(await f.call(person, "observe", "readmitted"), reply("readmitted", "D"));
+    assert.deepEqual(await f.read(), readmitted);
+  });
+}
+
+export const g2Cells = [
+  ["03 FormBeforeTarget", formBeforeTarget], ["04 TargetProjection", targetProjection],
+  ["05 EffectiveTags", effectiveTags], ["06 ExactStale", exactStale], ["07 NewKeyQuota", newKeyQuota],
+  ["08 SameKey (WORKING RULE)", sameKey], ["09 BaseSupport", baseSupport], ["10 Takeover (WORKING RULE)", takeover],
+  ["11 BlockerOrder", blockerOrder], ["12 AllConsulting", allConsulting], ["26 DecisionAck", decisionAck],
+  ["27 Handoff (OWNER CHOICE L2: A at cap interface; WORKING RULE interval)", handoff],
+] as const;

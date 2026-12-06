@@ -1,161 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { connect } from "@nats-io/transport-node";
-import { DiscardPolicy, RetentionPolicy, StorageType, jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
-import { Kvm } from "@nats-io/kv";
-import { encodeUser } from "@nats-io/jwt";
-import { createAccount, fromPublic, fromSeed } from "@nats-io/nkeys";
-import { credsFromJwt, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
+import { StorageType } from "@nats-io/jetstream";
+import { createAccount } from "@nats-io/nkeys";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { continueOriginalChannelTagEntry, enterChannelTagWrite, type EntryAuthority, type EntryResult, type Requester } from "../src/channel-tag-entry.js";
-import { openChannelTagEntryStore, type RegistrationHead, type RegistrationSnapshot } from "../src/channel-tag-store.js";
-
-const person = { kind: "person", id: ["https://id.example", "alice"] } as const;
-const agent = { kind: "agent", lifecycle: "a".repeat(26) } as const;
-const memberKey = JSON.stringify(person.id);
-const agentLink = { member: person.id, id: `ag_${"a".repeat(26)}`, link: "link-1" };
-const operationId = "00000000-03e8-7000-8000-000000000001";
-const revision = "9007199254740993";
-const existing = { v: 1, object: { kind: "channel", id: "build" }, tag: "team:ops", writerOwner: person.id, addedBy: person, addedAt: 850 };
-const policy = {
-  v: 1, revision,
-  assignments: [{ object: existing.object, tag: existing.tag, owner: person.id, record: JSON.stringify(existing, null, 2) }],
-  rules: [{ id: "01", record: '{ "v":1, "action":"read", "target":"build", "tag":"team:eng" }' }],
-  directGrants: [], baselineGrants: [], membershipGrants: [], managementGrants: [], modes: ['{"v":1,"userAuthenticated":true,"hiding":false}'],
-  schedules: [],
-};
-const silent = { kind: "silent" } as const;
-const errors = {
-  D: ["permission-denied", "operation result not available"],
-  P: ["permission-denied", "write not authorized; nothing stored"],
-  T: ["expired", "policy operation ID expired"],
-  U: ["unavailable", "operation result not available"],
-  V: ["unavailable", "policy operation service unavailable"],
-};
-function reply(id: string, reason: keyof typeof errors) {
-  const [code, message] = errors[reason];
-  return { kind: "reply", reply: { v: 1, id, ok: false, error: { code, message, outcome: "not-executed" } } };
-}
-
-// STAND-IN: the fixture is the sole time, policy, admission and owner-order authority.
-function orderedFixtureAuthority() {
-  let tail = Promise.resolve();
-  return <T>(run: () => Promise<T>): Promise<T> => {
-    const task = tail.then(run);
-    tail = task.then(() => undefined, () => undefined);
-    return task;
-  };
-}
-
-async function openConnection(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const identity = newIdentity();
-  const jwt = await encodeUser("tag-decision-fixture", fromPublic(identity.id), fromPublic(account.accountPublicKey), {}, {
-    signer: fromSeed(new TextEncoder().encode(account.auth.account.signingSeed)),
-  });
-  const creds = credsFromJwt(jwt, identity);
-  return { nc: await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds, tls: false }), reconnect: false }), user: identity.id };
-}
-
-type FixtureHead = RegistrationHead & { policyVersion: number; policy: unknown; incarnation: string };
-async function seedFixtureHead(manager: JetStreamManager, js: JetStreamClient, space: string, stream: string, subject: string, incarnation: string) {
-  const info = await manager.streams.add({ name: stream, subjects: [subject], storage: StorageType.File,
-    retention: RetentionPolicy.Limits, discard: DiscardPolicy.New, max_msgs_per_subject: 16,
-    max_msg_size: 512 * 1024, deny_delete: true, deny_purge: true,
-    metadata: { cotal_tag_incarnation: incarnation },
-  });
-  const head: FixtureHead = { v: 1, policyVersion: 1, incarnation, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: 8,
-    members: { [memberKey]: "interval-1" }, agents: { [agent.lifecycle]: agentLink }, registrations: {}, fence: 0, policy,
-  };
-  await js.publish(subject, JSON.stringify(head), { msgID: `${incarnation}:${randomUUID()}`, expect: { streamName: stream, lastSubjectSequence: 0 } });
-  return info;
-}
-
-// Only the red run uses E1 as the baseline. Its observed cut and snapshot, not an import error, are compared.
-const pinnedModulePath = "../src/channel-tag-policy.js";
-const decisionModulePath = "../src/channel-tag-decision.js";
-const [policyModule, decisionModule] = process.env.COTAL_TAG_G1_E1_BASELINE === "1" ? [undefined, undefined] :
-  await Promise.all([import(pinnedModulePath) as Promise<typeof import("../src/channel-tag-policy.js")>,
-    import(decisionModulePath) as Promise<typeof import("../src/channel-tag-decision.js")>]);
-
-async function fixture(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const writer = await openConnection(broker, account);
-  const inspector = await openConnection(broker, account);
-  const manager = await jetstreamManager(inspector.nc);
-  const bucket = `cotal_tag_operations_${account.space}`;
-  const stream = `KV_${bucket}`, subject = `$KV.${bucket}.entry.v1`;
-  const incarnation = randomUUID();
-  const js = jetstream(writer.nc);
-  const kv = await new Kvm(writer.nc).open(bucket);
-  const { created } = await seedFixtureHead(manager, js, account.space, stream, subject, incarnation);
-  const ordered = orderedFixtureAuthority();
-  const owner = "fixture-owner";
-  let minimum = 1, history = true, safe: Requester | null = null, releases = 0, selectionOwner: string | null = owner;
-  const projections: string[] = [], relinquished: string[] = [];
-  // STAND-IN: non-rollback witness belongs to this fixture and is shared by separately opened connections.
-  const historyProved = ({ revision }: RegistrationSnapshot) => history && revision >= minimum;
-  const openOptions = { account: account.accountPublicKey, space: account.space, created, incarnation, historyProved,
-    withExclusiveSelection: <T>(run: (owner: string | null) => Promise<T>) => ordered(() => run(selectionOwner)),
-  };
-  const pinnedStore = await policyModule?.openChannelTagPolicyStore({ ...openOptions, ...writer });
-  const authority: EntryAuthority = {
-    store: pinnedStore ?? openChannelTagEntryStore({ manager, kv, bucket, space: account.space, created, historyProved }),
-    owner, registrationCeiling: () => "cap-1",
-    project: (channel, ceiling, cut) => { projections.push(`${cut}:${channel}:${ceiling}`); return "visible"; },
-    relinquish: ({ attempt }) => { relinquished.push(attempt); },
-    atHandoff: async (requester, release) => {
-      releases++;
-      return release(safe === requester);
-    },
-  };
-  const read = async () => {
-    const message = await manager.streams.getMessage(stream, { last_by_subj: subject });
-    assert(message && !message.header?.get("KV-Operation"), "inspect the real ordered head");
-    return { position: message.seq, head: message.json<FixtureHead>() };
-  };
-  const editFixtureHead = (edit: (head: FixtureHead, position: number) => FixtureHead) => ordered(async () => {
-    const { head, position } = await read();
-    minimum = (await js.publish(subject, JSON.stringify(edit(head, position)), { msgID: `${incarnation}:${randomUUID()}`,
-      expect: { streamName: stream, lastSubjectSequence: position } })).seq;
-  });
-  const call = (requester: Requester, form: "submit" | "observe", transportId = "first-transport", id = operationId) => ordered(() => enterChannelTagWrite(authority, {
-    requester, transportId, raw: new TextEncoder().encode(JSON.stringify({ form, operationId: id, channel: "build", tag: "team:eng", expectedRevision: revision })),
-  }));
-  const register = async (requester: Requester = person) => {
-    safe = requester;
-    const result = await call(requester, "submit");
-    assert.equal(result.kind, "registered");
-    const saved = await read();
-    assert.equal(Object.keys(saved.head.registrations).length, 1);
-    assert.equal(saved.head.registrations[result.key]?.attempt, result.attempt);
-    assert.deepEqual(saved.head.policy, policy);
-    return result;
-  };
-  const close = async () => {
-    try { await manager.streams.delete(stream); }
-    finally { await Promise.all([writer.nc.close(), inspector.nc.close()]); }
-  };
-  return { authority, pinnedStore, openOptions, inspector, manager, js, stream, subject, read, register, editFixtureHead, call, ordered, close,
-    projections, relinquished, releases: () => releases, withholdHistory: () => { history = false; }, routeTo: (requester: Requester | null) => { safe = requester; },
-    loseOwner: () => { selectionOwner = null; },
-  };
-}
-
-type Fixture = Awaited<ReturnType<typeof fixture>>;
-type Creator = Extract<EntryResult, { kind: "registered" }>;
-
-async function pin(fixture: Fixture) {
-  if (fixture.pinnedStore && policyModule) return policyModule.pinChannelTagSpace(fixture.pinnedStore);
-  return undefined;
-}
-
-async function decide(fixture: Fixture, original: Creator, basis: Awaited<ReturnType<typeof pin>>) {
-  if (!decisionModule || !basis) {
-    const application = await fixture.ordered(() => continueOriginalChannelTagEntry(fixture.authority, original));
-    return { kind: "entry-only", application };
-  }
-  return decisionModule.decideChannelTagWrite(original, basis);
-}
+import type { Requester } from "../src/channel-tag-entry.js";
+import { agent, agentLink, decide, fixture, memberKey, operationId, person, pin, policy, policyModule, reply, revision, silent,
+  type Creator, type Fixture, type FixtureHead } from "./_channel-tag-decision-fixture.js";
+import { g2Cells } from "./channel-tag-decision-gates.js";
 
 function assertAfter(before: Awaited<ReturnType<Fixture["read"]>>, after: Awaited<ReturnType<Fixture["read"]>>,
   original: Creator, control: { floor?: number; fenced?: boolean; stop?: "A" | "K" },
@@ -371,11 +223,12 @@ try {
       await lossAndUnknown(broker, account);
       await expiryAndPrior(broker, account);
     }],
+    ...g2Cells.map(([name, run]) => [name, () => run(broker, account)] as const),
   ] as const) {
     try { await run(); check(name, true); }
     catch (error) { check(name, false, error instanceof Error ? error.stack : String(error)); }
   }
-  check("cell count: 2 behavior cells", passed() + failed() === 2, passed() + failed());
+  check("cell count: 14 behavior cells", passed() + failed() === 14, passed() + failed());
 } finally {
   await broker.close();
   finish();

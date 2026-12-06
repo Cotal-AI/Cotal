@@ -1,0 +1,219 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { connect } from "@nats-io/transport-node";
+import { DiscardPolicy, RetentionPolicy, StorageType, jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
+import { Kvm } from "@nats-io/kv";
+import { encodeUser } from "@nats-io/jwt";
+import { createAccount, fromPublic, fromSeed } from "@nats-io/nkeys";
+import { credsFromJwt, newIdentity, standaloneConnectOpts } from "@cotal-ai/core";
+import { type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
+import { continueOriginalChannelTagEntry, enterChannelTagWrite, type EntryAuthority, type EntryResult, type Requester } from "../src/channel-tag-entry.js";
+import { openChannelTagEntryStore, type AbandonedAppend, type ChannelTagAppendResult, type RegistrationHead, type RegistrationSnapshot } from "../src/channel-tag-store.js";
+
+export const person = { kind: "person", id: ["https://id.example", "alice"] } as const;
+export const agent = { kind: "agent", lifecycle: "a".repeat(26) } as const;
+export const memberKey = JSON.stringify(person.id);
+export const agentLink = { member: person.id, id: `ag_${"a".repeat(26)}`, link: "link-1" };
+export const operationId = "00000000-03e8-7000-8000-000000000001";
+export const revision = "9007199254740993";
+const existing = { v: 1, object: { kind: "channel", id: "build" }, tag: "team:ops", writerOwner: person.id, addedBy: person, addedAt: 850 };
+export const policy = {
+  v: 1, revision,
+  assignments: [{ object: existing.object, tag: existing.tag, owner: person.id, record: JSON.stringify(existing, null, 2) }],
+  rules: [{ id: "01", record: '{ "v":1, "action":"read", "target":"build", "tag":"team:eng" }' }],
+  directGrants: [], baselineGrants: [], membershipGrants: [], managementGrants: [], modes: ['{"v":1,"userAuthenticated":true,"hiding":false}'],
+  schedules: [],
+};
+export const silent = { kind: "silent" } as const;
+const errors = {
+  A: ["failed-precondition", "policy change did not commit"],
+  C: ["conflict", "policy operation ID bound to different input"],
+  F: ["not-found", "policy target not found"],
+  K: ["failed-precondition", "write class unsupported for this caller; nothing stored"],
+  Q: ["resource-exhausted", "channel tag assignment limit reached; nothing stored"],
+  S: ["conflict", "policy write precondition changed; nothing stored"],
+  D: ["permission-denied", "operation result not available"],
+  P: ["permission-denied", "write not authorized; nothing stored"],
+  T: ["expired", "policy operation ID expired"],
+  U: ["unavailable", "operation result not available"],
+  V: ["unavailable", "policy operation service unavailable"],
+};
+export function reply(id: string, reason: keyof typeof errors) {
+  const [code, message] = errors[reason];
+  return { kind: "reply", reply: { v: 1, id, ok: false, error: { code, message, outcome: "not-executed" } } };
+}
+
+// STAND-IN: the fixture is the sole time, policy, admission and owner-order authority.
+function orderedFixtureAuthority() {
+  let tail = Promise.resolve();
+  return <T>(run: () => Promise<T>): Promise<T> => {
+    const task = tail.then(run);
+    tail = task.then(() => undefined, () => undefined);
+    return task;
+  };
+}
+
+async function openConnection(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const identity = newIdentity();
+  const jwt = await encodeUser("tag-decision-fixture", fromPublic(identity.id), fromPublic(account.accountPublicKey), {}, {
+    signer: fromSeed(new TextEncoder().encode(account.auth.account.signingSeed)),
+  });
+  const creds = credsFromJwt(jwt, identity);
+  return { nc: await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds, tls: false }), reconnect: false }), user: identity.id };
+}
+
+export type FixtureHead = RegistrationHead & { policyVersion: number; policy: unknown; incarnation: string };
+async function seedFixtureHead(manager: JetStreamManager, js: JetStreamClient, space: string, stream: string, subject: string, incarnation: string) {
+  const info = await manager.streams.add({ name: stream, subjects: [subject], storage: StorageType.File,
+    retention: RetentionPolicy.Limits, discard: DiscardPolicy.New, max_msgs_per_subject: 16,
+    max_msg_size: 512 * 1024, deny_delete: true, deny_purge: true,
+    metadata: { cotal_tag_incarnation: incarnation },
+  });
+  const head: FixtureHead = { v: 1, policyVersion: 1, incarnation, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: 8,
+    members: { [memberKey]: "interval-1" }, agents: { [agent.lifecycle]: agentLink }, registrations: {}, fence: 0, policy,
+  };
+  await js.publish(subject, JSON.stringify(head), { msgID: `${incarnation}:${randomUUID()}`, expect: { streamName: stream, lastSubjectSequence: 0 } });
+  return info;
+}
+
+// Only the red run uses E1 as the baseline. Its observed cut and snapshot, not an import error, are compared.
+const pinnedModulePath = "../src/channel-tag-policy.js";
+const decisionModulePath = "../src/channel-tag-decision.js";
+export const [policyModule, decisionModule] = process.env.COTAL_TAG_G1_E1_BASELINE === "1" ? [undefined, undefined] :
+  await Promise.all([import(pinnedModulePath) as Promise<typeof import("../src/channel-tag-policy.js")>,
+    import(decisionModulePath) as Promise<typeof import("../src/channel-tag-decision.js")>]);
+
+type Visibility = ReturnType<EntryAuthority["project"]>;
+type Fact = boolean | null;
+type Base = { userAuthenticated: Fact; hidingOff: Fact; ordinaryChannel: Fact; ownerKeys: Fact; ruleSemantics: Fact;
+  atomicDecisionAudit: Fact; recovery: Fact; boundReply: Fact; prohibited: "none" | "form" | "replacement" | null };
+type PolicySeed = Partial<{ revision: string | null; assignments: unknown; rules: unknown }>;
+const defaultBase: Base = { userAuthenticated: true, hidingOff: true, ordinaryChannel: true, ownerKeys: true, ruleSemantics: true,
+  atomicDecisionAudit: true, recovery: true, boundReply: true, prohibited: "none" };
+const defaultEvidence = {
+  formTags: () => ({ persona: true as Fact, global: true as Fact, generation: "form-1" }),
+  projectTarget: (): { visibility: Visibility; ceiling?: string; live?: "never-used" | "deleted" } => ({ visibility: "visible", ceiling: "cap-2" }),
+  effectiveTags: (): Fact => true,
+  assignmentInventory: (): Fact => true,
+  historicalOwner: (): Fact => true,
+  retirement: (): Fact => false,
+  ruleInventory: (): Fact => true,
+  delegate: (_rule: { id: string; side: string; reach: string }, _cut: { writer: Creator["writer"] }): Fact => true,
+  readRule: (_rule: { id: string; incarnation: string }): Fact => true,
+  reportScope: (): { registration: Fact; decision: Fact; current: Fact } => ({ registration: true, decision: true, current: true }),
+};
+type Seed = { policy?: PolicySeed; capacity?: number; evidence?: Partial<typeof defaultEvidence> & { baseSupport?: () => Base }; base?: Partial<Base> };
+
+export async function fixture(broker: HostedAuthFixture, account: HostedAuthAccount, seed?: Seed) {
+  const writer = await openConnection(broker, account);
+  const inspector = await openConnection(broker, account);
+  const manager = await jetstreamManager(inspector.nc);
+  const bucket = `cotal_tag_operations_${account.space}`;
+  const stream = `KV_${bucket}`, subject = `$KV.${bucket}.entry.v1`;
+  const incarnation = randomUUID();
+  const js = jetstream(writer.nc);
+  const kv = await new Kvm(writer.nc).open(bucket);
+  const { created } = await seedFixtureHead(manager, js, account.space, stream, subject, incarnation);
+  const ordered = orderedFixtureAuthority();
+  const owner = "fixture-owner";
+  let minimum = 1, history = true, safe: Requester | null = null, releases = 0, selectionOwner: string | null = owner;
+  const projections: string[] = [], relinquished: string[] = [];
+  const abandoned: AbandonedAppend[] = [];
+  let visibility: Visibility = "visible", beforeRelease: (() => void | Promise<void>) | undefined;
+  let terminalSends = 0, dropAck: boolean | undefined;
+  const evidence = {
+    ...defaultEvidence, baseSupport: () => ({ ...defaultBase, ...seed?.base }), ...seed?.evidence,
+  };
+  // STAND-IN: non-rollback witness belongs to this fixture and is shared by separately opened connections.
+  const historyProved = ({ revision }: RegistrationSnapshot) => history && revision >= minimum;
+  const openOptions = { account: account.accountPublicKey, space: account.space, created, incarnation, historyProved,
+    withExclusiveSelection: <T>(run: (owner: string | null) => Promise<T>) => ordered(() => run(selectionOwner)),
+    decisionEvidence: evidence,
+  };
+  const pinnedStore = await policyModule?.openChannelTagPolicyStore({ ...openOptions, ...writer });
+  const authority: EntryAuthority = {
+    store: pinnedStore ?? openChannelTagEntryStore({ manager, kv, bucket, space: account.space, created, historyProved }),
+    owner, registrationCeiling: () => "cap-1",
+    project: (channel, ceiling, cut) => { projections.push(`${cut}:${channel}:${ceiling}`); return visibility; },
+    relinquish: (ticket) => { relinquished.push(ticket.attempt); abandoned.push(ticket); },
+    atHandoff: async (requester, release) => {
+      releases++;
+      const before = beforeRelease;
+      beforeRelease = undefined;
+      await before?.();
+      return release(safe === requester);
+    },
+  };
+  const read = async () => {
+    const message = await manager.streams.getMessage(stream, { last_by_subj: subject });
+    assert(message && !message.header?.get("KV-Operation"), "inspect the real ordered head");
+    return { position: message.seq, head: message.json<FixtureHead>() };
+  };
+  const editHere = async (edit: (head: FixtureHead, position: number) => FixtureHead) => {
+    const { head, position } = await read();
+    minimum = (await js.publish(subject, JSON.stringify(edit(head, position)), { msgID: `${incarnation}:${randomUUID()}`,
+      expect: { streamName: stream, lastSubjectSequence: position } })).seq;
+  };
+  const editFixtureHead = (edit: Parameters<typeof editHere>[0]) => ordered(() => editHere(edit));
+  const editPolicyHere = (patch: PolicySeed) => editHere((head) => ({ ...head, policy: { ...head.policy as typeof policy, ...patch } }));
+  if (seed) {
+    await editFixtureHead((head) => ({ ...head, capacity: seed.capacity ?? head.capacity,
+      policy: { ...policy, rules: [{ id: "01", record: JSON.stringify({ v: 1, incarnation: "rule-01", action: "read", side: "subject",
+        reach: "all-eligible", target: "build", tags: ["team:eng"], except: [], trustedOwners: [person.id] }) }], ...seed.policy },
+    }));
+  }
+  const append = authority.store.append;
+  authority.store.append = async (snapshot, head): Promise<ChannelTagAppendResult> => {
+    const hasNewTerminal = Object.entries(head.registrations).some(([key, row]) => "terminal" in row && !("terminal" in (snapshot.head.registrations[key] ?? {})));
+    if (hasNewTerminal) terminalSends++;
+    const result = await append(snapshot, head);
+    if (!hasNewTerminal || dropAck === undefined) return result;
+    assert.equal(result, "landed");
+    history = dropAck;
+    dropAck = undefined;
+    return "unknown";
+  };
+  safe = person;
+  const call = (requester: Requester, form: "submit" | "observe", transportId = "first-transport", id = operationId, expectedRevision = revision, channel = "build") => ordered(() => enterChannelTagWrite(authority, {
+    requester, transportId, raw: new TextEncoder().encode(JSON.stringify({ form, operationId: id, channel, tag: "team:eng", expectedRevision })),
+  }));
+  const register = async (requester: Requester = person, expectedRevision = revision) => {
+    safe = requester;
+    const result = await call(requester, "submit", undefined, undefined, expectedRevision);
+    assert.equal(result.kind, "registered");
+    const saved = await read();
+    assert.equal(Object.keys(saved.head.registrations).length, 1);
+    assert.equal(saved.head.registrations[result.key]?.attempt, result.attempt);
+    if (!seed) assert.deepEqual(saved.head.policy, policy);
+    return result;
+  };
+  const close = async () => {
+    try { await manager.streams.delete(stream); }
+    finally { await Promise.all([writer.nc.close(), inspector.nc.close()]); }
+  };
+  return { authority, pinnedStore, openOptions, inspector, manager, js, stream, subject, read, register, editFixtureHead, call, ordered, close,
+    projections, relinquished, releases: () => releases, withholdHistory: () => { history = false; }, routeTo: (requester: Requester | null) => { safe = requester; },
+    loseOwner: () => { selectionOwner = null; }, abandoned, editPolicyHere,
+    editPolicy: (patch: PolicySeed) => ordered(() => editPolicyHere(patch)),
+    beforeHandoff: (callback: NonNullable<typeof beforeRelease>) => { beforeRelease = callback; },
+    setVisibility: (next: Visibility) => { visibility = next; },
+    loseTerminalAck: (readable: boolean) => { dropAck = readable; }, restoreHistory: () => { history = true; }, terminalSends: () => terminalSends,
+  };
+}
+
+export type Fixture = Awaited<ReturnType<typeof fixture>>;
+export type Creator = Extract<EntryResult, { kind: "registered" }>;
+
+export async function pin(fixture: Fixture) {
+  if (fixture.pinnedStore && policyModule) return policyModule.pinChannelTagSpace(fixture.pinnedStore);
+  return undefined;
+}
+
+export async function decide(fixture: Fixture, original: Creator, basis: Awaited<ReturnType<typeof pin>>) {
+  if (!decisionModule || !basis) {
+    const application = await fixture.ordered(() => continueOriginalChannelTagEntry(fixture.authority, original));
+    return { kind: "entry-only", application };
+  }
+  return decisionModule.decideChannelTagWrite(original, basis);
+}
+
