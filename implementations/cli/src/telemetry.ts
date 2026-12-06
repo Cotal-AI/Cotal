@@ -48,7 +48,8 @@ const QUOTED = /(["'`])(?:(?!\1)[^\n]){0,400}\1/g;
 const URL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s'"`)]+/gi;
 const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 const IPV4 = /\b\d{1,3}(?:\.\d{1,3}){3}\b/g;
-const PATH = /(?:~|[A-Za-z]:)?(?:[\\/][^\s\\/'"`:)]+){2,}/g;
+// After `~` or a drive letter one segment is a path, such as `~/notes` or `C:\project`.
+const PATH = /(?:~|[A-Za-z]:)(?:[\\/][^\s\\/'"`:)]+)+|(?:[\\/][^\s\\/'"`:)]+){2,}/g;
 const TOKEN = /[A-Za-z0-9_-]{32,}/g;
 const FRAME_PATH = /(?:file:\/\/)?(?:[A-Za-z]:)?[\\/][^\s()]+/g;
 
@@ -104,6 +105,9 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
       typeof error.target === "object" && "path" in error.target && typeof error.target.path === "string") return { message: null, stack: null };
   // The connection error includes the stopped project's local restart instructions in its text.
   if (isConnectRefusal(error) && isWorkspaceTargetError(error.cause) && error.cause.code === "not-started") return { message: null, stack: null };
+  // An ambiguous target lists every candidate space by name and root, bare or inside a connection error.
+  const targetError = isWorkspaceTargetError(error) ? error : isConnectRefusal(error) && isWorkspaceTargetError(error.cause) ? error.cause : undefined;
+  if (targetError?.code === "ambiguous-target") return { message: "several recorded spaces matched and none was selected", stack: null };
   // Help shows the requested topic and can suggest commands from local extensions.
   if (command === "help" && isCommandFailure(error) && error.code === "USAGE_INVALID") return { message: null, stack: null };
   // A negative daemon lookup shows the whole local endpoint path to the operator.
