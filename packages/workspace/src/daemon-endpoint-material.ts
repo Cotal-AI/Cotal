@@ -13,7 +13,7 @@
  * restart a takeover of the same registration, and the same serve nkey keeps the issuance gate's
  * principal, so a restarted daemon is the instance it was.
  */
-import { ARTIFACTS_ENDPOINT, endpointToken, mintLifecycleUid, newIdentity, assertLifecycleToken, type Identity, type SecretStore } from "@cotal-ai/core";
+import { ARTIFACTS_ENDPOINT, artifactMaterialFingerprint, endpointToken, mintLifecycleUid, newIdentity, assertLifecycleToken, type Identity, type SecretStore } from "@cotal-ai/core";
 import { segmentedKey } from "./space-segmentation.js";
 
 /** The persisted instance id of the endpoint instance this daemon serves. */
@@ -29,6 +29,10 @@ export const ARTIFACT_SWEEPER_CREDS_KIND = "artifact-sweeper.creds";
 /** The name of the artifact store a space's bytes live in (draft). Not a secret and not a grant: it
  *  names where bytes sit, never who may read them. Absent means the daemon's default store. */
 export const ARTIFACT_STORE_BINDING_KIND = "store-binding";
+/** The last passing bind proof of the bound material, written by `cotal artifacts store bind` only. */
+export const ARTIFACT_STORE_PROOF_KIND = "store-proof.json";
+/** What the daemon removed from the index when the space left a store, and what it left in that store. */
+export const ARTIFACT_STORE_RESIDUE_KIND = "store-residue.json";
 
 /** The store key of one kind of an endpoint's material in a space. */
 export function daemonEndpointKey(space: string, endpoint: string, kind: string): string {
@@ -111,9 +115,111 @@ export function directMaterialReader(store: SecretStore, space: string): (kind: 
   };
 }
 
+/** One read of a direct store's material, so the proof, the fingerprint and the installed set all use
+ *  the same bytes. A writer that changes an entry afterwards affects only the next read. */
+export interface DirectMaterialSnapshot {
+  entries: Readonly<Record<string, string | undefined>>;
+  /** The stored proof record, `undefined` when there is none, or `"does not parse"`. */
+  proof: ArtifactStoreProofRecord | "does not parse" | undefined;
+}
+
+export async function readDirectMaterialSnapshot(store: SecretStore, space: string): Promise<DirectMaterialSnapshot> {
+  const entries: Record<string, string | undefined> = {};
+  for (const kind of DIRECT_STORE_MATERIAL_KINDS) entries[kind] = await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, kind));
+  return { entries, proof: await readArtifactStoreProof(store, space) };
+}
+
+/** A reader that serves only the snapshot's entries, under the same kind check as {@link directMaterialReader}. */
+export function snapshotMaterialReader(snapshot: DirectMaterialSnapshot): (kind: string) => Promise<string | undefined> {
+  return async (kind) => {
+    if (!DIRECT_STORE_MATERIAL_KINDS.includes(kind)) throw new Error(`artifacts: "${kind}" is not a direct store's material`);
+    return snapshot.entries[kind];
+  };
+}
+
+/** The fingerprint of a direct store's material entries, or `undefined` when one is missing. */
+export function directMaterialFingerprint(entries: Readonly<Record<string, string | undefined>>): string | undefined {
+  const values = DIRECT_STORE_MATERIAL_KINDS.map((k) => entries[k]);
+  return values.every((v): v is string => v !== undefined) ? artifactMaterialFingerprint(values) : undefined;
+}
+
+/** Whether the snapshot is the material its proof record vouches for: `true` with no record (material
+ *  written without the command), `false` when the record does not parse or names other bytes. */
+export function snapshotMatchesProof(snapshot: DirectMaterialSnapshot): boolean {
+  if (snapshot.proof === undefined) return true;
+  return snapshot.proof !== "does not parse" && snapshot.proof.fingerprint === directMaterialFingerprint(snapshot.entries);
+}
+
+/** The last passing bind proof. Non-secret: the fingerprint is a digest of high-entropy keys. */
+export interface ArtifactStoreProofRecord { at: string; store: string; configId: string; fingerprint: string; level: "bind"; outcome: "passed" }
+
+const isProof = (v: unknown): v is ArtifactStoreProofRecord => {
+  const o = v as Record<string, unknown> | null;
+  return o !== null && typeof o === "object" && typeof o.at === "string" && typeof o.store === "string" && typeof o.configId === "string"
+    && typeof o.fingerprint === "string" && o.level === "bind" && o.outcome === "passed";
+};
+
+export async function readArtifactStoreProof(store: SecretStore, space: string): Promise<ArtifactStoreProofRecord | "does not parse" | undefined> {
+  const raw = await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_PROOF_KIND));
+  if (raw === undefined) return undefined;
+  try { const v: unknown = JSON.parse(raw); return isProof(v) ? v : "does not parse"; } catch { return "does not parse"; }
+}
+
+/** What a takeover removed. `pending` is written before the first removal, `done` once nothing of the
+ *  left store remains; `completed` is planned minus what the final scan still found. */
+export interface ArtifactStoreResidueRecord {
+  at: string;
+  left: string;
+  configId?: string;
+  generation?: string;
+  state: "pending" | "done";
+  planned: Record<string, number>;
+  completed?: Record<string, number>;
+}
+
+const isCounts = (v: unknown): v is Record<string, number> =>
+  v !== null && typeof v === "object" && !Array.isArray(v) && Object.values(v as object).every((n) => Number.isSafeInteger(n) && (n as number) >= 0);
+
+export async function readArtifactStoreResidue(store: SecretStore, space: string): Promise<ArtifactStoreResidueRecord | "does not parse" | undefined> {
+  const raw = await store.get(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_RESIDUE_KIND));
+  if (raw === undefined) return undefined;
+  let o: Record<string, unknown>;
+  try { o = JSON.parse(raw) as Record<string, unknown>; } catch { return "does not parse"; }
+  const ok = o !== null && typeof o === "object" && typeof o.at === "string" && typeof o.left === "string"
+    && (o.configId === undefined || typeof o.configId === "string") && (o.generation === undefined || typeof o.generation === "string")
+    && (o.state === "pending" || o.state === "done") && isCounts(o.planned) && (o.completed === undefined || isCounts(o.completed))
+    // A direct store left behind is known only by these two: a record without them names no store.
+    && (o.left !== "direct" || (typeof o.configId === "string" && typeof o.generation === "string"));
+  return ok ? (o as unknown as ArtifactStoreResidueRecord) : "does not parse";
+}
+
+export async function writeArtifactStoreResidue(store: SecretStore, space: string, record: ArtifactStoreResidueRecord): Promise<void> {
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_RESIDUE_KIND), JSON.stringify(record));
+}
+
+/** Bind a space to a direct store with material its caller has proven: the proof record first, then
+ *  the material, then the binding last. A cut leaves a record that names other bytes than those
+ *  stored, which the daemon refuses at its next stage; rerunning the bind repairs it. The values are
+ *  written exactly as given, so the record's fingerprint is over the stored bytes. */
+export async function writeArtifactStoreBound(store: SecretStore, space: string, bound: { store: string; config: string; credentials: string; proof: ArtifactStoreProofRecord }): Promise<void> {
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_PROOF_KIND), JSON.stringify(bound.proof));
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, "s3-credentials.json"), bound.credentials);
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, "s3-config.json"), bound.config);
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_BINDING_KIND), bound.store);
+}
+
+/** Remove the binding, so the space is on the daemon's default store, then the proof record. The
+ *  direct store's material entries stay. */
+export async function clearArtifactStoreBinding(store: SecretStore, space: string): Promise<void> {
+  await store.delete(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_BINDING_KIND));
+  await store.delete(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_PROOF_KIND));
+}
+
 /** Write a space's direct store material: the two entries the `s3` store reads, and the binding that
- *  selects it. The values are not checked here; the store checks them when it proves. */
+ *  selects it. The values are not checked here; the store checks them when it proves. Any proof record
+ *  is removed first, since it cannot vouch for material written this way. */
 export async function writeArtifactStoreS3Material(store: SecretStore, space: string, material: { config: unknown; credentials: unknown }): Promise<void> {
+  await store.delete(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_PROOF_KIND));
   await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, "s3-config.json"), JSON.stringify(material.config));
   await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, "s3-credentials.json"), JSON.stringify(material.credentials));
   await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_BINDING_KIND), "s3");
