@@ -147,9 +147,9 @@ for (const dir of [native, emptyPath]) mkdirSync(dir, { mode: 0o700 });
 writeFileSync(join(native, "systemctl"), "#!/bin/sh\n[ \"$*\" = '--user show-environment' ] || exit 89\n[ \"$STATUS_MANAGER_DOWN\" != 1 ] || exit 1\nprintf 'XDG_CONFIG_HOME=%s\\n' \"$XDG_CONFIG_HOME\"\n", { mode: 0o700 });
 const statusEnv = { ...childEnv, PATH: `${native}:${childEnv.PATH}` };
 const systemd = existsSync("/run/systemd/system");
-const foregroundStatus = (flags = "") => `The background service requires a running systemd and systemctl on PATH. To run the daemon in the foreground, use \`cotal daemon serve${flags}\`.`;
+const foregroundStart = (remedy?: string) => /To run the daemon in the foreground, use `([^`]+)`\.$/.exec(remedy ?? "")?.[1];
 const selectedHome = ` --daemon-home '${managed.replaceAll("'", "'\\''")}'`;
-const absentStatus = (flags = "") => systemd ? `Set up the background service with \`cotal daemon setup${flags}\`.` : foregroundStatus(flags);
+const absentStatus = (remedy?: string, flags = "") => systemd ? remedy === `Set up the background service with \`cotal daemon setup${flags}\`.` : foregroundStart(remedy)?.endsWith(` daemon serve${flags}`);
 const runtimeEntries = (): string[] => existsSync(runtimeDir) ? readdirSync(runtimeDir, { recursive: true }).map(String).sort() : [];
 
 /** Every child this smoke starts, so teardown can wait for each one to exit before removing the root. */
@@ -300,11 +300,27 @@ try {
     const expected = "start it with `cotal daemon serve --daemon-home '" + managed.replaceAll("'", "'\\''") + "'`";
     const absent = await cli(["status", "--daemon-home", managed, "--json"], 30_000, statusEnv);
     check("G2 absent status retains its mode and null local target", absent.status === 2 && absent.doc.command === "daemon status" && absent.doc.target === null, absent.doc);
-    check("G2 stopped explicit status gives a usable command for the shell-quoted home", absent.doc.error?.cause?.code === "NOT_RUNNING" && absent.doc.error.remedy === absentStatus(selectedHome), absent.doc);
+    check("G2 stopped explicit status gives a usable command for the shell-quoted home", absent.doc.error?.cause?.code === "NOT_RUNNING" && !!absentStatus(absent.doc.error.remedy, selectedHome), absent.doc);
     const defaultStatus = await cli(["status", "--json"], 30_000, statusEnv);
-    check("G2 stopped default status gives a usable command without a daemon-home flag", defaultStatus.status === 2 && defaultStatus.doc.error?.code === "TARGET_UNAVAILABLE" && defaultStatus.doc.error.cause?.code === "NOT_RUNNING" && defaultStatus.doc.error.remedy === absentStatus(), defaultStatus.doc);
-    const noSystemctl = await cli(["status", "--daemon-home", managed, "--json"], 30_000, { ...statusEnv, PATH: emptyPath });
-    check("G2 no systemctl on PATH gives explicit foreground guidance for the selected home", noSystemctl.status === 2 && noSystemctl.doc.error?.cause?.code === "NOT_RUNNING" && noSystemctl.doc.error.remedy === foregroundStatus(selectedHome), noSystemctl.doc);
+    check("G2 stopped default status gives a usable command without a daemon-home flag", defaultStatus.status === 2 && defaultStatus.doc.error?.code === "TARGET_UNAVAILABLE" && defaultStatus.doc.error.cause?.code === "NOT_RUNNING" && !!absentStatus(defaultStatus.doc.error.remedy), defaultStatus.doc);
+    const offPathEnv = { ...statusEnv, PATH: emptyPath }, copyHome = join(root, "foreground 'home");
+    mkdirSync(copyHome, { mode: 0o700 });
+    const copyArgs = ["status", "--daemon-home", copyHome, "--json"];
+    const noSystemctl = await builtCli(copyArgs, 30_000, offPathEnv);
+    const start = foregroundStart(noSystemctl.doc.error?.remedy);
+    check("G2 no systemctl on PATH gives foreground guidance", noSystemctl.status === 2 && noSystemctl.doc.error?.cause?.code === "NOT_RUNNING" && !!start);
+    if (start) {
+      const daemon = track(spawn("/bin/sh", ["-c", `exec ${start}`], { cwd: root, env: offPathEnv, stdio: "ignore" }));
+      try {
+        let ready = false;
+        for (let i = 0; i < 12 && daemon.exitCode === null; i++) {
+          const answer = await builtCli(copyArgs, 5_000, offPathEnv);
+          if (answer.doc.result?.pid === daemon.pid && answer.doc.result?.state === "ready") { ready = true; break; }
+          await sleep(100);
+        }
+        check("G2 the printed foreground command starts the selected daemon without cotal on PATH", ready);
+      } finally { await kill(daemon, "SIGTERM"); }
+    }
     if (systemd) {
       const noManager = await cli(["status", "--json"], 30_000, { ...statusEnv, STATUS_MANAGER_DOWN: "1" });
       check("G2 a missing user manager points to a logged-in session, not setup or start", noManager.status === 2 && noManager.doc.error?.cause?.code === "NOT_RUNNING"
@@ -390,7 +406,7 @@ try {
     const env = { ...childEnv, XDG_RUNTIME_DIR: nearLimit };
     const args = ["--daemon-home", managed];
     const before = await cli(["status", ...args, "--json"], 30_000, { ...statusEnv, XDG_RUNTIME_DIR: nearLimit });
-    check("H0e status gives a usable command for the selected home before serve", before.status === 2 && before.doc.error?.cause?.code === "NOT_RUNNING" && before.doc.error.remedy === absentStatus(selectedHome), before);
+    check("H0e status gives a usable command for the selected home before serve", before.status === 2 && before.doc.error?.cause?.code === "NOT_RUNNING" && !!absentStatus(before.doc.error.remedy, selectedHome), before);
     const daemon = await serve(args, env);
     try {
       check("H0e serve publishes the 107-byte socket", live(daemon) && Buffer.byteLength(daemon.socket ?? "") === 107, daemon.err);
@@ -1013,7 +1029,7 @@ try {
     check("H4 instrument: after SIGKILL the socket is left behind, and the kernel has released the lock while its record still names the dead pid", existsSync(derived) && lstatSync(derived).ino === ino && lockFree(managed) && lockRecordPid(managed) === killedPid, { free: lockFree(managed), recorded: lockRecordPid(managed), killedPid });
     const stopped = await cli(["status", "--daemon-home", managed, "--json"], 30_000, { ...statusEnv, XDG_RUNTIME_DIR: join(root, "rt2") });
     check("H4 a dead lifetime record is not an installed service", stopped.status === 2 && stopped.doc.error?.cause?.code === "NOT_RUNNING"
-      && stopped.doc.error?.remedy === absentStatus(selectedHome), stopped);
+      && !!absentStatus(stopped.doc.error?.remedy, selectedHome), stopped);
     // No operator step: the successor removes exactly the socket the record names and binds its own.
     // A second name keeps the dead inode allocated through the restart, so the successor's socket
     // cannot be given its number, which some filesystems hand straight back once it is freed. Its

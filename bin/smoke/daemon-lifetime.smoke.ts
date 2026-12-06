@@ -572,10 +572,11 @@ try {
     const env = { PATH: `${native}:${process.env.PATH}` };
     const stopped = await cliEnv(env, "status", "--json"), stoppedPlain = await cliEnv(env, "status", "--plain");
     check("L5 status then refuses TARGET_UNAVAILABLE / NOT_RUNNING, exit 2", stopped.status === 2 && stopped.doc.error?.cause?.code === "NOT_RUNNING", { status: stopped.status, out: stopped.out.slice(0, 300) });
-    const remedy = existsSync("/run/systemd/system") ? "Set up the background service with `cotal daemon setup`."
-      : "The background service requires a running systemd and systemctl on PATH. To run the daemon in the foreground, use `cotal daemon serve`.";
+    const remedy = String(stopped.doc.error?.remedy ?? "");
+    const expected = existsSync("/run/systemd/system") ? remedy === "Set up the background service with `cotal daemon setup`."
+      : /To run the daemon in the foreground, use `[^`]+ daemon serve`\.$/.test(remedy);
     const plainText = stoppedPlain.out + stoppedPlain.err;
-    check("L5 its Next names a usable command in backticks, in plain and --json alike", stopped.doc.error?.remedy === remedy && stoppedPlain.status === 2
+    check("L5 its Next names a usable command in backticks, in plain and --json alike", expected && stoppedPlain.status === 2
       && plainText.includes(stopped.doc.error.message) && ["cotal", "pnpm cotal"].some(word => plainText.includes(`Next\n  ${remedy.replace("`cotal ", `\`${word} `)}`)), { remedy: stopped.doc.error?.remedy, plain: plainText });
     const other = await impostor(paths.socket);
     const foreign = ino(paths.socket);

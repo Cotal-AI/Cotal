@@ -724,7 +724,7 @@ to the service's directory if it differs. Paths in these assignments are in sing
 A value that names a variable is left unknown, except for a leading `%SystemDrive%` in the profile
 path. When the service environment is unknown, the home check adds no refusal.
 On Linux without systemd, run `cotal daemon serve` under your own supervisor, such as OpenRC,
-runit or s6. Use `cotal update --self` for manual updates.
+runit or s6. When the daemon is stopped, `cotal daemon status` prints a foreground start command for the same daemon home, even when `cotal` is not on PATH. Use `cotal update --self` for manual updates.
 If your login does not provide `XDG_RUNTIME_DIR`, use a runtime directory owned by your user
 with mode 0700 and set `XDG_RUNTIME_DIR` to its path.
 

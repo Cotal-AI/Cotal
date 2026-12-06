@@ -963,7 +963,7 @@ export { updateFlags } from "./commands/update.js";
 export { START_TIMEOUT_MS } from "@cotal-ai/workspace/control";
 // The owned systemd user-unit primitives the machine daemon's own install reuses, so there is one
 // mechanism for writing, registering and reading this CLI's units rather than two.
-export { daemonArgv } from "./lib/self-exec.js";
+export { crossFolderRemedy, daemonArgv } from "./lib/self-exec.js";
 export { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource } from "./lib/service-systemd-files.js";
 export { submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "./lib/service-systemd.js";
 export { launchAgent } from "./lib/manifest/live.js";
