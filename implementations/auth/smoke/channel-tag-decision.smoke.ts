@@ -212,17 +212,23 @@ async function pinnedEvidenceGaps(f: Fixture, original: Creator) {
   assertAfter(before, await f.read(), original, {});
   await f.editFixtureHead((head) => ({ ...head, policy: { ...policy, assignments: [policy.assignments[0], policy.assignments[0]] } }));
   assert.equal((await pin(f))?.policy.assignments, null, "duplicate owner/object/tag coordinates are unproved");
-  await f.editFixtureHead((head) => ({ ...head, policy: { ...policy, revision: "9007199254740994" } }));
+  // STAND-IN: an authorized fixture policy writer changes a different target and advances R once.
+  const editedPolicy = { ...policy, revision: (BigInt(revision) + 1n).toString(),
+    rules: [...policy.rules, { id: "02", record: '{ "v":1, "action":"read", "target":"release", "tag":"team:ops" }' }],
+  };
+  await f.editFixtureHead((head) => ({ ...head, policy: editedPolicy }));
   const moved = await f.read();
-  assert.equal((await pin(f))?.revision, "9007199254740994");
+  const movedPin = await pin(f);
+  assert.equal(movedPin?.revision, "9007199254740994");
+  assert.deepEqual(movedPin?.policy, editedPolicy);
   await assert.rejects(() => decide(f, original, rulesUnknown), /ChannelTagBasisMoved/);
   assertAfter(moved, await f.read(), original, {});
-  await f.editFixtureHead((head) => ({ ...head, policy: { ...policy, revision: "9007199254740992" } }));
+  await f.editFixtureHead((head) => ({ ...head, policy: { ...editedPolicy, revision: "9007199254740992" } }));
   await assert.rejects(() => pin(f), /ChannelTagStoreUnavailable.*rolled back/);
-  await f.editFixtureHead((head) => ({ ...head, policy: { ...policy, revision: "07" } }));
+  await f.editFixtureHead((head) => ({ ...head, policy: { ...editedPolicy, revision: "07" } }));
   const revisionUnknown = await pin(f), second = await f.read();
   assert.equal(revisionUnknown?.revision, null);
-  assert.deepEqual(revisionUnknown?.policy.rules, policy.rules);
+  assert.deepEqual(revisionUnknown?.policy.rules, editedPolicy.rules);
   await assert.rejects(() => decide(f, original, revisionUnknown), /ChannelTagGate1Unavailable/);
   assertAfter(second, await f.read(), original, {});
   f.withholdHistory();
@@ -235,7 +241,7 @@ async function pinnedEvidenceGaps(f: Fixture, original: Creator) {
 async function lostOrReplacedStore(f: Fixture) {
   assert(policyModule && f.pinnedStore);
   const saved = await f.pinnedStore.read();
-  assert(saved);
+  assert(saved && Object.isFrozen(saved.head));
   const policyEdit = { ...saved.head, policy: null };
   await assert.rejects(() => f.pinnedStore!.append(saved, policyEdit), /ChannelTagPolicyEditUnavailable/);
   const config = (await f.manager.streams.info(f.stream)).config;
@@ -269,12 +275,14 @@ async function firstCutCase(broker: HostedAuthFixture, account: HostedAuthAccoun
   edit: (head: FixtureHead, position: number, original: Creator) => FixtureHead,
   expected: (original: Creator) => unknown, control: Parameters<typeof assertAfter>[3],
   options: { requester?: Requester; route?: Requester | null; loseOwner?: true; pinBeforeEdit?: true;
+    before?: (f: Fixture, original: Creator) => Promise<void>;
     after?: (f: Fixture, original: Creator) => Promise<void> } = {},
 ) {
   const f = await fixture(broker, account);
   try {
     const original = await f.register(options.requester);
     if (options.route !== undefined) f.routeTo(options.route);
+    await options.before?.(f, original);
     const staged = options.pinBeforeEdit ? await pin(f) : undefined;
     await f.editFixtureHead((head, position) => edit(head, position, original));
     if (options.loseOwner) f.loseOwner();
@@ -333,12 +341,24 @@ async function expiryAndPrior(broker: HostedAuthFixture, account: HostedAuthAcco
         },
       });
   }
-  // STAND-IN: represent an already durable pre-target P, not a G1 tags producer.
-  await firstCutCase(broker, account, (head, position, original) => ({ ...head, now: 1100, lastTime: 1100,
-    registrations: { ...head.registrations, [original.key]: {
-      ...head.registrations[original.key]!, stop: "P", decision: { phase: "before-target", at: 1000, predecessor: position },
-    } },
-  }), (original) => ({ kind: "prior", reason: "P", application: reply(original.transportId, "P") }), {});
+  // STAND-IN: seed a pre-target P at a live cut, then expire under a separate broker position.
+  await firstCutCase(broker, account, (head) => ({ ...head, now: 1100, lastTime: 1100 }),
+    (original) => ({ kind: "prior", reason: "P", application: reply(original.transportId, "P") }), {}, {
+      pinBeforeEdit: true,
+      before: async (f, original) => {
+        await f.editFixtureHead((head, position) => {
+          assert.equal(head.now, 1000);
+          const row = head.registrations[original.key];
+          assert(row);
+          return { ...head, registrations: { ...head.registrations, [original.key]: {
+            ...row, stop: "P", decision: { phase: "before-target", at: head.now, predecessor: position },
+          } } };
+        });
+        const timely = await f.read();
+        assert.equal(timely.head.now, 1000);
+        assert.equal(timely.head.registrations[original.key]?.stop, "P");
+      },
+    });
 }
 
 const { check, finish, passed, failed } = createSuite();
