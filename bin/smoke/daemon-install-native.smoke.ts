@@ -715,6 +715,7 @@ try {
     };
     const imported = new Set(["Microsoft.PowerShell.Core"]);
     const seen = new Set<string>();
+    let manifestModule: string | undefined;
     for (const line of script.split("\n")) {
       // This fixed query uses unabbreviated Verb-Noun cmdlets. Unknown additions need a manifest entry.
       for (const match of line.matchAll(/\b[A-Z][a-zA-Z]*-[A-Z][a-zA-Z]*\b/gi)) {
@@ -723,8 +724,9 @@ try {
         seen.add(command);
         check(`task lookup ${command}: ${module ?? "unknown module"} imported before use`, module !== undefined && imported.has(module));
       }
-      const moduleImport = /^Import-Module ([\w.]+)$/.exec(line);
-      if (moduleImport) imported.add(moduleImport[1]!);
+      // The script names each module's manifest under $PSHOME, then imports that manifest.
+      manifestModule = /^\$manifest=\[IO\.Path\]::Combine\(\$PSHOME,'Modules','([\w.]+)','\1\.psd1'\)$/.exec(line)?.[1] ?? manifestModule;
+      if (line === "Import-Module $manifest" && manifestModule) imported.add(manifestModule);
     }
     for (const command of Object.keys(commandModules)) check(`task lookup covers ${command}`, seen.has(command));
     check("the SID comes from whoami", r.calls[0]!.file.endsWith("whoami.exe") && r.calls[0]!.args.join(" ") === "/user /fo csv /nh");
