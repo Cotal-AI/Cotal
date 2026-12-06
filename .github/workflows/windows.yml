@@ -94,6 +94,8 @@ jobs:
         run: pnpm exec tsx bin/smoke/daemon-transport.smoke.ts
       - name: Native connector retention across updates
         run: pnpm exec tsx packages/workspace/smoke/connector-retention-win32.smoke.ts
+      - name: Update snapshot folder against the owner rule
+        run: pnpm exec tsx packages/workspace/smoke/windows-snapshot-owner-win32.smoke.ts
       # Secrets at rest: 0o600/0o700 is a no-op on Windows, so secret files/dirs are locked down via
       # an NTFS ACL (icacls). Asserts the broad inherited access is actually stripped.
       - name: Secrets-at-rest ACL hardening (smoke:secret-fs)
