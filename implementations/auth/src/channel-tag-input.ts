@@ -60,13 +60,16 @@ export function channelTagOperation(members: Members): { id: string; stamp: numb
   return id === undefined || stamp === undefined ? undefined : { id, stamp };
 }
 
+export const isTagPolicyRevision = (value: unknown): value is string => typeof value === "string" && /^(?:0|[1-9][0-9]*)(?![\s\S])/.test(value);
+export const isChannelTagName = (value: unknown): value is string => typeof value === "string" && value.length <= 4096
+  && /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*(?![\s\S])/.test(value);
+export const isChannelTagValue = (value: unknown): value is string => typeof value === "string"
+  && /^[a-z0-9][a-z0-9_-]{0,63}(?::[a-z0-9][a-z0-9_-]{0,63})?(?![\s\S])/.test(value);
+
 export function isChannelTagTuple(value: unknown): value is ChannelTagTuple {
   if (!Array.isArray(value) || value.length !== 4) return false;
   const [action, channel, tag, revision] = value;
-  return action === "add-channel-tag"
-    && typeof channel === "string" && channel.length <= 4096 && /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*(?![\s\S])/.test(channel)
-    && typeof tag === "string" && /^[a-z0-9][a-z0-9_-]{0,63}(?::[a-z0-9][a-z0-9_-]{0,63})?(?![\s\S])/.test(tag)
-    && typeof revision === "string" && /^(?:0|[1-9][0-9]*)(?![\s\S])/.test(revision);
+  return action === "add-channel-tag" && isChannelTagName(channel) && isChannelTagValue(tag) && isTagPolicyRevision(revision);
 }
 
 export function channelTagInput(members: Members): { form: "submit" | "observe"; input: ChannelTagTuple } | undefined {

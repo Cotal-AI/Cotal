@@ -3,7 +3,7 @@ import {
   channelTagInput, channelTagOperation, decodeChannelTagObject, isChannelTagTuple, operationStamp, type ChannelTagTuple,
 } from "./channel-tag-input.js";
 import {
-  isAgentId, isLifecycle, isPersonId, nonempty, registrationKey, rejectStamp,
+  isAgentId, isLifecycle, isPersonId, nonempty, registrationKey, rejectStamp, terminalRefusal,
   type AbandonedAppend, type ChannelTagEntryStore, type PersonId, type Registration, type RegistrationHead,
   type RegistrationSnapshot, type Standing,
 } from "./channel-tag-store.js";
@@ -12,8 +12,14 @@ export type Requester = { readonly kind: "person"; readonly id: PersonId } | { r
 type Visibility = "visible" | "absent" | "unknown";
 type Scope = { requester: Requester; transportId: string };
 type Request = Scope & { raw: Uint8Array };
-type Registered = Scope & { kind: "registered"; attempt: string; key: string; writer: Standing };
+export type Registered = Scope & { kind: "registered"; attempt: string; key: string; writer: Standing };
 export type EntryResult = { kind: "silent" } | { kind: "reply"; reply: EndpointReply } | Registered;
+
+const firstCreators = new WeakMap<Registered, { authority: EntryAuthority; store: ChannelTagEntryStore; row: Registration; predecessor: number; request: Scope }>();
+
+export function firstCreatorProof(original: Registered) {
+  return firstCreators.get(original);
+}
 
 /** All evidence providers belong to the trusted, account-bound composition. The raw request only
  * supplies the application input. In particular, atHandoff owns the route and the final cut. */
@@ -32,6 +38,7 @@ const errors = {
   V: ["unavailable", "policy operation service unavailable"], T: ["expired", "policy operation ID expired"],
   M: ["bad-request", "invalid channel tag request"], P: ["permission-denied", "write not authorized; nothing stored"],
   C: ["conflict", "policy operation ID bound to different input"], A: ["failed-precondition", "policy change did not commit"],
+  K: ["failed-precondition", "write class unsupported for this caller; nothing stored"],
 } as const;
 type Refusal = keyof typeof errors;
 const silent = { kind: "silent" } as const;
@@ -78,12 +85,13 @@ function continuous(head: RegistrationHead | undefined, request: Scope, writer: 
   return typeof current !== "string" && sameStanding(current, writer);
 }
 
-type Handoff = { phase: "entry" } | { phase: "observe" | "original"; writer: Standing };
+type Handoff = { phase: "entry" } | { phase: "observe" | "original"; writer: Standing }
+  | { phase: "silent-original" };
 async function handoff(authority: EntryAuthority, request: Scope, phase: Handoff,
   select: (snapshot: RegistrationSnapshot) => Refusal | typeof silent,
 ): Promise<EntryResult> {
   return authority.atHandoff(request.requester, async (safe) => {
-    if (safe !== true) return silent;
+    if (safe !== true || phase.phase === "silent-original") return silent;
     const snapshot = await authority.store.read();
     if (phase.phase === "entry") {
       if (!snapshot || !admitted(snapshot.head, request.requester)) return reply(request.transportId, "D");
@@ -129,7 +137,8 @@ function observe(authority: EntryAuthority, snapshot: RegistrationSnapshot, requ
     const projection = projectTargets(authority, current, request, input[1], stored[1], row.ceiling, "handoff");
     if (projection) return projection;
     if (input.some((value, index) => value !== stored[index])) return "C";
-    return outcome.stop === "A" || outcome.stop === "F" ? outcome.stop : "U";
+    const refusal = terminalRefusal(outcome, current.revision);
+    return refusal === undefined || refusal === "unknown" ? "U" : refusal;
   });
 }
 
@@ -154,8 +163,14 @@ async function create(authority: EntryAuthority, request: Scope, writer: Standin
     if (!nonempty(ceiling) || !nonempty(authority.owner)) throw new Error("Registration authority or ceiling is unproved");
     const attempt = globalThis.crypto.randomUUID();
     const row: Registration = { v: 1, operationId: id, writer, input, ceiling, selectedAt: head.now!, attempt, owner: authority.owner, fence: head.fence };
-    const result = await authority.store.append(snapshot, { ...head, registrations: { ...head.registrations, [coordinate]: row } });
-    if (result === "landed") return { kind: "registered", attempt, key: coordinate, writer, requester: request.requester, transportId: request.transportId };
+    const store = authority.store;
+    const result = await store.append(snapshot, { ...head, registrations: { ...head.registrations, [coordinate]: row } });
+    if (result === "landed") {
+      const original: Registered = { kind: "registered", attempt, key: coordinate, writer, requester: request.requester, transportId: request.transportId };
+      firstCreators.set(original, { authority, store, row: structuredClone(row), predecessor: snapshot.revision,
+        request: { requester: request.requester, transportId: request.transportId } });
+      return original;
+    }
     if (result === "unavailable") return handoff(authority, request, phase, () => "V");
     if (result === "unknown") {
       authority.relinquish({ key: coordinate, attempt, basis: snapshot.revision });
@@ -192,9 +207,11 @@ export async function enterChannelTagWrite(authority: EntryAuthority, request: R
 /** The trusted failed-projection cut follows a proved fresh target refusal with mutation dispatch
  * excluded. Select F only from durable proof at this cut; the handoff verifies delivery separately. */
 export async function continueOriginalChannelTagEntry(authority: EntryAuthority, original: Registered,
-  cut?: "failed-projection",
+  cut?: "failed-projection" | "silent" | "unresolved" | "expired" | "prior",
 ): Promise<EntryResult> {
   const phase = { phase: "original", writer: original.writer } as const;
+  if (cut === "silent") return handoff(authority, original, { phase: "silent-original" }, () => silent);
+  if (cut === "unresolved") return handoff(authority, original, phase, () => "U");
   if (cut === "failed-projection") {
     const snapshot = await authority.store.read();
     const row = snapshot && authority.store.historyProved(snapshot) ? snapshot.head.registrations[original.key] : undefined;
@@ -207,11 +224,13 @@ export async function continueOriginalChannelTagEntry(authority: EntryAuthority,
     const row = snapshot.head.registrations[original.key];
     if (!row || row.attempt !== original.attempt) return "U";
     if (!usableStanding(row.writer) || !sameStanding(row.writer, original.writer)) return "U";
-    if (row.stop === "A") return "A";
-    if (row.stop !== undefined) return "U";
+    const refusal = terminalRefusal(row, snapshot.revision);
+    if (row.decision?.phase === "continuity" && (refusal === "A" || refusal === "K")) return silent;
+    if (refusal === "A" || refusal === "P") return refusal;
+    if (refusal !== undefined || cut === "prior") return "U";
     const time = rejectStamp(snapshot.head, operationStamp(row.operationId)!);
     if (time === "I" || time === "V") return "U";
     if (time === "T") return "T";
-    return silent;
+    return cut === "expired" ? "U" : silent;
   });
 }

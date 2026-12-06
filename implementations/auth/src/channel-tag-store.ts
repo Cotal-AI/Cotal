@@ -1,4 +1,4 @@
-import { JetStreamApiError, type JetStreamManager } from "@nats-io/jetstream";
+import { JetStreamApiError, type JetStreamManager, type StreamInfo } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
 import { isCasLoss, isWellFormedUnicode, parseAgentUid, assertLifecycleToken } from "@cotal-ai/core";
 import { operationStamp, type ChannelTagTuple } from "./channel-tag-input.js";
@@ -18,7 +18,8 @@ export interface Registration {
   attempt: string;
   owner: string;
   fence: number;
-  stop?: "A" | "F";
+  stop?: "A" | "F" | "K" | "P";
+  decision?: { phase: "continuity" | "before-target"; at: number; predecessor: number };
 }
 
 export interface RegistrationHead {
@@ -43,7 +44,7 @@ export interface ChannelTagEntryStore {
   append(snapshot: RegistrationSnapshot, head: RegistrationHead): Promise<"landed" | "moved" | "unavailable" | "unknown">;
 }
 
-const key = "entry.v1";
+export const channelTagHeadKey = "entry.v1";
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const integer = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -101,24 +102,43 @@ function readHead(raw: unknown, space: string): RegistrationHead | undefined {
 export function openChannelTagEntryStore(options: {
   manager: JetStreamManager; kv: Pick<KV, "update">; bucket: string; space: string; created: string;
   historyProved: (snapshot: RegistrationSnapshot) => boolean;
+  pinned?: {
+    unavailable(cause?: unknown): never;
+    verifyStream(info: StreamInfo): void;
+    verifyHead(raw: unknown): void;
+    verifyPosition(info: StreamInfo, position: number): void;
+  };
 }): ChannelTagEntryStore {
   const stream = `KV_${options.bucket}`;
-  const subject = `$KV.${options.bucket}.${key}`;
+  const subject = `$KV.${options.bucket}.${channelTagHeadKey}`;
   return {
     async read() {
+      let info, message, value: unknown;
       try {
-        const info = await options.manager.streams.info(stream);
-        if (info.created !== options.created || info.config.storage !== "file" || info.config.max_age !== 0) return undefined;
-        const message = await options.manager.streams.getMessage(stream, { last_by_subj: subject });
-        if (!message || message.subject !== subject || message.header?.get("KV-Operation")) return undefined;
-        const head = readHead(JSON.parse(decoder.decode(message.data)), options.space);
-        if (!head) return undefined;
-        return { head, revision: message.seq, indexProved: provedIndex(head) };
-      } catch { return undefined; }
+        info = await options.manager.streams.info(stream);
+      } catch (cause) { return options.pinned?.unavailable(cause); }
+      options.pinned?.verifyStream(info);
+      if (info.created !== options.created || info.config.storage !== "file" || info.config.max_age !== 0) return undefined;
+      try {
+        message = await options.manager.streams.getMessage(stream, { last_by_subj: subject });
+        if (message && message.subject === subject && !message.header?.get("KV-Operation") && !message.header?.get("Nats-Marker-Reason")) {
+          value = JSON.parse(decoder.decode(message.data));
+        }
+      } catch (cause) { return options.pinned?.unavailable(cause); }
+      options.pinned?.verifyHead(value);
+      const head = readHead(value, options.space);
+      if (!head || !message || !integer(message.seq) || !message.seq) return options.pinned?.unavailable();
+      if (options.pinned) {
+        try { info = await options.manager.streams.info(stream); }
+        catch (cause) { return options.pinned.unavailable(cause); }
+        options.pinned.verifyStream(info);
+        options.pinned.verifyPosition(info, message.seq);
+      }
+      return { head, revision: message.seq, indexProved: provedIndex(head) };
     },
     async append(snapshot, head) {
       try {
-        const revision = await options.kv.update(key, JSON.stringify(head), snapshot.revision);
+        const revision = await options.kv.update(channelTagHeadKey, JSON.stringify(head), snapshot.revision);
         return integer(revision) && revision > snapshot.revision ? "landed" : "unknown";
       } catch (error) {
         if (isCasLoss(error)) return "moved";
@@ -163,6 +183,16 @@ export async function changeRegistrationHorizon(store: ChannelTagEntryStore, hor
 export type AbandonedAppend = { key: string; attempt: string; basis: number };
 type Recovery = AbandonedAppend | { owner: string };
 
+export function terminalRefusal(row: Registration, position: number): "A" | "F" | "P" | "K" | "unknown" | undefined {
+  if (row.decision === undefined && (row.stop === "A" || row.stop === "F" || row.stop === undefined)) return row.stop;
+  const proof = row.decision;
+  if (!proof || !integer(proof.at) || proof.at < row.selectedAt || !integer(proof.predecessor)
+    || !proof.predecessor || proof.predecessor >= position) return "unknown";
+  if (proof.phase === "continuity" && (row.stop === "A" || row.stop === "K")) return row.stop;
+  if (proof.phase === "before-target" && row.stop === "P") return row.stop;
+  return "unknown";
+}
+
 function recoveryRows(head: RegistrationHead, abandoned: Recovery): [string, Registration][] {
   return Object.entries(head.registrations).filter(([key, row]) => "attempt" in abandoned
     ? key === abandoned.key && row.attempt === abandoned.attempt : row.owner === abandoned.owner);
@@ -182,7 +212,7 @@ export async function recoverChannelTagEntries(store: ChannelTagEntryStore,
     const fenceAppend = "basis" in abandoned && abandoned.basis === revision;
     const own = recoveryRows(head, abandoned);
     if (!fenceAppend && !own.length) return "reconciled";
-    if (own.some(([, row]) => row.stop !== undefined && row.stop !== "A" && row.stop !== "F")) return "owed";
+    if (own.some(([, row]) => terminalRefusal(row, revision) === "unknown")) return "owed";
     const stillLive = own.filter(([, row]) => row.stop === undefined && floor !== undefined && operationStamp(row.operationId)! >= floor);
     if (!fenceAppend && floor === undefined) return "owed";
     if (!fenceAppend && !stillLive.length) return "reconciled";

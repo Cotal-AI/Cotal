@@ -57,14 +57,14 @@ async function openConnection(broker: HostedAuthFixture, account: HostedAuthAcco
   return { nc: await connect({ servers: broker.servers, ...standaloneConnectOpts({ creds, tls: false }), reconnect: false }), user: identity.id };
 }
 
-type FixtureHead = RegistrationHead & { policy: unknown; incarnation: string };
+type FixtureHead = RegistrationHead & { policyVersion: number; policy: unknown; incarnation: string };
 async function seedFixtureHead(manager: JetStreamManager, kv: KV, space: string, stream: string, subject: string, incarnation: string) {
   const info = await manager.streams.add({ name: stream, subjects: [subject], storage: StorageType.File,
     retention: RetentionPolicy.Limits, discard: DiscardPolicy.New, max_msgs_per_subject: 16,
     max_msg_size: 512 * 1024, deny_delete: true, deny_purge: true,
     metadata: { cotal_tag_incarnation: incarnation },
   });
-  const head: FixtureHead = { v: 1, incarnation, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: 8,
+  const head: FixtureHead = { v: 1, policyVersion: 1, incarnation, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: 8,
     members: { [memberKey]: "interval-1" }, agents: { [agent.lifecycle]: agentLink }, registrations: {}, fence: 0, policy,
   };
   await kv.put("entry.v1", JSON.stringify(head), { previousSeq: 0 });
@@ -149,7 +149,7 @@ async function decide(fixture: Fixture, original: Creator, basis: Awaited<Return
     const application = await fixture.ordered(() => continueOriginalChannelTagEntry(fixture.authority, original));
     return { kind: "entry-only", application };
   }
-  return decisionModule.decideChannelTagWrite(original, basis, fixture.ordered);
+  return decisionModule.decideChannelTagWrite(original, basis, (run) => fixture.ordered(() => run(fixture.authority.owner)));
 }
 
 function assertAfter(before: Awaited<ReturnType<Fixture["read"]>>, after: Awaited<ReturnType<Fixture["read"]>>,
