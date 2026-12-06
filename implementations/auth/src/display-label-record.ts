@@ -1,4 +1,5 @@
-import { assertValidChannel, callerRailTokens, isConcreteChannel, isIssuedCaller, type EpCaller } from "@cotal-ai/core";
+import { assertValidChannel, callerRailTokens, isConcreteChannel, isIssuedCaller, validDisplayLabel, type EpCaller } from "@cotal-ai/core";
+export { validDisplayLabel };
 
 export const DISPLAY_LABEL_KIND = "channel-display-labels";
 export const DISPLAY_LABEL_LIMIT = 64;
@@ -6,7 +7,7 @@ export const DISPLAY_LABEL_LIMIT = 64;
 export type DisplayLabelEdit = { kind: "add" | "remove" | "set"; tag: string };
 export type DisplayLabelTarget = { kind: string; channel?: string };
 
-type AuditPrincipal = { kind: "endpoint-caller"; owner: string; actor: string; uid: string; generation?: string };
+type AuditPrincipal = { kind: "endpoint-caller" | "person" | "agent"; owner: string; actor: string; uid: string; generation?: string };
 export type DisplayLabelRecord = {
   kind: typeof DISPLAY_LABEL_KIND;
   v: 1;
@@ -21,10 +22,6 @@ export function displayLabelChannel(target: DisplayLabelTarget): string | undefi
   if (typeof target.channel !== "string") return undefined;
   try { return isConcreteChannel(assertValidChannel(target.channel)) ? target.channel : undefined; }
   catch { return undefined; }
-}
-
-export function validDisplayLabel(label: unknown): label is string {
-  return typeof label === "string" && /^[a-z0-9][a-z0-9_-]{0,63}(?::[a-z0-9][a-z0-9_-]{0,63})?$/.test(label);
 }
 
 export function nextLabels(labels: string[], edit: DisplayLabelEdit): string[] {
@@ -59,7 +56,8 @@ function validAudit(value: unknown, labels: string[]): boolean {
     return false;
   }
   const p = object(audit.principal);
-  if (!p || p.kind !== "endpoint-caller" || typeof p.owner !== "string" || typeof p.actor !== "string" || typeof p.uid !== "string") return false;
+  if (!p || (p.kind !== "endpoint-caller" && p.kind !== "person" && p.kind !== "agent") ||
+    typeof p.owner !== "string" || typeof p.actor !== "string" || typeof p.uid !== "string") return false;
   const { owner, actor, uid, generation } = p;
   const issued = Object.hasOwn(p, "generation");
   if (Object.keys(p).length !== (issued ? 5 : 4) || (issued && typeof generation !== "string")) return false;

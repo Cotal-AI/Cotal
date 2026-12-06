@@ -62,6 +62,8 @@ export interface EpServeIdentity {
 export interface EpServeContext {
   identity: EpServeIdentity;
   subject: ParsedEpRequest;
+  /** The broker-delivered request subject. */
+  requestSubject?: string;
   request: EndpointRequest;
   /** This process's `performance.now()` when the request arrived, taken before validation. A
    *  host measures a request budget against it in this process only: it is never persisted, sent,
@@ -694,7 +696,7 @@ export function serveEndpoint(
     },
     context: ({ parsed, env, def, subject, original, receivedAtMonotonicMs, obligations, replyFits }) => {
       const ctx: EpServeContext = {
-        identity, subject: parsed, request: env, receivedAtMonotonicMs,
+        identity, subject: parsed, requestSubject: subject, request: env, receivedAtMonotonicMs,
         ...(obligations !== undefined ? { obligations } : {}),
         replyFits,
       };

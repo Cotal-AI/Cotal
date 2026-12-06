@@ -7,6 +7,7 @@ import { decodeDisplayLabelRecord, type DisplayLabelRecord } from "./display-lab
 const MAX_WIRE_BYTES = 16_384;
 const STREAM_MESSAGE_TOO_LARGE = 10054;
 const encoder = new TextEncoder();
+export const displayLabelBucket = (space: string) => `cotal_display_labels_${space}`;
 
 type Store = {
   kv: KV;
@@ -16,7 +17,7 @@ type Store = {
 export async function openDisplayLabelBucket(nc: NatsConnection, space: string): Promise<Store> {
   if (typeof space !== "string" || space.length === 0 || token(space) !== space)
     throw new Error("display labels: invalid-space");
-  const bucket = `cotal_display_labels_${space}`;
+  const bucket = displayLabelBucket(space);
   const name = `KV_${bucket}`;
   const subject = `$KV.${bucket}.>`;
   const expected = {

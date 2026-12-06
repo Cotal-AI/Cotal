@@ -73,8 +73,8 @@ import { resolve } from "node:path";
 import { type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { CotalEndpoint, isDerivedOwner, deprovisionAgent, fenceLifecycleAcl, dlvDurable, dlvStream, dmDurable, dmStream, isChannelFamily, isConcreteChannel, provisionAgentDurables, contractRefToHex, contractStoreContext, fetchContractArtifact, verifyClusterManifest, verifyClusterRoot, admissionMediatorGrants, assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, EpEnvelopeError, ensureAuthorityStores, epAuthBucket, mintCreds, newIdentity, parseEndpointGate, parseServiceSpec, readRunAdmission, readSvcRecordLeader, recordSpecKey, RECORD_KINDS, remoteManagerServePrincipal, retirementFrontierStreams, serveIssuanceGateKv, STANDING_RENEWABLE_TTL_SEC, holdIssuerSession, parseActorLedgerSource, type IssuedSourceRef, type IssuerSession, DEV_OWNER, mintLifecycleUid, principalKey, registerServiceInstance, registerServingInstance, type EpErrorCode, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAuthorityRequest, type RemoteManagerMaintenanceRequest, type RemoteRetainedAgentValidationRequest, type SecretStore, type SpaceAuth, type EpServeGrant } from "@cotal-ai/core";
-import { createAuthInstanceIdentity, type ManagerInstanceIdentity } from "@cotal-ai/workspace";
+import { CotalEndpoint, isDerivedOwner, deprovisionAgent, fenceLifecycleAcl, dlvDurable, dlvStream, dmDurable, dmStream, isChannelFamily, isConcreteChannel, provisionAgentDurables, contractRefToHex, contractStoreContext, fetchContractArtifact, verifyClusterManifest, verifyClusterRoot, admissionMediatorGrants, assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, EpEnvelopeError, ensureAuthorityStores, epAuthBucket, mintCreds, newIdentity, parseEndpointGate, parseServiceSpec, readRunAdmission, readSvcRecordLeader, recordSpecKey, RECORD_KINDS, remoteManagerServePrincipal, retirementFrontierStreams, serveIssuanceGateKv, STANDING_RENEWABLE_TTL_SEC, holdIssuerSession, parseActorLedgerSource, type IssuedSourceRef, type IssuerSession, DEV_OWNER, principalKey, registerServiceInstance, type EpErrorCode, type RemoteManagedAgentEnrollmentRequest, type RemoteManagedAgentEnrollmentResult, type RemoteManagerAdminAuthorizationRequest, type RemoteManagerAuthorityRequest, type RemoteManagerMaintenanceRequest, type RemoteRetainedAgentValidationRequest, type SecretStore, type SpaceAuth } from "@cotal-ai/core";
+import type { ManagerInstanceIdentity } from "@cotal-ai/workspace";
 import { type ManagerAuthorityHolder } from "./platform-control.js";
 import { OwnedConnections, type AuthNativeConnection, type AuthServiceClosed } from "./owned-connections.js";
 import { calloutAuthority, managerGateReads } from "./callout-authority.js";
@@ -111,7 +111,7 @@ import { joinOrStartRetirement, openAuthAdminListener, type RetirementFlights } 
 import { registerSelfAuthorizedInstance } from "./service-registration.js";
 import { openAuthRegistry } from "./registry-host.js";
 import { type RegistryService } from "@cotal-ai/core";
-import { AUTH_SERVICE_ENDPOINT, authClusterArtifacts, authContractArtifactValues } from "./auth-service-contract.js";
+import { openDisplayLabelService, registerAuthSurface } from "./display-label-service.js";
 import { drainTargetForEndpoint, openAdmissionMediator } from "./admission-mediator.js";
 import {
   findActorUnified,
@@ -120,7 +120,6 @@ import {
 } from "./ledger.js";
 import {
   AUTH_PROVIDER_NAME,
-  claimAuthInstanceIdentity,
   dataAccountAuth,
   type ServiceKeys,
 } from "./store.js";
@@ -436,39 +435,6 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   unwind.push(() => writer.close());
   await ensureAuthorityStores(await jetstreamManager(writer.nc), new Kvm(writer.nc), space);
   const registry = await openLifecycleRegistry(writer.nc, space);
-  // #399 M2: register the auth plane itself as an ordinary `auth` service endpoint — the SAME
-  // §13.7 registration ceremony the manager runs (`manager.ts:6562-6690`), before the listener
-  // below serves a single request. The persisted instance id + serve nkey (in `identityRoot`,
-  // hardened the way the manager's own instance identity is, or in a hosted context's store) so a
-  // restart re-registers the SAME instance: `registerServiceInstance` advances the process epoch
-  // on a re-registration and fences the predecessor; a first registration stays at epoch 0.
-  let authServeInstanceId: string;
-  let authServeGrant: EpServeGrant;
-  {
-    const mint = () => ({ instanceId: mintLifecycleUid(), serveIdentity: newIdentity() });
-    const authIdentity = opts.identityStore
-      ? await claimAuthInstanceIdentity(opts.identityStore, space, opts.identityRoot, mint)
-      : createAuthInstanceIdentity(opts.identityRoot, space, mint);
-    const iid = authIdentity.instanceId;
-    const artifacts = authClusterArtifacts();
-    const values = [...authContractArtifactValues(), artifacts.document, artifacts.manifest];
-    const regClient = await openAuthorityClient({ onConnection,
-      server, space, dataAccount, label: `cotal:auth-registration:${space}`,
-      grants: (id) => registrationExecutorGrants(space, id, AUTH_SERVICE_ENDPOINT, iid),
-      log,
-    });
-    try {
-      const { grant } = await registerSelfAuthorizedInstance(regClient.nc, {
-        space, endpoint: AUTH_SERVICE_ENDPOINT, instanceId: iid,
-        principal: principalKey(DEV_OWNER, authIdentity.serveIdentity.id).key,
-        clusterDigest: artifacts.closureDigest, artifacts: values,
-      }, registerServingInstance);
-      authServeInstanceId = iid;
-      authServeGrant = grant;
-    } finally {
-      await regClient.close();
-    }
-  }
   const reader = await openSupervisedConnectReader({ onConnection, server, space, dataAccount, log });
   unwind.push(() => reader.close());
   // The typed remote-manager issuer is a distinct self-minted connection. It adds only the
@@ -611,7 +577,11 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   // stays with the plane's own registry + retirement deps (the drain rides the ONE sealed records
   // scanner exactly like the boot resume); the listener only authorizes (subject attribution +
   // the FRESH space-manager-lease holder check) and dispatches.
-  const authAdmin = await openAuthAdminListener({ onConnection, server, space, dataAccount, reg: barrierReg, retirement, barrierFlight: retirementFlights, instanceId: authServeInstanceId, epoch: authServeGrant.epoch, grant: authServeGrant, log });
+  const labelWiring = { onConnection, server, space, dataAccount, log };
+  const labels = await openDisplayLabelService({ ...labelWiring, dir: opts.dir, issuer, registry: barrierReg, reader: () => reader.current(), refuse: () => refuseIfFenced() });
+  unwind.push(labels.close);
+  const { grant: authServeGrant } = await registerAuthSurface(labelWiring, opts.identityRoot, opts.identityStore);
+  const authAdmin = await openAuthAdminListener({ ...labelWiring, reg: barrierReg, retirement, barrierFlight: retirementFlights, instanceId: authServeGrant.instanceId, epoch: authServeGrant.epoch, grant: authServeGrant, labels: labels.handlers });
   unwind.push(() => authAdmin.close());
   if (opts.registry !== undefined) {
     unwind.push(async () => { await registryHost?.close(); });
@@ -1171,10 +1141,11 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       await serviceHost?.close();
       await closeEffects();
       await calloutWriter?.close();
-      await issuer.close();
       await discoveryClient?.close();
       const scannerFlight = closeScanners ??= (async () => {
         await authAdmin?.close();
+        await labels.close();
+        await issuer.close();
         const results = await Promise.allSettled([reader.close(), recordsScanner.close(), scanner.close()]);
         const errors = results.filter((r): r is PromiseRejectedResult => r.status === "rejected").map((r) => r.reason);
         if (errors.length) throw new AggregateError(errors, "auth scan-capable clients failed to close");

@@ -231,6 +231,8 @@ export async function invokeCommand(
     /** The issued caller this one call rides, in place of the describe's: a registry listing rides
      *  its listing generation (SPEC 13.15). It must name the describe's triple. */
     caller?: IssuedCaller;
+    /** Stay on the class rail even if the broker refuses the publish. */
+    noInstanceRepair?: boolean;
     /** Size the args inside each attempt against that attempt's own frame (see {@link EpArgsFit}). */
     fitArgs?: EpArgsFit;
   },
@@ -324,7 +326,7 @@ export async function invokeCommand(
     // holds just the `inst` rail of the instance it names, and this handle's describe already reached
     // an instance, attested by the broker. So the same bound request goes once to that instance's
     // rail; a credential without that row is refused there too, and that refusal stands.
-    if (!(e instanceof EpEnvelopeError) || e.code !== "permission-denied" || e.outcome !== "not-executed" || deadline <= Date.now()) throw e;
+    if (opts.noInstanceRepair || !(e instanceof EpEnvelopeError) || e.code !== "permission-denied" || e.outcome !== "not-executed" || deadline <= Date.now()) throw e;
     return call({ mode: "inst", instanceId: service.responder.instanceId, epoch: service.responder.epoch });
   }
 }

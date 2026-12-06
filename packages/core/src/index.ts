@@ -17,6 +17,8 @@ export * from "./registry-contract.js";
 export * from "./agent-endpoint.js";
 export * from "./agent-command-list.js";
 export * from "./registry-client.js";
+export * from "./display-label-client.js";
+export * from "./display-label-contract.js";
 export type { RegistryService, RegistryServiceHandle, RegistryServiceInputs } from "./registry-service.js";
 export * from "./endpoint-envelope.js";
 export * from "./endpoint-records.js";

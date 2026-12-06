@@ -1,0 +1,28 @@
+import { DISPLAY_LABEL_COMMANDS, TAGS_CAPABILITY } from "./endpoint-grants.js";
+import { serviceContractTable } from "./schema-profile.js";
+import { MAX_CHANNEL_LENGTH } from "./subject-grammar.js";
+
+const channel = { type: "string", minLength: 1, maxLength: MAX_CHANNEL_LENGTH, pattern: "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$" };
+const bare = { type: "string", maxLength: 64, pattern: "^[a-z0-9][a-z0-9_-]{0,63}$" };
+const valued = { type: "string", maxLength: 129, pattern: "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$" };
+const tag = { anyOf: [bare, valued] };
+const labelVersion = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
+
+function closed(properties: Record<string, unknown>) {
+  return { type: "object", additionalProperties: false, required: Object.keys(properties), properties };
+}
+
+export const displayLabelRows = (Object.keys(DISPLAY_LABEL_COMMANDS) as Array<keyof typeof DISPLAY_LABEL_COMMANDS>).map((action) => {
+  const name = DISPLAY_LABEL_COMMANDS[action];
+  return {
+    name, handler: name, capability: TAGS_CAPABILITY, targeted: false,
+    input: closed(action === "list" ? { channel } : { channel, tag: action === "set" ? valued : tag }),
+    output: closed(action === "list"
+      ? { channel, labelVersion, labels: { type: "array", items: tag, maxItems: 64, uniqueItems: true } }
+      : { channel, labelVersion, status: { type: "string", enum: ["stored", "unchanged"] } }),
+  };
+});
+
+export type DisplayLabelCommand = typeof DISPLAY_LABEL_COMMANDS[keyof typeof DISPLAY_LABEL_COMMANDS];
+
+export const DISPLAY_LABEL_CONTRACTS = serviceContractTable(displayLabelRows).contracts;

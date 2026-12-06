@@ -3,9 +3,9 @@ import { eventPayloadReadSubjects, eventPayloadStream, eventPayloadSubject } fro
 import { EVENT_CHANNEL_PREFIX } from "./event-channel.js";
 import { spacePrefix, chatSubject, chatWildcard, assertValidChannel, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
 import { LIVENESS_PLANES } from "./liveness.js";
-import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, ARTIFACTS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow } from "./endpoint-grants.js";
+import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow } from "./endpoint-grants.js";
 import { epcStreamName } from "./endpoint-binding.js";
-import { epCallerReplyFilter, AUTH_ENDPOINT, EP_CMD_RETIRE_LIFECYCLE, type EpCaller } from "./endpoint-subjects.js";
+import { assertGeneration, epCallerReplyFilter, AUTH_ENDPOINT, EP_CMD_RETIRE_LIFECYCLE, type EpCaller } from "./endpoint-subjects.js";
 import { acceptedReadGrant } from "./issued-authority.js";
 import { REGISTRY_ENDPOINTS_GRANT } from "./registry-contract.js";
 import { runDriverGrants, runMediatorGrants, runOperatorGrants } from "./run-driver-grants.js";
@@ -149,6 +149,18 @@ function addArtifactsCapabilityRows(space: string, opts: MintOpts, caller: EpCal
   for (const s of rows.sub) if (!sub.includes(s)) sub.push(s);
 }
 
+function addAgentListingRows(space: string, opts: MintOpts, caller: EpCaller, pub: string[], sub: string[]): void {
+  if (!opts.listing) return;
+  const rows = listingGrantRows(space, caller, opts.listing);
+  pub.push(...rows.pub);
+  sub.push(...rows.sub);
+  if (opts.displayLabels) {
+    const issued = { ...caller, generation: assertGeneration(opts.listing.generation) };
+    for (const command of Object.values(DISPLAY_LABEL_COMMANDS))
+      pub.push(...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command }, issued));
+  }
+}
+
 /** The roles whose task queue an agent credential binds: its own role, and the role of each
  *  `role:<r>` token in its capabilities, which lets it hand that role on (SPEC 13.15). */
 export function taskRoles(role: string | undefined, capabilities: readonly string[] | undefined): string[] {
@@ -224,6 +236,8 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     throw new Error(`permissionsFor: a listing generation rides the agent and manager-caller views only, not "${profile}" (SPEC 13.15)`);
   if (opts.listing && opts.issued)
     throw new Error("permissionsFor: an issued credential lists under its own generation; a listing generation beside it is refused (SPEC 13.15)");
+  if (opts.displayLabels && (profile !== "agent" || !opts.listing || !opts.ledgerKind || !opts.capabilities?.includes(TAGS_CAPABILITY)))
+    throw new Error("permissionsFor: display labels require a ledger-backed user callout mint with tags and a listing generation");
   if (opts.ledgerKind !== undefined) {
     if (profile !== "agent" && profile !== "manager-caller")
       throw new Error(`permissionsFor: ledgerKind marks an agent or manager-caller mint of a ledger row, not "${profile}" (SPEC 13.21)`);
@@ -673,11 +687,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // The registry's listing question rides the issued rail (SPEC 13.20): under the credential's own
   // generation when its issuance carries it, else under a listing generation.
   if (opts.issued?.listing) pubAllow.push(...epRequestGrantRows(space, REGISTRY_ENDPOINTS_GRANT, epCaller));
-  if (opts.listing) {
-    const rows = listingGrantRows(space, epCaller, opts.listing);
-    pubAllow.push(...rows.pub);
-    epSub.push(...rows.sub);
-  }
+  addAgentListingRows(space, opts, epCaller, pubAllow, epSub);
   // BOTH HALVES OF THE ROLLUP, NOT JUST `pub`. `epCallerGrantRows` returns `{pub, sub}` and its
   // `sub` is the per-goal progress row its own docblock promises: "a goal-bearing capability
   // (spawn/launch) adds ONE per-endpoint epGoalProgressGrantRow - the caller may follow its OWN

@@ -598,6 +598,8 @@ export interface MintOpts {
    *  for every row and gains exactly {@link listingGrantRows}. `agent` and `manager-caller` only,
    *  and never beside {@link MintOpts.issued}, whose own generation carries the listing. */
   listing?: ListingBinding;
+  /** Adds display-label callers to a generation issued by the ordinary user-auth callout. */
+  displayLabels?: true;
   /** The issuer handles a static `agent` mint decides its listing generation over. The horizon is
    *  the credential's own expiry, so a mint with no expiry gets no listing generation. */
   listingSeam?: ListingSeam;

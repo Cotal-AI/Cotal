@@ -310,8 +310,8 @@ try {
   check("interactive lifecycle retirement refuses a UID other than the current actor row",
     retireWrongUid.status === 409 && wrongUidBody?.outcome === "not-executed", wrongUidBody);
   // The --full grant covers the persona that up actually wrote; an explicit scope still narrows it.
-  check("--full grant takes the full envelope, scope spawn, run and role:default",
-    field(grant.out, "May read", ">") && field(grant.out, "May post", ">") && field(grant.out, "Capabilities", "spawn, run, role:default"), grant.out);
+  check("--full grant takes the full envelope, scope spawn, run, tags and role:default",
+    field(grant.out, "May read", ">") && field(grant.out, "May post", ">") && field(grant.out, "Capabilities", "spawn, run, tags, role:default"), grant.out);
   const shippedDefault = loadLaunchPersonaFile(join(root, ".cotal", "agents", "default.md"));
   const defaultIdentity = newIdentity();
   const defaultLifecycle = mintLifecycleUid();

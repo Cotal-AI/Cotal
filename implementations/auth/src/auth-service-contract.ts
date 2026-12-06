@@ -11,9 +11,11 @@
 import {
   buildClusterArtifacts,
   buildClusterDocument,
+  displayLabelRows,
   serviceContractTable,
   type ClusterDocument,
   type ContractClosureManifest,
+  type DisplayLabelCommand,
   type EpAuthzMode,
   type EpCommandDef,
   type EpServeContext,
@@ -71,6 +73,7 @@ interface CommandRow {
 
 const ROWS: CommandRow[] = [
   { name: "retire-lifecycle", capability: "auth.admin", input: RETIRE_LIFECYCLE_INPUT_SCHEMA, output: RETIRE_LIFECYCLE_OUTPUT_SCHEMA, targeted: true, modes: ["exact"], handler: "retireLifecycle" },
+  ...displayLabelRows,
 ];
 
 const TABLE = serviceContractTable(ROWS);
@@ -84,9 +87,9 @@ export const AUTH_CONTRACTS = TABLE.contracts;
 export const authContractArtifactValues = TABLE.artifactValues;
 
 /** The §13.7 cluster DOCUMENT: the content-addressed authority for the auth plane's served
- *  command surface. Revision 1: the single `retire-lifecycle` command. */
+ *  command surface. Revision 2 adds channel display labels. */
 export function authClusterDocument(): ClusterDocument {
-  return buildClusterDocument(AUTH_CLUSTER_URN, 1, ROWS);
+  return buildClusterDocument(AUTH_CLUSTER_URN, 2, ROWS);
 }
 
 /** The two-digest §13.7 content addressing for the auth document: both artifacts publish to the
@@ -105,9 +108,9 @@ export function authClusterArtifacts(): {
  *  (broker-authenticated subject shape beside the validated args/target); returns the command's
  *  output value (the compiled output contract validates it at the serve boundary). Kept as a
  *  narrow interface so the contract module stays broker-free. */
-export interface AuthServiceHandlers {
+export type AuthServiceHandlers = Record<DisplayLabelCommand, (ctx: EpServeContext) => unknown | Promise<unknown>> & {
   retireLifecycle(ctx: EpServeContext): unknown | Promise<unknown>;
-}
+};
 
 /** Build the `EpCommandDef[]` `serveEndpoint` consumes. */
 export function authCommandDefs(handlers: AuthServiceHandlers): EpCommandDef[] {
