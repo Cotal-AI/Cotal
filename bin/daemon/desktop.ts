@@ -9,7 +9,7 @@ import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMe
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
-import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
+import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemonIdentity, startInstalled, stopInstalled } from "./install.js";
 import { InvalidServiceReceipt } from "./install-receipt.js";
 import { holdServiceAgents, manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
@@ -236,11 +236,10 @@ function readServiceLogTail(state: string): { text: string; truncated: boolean }
 
 /** The status field that offers Repair: present only when another Cotal installation runs the
  *  background service. A daemon cannot know which installation reads it, so the app's bridge adds it. */
-function ownershipRecovery(paths: QueryOptions["paths"], home: string | undefined): { recovery?: { reason: "another-installation"; owner: ServiceOwner } } {
+export function ownershipRecovery(paths: Pick<QueryOptions["paths"], "state">, home: string | undefined, readIdentity = installedDaemonIdentity): { recovery?: { reason: "another-installation"; owner: ServiceOwner } } {
   try {
-    if (!preflightInstalledDaemon(paths, home)) return {};
-    const identity = installedDaemonIdentity(paths, home);
-    return identity.same ? {} : { recovery: { reason: "another-installation", owner: installationOwner(identity.installedEntry) } };
+    const identity = preflightInstalledDaemonIdentity(paths, home, undefined, readIdentity);
+    return !identity || identity.same ? {} : { recovery: { reason: "another-installation", owner: installationOwner(identity.installedEntry) } };
   } catch { return {}; }
 }
 
