@@ -200,7 +200,7 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
   };
   return { authority, pinnedStore, openOptions, inspector, manager, js, stream, subject, read, register, editFixtureHead, call, ordered, close,
     projections, relinquished, releases: () => releases, withholdHistory: () => { history = false; }, routeTo: (requester: Requester | null) => { safe = requester; },
-    loseOwner: () => { selectionOwner = null; }, abandoned, editPolicyHere,
+    loseOwner: () => { selectionOwner = null; }, abandoned, editPolicyHere, editHere,
     editPolicy: (patch: PolicySeed) => ordered(() => editPolicyHere(patch)),
     beforeHandoff: (callback: NonNullable<typeof beforeRelease>) => { beforeRelease = callback; },
     setVisibility: (next: Visibility) => { visibility = next; },

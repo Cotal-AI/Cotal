@@ -111,6 +111,7 @@ function supported(base: BaseSupport): boolean {
 
 export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evidence: ChannelTagDecisionEvidence,
   expected: string, preliminary: { revision: string | null; position: number },
+  phase: "prepare" | "revised" = "prepare",
 ): GateResult {
   const { snapshot, writer } = cut;
   const at = snapshot.head.now!;
@@ -145,6 +146,7 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
   if (rules && !rules.complete) return stop("K");
   if (policy.revision === null) return stop("K");
   if (expected !== policy.revision) return stop("S");
+  if (phase === "revised") return "unresolved";
   if (edit === "new") {
     const count = countOwnerAssignments(policy, cut, evidence, owner);
     if (count === undefined) return stop("K");

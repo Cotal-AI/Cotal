@@ -162,6 +162,7 @@ export const stagingCells = [
   ["G6 mixed holds all new gains and preserves independent rights", mixed],
   ["G6 partial installs fence and clean only owned holds", partialInstalls],
   ["G6 first-use change beats unreadability", firstUse],
+  ["G6 revision movement uses the current early gates", revisionMovement],
 ] as const;
 
 function mixedInventory() {
@@ -280,6 +281,53 @@ async function firstUse(broker: HostedAuthFixture, account: HostedAuthAccount) {
         ...intents.map((control) => ["acquire", control, operation]), ["generations"], ...intents.map((control) => ["inspect", control]),
         ...owned.map((control) => ["retire", control, operation])]);
       await assertNoEdit(f, before, 1);
+    } finally { await f.close(); }
+  }
+}
+
+async function revisionMovement(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { controls, profile, rules, grants } = mixedInventory();
+  for (const variant of ["stale", "blocker", "unknown", "form"] as const) {
+    const trace: Trace[] = [];
+    let active = false;
+    let moved: Awaited<ReturnType<Fixture["read"]>> | undefined;
+    const paths = pathAuthority(trace);
+    const intents = variant === "form" ? controls.slice(0, 1) : controls;
+    const gate6 = { ...paths, acquire: async (...args: Parameters<typeof paths.acquire>) => {
+      const installed = await paths.acquire(...args);
+      if (args[1].placement === intents.at(-1)?.placement && args[1].kind === intents.at(-1)?.kind) {
+        active = true;
+        await f.editPolicyHere({ revision: variant === "unknown" ? null : "8", rules: [...rules, rule("03")] });
+        moved = await f.read();
+      }
+      return installed;
+    } };
+    const { f } = await effectFixture(broker, account, { profiles: [profile], rules, grants, childOwner: alice.id, guarantee: emptyGuarantee,
+      extraEvidence: { gate6, formTags: () => ({ persona: !active, global: true, generation: active ? "form-2" : "form-1" }),
+        delegationFacts: (row) => ({ recordedSideAuthority: variant !== "blocker" || row.id !== "03", entireReachAuthority: true,
+          eligibleFutureReachAuthority: true }) } });
+    try {
+      const original = await f.register(variant === "form" ? agent : alice, "7");
+      const basis = await pin(f), before = await f.read();
+      const operation = operationOf(f, original, before);
+      const seen = await decide(f, original, basis);
+      assert(moved);
+      const reason = { stale: "S", blocker: "B", unknown: "K", form: "P" }[variant] as "S" | "B" | "K" | "P";
+      const terminal = { kind: "stop", reason, ...(variant === "form" ? { phase: "before-target" } : { phase: "projected", ceiling: "cap-2" }),
+        revision: variant === "unknown" ? null : "8", at: moved.head.now, predecessor: moved.position,
+        ...(variant === "blocker" ? { blocker: { id: "03", incarnation: "rule-03" } } : {}) };
+      const application = reason === "B" ? { kind: "reply", reply: { v: 1, id: original.transportId, ok: false, error: {
+        code: "permission-denied", message: "tag edit blocked by rule 03", outcome: "not-executed",
+        details: [{ kind: "ai.cotal.access.tag-edit-rule", ruleId: "03" }],
+      } } } : reply(original.transportId, reason);
+      assert.deepEqual(seen, { kind: "stopped", reason, terminal, application });
+      assert.deepEqual(await f.read(), { position: moved.position + 1, head: { ...moved.head, fence: moved.head.fence + 1, registrations: {
+        [original.key]: { ...moved.head.registrations[original.key], terminal },
+      } } });
+      assert.deepEqual(trace, [["generations"], ...intents.map((intent) => ["register", intent, operation]),
+        ...intents.map((intent) => ["acquire", intent, operation]), ...intents.map((intent) => ["inspect", intent]),
+        ...intents.map((intent) => ["retire", intent, operation])]);
+      await assertNoEdit(f, moved, 1);
     } finally { await f.close(); }
   }
 }
