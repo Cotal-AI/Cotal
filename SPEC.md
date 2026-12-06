@@ -3038,8 +3038,8 @@ A responder MAY distribute its scatter and instance rails within a queue group n
 forms, one more token, the caller's issued `<generation>` (32 lowercase hex characters), placed
 between `<uid>` and `<nonce>` on every request and reply form. The legacy `ep.` rail and the
 `ep.v1.` rail are disjoint subject spaces at the broker: an issued credential holds rows on the
-versioned rail only, a legacy credential holds rows on the legacy rail only, and an endpoint
-serves both. A responder derives the reply subject from the authenticated request subject on
+versioned rail only, a legacy credential holds rows on the legacy rail except for the listing
+generation grants in §13.15, and an endpoint serves both. A responder derives the reply subject from the authenticated request subject on
 whichever rail it arrived, generation included. `v1` versions the rail encoding, not the
 protocol.
 
@@ -6068,8 +6068,8 @@ issuance never retries on the legacy rail. The `agent` profile and every other v
 apart from a listing generation's rows (below).
 
 **Listing issuance.** A credential on the legacy rail MAY carry one **listing generation**. It lets
-the credential ask the registry's `endpoints` question (§13.20) and nothing else on the versioned
-rail. The issuer adds three rows: the request publish for `registry` `endpoints` on the `one` route
+the credential ask the registry's `endpoints` question (§13.20) on the versioned rail. The issuer
+adds three baseline rows: the request publish for `registry` `endpoints` on the `one` route
 of `ep.v1` under the listing generation, the reply subscribe on that caller's own `ep.v1` reply rail,
 and the per-key `DIRECT.GET` of the listing's accepted row. That row's token is the first 32
 lowercase hex characters of SHA-256 over `"cotal.listing.v1\0"`, the connection id, `"\0"`, and the
@@ -6088,6 +6088,11 @@ credential MAY instead carry the `endpoints` request row on its own generation. 
 fixed at its first issuance, so a renewal of a credential issued without it stays byte-identical.
 An issued credential without that row has no listing generation either. A client reports any
 credential whose `endpoints` request publish the broker refuses as having no listing binding.
+
+For channel display labels (§13.24), an ordinary user-auth credential with `tags` also holds the
+four `auth` label request rows on that listing generation. The generation binds the exact actor
+grant and root credential. Reuse requires matching sources as well as an identical ceiling.
+Static credentials and elevated user-auth views do not receive the label request rows.
 
 **Platform-owned user supervisor.** A trusted host composition MAY issue the closed manager-service
 registration material for one ordinary derived owner without that owner's IdP proof. This is an
@@ -8069,6 +8074,47 @@ line in the daemon's log; no audit stream carries it.
 - `pin` has no quota in this revision; a mesh's admission hook decides any limit.
 - The daemon's data credential reads the index buckets by a body-selected leader read and the chat
   stream by sequence for `confirm-attach`; both reads are sealed in one module each.
+
+---
+
+### 13.24 Channel display labels
+
+Display labels are shared metadata for one concrete channel name in one user-auth space. They
+are stored separately from access policy. No access rule reads a display label. Open and static
+credential spaces do not serve display labels.
+
+Revision 2 of `ai.cotal.auth` serves four untargeted, ephemeral commands with a reply expected:
+
+| Command | Input | Success data |
+| --- | --- | --- |
+| `label-add` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-remove` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-set` | `{channel, tag}` | `{channel, labelVersion, status}` |
+| `label-list` | `{channel}` | `{channel, labelVersion, labels}` |
+
+The shapes are closed. A tag is `name` or `name:value`. Each component matches
+`[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the valued form and replaces all valued labels
+with the same name. A bare label of that name remains independent. `label-list` returns distinct
+labels in lexical order and refuses an absent channel. A label record alone does not make a
+channel exist.
+
+`labelVersion` starts at zero and advances once per committed edit to that channel. A mutation
+reports `stored` or `unchanged`. Adding an existing label and removing an absent label are
+unchanged. A channel can hold up to 64 labels; a write over the byte bound is refused as a display
+label limit. Display label records do not expire. A channel removed without purge and created
+again under the same name shows its labels. History purge does not yet clear labels.
+
+The ordinary user-auth callout grants the four request subjects on the credential's issued
+listing generation (§13.15) when its signed scope includes `tags`. The handler checks that the
+broker-authenticated caller has a live user-auth grant and `tags`. It checks channel read against
+both the current grant and issued subscribe permissions. It checks all three before an admission
+and again before the reply. Revocation blocks new admissions; an edit already admitted may still commit afterward.
+If the final check refuses, a committed label and its audit entry remain.
+
+Each edit and its audit entry commit together. The audit identifies the credential's verified
+person or managed agent incarnation; callers cannot supply attribution. The four commands have no
+operation ID and no replay. Clients MUST NOT rerun a mutation whose outcome is unknown. They can
+request a fresh list under current authority.
 
 ---
 

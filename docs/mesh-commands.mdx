@@ -5253,11 +5253,15 @@ Output schema:
 
 ## auth
 
-Cluster `ai.cotal.auth`, revision 1. 1 commands.
+Cluster `ai.cotal.auth`, revision 2. 5 commands.
 
 | Command                                      | Capability   | Class     | Target modes |
 | -------------------------------------------- | ------------ | --------- | ------------ |
 | [`retire-lifecycle`](#auth-retire-lifecycle) | `auth.admin` | ephemeral | exact        |
+| [`label-add`](#auth-label-add)               | `tags`       | ephemeral | untargeted   |
+| [`label-remove`](#auth-label-remove)         | `tags`       | ephemeral | untargeted   |
+| [`label-set`](#auth-label-set)               | `tags`       | ephemeral | untargeted   |
+| [`label-list`](#auth-label-list)             | `tags`       | ephemeral | untargeted   |
 
 ### auth retire-lifecycle
 
@@ -5334,6 +5338,330 @@ Output schema:
       "items": {
         "type": "string"
       }
+    }
+  }
+}
+```
+
+### auth label-add
+
+Registered declaration:
+
+```json
+{
+  "name": "label-add",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:a1c792ab861997e6838fd468a87a7e28950029735d7a356a038f80e26d2f38df",
+  "outputDigest": "sha256:7aaf70c639fa3661d04e9d12d79a0c54c66d79c4e06d74d83074695b5c33b8de"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "tag"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+    },
+    "tag": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        {
+          "type": "string",
+          "maxLength": 129,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+        }
+      ]
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "labelVersion",
+    "status"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+    },
+    "labelVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "stored",
+        "unchanged"
+      ]
+    }
+  }
+}
+```
+
+### auth label-remove
+
+Registered declaration:
+
+```json
+{
+  "name": "label-remove",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:a1c792ab861997e6838fd468a87a7e28950029735d7a356a038f80e26d2f38df",
+  "outputDigest": "sha256:7aaf70c639fa3661d04e9d12d79a0c54c66d79c4e06d74d83074695b5c33b8de"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "tag"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+    },
+    "tag": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        {
+          "type": "string",
+          "maxLength": 129,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+        }
+      ]
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "labelVersion",
+    "status"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+    },
+    "labelVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "stored",
+        "unchanged"
+      ]
+    }
+  }
+}
+```
+
+### auth label-set
+
+Registered declaration:
+
+```json
+{
+  "name": "label-set",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:70fe8978279e70920f00d857e82c482dbfbf4dd28ed3ecd7874e58cbecc8e755",
+  "outputDigest": "sha256:7aaf70c639fa3661d04e9d12d79a0c54c66d79c4e06d74d83074695b5c33b8de"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "tag"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+    },
+    "tag": {
+      "type": "string",
+      "maxLength": 129,
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "labelVersion",
+    "status"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+    },
+    "labelVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "stored",
+        "unchanged"
+      ]
+    }
+  }
+}
+```
+
+### auth label-list
+
+Registered declaration:
+
+```json
+{
+  "name": "label-list",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:5ba864209f017f3e90fb79e0cbff601e2db58c4280e89ab15d4328eb77ea5ca0",
+  "outputDigest": "sha256:e0aff0abe34b34782b57d881dd2a96f831a98c4416059ece21a97170537b62c1"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "labelVersion",
+    "labels"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+    },
+    "labelVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "labels": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          {
+            "type": "string",
+            "maxLength": 129,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+          }
+        ]
+      },
+      "maxItems": 64,
+      "uniqueItems": true
     }
   }
 }

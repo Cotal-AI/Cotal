@@ -266,6 +266,14 @@ operator's view carries. Operator reads such as `slots` come only with `admin`, 
 command the view does not carry. The connection never reconnects
 on its own; `reopen` acquires again and re-checks every pin.
 
+### Channel display labels
+
+Use the signed-in person's own user-auth exchange bearer, the space's sentinel credential, and
+the registered broker and TLS settings. With that connection, use `resolveDisplayLabelCall` from
+`@cotal-ai/core` to discover `auth` and bind one call to the issued generation. The `tags` grant
+and channel read must still hold when the service handles the call. A user ID in the body cannot
+supply attribution. If an edit's outcome is unknown, offer a fresh list on the same channel.
+
 ### Goal outcomes
 
 `followGoal` submits a goal command once under an envelope id the host persisted before calling

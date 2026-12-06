@@ -691,6 +691,30 @@ login has no Direct Get row on the registry, and neither has an agent credential
 `--creds`, so the inventory scans it with a consumer that stays on the broker for five minutes after the command exits.
 
 
+## tags [#tags]
+
+```bash
+cotal tags list <channel> [--space <s>] [--server <url>] [--json | --plain]
+cotal tags add <channel> <tag> [--space <s>] [--server <url>] [--json | --plain]
+cotal tags remove <channel> <tag> [--space <s>] [--server <url>] [--json | --plain]
+cotal tags set <channel> <category:value> [--space <s>] [--server <url>] [--json | --plain]
+```
+
+Display labels are shared on user-auth meshes. You need `tags` and permission to read the channel.
+Use a concrete channel name, with an optional leading `#`. A label is `name` or `name:value`.
+Each part starts with a lowercase ASCII letter or digit and holds up to 64 letters, digits,
+underscores, or hyphens. `set` replaces all values in one category and keeps any bare label
+with that name.
+
+`list` shows sorted labels and the channel's label version. Edits report whether they saved a
+change or left the labels unchanged. A successful edit or list exits 0. A usage error exits 1,
+a refusal exits 2, and a failed request exits 5. If an edit's outcome is unknown, the command
+exits 3. Run `cotal tags list` on the same channel and space to see the current labels.
+
+An older credential needs a fresh sign-in or managed agent start after its grant includes `tags`.
+Open and static meshes do not serve display labels. Channel removal keeps labels, including when
+you purge retained history.
+
 ## history [#history]
 
 ```bash

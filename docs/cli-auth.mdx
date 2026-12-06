@@ -74,7 +74,7 @@ cotal auth redeem <private-handle-file> [--space <s>]
 |---|---|
 | default (no subcommand) | List cached provider account metadata on this machine. Does not contact the provider or prove live space access. |
 | `grants` | List authoritative local actor grants for the selected space. Filter by `--sub <subject>`. |
-| `grant <actor>` | Store an actor grant for an identity provider subject. A scoped grant needs all three of `--scope`, `--allow-subscribe` and `--allow-publish`. `--full` instead takes the wide default for every flag you leave off: all channels and the scope `spawn,run,role:default`. |
+| `grant <actor>` | Store an actor grant for an identity provider subject. A scoped grant needs all three of `--scope`, `--allow-subscribe` and `--allow-publish`. `--full` instead takes the wide default for every flag you leave off: all channels and the scope `spawn,run,tags,role:default`. |
 | `revoke <actor>` | Retire and revoke an interactive actor grant. |
 | `mint <name>` | Issue a static credential for a fixed profile (`agent`, `observer`, `admin`) or an endpoint caller (`--endpoint <class>`). Write to a `0600` file with `--out`. |
 | `revoke-credential <key\|file>` | Revoke a static credential on a stopped local stack. The broker refuses it on the next `cotal up`. |
