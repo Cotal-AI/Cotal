@@ -379,9 +379,13 @@ public static class HeldFiles {
       }
     } catch { $damaged=$true }
     if (!$damaged -and $state.phase -eq 'ready') {
-      Write-SetupStep 'handover-remove-ready'
-      Remove-Item -LiteralPath $statePath
-      'none'; Write-SetupStep 'return'; exit 0
+      if ($state.installed -and (!$owned -or $owned.foreign -or $owned.receiptDigest -cne $state.receiptDigest)) { throw 'The owned task changed during interrupted setup.' }
+      $restorePending=$state.installed -and (($state.taskEnabled -and !$owned.task.Enabled) -or ($state.running -and $owned.task.GetInstances(0).Count -eq 0))
+      if (!$restorePending) {
+        Write-SetupStep 'handover-remove-ready'
+        Remove-Item -LiteralPath $statePath
+        'none'; Write-SetupStep 'return'; exit 0
+      }
     }
     if (!$damaged -and $state.phase -eq 'preparing' -and $state.oldPid) {
       Write-SetupStep 'old-process-read'
