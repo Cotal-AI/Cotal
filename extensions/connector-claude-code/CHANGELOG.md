@@ -1,5 +1,12 @@
 # @cotal-ai/connector-claude-code
 
+## 0.198.0
+
+### Patch Changes
+
+- 1f18c48: Claude Code can recover a direct message when its acknowledgment fails. The inbox accepts the broker's redelivery, and the next hook labels the message as a possible repeat.
+- 776c8be: Claude Code can receive native Session instructions and relay streamed replies when its app cannot find Node on PATH. The command reader and its reply helpers use the same executable as the installed plugin’s MCP server.
+
 ## 0.197.1
 
 ### Patch Changes
