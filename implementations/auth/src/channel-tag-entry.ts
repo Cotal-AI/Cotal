@@ -159,7 +159,12 @@ async function create(authority: EntryAuthority, request: Scope, writer: Standin
     if (result === "unavailable") return handoff(authority, request, phase, () => "V");
     if (result === "unknown") {
       authority.relinquish({ key: coordinate, attempt, basis: snapshot.revision });
-      return handoff(authority, request, phase, () => "U");
+      return handoff(authority, request, phase, (current) => {
+        // The table leaves a verified different winner arriving within this invocation open.
+        const winner = authority.store.historyProved(current) ? current.head.registrations[coordinate] : undefined;
+        if (winner && winner.attempt !== attempt) throw new Error("Uncertain registration with a proved competing winner at handoff");
+        return "U";
+      });
     }
     snapshot = await authority.store.read();
   }

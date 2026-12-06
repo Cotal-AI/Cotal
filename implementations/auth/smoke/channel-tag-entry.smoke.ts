@@ -19,10 +19,10 @@ const credentials = await encodeUser("tag-entry-fixture", fromPublic(identity.id
   signer: fromSeed(new TextEncoder().encode(account.auth.account.signingSeed)),
 });
 const open = () => connect({ servers: broker.servers, ...standaloneConnectOpts({ creds: credsFromJwt(credentials, identity), tls: false }), reconnect: false });
-const inspector = await open();
+let inspector = await open();
 let writer = await open();
-const manager = await jetstreamManager(inspector);
-const policy = await new Kvm(inspector).create("tag_entry_policy");
+let manager = await jetstreamManager(inspector);
+let policy = await new Kvm(inspector).create("tag_entry_policy");
 const policyView = {
   revision: "9007199254740993", tags: [], rules: [{ action: "read", tag: "team:eng", target: "build" }],
   audit: [], charges: [], holds: [], reservations: [], work: [], dispatch: [],
@@ -73,7 +73,9 @@ async function fixture(capacity = 20, maxValueSize?: number) {
   };
   if ("missing" in modules) throw new Error(`no preexisting entry export: ${String(modules.missing)}`);
   const [entry, store] = modules;
-  const abandoned: Array<Parameters<typeof store.recoverChannelTagEntries>[1]> = [];
+  const abandoned: Array<Parameters<EntryAuthority["relinquish"]>[0]> = [];
+  let reconciliation: Promise<unknown> | undefined;
+  let recoverOnRelinquish = false;
   const projections: string[] = [];
   const visibility = new Map<string, "visible" | "absent" | "unknown">();
   let beforeWrite: ((issue: () => Promise<number>) => Promise<number>) | undefined;
@@ -94,7 +96,10 @@ async function fixture(capacity = 20, maxValueSize?: number) {
       projections.push(`${cut}:${channel}:${ceiling}`);
       return visibility.get(`${cut}:${channel}`) ?? "visible";
     },
-    relinquish: (attempt) => { abandoned.push(attempt); },
+    relinquish: (attempt) => {
+      abandoned.push(attempt);
+      if (recoverOnRelinquish) reconciliation = store.recoverChannelTagEntries(authority.store, attempt);
+    },
     atHandoff: async (_requester, release) => {
       const hook = beforeHandoff;
       beforeHandoff = undefined;
@@ -130,8 +135,21 @@ async function fixture(capacity = 20, maxValueSize?: number) {
   return { read, edit, call, authority, entry, store, storage, projections, visibility, abandoned,
     beforeWrite: (fn: typeof beforeWrite) => { beforeWrite = fn; },
     beforeHandoff: (fn: typeof beforeHandoff) => { beforeHandoff = fn; },
+    recoverOnRelinquish: () => { recoverOnRelinquish = true; },
+    reconciliation: () => reconciliation,
     route: (value: boolean) => { safe = value; }, history: (value: boolean) => { history = value; }, ceiling: (value: string) => { cap = value; },
-    reopen: async () => { await writer.close(); writer = await open(); kv = await new Kvm(writer).open(bucket); },
+    restart: async () => {
+      await writer.close();
+      await inspector.close();
+      await broker.stopBroker();
+      await broker.restartBroker();
+      inspector = await open();
+      writer = await open();
+      manager = await jetstreamManager(inspector);
+      policy = await new Kvm(inspector).open("tag_entry_policy");
+      kv = await new Kvm(writer).open(bucket);
+      authority.store = storage();
+    },
   };
 }
 
@@ -207,7 +225,7 @@ async function boundCells() {
     await call(observe(), "D", 0);
     assert.deepEqual(projections, []);
   });
-  await cell("DurableOnce: exact single binding across connection restart", async ({ call, read, reopen }) => {
+  await cell("DurableOnce: exact single binding across broker restart", async ({ call, read, restart }) => {
     const original = await call(args(), "registered", 1, person, 0, "first-wire-id");
     assert.equal(original.kind, "registered");
     const first = await read();
@@ -219,7 +237,7 @@ async function boundCells() {
     assert(!JSON.stringify(first).includes("first-wire-id"));
     await call(observe(), "U", 1);
     await call(args(), "U", 1);
-    await reopen();
+    await restart();
     await call(args(), "U", 1);
     assert.deepEqual(await read(), first);
   });
@@ -392,14 +410,15 @@ async function orderingCells() {
 
 const ambiguous = () => new Error("simulated ambiguous append acknowledgment");
 async function recoveryCells() {
-  await cell("LostAckWon: never reissue an uncertain append, recover the landed attempt", async ({ call, store, authority, abandoned, beforeWrite, read }) => {
+  await cell("LostAckWon: recovery starts on relinquishment without a client retry", async ({ call, abandoned, beforeWrite, beforeHandoff, read, recoverOnRelinquish, reconciliation }) => {
+    recoverOnRelinquish();
     beforeWrite(async (issue) => { await issue(); throw ambiguous(); });
-    await call(args(), "U", 1);
+    beforeHandoff(async () => { assert.equal(await reconciliation(), "reconciled"); });
+    await call(args(), "U", 1, person, 1);
+    assert.equal(await reconciliation(), "reconciled");
     const attempt = abandoned[0]!;
     assert.equal(abandoned.length, 1);
-    assert.equal(Object.values((await read()).head.registrations)[0]?.attempt, "attempt" in attempt ? attempt.attempt : undefined);
-    await call(observe(), "U", 1);
-    await store.recoverChannelTagEntries(authority.store, attempt);
+    assert.equal(Object.values((await read()).head.registrations)[0]?.attempt, attempt.attempt);
     await call(observe(), "A", 1, person, 1);
   });
   await cell("LostAckAbsent: broker fence rejects the delayed original; no abort row", async ({ call, store, authority, abandoned, beforeWrite }) => {
@@ -411,12 +430,10 @@ async function recoveryCells() {
     await call(observe(), "D", 0);
   });
   await cell("LostAckOther: recovery leaves a proved other winner untouched", async ({ call, entry, store, authority, abandoned, beforeWrite, read }) => {
-    beforeWrite(async () => {
-      const winner = await entry.enterChannelTagWrite({ ...authority, owner: "another-owner" }, { raw: enc.encode(JSON.stringify(args())), requester: person, transportId: "winner" });
-      assert.equal(winner.kind, "registered");
-      throw ambiguous();
-    });
-    await call(args(), "U", 1);
+    beforeWrite(async () => { throw ambiguous(); });
+    await call(args(), "U", 0);
+    const winner = await entry.enterChannelTagWrite({ ...authority, owner: "another-owner" }, { raw: enc.encode(JSON.stringify(args())), requester: person, transportId: "winner" });
+    assert.equal(winner.kind, "registered");
     const won = await read();
     await store.recoverChannelTagEntries(authority.store, abandoned[0]!);
     assert.deepEqual(await read(), won);

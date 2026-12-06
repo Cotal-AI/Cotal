@@ -37,6 +37,7 @@ export interface RegistrationHead {
 
 export interface RegistrationSnapshot { head: RegistrationHead; revision: number; indexProved: boolean }
 export interface ChannelTagEntryStore {
+  /** Attests non-rollback history for the snapshot used by the live-time/admission CAS. */
   historyProved(snapshot: RegistrationSnapshot): boolean;
   read(): Promise<RegistrationSnapshot | undefined>;
   append(snapshot: RegistrationSnapshot, head: RegistrationHead): Promise<"landed" | "moved" | "unavailable" | "unknown">;
@@ -79,6 +80,16 @@ function indexEntry(key: string, row: unknown): boolean {
     && (kind === "person" ? isPersonId(stableId) : kind === "agent" && isAgentId(stableId));
 }
 
+function provedIndex(head: RegistrationHead): boolean {
+  if (!object(head.registrations)) return false;
+  const attempts = new Set<string>();
+  for (const [key, row] of Object.entries(head.registrations)) {
+    if (!indexEntry(key, row) || row.fence > head.fence || attempts.has(row.attempt)) return false;
+    attempts.add(row.attempt);
+  }
+  return true;
+}
+
 function readHead(raw: unknown, space: string): RegistrationHead | undefined {
   if (!object(raw) || raw.v !== 1 || raw.space !== space || !integer(raw.fence)
     || !object(raw.members) || !object(raw.agents)) return undefined;
@@ -102,14 +113,13 @@ export function openChannelTagEntryStore(options: {
         if (!message || message.subject !== subject || message.header?.get("KV-Operation")) return undefined;
         const head = readHead(JSON.parse(decoder.decode(message.data)), options.space);
         if (!head) return undefined;
-        const indexProved = object(head.registrations) && Object.entries(head.registrations).every(([key, row]) => indexEntry(key, row));
-        return { head, revision: message.seq, indexProved };
+        return { head, revision: message.seq, indexProved: provedIndex(head) };
       } catch { return undefined; }
     },
     async append(snapshot, head) {
       try {
-        await options.kv.update(key, JSON.stringify(head), snapshot.revision);
-        return "landed";
+        const revision = await options.kv.update(key, JSON.stringify(head), snapshot.revision);
+        return integer(revision) && revision > snapshot.revision ? "landed" : "unknown";
       } catch (error) {
         if (isCasLoss(error)) return "moved";
         // These broker limits reject this publish. A timeout or generic storage failure says nothing about its append.
@@ -151,11 +161,17 @@ export async function changeRegistrationHorizon(store: ChannelTagEntryStore, hor
 }
 
 export type AbandonedAppend = { key: string; attempt: string; basis: number };
+type Recovery = AbandonedAppend | { owner: string };
+
+function recoveryRows(head: RegistrationHead, abandoned: Recovery): [string, Registration][] {
+  return Object.entries(head.registrations).filter(([key, row]) => "attempt" in abandoned
+    ? key === abandoned.key && row.attempt === abandoned.attempt : row.owner === abandoned.owner);
+}
 
 /** Call from the trusted recovery owner on relinquishment or proved owner loss. It can scan for
  * an owner independently of a request or its acknowledgment. A live different creator is untouched. */
 export async function recoverChannelTagEntries(store: ChannelTagEntryStore,
-  abandoned: AbandonedAppend | { owner: string },
+  abandoned: Recovery,
 ): Promise<"reconciled" | "owed"> {
   for (;;) {
     const snapshot = await store.read();
@@ -164,9 +180,9 @@ export async function recoverChannelTagEntries(store: ChannelTagEntryStore,
     const floor = liveFloor(head);
     // An unresolved append at its original CAS basis can still arrive, even on an empty head.
     const fenceAppend = "basis" in abandoned && abandoned.basis === revision;
-    const own = Object.entries(head.registrations).filter(([key, row]) => "attempt" in abandoned
-      ? key === abandoned.key && row.attempt === abandoned.attempt : row.owner === abandoned.owner);
+    const own = recoveryRows(head, abandoned);
     if (!fenceAppend && !own.length) return "reconciled";
+    if (own.some(([, row]) => row.stop !== undefined && row.stop !== "A")) return "owed";
     const stillLive = own.filter(([, row]) => row.stop === undefined && floor !== undefined && operationStamp(row.operationId)! >= floor);
     if (!fenceAppend && floor === undefined) return "owed";
     if (!fenceAppend && !stillLive.length) return "reconciled";
