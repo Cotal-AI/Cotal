@@ -77,10 +77,10 @@ class App:
                 return event
             if self.child.poll() is not None:
                 raise RuntimeError(f'app exited with code {self.child.returncode} awaiting {kind}')
-            if self.find('navigation_blocked', after=after) and kind == 'site':
-                raise RuntimeError('navigation redirected away from the specified public page')
             time.sleep(0.05)
-        raise RuntimeError(f'timed out awaiting {kind}; last observation: {self.last(kind)}')
+        blocked = self.find('navigation_decision', lambda d: not d['allowed'], after)
+        detail = f'; blocked navigation: {blocked["data"]["target"]}' if blocked else ''
+        raise RuntimeError(f'timed out awaiting {kind}; last observation: {self.last(kind)}{detail}')
 
     def last(self, kind):
         self.drain()
@@ -116,7 +116,33 @@ def unavailable(reason):
     return {'status': 'not_measured', 'reason': reason}
 
 
-def capture(name, result):
+def capture_permission():
+    if platform.system() != 'Darwin':
+        return None
+    import ctypes
+    from ctypes.util import find_library
+
+    try:
+        preflight = ctypes.CDLL(find_library('CoreGraphics')).CGPreflightScreenCaptureAccess
+        preflight.restype = ctypes.c_bool
+        return bool(preflight())
+    except Exception:
+        return None
+
+
+def webview_snapshots(name, result, app):
+    captures = {}
+    for pane in ('local', 'site'):
+        path = RESULTS / f'{name}-{pane}.png'
+        app.send(f'snapshot {path}')
+        captures[pane] = path
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not all(path.exists() for path in captures.values()):
+        time.sleep(0.05)
+    result['screenshots'][name]['webviewSnapshots'] = {pane: path.name for pane, path in captures.items() if path.exists()}
+
+
+def capture(name, result, app=None, marker=None):
     from PIL import ImageGrab
 
     path = RESULTS / (name + '.png')
@@ -124,11 +150,20 @@ def capture(name, result):
         time.sleep(0.25)
         image = ImageGrab.grab().convert('RGB')
         image.save(path)
-        result['screenshots'][name] = {'file': path.name, 'width': image.width, 'height': image.height}
-        return image
+        result['screenshots'][name] = {'file': path.name, 'width': image.width, 'height': image.height, 'source': 'desktop'}
+        if marker is None or color_box(image, marker):
+            return image
+        result['screenshots'][name]['reason'] = 'desktop capture did not contain the trial marker'
     except Exception as error:
         result['screenshots'][name] = unavailable(str(error))
-        return None
+    if app and platform.system() == 'Darwin':
+        try:
+            webview_snapshots(name, result, app)
+            if result['screenshots'][name]['webviewSnapshots']:
+                result['screenshots'][name]['source'] = 'WKWebView.takeSnapshot'
+        except Exception as error:
+            app.log_failure(error)
+    return None
 
 
 def color_box(image, rgb):
@@ -170,7 +205,7 @@ def resize(app, result, initial, initial_image):
     mark = app.mark()
     app.send('resize')
     resized = app.wait('geometry', lambda d: d['logicalWidth'] > initial['logicalWidth'] + 30, after=mark)['data']
-    image = capture('resize', result)
+    image = capture('resize', result, app, (0, 70, 255))
     local = app.last('local')
     site = app.last('site')
     if image is None:
@@ -366,7 +401,7 @@ def exercise_shape(result):
             app.wait('local', seconds=25)
             app.wait('site', seconds=25)
             initial = app.wait('geometry')['data']
-            initial_image = capture('fixture', result)
+            initial_image = capture('fixture', result, app, (0, 70, 255))
             if initial_image is None:
                 raise RuntimeError('desktop capture unavailable; input coordinates cannot be calibrated')
             if not color_box(initial_image, (250, 180, 111)):
@@ -424,7 +459,8 @@ def start_sample(app, label, samples, result):
                   launchToNavigationMs=start['ms'] if start else None)
     sample.update(outcome(sample['hasVisibleContent'], 'no rendered page text detected'))
     samples[label] = sample
-    capture(label, result)
+    marker = (35, 98, 165) if label.startswith('dashboard-') else (0, 70, 255)
+    capture(label, result, app, marker)
 
 
 def worker_sample(app, seconds):
@@ -475,6 +511,7 @@ def exercise_cloud(page, result, dashboard=False):
     with serving(proxy.handler()) as address:
         for label in ['cold', 'warm']:
             name = f'dashboard-{label}' if dashboard else label
+            app = None
             try:
                 with App(page, f'cloud-{store}', address, store, strip=dashboard) as app:
                     record_engine(app, result)
@@ -488,6 +525,9 @@ def exercise_cloud(page, result, dashboard=False):
                 if dashboard:
                     result['serviceWorker'][label] = unavailable(str(error))
                 capture(name + '-error', result)
+            finally:
+                if app:
+                    result['navigation'][name] = navigation_trace(app)
     if dashboard:
         summarize_worker(proxy, result)
 
@@ -504,9 +544,32 @@ def dashboard_sample(app, name, samples, proxy, result):
     if first_observation:
         worker_results['warmFirstObservation'] = first_observation['data']
     if samples[name]['status'] == 'pass':
-        capture('icon-strip', result)
+        capture('icon-strip', result, app, (35, 98, 165))
         worker_results['offline'] = offline(app, proxy, samples[name])
-        capture('offline', result)
+        capture('offline', result, app, (35, 98, 165))
+
+
+def navigation_trace(app):
+    app.drain()
+    events = [{'ms': event['ms'], 'kind': event['kind'], **event['data']} for event in app.events
+              if event['kind'] in ('navigation_decision', 'page_load')]
+    final = next((event['target'] for event in reversed(events)
+                  if event.get('phase') == 'finished'), None)
+    document = next((event['data'].get('finalPage') for event in reversed(app.events)
+                     if event['kind'] == 'site' and ready(event['data'])), None)
+    return {'events': events, 'finalLoadedUrl': document or final}
+
+
+def control_worker(result):
+    try:
+        with serving(fixture_handler()) as address, App(address + '/worker-probe', 'worker-probe') as app:
+            state = app.wait('site', lambda data: (not data['supported'] or data.get('error') or
+                                                  data.get('controller') == 'activated'), seconds=15)['data']
+            result['serviceWorker']['loopbackControl'] = outcome(state['controller'] == 'activated',
+                'the loopback worker did not take control', **state)
+    except Exception as error:
+        traceback.print_exc()
+        result['serviceWorker']['loopbackControl'] = unavailable(str(error))
 
 
 def summarize_worker(proxy, result):
@@ -525,22 +588,33 @@ def summarize_worker(proxy, result):
 def handoff(app, desktop, image, label, event, color, result):
     mark = app.mark()
     desktop.click_color(image, color)
-    native = app.wait(event, after=mark)['data']
+    try:
+        native = app.wait(event, after=mark)['data']
+    except RuntimeError as error:
+        app.log_failure(error)
+        return outcome(False, str(error), navigationPolicy=app.last('popup_navigation_policy'),
+                       uiDelegate=app.last('popup_ui_delegate'), embeddedLoad=app.last('fixture_loaded'))
     capture('browser-' + label, result)
-    return outcome(native['interceptedUrl'] == f'{BROWSER_TARGET}/{label}',
-                   'intercepted URL did not match the clicked target', **native)
+    expected = f'{BROWSER_TARGET}/{"link" if label == "link" else "new-window"}'
+    loaded = app.last('fixture_loaded')
+    stayed = not loaded or loaded['url'] != expected
+    return outcome(native['interceptedUrl'] == expected and stayed,
+                   'URL mismatch or target loaded in the embedded view', **native,
+                   navigationPolicy=app.last('popup_navigation_policy'), uiDelegate=app.last('popup_ui_delegate'),
+                   embeddedLoad=loaded)
 
 
 def exercise_browser(result):
-    cases = {'link': ('external_link', (143, 235, 180)), 'new-window': ('new_window', (238, 182, 225))}
+    cases = {'link': ('external_link', (143, 235, 180)), 'new-window': ('new_window', (238, 182, 225)),
+             'window-open': ('new_window', (211, 193, 117))}
     reported = result['browserHandoff']
     with serving(fixture_handler(BROWSER_TARGET)) as fixture:
         for label, (event, color) in cases.items():
             try:
                 with App(fixture + '/', f'browser-{label}', browser_probe=BROWSER_TARGET) as app:
                     app.wait('site', seconds=20)
-                    image = capture('before-' + label, result)
-                    if image is None or not color_box(image, color):
+                    image = capture('before-' + label, result, app, color)
+                    if image is None:
                         reported[label] = unavailable('link is not visible in the desktop capture')
                         continue
                     desktop = Desktop(image)
@@ -571,12 +645,14 @@ def main():
         'iconStrip': {'appWidthCssPx': 56, 'cloudWidthCssPx': 56, 'cloudStripIsStandIn': True,
                       'capture': 'icon-strip'},
         'inputCalibration': unavailable('runner did not reach input calibration'),
+        'screenCapture': {'macOSPreflightGranted': capture_permission()},
+        'navigation': {},
         'shape': {name: unavailable('window did not reach the probe') for name in SHAPE_CHECKS},
         'startup': {label: unavailable('launch did not reach the probe') for label in ('cold', 'warm')},
         'dashboardStartup': {f'dashboard-{label}': unavailable('launch did not reach the probe') for label in ('cold', 'warm')},
         'serviceWorker': {label: unavailable('launch did not reach the probe') for label in ('cold', 'warm', 'offline')},
         'offlineMethod': 'Webview HTTP CONNECT proxy: close existing tunnels and deny new connections',
-        'browserHandoff': {label: unavailable('window did not reach the probe') for label in ('link', 'new-window')},
+        'browserHandoff': {label: unavailable('window did not reach the probe') for label in ('link', 'new-window', 'window-open')},
         'screenshots': {},
     }
     try:
@@ -587,6 +663,7 @@ def main():
         exercise_shape(result)
         exercise_cloud(landing, result)
         exercise_cloud(signed_out, result, dashboard=True)
+        control_worker(result)
         exercise_browser(result)
     except (Exception, SystemExit) as error:
         traceback.print_exc()

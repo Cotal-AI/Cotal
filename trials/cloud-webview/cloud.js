@@ -46,6 +46,8 @@
         hasVisibleContent: Boolean(content?.innerText.trim()),
         contentLength: content?.innerText.trim().length ?? 0,
         userAgent: navigator.userAgent,
+        finalPage: { url: location.origin + location.pathname, hadQuery: Boolean(location.search),
+          hadFragment: Boolean(location.hash) },
         capabilities: {
           Notification: typeof globalThis.Notification === 'function',
           PushManager: typeof globalThis.PushManager === 'function',

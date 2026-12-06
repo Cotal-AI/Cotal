@@ -6,6 +6,7 @@ publish = false
 
 [build-dependencies]
 tauri-build = "=2.7.4"
+cc = "1"
 
 [dependencies]
 tauri = { version = "=2.12.5", features = ["unstable", "custom-protocol", "macos-proxy"] }

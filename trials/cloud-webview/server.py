@@ -28,14 +28,24 @@ class QuietHandler(BaseHTTPRequestHandler):
 def fixture_handler(probe=None):
     class Fixture(QuietHandler):
         def do_GET(self):
+            if self.path == '/worker-probe':
+                self.write_asset(Path('worker-probe.html').read_bytes(), 'text/html; charset=utf-8')
+                return
+            if self.path == '/probe-worker.js':
+                worker = b"self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));"
+                self.write_asset(worker, 'text/javascript; charset=utf-8')
+                return
             if self.path != '/':
                 self.send_error(404)
                 return
             body = Path('fixture.html').read_text(encoding='utf-8')
             body = body.replace('<!-- browser-probe -->', browser_links(probe) if probe else '')
             body = body.encode('utf-8')
+            self.write_asset(body, 'text/html; charset=utf-8')
+
+        def write_asset(self, body, mime_type):
             self.send_response(200)
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Type', mime_type)
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -45,7 +55,8 @@ def fixture_handler(probe=None):
 
 def browser_links(probe):
     return (f'<a id="outside" href="{probe}/link">Outside link</a> '
-            f'<a id="popup" href="{probe}/new-window" target="_blank" rel="noopener">New window</a>')
+            f'<a id="popup" href="{probe}/new-window" target="_blank" rel="noopener">New window</a> '
+            f'<button id="window-open" onclick="window.open(\'{probe}/new-window\', \'_blank\', \'noopener\')">window.open</button>')
 
 
 class Proxy:

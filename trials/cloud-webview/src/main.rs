@@ -1,6 +1,6 @@
 use std::io::{self, BufRead, Write};
 use std::sync::Mutex;
-use tauri::webview::{NewWindowResponse, WebviewBuilder};
+use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
 use tauri::window::WindowBuilder;
 use tauri::{LogicalPosition, LogicalSize, Rect, Webview, WebviewUrl, Window};
 
@@ -58,11 +58,23 @@ fn attach_resize(window: &Window, local: Webview, site: Webview, split: f64) {
     });
 }
 
-fn commands(window: Window, site: Webview) {
+#[cfg(target_os = "macos")]
+fn snapshot(view: &Webview, filename: &str) -> tauri::Result<()> {
+    use std::ffi::{c_char, c_void, CString};
+    extern "C" {
+        fn trial_snapshot(handle: *mut c_void, filename: *const c_char);
+    }
+    let path = CString::new(filename).expect("snapshot filename has no nul");
+    view.with_webview(move |webview| unsafe { trial_snapshot(webview.inner(), path.as_ptr()) })
+}
+
+fn commands(window: Window, _local: Webview, site: Webview) {
     let dispatch = window.clone();
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
             let window = window.clone();
+            #[cfg(target_os = "macos")]
+            let local = _local.clone();
             let site = site.clone();
             let _ = dispatch.run_on_main_thread(move || {
                 let result = match line.as_str() {
@@ -71,6 +83,11 @@ fn commands(window: Window, site: Webview) {
                     "resize" => window.set_size(LogicalSize::new(970.0, 590.0)),
                     "offline" => site.eval("window.__trialOffline?.()"),
                     "quit" => window.close(),
+                    #[cfg(target_os = "macos")]
+                    line if line.starts_with("snapshot ") => {
+                        let view = if line.ends_with("-local.png") { &local } else { &site };
+                        snapshot(view, &line[9..])
+                    }
                     _ => return,
                 };
                 if let Err(error) = result {
@@ -81,10 +98,19 @@ fn commands(window: Window, site: Webview) {
     });
 }
 
+fn public_url(url: &tauri::Url) -> serde_json::Value {
+    let mut sanitized = url.clone();
+    sanitized.set_query(None);
+    sanitized.set_fragment(None);
+    let _ = sanitized.set_username("");
+    let _ = sanitized.set_password(None);
+    serde_json::json!({"url": sanitized.as_str(), "hadQuery": url.query().is_some(), "hadFragment": url.fragment().is_some()})
+}
+
 fn cloud_builder(url: tauri::Url, proxy: tauri::Url) -> WebviewBuilder<tauri::Wry> {
     let origin = url.origin();
     let start = Mutex::new(true);
-    let public_path = url.path().to_owned();
+    let public_path = url.path().trim_end_matches('/').to_owned();
     let script = format!(
         "if (location.origin === {}) {{\n{}\n}}",
         serde_json::json!(origin.ascii_serialization()),
@@ -94,10 +120,10 @@ fn cloud_builder(url: tauri::Url, proxy: tauri::Url) -> WebviewBuilder<tauri::Wr
         .proxy_url(proxy)
         .initialization_script(script)
         .on_navigation(move |target| {
-            let allowed = target.origin() == origin && target.path() == public_path
-                && target.query().is_none() && target.fragment().is_none();
+            let allowed = target.origin() == origin && target.path().trim_end_matches('/') == public_path
+                && target.query().is_none();
+            emit("navigation_decision", serde_json::json!({"target": public_url(target), "allowed": allowed}));
             if !allowed {
-                // A redirect off the supplied public page is evidence, not an auth flow.
                 emit("navigation_blocked", serde_json::json!(true));
             } else {
                 let mut first = start.lock().unwrap();
@@ -107,6 +133,10 @@ fn cloud_builder(url: tauri::Url, proxy: tauri::Url) -> WebviewBuilder<tauri::Wr
                 }
             }
             allowed
+        })
+        .on_page_load(|_, page| {
+            let phase = if matches!(page.event(), PageLoadEvent::Started) { "started" } else { "finished" };
+            emit("page_load", serde_json::json!({"target": public_url(page.url()), "phase": phase}));
         })
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .on_document_title_changed(record_title)
@@ -129,19 +159,31 @@ fn handoff(kind: &'static str, url: tauri::Url) {
 fn fixture_builder(url: tauri::Url, probe: Option<tauri::Url>) -> WebviewBuilder<tauri::Wry> {
     let same_tab = probe.as_ref().map(|url| url.join("link").unwrap());
     let popup = probe.map(|url| url.join("new-window").unwrap());
+    let popup_policy = popup.clone();
     let fixture = url.clone();
     WebviewBuilder::new("site", WebviewUrl::External(url))
         .on_navigation(move |target| {
             if Some(target) == same_tab.as_ref() {
                 handoff("external_link", target.clone());
             }
-            target == &fixture
+            if Some(target) == popup_policy.as_ref() || target.as_str() == "about:blank" {
+                emit("popup_navigation_policy", public_url(target));
+                // WKWebView can consult navigation policy before calling its UI delegate.
+                return cfg!(target_os = "macos");
+            }
+            target == &fixture || (target.origin() == fixture.origin() && target.path() == "/worker-probe")
         })
         .on_new_window(move |target, _| {
+            emit("popup_ui_delegate", public_url(&target));
             if Some(&target) == popup.as_ref() {
                 handoff("new_window", target);
             }
             NewWindowResponse::Deny
+        })
+        .on_page_load(|_, page| {
+            if matches!(page.event(), PageLoadEvent::Finished) {
+                emit("fixture_loaded", public_url(page.url()));
+            }
         })
         .on_document_title_changed(record_title)
         .disable_drag_drop_handler()
@@ -183,11 +225,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             LogicalSize::new(WIDTH - split, HEIGHT),
         )
         .inspect_err(|error| emit("second_view_error", serde_json::json!(error.to_string())))?;
-    attach_resize(&window, local, site.clone(), split);
+    attach_resize(&window, local.clone(), site.clone(), split);
     window.show()?;
     window.set_focus()?;
     geometry(&window)?;
-    commands(window, site);
+    commands(window, local, site);
     Ok(())
 }
 
