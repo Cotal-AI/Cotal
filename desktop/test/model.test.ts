@@ -64,6 +64,9 @@ test("a link to a space the account cannot reach says so, and names the space se
   assert.equal(unavailableLinkNotice([personal, team], "sp_gone", personal),
     "The requested space is not available to this account, so My space is selected instead. Ask the requested space's owner for access, then open the link again.");
   assert.match(unavailableLinkNotice([bare], "sp_gone", bare)!, /, so bare is selected instead\./, "a space with no label shows its id");
+  assert.equal(unavailableLinkNotice([team], "sp_gone", team, false),
+    "The requested space is not available to this account. Ask its owner for access, then open the link again.", "a screen with no refresh button never names a selected space");
+  assert.equal(unavailableLinkNotice([team], "sp_team", team, false), undefined, "a reachable linked space says nothing there either");
 });
 
 test("account targeting prefers the link, personal space, only space, then asks", () => {
