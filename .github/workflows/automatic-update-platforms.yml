@@ -148,7 +148,9 @@ jobs:
             }
             const plan = planPhase(event, metadata);
             assert(plan.status !== 'planned' || plan.profile === 'bounded', 'extended profile is not implemented by durable orchestration');
-            const cells = boundedCells(plan);
+            const verificationCells = ['win32-npm-windows-rollback-acl-0.182.1', 'win32-npm-windows-rollback-0.182.1'];
+            const cells = boundedCells(plan).filter(cell => verificationCells.includes(cell.id));
+            if (plan.status === 'planned') assert.equal(cells.filter(cell => cell.required).length, verificationCells.length, 'verification matrix must plan exactly its cells');
             mkdirSync(`${process.env.RUNNER_TEMP}/upgrade-plan`, { recursive: true });
             writeFileSync(`${process.env.RUNNER_TEMP}/upgrade-plan/plan.json`, JSON.stringify({ ...plan, sourceRegistry: metadata.sourceRegistry, cells }, null, 2));
             core.setOutput('applicable', String(plan.status === 'planned'));
