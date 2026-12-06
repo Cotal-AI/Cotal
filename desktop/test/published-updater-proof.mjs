@@ -29,6 +29,10 @@ const repo = fileURLToPath(new URL('../../', import.meta.url));
 const execute = promisify(execFile);
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(COTAL_|TAURI_SIGNING_|GH_TOKEN$|GITHUB_TOKEN$)/i.test(key)));
 Object.assign(env, { DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off' });
+// HOLD_NEW_SERVICE_SECONDS: keep the replacement service from answering for this long, to stretch the gap past the app's thirty-second limit.
+const holdSeconds = Number(process.env.HOLD_NEW_SERVICE_SECONDS || 0);
+assert.ok(Number.isInteger(holdSeconds) && holdSeconds >= 0 && holdSeconds <= 120, 'HOLD_NEW_SERVICE_SECONDS must be a whole number from 0 to 120');
+assert.ok(holdSeconds === 0 || !windows, 'HOLD_NEW_SERVICE_SECONDS is available on macOS only: the hold suspends the new service process');
 const records = [];
 function record(name, value) {
   records.push({ name, value, at: new Date().toISOString() });
@@ -80,6 +84,29 @@ async function openSurfaceReader() {
     record('window reader runs interpreted', { message: readable(error.message).slice(0, 600) });
   }
   return async () => JSON.parse(await run(reader[0], reader.slice(1)));
+}
+// Suspend the replacement service as soon as launchd starts it, hold it, then let it go. launchd restarts a job only when it
+// exits, so a suspended one stays: it exists and has not answered, which is the service coming up slowly. Fixture only.
+async function launchdPid() {
+  const line = (await run('/bin/launchctl', ['list'])).split('\n').find(row => row.endsWith('\tai.cotal.daemon'));
+  const pid = Number(line?.split('\t')[0]);
+  return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+}
+async function holdReplacementService(oldPid, seconds, isOver) {
+  const searchStarted = Date.now();
+  let pid;
+  while (!isOver() && Date.now() - searchStarted < 240_000) {
+    try { pid = await launchdPid(); } catch { pid = undefined; }
+    if (pid && pid !== oldPid) break;
+    pid = undefined;
+    await delay(100);
+  }
+  if (!pid) return { held: false, reason: 'no replacement service process appeared' };
+  process.kill(pid, 'SIGSTOP');
+  const stoppedAt = new Date().toISOString();
+  try { await delay(seconds * 1000); }
+  finally { process.kill(pid, 'SIGCONT'); }
+  return { held: true, pid, seconds, stoppedAt, releasedAt: new Date().toISOString() };
 }
 // Runs of window readings whose sidebar word is not "Connected". A reading's time is when it finished. The wait the
 // app counts begins at its own first failed status request, which the window does not show, so a run is a bound:
@@ -159,7 +186,8 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, fir
     }, 350),
     monitor(windowSamples, () => readSurface(), 250),
   ];
-  let setup, version, pressError;
+  let setup, version, pressError, hold;
+  const holding = holdSeconds > 0 ? holdReplacementService(identities[0].pid, holdSeconds, () => done).then(result => { hold = result; record('replacement service held', result); }, error => { hold = { held: false, reason: error.message }; }) : undefined;
   try {
     try { record('occupied update requested', await ui('click', 'restart-update')); }
     catch (error) { pressError = error; }
@@ -174,7 +202,7 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, fir
       await delay(500);
     } while (Date.now() < deadline);
     await delay(3000);
-  } finally { done = true; await Promise.all(monitors); }
+  } finally { done = true; await Promise.all(monitors); await holding; }
   const after = await safe(() => call('daemon', 'status'));
   const afterRow = after.result?.managers?.find(item => item.space === fixture.space);
   const afterAgent = after.result?.agents?.find(item => item.space === fixture.space)?.agents?.find(item => item.id === originalAgent.id);
@@ -187,7 +215,12 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, fir
   const readingIntervals = windowSamples.slice(1).map((sample, index) => Date.parse(sample.at) - Date.parse(windowSamples[index].at));
   const windowView = { readings: windowSamples.length, longestPauseBetweenReadingsMs: readingIntervals.length ? Math.max(...readingIntervals) : null,
     notConnectedRuns: runs, longestNotConnected: longest ?? null, wordsSeen: [...new Set(windowSamples.map(sample => sample.value?.word ?? (sample.value?.error ? 'read failed' : 'no word')))], limitMs: 30_000 };
-  const gap = { lastOldAnswer: lastOld ?? null, firstNewAnswer: firstNew ?? null, milliseconds: lastOld && firstNew ? Date.parse(firstNew) - Date.parse(lastOld) : null, repairSeen, windowView };
+  // What a status request saw while the replacement service was held: a missing socket and a socket nobody answers are different errors.
+  const duringHold = hold?.held ? serviceSamples.filter(sample => sample.at >= hold.stoppedAt && sample.at <= hold.releasedAt) : [];
+  const statusDuringHold = { requests: duringHold.length, answered: duringHold.filter(sample => sample.value?.ok).length,
+    errors: [...new Set(duringHold.filter(sample => !sample.value?.ok).map(sample => String(sample.value?.error?.cause?.code ?? sample.value?.error?.code ?? sample.value?.error ?? 'no error named').slice(0, 120)))] };
+  const holdRecord = holdSeconds > 0 ? { requested: holdSeconds, ...hold, pastTheLimit: hold?.held === true && holdSeconds * 1000 > windowView.limitMs, statusDuringHold } : null;
+  const gap = { hold: holdRecord, lastOldAnswer: lastOld ?? null, firstNewAnswer: firstNew ?? null, milliseconds: lastOld && firstNew ? Date.parse(firstNew) - Date.parse(lastOld) : null, repairSeen, windowView };
   record('service answer gap', gap);
   console.log(`PUBLISHED_UPDATE_SERVICE_GAP: ${JSON.stringify(gap)}`);
   const finalApp = await safe(() => ui('describe'));
@@ -197,6 +230,8 @@ async function observeUpdate({ before, row, originalAgent, identities, peer, fir
     { part: 'APP', green: version === target && finalApp.visible && finalApp.pid !== first.pid, before: { version: previous, app: first }, after: { version, app: finalApp }, reason: setup?.code === 20 ? 'setup refused, code 20, agents running' : undefined },
     { part: 'AGENT', green: same(2) && afterAgent?.lifecycleUid === originalAgent.lifecycleUid && finalEcho === true && agentSamples.every(sample => sample.value.answered === true), before: { ...identities[2], id: originalAgent.id, lifecycleUid: originalAgent.lifecycleUid }, after: { ...afterIds[2], id: afterAgent?.id, lifecycleUid: afterAgent?.lifecycleUid, finalEcho, missedExchanges: agentSamples.filter(sample => sample.value.answered !== true).length } },
     { part: 'MANAGER', green: same(1) && afterRow?.instanceId === row.instanceId && afterRow?.state === 'answering', before: { ...identities[1], instanceId: row.instanceId }, after: { ...afterIds[1], instanceId: afterRow?.instanceId, state: afterRow?.state } },
+    { part: 'WINDOW', green: !repairSeen && (holdSeconds === 0 || hold?.held === true), before: { word: 'Connected', hold: holdRecord }, after: { repairSeen, wordsSeen: windowView.wordsSeen, longestNotConnected: windowView.longestNotConnected, readings: windowView.readings, longestPauseBetweenReadingsMs: windowView.longestPauseBetweenReadingsMs },
+      reason: repairSeen ? `the window showed "Repair needed" while the replacement service was ${hold?.held ? `held for ${holdSeconds} s` : 'still coming up'}` : hold && !hold.held ? `the hold did not take effect: ${hold.reason}` : undefined },
     { part: 'SERVICE', green: same(0) && after.ok && after.result?.state === 'ready' && version === target, before: { ...identities[0], version: before.result.version }, after: { ...afterIds[0], version: after.result?.version, state: after.result?.state } },
   ];
   for (const verdict of verdicts) console.log(`PUBLISHED_UPDATE_${verdict.part}_${verdict.green ? 'GREEN' : 'RED'}: ${JSON.stringify(verdict)}`);
