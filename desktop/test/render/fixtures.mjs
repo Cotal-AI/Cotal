@@ -190,6 +190,7 @@ export function nativeStub(scenario) {
       }
       if (request.op === "service" || request.op === "restart" || request.op === "remove-service") {
         (state.serviceRequests ??= []).push(request);
+        if (state.serviceHold && request.op === "service") await new Promise(resolve => { window.__releaseService = resolve; });
         if (state.serviceReadFails && request.op === "service") return fail("OPERATION_FAILED", "The background service could not be read.");
         if (state.serviceManageFails && request.op !== "service") return fail(state.serviceManageCode ?? "OPERATION_UNKNOWN", state.serviceManageMessage ?? (request.op === "restart" ? "The background service could not be restarted." : "The background service could not be removed."), state.serviceManageNative);
         const portrait = state.servicePortrait ?? (state.installed ? { availability: state.serviceStopped ? "stopped" : "running", version: "0.185.3", kind: "app", own: true, agents: state.serviceAgents ?? [] } : { availability: "absent", version: null, kind: null, own: false, agents: [] });
@@ -3307,6 +3308,29 @@ export const scenarios = [
       assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), ["Repair"]);
     } else await page.getByRole("tab", { name: "Home" }).click();
   } })),
+  { name: "settings-tab-press-no-progress", state: { installed: true, signedIn: true, connected: true, serviceHold: true }, act: async page => {
+    const before = await page.locator("#view-settings").evaluate(el => { const box = el.getBoundingClientRect(); return [box.width, box.height]; });
+    await page.evaluate(box => { window.__tabBefore = box; }, before);
+    await page.click("#view-settings");
+  }, expect: async page => {
+    await page.getByRole("tabpanel").locator("#service-portrait").getByText("Checking the background service…", { exact: true }).waitFor();
+    const tab = page.locator("#view-settings");
+    assert.equal(await tab.getAttribute("aria-busy"), null, "a pressed tab is never busy");
+    assert.equal(await tab.getAttribute("data-progress-control"), null, "a pressed tab is never a progress control");
+    assert.deepEqual(await tab.evaluate(el => { const box = el.getBoundingClientRect(); return [box.width, box.height]; }), await page.evaluate(() => window.__tabBefore), "the tab keeps its box");
+    assert.equal(await page.locator(".sidebar").evaluate(el => el.scrollWidth <= el.clientWidth && el.querySelector("#desktop-views").scrollWidth <= el.querySelector("#desktop-views").clientWidth), true, "the sidebar does not scroll sideways");
+    await page.evaluate(() => window.__releaseService());
+  } },
+  { name: "tab-then-repair-in-one-task", state: { installed: true, signedIn: true, connected: true, holdRepairPlan: true }, act: async page => {
+    await page.evaluate(() => { document.querySelector("#view-settings").click(); document.querySelector("#settings-repair").click(); });
+  }, expect: async page => {
+    const tab = page.locator("#view-settings");
+    assert.equal(await tab.getAttribute("aria-busy"), null, "the tab is not credited with the repair");
+    assert.equal(await tab.getAttribute("data-progress-control"), null);
+    assert.equal(await page.locator("#repair-progress").textContent(), "Checking this computer…");
+    assert.equal(await page.locator("#repair-progress").getAttribute("data-action-progress"), "", "the repair line carries the progress");
+    await page.evaluate(() => window.__finishRepairPlan());
+  } },
   { name: "disconnected", state: { installed: true, signedIn: true, connected: true }, act: page => page.click("#connected-spaces button"), expect: async page => { assert.equal(await page.locator("#notice").isVisible(), false); assert.equal(await page.locator("#spaces-heading").isVisible(), false); assert.equal(await page.locator(".connected-spaces-scroll").isVisible(), false); assert.equal(await page.locator("#another-space").textContent(), "Add a space"); } },
   { name: "notice", state: { waiting: true, copyFailure: true }, prepare: page => page.click("#login"), act: page => page.click("#copy-code") },
   { name: "details-open", state: { noApp: true }, prepare: connect, act: page => page.locator("#details summary").click() },
