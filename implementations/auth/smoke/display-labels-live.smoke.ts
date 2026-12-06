@@ -305,7 +305,7 @@ try {
     /"labels":\["managed","status:new"\]/.test(restored.out), restored);
   await checkPurge();
   await checkPartialPurge(a);
-  await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check);
+  await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check, home, cli);
 } catch (error) {
   suite.check("display labels live fixture completed", false, error);
 } finally {

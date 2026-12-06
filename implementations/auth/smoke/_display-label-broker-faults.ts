@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as timeout } from "node:timers/promises";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { decodeJwt } from "jose";
+import { recordMesh, removeMesh, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { dialerFor, invokeCommand, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller,
   resolveService, setupSpaceStreams, standaloneConnectOpts, channelBucket, type EpCaller } from "@cotal-ai/core";
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, startAuthService } from "../src/index.js";
 import { openAuthorityClient } from "../src/authority-client.js";
+import { authCalloutKey, saveAuthServiceInfo } from "../src/store.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { checkDisplayLabelBatch } from "./_display-label-batch.js";
 
@@ -18,6 +20,7 @@ type Account = Awaited<ReturnType<typeof startHostedAuthFixture>>["accounts"][nu
 type Service = Awaited<ReturnType<typeof startAuthService>>;
 
 const channel = "faults.labels";
+type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
 
 async function connectPerson(a: Account, server: string, service: Service, caller: EpCaller, idpToken: string) {
   const res = await fetch(`${service.url}/exchange`, {
@@ -153,26 +156,62 @@ async function checkHeldRead(writer: NatsConnection, a: Account, alpha: Caller, 
     (readback.data as { labelVersion?: number }).labelVersion === 2, readback);
 }
 
-export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToken: string, betaToken: string, check: Check) {
+async function checkCliFaults(cli: Cli, writer: NatsConnection, space: string, check: Check) {
+  const put = `$KV.cotal_display_labels_${space}.channel.${channel}`;
+  const get = `$JS.API.STREAM.MSG.GET.KV_cotal_display_labels_${space}`;
+  const original = writer.request;
+  let acks = 0;
+  let failRead = false;
+  writer.request = async (subject, data, opts) => {
+    if (subject === get && failRead) throw new Error("fixture failed the label store leader read");
+    const reply = await original.call(writer, subject, data, opts);
+    if (subject === put) { acks++; throw new Error("fixture withheld the actual broker acknowledgement"); }
+    return reply;
+  };
+  try {
+    for (const format of ["--plain", "--json"] as const) {
+      const tag = `ack-lost-${format.slice(2)}`;
+      const result = await cli("tags", "add", channel, tag, "--space", space, format);
+      const failure = format === "--json" ? JSON.parse(result.out.trim()) : undefined;
+      check(`CLI ${format} exit 3 names a fresh list after a real broker ACK is lost`, result.code === 3 &&
+        /run cotal tags list/.test(result.out) && (!failure || failure.outcome === "unknown" && failure.error?.code === "OPERATION_UNKNOWN" && failure.result === null), result);
+      const current = await cli("tags", "list", channel, "--space", space, "--json");
+      check(`CLI ${format} lost ACK stored one edit and never replayed`, current.code === 0 && current.out.includes(tag) &&
+        acks === (format === "--json" ? 2 : 1), { current, acks });
+    }
+    failRead = true;
+    for (const format of ["--plain", "--json"] as const) {
+      const result = await cli("tags", "list", channel, "--space", space, format);
+      const failure = format === "--json" ? JSON.parse(result.out.trim()) : undefined;
+      check(`CLI ${format} exit 5 reports a failed label store read`, result.code === 5 && /display label request did not complete/i.test(result.out) &&
+        (!failure || failure.outcome === "failed" && failure.error?.code === "OPERATION_FAILED" && failure.result === null), result);
+    }
+  } finally { writer.request = original; }
+}
+
+export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToken: string, betaToken: string, check: Check, home: string, cli: Cli) {
   const fixture = await startHostedAuthFixture("tags-fault", 1, { maxPayload: 65_536 });
   const a = fixture.accounts[0]!;
+  const root = join(fixture.dir, "cli-project");
+  const stateDir = userAuthStateDir(root, a.space);
   let service: Service | undefined;
   let writer: NatsConnection | undefined;
   const callers: Caller[] = [];
   try {
     const dataAccount = { pub: a.accountPublicKey, signingSeed: a.auth.account.signingSeed! };
-    writeFileSync(join(a.stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${idpOrigin}/api/auth`, issuer: idpOrigin,
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${idpOrigin}/api/auth`, issuer: idpOrigin,
       audience: idpOrigin, jwksUri: `${idpOrigin}/api/auth/jwks` }), { mode: 0o600 });
     await setupSpaceStreams({ space: a.space, servers: fixture.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
     const secret = (await loadOwnerSecret(a.store, a.space))!;
     const grant = (token: string, scope: string[], lifecycleUid = mintLifecycleUid(), allowSubscribe = [channel]) => {
       const owner = deriveOwnerForIdpSubject(secret, idpOrigin, decodeJwt(token).sub!);
-      grantActor(a.stateDir, { owner, actor: "cli", lifecycleUid, scope, allowSubscribe, allowPublish: [] });
+      grantActor(stateDir, { owner, actor: "cli", lifecycleUid, scope, allowSubscribe, allowPublish: [] });
       return { owner, actor: "cli", uid: lifecycleUid };
     };
     const alpha = grant(alphaToken, ["tags"]), beta = grant(betaToken, ["tags"]);
     service = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() },
-      space: a.space, servers: fixture.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity,
+      space: a.space, servers: fixture.servers, stateDir, store: a.store, storeIdentity: a.store.identity,
       probeDisplayLabelWriter: nc => { writer = nc; } });
     const channelKey = `$KV.${channelBucket(a.space)}.${channel}`;
     const registry = await openAuthorityClient({ server: fixture.servers, space: a.space, dataAccount, log: console.error,
@@ -189,6 +228,20 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
     await checkDisplayLabelBatch({ check, channel, space: a.space, writer, server: fixture.servers, dataAccount, narrow: first, broad, hold,
       setNarrow: (tags, read) => { grant(alphaToken, tags ? ["tags"] : [], alpha.uid, read ? [channel] : ["elsewhere"]); },
       setBroadRead: names => { grant(betaToken, ["tags"], beta.uid, names); } });
+    const calloutKey = authCalloutKey(a.space);
+    await workspaceSecretStore(root).put(calloutKey, (await a.store.get(calloutKey))!);
+    saveAuthServiceInfo(stateDir, { pid: process.pid, url: service.url, cap: service.cap });
+    const priorHome = process.env.COTAL_HOME;
+    process.env.COTAL_HOME = home;
+    try {
+      recordMesh({ space: a.space, server: fixture.servers, root, mode: "user", ts: new Date().toISOString(),
+        userAuth: { provider: "cotal", idp: { url: `${idpOrigin}/api/auth`, issuer: idpOrigin, audience: idpOrigin } } });
+      await checkCliFaults(cli, writer, a.space, check);
+    } finally {
+      removeMesh(a.space);
+      if (priorHome === undefined) delete process.env.COTAL_HOME;
+      else process.env.COTAL_HOME = priorHome;
+    }
   } finally {
     await Promise.all(callers.map(caller => caller.nc.close()));
     try { await service?.close(); } finally { await fixture.close(); }
