@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { encodeUser } from "@nats-io/jwt";
 import { createAccount, createUser } from "@nats-io/nkeys";
 import type { TagProfile } from "../src/channel-tag-profiles.js";
@@ -103,6 +104,14 @@ async function wholeFitVariants(broker: HostedAuthFixture, account: HostedAuthAc
     schedules: [memberSchedule()], stop: "K", guarantee: (cut) => ({ position: cut.snapshot.revision,
       native: [{ ...oversizedA, replacement: { ...oversizedA.replacement, candidate: { ...oversizedA.replacement.candidate, frames: [] } } }, oversizedB],
       window, service: { ...service(2), outstanding: [] } }) });
+  const seed = { ...common, profiles: [a, b], childOwner: alice.id, rules: [rule("01"), rule("02", { who: child })],
+    schedules: [memberSchedule()], nowAfter: [ownerRead, workerRead, childRead], profileEffects: [gainProfileEffect(a), gainProfileEffect(b, childRead)] };
+  await exercise(broker, account, { ...seed, stop: "Zt", guarantee: (cut) => ({ position: cut.snapshot.revision,
+    native: [oversizedA, fitB], window, service: { ...service(2), outstanding: [] } }) });
+  const first = nativeAssurance(fitA, subject), second = nativeAssurance(fitB, "fixture.child.build");
+  await exercise(broker, account, { ...seed, guarantee: (cut) => ({ position: cut.snapshot.revision,
+    native: [fitA, fitB], window, service: { ...service(2), outstanding: [] } }),
+    assurance: { ...first, native: [...first.native, ...second.native], principalUnits: 2 } });
 }
 
 async function heldOnlyVariants(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -169,6 +178,30 @@ async function measuredWindow(broker: HostedAuthFixture, account: HostedAuthAcco
     } }) });
 }
 
+async function windowVariants(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const profile = native("worker", worker), proof = await nativeProof(profile);
+  const rollover = { ...common, profiles: [profile], schedules: [memberSchedule()], profileEffects: [gainProfileEffect(profile)],
+    beforeDecision: (f: Parameters<NonNullable<Parameters<typeof exercise>[2]["beforeDecision"]>>[0]) =>
+      f.editFixtureHead((head) => ({ ...head, now: 2100, horizon: 2000 })) };
+  const later = { ...proof, replacement: { ...proof.replacement, due: 4 } };
+  const current = { ...window, start: 2, end: 4 };
+  const capacity = { outstanding: [], windows: [{ at: 3, units: 1, spent: 0, reserved: 0 }], offline: [] };
+  const assurance = nativeAssurance(proof, subject);
+  await exercise(broker, account, { ...rollover, guarantee: (cut) => ({ position: cut.snapshot.revision, native: [later], window: current, service: capacity }),
+    assurance: { ...assurance, window: { ...assurance.window, start: 2, end: 4 } } });
+  await exercise(broker, account, { ...rollover, stop: "K", guarantee: (cut) => ({ position: cut.snapshot.revision, native: [later], window: null, service: capacity }) });
+  const edited = JSON.stringify({ ...JSON.parse(memberSchedule()), revision: "2", anchor: 1, duration: 3,
+    changedAt: 1, previousRevision: "1", previousAnchor: 0, previousDuration: 2 });
+  await exercise(broker, account, { ...rollover, schedules: [edited], stop: "W", windowEnd: 4,
+    guarantee: (cut) => ({ position: cut.snapshot.revision, native: [later], service: capacity,
+      window: { ...window, revision: "2", start: 1, end: 4, spent: 0, activeBeforeEdit: { revision: "1", start: 0, end: 2, spent: 1, carry: 1 } } }) });
+  await exercise(broker, account, { ...common, profiles: [profile], schedules: [memberSchedule()], stop: "S",
+    beforeDecision: (f) => f.editFixtureHead((head) => ({ ...head, policy: { ...head.policy as object, revision: "8", schedules: [memberSchedule(1)] } })),
+    guarantee: () => { throw new Error("stale must precede guarantee"); } });
+  await exercise(broker, account, { ...common, profiles: [profile], schedules: [memberSchedule(1)], stop: "W", windowEnd: 2,
+    guarantee: (cut) => ({ position: cut.snapshot.revision, native: [proof], window: { ...window, spent: 1 }, service: service(2) }) });
+}
+
 async function heldOnlyBytes(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const profile = { ...native("held", worker), accepted: [workerRead], acceptedBlock: { profile: "held", lineage: "held-lineage", bytes: block(subject) } };
   const grants = [grant("owner", ownerRead), grant("outside-owner", bobRead), grant("retained", workerRead)];
@@ -182,9 +215,9 @@ export const guaranteeCells = [
   ["23 WholeFit: transport refusal precedes measured balance", fitBeforeBalance],
   ["24 HeldOnly: exact bytes require a bound", heldOnlyBytes],
   ["25 DecisionWindow: actual ordered slot (OWNER CHOICE 3)", measuredWindow],
+  ["25 DecisionWindow: rollover, duration edit and stale schedule (OWNER CHOICE 3)", windowVariants],
   ["22 FutureGuarantee: deadline prefix, full batch and offline proof", futureGuaranteeVariants],
   ["23 WholeFit: signed before transport, evidence before both", wholeFitVariants],
   ["24 HeldOnly: unchanged accepted block and proved empty binding", heldOnlyVariants],
   ["13, 16, 17, 18(c): final private ready and one missing path census", finalMediated],
 ] as const;
-import assert from "node:assert/strict";
