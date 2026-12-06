@@ -24,6 +24,8 @@ import {
   UPDATE_HOUR_MS,
   recordOperationContext,
   recordUpdateCompletion,
+  updateStep,
+  withUpdateTiming,
   recordUpdateDeferral,
   recordUpdateReleaseHold,
   recordUpdateRefusal,
@@ -316,7 +318,8 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     }, () => ({ sections: [{ blocks: [{ kind: "lines", lines: advice ? [line, advice] : [line] }] }] }));
     return;
   }
-  return withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => updateWithScratch(args, rt));
+  const run = () => withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => updateWithScratch(args, rt));
+  return args.values.check === true || childBinding(rt).kind !== "none" ? run() : withUpdateTiming(run);
 }
 async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime): Promise<void> {
   let scratch: string | undefined;
@@ -652,7 +655,9 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
   }
 
   if (self) {
+    updateStep("latest");
     const latest = latestVersion(rt);
+    updateStep();
     if (!latest.ok) return handleLatestVersionFailure(latest, current, rt, offlineUpdateMessage(preflightChanged), promotionRecovered, permissionsRestored,
       rt.env.COTAL_AUTO_UPDATE === "1" || unreadableSelection ? undefined : skewed => skewed
         ? reconcileOfflineSkew(current, rt, () => admitReconciliation(current, rt, target))
@@ -716,6 +721,7 @@ async function reconcileCurrent(
   current: string, rt: UpdateRuntime, target: Record<string, unknown>,
   finish: (reconciled: boolean, deferred?: boolean, latest?: ReturnType<typeof latestVersion>) => number, selfUpdate = false,
 ): Promise<number> {
+  updateStep("reconcile");
   if (!await admitReconciliation(current, rt, target)) return finish(false, true);
 
   rt.out(c.bold("Built-in connectors and extensions"));
@@ -913,7 +919,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   }
 
   let repairedSelection = false, selectionAccessRestored = false;
-  const releaseChecksStarted = Date.now();
+  updateStep("archives"); const releaseChecksStarted = Date.now();
   try {
     pinPosixGateIfNeeded(rt.env);
     const release = await waitForReleasePreflight(targetVersion, current, rt, () => {
@@ -930,10 +936,10 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     if (release !== "ready") return release === "deferred" ? 0 : 1;
     // In-place rollback downloads the previous release. Staged rollback retains its complete graph.
     if (!rt.prepareExecution) {
-      rt.out(`Checking cotal-ai@${current} recovery archives`);
+      updateStep("archives"); rt.out(`Checking cotal-ai@${current} recovery archives`);
       await checkReleaseArchives(current, rt);
     }
-    rt.out(`✓ release archives checked (${((Date.now() - releaseChecksStarted) / 1000).toFixed(1)} s)`);
+    updateStep(); rt.out(`✓ release archives checked (${((Date.now() - releaseChecksStarted) / 1000).toFixed(1)} s)`);
   } catch (e) {
     if (e instanceof DependencyCheckInterrupted) {
       recordUpdateDeferral(targetVersion, message(e));
@@ -1056,9 +1062,9 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       rt.out(c.dim(`installing cotal-ai@${targetVersion} beside the running version; this ${current} process stays loaded until the new version is verified`));
       execution = await rt.prepareExecution(targetVersion, root);
       if (hangup) { execution.discard?.(); return 129; }
-      await execution.preflight(target);
+      updateStep("stage-preinstall"); await execution.preflight(target);
       if (hangup) { execution.discard?.(); return 129; }
-      if (await rt.reportRunningManager(target) === "legacy") throw new Error("running Manager requires a restart that cannot preserve its agents");
+      updateStep("stage-manager"); if (await rt.reportRunningManager(target) === "legacy") throw new Error("running Manager requires a restart that cannot preserve its agents");
       if (hangup) { execution.discard?.(); return 129; }
       rt.out(`✓ new version installed and verified (${((Date.now() - prepareStarted) / 1000).toFixed(1)} s)`);
     } catch (error) {
@@ -1072,14 +1078,14 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   }
   if (hangup) { execution?.discard?.(); return 129; }
   try {
-    releaseAdmission = await rt.prepareReplacement?.();
+    updateStep("replacement-prep"); releaseAdmission = await rt.prepareReplacement?.();
   } catch (error) {
     try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
     if (hangup) return 129;
     return reportRestartAdmission(error, targetVersion, rt);
   }
   if (hangup) { execution?.discard?.(); return 129; }
-  const snapshotStarted = Date.now();
+  updateStep("snapshot"); const snapshotStarted = Date.now();
   try {
     releaseClosure = claimUpdateClosureAccess();
     rt.out("Saving update recovery snapshot");
@@ -1105,7 +1111,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   recordUpdateReplacement(targetVersion);
   writeUpdateRecovery({ previous: current, target: targetVersion, installed: current, phase: "replacing", reason: "global replacement in progress", owner: updateClosureOwner(), preparedRestart: rt.preparedRestart?.() ?? false, snapshot: snapshot.path, ...(execution ? { execution: execution.journal } : {}) });
   const npmInstall = ["install", "-g", ...prefixArgs, `cotal-ai@${targetVersion}`, "--json", "--fetch-retries=2", "--fetch-retry-mintimeout=1000", "--fetch-retry-maxtimeout=2000", "--fetch-timeout=15000"];
-  const installStarted = Date.now();
+  updateStep("install"); const installStarted = Date.now();
   const installed: CommandResult = execution ? (() => {
     execution.publish();
     return { status: 0, stdout: "", stderr: "" };
@@ -1147,7 +1153,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   delete env[EXT_UPDATE_PARENT_ENV];
   if (hangup) return 129;
   rt.out(`Reconciling installed cotal-ai@${targetVersion}`);
-  const reconcileStarted = Date.now();
+  updateStep("reconcile"); const reconcileStarted = Date.now();
   const child = await rt.spawnGlobal(root, "reconcile", rt.nodePath, [entry, "update", ...targetArgv(target)], env, true);
   if (hangup) return 129;
   rt.out(`✓ installed reconciliation finished (${((Date.now() - reconcileStarted) / 1000).toFixed(1)} s)`);
@@ -1157,7 +1163,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     rt.err(c.red(`✗ cotal-ai@${targetVersion} installed globally, but its reconcile failed: ${failure(child)}`));
     return await repairReplacement(`reconcile failed: ${failure(child)}`, child.status ?? 1, readUpdateRecovery()?.phase === "verified-ready");
   }
-  let activationDeferred: string | void = undefined;
+  updateStep("activation"); let activationDeferred: string | void = undefined;
   if (rt.env.COTAL_AUTO_UPDATE !== "1" || rt.automaticGenerationWait) {
     try {
       const recovery = readUpdateRecovery();
@@ -1172,7 +1178,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   if (hangup) return 129;
   try { execution?.verify(targetVersion); }
   catch (error) { return await repairReplacement(`selected execution after reconciliation: ${message(error)}`, 1, true); }
-  rt.out("Removing completed update recovery snapshot");
+  updateStep("cleanup"); rt.out("Removing completed update recovery snapshot");
   snapshot.discard();
   clearUpdateRecovery();
   recordUpdateCompletion(targetVersion, activationDeferred || `updated to ${targetVersion}`, !activationDeferred);
@@ -1204,7 +1210,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   }
 
   async function repairReplacement(reason: string, failureStatus = 1, skipTargetRetry = false): Promise<number> {
-    if (hangup) return 129;
+    updateStep("rollback"); if (hangup) return 129;
     if (!skipTargetRetry) {
       rt.err(c.yellow("Retrying reconciliation of the installed generation before rollback."));
       try {
