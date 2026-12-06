@@ -20,6 +20,7 @@ import { ok, err, type CotalToolInput, type CotalToolSpec, type CotalToolSpecDec
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
 import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs } from "./tool-specs-manager.js";
+import { displayLabelAction } from "./agent-display-labels.js";
 export type { CotalToolInput, CotalToolSpec, ToolCall, ToolResult } from "./tool-specs-shared.js";
 
 /** How many holders a `cotal_anycast` result names before it counts the rest. */
@@ -1023,7 +1024,9 @@ export function cotalToolSpecs(
         try {
           const instanceId = instance ?? (endpoint === "manager" && !isAuthed(config) ? config.managerInstanceId : undefined);
           const svc = await agent.ep.describeService(endpoint, { refresh, ...(instanceId !== undefined ? { instanceId } : {}) });
-          const commands = [...svc.commands.values()]
+          const commands = [...svc.commands.values()];
+          const offersLabels = commands.some(c => displayLabelAction(endpoint, c.command) !== undefined) && await agent.displayLabels.offersLabels();
+          const visible = commands.filter(c => offersLabels || displayLabelAction(endpoint, c.command) === undefined)
             .sort((a, b) => a.command.localeCompare(b.command))
             .map((c) => ({
               command: c.command,
@@ -1034,7 +1037,7 @@ export function cotalToolSpecs(
               input: (c.contract.input.validate as { schema?: unknown }).schema,
               inputDigest: c.contract.input.closureDigest,
             }));
-          return endpointData(`${svc.endpoint}: owner ${svc.owner}, instance ${svc.responder.instanceId}, epoch ${svc.responder.epoch}, ${commands.length} commands.`, commands);
+          return endpointData(`${svc.endpoint}: owner ${svc.owner}, instance ${svc.responder.instanceId}, epoch ${svc.responder.epoch}, ${visible.length} commands.`, visible);
         } catch (e) {
           return endpointFailure(`Couldn't describe ${endpoint}`, e);
         }
@@ -1056,7 +1059,12 @@ export function cotalToolSpecs(
       async run(agent, config, { endpoint, instance, command, args, self, timeoutMs }: { endpoint: string; instance?: string; command: string; args?: Record<string, unknown>; self?: boolean; timeoutMs?: number }) {
         try {
           const instanceId = instance ?? (endpoint === "manager" && self && !isAuthed(config) ? config.managerInstanceId : undefined);
-          const r = await agent.invokeEndpoint(endpoint, command, args, { deadlineMs: timeoutMs ?? 30_000, ...(self ? { target: { mode: "self" as const } } : {}), ...(instanceId !== undefined ? { instanceId } : {}) });
+          const action = displayLabelAction(endpoint, command);
+          if (action !== undefined && (self || instanceId !== undefined))
+            return err(`${endpoint}.${command} failed: bad-request (outcome not-executed): Display labels use the untargeted auth endpoint.`);
+          const r = action === undefined
+            ? await agent.invokeEndpoint(endpoint, command, args, { deadlineMs: timeoutMs ?? 30_000, ...(self ? { target: { mode: "self" as const } } : {}), ...(instanceId !== undefined ? { instanceId } : {}) })
+            : await agent.displayLabels.invoke(action, args, timeoutMs ?? 30_000);
           if (r.reply.ok !== true) {
             const e = r.reply.error;
             // An endpoint's error text is bounded like its data: nothing over the limit is cut, and

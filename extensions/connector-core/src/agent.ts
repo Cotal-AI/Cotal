@@ -48,6 +48,7 @@ import { AgentMessaging } from "./agent-messaging.js";
 import { AgentTurns, type ActiveTurn, type SettledTurn } from "./agent-turns.js";
 import { AgentPresence } from "./agent-presence.js";
 import { AgentQuiesce } from "./agent-quiesce.js";
+import { AgentDisplayLabels } from "./agent-display-labels.js";
 import {
   AUTOMATIC_QUEUE_STALL_MS,
   buildMeta,
@@ -93,6 +94,7 @@ export type { AttentionMode, ChannelMode };
 export class MeshAgent extends EventEmitter {
   readonly ep: CotalEndpoint;
   readonly config: AgentConfig;
+  readonly displayLabels = new AgentDisplayLabels(this);
   private readonly launchEnv?: NodeJS.ProcessEnv;
   private readonly managerCalls: AgentManagerCalls;
   private readonly options: MeshAgentOptions;
@@ -181,7 +183,12 @@ export class MeshAgent extends EventEmitter {
       // USER MODE: the endpoint execs the spawner-provided argv per bearer refresh — the exchange
       // protocol lives entirely behind that command, this runtime just runs it and reads a line.
       // An in-process host supplies the function itself.
-      bearer: userAuth ? (userAuth.bearer ?? (() => this.execBearerCmd(userAuth.bearerCmd!))) : undefined,
+      bearer: userAuth ? async () => {
+        const bearer = await (userAuth.bearer ? userAuth.bearer() : this.execBearerCmd(userAuth.bearerCmd));
+        this.displayLabels.bearer = bearer;
+        return bearer;
+      } : undefined,
+      onConnection: userAuth ? nc => { this.displayLabels.connection = nc; } : undefined,
       sentinelCreds: config.userAuth?.sentinelCreds,
       tls: config.tls,
       ackWaitMs: config.ackWaitMs, // undefined → endpoint default (60s); shortened in tests to observe redelivery
