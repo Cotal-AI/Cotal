@@ -97,14 +97,15 @@ test("launch readiness requires an answering registered Manager with an availabl
   assert.equal(machinesUrl("https://cloud.cotal.ai/api/auth", "sp_636f74616c5f636c6f7564", "manager&exact"), "https://cloud.cotal.ai/machines?space=sp_636f74616c5f636c6f7564&machine=manager%26exact");
 });
 
-test("another ready space keeps the computer connected", () => {
+test("another ready space cannot hide a space this computer is set up to use", () => {
   const up = { space: "team", desired: true, observed: "connected" };
   const cloud = { space: "cotal_cloud", desired: true, observed: "connected" };
   const readySpaces = new Set(["team"]);
-  assert.equal(surfaceState({ rows: [up, cloud], anyConnected: true, readySpaces }).word, "Connected");
-  assert.equal(surfaceState({ rows: [up, { ...cloud, observed: "refused" }], anyConnected: true, readySpaces }).word, "Connected");
+  assert.equal(surfaceState({ rows: [up, cloud], anyConnected: true, readySpaces }).word, "Starting");
+  assert.equal(surfaceState({ rows: [up, { ...cloud, observed: "refused" }], anyConnected: true, readySpaces }).word, "Can't connect");
   assert.equal(surfaceState({ rows: [up, { ...cloud, observed: "unreachable" }], anyConnected: true, readySpaces }).word, "Can't connect");
   assert.equal(surfaceState({ rows: [up, { ...cloud, desired: false, observed: "unreachable" }], anyConnected: true, readySpaces }).word, "Connected");
+  assert.equal(surfaceState({ rows: [{ ...up, lastRefusal: "proposal-expired" }], anyConnected: true, readySpaces }).word, "Connected");
 });
 test("browser links reject executable schemes and embedded credentials", () => {
   for (const url of ["file:///etc/passwd", "javascript:alert(1)", "https://user:pass@example.com", "http://example.com", "http://127.0.0.1.example.com"]) assert.throws(() => approvalUrl(url));
