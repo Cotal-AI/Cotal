@@ -12,6 +12,7 @@ import { checkedHarnessInstall, cmdSpawnSpec, codexReplacementIdentity, CommandF
 import { discoverDesktopApplicationPath, serviceApplicationPath } from "./desktop-path.js";
 import { codexReplaceBlocked, codexReplacementFailure, codexWindowsInstaller, replaceStandaloneCodex, requireOlderCodexFolder } from "./desktop-codex-replace.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS } from "./worker-protocol.js";
+import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "auth-unknown" | "missing";
 
@@ -346,7 +347,7 @@ async function addToAccountPath(dir: string): Promise<string> {
     // are ([Environment]::SetEnvironmentVariable would expand them and store REG_SZ); running
     // programs are then told the environment changed, as that call would have done.
     const script = [
-      "$ErrorActionPreference = 'Stop'",
+      windowsPowerShellModules("Utility"),
       "$d = $env:COTAL_ADD_PATH",
       "$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
       "try {",
