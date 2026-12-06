@@ -17,11 +17,13 @@ import { createHash } from "node:crypto";
 import {
   ARTIFACT_CHUNK_MAX, ARTIFACTS_CONFIRM_ATTACH_COMMAND, ARTIFACTS_ENDPOINT, ARTIFACTS_FETCH_BEGIN_COMMAND, ARTIFACTS_FETCH_CHUNK_COMMAND,
   ARTIFACTS_LIST_COMMAND, ARTIFACTS_PIN_COMMAND, ARTIFACTS_PUT_BEGIN_COMMAND, ARTIFACTS_PUT_CHUNK_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND,
-  type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkOutput, type ArtifactsListInput, type ArtifactsListOutput,
+  type ArtifactsFetchBeginOutput, type ArtifactsFetchChunkReply, type ArtifactsListInput, type ArtifactsListOutput,
   type ArtifactsPutBeginOutput, type ArtifactsPutCommitOutput,
 } from "./artifacts-contract.js";
 import type { EpArgsFit, EpAttributedReply } from "./endpoint-call.js";
-import { EP_ERROR_CODES, EpEnvelopeError, type EpErrorCode } from "./endpoint-error.js";
+import { EP_ERROR_CODES, EP_UNDECLARED_ARG, EpEnvelopeError, type EpErrorCode } from "./endpoint-error.js";
+import { ARTIFACTS_ACCEPT_LINK, type ArtifactsLink } from "./artifacts-contract.js";
+import { getFromLink, putToLink } from "./artifacts-direct-client.js";
 
 /** What these methods need from a connected endpoint. `CotalEndpoint` satisfies it. */
 export interface ArtifactsCaller {
@@ -67,7 +69,9 @@ export function fitPutChunk(frame: (raw: number) => number, budget: number, maxR
  *  limit, and a re-resolved or re-issued attempt measures again. */
 export async function putArtifact(ep: ArtifactsCaller, bytes: Uint8Array, meta: { name: string; mediaType: string }): Promise<ArtifactsPutCommitOutput> {
   const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
-  const { uploadId } = await call<ArtifactsPutBeginOutput>(ep, ARTIFACTS_PUT_BEGIN_COMMAND, { name: meta.name, mediaType: meta.mediaType, size: bytes.byteLength, digest });
+  const begin = { name: meta.name, mediaType: meta.mediaType, size: bytes.byteLength, digest };
+  const { uploadId, upload } = await withAccept((accept) => call<ArtifactsPutBeginOutput>(ep, ARTIFACTS_PUT_BEGIN_COMMAND, { ...begin, ...accept }));
+  if (upload !== undefined) return putDirect(ep, uploadId, upload, bytes);
   let offset = 0, seq = 0;
   while (offset < bytes.byteLength) {
     let sent = 0;
@@ -77,10 +81,48 @@ export async function putArtifact(ep: ArtifactsCaller, bytes: Uint8Array, meta: 
       sent = fitPutChunk((raw) => measure({ uploadId, seq, data: slice(raw) }), budget, rest);
       return { uploadId, seq, data: slice(sent) };
     });
+    // A put-chunk that carried no byte makes no progress; the call layer always sizes it, so this means
+    // the caller in front of it did not, and looping would never end.
+    if (sent < 1) throw new EpEnvelopeError("internal", `put-chunk at offset ${offset} carried no byte; the upload cannot make progress`);
     offset += sent;
     seq += 1;
   }
   return call<ArtifactsPutCommitOutput>(ep, ARTIFACTS_PUT_COMMIT_COMMAND, { uploadId });
+}
+
+/** Call with `accept: ["link"]`, and once more without it only when a revision 2 responder's contract
+ *  refused that one key before anything was published. */
+async function withAccept<T>(run: (accept: { accept?: string[] }) => Promise<T>): Promise<T> {
+  try {
+    return await run({ accept: [ARTIFACTS_ACCEPT_LINK] });
+  } catch (e) {
+    const older = e instanceof EpEnvelopeError && e.outcome === "not-executed"
+      && (e.details ?? []).some((d) => (d as { kind?: unknown; property?: unknown }).kind === EP_UNDECLARED_ARG && (d as { property?: unknown }).property === "accept");
+    if (!older) throw e;
+    return run({});
+  }
+}
+
+/** The direct put: the bytes go to the store, and the commit decides what landed. */
+async function putDirect(ep: ArtifactsCaller, uploadId: string, upload: ArtifactsLink, bytes: Uint8Array): Promise<ArtifactsPutCommitOutput> {
+  const first = await putToLink(upload, bytes);
+  const commit = () => call<ArtifactsPutCommitOutput>(ep, ARTIFACTS_PUT_COMMIT_COMMAND, { uploadId });
+  const notArrived = (e: unknown) => e instanceof EpEnvelopeError && /has not arrived at the store/.test(e.message);
+  try {
+    return await commit();
+  } catch (e) {
+    if (!notArrived(e)) throw e;
+    // A definite refusal means nothing landed: say so, never "not arrived".
+    if (first.kind === "refused") throw new EpEnvelopeError("failed-precondition", `putArtifact: the store refused the upload (HTTP ${first.status})`);
+    // A lost or failed send: once more while the link is still good, then commit again.
+    if (Date.parse(upload.expiresAt) <= Date.now()) throw e;
+    const again = await putToLink(upload, bytes);
+    try { return await commit(); }
+    catch (e2) {
+      if (notArrived(e2) && again.kind === "refused") throw new EpEnvelopeError("failed-precondition", `putArtifact: the store refused the upload (HTTP ${again.status})`);
+      throw e2;
+    }
+  }
 }
 
 /** The bytes of `digest` as attached in `channel`, verified against the digest. */
@@ -89,8 +131,8 @@ export async function fetchArtifact(ep: ArtifactsCaller, digest: string, channel
   const parts: Buffer[] = [];
   let offset = 0;
   for (;;) {
-    const r = await call<ArtifactsFetchChunkOutput>(ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest, channel, offset });
-    const chunk = Buffer.from(r.data, "base64");
+    const r = await withAccept((accept) => call<ArtifactsFetchChunkReply>(ep, ARTIFACTS_FETCH_CHUNK_COMMAND, { digest, channel, offset, ...accept }));
+    const chunk = "link" in r ? Buffer.from(await getFromLink(r.link, offset, r.length, head.size)) : Buffer.from(r.data, "base64");
     if (chunk.byteLength === 0 && !r.complete)
       throw new EpEnvelopeError("internal", `fetch-chunk returned no bytes at offset ${offset} without completing; the transfer cannot make progress`);
     parts.push(chunk);

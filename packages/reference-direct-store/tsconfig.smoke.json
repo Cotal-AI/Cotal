@@ -1,0 +1,7 @@
+{
+  // Typecheck-only companion to tsconfig.json: rootDir decides what lands in dist, and the smoke files
+  // must not.
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "noEmit": true, "rootDir": "." },
+  "include": ["src", "smoke/*.smoke.ts"]
+}
