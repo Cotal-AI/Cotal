@@ -176,6 +176,22 @@ await cell("desktop Repair offers guarded cleanup for a requested removal and le
   assert.equal(done[0]?.changed, "The old registration in left was removed and the space stays disconnected from this computer.");
 });
 
+await cell("Repair does not offer disconnected cleanup for a space the account still wants here", () => {
+  const account: NonNullable<DaemonStatus["account"]> = { mode: "account", hostSupport: "supported", spaces: [
+    { space: "wanted", desired: true, observed: "not-requested" },
+    { space: "removed-here", desired: true, observed: "removed on this computer" },
+    { space: "withdrawn", desired: false, observed: "not-requested", lastRefusal: "disconnect refused; inspect daemon status before retrying" },
+    { space: "hosted", desired: true, observed: "not-requested" },
+  ] };
+  const probe: RepairProbe = { statusUnknown: false, service: { kind: "this" }, status: status({ account, managers: [
+    refused("wanted", STALE, false), refused("removed-here", STALE, false), refused("withdrawn", STALE, false), refused("hosted", STALE),
+  ] }) };
+  for (const onlyHosted of [false, true]) {
+    const steps = planFrom(probe, VERSION, onlyHosted).steps.filter(item => item.step === "stale-registration");
+    assert.deepEqual(steps.map(item => [item.space, item.disconnected]), [["removed-here", true], ["withdrawn", true], ["hosted", undefined]]);
+  }
+});
+
 await cell("Desktop Repair waits for automatic removal and offers its failed space only", () => {
   const probe: RepairProbe = { statusUnknown: false, service: { kind: "this" }, status: status({
     managers: [refused("running", STALE, false), refused("failed", "disconnect did not finish", false), refused("dormant", STALE, false)],

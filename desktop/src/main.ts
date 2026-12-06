@@ -990,13 +990,13 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
   dot.className = `dot ${spaceConnectionRefused(accountRow) ? "error" : state === "launch-ready" ? "connected" : ""}`;
   // A lost connection's reason is plain words; a Manager refusal's reason stays off the row (rule 0).
   const reason = accountRow && (accountRow.observed === "offline" || accountRow.observed === "unreachable") ? managerReasons.get(space) : undefined;
-  const failedApproval = accountRow && !accountRow.removal && !accountRow.removalNeedsRepair && !accountRow.hostingNeedsRepair && !accountRow.serviceIdentityNeedsRepair && closedApproval(accountRow) && approvalFailures.has(space) ? approvalFailure(accountRow, approvalFailures.get(space)!) : undefined;
+  const failedApproval = accountRow && !accountRow.removal && !accountRow.removalNeedsRepair && !accountRow.withdrawalNeeded && !accountRow.hostingNeedsRepair && !accountRow.serviceIdentityNeedsRepair && closedApproval(accountRow) && approvalFailures.has(space) ? approvalFailure(accountRow, approvalFailures.get(space)!) : undefined;
   const status = failedApproval?.text ?? (accountRow ? computerSpaceState(accountRow, state === "launch-ready") : state === "approval-pending" ? "Waiting for owner approval" : "Connected");
   if (accountRow?.removal?.state === "running") detail.setAttribute("role", "status"); else if (state === "approval-pending") detail.dataset.testid = "approval-pending";
   detail.append(dot, `${status}${reason ? `: ${reason}` : ""}`);
   const restore = accountRow?.observed === "removed on this computer";
   const recovery = accountRow?.custodyRecovery;
-  const fix = failedApproval ?? (accountRow && (accountRow.lastRefusal || accountRow.observed === "reconnect-not-saved" || accountRow.removalNeedsRepair || accountRow.hostingNeedsRepair || accountRow.serviceIdentityNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined);
+  const fix = failedApproval ?? (accountRow && (accountRow.lastRefusal || accountRow.observed === "reconnect-not-saved" || accountRow.removalNeedsRepair || accountRow.withdrawalNeeded || accountRow.hostingNeedsRepair || accountRow.serviceIdentityNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space)) ? spaceRowRefusal(accountRow) : undefined);
   const label = fix?.label ?? (restore ? "Add" : REMOVE_SPACE_LABEL);
   const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
   button.addEventListener("click", () => {
@@ -1446,6 +1446,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
       const manager = stale.get(row.space);
       if (manager?.hostingIntent === false && (row.observed === "removed on this computer" || (!row.desired && row.lastRefusal === "disconnect refused; inspect daemon status before retrying")))
         return { ...row, removalNeedsRepair: true as const };
+      if (row.desired && manager?.hostingIntent === false) return { ...row, withdrawalNeeded: true as const };
       if (row.desired && manager?.startupFailure === "manager-cleanup-repair-required") return { ...row, hostingNeedsRepair: true as const };
       const serviceIdentityNeedsRepair = serviceIdentityRepair.get(row.space);
       return row.desired && row.observed !== "removed on this computer" && serviceIdentityNeedsRepair ? { ...row, serviceIdentityNeedsRepair } : row;

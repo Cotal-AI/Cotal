@@ -1697,6 +1697,20 @@ test("a wanted space offers one scoped Repair for a blocked host or a refused lo
   }
 });
 
+test("a wanted space without hosting intent offers Remove before cleanup", async () => {
+  const account = { mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "not-requested" },
+  ] };
+  const a = await app({ installed: true, account }, [
+    { space: "team", state: "refused", hostingIntent: false, startupFailure: "manager-cleanup-repair-required" },
+  ]);
+  try {
+    const row = a.doc.querySelector('#connected-spaces [data-space="team"]');
+    assert.ok(row?.textContent?.includes("An old registration of this computer is still in this space. Remove the space from this computer to clear it."));
+    assert.deepEqual([...row!.querySelectorAll("button")].map(button => button.textContent), ["Remove"]);
+  } finally { a.dom.window.close(); }
+});
+
 test("the row can retry an unconfirmed machine registration close with the same plan", async () => {
   const step = { step: "service-registration", outcome: "fix", consent: "replace-service-registration", space: "team", found: "The registration was lost." };
   const sentence = "The space couldn't confirm the old registration is closed, so nothing changed.";
