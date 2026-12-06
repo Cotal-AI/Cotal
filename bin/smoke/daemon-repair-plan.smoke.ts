@@ -7,7 +7,7 @@ import { parseDesktopRequest } from "../daemon/desktop.js";
 import { repairStaleCleanup } from "../daemon/manager-stale-cleanup.js";
 import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpaces, type RepairProbe, type RepairStep } from "../daemon/repair.js";
 import { parseDarwinMounts, readMounts, temporaryCopy } from "../daemon/temporary-copy.js";
-import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
+import type { DaemonStatus, HostedAgents, HostedManager } from "../daemon/protocol.js";
 
 const VERSION = "2.4.0";
 const base = { state: "ready", protocol: 1, version: VERSION, pid: 1, startedAt: "", uptimeMs: 0 } as const;
@@ -68,6 +68,35 @@ await cell("finding 6: unreadable agents make the consent say any agents stop", 
   const none = step({ status: status({ version: "2.3.0", agents: [] }), statusUnknown: false, service: other("2.3.0") }, "service-owner");
   assert.equal(none.agentsUnknown, undefined);
   assert.notEqual(planFrom({ status: undefined, statusUnknown: true, service: other("2.3.0") }, VERSION).digest, planFrom({ status: undefined, statusUnknown: false, service: other("2.3.0") }, VERSION).digest, "the digest covers it");
+});
+
+const retainedAgents = (names: string[]): HostedAgents => ({
+  space: "team", state: "read", observedAt: "",
+  agents: names.map(name => ({ name, application: "fixture-seat", cwd: "/work", startedAt: "2026-12-06T00:00:00Z", state: "running", id: `owner.${name}`, lifecycleUid: `lifecycle-${name}` })),
+});
+
+function offlineTakeover(offlineAgents: readonly HostedAgents[] | null) {
+  const probe = { status: undefined, statusUnknown: false, service: other(VERSION), offlineAgents };
+  return planFrom(probe, VERSION);
+}
+
+await cell("offline takeover names the running agent in the retained host", () => {
+  const owner = offlineTakeover([retainedAgents(["fixture"])]).steps.find(item => item.step === "service-owner");
+  assert.equal(owner?.consent, "takeover");
+  assert.deepEqual(owner.agents, [{ name: "fixture", application: "fixture-seat", space: "team" }]);
+  assert.match(owner.change ?? "", /1 agent stops/);
+});
+
+await cell("offline takeover marks an unreadable retained inventory", () => {
+  const owner = offlineTakeover(null).steps.find(item => item.step === "service-owner");
+  assert.equal(owner?.consent, "takeover");
+  assert.equal(owner.agentsUnknown, true);
+});
+
+await cell("offline takeover invalidates approval when another retained agent starts", () => {
+  const approved = offlineTakeover([retainedAgents(["fixture"])]);
+  const atApply = offlineTakeover([retainedAgents(["fixture", "new-agent"])]);
+  assert.notEqual(atApply.digest, approved.digest, "the apply digest must reject approval for the older list");
 });
 
 await cell("finding 3: the spaces fix starts 1 named space of 3 refused", async () => {
