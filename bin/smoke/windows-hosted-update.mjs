@@ -98,6 +98,29 @@ const configFolderFacts = () => {
     return { self, folders };
   } catch (error) { return { error: String(error.message).slice(0, 200) }; }
 };
+// No assertion. What each command does while the config folder is owned by someone other than the account, which is the case
+// an elevated first run leaves: its exit code, its first stderr line and the config folder's owner before and after. It runs
+// only in that case. `ext seed --repair` is not read only: it is run because it is a command a person would try, and the
+// owner after it is recorded. `ext add` is not repeated here: the connector it adds does not exist yet, and the fixture's own
+// `ext add` is recorded as failedCommand when it refuses. Starting an agent needs the service this proof installs later, so
+// it is not in the cell, and nothing that needs a model or a signed-in agent app can be.
+const commandCell = async () => {
+  const wanted = [
+    ['status', ['status', '--plain']],
+    ['ext list', ['ext', 'list', '--plain']],
+    ['update --check', ['update', '--check', '--plain']],
+    ['ext seed --repair', ['ext', 'seed', '--repair']],
+  ];
+  const rows = [];
+  for (const [name, args] of wanted) {
+    const before = configFolderFacts().folders?.[0];
+    const result = await run(args, fixture.participant);
+    const after = configFolderFacts().folders?.[0];
+    const first = String(result.stderr ?? '').split(/\r?\n/).find(line => line.trim());
+    rows.push({ command: name, exit: result.code, firstStderrLine: first ? first.replace(/[A-Za-z]:\\[^\s"']+/g, '<path>').slice(0, 200) : null, ownerBefore: before?.owner ?? null, ownerAfter: after?.owner ?? null });
+  }
+  note('commandCell', { self: native.userSid(), rows, left_out: ['ext add: recorded as failedCommand when the fixture adds its connector', 'agent start: needs the installed service, which comes later in the proof', 'anything that needs a model or a signed-in agent app'] });
+};
 // Read only. Polls the config folder while the update runs and records the owner of each update snapshot folder the
 // moment it appears, as the system reports it, so who made the folder is measured and not inferred.
 const watchSnapshotOwners = () => {
@@ -430,6 +453,8 @@ try {
   assert.equal(JSON.parse(optOut.stdout).result.source, 'file');
   fixture = await createFixtureSpace({ root: join(scratch, 'f'), machineHome, runtime, node, env, seatBearerSeconds });
   note('configFolder', configFolderFacts());
+  const configNow = configFolderFacts();
+  if (configNow.folders?.[0]?.owner && configNow.folders[0].owner !== configNow.self) await commandCell();
   seat = await installFixtureSeat({ root: join(scratch, 'f'), runtime, node, env, cwd: fixture.participant, space: fixture.space, echo: verdict === 'live', seatBearerUrl: fixture.seatBearerUrl });
   const installed = await daemon('install');
   const receipt = JSON.parse(readFileSync(taskReceipt, 'utf8'));
