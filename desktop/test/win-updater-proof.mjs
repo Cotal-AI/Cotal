@@ -196,10 +196,31 @@ try {
       process.stdout.write(await pending);
     } finally { socket.destroy(); }
   `;
+  const startedAt = Date.now();
   const managerReply = JSON.parse(await run(node, ['--input-type=module', '-e', startManagerScript]));
+  record('fixture Manager start reply', { elapsedMs: Date.now() - startedAt, reply: managerReply });
   assert.ok(managerReply.ok && managerReply.result?.state === 'answering', JSON.stringify(managerReply));
   manager = managerReply.result;
   await until('fixture Manager ready on service N', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.8' && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')));
+
+  if (process.env.COTAL_WIN_MANAGER_START_ONLY === 'true') {
+    const verifyScript = `
+      import { pathToFileURL } from 'node:url';
+      const load = name => import(pathToFileURL(${JSON.stringify(join(runtime, 'dist/daemon'))} + '/' + name).href);
+      const { windowsManagerHost: host } = await load('manager-host-win32.js');
+      const { daemonPaths } = await load('endpoint.js');
+      const where = host.location(${JSON.stringify(workspace.homeCotalDir())}, ${JSON.stringify(fixture.space)}, daemonPaths());
+      const ticket = host.readRecord(where.file);
+      const located = host.location(${JSON.stringify(workspace.homeCotalDir())}, ${JSON.stringify(fixture.space)}, daemonPaths(), ticket);
+      const identity = host.readRecord(located.identity);
+      const invocation = await host.verify(located, identity, ticket);
+      process.stdout.write(JSON.stringify({ invocation, pid: identity.pid }));
+    `;
+    const verified = JSON.parse(await run(node, ['--input-type=module', '-e', verifyScript]));
+    assert.ok(verified.invocation && verified.pid > 0, JSON.stringify(verified));
+    record('fixture Manager verified', verified);
+    writeFileSync(join(out, 'result.json'), JSON.stringify({ schema: 1, source: build.source, passed: true, realScheduledTask: true, manager: verified }, null, 2));
+  } else {
 
   launchApp();
   const firstApp = await until('visible N app', () => ui('describe'), value => value.visible);
@@ -445,6 +466,7 @@ try {
       'target-service-and-manager-ready',
     ],
   }, null, 2));
+  }
 } catch (error) {
   const failure = { message: error.message, stack: error.stack, observation: error.observation, setupResult: readSetupResult() };
   try {

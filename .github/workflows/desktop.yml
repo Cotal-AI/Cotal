@@ -17,6 +17,10 @@ on:
         description: 'Run debug Mac and Windows app updates with real native services and an occupied fixture PTY'
         type: boolean
         default: false
+      updater_windows_manager_start:
+        description: 'Verify the installed Windows background service starts and verifies a hosted Manager'
+        type: boolean
+        default: false
       updater_fixture_head:
         description: 'Immutable reviewed source head containing the shared real-seat fixture'
         type: string
@@ -76,6 +80,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   render:
+    if: ${{ !inputs.updater_windows_manager_start }}
     runs-on: ubuntu-24.04
     # The render suite takes 10 to 25 minutes on a hosted runner, depending on the runner, and grows with
     # every case. At 25 the job was cancelled with every case so far passing.
@@ -108,6 +113,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   native-build:
+    if: ${{ !inputs.updater_windows_manager_start }}
     strategy:
       fail-fast: false
       matrix:
@@ -642,14 +648,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   updater-arm:
-    if: inputs.updater_apply
+    if: inputs.updater_apply && !inputs.updater_windows_manager_start
     uses: ./.github/workflows/desktop-mac-updater.yml
     with:
       runner: macos-15
       mode: explicit
       fixture_head: ${{ inputs.updater_fixture_head }}
   updater-followup:
-    if: inputs.updater_apply
+    if: inputs.updater_apply && !inputs.updater_windows_manager_start
     needs: updater-arm
     strategy:
       fail-fast: false
@@ -666,7 +672,7 @@ jobs:
       mode: ${{ matrix.mode }}
       fixture_head: ${{ inputs.updater_fixture_head }}
   updater-windows:
-    if: inputs.updater_apply
+    if: inputs.updater_apply || inputs.updater_windows_manager_start
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -707,6 +713,8 @@ jobs:
           (Join-Path $env:RUNNER_TEMP "nats/nats-server-v$version-windows-amd64") >> $env:GITHUB_PATH
       - name: Exercise 2-hop native Windows app update, Scheduled Task service and real occupied PTY
         run: pnpm exec tsx desktop/test/win-updater-proof.mjs
+        env:
+          COTAL_WIN_MANAGER_START_ONLY: ${{ inputs.updater_windows_manager_start }}
       - name: Upload Windows native updater acceptance evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
