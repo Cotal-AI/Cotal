@@ -16,6 +16,7 @@ import { build } from "esbuild";
 import { authClusterArtifacts } from "../../auth/src/auth-service-contract.js";
 import { openAuthorityClient } from "../../auth/src/authority-client.js";
 import { startHostedAuthFixture, type HostedAuthAccount } from "../../auth/smoke/_hosted-auth-fixture.js";
+import { HIDDEN, LARGE, MAX_PAYLOAD, seedBatchRows, watchBatchReads } from "./browser-auth-labels-batch.js";
 
 const suite = createSuite();
 const CHANNEL = "labels.shared";
@@ -34,7 +35,7 @@ suite.check("build-time generation includes each command's input and output clos
     return row?.inputDigest === contract.input.closureDigest && row.outputDigest === contract.output.closureDigest;
   }));
 await live();
-assert.equal(suite.passed() + suite.failed(), 20);
+assert.equal(suite.passed() + suite.failed(), 23);
 suite.finish();
 
 function browserExecutable() {
@@ -85,24 +86,26 @@ async function buildPage() {
   return bundle.outputFiles[0]!.text;
 }
 
-async function readJson(request: IncomingMessage): Promise<BrowserResult> {
+async function readJson<T>(request: IncomingMessage): Promise<T> {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(chunk as Buffer);
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
 type Observation = { thrown?: boolean; code?: string; outcome?: string; message?: string; unanswered?: boolean;
-  valid?: boolean; reply?: { ok: boolean; data?: unknown; error?: { code: string; outcome?: string; message: string } } };
+  valid?: boolean; reply?: { ok: boolean; data?: unknown; error?: { code: string; outcome?: string; message: string; details?: { kind: string }[] } } };
+type Batch = { absent: Observation; hidden: Observation; wire: number[][]; large: Observation; over: Observation; publishedOver: number };
+type BatchPrincipal = Parameters<typeof seedBatchRows>[2];
 type Calls = Partial<Record<string, Observation>>;
 type Sent = { label: number; nonClassLabel: number };
 type BrowserResult = Observation & {
-  allowed?: Observation & { mismatch: Observation; before: { describe: number; label: number }; caller: unknown; calls: Calls; sent: Sent };
+  allowed?: Observation & { mismatch: Observation; before: { describe: number; label: number }; caller: unknown; calls: Calls; sent: Sent; batch: Batch };
   denied?: Record<string, Observation & { calls?: Calls; sent?: Sent }>;
   violations?: string[];
 };
 
 async function driveBrowser(browser: string, script: string, config: { space: string; wsServers: string; sentinelCreds: string; channel: string },
-  exchange: (kind: string) => Promise<Response>): Promise<BrowserResult> {
+  exchange: (kind: string) => Promise<Response>, seedBatch: (principal: BatchPrincipal) => Promise<void>): Promise<BrowserResult> {
   const csp = `default-src 'none'; script-src 'self'; connect-src 'self' ${config.wsServers}; base-uri 'none'; form-action 'none'`;
   let resolve!: (result: BrowserResult) => void;
   let reject!: (error: unknown) => void;
@@ -114,12 +117,14 @@ async function driveBrowser(browser: string, script: string, config: { space: st
     } else if (request.method === "GET" && request.url === "/page.js") {
       res.writeHead(200, { "content-type": "text/javascript" }); res.end(script);
     } else if (request.method === "GET" && request.url === "/config") {
-      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }); res.end(JSON.stringify(config));
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }); res.end(JSON.stringify({ ...config, hidden: HIDDEN, large: LARGE }));
+    } else if (request.method === "POST" && request.url === "/seed-batch") {
+      await seedBatch(await readJson<BatchPrincipal>(request)); res.writeHead(204); res.end();
     } else if (request.method === "POST" && request.url?.startsWith("/exchange/")) {
       const response = await exchange(request.url.slice("/exchange/".length));
       res.writeHead(response.status, { "content-type": "application/json", "cache-control": "no-store" }); res.end(await response.text());
     } else if (request.method === "POST" && request.url === "/result") {
-      const result = await readJson(request);
+      const result = await readJson<BrowserResult>(request);
       res.writeHead(204); res.end(); resolve(result);
     } else { res.writeHead(404); res.end(); }
   })().catch(error => { res.destroy(); reject(error); }));
@@ -207,7 +212,22 @@ function grade(result: BrowserResult) {
   }
   const published = [allowed?.sent, denied?.["no-tags"]?.sent, denied?.["no-read"]?.sent];
   suite.check("the page publishes each allowed or denied command once, on the issued class rail",
-    published.every(sent => sent?.label === 4 && sent.nonClassLabel === 0), published);
+    published.every((sent, i) => sent?.label === (i === 0 ? 7 : 4) && sent.nonClassLabel === 0), published);
+}
+
+function gradeBatch(batch: Batch | undefined, reads: string[]) {
+  const expected = { channels: [{ channel: CHANNEL, labelVersion: 3, labels: [] }] };
+  suite.check("browser batch receives identical wire bytes with a missing or present unreadable channel",
+    batch?.absent?.reply?.ok === true && batch.hidden.reply?.ok === true &&
+    JSON.stringify(batch.hidden.reply.data) === JSON.stringify(expected) && batch.wire.length === 2 &&
+    Buffer.from(batch.wire[0]!).equals(Buffer.from(batch.wire[1]!)) && !reads.some(read => read.includes(HIDDEN)), batch);
+  suite.check("an oversized visible batch refuses the whole browser reply",
+    batch?.large?.outcome === "error-reply" && batch.large.reply?.ok === false && batch.large.reply.data === undefined &&
+    batch.large.reply.error?.code === "resource-exhausted" && batch.large.reply.error.outcome === "not-executed" &&
+    batch.large.reply.error.details?.some(detail => detail.kind === "ai.cotal.tags.channel-label-batch-limit") === true, batch?.large);
+  suite.check("browser batch rejects 51 names before publish or discovery",
+    batch?.over?.thrown === true && batch.over.code === "bad-request" && batch.over.outcome === "not-executed" &&
+    batch.publishedOver === 0 && !reads.some(read => read.includes("batch.extra-")), batch?.over);
 }
 
 async function live() {
@@ -223,7 +243,7 @@ async function live() {
   });
   const origin = await listen(idp);
   try {
-    const fx = await startHostedAuthFixture("browser-labels", 1, { websocket: true });
+    const fx = await startHostedAuthFixture("browser-labels", 1, { websocket: true, maxPayload: MAX_PAYLOAD });
     try {
       const account = fx.accounts[0]!;
       const { space, stateDir, store, sentinelCreds } = account;
@@ -234,7 +254,7 @@ async function live() {
       const ownerSecret = await loadOwnerSecret(store, space);
       assert.ok(ownerSecret);
       const people = new Map<string, { token: string; owner: string; uid: string }>();
-      for (const [kind, scope, allowSubscribe] of [["allowed", ["tags"], [CHANNEL]], ["no-tags", [], [CHANNEL]], ["no-read", ["tags"], []]] as const) {
+      for (const [kind, scope, allowSubscribe] of [["allowed", ["tags"], [CHANNEL, ...LARGE]], ["no-tags", [], [CHANNEL]], ["no-read", ["tags"], []]] as const) {
         const owner = deriveOwnerForIdpSubject(ownerSecret, origin, kind), uid = mintLifecycleUid();
         grantActor(stateDir, { owner, actor: "web", lifecycleUid: uid, scope: [...scope], allowSubscribe: [...allowSubscribe], allowPublish: [] });
         const token = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setIssuer(origin)
@@ -244,9 +264,10 @@ async function live() {
       const creds = await mintCreds(account.auth, newIdentity(), "provisioner");
       const broker = { servers: fx.servers, space, creds };
       await setupSpaceStreams(broker);
-      await seedChannelRegistry({ ...broker, file: { channels: { [CHANNEL]: {} } } });
+      await seedChannelRegistry({ ...broker, file: { channels: { [CHANNEL]: {}, ...Object.fromEntries(LARGE.map(name => [name, {}])) } } });
+      const reads: string[] = [];
       const service = await startAuthService({ context: { accountPublicKey: account.accountPublicKey, lifecycleUid: mintLifecycleUid() },
-        space, servers: fx.servers, stateDir, store, storeIdentity: store.identity, publicFace: { port: 0, trustedProxy: false } });
+        space, servers: fx.servers, stateDir, store, storeIdentity: store.identity, probeDisplayLabelWriter: nc => watchBatchReads(nc, space, reads), publicFace: { port: 0, trustedProxy: false } });
       try {
         const exchange = (kind: string) => {
           const person = people.get(kind);
@@ -254,8 +275,9 @@ async function live() {
           return fetch(`${service.publicUrl}/exchange`, { method: "POST", headers: { "content-type": "application/json" },
             body: JSON.stringify({ idpToken: person.token, actor: "web" }) });
         };
-        const result = await driveBrowser(browser, script, { space, wsServers, sentinelCreds, channel: CHANNEL }, exchange);
+        const result = await driveBrowser(browser, script, { space, wsServers, sentinelCreds, channel: CHANNEL }, exchange, principal => seedBatchRows(account, fx.servers, principal));
         grade(result);
+        gradeBatch(result.allowed?.batch, reads);
         const expected = people.get("allowed")!;
         await checkAudit(account, fx.servers, result, { owner: expected.owner, actor: "web", uid: expected.uid });
       } finally { await service.close(); }

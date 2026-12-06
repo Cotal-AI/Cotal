@@ -3,6 +3,7 @@ import { openBrowserEndpointCaller, unansweredRequest } from "@cotal-ai/core/bro
 import { userInboxConnId } from "@cotal-ai/core/subjects";
 import { contracts } from "virtual:auth-contracts";
 import { contracts as oldContracts } from "virtual:old-auth-contracts";
+import { batchCalls } from "./browser-auth-labels-batch.page.mjs";
 
 const violations = [];
 document.addEventListener("securitypolicyviolation", event => violations.push(event.blockedURI));
@@ -59,7 +60,9 @@ async function exercise() {
     });
     const before = { ...sent };
     const caller = await openBrowserEndpointCaller({ ...options, contracts });
-    return { mismatch, before, caller: caller.caller, calls: await calls(caller, cfg.channel), sent };
+    const edits = await calls(caller, cfg.channel);
+    const batch = await batchCalls(caller, options.nc, cfg, sent, observe);
+    return { mismatch, before, caller: caller.caller, calls: edits, sent, batch };
   }));
   const denied = {};
   for (const kind of ["no-tags", "no-read"]) {
