@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
+import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -2429,6 +2429,13 @@ async function start(): Promise<void> {
     const arch = info.platform === "darwin" && info.arch === "arm64" ? "Apple silicon" : ({ x64: "64-bit Intel / AMD", arm64: "ARM64", ia32: "32-bit Intel" } as Record<string, string>)[String(info.arch)] ?? String(info.arch);
     text("machine-details", `${os} · ${arch} · ${Math.round(Number(info.memoryBytes) / 1024 ** 3)} GB`);
     }
+    // The updater's record that it started the new service and it never answered. An event reaches a window that is
+    // listening; the read below reaches one that opened after the record was written, and one that was reloaded.
+    await listen<ServiceRecord>("desktop-update-service", event => {
+      appliedUpdate = withServiceRecord(appliedUpdate, event.payload);
+      renderSettings();
+      showStage(stage);
+    });
     await listen<AppUpdate>("desktop-update", event => {
       appUpdate = event.payload;
       if (appUpdate.phase === "downloading" && appUpdate.total) downloadProgress?.update(progressCopy.downloadUpdate(Math.min(100, Math.floor((appUpdate.downloaded ?? 0) / appUpdate.total * 100))));
@@ -2452,6 +2459,7 @@ async function start(): Promise<void> {
     });
     try {
       appliedUpdate = await invoke<AppUpdateReceipt | undefined>("app_update_receipt") ?? undefined;
+      appliedUpdate = withServiceRecord(appliedUpdate, await invoke<ServiceRecord | null>("app_update_service_record").catch(() => null));
       if (updateStoppedPartway(appliedUpdate)) stoppedUpdate = appliedUpdate;
       if (appliedUpdate?.phase === "failed") nextAppApplyTick = Date.now() + 600_000;
       // Setup stopped partway, so the background service is off: finish the update once by itself, with

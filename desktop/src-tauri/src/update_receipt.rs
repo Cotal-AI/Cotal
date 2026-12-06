@@ -25,6 +25,51 @@ pub struct Receipt {
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub handover_until: Option<u64>,
 }
+
+pub const NOT_CONFIRMED_OUTCOME: &str = "started-unconfirmed";
+pub const NOT_CONFIRMED_CODE: u32 = 23;
+
+/// The updater started the new background service and it never answered, for the window to read and to hear.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceRecord { pub target: String, pub outcome: String, pub code: u32 }
+pub fn not_confirmed(target: &str) -> ServiceRecord {
+    ServiceRecord { target: target.to_string(), outcome: NOT_CONFIRMED_OUTCOME.into(), code: NOT_CONFIRMED_CODE }
+}
+
+/// What one status read showed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Seen {
+    /// The service answered on the target version.
+    Answered,
+    /// A read was sent and nothing answered: it failed or timed out.
+    Silent,
+    /// A service answered, on another version. It is still the old one, which may be waiting on purpose for running agents,
+    /// so it is not a replacement that failed to answer.
+    OtherVersion,
+    /// No read was sent: every request slot was taken. This is never "did not answer".
+    SlotBusy,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step { ReadAgain, ReadForSlot, Record, Done }
+
+/// Whether the deadline has come. No usable deadline counts as come, so a start-up with an unusable time reads once and records.
+pub fn deadline_come(now_ms: u64, until_ms: Option<u64>) -> bool {
+    until_ms.map_or(true, |until| now_ms >= until)
+}
+
+/// What to do after a read. The wait ends at the deadline whatever a single read did. A slot refusal never records: at the
+/// deadline it asks for one more read that waits for a slot, and only a read actually sent can end in a record.
+pub fn after_read(seen: Seen, now_ms: u64, until_ms: Option<u64>, waited_for_slot: bool) -> Step {
+    match seen {
+        Seen::Answered => Step::Done,
+        _ if !deadline_come(now_ms, until_ms) => Step::ReadAgain,
+        Seen::Silent => Step::Record,
+        Seen::OtherVersion => Step::Done,
+        Seen::SlotBusy if waited_for_slot => Step::Done,
+        Seen::SlotBusy => Step::ReadForSlot,
+    }
+}
 /// How long after an update result was written the background service may take to answer, and so how long Repair leaves it alone.
 pub const HANDOVER_PENDING_MS: u64 = 60_000;
 /// How far in the future a result time may be before the clock is taken to have moved and the time is not used.
@@ -273,6 +318,55 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn the_wait_ends_at_the_deadline_whatever_a_single_read_did() {
+        let until = Some(1_000);
+        assert_eq!(after_read(Seen::Answered, 5_000, until, false), Step::Done, "an answer ends it, even late");
+        assert_eq!(after_read(Seen::Silent, 999, until, false), Step::ReadAgain);
+        assert_eq!(after_read(Seen::SlotBusy, 999, until, false), Step::ReadAgain);
+        assert_eq!(after_read(Seen::Silent, 1_000, until, false), Step::Record);
+        assert_eq!(after_read(Seen::Silent, 9_000, until, false), Step::Record);
+    }
+    #[test]
+    fn an_old_service_that_still_answers_is_not_recorded_as_a_replacement_that_did_not() {
+        assert_eq!(after_read(Seen::OtherVersion, 999, Some(1_000), false), Step::ReadAgain);
+        assert_eq!(after_read(Seen::OtherVersion, 1_000, Some(1_000), false), Step::Done);
+        assert_eq!(after_read(Seen::OtherVersion, 0, None, false), Step::Done);
+    }
+    #[test]
+    fn a_refused_slot_is_not_a_service_that_did_not_answer() {
+        assert_eq!(after_read(Seen::SlotBusy, 1_000, Some(1_000), false), Step::ReadForSlot, "at the deadline one more read waits for a slot");
+        assert_eq!(after_read(Seen::SlotBusy, 1_000, Some(1_000), true), Step::Done, "a read that was never sent records nothing");
+        assert_eq!(after_read(Seen::Answered, 1_000, Some(1_000), true), Step::Done);
+        assert_eq!(after_read(Seen::Silent, 1_000, Some(1_000), true), Step::Record);
+    }
+    #[test]
+    fn an_unusable_deadline_reads_once_and_records_at_once() {
+        assert!(deadline_come(0, None));
+        assert_eq!(after_read(Seen::Silent, 0, None, false), Step::Record);
+        assert_eq!(after_read(Seen::Answered, 0, None, false), Step::Done);
+        assert_eq!(after_read(Seen::SlotBusy, 0, None, false), Step::ReadForSlot);
+    }
+    #[test]
+    fn the_not_confirmed_record_names_its_outcome_and_code_as_fields() {
+        let record = not_confirmed("0.198.0");
+        assert_eq!(serde_json::to_value(&record).unwrap(), serde_json::json!({"target":"0.198.0","outcome":"started-unconfirmed","code":23}));
+    }
+    #[test]
+    fn the_session_receipt_carries_the_not_confirmed_record_as_the_window_halfs_fields_and_the_file_does_not() {
+        let mut receipt: Receipt = serde_json::from_slice(br#"{"schema":1,"from":"a","target":"b","phase":"installed","reopen":true,"relaunchPending":true,"reason":null}"#).unwrap();
+        receipt.outcome = Some(NOT_CONFIRMED_OUTCOME.into()); receipt.code = Some(i64::from(NOT_CONFIRMED_CODE));
+        let value = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(value["outcome"], "started-unconfirmed");
+        assert_eq!(value["code"], 23);
+        let path = std::env::temp_dir().join(format!("cotal-record-file-{}", unique()));
+        fs::create_dir(&path).unwrap();
+        let file = path.join("desktop-apply.json");
+        write(&file, &receipt).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("started-unconfirmed") && !text.contains("\"code\""), "the durable file keeps its old fields only");
+        fs::remove_dir_all(&path).unwrap();
+    }
+    #[test]
     fn the_handover_deadline_is_the_result_time_plus_the_constant_and_never_later_than_that_from_now() {
         let now = 1_800_000_000_000;
         assert_eq!(handover_until(Some(now - 10_000), now), Some(now - 10_000 + HANDOVER_PENDING_MS));
@@ -333,6 +427,8 @@ mod tests {
         assert_eq!(code23.phase, "installed");
         assert_eq!(code23.outcome.as_deref(), Some("started-unconfirmed"));
         assert_eq!(code23.reason.as_deref(), Some("Cotal 0.164.9 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status."));
+        assert_eq!(code23.code, Some(23));
+        assert!(installed.outcome.as_deref() == Some("updated") && installed.code == Some(0), "a confirmed update carries its own outcome, not the record");
         assert_eq!(reason.as_deref(), Some("Setup code 23: Cotal 0.164.9 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status."));
         let loss = serde_json::json!({"schema":1,"outcome":"updated-with-loss","code":23,"toVersion":"0.164.9","continuity":{"state":"lost","lost":[{"kind":"agent","name":"writer","space":"team","now":"absent"}]}});
         let (lost, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&loss)));

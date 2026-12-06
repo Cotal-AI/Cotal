@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { restartWaitProgress, type AppUpdateReceipt } from "../src/app-update";
+import { restartWaitProgress, withServiceRecord, type AppUpdateReceipt } from "../src/app-update";
 
 const installed: AppUpdateReceipt = { schema: 1, from: "0.197.1", target: "0.198.0", phase: "installed", reopen: false };
 
@@ -71,4 +71,16 @@ test("the window keys on the outcome and the code, not on the reason text", () =
 
 test("the record is only read on an installed receipt", () => {
   assert.equal(restartWaitProgress({ ...unconfirmed, phase: "failed" }, undefined, 61_000), undefined);
+});
+
+test("the updater's record is put on the receipt only for the same target and an installed receipt", () => {
+  const record = { target: "0.198.0", outcome: "started-unconfirmed", code: 23 };
+  assert.deepEqual(withServiceRecord(installed, record), { ...installed, outcome: "started-unconfirmed", code: 23 });
+  assert.equal(withServiceRecord(installed, { ...record, target: "0.197.0" }), installed);
+  assert.equal(withServiceRecord(installed, null), installed);
+  assert.equal(withServiceRecord(installed, undefined), installed);
+  assert.equal(withServiceRecord(undefined, record), undefined);
+  const failed: AppUpdateReceipt = { ...installed, phase: "failed" };
+  assert.equal(withServiceRecord(failed, record), failed);
+  assert.equal(restartWaitProgress(withServiceRecord(installed, record), undefined, undefined)?.text, NOT_CONFIRMED);
 });

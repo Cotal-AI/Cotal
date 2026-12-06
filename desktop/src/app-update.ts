@@ -27,6 +27,21 @@ export interface AppUpdateReceipt {
   handoverUntil?: number;
 }
 
+/** What the native update session recorded about the service it started: the target and the two fields the window keys on. */
+export interface ServiceRecord { target: string; outcome: string; code: number }
+
+/** The receipt with the updater's record on it. The record belongs to one target; another version's is ignored, and the receipt is returned as it is. */
+export function withServiceRecord(receipt: AppUpdateReceipt | undefined, record: ServiceRecord | undefined | null): AppUpdateReceipt | undefined {
+  if (!receipt || !record || receipt.phase !== "installed" || record.target !== receipt.target) return receipt;
+  return { ...receipt, outcome: record.outcome, code: record.code };
+}
+
+const SERVICE_NOT_CONFIRMED = { outcome: "started-unconfirmed", code: 23 } as const;
+/** The updater started the new background service and recorded that it did not answer. Both fields say so; neither alone does. */
+export function serviceNotConfirmed(receipt: AppUpdateReceipt | undefined): boolean {
+  return receipt?.phase === "installed" && receipt.outcome === SERVICE_NOT_CONFIRMED.outcome && receipt.code === SERVICE_NOT_CONFIRMED.code;
+}
+
 export function continuityLoss(receipt: AppUpdateReceipt | undefined): string | undefined {
   if (receipt?.phase !== "installed" || receipt.outcome !== "updated-with-loss" || receipt.continuity?.state !== "lost") return;
   const lost = receipt.continuity.lost ?? [];
@@ -159,6 +174,7 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
  *  restarting line says it is taking longer; a more specific line from the daemon is kept as it is. */
 export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined): { text: string; failed?: true } | undefined {
   const progress = appliedUpdateProgress(receipt, status);
+  if (receipt && serviceNotConfirmed(receipt) && status?.version !== receipt.target) return { text: `Cotal ${receipt.target} is installed, but its background service has not answered. Repair starts it.`, failed: true };
   if (progress && !progress.failed && progress.text === RESTARTING && waitedMs !== undefined && waitedMs >= 30_000) return { text: RESTARTING_SLOWLY };
   return progress;
 }
