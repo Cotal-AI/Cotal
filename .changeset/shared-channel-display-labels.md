@@ -7,3 +7,5 @@
 ---
 
 Add shared display labels for channels on user-auth meshes.
+
+A signed-in browser can call the auth endpoint's label commands with its own session and build-time validators.

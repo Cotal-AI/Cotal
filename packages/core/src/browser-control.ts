@@ -26,7 +26,7 @@ import type { GoalRef, GoalResultFact } from "./endpoint-action.js";
 import { submitAndFollowGoalWith } from "./endpoint-goal-follow.js";
 import { assertGoalResultFactShape, goalOutcomeDigestMismatch } from "./goal-result-fact.js";
 import { DIGEST_PREFIX, canonicalJson } from "./canonical-json.js";
-import { issuedCallerOfToken } from "./issued-accepted.js";
+import { issuedCallerOfToken, listingAcceptedMaterial } from "./issued-accepted.js";
 import { managerCallerBinding } from "./manager-caller.js";
 import { userInboxConnId } from "./subjects.js";
 
@@ -50,18 +50,31 @@ export interface BrowserContractSet {
   readonly clusters: Readonly<Record<string, BrowserCluster>>;
 }
 
-export interface BrowserEndpointCallerOptions {
+interface BrowserCallerOptions {
   /** The host's own connection, opened with its current credentials. */
   nc: NatsConnection;
   space: string;
   endpoint: string;
-  /** The caller the host was issued for this connection. */
+  /** The caller on the describe rail. For listing issuance, pass the caller's ordinary triple. */
   caller: EpCaller;
-  /** The instance the host selected. Required: there is no implicit selection. */
-  instanceId: string;
   contracts: BrowserContractSet;
   deadlineMs?: number;
   signal?: AbortSignal;
+}
+
+/** Route the describe and calls to the selected instance. */
+export interface BrowserEndpointCallerOptions extends BrowserCallerOptions {
+  route?: "instance";
+  instanceId: string;
+  listing?: never;
+}
+
+/** Describe over the class rail; send only to the class queue, bound to the describing responder. */
+export interface BrowserClassCallerOptions extends BrowserCallerOptions {
+  route: "class";
+  instanceId?: never;
+  /** The current connection's name and the bearer expiry in Unix seconds. */
+  listing: { connId: string; exp: number };
 }
 
 export interface BrowserInvokeOptions {
@@ -81,7 +94,9 @@ export interface BrowserInvokeOptions {
 export type BrowserInvokeOutcome = "replied" | "refused-before-effect" | "error-reply";
 
 export interface BrowserEndpointCaller {
+  /** The selected instance, or the responder to class describe. */
   readonly instanceId: string;
+  /** The caller attached to commands, including the accepted generation where required. */
   readonly caller: EpCaller;
   /** The described surface with host contracts, pinned to `instanceId` and its describe epoch. */
   readonly service: ResolvedService;
@@ -92,7 +107,7 @@ export interface BrowserEndpointCaller {
 function contractOf(set: BrowserContractSet, closureDigest: string): CompiledContract {
   const validate = Object.hasOwn(set.validators, closureDigest) ? set.validators[closureDigest] : undefined;
   if (typeof validate !== "function")
-    throw new EpEnvelopeError("unsupported-version", `schema closure ${closureDigest} has no host-generated validator; regenerate the host's contracts for this endpoint (SPEC 13.7)`);
+    throw new EpEnvelopeError("unsupported-version", `schema closure ${closureDigest} has no host-generated validator; regenerate the host's contracts for this endpoint (SPEC 13.7)`, undefined, "not-executed");
   return { validate, closureDigest } as unknown as CompiledContract;
 }
 
@@ -107,7 +122,7 @@ export function browserServiceSurface(descriptor: { clusters: ReadonlyArray<{ di
   const surface = new Map<string, ResolvedCommand>();
   for (const cl of descriptor.clusters) {
     const doc = Object.hasOwn(set.clusters, cl.digest) ? set.clusters[cl.digest] : undefined;
-    if (!doc) throw new EpEnvelopeError("unsupported-version", `cluster document ${cl.digest} has no host-generated contracts; regenerate the host's contracts for this endpoint (SPEC 13.7)`);
+    if (!doc) throw new EpEnvelopeError("unsupported-version", `cluster document ${cl.digest} has no host-generated contracts; regenerate the host's contracts for this endpoint (SPEC 13.7)`, undefined, "not-executed");
     for (const cmd of doc.commands) {
       if (!visible.has(cmd.name)) continue;
       surface.set(cmd.name, {
@@ -121,25 +136,36 @@ export function browserServiceSurface(descriptor: { clusters: ReadonlyArray<{ di
   return surface;
 }
 
-/** Describe the endpoint on the selected instance and return a caller bound to that answer. */
-export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptions): Promise<BrowserEndpointCaller> {
+/** Describe the endpoint on the requested route and return a caller bound to the answering instance and epoch. */
+export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptions | BrowserClassCallerOptions): Promise<BrowserEndpointCaller> {
   opts.signal?.throwIfAborted();
+  const { nc, space, caller, endpoint, instanceId, listing, route, signal } = opts;
+  const classRoute = route === "class";
+  const validRoute = classRoute ? instanceId === undefined && !!listing
+    : (route === undefined || route === "instance") && typeof instanceId === "string" && !!instanceId && listing === undefined;
+  if (!validRoute)
+    throw new EpEnvelopeError("bad-request", "use an instance id for instance routing or connection coordinates for class routing", undefined, "not-executed");
+  const material = classRoute ? listingAcceptedMaterial(listing.connId, listing.exp) : undefined;
   const deadlineMs = opts.deadlineMs ?? 10_000;
-  const { answer, responder } = await describeEndpoint(opts.nc, opts.space, opts.endpoint, opts.caller, {
-    instanceId: opts.instanceId, deadlineMs, ...(opts.signal ? { signal: opts.signal } : {}),
+  const { answer, responder } = await describeEndpoint(nc, space, endpoint, caller, {
+    ...(instanceId !== undefined ? { instanceId } : {}), deadlineMs, ...(signal ? { signal } : {}),
   });
-  if (responder.instanceId !== opts.instanceId)
-    throw new EpEnvelopeError("failed-precondition", `instance ${responder.instanceId} answered a describe pinned to ${opts.instanceId}; refused`);
+  if (instanceId !== undefined && responder.instanceId !== instanceId)
+    throw new EpEnvelopeError("failed-precondition", `instance ${responder.instanceId} answered a describe pinned to ${instanceId}; refused`);
   const service: ResolvedService = {
-    endpoint: answer.descriptor.endpoint, owner: answer.descriptor.owner, caller: opts.caller, responder,
-    commands: browserServiceSurface(answer.descriptor, opts.contracts), pinnedInstanceId: opts.instanceId,
+    endpoint: answer.descriptor.endpoint, owner: answer.descriptor.owner, caller, responder,
+    commands: browserServiceSurface(answer.descriptor, opts.contracts), ...(instanceId !== undefined ? { pinnedInstanceId: instanceId } : {}),
   };
+  const issued = material === undefined ? undefined
+    : await issuedCallerOfToken(nc, space, (await sha256Hex(material)).slice(0, 32), caller);
+  signal?.throwIfAborted();
   return {
-    instanceId: opts.instanceId,
-    caller: opts.caller,
+    instanceId: responder.instanceId,
+    caller: issued ?? caller,
     service,
     async invoke(command, args, o = {}) {
-      const result = await invokeCommand(opts.nc, opts.space, service, command, args, {
+      const result = await invokeCommand(nc, space, service, command, args, {
+        ...(issued ? { caller: issued, noInstanceRepair: true } : {}),
         ...(o.target ? { target: o.target } : {}), deadlineMs: o.deadlineMs ?? deadlineMs,
         ...(o.signal ? { signal: o.signal } : {}), ...(o.id !== undefined ? { id: o.id } : {}),
       });

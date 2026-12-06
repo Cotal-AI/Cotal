@@ -244,6 +244,26 @@ only, so a command whose closure spans several documents refuses. The generated 
 The host's bundler must resolve this entry from where it writes the module. Neither the module nor
 the interpreter generates code at runtime.
 
+### Channel labels from a browser [#channel-labels-from-a-browser]
+
+At build time, pass `[authBrowserContractSource()]` from `@cotal-ai/auth` to
+`generateBrowserContracts`. Bundle the generated `contracts` export. Regenerate it when the auth
+cluster changes.
+
+Use the person's ordinary user-auth session from `/exchange` with `view` omitted. Use their broker
+WebSocket connection, authenticated with their bearer and the space's callout sentinel credential. Call
+`openBrowserEndpointCaller({ nc, space, endpoint: "auth", route: "class", caller, listing, contracts })`.
+Pass the session's `{ owner, actor, uid }` as `caller` and `{ connId, exp }` as `listing`. Use the
+connection's NATS name for `connId` and the bearer expiry in Unix seconds for `exp`. The caller
+checks the served cluster and reads the accepted generation through that connection.
+
+Invoke `label-list` with `{ channel }`. Invoke `label-add`, `label-remove` or `label-set` with
+`{ channel, tag }`. The session needs the `tags` grant and read access to that channel. If the broker
+refuses the command, `invoke` throws `permission-denied` with outcome `not-executed`. If the service
+refuses channel read, `invoke` returns an error reply with `reply.error.code` set to `permission-denied`
+and `reply.error.outcome` set to `not-executed`. A cluster mismatch throws `unsupported-version`
+before any command is sent.
+
 ### Selected Manager caller
 
 `openBrowserManagerCaller` opens a Manager caller for ONE instance the person selected; there is no

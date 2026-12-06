@@ -37,7 +37,7 @@ import { assertGeneration, callerTokens, type EpCaller } from "./endpoint-subjec
 export { assertGeneration, isIssuedCaller, EP_RAIL_V1, type IssuedCaller } from "./endpoint-subjects.js";
 import type { IssuedCaller } from "./endpoint-subjects.js";
 import { subjectMatches, token } from "./subjects.js";
-import { acceptedBucket, acceptedKey, assertIssuedSpace, closed, issuedCallerOfToken, refSnapshot, type IssuedAuthorityRef } from "./issued-accepted.js";
+import { acceptedBucket, acceptedKey, assertIssuedSpace, closed, issuedCallerOfToken, listingAcceptedMaterial, refSnapshot, type IssuedAuthorityRef } from "./issued-accepted.js";
 export { acceptedBucket, acceptedKey, assertIssuedSpace, issuedCallerOfToken, readAcceptedRow } from "./issued-accepted.js";
 export type { IssuedAuthorityRef } from "./issued-accepted.js";
 
@@ -711,9 +711,7 @@ export function connectionAcceptedToken(connId: string): string {
  *  client both compute it; it needs no secrecy, because the broker admits the row read only under
  *  the per-key grant and the listing publish only with the generation the credential carries. */
 export function listingAcceptedToken(connId: string, horizon: number): string {
-  if (typeof connId !== "string" || connId.length === 0) throw new Error("listingAcceptedToken: a connection id is required");
-  if (!Number.isSafeInteger(horizon) || horizon <= 0) throw new Error("listingAcceptedToken: the horizon must be a positive unix-seconds integer");
-  return createHash("sha256").update(`cotal.listing.v1\0${connId}\0${horizon}`).digest("hex").slice(0, 32);
+  return createHash("sha256").update(listingAcceptedMaterial(connId, horizon)).digest("hex").slice(0, 32);
 }
 
 /** The issuer-side handles a listing issuance needs: the connection it reads the accepted row on

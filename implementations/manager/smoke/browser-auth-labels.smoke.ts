@@ -1,0 +1,276 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createRequire } from "node:module";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { authBrowserContractSource, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, loadServiceKeys, startAuthService } from "@cotal-ai/auth";
+import { buildClusterArtifacts, DISPLAY_LABEL_CONTRACTS, mintCreds, mintLifecycleUid, newIdentity, seedChannelRegistry, setupSpaceStreams } from "@cotal-ai/core";
+import { generateBrowserContracts } from "@cotal-ai/core/browser-validators-build";
+import { createSuite, killAndAwaitExit } from "@cotal-ai/smoke-kit";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { build } from "esbuild";
+import { authClusterArtifacts } from "../../auth/src/auth-service-contract.js";
+import { openAuthorityClient } from "../../auth/src/authority-client.js";
+import { startHostedAuthFixture, type HostedAuthAccount } from "../../auth/smoke/_hosted-auth-fixture.js";
+
+const suite = createSuite();
+const CHANNEL = "labels.shared";
+suite.check("the auth package exports its browser contract source", typeof authBrowserContractSource === "function");
+const source = authBrowserContractSource();
+const { document, closureDigest } = authClusterArtifacts();
+suite.check("the source matches the full registered auth cluster", source.clusterDigest === closureDigest &&
+  JSON.stringify(source.document) === JSON.stringify(document) &&
+  ["label-add", "label-list", "label-remove", "label-set", "retire-lifecycle"].every(name =>
+    document.commands.some(row => row.name === name)));
+const generated = generateBrowserContracts([source]);
+const digests = new Set(document.commands.flatMap(row => [row.inputDigest, row.outputDigest]));
+suite.check("build-time generation includes each command's input and output closures", generated.clusters === 1 &&
+  generated.closures === digests.size && Object.entries(DISPLAY_LABEL_CONTRACTS).every(([name, contract]) => {
+    const row = document.commands.find(command => command.name === name);
+    return row?.inputDigest === contract.input.closureDigest && row.outputDigest === contract.output.closureDigest;
+  }));
+await live();
+assert.equal(suite.passed() + suite.failed(), 20);
+suite.finish();
+
+function browserExecutable() {
+  const named = process.env.COTAL_SMOKE_BROWSER;
+  if (named) {
+    assert.ok(existsSync(named), "COTAL_SMOKE_BROWSER must name an installed browser");
+    return named;
+  }
+  for (const dir of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
+    for (const name of ["chrome-headless-shell", "chromium", "chromium-browser", "google-chrome-stable", "google-chrome"]) {
+      const path = join(dir, name);
+      if (existsSync(path)) return path;
+    }
+  }
+  throw new Error("browser-auth-labels requires a Chromium-family browser");
+}
+
+function listen(server: Server): Promise<string> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      server.removeListener("error", reject);
+      resolve(`http://127.0.0.1:${(server.address() as AddressInfo).port}`);
+    });
+  });
+}
+
+function close(server: Server): Promise<void> {
+  return new Promise(resolve => server.close(() => resolve()));
+}
+
+async function buildPage() {
+  // Keep the validators for both builds available to the page. Only the cluster document is stale.
+  const old = buildClusterArtifacts({ ...document, revision: 1, commands: document.commands.filter(row => row.name === "retire-lifecycle") });
+  const stale = generateBrowserContracts([{ ...source, document: old.document, clusterDigest: old.closureDigest }]);
+  const bundle = await build({
+    entryPoints: [fileURLToPath(new URL("./browser-auth-labels.page.mjs", import.meta.url))],
+    bundle: true, format: "esm", platform: "browser", target: "es2022", write: false, metafile: true,
+    plugins: [{ name: "auth-contracts", setup(b) {
+      b.onResolve({ filter: /^virtual:(?:old-)?auth-contracts$/ }, args => ({ path: args.path, namespace: "contracts" }));
+      b.onLoad({ filter: /.*/, namespace: "contracts" }, args => ({ contents: args.path === "virtual:auth-contracts" ? generated.text : stale.text,
+        loader: "js", resolveDir: fileURLToPath(new URL("../../../packages/core/", import.meta.url)) }));
+    } }],
+  });
+  suite.check("the page bundles the public browser control entry with no external imports",
+    Object.keys(bundle.metafile.inputs).some(path => path.includes("browser-control")) &&
+    Object.values(bundle.metafile.outputs).every(output => output.imports.every(row => !row.external)));
+  return bundle.outputFiles[0]!.text;
+}
+
+async function readJson(request: IncomingMessage): Promise<BrowserResult> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) chunks.push(chunk as Buffer);
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+type Observation = { thrown?: boolean; code?: string; outcome?: string; message?: string; unanswered?: boolean;
+  valid?: boolean; reply?: { ok: boolean; data?: unknown; error?: { code: string; outcome?: string; message: string } } };
+type Calls = Partial<Record<string, Observation>>;
+type Sent = { label: number; nonClassLabel: number };
+type BrowserResult = Observation & {
+  allowed?: Observation & { mismatch: Observation; before: { describe: number; label: number }; caller: unknown; calls: Calls; sent: Sent };
+  denied?: Record<string, Observation & { calls?: Calls; sent?: Sent }>;
+  violations?: string[];
+};
+
+async function driveBrowser(browser: string, script: string, config: { space: string; wsServers: string; sentinelCreds: string; channel: string },
+  exchange: (kind: string) => Promise<Response>): Promise<BrowserResult> {
+  const csp = `default-src 'none'; script-src 'self'; connect-src 'self' ${config.wsServers}; base-uri 'none'; form-action 'none'`;
+  let resolve!: (result: BrowserResult) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<BrowserResult>((accept, refuse) => { resolve = accept; reject = refuse; });
+  const page = createServer((request, res) => void (async () => {
+    if (request.method === "GET" && request.url === "/") {
+      res.writeHead(200, { "content-type": "text/html", "content-security-policy": csp });
+      res.end('<!doctype html><meta charset="utf-8"><script type="module" src="/page.js"></script>');
+    } else if (request.method === "GET" && request.url === "/page.js") {
+      res.writeHead(200, { "content-type": "text/javascript" }); res.end(script);
+    } else if (request.method === "GET" && request.url === "/config") {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }); res.end(JSON.stringify(config));
+    } else if (request.method === "POST" && request.url?.startsWith("/exchange/")) {
+      const response = await exchange(request.url.slice("/exchange/".length));
+      res.writeHead(response.status, { "content-type": "application/json", "cache-control": "no-store" }); res.end(await response.text());
+    } else if (request.method === "POST" && request.url === "/result") {
+      const result = await readJson(request);
+      res.writeHead(204); res.end(); resolve(result);
+    } else { res.writeHead(404); res.end(); }
+  })().catch(error => { res.destroy(); reject(error); }));
+  const url = await listen(page);
+  const profile = mkdtempSync(join(tmpdir(), "browser-auth-labels-"));
+  const ownProcessGroup = process.platform !== "win32";
+  const chrome = spawn(browser, ["--headless", "--no-sandbox", "--disable-gpu", "--disable-extensions", `--user-data-dir=${profile}`, url],
+    { detached: ownProcessGroup, stdio: ["ignore", "ignore", "pipe"], windowsHide: true,
+      env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))) });
+  let diagnostics = "";
+  chrome.stderr.on("data", chunk => { diagnostics = (diagnostics + chunk).slice(-4096); });
+  const stop = (signal: NodeJS.Signals) => {
+    if (chrome.pid === undefined) return;
+    if (!ownProcessGroup) { chrome.kill(signal); return; }
+    try { process.kill(-chrome.pid, signal); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  };
+  const onExit = () => stop("SIGKILL");
+  process.once("exit", onExit);
+  chrome.once("error", reject);
+  chrome.once("exit", code => reject(new Error(`browser exited ${code}: ${diagnostics}`)));
+  const timer = setTimeout(() => reject(new Error(`browser did not post results: ${diagnostics}`)), 60_000);
+  try { return await promise; }
+  finally {
+    clearTimeout(timer);
+    try {
+      // Some browser executables are wrappers. Stop their children before removing the profile.
+      stop("SIGTERM");
+      if (chrome.pid !== undefined) await killAndAwaitExit(chrome);
+      stop("SIGKILL");
+    } finally {
+      process.removeListener("exit", onExit);
+      page.closeAllConnections();
+      await close(page);
+      rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+}
+
+async function readAudit(account: HostedAuthAccount, server: string) {
+  const bucket = `cotal_display_labels_${account.space}`;
+  const stream = `KV_${bucket}`;
+  const next_by_subj = `$KV.${bucket}.channel.${CHANNEL}`;
+  const keys = await loadServiceKeys(account.store, account.space);
+  assert.ok(keys);
+  const reader = await openAuthorityClient({ server, space: account.space, dataAccount: keys.dataAccount, log: console.error,
+    label: "smoke:label-audit-reader", grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.MSG.GET.${stream}`], subscribe: [`_INBOX_${id}.>`] }) });
+  try {
+    const jsm = await jetstreamManager(reader.nc);
+    const last = await jsm.streams.getMessage(stream, { last_by_subj: next_by_subj });
+    assert.ok(last);
+    const rows = [];
+    for (let seq = 1; seq <= last.seq;) {
+      const request = { seq, next_by_subj };
+      const entry = await jsm.streams.getMessage(stream, request);
+      assert.ok(entry);
+      rows.push(entry.json<{ version: number; audit: { operation: string; principal: unknown } }>());
+      seq = entry.seq + 1;
+    }
+    return rows;
+  } finally { await reader.close(); }
+}
+
+function grade(result: BrowserResult) {
+  const { allowed, denied, violations } = result;
+  suite.check("the strict-CSP page reports no policy violations", violations?.length === 0, result.thrown ? result : violations);
+  suite.check("a different cluster digest is refused after describe and before any label publish",
+    allowed?.mismatch?.code === "unsupported-version" && allowed.mismatch.outcome === "not-executed" &&
+    !!allowed.mismatch.message?.includes("no host-generated contracts") && allowed.before.describe > 0 && allowed.before.label === 0, allowed);
+  const rows = [["label-add", { status: "stored" }], ["label-set", { status: "stored" }],
+    ["label-remove", { status: "stored" }], ["label-list", { labels: [] }]] as const;
+  for (const [i, [name, data]] of rows.entries()) {
+    const call = allowed?.calls?.[name];
+    const expected = { channel: CHANNEL, labelVersion: Math.min(i + 1, 3), ...data };
+    suite.check(`${name} succeeds and the generated output validator accepts the reply`, call?.outcome === "replied" &&
+      call.reply?.ok === true && call.valid === true && JSON.stringify(call.reply.data) === JSON.stringify(expected), call ?? allowed);
+    const noTags = denied?.["no-tags"]?.calls?.[name];
+    suite.check(`${name} without tags is refused by the broker before execution`, noTags?.thrown === true &&
+      noTags.code === "permission-denied" && noTags.outcome === "not-executed" && noTags.unanswered === false &&
+      !!noTags.message?.includes(`auth.${name} was REFUSED BY THE BROKER`), noTags ?? denied?.["no-tags"]);
+    const noRead = denied?.["no-read"]?.calls?.[name];
+    suite.check(`${name} without channel read returns a service refusal before execution`, noRead?.outcome === "error-reply" &&
+      noRead.reply?.ok === false && noRead.reply.error?.code === "permission-denied" && noRead.reply.error.outcome === "not-executed" &&
+      noRead.reply.error.message.includes("Check the tags and channel read grants"), noRead ?? denied?.["no-read"]);
+  }
+  const published = [allowed?.sent, denied?.["no-tags"]?.sent, denied?.["no-read"]?.sent];
+  suite.check("the page publishes each allowed or denied command once, on the issued class rail",
+    published.every(sent => sent?.label === 4 && sent.nonClassLabel === 0), published);
+}
+
+async function live() {
+  const browser = browserExecutable();
+  const script = await buildPage();
+  const require = createRequire(new URL("../../auth/package.json", import.meta.url));
+  const { SignJWT, generateKeyPair, exportJWK } = await import(require.resolve("jose")) as typeof import("../../auth/node_modules/jose/dist/types/index.d.ts");
+  const pair = await generateKeyPair("EdDSA", { extractable: true });
+  const jwk = { ...await exportJWK(pair.publicKey), kid: "browser-idp", alg: "EdDSA", use: "sig" };
+  const idp = createServer((req, res) => {
+    if (req.url !== "/api/auth/jwks") { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ keys: [jwk] }));
+  });
+  const origin = await listen(idp);
+  try {
+    const fx = await startHostedAuthFixture("browser-labels", 1, { websocket: true });
+    try {
+      const account = fx.accounts[0]!;
+      const { space, stateDir, store, sentinelCreds } = account;
+      const wsServers = fx.wsServers;
+      assert.ok(wsServers);
+      writeFileSync(join(stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${origin}/api/auth`, issuer: origin,
+        audience: origin, jwksUri: `${origin}/api/auth/jwks` }), { mode: 0o600 });
+      const ownerSecret = await loadOwnerSecret(store, space);
+      assert.ok(ownerSecret);
+      const people = new Map<string, { token: string; owner: string; uid: string }>();
+      for (const [kind, scope, allowSubscribe] of [["allowed", ["tags"], [CHANNEL]], ["no-tags", [], [CHANNEL]], ["no-read", ["tags"], []]] as const) {
+        const owner = deriveOwnerForIdpSubject(ownerSecret, origin, kind), uid = mintLifecycleUid();
+        grantActor(stateDir, { owner, actor: "web", lifecycleUid: uid, scope: [...scope], allowSubscribe: [...allowSubscribe], allowPublish: [] });
+        const token = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setIssuer(origin)
+          .setAudience(origin).setSubject(kind).setIssuedAt().setExpirationTime("10m").sign(pair.privateKey);
+        people.set(kind, { token, owner, uid });
+      }
+      const creds = await mintCreds(account.auth, newIdentity(), "provisioner");
+      const broker = { servers: fx.servers, space, creds };
+      await setupSpaceStreams(broker);
+      await seedChannelRegistry({ ...broker, file: { channels: { [CHANNEL]: {} } } });
+      const service = await startAuthService({ context: { accountPublicKey: account.accountPublicKey, lifecycleUid: mintLifecycleUid() },
+        space, servers: fx.servers, stateDir, store, storeIdentity: store.identity, publicFace: { port: 0, trustedProxy: false } });
+      try {
+        const exchange = (kind: string) => {
+          const person = people.get(kind);
+          if (!person) throw new Error("missing fixture person");
+          return fetch(`${service.publicUrl}/exchange`, { method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ idpToken: person.token, actor: "web" }) });
+        };
+        const result = await driveBrowser(browser, script, { space, wsServers, sentinelCreds, channel: CHANNEL }, exchange);
+        grade(result);
+        const expected = people.get("allowed")!;
+        await checkAudit(account, fx.servers, result, { owner: expected.owner, actor: "web", uid: expected.uid });
+      } finally { await service.close(); }
+    } finally { await fx.close(); }
+  } finally { await close(idp); }
+}
+
+async function checkAudit(account: HostedAuthAccount, server: string, result: BrowserResult, expected: { owner: string; actor: string; uid: string }) {
+  const audit = await readAudit(account, server).catch((error: unknown) => ({ error: String(error) }));
+  const caller = result.allowed?.caller as (typeof expected & { generation: string }) | undefined;
+  suite.check("the broker records only the three successful edits, with the signed-in person and accepted generation",
+    Array.isArray(audit) && audit.length === 3 && caller?.owner === expected.owner && caller.actor === expected.actor &&
+    caller.uid === expected.uid && /^[a-f0-9]{32}$/.test(caller.generation) && audit.every((row, i) => {
+      const p = row.audit.principal as typeof caller & { kind: string };
+      return row.version === i + 1 && row.audit.operation === ["add", "set", "remove"][i] &&
+        p.owner === caller.owner && p.actor === caller.actor && p.uid === caller.uid && p.kind === "person" && p.generation === caller.generation;
+    }), audit);
+}

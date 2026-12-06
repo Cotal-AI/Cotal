@@ -20,6 +20,7 @@ import {
   type EpCommandDef,
   type EpServeContext,
 } from "@cotal-ai/core";
+import type { BrowserContractSource } from "@cotal-ai/core/browser-validators-build";
 
 /** The auth plane's endpoint NAME (matches `AUTH_ENDPOINT` in `@cotal-ai/core`). */
 export const AUTH_SERVICE_ENDPOINT = "auth";
@@ -102,6 +103,14 @@ export function authClusterArtifacts(): {
   closureDigest: string;
 } {
   return buildClusterArtifacts(authClusterDocument());
+}
+
+/** The registered auth cluster and its schema roots for the host's build-time browser generator. */
+export function authBrowserContractSource(): BrowserContractSource {
+  const { document, closureDigest } = authClusterArtifacts();
+  // The registration table emits each distinct schema root followed by its closure manifest.
+  const roots = authContractArtifactValues().filter((_, index) => index % 2 === 0);
+  return { label: `${document.urn}@${document.revision}`, clusterDigest: closureDigest, document, roots };
 }
 
 /** The handler the auth plane supplies to back `retire-lifecycle`. Receives the serve CONTEXT
