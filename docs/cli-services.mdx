@@ -788,3 +788,59 @@ presence watch on `<name>` entirely, so `<name>` is required but only echoed in 
 ### Delivery process records [#delivery-process-records]
 
 See the [current command contract](cli-services.mdx#server-daemons) for this behavior.
+
+## artifacts store [#artifacts-store]
+
+```bash
+cotal artifacts store [show] [--space <name>] [--json|--plain]
+cotal artifacts store bind s3 --bucket <name> --region <region> [--endpoint <origin>] [--path-style] [--link-ttl <seconds>] --credentials <file|-> [--space <name>] [-y|--yes] [--json|--plain]
+cotal artifacts store unbind [--space <name>] [-y|--yes] [--json|--plain]
+```
+
+Show or change where a space's [artifacts](artifacts.mdx#where-the-bytes-are-stored) are stored. Run
+it from the space's root on the broker host: it reads and writes the entries the delivery daemon
+reads there. A space that was prepared and never started has no artifacts yet, so `bind` and
+`unbind` work there before its first `up`. An open space runs no delivery daemon and is refused
+`UNSUPPORTED`.
+
+| Subcommand | Description |
+|---|---|
+| `show` (default) | The binding (or `jetstream`, the default), the stored settings, whether each role has a key (`present`, `absent` or `does not parse`), the last bind proof and whether the stored material is still the one it proved, an old generation left to remove, and what the delivery daemon reports when the mesh runs. Writes nothing. |
+| `bind s3` | Prove the bucket with the store's own bind proof, then write the keys, the config, a record of the proof, and the binding last. A failed proof writes nothing and names the cell that failed. Needs `@cotal-ai/artifact-store-s3` installed (`cotal ext add`). |
+| `unbind` | Remove the binding, so the space is on `jetstream` again. The `s3` settings and keys stay stored, unused. |
+
+The credentials file is JSON with one key pair per role, as the
+[role table](artifacts.mdx#setting-it-up) lists. It must be a regular file that only you can read;
+`--credentials -` reads stdin. No output, error or log carries a key, a key id, or the name of
+anything in the file.
+
+`bind` and `unbind` ask the delivery daemon what the space's artifact index holds, before the proof
+and again after the confirmation, and refuse while the store being left holds anything live
+(`CONFLICT`, exit 2). With the mesh down they refuse `LIFECYCLE_BLOCKED` (exit 2), except for a space
+that never started, and for new keys on the bucket already bound, which says the index was not
+checked. They ask in a terminal and need `--yes` otherwise; without it they refuse before anything
+reaches the bucket. They hold the root's operation lock only while they write.
+
+Nothing is restarted. `bind` and `unbind` print the command that applies the change: for a
+controller stack, `cotal service stop stack-delivery --space <space> --yes`, then
+`cotal up --root <root> --space <space>`; for an older single-folder root, `cotal down --yes`, then
+`cotal up --serve artifacts`; for a stopped space, the next `cotal up`.
+
+| Refusal | Code | Exit |
+|---|---|---|
+| No trust material at the root (a space registered from elsewhere) | `PERMISSION_DENIED` | 2 |
+| An open space | `UNSUPPORTED` | 2 |
+| The space's root does not exist | `TARGET_NOT_FOUND` | 2 |
+| A bad flag or setting, credentials that are not JSON, an unknown or missing role | `USAGE_INVALID` | 1 |
+| The credentials file is missing | `TARGET_NOT_FOUND` | 2 |
+| The credentials file is a link, or others can read it | `PERMISSION_DENIED` | 2 |
+| The credentials file is not a regular file, or over 16 KiB | `SCHEMA_INVALID` | 1 |
+| The store is not installed | `DEPENDENCY_UNAVAILABLE` | 2 |
+| The bind proof failed | `DEPENDENCY_UNAVAILABLE` | 2 |
+| The store being left holds live artifacts, or the index holds rows of two stores | `CONFLICT` | 2 |
+| The delivery daemon cannot say what the index holds | `LIFECYCLE_BLOCKED` | 2 |
+| Another operation holds the root | `LIFECYCLE_BLOCKED` | 2 |
+| No terminal to ask in and no `--yes` | `USAGE_INVALID` | 1 |
+
+`bind` with the same stored bucket and keys proves again and reports `outcome: "no-op"`, and so
+does `unbind` with no binding.

@@ -78,10 +78,11 @@ store by name. With no binding, the store is `jetstream`, which keeps the bytes 
 object store on the broker. The binding is one key beside the space's artifacts endpoint material,
 `<space segment>/endpoints/artifacts/store-binding`, holding the bare store name.
 
-The delivery daemon reads the binding once, when it starts, and only when it serves `artifacts`. A
-binding that is not a store name, or names a store nobody registered, stops the whole delivery
-daemon for that space before it connects, Plane-3 delivery included, and nothing falls back to
-another store. A changed binding takes effect at the next start. A store that is registered but
+Set it with [`cotal artifacts store`](cli-services.mdx#artifacts-store), from the space's root on the
+broker host. The delivery daemon reads the binding once, when it starts, and only when it serves
+`artifacts`. A binding that is not a store name, or names a store nobody registered, stops the whole
+delivery daemon for that space before it connects, Plane-3 delivery included, and nothing falls back
+to another store. A changed binding takes effect at the next start. A store that is registered but
 cannot be reached refuses when the daemon binds `artifacts`, and the daemon keeps serving
 everything else.
 
@@ -112,19 +113,26 @@ and the bytes go between the caller and the bucket.
 
 ### Setting it up
 
-Install the store and bind a space to it:
+Install the store, then bind the space to a bucket from the space's root on the broker host:
 
 ```bash
 cotal ext add @cotal-ai/artifact-store-s3
+cotal artifacts store bind s3 --bucket <name> --region <region> --credentials <file>
 ```
 
-Then write three entries beside the space's artifacts endpoint material. `writeArtifactStoreS3Material`
-in `@cotal-ai/workspace` writes all three:
+Add `--endpoint <origin>` and `--path-style` for a service other than AWS, and `--link-ttl <seconds>`
+for links shorter than 300 seconds. The credentials file is JSON with one key pair per role,
+`{"uploadSigner": {"accessKeyId", "secretAccessKey"}, ...}`, and an optional `sessionToken` in each.
+It must be a regular file that only you can read (`chmod 600`). `--credentials -` reads it from
+stdin instead. The command never prints a key, a key id, or the name of anything in the file.
 
-- `store-binding`: `s3`.
-- `s3-config.json`: `{"endpoint", "region", "bucket", "forcePathStyle", "linkTtlSeconds"}`. Leave out
-  `endpoint` for AWS. `linkTtlSeconds` defaults to 300 and may not be higher.
-- `s3-credentials.json`: one key pair per role. Each role needs only what its row lists:
+`bind` runs the store's own bind proof against the bucket first, and writes nothing if it fails: it
+prints the cell that failed and why. When it passes, it writes the keys and the config beside the
+space's artifacts endpoint material, with a record of the proof, and the binding last. It restarts
+nothing; it prints the command that applies the change. `cotal artifacts store` shows the binding,
+the settings, whether each role has a key, the last bind proof, and what the daemon reports.
+
+Each role needs only what its row lists:
 
 | Role | May | Under |
 | --- | --- | --- |
@@ -134,8 +142,8 @@ in `@cotal-ai/workspace` writes all three:
 | `promoter` | `CopyObject` from `staging/` to `objects/` | both |
 | `sweeper` | `ListBucket`, `DeleteObject` | both |
 
-The roles may share one key on a mesh you run yourself, but then you give up the isolation between
-them. `<space>` is the SHA-256 of the space name. Keep the bucket private, turn on default encryption,
+The roles may share one key on a mesh you run yourself, written once per role in the file, but then
+you give up the isolation between them. `<space>` is the SHA-256 of the space name. Keep the bucket private, turn on default encryption,
 and add a lifecycle rule that removes objects under `staging/` after one day.
 
 The daemon tests the bucket itself before it serves a space on it, then once a day. It checks that a
@@ -147,7 +155,9 @@ passes again. Some S3-compatible servers do not report a full-object checksum, a
 used.
 
 Keys and config are read when the daemon binds `artifacts`, at start and when its credentials
-change. A new key takes effect then.
+change. A new key takes effect then. If the stored keys or config are not the ones the last `bind`
+proved, as after a `bind` cut short, the daemon refuses to serve `artifacts` and says to rerun
+`cotal artifacts store bind`, which repairs it.
 
 ### Storage generations
 
@@ -155,8 +165,29 @@ Every key of a space sits under a storage generation that the daemon picks the f
 one. A restore brings the artifact index back empty, as with `jetstream`, so the next upload starts a
 new generation. The old generation's objects are not read, signed or swept again.
 
-Pointing a space at another bucket while it holds artifacts stops the daemon with a refusal. Put the
-old store back, or remove the space's artifact index with the mesh stopped (`cotal clean store`).
+### Changing store
+
+A space leaves a store only once nothing there is live: no attachment that is still `attached`
+(expired or not, since its confirmer can still pin it), no reservation before its deadline, and no
+upload in progress. `cotal artifacts store bind` and `unbind` refuse otherwise, and so does the
+delivery daemon at its start, for a binding changed by hand. This keeps every artifact a channel
+still references reachable, and keeps each store's sweep from running over the other store's rows.
+The daemon's refusal names the command that puts the binding back, and the rest of the daemon keeps
+serving.
+
+`bind` checks with the daemon before it writes. If an upload lands in the old store between that
+check and the daemon's restart, the daemon refuses `artifacts` at its start until you run the
+command it names. Nothing is lost.
+
+When the new binding takes effect with nothing live, the daemon removes the old store's rows from the
+artifact index before it serves the new store. It records what it removed first, so a restart in
+the middle finishes the job, and logs it. It never removes bytes: the old store's objects stay until
+you remove them, and `cotal artifacts store` lists them as an old generation to remove. For `s3`,
+`removeArtifactGeneration` removes them; for `jetstream`, `cotal clean store` with the mesh stopped.
+
+An index that holds rows of two stores at once, which only a hand edit made before this release can
+leave, is served as before and logged at every start. `cotal artifacts store` refuses to change its
+store until nothing is live and `cotal clean store` has run.
 
 Old generations are not removed automatically. `listArtifactGenerations` and
 `removeArtifactGeneration` in `@cotal-ai/artifact-store-s3` list and remove them. Removal refuses to
