@@ -145,11 +145,82 @@ const readSetupResult = () => {
   return JSON.parse(readFileSync(file, 'utf8'));
 };
 
+const recoveryMode = process.env.WIN_UPDATER_INSTALL_AGAIN;
+const installAgainProof = ['automatic', 'manual'].includes(recoveryMode);
+const readHandover = () => {
+  const file = join(setupHome, 'service-update.json');
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null;
+};
+const drainCount = () => {
+  const file = join(setupHome, 'helper.log');
+  return existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(line => line.includes('"mode":"drain","code":0')).length : 0;
+};
+
+async function interruptCopy(previousApp) {
+  const target = join(runtime, 'package.json');
+  const previousDrains = drainCount();
+  const script = `$f=[IO.File]::Open('${target.replaceAll("'", "''")}','Open','Read','None'); try { Start-Sleep -Seconds 600 } finally { $f.Close() }`;
+  let holder;
+  let cancelled = false;
+  const hold = until('new update drain completed', async () => drainCount(), count => cancelled || count > previousDrains, 120_000).then(() => {
+    if (cancelled) return;
+    holder = spawn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], { env, windowsHide: true, stdio: 'ignore' });
+    record('copy file holder started', { target, pid: holder.pid });
+  });
+  // Attach a rejection handler while the UI press is pending.
+  hold.catch(() => {});
+  try {
+    await ui('click', 'restart-update');
+    await hold;
+    await until('setup stopped partway with code 25', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 25);
+    const held = await until('setup identifies the held file and process', async () => readFileSync(join(setupHome, 'stopped-partway.txt'), 'utf8'), text => text.split(/\r?\n/).some(line => line.startsWith('runtime\\package.json: ') && line.endsWith(`(${holder.pid})`)));
+    record('interrupted copy evidence', { held, handover: readHandover() });
+    assert.equal(readHandover()?.phase, 'copying');
+    if (recoveryMode === 'manual') {
+      await until('automatic retry downloaded', async () => requests.filter(item => item.path === '/update.exe').length, count => count === 2);
+      await until('automatic retry failed while file remains held', async () => ({ result: readSetupResult(), drains: drainCount() }), value => value.drains > previousDrains + 1 && value.result?.code === 25, 240_000);
+      record('automatic recovery still held', readSetupResult());
+    } else {
+      // Release while the first installer is still recording held-file diagnostics, before its relaunch.
+      record('automatic recovery holder release', { pid: holder.pid });
+    }
+  } finally {
+    cancelled = true;
+    await hold.catch(() => {});
+    if (holder && holder.exitCode === null && holder.signalCode === null) {
+      const ended = new Promise(resolveExit => holder.once('exit', resolveExit));
+      holder.kill();
+      await ended;
+    }
+  }
+  if (recoveryMode === 'manual') {
+    await until('interrupted update reopened visible app', () => ui('describe'), value => value.visible && value.pid !== previousApp.pid);
+    await until('main card offers Install again', () => ui('text', 'recover'), text => text === 'Install again');
+    record('interrupted update main view', await ui('dump'));
+  }
+}
+
+async function recoverInterruptedCopy() {
+  const priorDownloads = requests.filter(item => item.path === '/update.exe').length;
+  if (recoveryMode === 'manual') await ui('click', 'recover');
+  try {
+    // Starting the installed CLI during setup would hold the very runtime being replaced.
+    await until('Install again completes setup', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 0, 240_000);
+    await until('Install again restores service', () => call('daemon', 'status'), value => value.ok && value.result.version === '0.164.9' && value.result.state === 'ready' && (!readHandover() || readHandover().phase === 'ready'), 240_000);
+  } finally {
+    record('Install again download requests', { before: priorDownloads, after: requests.filter(item => item.path === '/update.exe').length });
+    record('Install again final setup', { setup: readSetupResult(), handover: readHandover(), version: installed() });
+    try { record('Install again final service', await call('daemon', 'status')); } catch (error) { record('Install again final service error', error.message); }
+    try { record('Install again final UI', await ui('dump')); } catch (error) { record('Install again final UI error', error.message); }
+  }
+}
+
 let fixture, seat, manager;
 let seatStarted = false;
 let serviceInstalled = false;
 let appInstalled = false;
 let cleanupError;
+let proofError;
 const resumeServiceProof = process.env.WIN_UPDATER_RESUME_SERVICE === '1';
 async function nativeService(action = 'inspect', version = '0.164.9', directory = installDir) {
   const script = fileURLToPath(new URL('../src-tauri/installers/service-task.ps1', import.meta.url));
@@ -249,6 +320,22 @@ proof: try {
   record('service N kernel lifetime', { pid: before.result.pid, birth: await processBirth(before.result.pid) });
   if (resumeServiceProof) {
     await proveResumeService();
+    break proof;
+  }
+  if (installAgainProof) {
+    mode = 'valid';
+    launchApp();
+    const app = await until('visible N app', () => ui('describe'), value => value.visible);
+    await ui('settings');
+    await ui('click', 'check-updates');
+    await until('N1 update candidate', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
+    await ui('click', 'restart-update');
+    await until('verified N1 before restart', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+    await interruptCopy(app);
+    await recoverInterruptedCopy();
+    assert.equal(installed(), '0.164.9');
+    await until('app confirms recovered update', () => ui('text', 'applied-update'), text => text === 'Updated to Cotal 0.164.9.');
+    writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, interruptedCopy: true }, null, 2));
     break proof;
   }
 
@@ -523,6 +610,7 @@ proof: try {
     ],
   }, null, 2));
 } catch (error) {
+  proofError = error;
   const failure = { message: error.message, stack: error.stack, observation: error.observation, setupResult: readSetupResult() };
   try {
     const setupCheck = await run(ps, [
@@ -541,13 +629,15 @@ proof: try {
       desc = await until('reopen hidden app after failure', () => ui('describe'), value => value.visible === true, 30_000);
     }
     failure.appAfterReopen = desc;
+    const currentDump = await ui('dump');
+    writeFileSync(join(out, 'app-ui-before-settings.json'), JSON.stringify(currentDump, null, 2));
     await ui('settings');
     const settingsDump = await ui('dump');
     failure.settingsUpdateSummary = settingsDump.nodes.find(item => item.id === 'settings-update-summary')?.text ?? (await ui('text', 'settings-update-summary'));
     failure.settingsMessage = settingsDump.nodes.find(item => item.id === 'settings-message')?.text ?? '';
     failure.settingsLastCheck = settingsDump.nodes.find(item => item.id === 'settings-last-check')?.text ?? '';
     failure.restartButtonVisible = settingsDump.nodes.some(item => item.id === 'restart-update' && !item.offscreen);
-    await ui('click', 'open-settings');
+    await ui('click', 'view-connection');
     const mainDump = await ui('dump');
     failure.appliedUpdate = mainDump.nodes.find(item => item.id === 'applied-update')?.text ?? '';
     failure.notice = mainDump.nodes.find(item => item.id === 'notice')?.text ?? '';
@@ -569,7 +659,7 @@ proof: try {
   writeFileSync(join(out, 'failure.json'), JSON.stringify(failure, null, 2));
   throw error;
 } finally {
-  for (const file of ['helper.log', 'service-update.json', 'result.json', 'message.txt']) {
+  for (const file of ['helper.log', 'service-update.json', 'result.json', 'message.txt', 'stopped-partway.txt']) {
     const path = join(setupHome, file);
     if (existsSync(path)) writeFileSync(join(out, `setup-${file}`), readFileSync(path));
   }
@@ -611,5 +701,5 @@ proof: try {
   await new Promise(resolveClose => server.close(resolveClose));
   writeFileSync(join(out, 'requests.json'), JSON.stringify(requests, null, 2));
   writeFileSync(join(out, 'cleanup.json'), JSON.stringify({ confirmed: !cleanupError, seat: seatCleanup, reason: cleanupError?.message }, null, 2));
-  if (cleanupError) throw cleanupError;
+  if (cleanupError && !proofError) throw cleanupError;
 }
