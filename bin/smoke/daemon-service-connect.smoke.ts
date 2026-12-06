@@ -2322,7 +2322,10 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       const file = join(home, "daemon", regFile(ON)!);
       const original = readFileSync(file);
       const marker = "PRIVATE_SETUP_RECORD_MARKER";
-      for (const phase of ["before-registration", "before-connect"]) {
+      for (const [phase, nativeCode] of [
+        ["before-registration", "SAVED_SERVICE_REQUEST"],
+        ["before-connect", "LOCAL_STATE_ERROR"],
+      ] as const) {
         await pauseFixtureConnection();
         const lines: string[] = [];
         let failure: Record<string, any> | undefined;
@@ -2334,7 +2337,11 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
               report: (line) => { lines.push(line); if (phase === "before-connect" && line.startsWith("register: ")) writeFileSync(file, marker); },
               onPrompt: () => { throw new Error("setup asked for an unnecessary sign-in"); } });
           } catch (e) { failure = e as Record<string, any>; }
-          check(`C17c ${phase} refuses local state without the approval wait`, failure?.outcome === "refused" && failure?.code === "CONFLICT" && failure?.native?.code === "LOCAL_STATE_ERROR" && Date.now() - started < 5000, failure && { outcome: failure.outcome, code: failure.code, native: failure.native });
+          check(`C17c ${phase} refuses with ${nativeCode} without the approval wait`, failure?.outcome === "refused" && failure?.code === "CONFLICT" && failure?.native?.code === nativeCode && Date.now() - started < 5000, failure && { outcome: failure.outcome, code: failure.code, native: failure.native });
+          if (phase === "before-registration") {
+            check("C17c before-registration explains why Setup cannot make a new request",
+              failure?.message === "Cotal couldn't read this computer's earlier registration request for this space, so it can't safely make a new one.");
+          }
           check(`C17c ${phase} keeps the damaged record private and creates no resume intent`, readFileSync(file, "utf8") === marker && !JSON.stringify({ lines, message: failure?.message }).includes(marker) && !existsSync(intentFile(ON)));
         } finally { writeFileSync(file, original); }
         const restored = await connectS(ON);
