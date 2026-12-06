@@ -7,6 +7,7 @@
  * The contract knows blocks, byte ranges and digests. It names no transport: a store gets the
  * handles the daemon holds for the space as an opaque map, and reads only the entries it needs.
  */
+import { createHash } from "node:crypto";
 import type { Extension } from "./registry.js";
 
 /** Draft name, one constant so a rename is one line. */
@@ -69,6 +70,9 @@ export interface ArtifactStoreSpace {
   /** Present on a store that takes bytes directly. The daemon then reaches the bytes only through this
    *  facet, and the digest-keyed methods above refuse. */
   readonly direct?: ArtifactStoreDirect;
+  /** Release what {@link prove} opened, for a caller that proves once and keeps nothing (the CLI). The
+   *  daemon retires its sets its own way and does not call it. Idempotent. */
+  close?(): void;
 }
 
 /** A short-lived link and the exact headers signed into it. A bearer: never logged or stored. */
@@ -131,6 +135,19 @@ export interface ArtifactStoreDirect {
  *  entries it needs and refuses by name when one is missing. Core gives this no shape beyond a map. */
 export type ArtifactStoreHandles = Readonly<Record<string, unknown>>;
 
+/** What a store reads from its material, without reaching the store. Settings are what an operator may
+ *  see; never a key, a key id, or any part of one. */
+export interface ArtifactStoreInspection {
+  /** Identifies the location the material names, when the store has one (a direct store's configId). */
+  configId?: string;
+  /** The material's non-secret settings, by name. */
+  settings: Readonly<Record<string, string | number | boolean>>;
+  /** Per credential role: whether a usable entry is present. */
+  roles?: Readonly<Record<string, "present" | "absent" | "does not parse">>;
+  /** Set when the credentials entry as a whole is missing or does not parse. */
+  credentials?: "absent" | "does not parse";
+}
+
 /** A byte store for artifacts, registered under {@link ARTIFACT_STORE_KIND}. */
 export interface ArtifactStore extends Extension {
   readonly kind: typeof ARTIFACT_STORE_KIND;
@@ -141,6 +158,19 @@ export interface ArtifactStore extends Extension {
    *  {@link ARTIFACT_STORE_MAX_BLOCK_BYTES}. The daemon checks it once, when it resolves the store. */
   readonly blockBytes: number;
   open(space: string, handles: ArtifactStoreHandles): ArtifactStoreSpace;
+  /** Read the material in `handles` and report it, with no network. A store whose material is missing
+   *  or broken where the settings come from refuses by naming the field, never a value. Bad credentials
+   *  are reported in the result rather than thrown. A store without material omits this. */
+  inspect?(space: string, handles: ArtifactStoreHandles): Promise<ArtifactStoreInspection>;
+}
+
+/** The digest of a store's material entries, in the given order, as stored. Every caller that binds
+ *  a material and every reader that checks it later uses this one function. It discloses nothing:
+ *  the entries hold high-entropy keys. */
+export function artifactMaterialFingerprint(entries: readonly string[]): string {
+  const h = createHash("sha256").update("cotal-artifact-store-material-v1");
+  for (const e of entries) h.update("\0").update(e);
+  return h.digest("hex");
 }
 
 /** Whether `n` is a block size a store may declare. */
