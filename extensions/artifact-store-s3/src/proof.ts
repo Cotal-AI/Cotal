@@ -12,7 +12,16 @@ import { S3StoreError } from "./clients.js";
 import type { S3DirectStore } from "./store.js";
 import { SAFE_METADATA } from "./store.js";
 
-const refused = (cell: string, why: string): Error => new Error(`artifact-store-s3: the bind proof failed at ${cell}: ${why}`);
+const PREFIX = "artifact-store-s3: the bind proof failed at ";
+const refused = (cell: string, why: string): Error => new Error(`${PREFIX}${cell}: ${why}`);
+
+/** A proof failure: always names its cell, and how many of the proof's own objects it could not remove. */
+export class S3ProofError extends Error {
+  constructor(message: string, readonly leftovers: number) {
+    super(leftovers > 0 ? `${message}; ${leftovers} of the proof's test objects under =proof/ could not be removed` : message);
+    this.name = "S3ProofError";
+  }
+}
 
 /** One HTTP request to a signed link. The URL never leaves this function. */
 async function send(url: string, init: RequestInit): Promise<{ status: number; body: Buffer; headers: Headers }> {
@@ -27,14 +36,19 @@ export async function runProof(store: S3DirectStore, level: "bind" | "daily", gu
   const bytes = randomBytes(64 * 1024 + 7);
   const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
   const other = Buffer.from(bytes); other[0] = other[0]! ^ 1;
-  const written: string[] = [];
+  /** Keys this proof may have stored, removed at its end. A key leaves the set once it is removed. */
+  const written = new Set<string>();
+  let cell = level === "bind" ? "B4" : "B2";
+  let failure: unknown;
   try {
     // B4 first: absence must be provable before any decision depends on it.
     if (level === "bind") await proveAbsence(store, keys.durable);
+    cell = "B2";
 
     // B2: the link signs the checksum, the length, create-only and the content type.
     const link = await store.uploadLinkFor(keys.stage, digest, bytes.length);
 
+    cell = "B3";
     // B3: refused, and nothing stored, for each way a client could stretch the link.
     const tries: [string, Record<string, string>, Buffer][] = [
       ["other bytes under the signed checksum", link.headers, other],
@@ -54,19 +68,21 @@ export async function runProof(store: S3DirectStore, level: "bind" | "daily", gu
     for (const [what, headers, body] of tries) {
       guard("a proof upload");
       const r = await send(link.url, { method: "PUT", headers: dropLength(headers), body });
-      if (r.status < 400) { written.push(keys.stage); throw refused(`B3 (${what})`, `the store accepted it (HTTP ${r.status})`); }
-      if ((await store.head(keys.stage)) !== "absent") { written.push(keys.stage); throw refused(`B3 (${what})`, "the store kept an object"); }
+      if (r.status < 400) { written.add(keys.stage); throw refused(`B3 (${what})`, `the store accepted it (HTTP ${r.status})`); }
+      if ((await store.head(keys.stage)) !== "absent") { written.add(keys.stage); throw refused(`B3 (${what})`, "the store kept an object"); }
     }
 
+    cell = "B5";
     // B5: the right bytes are taken once.
     guard("a proof upload");
     const ok = await send(link.url, { method: "PUT", headers: dropLength(link.headers), body: bytes });
-    written.push(keys.stage);
+    if (ok.status < 400) written.add(keys.stage);
     if (ok.status !== 200) throw refused("B5", `the right bytes were refused (HTTP ${ok.status})`);
     guard("a proof upload");
     const again = await send(link.url, { method: "PUT", headers: dropLength(link.headers), body: bytes });
     if (again.status < 400) throw refused("B5", "a second use of the link was accepted");
 
+    cell = "B6";
     // B6: the store's own full-object SHA-256 and length.
     const staged = await store.head(keys.stage);
     if (staged === "absent") throw refused("B6", "the upload is not there");
@@ -74,9 +90,10 @@ export async function runProof(store: S3DirectStore, level: "bind" | "daily", gu
     if (staged.checksumType !== "FULL_OBJECT") throw refused("B6", "the store did not report a FULL_OBJECT SHA-256");
 
     if (level === "bind") {
+      cell = "B7";
       // B7: commit's exact copy, the safe metadata, no tags, and survival after the stage is gone.
       await store.copy(keys.stage, keys.durable, staged.etag, guard);
-      written.push(keys.durable);
+      written.add(keys.durable);
       const d = await store.head(keys.durable);
       if (d === "absent" || d.sha256 !== digest || d.size !== bytes.length || d.checksumType !== "FULL_OBJECT")
         throw refused("B7", "the copy does not hold the declared bytes");
@@ -84,8 +101,10 @@ export async function runProof(store: S3DirectStore, level: "bind" | "daily", gu
         || d.cacheControl !== SAFE_METADATA.cacheControl || d.contentEncoding !== undefined || d.tagCount !== 0)
         throw refused("B7", "the copy does not carry the safe metadata");
       await store.remove(keys.stage, guard);
+      written.delete(keys.stage);
       if ((await store.head(keys.durable)) === "absent") throw refused("B7", "the copy did not survive the stage's removal");
 
+      cell = "B8";
       // B8: one range, served as 206 with the safe headers; another range or none refused.
       const offset = 100, length = 4096;
       const range = await store.rangeLinkFor(keys.durable, offset, length);
@@ -107,6 +126,7 @@ export async function runProof(store: S3DirectStore, level: "bind" | "daily", gu
       const e = await send(edited.toString(), { headers: range.headers });
       if (e.status < 400) throw refused("B8 (an edited disposition)", `the store served it (HTTP ${e.status})`);
 
+      cell = "B9";
       // B9: a link past its lifetime starts no request. A key never written, so only the expiry can
       // refuse it (create-only cannot).
       const fresh = store.proofKeys().stage;
@@ -114,12 +134,19 @@ export async function runProof(store: S3DirectStore, level: "bind" | "daily", gu
       await new Promise((r) => setTimeout(r, 2100));
       guard("a proof upload");
       const late = await send(shortLived.url, { method: "PUT", headers: dropLength(shortLived.headers), body: bytes });
-      if (late.status < 400) { written.push(fresh); throw refused("B9", `an expired link was accepted (HTTP ${late.status})`); }
-      if ((await store.head(fresh)) !== "absent") { written.push(fresh); throw refused("B9", "the store kept an object from an expired link"); }
+      if (late.status < 400) { written.add(fresh); throw refused("B9", `an expired link was accepted (HTTP ${late.status})`); }
+      if ((await store.head(fresh)) !== "absent") { written.add(fresh); throw refused("B9", "the store kept an object from an expired link"); }
     }
-  } finally {
-    for (const k of written) await store.remove(k, guard).catch(() => {});
+  } catch (e) {
+    failure = e;
   }
+  let leftovers = 0;
+  for (const k of written) await store.remove(k, guard).catch(() => { leftovers++; });
+  if (failure !== undefined) {
+    const message = (failure as Error)?.message ?? String(failure);
+    throw new S3ProofError(message.startsWith(PREFIX) ? message : `${PREFIX}${cell}: ${message}`, leftovers);
+  }
+  if (leftovers > 0) throw new S3ProofError(`${PREFIX}cleanup: the proof passed`, leftovers);
 }
 
 /** B4: a key never written must be provably absent. HEAD answering 404 proves it; a 403 means the

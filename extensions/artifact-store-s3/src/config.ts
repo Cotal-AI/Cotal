@@ -49,13 +49,14 @@ const str = (o: Record<string, unknown>, key: string, kind: string, optional = f
 export function parseS3Config(raw: string | undefined): S3Config {
   const o = parse(raw, S3_CONFIG_KIND);
   const allowed = new Set(["endpoint", "region", "bucket", "forcePathStyle", "linkTtlSeconds"]);
-  for (const k of Object.keys(o)) if (!allowed.has(k)) throw refuse(`${S3_CONFIG_KIND} has an unknown key "${k}"`);
+  const unknown = Object.keys(o).filter((k) => !allowed.has(k)).length;
+  if (unknown > 0) throw refuse(`${S3_CONFIG_KIND} has ${unknown} unknown key${unknown === 1 ? "" : "s"}`);
   const endpoint = str(o, "endpoint", S3_CONFIG_KIND, true);
   if (endpoint !== undefined) {
     let u: URL;
     try { u = new URL(endpoint); } catch { throw refuse(`${S3_CONFIG_KIND} "endpoint" is not a URL`); }
     if (u.protocol !== "https:" && u.protocol !== "http:") throw refuse(`${S3_CONFIG_KIND} "endpoint" is not http or https`);
-    if (u.username || u.password || u.search || u.hash) throw refuse(`${S3_CONFIG_KIND} "endpoint" carries more than a host`);
+    if (u.username || u.password || u.search || u.hash || (u.pathname !== "" && u.pathname !== "/")) throw refuse(`${S3_CONFIG_KIND} "endpoint" carries more than a host`);
   }
   const region = str(o, "region", S3_CONFIG_KIND)!;
   const bucket = str(o, "bucket", S3_CONFIG_KIND)!;
@@ -72,7 +73,8 @@ export function parseS3Config(raw: string | undefined): S3Config {
 
 export function parseS3Credentials(raw: string | undefined): S3Credentials {
   const o = parse(raw, S3_CREDENTIALS_KIND);
-  for (const k of Object.keys(o)) if (!(S3_ROLES as readonly string[]).includes(k)) throw refuse(`${S3_CREDENTIALS_KIND} has an unknown role "${k}"`);
+  const unknown = Object.keys(o).filter((k) => !(S3_ROLES as readonly string[]).includes(k)).length;
+  if (unknown > 0) throw refuse(`${S3_CREDENTIALS_KIND} has ${unknown} unknown role${unknown === 1 ? "" : "s"}`);
   const out = {} as S3Credentials;
   for (const role of S3_ROLES) {
     const r = o[role];
@@ -84,4 +86,25 @@ export function parseS3Credentials(raw: string | undefined): S3Credentials {
     out[role] = { accessKeyId, secretAccessKey, ...(sessionToken ? { sessionToken } : {}) };
   }
   return out;
+}
+
+/** Each role's state in a credentials entry, without throwing: what `show` prints. A role is
+ *  `present` only when it parses as {@link parseS3Credentials} would take it. */
+export function inspectS3Credentials(raw: string | undefined): { roles: Record<S3Role, "present" | "absent" | "does not parse">; credentials?: "absent" | "does not parse" } {
+  const roles = Object.fromEntries(S3_ROLES.map((r) => [r, "absent"])) as Record<S3Role, "present" | "absent" | "does not parse">;
+  if (raw === undefined) return { roles, credentials: "absent" };
+  let o: Record<string, unknown>;
+  try { o = parse(raw, S3_CREDENTIALS_KIND); } catch { return { roles, credentials: "does not parse" }; }
+  const unknown = Object.keys(o).some((k) => !(S3_ROLES as readonly string[]).includes(k));
+  for (const role of S3_ROLES) {
+    const r = o[role];
+    if (r === undefined) continue;
+    try {
+      if (r === null || typeof r !== "object" || Array.isArray(r)) throw new Error();
+      const rr = r as Record<string, unknown>;
+      str(rr, "accessKeyId", S3_CREDENTIALS_KIND); str(rr, "secretAccessKey", S3_CREDENTIALS_KIND); str(rr, "sessionToken", S3_CREDENTIALS_KIND, true);
+      roles[role] = "present";
+    } catch { roles[role] = "does not parse"; }
+  }
+  return unknown ? { roles, credentials: "does not parse" } : { roles };
 }

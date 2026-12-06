@@ -10,10 +10,11 @@
 import {
   ARTIFACT_STORE_KIND, registry, type ArtifactStore, type ArtifactStoreGuard, type ArtifactStoreHandles, type ArtifactStoreSpace,
 } from "@cotal-ai/core";
-import { parseS3Config, parseS3Credentials, S3_CONFIG_KIND, S3_CREDENTIALS_KIND, type S3MaterialReader } from "./config.js";
+import { inspectS3Credentials, parseS3Config, parseS3Credentials, S3_CONFIG_KIND, S3_CREDENTIALS_KIND, type S3MaterialReader } from "./config.js";
 import { S3DirectStore } from "./store.js";
 
-export { S3_CONFIG_KIND, S3_CREDENTIALS_KIND, S3_ROLES, parseS3Config, parseS3Credentials } from "./config.js";
+export { S3_CONFIG_KIND, S3_CREDENTIALS_KIND, S3_ROLES, inspectS3Credentials, parseS3Config, parseS3Credentials } from "./config.js";
+export { S3ProofError } from "./proof.js";
 export type { S3Config, S3Credentials, S3MaterialReader, S3Role, S3RoleCredentials } from "./config.js";
 export { S3DirectStore, SAFE_METADATA, assertSigned } from "./store.js";
 export { S3StoreError, type RoleCall } from "./clients.js";
@@ -70,6 +71,11 @@ class S3Space implements ArtifactStoreSpace {
     this.store?.clients.destroy();
     this.store = next;
   }
+
+  close(): void {
+    this.store?.clients.destroy();
+    this.store = undefined;
+  }
 }
 
 export const s3ArtifactStore: ArtifactStore = {
@@ -79,6 +85,17 @@ export const s3ArtifactStore: ArtifactStore = {
   direct: true,
   open(space, handles) {
     return new S3Space(space, materialOf(handles));
+  },
+  async inspect(_space, handles) {
+    const material = materialOf(handles);
+    const config = parseS3Config(await material(S3_CONFIG_KIND));
+    const { roles, credentials } = inspectS3Credentials(await material(S3_CREDENTIALS_KIND));
+    return {
+      configId: config.configId,
+      settings: { endpoint: config.endpoint ?? "", region: config.region, bucket: config.bucket, forcePathStyle: config.forcePathStyle, linkTtlSeconds: config.linkTtlSeconds },
+      roles,
+      ...(credentials ? { credentials } : {}),
+    };
   },
 };
 

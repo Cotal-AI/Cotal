@@ -8,7 +8,7 @@ import {
   checksumToDigest, copySource, digestToChecksum, durableKey, parseDurableKey, parseStageKey, proofStageKey, spaceSegment, stageKey,
   stagingPrefix, objectsPrefix,
 } from "../src/keys.js";
-import { parseS3Config, parseS3Credentials } from "../src/config.js";
+import { inspectS3Credentials, parseS3Config, parseS3Credentials } from "../src/config.js";
 import { roleRows } from "../src/clients.js";
 import { s3ArtifactStore } from "../src/index.js";
 
@@ -55,7 +55,11 @@ cell("the config refuses unknown keys, a bad bucket, a link lifetime past 300 s,
   const ok = parseS3Config(JSON.stringify({ region: "us-east-1", bucket: "my-bucket" }));
   assert.equal(ok.linkTtlSeconds, 300);
   assert.match(ok.configId, /^[0-9a-f]{64}$/);
-  throws(() => parseS3Config(JSON.stringify({ region: "r", bucket: "my-bucket", extra: 1 })), /unknown key "extra"/);
+  throws(() => parseS3Config(JSON.stringify({ region: "r", bucket: "my-bucket", extra: 1 })), /1 unknown key;/);
+  try { parseS3Config(JSON.stringify({ region: "r", bucket: "my-bucket", "AKIAsecretname": 1 })); assert.fail("accepted"); }
+  catch (e) { assert.doesNotMatch(String((e as Error).message), /AKIAsecretname/); }
+  throws(() => parseS3Config(JSON.stringify({ region: "r", bucket: "my-bucket", endpoint: "http://host:9000/sub" })), /more than a host/);
+  assert.equal(parseS3Config(JSON.stringify({ region: "r", bucket: "my-bucket", endpoint: "http://host:9000/" })).endpoint, "http://host:9000");
   throws(() => parseS3Config(JSON.stringify({ region: "r", bucket: "Bad_Bucket" })), /bucket name/);
   throws(() => parseS3Config(JSON.stringify({ region: "r", bucket: "my-bucket", linkTtlSeconds: 301 })), /1 to 300/);
   throws(() => parseS3Config(JSON.stringify({ region: "r", bucket: "my-bucket", endpoint: "http://u:p@host" })), /more than a host/);
@@ -68,6 +72,21 @@ cell("credentials need every role, and a refusal never contains a secret", () =>
   const { sweeper: _drop, ...missing } = all;
   try { parseS3Credentials(JSON.stringify({ ...missing, verifier: { accessKeyId: "AKIA" } })); assert.fail("accepted"); }
   catch (e) { assert.doesNotMatch(String((e as Error).message), /s3cr3t-value|AKIA/); }
+  try { parseS3Credentials(JSON.stringify({ ...all, "s3cr3t-role-name": role })); assert.fail("accepted"); }
+  catch (e) { assert.doesNotMatch(String((e as Error).message), /s3cr3t-role-name/); }
+});
+cell("inspecting credentials reports each role without throwing and names no key", () => {
+  const role = { accessKeyId: "AKIA", secretAccessKey: "s3cr3t-value" };
+  const all = Object.fromEntries(["uploadSigner", "downloadSigner", "verifier", "promoter", "sweeper"].map((r) => [r, role]));
+  assert.deepEqual(inspectS3Credentials(JSON.stringify(all)), { roles: { uploadSigner: "present", downloadSigner: "present", verifier: "present", promoter: "present", sweeper: "present" } });
+  const { sweeper: _s, ...noSweeper } = all;
+  const r = inspectS3Credentials(JSON.stringify({ ...noSweeper, verifier: { accessKeyId: "AKIA" } }));
+  assert.equal(r.roles.sweeper, "absent"); assert.equal(r.roles.verifier, "does not parse"); assert.equal(r.roles.promoter, "present"); assert.equal(r.credentials, undefined);
+  assert.equal(inspectS3Credentials(undefined).credentials, "absent");
+  assert.equal(inspectS3Credentials("{not json").credentials, "does not parse");
+  const extra = inspectS3Credentials(JSON.stringify({ ...all, other: role }));
+  assert.equal(extra.credentials, "does not parse");
+  assert.doesNotMatch(JSON.stringify([r, extra]), /AKIA|s3cr3t/);
 });
 cell("role rows: the signers sign one namespace each, the sweeper lists and deletes, nobody else deletes", () => {
   const rows = roleRows(seg);
