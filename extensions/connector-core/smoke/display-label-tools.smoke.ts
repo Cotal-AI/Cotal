@@ -4,6 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { jetstreamManager } from "@nats-io/jetstream";
+import type { NatsConnection } from "@nats-io/transport-node";
 import {
   CotalEndpoint, DISPLAY_LABEL_COMMANDS, mintCreds, mintLifecycleUid, newIdentity,
   provisionAgentDurables, seedChannelRegistry, setupSpaceStreams,
@@ -140,6 +141,41 @@ async function checkManagedAuthority(provisioner: CotalEndpoint, service: Awaite
   await checkRetainedRefusal(own, "withdrawing the agent's own tags is enforced on the retained connection");
 }
 
+async function checkTagsTool(editor: Seat, noTags: Seat, writer: NatsConnection) {
+  const tool = (seat: Seat, action: string, value?: string) =>
+    seat.call("cotal_tags", { action, channel, ...(value === undefined ? {} : { tag: value }) });
+  const cases = [
+    { action: "list", expected: { channel, labelVersion: 1, labels: [tag] } },
+    { action: "add", value: "triage", expected: { channel, labelVersion: 2, status: "stored" } },
+    { action: "set", value: "status:ready", expected: { channel, labelVersion: 3, status: "stored" } },
+    { action: "remove", value: "triage", expected: { channel, labelVersion: 4, status: "stored" } },
+    { action: "list", expected: { channel, labelVersion: 4, labels: ["status:ready"] } },
+  ];
+  for (const { action, value, expected } of cases) {
+    const result = await tool(editor, action, value);
+    suite.check(`cotal_tags ${action} returns the label result`, !result.isError &&
+      JSON.stringify(result.structuredContent) === JSON.stringify(expected), result);
+  }
+  const denied = await tool(noTags, "list");
+  suite.check("cotal_tags names the permission refusal", denied.isError === true && /permission-denied/.test(text(denied)), denied.content);
+  const original = writer.request;
+  let writes = 0;
+  writer.request = async (subject, data, opts) => {
+    const reply = await original.call(writer, subject, data, opts);
+    if (subject !== `$KV.cotal_display_labels_${space}.channel.${channel}`) return reply;
+    writes++;
+    throw new Error("fixture withheld the actual broker acknowledgement");
+  };
+  try {
+    const unknown = await tool(editor, "add", "lost");
+    suite.check("cotal_tags reports unknown, advises list and sends one write", unknown.isError === true &&
+      /unknown.*list/i.test(text(unknown)) && writes === 1, { writes, result: unknown.content });
+  } finally { writer.request = original; }
+  const listed = await tool(editor, "list");
+  suite.check("a separate list observes the edit whose acknowledgement was lost", !listed.isError &&
+    JSON.stringify(listed.structuredContent) === JSON.stringify({ channel, labelVersion: 5, labels: ["lost", "status:ready"] }), listed);
+}
+
 try {
   const creds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ space, servers, creds });
@@ -148,8 +184,9 @@ try {
     watchChannels: false, watchPresence: false, card: { name: "provisioner", kind: "endpoint" } });
   stops.push(() => provisioner.stop());
   await provisioner.start();
+  let writer: NatsConnection | undefined;
   const service = await startAuthService({ context: { accountPublicKey: account.accountPublicKey, lifecycleUid: mintLifecycleUid() },
-    space, servers, stateDir, store, storeIdentity: store.identity, registry: registryService });
+    space, servers, stateDir, store, storeIdentity: store.identity, registry: registryService, probeDisplayLabelWriter: nc => { writer = nc; } });
   stops.push(() => service.close());
   const starter = grantActor(stateDir, { owner, actor: "starter", scope: ["spawn", "tags"], allowSubscribe: [channel], allowPublish: [] });
   const parent = `${starter.owner}.${starter.actor}`;
@@ -158,6 +195,8 @@ try {
   const noRead = await openSeat(provisioner, service, "no_read", ["tags"], []);
   await checkGenericTools(editor, noTags, noRead);
   await checkManagedAuthority(provisioner, service);
+  assert.ok(writer);
+  await checkTagsTool(editor, noTags, writer);
 } catch (error) {
   suite.check("managed connector fixture completed", false, error);
 } finally {

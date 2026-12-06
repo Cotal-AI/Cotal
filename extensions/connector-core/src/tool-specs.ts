@@ -21,6 +21,7 @@ import { inboxToolSpecs } from "./tool-specs-inbox.js";
 import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs } from "./tool-specs-manager.js";
 import { displayLabelAction } from "./agent-display-labels.js";
+import { tagsToolSpec } from "./tool-specs-tags.js";
 export type { CotalToolInput, CotalToolSpec, ToolCall, ToolResult } from "./tool-specs-shared.js";
 
 /** How many holders a `cotal_anycast` result names before it counts the rest. */
@@ -976,6 +977,7 @@ export function cotalToolSpecs(
       },
     },
     ...managerToolSpecs(config, source, env),
+    tagsToolSpec,
     {
       name: "cotal_endpoints",
       title: "Cotal: list the endpoints you can call",

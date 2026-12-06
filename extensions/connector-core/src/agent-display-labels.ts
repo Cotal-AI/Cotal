@@ -46,6 +46,10 @@ export class AgentDisplayLabels {
     const call = await resolveDisplayLabelCall(nc, this.agent.config.space, credential, action, deadlineMs);
     if (nc !== this.connection || credential.bearer !== this.bearer || !this.agent.transportConnected)
       throw new EpEnvelopeError("unavailable", "The agent connection changed before the display label request was sent.", undefined, "not-executed");
-    return call(args ?? {});
+    try { return await call(args ?? {}); }
+    catch (error) {
+      if (action === "list" || (error instanceof EpEnvelopeError && error.outcome === "not-executed")) throw error;
+      throw new EpEnvelopeError("unavailable", "The display label change could not be confirmed.", undefined, "unknown");
+    }
   }
 }

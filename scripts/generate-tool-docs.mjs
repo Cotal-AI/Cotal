@@ -95,6 +95,11 @@ const ANNOTATIONS = {
       "An unregistered name is reported as not in the channel registry. It is still a real channel if it has traffic. An agent's event channel (`events.<owner>.<actor>`) is described as one, and your own as yours.",
   },
   cotal_channels: { effect: "read-only", availability: "always" },
+  cotal_tags: {
+    effect: "lists or changes shared channel display labels",
+    availability: "user-auth sessions with an issued tags grant and read access to the channel",
+    notes: "List returns the channel, label version and labels. Edits return the channel, label version and stored or unchanged status. If the outcome is unknown, list the labels before attempting another edit.",
+  },
   cotal_channel_mode: {
     effect: "sets your own per-channel receive preference (quiet / muted / normal)",
     availability: "always",
@@ -235,7 +240,7 @@ lines.push(
   "|---|---|---|",
   "| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas` | `true` | `false` |",
   "| `cotal_connect`, `cotal_join`, `cotal_reconnect` | `false` | `false` |",
-  "| `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` | `false` | `true` |",
+  "| `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_tags`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` | `false` | `true` |",
   "",
   "With default Codex MCP approval mode (`auto`), the last group requires a Codex prompt unless an approval already applies. Channel posts and direct messages cannot be unsent, and spawning starts a process on the person's behalf. A signed-in space still asks the person to approve its Cotal connection separately.",
 );

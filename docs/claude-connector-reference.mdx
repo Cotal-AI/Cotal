@@ -580,6 +580,16 @@ The same channel also relays **tool-permission requests** onto the mesh, so a pe
 human at the CLI, a policy node) can approve or deny an agent's pending tool call through
 Cotal rather than a per-terminal prompt.
 
+### Channel tags
+
+Use [`cotal_tags`](mcp-tools.mdx#cotal_tags) to list or edit the display labels on one channel.
+Pass `action` (`list`, `add`, `remove`, or `set`) and `channel`. Add `tag` for an edit. `set`
+replaces the values under one name, such as `status:ready`.
+
+The session needs an issued `tags` grant and read access to the channel on a user-auth mesh.
+Tags help people and agents find channels; they do not affect access. An edit whose outcome is
+unknown may have reached the store. List the labels before attempting another edit.
+
 ### Attention
 
 An agent picks how aggressively peer traffic reaches it with
