@@ -1,0 +1,57 @@
+import type { NatsConnection } from "@nats-io/transport-node";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { Kvm } from "@nats-io/kv";
+import { actorLedgerSource, ensureIssuedStores, epRequestObservationFilter, epRequestSubject, issuedBucket, mintGeneration,
+  mintLifecycleUid, openIssuedStore } from "@cotal-ai/core";
+import { assertWithinRunDelegation, findManagedActor, grantActor, ledgerActorSourceIsLive, withManagedGrantTransaction } from "../src/ledger.js";
+import { assertManagedParentContinuity, captureManagedParent, verifyIssuedSpawnDelegation } from "../src/managed-parent-edge.js";
+import { resolveRemoteSpawner } from "../src/managed-agent-enrollment.js";
+import type { RemoteManagedAgentEnrollmentRequest } from "@cotal-ai/core";
+
+export async function checkManagedParentEdge(nc: NatsConnection, space: string, dir: string,
+  check: (label: string, passed: boolean) => void, rejects: (label: string, fn: () => unknown) => Promise<void>): Promise<void> {
+  const jsm = await jetstreamManager(nc), kvm = new Kvm(nc);
+  await ensureIssuedStores(jsm, kvm, space);
+  const issued = openIssuedStore(await kvm.open(issuedBucket(space)), jsm, space);
+  const owner = `u_${"p".repeat(26)}`;
+  const ceiling = { scope: ["spawn"], allowSubscribe: [], allowPublish: [] };
+  const root = grantActor(dir, { owner, actor: "delegator", ...ceiling });
+  const observed = new Set<string>();
+  const sub = nc.subscribe(epRequestObservationFilter(space, { route: "one", endpoint: "manager", command: "spawn", issued: true }),
+    { callback: (_error, message) => { observed.add(message.subject); } });
+  await nc.flush();
+  const delegate = async (parent: { actor: string; lifecycleUid?: string }, actor: string, proven = true) => {
+    const caller = { owner, actor: parent.actor, uid: parent.lifecycleUid!, generation: mintGeneration(Math.floor(Date.now() / 1000) + 600) };
+    const subject = epRequestSubject(space, { route: { mode: "one" }, endpoint: "manager", command: "spawn", caller, nonce: mintLifecycleUid() });
+    const staged = await issued.stage({ version: 1, ref: { space, ...caller }, sources: [actorLedgerSource(space, owner, caller.actor, caller.uid)],
+      permissions: { publish: { allow: { mode: "patterns", patterns: [subject, `cotal.${space}.>`] }, deny: [] }, subscribe: { allow: { mode: "none" }, deny: [] } } });
+    await issued.release(staged, async () => {});
+    const child = { owner, actor, lifecycleUid: mintLifecycleUid(), ...ceiling, parent: `${owner}.${parent.actor}`,
+      tokenHash: "a".repeat(64), custody: { kind: "remote-manager" as const, instanceId: "a".repeat(26) } };
+    nc.publish(subject);
+    await nc.flush();
+    const request = { space, instanceId: child.custody.instanceId, target: child,
+      ...(proven ? { spawn: { served: subject } } : { actor: parent.actor }) } as RemoteManagedAgentEnrollmentRequest;
+    const spawner = await resolveRemoteSpawner({ request, owner, takeObserved: async key => observed.delete(key), readAdmission: async () => undefined });
+    const verified = spawner.proof && await verifyIssuedSpawnDelegation(issued, async source => ledgerActorSourceIsLive(dir)(source),
+      space, spawner.proof.caller, subject, child, false);
+    return withManagedGrantTransaction(dir, tx => tx.grantManaged(child, false,
+      verified && captureManagedParent(tx.read, space, child, verified, false, assertWithinRunDelegation)));
+  };
+  const middle = await delegate(root, "intermediate");
+  const leaf = await delegate(middle, "leaf");
+  check("verified hosted grant stores its immediate parent and ceiling", findManagedActor(dir, owner, leaf.actor)?.originalDelegation?.parent.lifecycleUid === middle.lifecycleUid);
+  const retained = () => withManagedGrantTransaction(dir, tx =>
+    assertManagedParentContinuity(tx.read, space, leaf.originalDelegation!, false, assertWithinRunDelegation));
+  retained();
+  const legacy = await delegate(root, "legacy", false);
+  check("alias-only grant carries no new edge", findManagedActor(dir, owner, legacy.actor)?.originalDelegation === undefined);
+  await rejects("an alias-only managed ancestor is not a proved root", () => delegate(legacy, "unproved"));
+  grantActor(dir, { ...root, scope: [] });
+  await rejects("a narrowed intermediate ancestor cannot delegate its old ceiling", () => delegate(middle, "narrowed"));
+  await rejects("a retained child cannot use a narrowed ancestor's old ceiling", retained);
+  grantActor(dir, { owner, actor: root.actor, ...ceiling });
+  await rejects("a reused ancestor alias does not repair the original parent edge", () => delegate(middle, "reused"));
+  await rejects("a retained child cannot adopt a successor at its ancestor's alias", retained);
+  sub.unsubscribe();
+}
