@@ -58,6 +58,9 @@ export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps,
   if (current.kind === "managed-agent") {
     try { assertWithinSpawnerGrant(dir, current, "exchange"); }
     catch (error) { if (error instanceof SpawnerGrantRefusal) return denied; throw error; }
+    // Managed grants name their spawner by alias only. The ledger walk checks the current
+    // envelope, but cannot distinguish the original spawner from a successor with that alias.
+    if (current.parent !== undefined) return denied;
   }
   const route = channelRoute(space, "*", "*", channel, "legacy").subject;
   const issuedRead = issuedPermitsPattern(evidence.permissions.subscribe, route);

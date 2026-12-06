@@ -12,7 +12,7 @@ import { MeshAgent, registerCotalTools, type AgentConfig } from "@cotal-ai/conne
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { startHostedAuthFixture } from "../../../implementations/auth/smoke/_hosted-auth-fixture.js";
 import { openAuthorityClient } from "../../../implementations/auth/src/authority-client.js";
-import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, startAuthService } from "../../../implementations/auth/src/index.js";
+import { cotalAuthProvider, deriveOwnerForIdpSubject, findManagedActor, grantActor, grantManagedActor, loadOwnerSecret, revokeActor, startAuthService } from "../../../implementations/auth/src/index.js";
 import { registryService } from "../../../implementations/registry/src/host.js";
 
 const suite = createSuite();
@@ -53,8 +53,7 @@ async function openSeat(provisioner: CotalEndpoint, service: Awaited<ReturnType<
   stops.push(() => server.close(), () => client.close());
   await server.connect(handler);
   await client.connect(caller);
-  agent.start();
-  await agent.waitUntilConnected();
+  await Promise.all([agent.start(), agent.waitUntilConnected()]);
   const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
   return { agent, call, lifecycleUid };
 }
@@ -101,6 +100,46 @@ async function checkGenericTools(editor: Seat, noTags: Seat, noRead: Seat) {
   await checkAudit(editor);
 }
 
+async function checkRetainedRefusal(seat: Seat, name: string) {
+  const before = seat.agent.ep.nativeConnections();
+  const result = await invoke(seat, "label-list", { channel });
+  const same = JSON.stringify(seat.agent.ep.nativeConnections()) === JSON.stringify(before);
+  suite.check(name, same && before.length === 1 && result.isError === true && /permission-denied/.test(text(result)), result.content);
+}
+
+async function checkManagedAuthority(provisioner: CotalEndpoint, service: Awaited<ReturnType<typeof startAuthService>>) {
+  const grantStarter = (scope: string[], lifecycleUid?: string) =>
+    grantActor(stateDir, { owner, actor: "delegator", scope, allowSubscribe: [channel], allowPublish: [], lifecycleUid });
+  const first = grantStarter(["spawn"]);
+  const parent = `${owner}.delegator`;
+  const earlier = await openSeat(provisioner, service, "earlier", [], [channel], parent);
+  await assert.rejects(openSeat(provisioner, service, "too_wide", ["tags"], [channel], parent), /exceed its spawner/);
+  suite.check("the starter cannot hand on a capability it does not hold", !findManagedActor(stateDir, owner, "too_wide"));
+  grantStarter(["spawn", "tags"], first.lifecycleUid);
+  await checkRetainedRefusal(earlier, "a connected earlier start gains no tags when its starter gains tags");
+  const narrower = await openSeat(provisioner, service, "narrower", [], [channel], parent);
+  await checkRetainedRefusal(narrower, "a new start whose selected grant omits tags gets no tags");
+  const child = await openSeat(provisioner, service, "delegated", ["tags"], [channel], parent);
+  const described = await child.call("cotal_describe", { endpoint: "auth" });
+  suite.check("a new start whose starter and selected grant allow tags gets the issued command surface", !described.isError && visible(described).length === commands.length, described.content);
+  await checkRetainedRefusal(child, "an alias-only managed delegation cannot prove its original starter");
+  grantStarter(["spawn"], first.lifecycleUid);
+  await checkRetainedRefusal(child, "a non-admin starter that withdraws tags supplies no tags on the retained connection");
+  grantStarter(["admin", "spawn"], first.lifecycleUid);
+  await checkRetainedRefusal(child, "an admin starter that withdraws tags supplies no tags on the retained connection");
+  assert.ok(revokeActor(stateDir, owner, "delegator"));
+  await checkRetainedRefusal(child, "a missing starter supplies no tags on the retained connection");
+  const replacement = grantStarter(["spawn", "tags"]);
+  assert.notEqual(replacement.lifecycleUid, first.lifecycleUid);
+  await checkRetainedRefusal(child, "a successor reusing the starter alias supplies no tags on the retained connection");
+  const own = await openSeat(provisioner, service, "own_tags", ["tags"], [channel]);
+  const before = await invoke(own, "label-list", { channel });
+  suite.check("operator-rooted seat starts with working tags", !before.isError, before.content);
+  const row = findManagedActor(stateDir, owner, "own_tags")!;
+  grantManagedActor(stateDir, { ...row, tokenHash: row.tokenHash!, custody: row.custody!, scope: [] });
+  await checkRetainedRefusal(own, "withdrawing the agent's own tags is enforced on the retained connection");
+}
+
 try {
   const creds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ space, servers, creds });
@@ -114,10 +153,11 @@ try {
   stops.push(() => service.close());
   const starter = grantActor(stateDir, { owner, actor: "starter", scope: ["spawn", "tags"], allowSubscribe: [channel], allowPublish: [] });
   const parent = `${starter.owner}.${starter.actor}`;
-  const editor = await openSeat(provisioner, service, "editor", ["tags"], [channel], parent);
+  const editor = await openSeat(provisioner, service, "editor", ["tags"], [channel]);
   const noTags = await openSeat(provisioner, service, "no_tags", [], [channel], parent);
-  const noRead = await openSeat(provisioner, service, "no_read", ["tags"], [], parent);
+  const noRead = await openSeat(provisioner, service, "no_read", ["tags"], []);
   await checkGenericTools(editor, noTags, noRead);
+  await checkManagedAuthority(provisioner, service);
 } catch (error) {
   suite.check("managed connector fixture completed", false, error);
 } finally {
