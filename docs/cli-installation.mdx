@@ -212,9 +212,9 @@ schedule. If no daemon answers, it names `cotal daemon install` and `cotal daemo
 If a daemon answers at the socket but does not own the lock for this Cotal home, the command
 reports the saved preference and says the schedule could not be checked. It sends no request to
 that daemon.
-An answering daemon without an active automatic schedule is reported separately, including one
-paused by an unreadable update-attempt record with no next attempt. The preference stays saved;
+An answering daemon without an active automatic schedule is reported separately. The preference stays saved;
 the command installs and starts nothing.
+The scheduler preserves a damaged attempt record in `update-attempt.json.corrupt.<id>` and schedules a retry.
 After a failed installation, automatic updates wait before trying again. After two failures
 for the same release, automatic installation waits for a newer release or a manual update.
 `cotal update --auto` and `cotal daemon status` show why there is no scheduled attempt.
