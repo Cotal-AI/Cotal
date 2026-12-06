@@ -20,8 +20,8 @@ export async function resolveDisplayLabelCall(nc: NatsConnection, space: string,
   const command = DISPLAY_LABEL_COMMANDS[action];
   const deadline = Date.now() + deadlineMs;
   const { answer, responder } = await describeEndpoint(nc, space, AUTH_ENDPOINT, credential.caller, { deadlineMs });
-  if (answer.public && !answer.descriptor.clusters.some(cluster => cluster.commands.includes(command)))
-    throw new EpEnvelopeError("unimplemented", `The auth service does not offer display labels. ${DISPLAY_LABEL_UPGRADE}`, undefined, "not-executed");
+  if (answer.public)
+    throw new EpEnvelopeError("unimplemented", `The auth service does not offer scoped display labels. ${DISPLAY_LABEL_UPGRADE}`, undefined, "not-executed");
   const caller = await registryListingCaller(nc, space, credential.caller, { connId: credential.connId, exp: bearerExpiryMs(credential.bearer) / 1000 });
   if (!caller)
     throw new EpEnvelopeError("permission-denied", DISPLAY_LABEL_PERMISSION_DENIED, undefined, "not-executed");
