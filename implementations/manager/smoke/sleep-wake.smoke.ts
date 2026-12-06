@@ -2366,7 +2366,7 @@ try {
       try {
         const failedWake = await staticCli("wake", "stopper-seat", "--on", staticInstance, "--json");
         cell("cli", "a failed wake with confirmed exit exits 5 and stays asleep", failedWake.status === 5 &&
-          failedWake.error?.code === "OPERATION_FAILED" && failedWake.error.message === "smoke: Pi readiness failed; it was stopped and stays asleep" &&
+          failedWake.error?.code === "OPERATION_FAILED" && failedWake.error.message === "smoke: Pi readiness failed; its process has exited and it stays asleep" &&
           readSeatRecord(staticWs, staticSpace, "stopper-seat")?.state === "asleep" && !mgr["agents"].has("stopper-seat"), failedWake);
       } finally {
         mgr["awaitReadiness"] = readiness;
