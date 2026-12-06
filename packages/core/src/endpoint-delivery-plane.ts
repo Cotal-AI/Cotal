@@ -170,11 +170,13 @@ export class EndpointDeliveryPlane {
     startupComplete?: () => boolean;
     /** Composition-root hook: the daemon-served endpoints' bind (A1). `adopt` binds a candidate
      *  serve credential for one endpoint and answers what bound; the daemon's own JetStream manager is
-     *  passed for the bind's leader reads. `state` answers `serveState`. Absent means the daemon serves
-     *  no endpoint, and both ops refuse loudly. */
+     *  passed for the bind's leader reads. `state` answers `serveState`. `holders` answers
+     *  `artifactHolders`, read-only, for an endpoint that keeps an artifact index. Absent means the
+     *  daemon serves no endpoint, and every op refuses loudly. */
     servedEndpoints?: {
       adopt: (endpoint: string, adoptionOpId: string, jsm: JetStreamManager) => Promise<unknown>;
       state: (endpoint: string) => unknown;
+      holders?: (endpoint: string) => Promise<unknown>;
     };
   };
   private deliveryLimitRead?: { at: number; stamp: string };
@@ -198,7 +200,7 @@ export class EndpointDeliveryPlane {
    *  is required, not optional (the responder would otherwise be lost on a broker blip). */
   async startPlane3(
     aclFor: (owner: string, lifecycleUid: string) => MaybePromise<string[] | undefined>,
-    opts: { reloadMembershipCreds?: (expected?: string) => Promise<unknown>; evictPrincipal?: (principal: string, connections?: KickTarget[]) => Promise<unknown>; evictPrincipals?: (principals: string[]) => Promise<unknown>; planeConnLiveness?: (query: unknown) => Promise<unknown>; principalLiveness?: (principal: string) => Promise<unknown>; reloadStoreIdentity?: () => SecretStoreIdentity; onDeliveryCredsAdopted?: () => void; startupComplete?: () => boolean; servedEndpoints?: { adopt: (endpoint: string, adoptionOpId: string, jsm: JetStreamManager) => Promise<unknown>; state: (endpoint: string) => unknown } } = {},
+    opts: { reloadMembershipCreds?: (expected?: string) => Promise<unknown>; evictPrincipal?: (principal: string, connections?: KickTarget[]) => Promise<unknown>; evictPrincipals?: (principals: string[]) => Promise<unknown>; planeConnLiveness?: (query: unknown) => Promise<unknown>; principalLiveness?: (principal: string) => Promise<unknown>; reloadStoreIdentity?: () => SecretStoreIdentity; onDeliveryCredsAdopted?: () => void; startupComplete?: () => boolean; servedEndpoints?: { adopt: (endpoint: string, adoptionOpId: string, jsm: JetStreamManager) => Promise<unknown>; state: (endpoint: string) => unknown; holders?: (endpoint: string) => Promise<unknown> } } = {},
   ): Promise<void> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
     this.plane3 = { aclFor, reloadMembershipCreds: opts.reloadMembershipCreds, evictPrincipal: opts.evictPrincipal, evictPrincipals: opts.evictPrincipals, planeConnLiveness: opts.planeConnLiveness, principalLiveness: opts.principalLiveness, reloadStoreIdentity: opts.reloadStoreIdentity, onDeliveryCredsAdopted: opts.onDeliveryCredsAdopted, startupComplete: opts.startupComplete, servedEndpoints: opts.servedEndpoints };
@@ -583,7 +585,8 @@ export class EndpointDeliveryPlane {
   /** A daemon-served endpoint (A1) on the delivery-admin rail. `adoptEndpointCreds` re-reads that
    *  endpoint's serve credential and binds it only after the daemon's own checks; `serveState` reports
    *  what is bound now, with the bound credential's fingerprint and the adoption op id, and is
-   *  read-only. */
+   *  read-only. `artifactHolders` reports what the endpoint's artifact index holds and which store it
+   *  belongs to, from a fresh scan, and is read-only too. */
   private async deliveryServedEndpoint(req: ControlRequest): Promise<ControlReply> {
     if (!this.plane3?.servedEndpoints)
       return { ok: false, error: `${req.op}: this daemon serves no endpoint (start it with --serve)` };
@@ -591,6 +594,11 @@ export class EndpointDeliveryPlane {
     if (!endpoint) return { ok: false, error: `${req.op}: endpoint must be a non-blank string` };
     try {
       if (req.op === "serveState") return { ok: true, data: this.plane3.servedEndpoints.state(endpoint) };
+      if (req.op === "artifactHolders") {
+        const holders = this.plane3.servedEndpoints.holders;
+        if (holders === undefined) return { ok: false, error: `artifactHolders: ${endpoint} keeps no artifact index on this daemon` };
+        return { ok: true, data: await holders(endpoint) };
+      }
       if (this.plane3.startupComplete?.() === false)
         return { ok: false, error: "adoptEndpointCreds: this daemon has not finished starting; nothing adopted" };
       const opId = typeof req.args?.adoptionOpId === "string" ? req.args.adoptionOpId : "";
@@ -661,7 +669,7 @@ export class EndpointDeliveryPlane {
         : { ok: true, data: { delivery, membership } };
     }
     if (req.op === "evictSessionConnections") return this.deliveryEvictSessionConnections(req);
-    if (req.op === "adoptEndpointCreds" || req.op === "serveState") return this.deliveryServedEndpoint(req);
+    if (req.op === "adoptEndpointCreds" || req.op === "serveState" || req.op === "artifactHolders") return this.deliveryServedEndpoint(req);
     if (req.op === "evictPrincipal") return this.deliveryEvictPrincipal(req);
     if (req.op === "evictPrincipals") {
       // The same executor over a SET: one shared sweep instead of one request and one scan per

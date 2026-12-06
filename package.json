@@ -961,6 +961,7 @@
     "smoke:secret-store-identity": "tsx packages/core/smoke/secret-store-identity.smoke.ts",
     "smoke:reload-store-identity": "tsx implementations/delivery/smoke/reload-store-identity.smoke.ts",
     "smoke:artifact-contract": "tsx packages/core/smoke/artifact-contract.smoke.ts",
+    "smoke:artifacts-direct-client": "tsx packages/core/smoke/artifacts-direct-client.smoke.ts",
     "smoke:schema-profile": "tsx packages/core/smoke/schema-profile.smoke.ts",
     "smoke:private-tool-results-contracts": "tsx packages/core/smoke/private-tool-results-contract.smoke.ts",
     "smoke:safe-pattern-fuzz": "tsx packages/core/smoke/safe-pattern-fuzz.smoke.ts",
