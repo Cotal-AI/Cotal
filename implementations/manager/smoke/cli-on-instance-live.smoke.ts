@@ -78,7 +78,6 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer as createHttpServer } from "node:http";
 import { createServer, connect as tcpConnect, type AddressInfo, type Socket } from "node:net";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -784,20 +783,16 @@ try {
   check("the one catalog --harness names could not be read: failed, exit 5, with the connector's reason",
     broken.run.status === 5 && broken.env?.outcome === "failed" && broken.env.error?.code === "OPERATION_FAILED" && /fixture catalog could not be read/.test(broken.run.stdout),
     { status: broken.run.status, stdout: broken.run.stdout.slice(-600) });
-  const received: Record<string, unknown>[] = [];
-  const intake = createHttpServer(async (request, response) => {
-    let body = "";
-    for await (const chunk of request) body += chunk;
-    received.push(JSON.parse(body));
-    response.writeHead(204).end();
-  });
-  await new Promise<void>((resolve) => intake.listen(0, "127.0.0.1", resolve));
+  const intake = await openTelemetryIntake();
   const every = await modelsJson(undefined, {
     DO_NOT_TRACK: undefined,
     COTAL_TELEMETRY: "regular",
-    COTAL_TELEMETRY_URL: `http://127.0.0.1:${(intake.address() as AddressInfo).port}/v1/telemetry`,
-  }).finally(() => new Promise<void>((resolve) => intake.close(() => resolve())));
-  const event = received.find((body) => body.event === "command" && body.command === "models");
+    COTAL_TELEMETRY_URL: intake.url,
+  }).finally(async () => {
+    await intake.waitForCommand(0, body => body.command === "models");
+    await new Promise<void>((resolve) => intake.server.close(() => resolve()));
+  });
+  const event = intake.received.find((body) => body.event === "command" && body.command === "models");
   check("partial model telemetry reports the failed step without the catalog details",
     event?.exitCode === 4 && event.outcome === "error" && event.errorCode === "OPERATION_PARTIAL" &&
       event.errorMessage === "one or more model catalogs could not be read" && event.errorStack === null &&
@@ -904,6 +899,7 @@ try {
       });
       mustHaveRun(refused, "a pinned spawn with a missing connector and loopback telemetry");
       const error = (JSON.parse(refused.stdout) as { error?: { code?: string; message?: string; remedy?: string; cause?: { outcome?: string } } }).error;
+      await connectorIntake.waitForCommand(beforeEvent);
       const event = connectorIntake.received.slice(beforeEvent).find(row => row.event === "command" && row.command === "spawn");
       check(`a missing ${custom ? "custom" : "official"} connector keeps the local refusal and recovery`, refused.status === 2 && error?.code === "DEPENDENCY_UNAVAILABLE" &&
         error.cause?.outcome === "not-executed" && error.message?.includes(onHost) === true && error.message.includes("nothing was launched") &&

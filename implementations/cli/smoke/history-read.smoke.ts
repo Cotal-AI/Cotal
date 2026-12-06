@@ -975,6 +975,7 @@ try {
   fp.child.kill("SIGTERM");
   const plainExit = await fp.exited;
   for (const [signal, status, expected] of [["SIGINT", code, 130], ["SIGTERM", plainExit, 143]] as const) {
+    await signalIntake.waitForCommand(0, row => row.command === "history" && row.exitCode === expected);
     const event = signalIntake.received.find(row => row.event === "command" && row.command === "history" && row.exitCode === expected);
     check(`history follow records its handled ${signal} without a stack`, status === expected && event?.outcome === "error" && event.errorCode === null &&
       event.errorMessage === `history follow ended after ${signal}` && event.errorStack === null);

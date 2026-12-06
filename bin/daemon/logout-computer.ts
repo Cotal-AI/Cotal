@@ -1084,6 +1084,7 @@ async function finalizeDaemonIdpSignOut(opts: {
   local: boolean;
   owner: string | undefined;
   sub?: string;
+  onConversationCleanup?: () => void;
   disconnectedSpaces: readonly string[];
   stoppedAgents: readonly LogoutRunningAgent[];
   skippedManagerServices: readonly string[];
@@ -1093,7 +1094,7 @@ async function finalizeDaemonIdpSignOut(opts: {
 }): Promise<DaemonLogoutOutcome> {
   const { home, normalized, local, owner, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers } = opts;
   try {
-    const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local }));
+    const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, onConversationCleanup: opts.onConversationCleanup }));
     if ("localLogin" in result) account.signedIn();
     else if (result.localLoginCleared) {
       if (owner) reconciler.logoutOwner(owner);
@@ -1166,6 +1167,7 @@ export async function runDaemonLogout(opts: {
   fixPermissions?: boolean;
   localOnly?: boolean;
   serviceStopped?: boolean;
+  onConversationCleanup?: () => void;
   managers: ReturnType<typeof createHostedManagers>;
   services: ReturnType<typeof createServiceConnections>;
   reconciler: ReturnType<typeof createAccountReconciler>;
@@ -1229,7 +1231,7 @@ export async function runDaemonLogout(opts: {
       if (disconnectError) return { ok: false, error: disconnectError };
     }
     const owner = session?.sub ? ownerKeyFor(normalized, session.sub) : undefined;
-    return await finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers });
+    return await finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers, onConversationCleanup: opts.onConversationCleanup });
   } finally {
     releaseAccountLogout();
   }
@@ -1344,6 +1346,7 @@ export async function runStoppedDaemonLogout(opts: {
   stopAgents?: boolean;
   fixPermissions?: boolean;
   localOnly?: boolean;
+  onConversationCleanup?: () => void;
 }): Promise<DaemonLogoutOutcome> {
   const { paths, home, daemonHome, version = installedGenerationVersion(), idp, local = false, stopAgents = false, fixPermissions = false, localOnly = false } = opts;
   const normalized = normalizeIdpUrl(idp);
@@ -1423,7 +1426,7 @@ export async function runStoppedDaemonLogout(opts: {
         beginLogout: async () => () => {},
         signedIn: (signedOutIdp?: string) => { if (signedOutIdp) { try { saveSignedOutIdp(home, signedOutIdp); } catch {} } },
       };
-      return await runDaemonLogout({ home, idp: normalized, local, stopAgents, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {} });
+      return await runDaemonLogout({ home, idp: normalized, local, stopAgents, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {}, onConversationCleanup: opts.onConversationCleanup });
     } finally {
       await managers.close();
       await services.close();

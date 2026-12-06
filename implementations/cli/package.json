@@ -12,6 +12,9 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "imports": {
+    "#telemetry-sender": "./dist/telemetry-sender.js"
+  },
   "exports": {
     "./app-identity": {
       "types": "./dist/commands/app-identity.d.ts",

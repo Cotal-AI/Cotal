@@ -303,7 +303,10 @@ try {
   const inventory = ["endpoint", "list", "--live", "--space", space];
   const inventoryIntake = await openTelemetryIntake();
   const partial = await run([...inventory, "--json"], caller, { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: inventoryIntake.url })
-    .finally(() => new Promise<void>((resolve) => inventoryIntake.server.close(() => resolve())));
+    .finally(async () => {
+      await inventoryIntake.waitForCommand();
+      await new Promise<void>((resolve) => inventoryIntake.server.close(() => resolve()));
+    });
   const partialDoc = JSON.parse(partial.stdout);
   const inventoryEvents = inventoryIntake.received.filter(row => row.event === "command");
   const inventoryEvent = inventoryEvents[0];

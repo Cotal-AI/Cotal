@@ -12,7 +12,7 @@ import { forTerminal, setupDetailLine, canonicalProvider, sameProvider, disconne
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
-import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
+import { servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, restartServiceFromSpace, servicePowerShown, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
@@ -381,7 +381,7 @@ function renderSettings(): void {
   syncViewTabs();
   renderApps();
   renderServiceControls();
-  renderServiceManagement(settingsOpen);
+  renderServiceManagement(settingsOpen, serviceStatus);
   const offered = offeredVersion();
   const release = currentReleaseCheck();
   const notify = installerOnly() ? notifyUpdates ?? updateStatus?.notify ?? false : updateStatus?.notify;
@@ -537,6 +537,13 @@ function renderAccountActions(): void {
   el("account-confirmation").hidden = !pendingAccountAction;
   el("account-confirmation").setAttribute("aria-busy", String(busy));
 }
+async function adoptTerminalCommand(): Promise<void> {
+  try {
+    const result = await request({ op: "command-line" });
+    const blocked = Array.isArray(result.launchers) && result.launchers.some(launcher => launcher?.state === "service-runs-from-copy");
+    text("settings-repair-copy", blocked ? "Another Cotal installation on this computer runs the background service. Repair shows what stops before it moves the service and the cotal command to this app." : "Check the background service, your sign-in and your spaces, and fix what Repair can.");
+  } catch (error) { console.warn("Desktop launcher adoption:", error); }
+}
 function closeAccountConfirmation(): void {
   if (busy) return;
   const trigger = pendingAccountAction?.trigger;
@@ -611,7 +618,7 @@ async function runAccountAction(): Promise<void> {
         if (result.localLoginCleared === false) outcomes.push("You're still signed in. Cotal kept the newer sign-in.");
         else {
           if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new Error("Sign-out was not confirmed. Refresh and check before retrying.");
-          logoutNotice = target.localOnly ? localOnlyLogoutNotice(result) : conversationLogoutNotice(result);
+          logoutNotice = target.localOnly ? localOnlyLogoutNotice(result) : conversationLogoutNotice(result, accountHost(target.provider));
           const signedOutSpaces = target.localOnly && Array.isArray(result.disconnectedSpaces) ? result.disconnectedSpaces : target.spaces;
           recordSignedOut(target, signedOutSpaces);
           signedOutSuccess = true;
@@ -1171,6 +1178,10 @@ async function request(body: Request): Promise<Record<string, unknown>> {
   const events = new Channel<Frame>();
   events.onmessage = (frame) => {
     if (visit !== homeVisit) return;
+    if (frame.event === "logout-cleanup" && body.op === "logout") {
+      const message = "Ending saved conversations…";
+      text("account-confirm-copy", message); announce(message); return;
+    }
     if (frame.event === "setup-progress") { setupProgress(frame); return; }
     if (frame.event === "repair-progress") { if (typeof frame.line === "string" && !forTerminal(frame.line)) { text("repair-progress", frame.line); announce(frame.line); } return; }
     if (frame.event !== "login-prompt" || !frame.prompt) return;
@@ -1281,6 +1292,7 @@ async function applyRepair(plan: RepairPlanView): Promise<void> {
     const raw = await request({ op: "repair-apply", digest: plan.digest, consent, ...(space ? { space } : {}) });
     const result: RepairResultView = { steps: Array.isArray(raw.steps) ? raw.steps : [], repaired: raw.repaired === true, ...(Array.isArray(raw.remaining) ? { remaining: raw.remaining } : {}) };
     repairDone = true; repairApproved = plan;
+    if (consent.includes("takeover") && result.steps.some(step => step.step === "service-owner" && step.changed)) void adoptTerminalCommand();
     const failed = result.steps.find(step => step.failed);
     repairFailedDigest = failed ? plan.digest : undefined;
     problem = undefined; clearDetails();
@@ -1500,6 +1512,8 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
     // starting, is the failure card.
     const startedAt = typeof manager?.observedAt === "string" ? Date.parse(manager.observedAt) : Number.NaN;
     const stillStarting = manager?.state === "starting" && !(Number.isFinite(startedAt) && Date.now() - startedAt >= 90_000);
+    const silent = silentManagerRefusal(manager);
+    if (silent) { refusal(silent, true); buttons(); return; }
     if (manager?.reason && stillStarting) showRefusalDetail(new DaemonRefusal("MANAGER_UNAVAILABLE", forTerminal(manager.reason) ? "The agent host for this space is starting." : `The agent host for this space is starting. The background service said: ${manager.reason}`));
     if (manager?.reason && !stillStarting) refusal(new DaemonRefusal("MANAGER_UNAVAILABLE", forTerminal(manager.reason) ? "The agent host for this space stopped." : `The agent host for this space stopped. The background service said: ${manager.reason}`), true);
   } else { state("ready", space); if (stage === "connect") showStage("connect"); }
@@ -1907,7 +1921,7 @@ el("sign-in-again").addEventListener("click", () => {
 });
 el("connect").addEventListener("click", () => void action(async () => {
   if (connected() || selectionPending || applicationRefusals.get(selectedSpace()) === "missing" || addingSpace && connections.has(selectedSpace()) || !ready || !selectedSpace()) return;
-  if (networkState(computerSummary(computerAccount ? computerSpaces(computerAccount) : [], false))) return;
+  if (networkState(computerSummary(computerAccount ? computerSpaces(computerAccount) : [], false)) === "offline") return;
   const space = selectedSpace(); const idp = providers.get(space) ?? el<HTMLInputElement>("provider").value.trim();
   const visit = homeVisit;
   setupActive = true; editing = false; applications = []; clearDetails(); notice("");
@@ -2352,7 +2366,7 @@ async function start(): Promise<void> {
     // The download button names this copy's own package from the first render, not only after Check now.
     if (appPlatform === "linux") await readLinuxPackage();
     // One computer runs one Cotal: the terminal's cotal moves onto this app's command.
-    if (["linux", "darwin", "win32"].includes(appPlatform)) void commandLinePrepared.then(() => request({ op: "command-line" })).catch(error => console.warn("Desktop launcher adoption:", error));
+    if (["linux", "darwin", "win32"].includes(appPlatform)) void commandLinePrepared.then(adoptTerminalCommand);
     renderComputerName(String(info.machine)); text("version", `v${String(info.version)}`);
     const os = ({ darwin: "macOS", win32: "Windows", linux: "Linux" } as Record<string, string>)[String(info.platform)] ?? String(info.platform);
     const arch = info.platform === "darwin" && info.arch === "arm64" ? "Apple silicon" : ({ x64: "64-bit Intel / AMD", arm64: "ARM64", ia32: "32-bit Intel" } as Record<string, string>)[String(info.arch)] ?? String(info.arch);

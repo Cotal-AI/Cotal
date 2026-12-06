@@ -107,6 +107,7 @@ try {
       run.child.kill(signal);
       const [status, killedBy] = await closed;
       check(`${run.name} watch keeps the shell status for ${signal}`, status === code && killedBy === null);
+      await intake.waitForCommand(0, row => row.command === "watch" && row.exitCode === code);
       const event = events.find(row => row.event === "command" && row.command === "watch" && row.exitCode === code);
       check(`${run.name} watch records its handled signal without observer details`, event?.outcome === "error" && event.errorCode === null &&
         event.errorMessage === `watch ended after ${signal}` && event.errorStack === null && !JSON.stringify(event).includes(space));

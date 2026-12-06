@@ -25,6 +25,7 @@ import { recordedProcessRefusal } from "../src/commands/service-registry.js";
 import { membershipConversionRefusal } from "../src/commands/up-stores.js";
 import { clean, cotalPty, wait } from "./_console-pty.js";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
+import { checkTelemetryExitLatency } from "./_telemetry-exit-latency.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -42,7 +43,7 @@ process.on("exit", () => {
 });
 
 type Body = Record<string, unknown>;
-const { server: intake, received, url } = await openTelemetryIntake();
+const { server: intake, received, url, waitForCommand } = await openTelemetryIntake();
 servers.push(intake);
 // A black hole: it accepts the connection and never answers, so the client's timeout is what ends the send.
 const blackHole = createServer(() => {});
@@ -61,7 +62,8 @@ function sandbox(projectName = "project") {
   const run = async (args: string[], extra: Record<string, string | undefined> = {}, entry = [BIN], input?: string, node = process.execPath) => {
     const before = received.length;
     const started = Date.now();
-    const options = { cwd: project, env: { ...env, ...extra } };
+    const childEnv: NodeJS.ProcessEnv = { ...env, ...extra };
+    const options = { cwd: project, env: childEnv };
     // This suite owns no stack. It inspects shutdown diagnostics but must never run a shutdown.
     assertSmokeSandboxDown(undefined, args, options);
     // Stdin ends at once unless the check gives it input, so a child reads end-of-file as from /dev/null.
@@ -71,9 +73,16 @@ function sandbox(projectName = "project") {
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
     const status = await new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+    const elapsed = Date.now() - started;
+    if (options.env.COTAL_TELEMETRY_URL === url && !["1", "true"].includes(options.env.DO_NOT_TRACK?.toLowerCase() ?? "") &&
+      options.env.COTAL_TELEMETRY_DISABLED !== "1" && options.env.COTAL_TELEMETRY !== "off" && args[0] !== "telemetry" && existsSync(settingsPath)) {
+      try {
+        if (options.env.COTAL_TELEMETRY || settings().level !== "off") await waitForCommand(before);
+      } catch { /* The malformed settings cases assert their refusal below. */ }
+    }
     let envelope: Body | undefined;
     try { envelope = JSON.parse(stdout) as Body; } catch { envelope = undefined; }
-    return { status, stdout, stderr, envelope, elapsed: Date.now() - started, sent: received.slice(before) };
+    return { status, stdout, stderr, envelope, elapsed, sent: received.slice(before) };
   };
   const settings = () => JSON.parse(readFileSync(settingsPath, "utf8")) as Body;
   return { home, project, env, settingsPath, run, settings };
@@ -493,6 +502,7 @@ for (const [args, level] of [[[], "regular"], [["--json"], "regular"], [["--json
     check("version claims the daily report while desktop is waiting", version.status === 0 && version.sent.some((body) => body.event === "install"));
   } finally { desktop.stdin.end('{"op":"about"}\n'); }
   const code = await exited;
+  await waitForCommand(before, body => body.command === "daemon" && body.subcommand === "desktop");
   const rows = received.slice(before);
   check("overlapping commands send one install and both command events for the same id", code === 0 && rows.length === 3 && rows.filter((body) => body.event === "install").length === 1 && rows.some((body) => body.command === "version") && rows.some((body) => body.command === "daemon" && body.subcommand === "desktop") && rows.every((body) => body.installId === s.settings().installId), rows.map((body) => body.event));
 }
@@ -1426,13 +1436,14 @@ for (const { level, extra, name } of [
 }
 
 // ---- an intake that never answers, and one that is not there ----
+await checkTelemetryExitLatency(BIN, check);
+
 {
   const s = sandbox();
-  // The bound is the send timeout; the slack is for a loaded host, where a bare `version` itself
-  // varies by seconds, so the baseline is the faster of two runs.
+  // Keep the loose ceiling for loaded runners; the paired timing cell checks the tighter bound.
   const baseline = Math.min(...[await s.run(["version"], { COTAL_TELEMETRY: "off" }), await s.run(["version"], { COTAL_TELEMETRY: "off" })].map((r) => r.elapsed));
   const hole = await s.run(["version"], { COTAL_TELEMETRY_URL: `http://127.0.0.1:${blackHolePort}/v1/telemetry` });
-  check("an intake that never answers changes no exit code and adds no more than the 1.5 s timeout (with slack)", hole.status === 0 && hole.elapsed - baseline < 4_000, { baseline, hole: hole.elapsed, status: hole.status });
+  check("an intake that never answers preserves exit status and stays within the loose ceiling", hole.status === 0 && hole.elapsed - baseline < 4_000, { baseline, hole: hole.elapsed, status: hole.status });
   const refused = await s.run(["ext", "list", "--json"], { COTAL_TELEMETRY_URL: "http://127.0.0.1:9/v1/telemetry" });
   check("an intake that refuses the connection changes nothing: same exit code, same stdout document, silent stderr", refused.status === 0 && refused.envelope?.command === "ext" && refused.stderr === "", shown(refused));
 }
@@ -1441,10 +1452,12 @@ for (const { level, extra, name } of [
 {
   const s = sandbox();
   const ptyRun = async (): Promise<string> => {
+    const before = received.length;
     let out = "";
     const p = cotalPty(["version"], { cwd: s.project, env: { ...s.env, PATH: process.env.PATH ?? "", TERM: "xterm-256color" } as Record<string, string> });
     p.onData((d) => (out += d));
     await new Promise<void>((resolve) => p.onExit(() => resolve()));
+    await waitForCommand(before);
     return clean(out);
   };
   const first = await ptyRun();
@@ -1456,10 +1469,12 @@ for (const { level, extra, name } of [
   check("the second interactive run prints no notice", !second.includes("Cotal collects"), second.slice(0, 300));
   const minimal = sandbox();
   await minimal.run(["telemetry", "minimal"]);
+  const before = received.length;
   let out = "";
   const p = cotalPty(["version"], { cwd: minimal.project, env: { ...minimal.env, PATH: process.env.PATH ?? "", TERM: "xterm-256color" } as Record<string, string> });
   p.onData((d) => (out += d));
   await new Promise<void>((resolve) => p.onExit(() => resolve()));
+  await waitForCommand(before);
   check("no notice at minimal", !clean(out).includes("Cotal collects") && minimal.settings().noticeShownAt === undefined, clean(out).slice(0, 300));
 }
 

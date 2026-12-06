@@ -18,6 +18,7 @@ const failures = {
   "local-state-error": { message: "Cotal cannot use its saved setup for this space on this computer.", action: "none" },
   "manager-cleanup-repair-required": { message: "This space's agent host can't start until Repair removes an old registration.", action: "repair" },
   "start-failed": { message: "Cotal could not start the Manager on this computer.", action: "repair" },
+  "service-manager-silent": { message: (computer: string) => `${computer}'s service manager didn't answer in time, so Managers can't start there yet.`, action: "none" },
 } as const;
 
 export type ManagerStartFailureCode = keyof typeof failures;
@@ -28,8 +29,10 @@ export function isManagerStartFailureCode(code: unknown): code is ManagerStartFa
   return typeof code === "string" && Object.hasOwn(failures, code);
 }
 
-export function managerStartFailure(spaceId: string, code: ManagerStartFailureCode) {
-  return { spaceId, code, ...failures[code] };
+/** The report entry for one space. A person may read it on another device, so a sentence about the computer names it. */
+export function managerStartFailure(spaceId: string, code: ManagerStartFailureCode, computer: string) {
+  const { message, action } = failures[code];
+  return { spaceId, code, message: typeof message === "function" ? message(computer) : message, action };
 }
 
 export class ManagerStartupError extends Error {

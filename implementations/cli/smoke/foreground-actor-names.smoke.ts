@@ -426,6 +426,7 @@ try {
       if (exit === 129) worker.child.kill("SIGHUP");
       else worker.child.stdin.write("stop\n");
       assert.equal(await worker.closed, exit, "the CLI preserves the child or signal exit code");
+      await intake.waitForCommand(offset);
       const events = intake.received.slice(offset).filter(event => event.event === "command");
       assert.equal(events.length, 1, "one command event for the foreground exit");
       const [event] = events;
@@ -444,6 +445,7 @@ try {
     assert(!await worker.ready, "the harness never started");
     assert(worker.output.includes(`failed to launch ${executable}:`) && worker.output.includes("ENOENT"), "a failed exec names the executable and system error locally");
     assert(worker.output.includes(`retired creds for ${name} (exec failed)`), "a failed exec retires the allocated credentials");
+    await intake.waitForCommand(offset);
     const events = intake.received.slice(offset).filter(event => event.event === "command");
     assert.equal(events.length, 1, "one command event for a failed foreground exec");
     const [event] = events;

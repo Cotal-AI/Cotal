@@ -264,7 +264,7 @@ export class AgentApps {
         const recovery = failure?.detail?.recovery;
         const output = failure?.detail?.output;
         const message = refusalMessage(error);
-        this.activity.set(name, { kind: "update-failed", message, folder, detail: typeof output === "string" ? output : detail, ...(recovery === "folder" || recovery === "check-again" ? { recovery } : {}) });
+        this.activity.set(name, { kind: "update-failed", message, folder: message.startsWith("Cotal couldn't finish installing Codex.") ? undefined : folder, detail: typeof output === "string" ? output : detail, ...(recovery === "folder" || recovery === "check-again" ? { recovery } : {}) });
         this.host.announce(message);
       } else if (name === "codex" && error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_FAILED" && error.detail?.recovery === "check-again") {
         const message = refusalMessage(error);

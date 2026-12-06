@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -7,6 +7,7 @@ import { spaceSegment } from "@cotal-ai/workspace";
 import { assertSocketPathFits, checkDir, daemonUserServiceEnv, EndpointRefusal } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
 import { WorkerLaunchFailure } from "./worker-startup-report.js";
+import { ManagerStartupError } from "./manager-start-failure.js";
 import { retireSystemdEnvironment, systemdEnvironmentProperties, systemdEnvironmentUnits } from "./systemd-environment.js";
 import { acquireLockAsync } from "@cotal-ai/core";
 import type { DaemonWorkerHost, ManagerHost, ManagerIdentity, ManagerLaunch } from "./manager-host.js";
@@ -79,6 +80,29 @@ async function native(command: string, args: string[], env = daemonUserServiceEn
     const detail = message !== unavailable && stderr?.trim().split("\n")[0]?.slice(0, 400);
     throw new Error(detail ? `${message}: ${detail}` : message);
   }
+}
+
+const userManagerSilent = "The user service manager did not answer the check that hosted Managers need before they start";
+const silentManager = () => new ManagerStartupError("service-manager-silent", userManagerSilent);
+
+/** Whether the user manager answers `show-environment`. Only the exit status matters, so the output is discarded and its size cannot fail the check. */
+function assertUserManagerAnswers(env = daemonUserServiceEnv(), timeout = 8000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("systemctl", ["--user", "--no-ask-password", "show-environment"], { env, stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+    let stderr = "";
+    let settled = false;
+    const settle = (failure?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (failure === undefined) resolve(); else reject(failure);
+    };
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => { if (stderr.length < 4096) stderr += chunk; });
+    const timer = setTimeout(() => { child.kill("SIGKILL"); settle(silentManager()); }, timeout);
+    child.once("error", error => settle((error as NodeJS.ErrnoException).code === "ENOENT" ? new Error(unavailable) : silentManager()));
+    child.once("close", code => settle(code === 0 ? undefined : /^Failed to connect to /m.test(stderr) ? new Error(unavailable) : silentManager()));
+  });
 }
 
 function alive(id: Pick<ManagerIdentity, "pid" | "birth">): boolean {
@@ -188,7 +212,7 @@ export const linuxManagerHost: ManagerHost = {
     assertSocketPathFits(socket);
     return { file, identity: `${file}.pid`, socket, unit: `cotal-manager-${tag}-${ticket?.nonce.slice(0, 12)}.service` };
   },
-  async assertAvailable() { await native("systemctl", ["show-environment"]); },
+  assertAvailable: () => assertUserManagerAnswers(),
   readRecord: file => readUnixManagerRecord(file, 4096),
   async prepareLaunch() {
     if (!processGroup(process.pid)) throw new Error("Independent hosted Managers require unified cgroup v2");

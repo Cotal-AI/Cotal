@@ -75,6 +75,7 @@ async function checkRetirementOutcome(space: string, intake: Awaited<ReturnType<
     const code = await closed;
     clearTimeout(timeout);
     const close = records().find(row => row.type === "end")?.close;
+    await intake.waitForCommand(before);
     const events = intake.received.slice(before).filter(row => row.event === "command" && row.command === "chat"), [event] = events;
     if (arm) {
       check("partial retirement preserves exit 4, confirmed connection close and the local reason",
@@ -395,6 +396,7 @@ try {
       s.child.stdin.end();
       const exit = await closed;
       const end = s.records().find((row) => row.type === "end");
+      await intake.waitForCommand();
       const event = intake.received.find((row) => row.event === "command" && row.command === "chat");
       check("an unconfirmed retirement reports a fixed diagnostic without the private close report",
         exit === 3 && end?.close?.retirement === "unknown" && end.close.connectionClosed === "confirmed" &&

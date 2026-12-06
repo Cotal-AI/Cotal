@@ -12,7 +12,7 @@ if (process.platform !== "linux") skipSuite("daemon pnpm runtime: Linux retentio
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "dpr-")));
 const home = join(root, "home"), pnpm = join(root, "pnpm"), bin = join(pnpm, "bin");
-const env = { ...process.env, HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: join(root, "config"), PNPM_HOME: pnpm,
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: join(root, "config"), PNPM_HOME: pnpm,
   PATH: `${bin}:${pnpm}:${process.env.PATH}`, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
 
 async function retain(source: string, logicalEntry: string, daemon: boolean, retainedPnpmRoot?: string): Promise<string> {

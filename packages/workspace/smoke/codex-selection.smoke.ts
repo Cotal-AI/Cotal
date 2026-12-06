@@ -63,7 +63,7 @@ try {
     const codexHome = process.env.CODEX_HOME;
     try {
       process.env.CODEX_HOME = terminal;
-      assert.equal(codexReplacementIdentity(folder, approvedRoot!, { ...process.env, LOCALAPPDATA: root }, "win32")?.version, "0.174.0");
+      assert.equal(codexReplacementIdentity(folder, approvedRoot!, { LOCALAPPDATA: root, CODEX_HOME: process.env.CODEX_HOME }, "win32")?.version, "0.174.0");
     } finally {
       if (codexHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = codexHome;

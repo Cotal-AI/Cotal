@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { accountPickerLabels, conversationLogoutNotice } from "../src/model.ts";
-import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
+import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, silentManagerRefusal, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
 
 test("the account picker distinguishes two unlabeled providers on one host", () => {
   const accounts = ["first", "second"].map(path => ({ provider: `https://provider.example/${path}`, host: "provider.example" }));
@@ -14,6 +14,8 @@ test("sign-out identifies one or several unconfirmed conversations and an unavai
   assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 2, unconfirmedConversationsAllMemberSpaces: true }), "Cotal couldn't confirm that 2 saved conversations ended, so they may still be able to use their spaces. Their space owners can end them.");
   assert.equal(conversationLogoutNotice({ conversationCheck: "unavailable" }), "Cotal couldn't check all saved conversations, so some may still be able to use their spaces.");
   assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 1 }), "Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space.");
+  assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 1, conversationCleanupRetried: true, unconfirmedConversationsAllMemberSpaces: true }, "Cotal Cloud"), "Cotal couldn't confirm yet that 1 saved conversation ended. It checks again the next time you sign in to Cotal Cloud. Its space owner can end it.");
+  assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 2, conversationCleanupRetried: true }, "Cotal Cloud"), "Cotal couldn't confirm yet that 2 saved conversations ended. It checks again the next time you sign in to Cotal Cloud.");
   assert.equal(conversationLogoutNotice({}), "");
 });
 
@@ -164,6 +166,25 @@ test("the version mismatch says what happened, what the button does and what it 
     action: "connect",
     label: "Restart background service",
   });
+});
+
+test("a Manager that could not start because the service manager was silent offers Check again with a fixed sentence", () => {
+  const view = refusalView("SERVICE_MANAGER_SILENT");
+  assert.deepEqual(view, {
+    title: "The agent host can't start yet",
+    description: "This computer's service manager didn't answer in time, so the agent host for this space can't start yet.",
+    action: "refresh",
+    label: "Check again",
+  });
+  const raw = "Linux hosted Managers require systemd-run and a running systemd user manager";
+  const silent = { space: "mine", state: "refused", startupFailure: "service-manager-silent", reason: raw };
+  const refusal = silentManagerRefusal(silent);
+  assert.equal(refusal?.code, "SERVICE_MANAGER_SILENT");
+  assert.equal(refusal?.message, view.description, "the window shows its own sentence, never the daemon's text");
+  assert.ok(!/systemd|systemctl|show-environment/i.test(`${view.title} ${view.description} ${refusal?.message}`));
+  assert.equal(silentManagerRefusal({ ...silent, startupFailure: "start-failed" }), undefined, "another failure keeps its own handling");
+  assert.equal(silentManagerRefusal({ ...silent, state: "answering" }), undefined, "a running Manager is not refused");
+  assert.equal(silentManagerRefusal(undefined), undefined);
 });
 
 test("expired credentials and pending approval refusals map to their recovery actions", () => {

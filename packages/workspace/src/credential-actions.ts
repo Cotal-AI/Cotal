@@ -41,7 +41,7 @@ export interface ConversationAccount extends Extension {
 }
 
 /** No credentials or authority responses are carried in a sign-out result. */
-export type UnconfirmedConversation = { readonly label: string; readonly space: string } | { readonly label?: never; readonly space?: never };
+export type UnconfirmedConversation = { readonly label: string; readonly space: string; readonly retryAtSignIn?: true } | { readonly label?: never; readonly space?: never; readonly retryAtSignIn?: never };
 
 /** Local cleanup run before the provider session is revoked or cleared. */
 export interface ConversationSignOut extends Extension {
@@ -50,7 +50,7 @@ export interface ConversationSignOut extends Extension {
    *  path without trailing slashes. `accountKey` identifies that session's subject when known.
    *  Return one entry per candidate whose exact retirement could not be confirmed. An empty
    *  list means the scan found no unconfirmed retirements, not that other identities were stopped. */
-  retire(opts: { dir: string; idp: string; accountKey?: string }): Promise<readonly UnconfirmedConversation[]>;
+  retire(opts: { dir: string; idp: string; accountKey?: string; pendingOnly?: true; signal?: AbortSignal; onProgress?: () => void }): Promise<readonly UnconfirmedConversation[]>;
   /** Count issued conversations at `idp` bound to `accountKey` or without a recorded account. */
   count?(opts: { dir: string; idp: string; accountKey: string }): number;
 }

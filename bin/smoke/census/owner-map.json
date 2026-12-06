@@ -1450,6 +1450,7 @@
   "env:COTAL_SUBSCRIBE": "current:spawn --subscribe",
   "env:COTAL_TELEMETRY": "current:telemetry",
   "env:COTAL_TELEMETRY_DISABLED": "current:telemetry",
+  "env:COTAL_TELEMETRY_HANDOFF": "internal:child-only input to the one-shot telemetry sender",
   "env:COTAL_TELEMETRY_URL": "current:telemetry",
   "env:COTAL_TLS": "pending:config",
   "env:COTAL_TOKEN": "current:join --token",
