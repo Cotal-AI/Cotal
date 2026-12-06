@@ -162,12 +162,27 @@ export async function windowsRollbackResult({ report, update, extensionsAfter, p
     recovery: recoveryRecord(cotalHome), leftovers: observations.leftoverTempFolders,
   });
   for (const row of rows) check(row.name, row.passed, row.observed);
+  if (report.windowsRollback.forced) {
+    const refusalRow = rows.find(row => row.name === 'update refused for the unsafe retention folder');
+    const switchRow = rows.find(row => row.name === 'refusal came after the package was replaced');
+    report.windowsRollback.driveRootOwnerBranch = 'unit test only';
+    report.windowsRollback.verdict = refusalVerdict({ refused: refusalRow.passed, afterSwitch: switchRow.passed, beforeSwitch: switchRow.observed.beforeSwitch });
+  }
   report.windowsRollback.observations = observations;
   writeFileSync(join(output, `${id}-windows-rollback-observations.json`), `${JSON.stringify(observations, null, 2)}\n`, { mode: 0o600 });
-  console.log(JSON.stringify({ cell: id, windowsRollback: observations }));
+  console.log(JSON.stringify({ cell: id, windowsRollback: observations, verdict: report.windowsRollback.verdict }));
   report.result = report.assertions.every(row => row.passed) ? 'passed' : 'failed';
-  report.refusal = report.assertions.filter(row => !row.passed).map(row => row.name).join('\n') || undefined;
+  report.refusal = [...report.assertions.filter(row => !row.passed).map(row => row.name), ...(report.result === 'failed' && report.windowsRollback.verdict ? [report.windowsRollback.verdict] : [])].join('\n') || undefined;
   return report;
+}
+
+/** What the forced-refusal cell tells a reader about when the product refused. The drive-root owner branch of the
+ *  access check is not exercised by this cell. */
+export function refusalVerdict({ refused, afterSwitch, beforeSwitch }) {
+  if (!refused) return 'not refused: the product did not refuse the unsafe retention folder; drive-root-owner branch: unit test only';
+  if (beforeSwitch) return 'refused before replacement, no rollback exercised; drive-root-owner branch: unit test only';
+  if (!afterSwitch) return 'refused, but the output does not show the package was replaced first; drive-root-owner branch: unit test only';
+  return 'refused after replacement, rollback exercised; drive-root-owner branch: unit test only';
 }
 
 /** The graded result of a refused and rolled-back update. The mapped-file and leftover readings are not graded. */

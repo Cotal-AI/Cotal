@@ -118,7 +118,9 @@ A second Windows rollback cell does not depend on the runner image. Before the u
 the config that the Users group may delete from, with `icacls` on a folder the account owns, which needs no
 administrator right. The published CLI refuses that folder through the same access check as the drive root,
 and the cell requires that refusal, that it came after the package was replaced, and the same restore results
-as the drive-root cell. It never skips. It proves the refusal and the restore for an unsafe folder inside the
+as the drive-root cell. Its report says when the product refused: after replacement with the rollback run, or
+before replacement with no rollback run, which fails the cell. It also states that the drive-root owner case is a
+unit test only. It never skips. It proves the refusal and the restore for an unsafe folder inside the
 config. The drive-root owner case is covered by the unit test of the access check and by the first cell
 when the runner's drive root is owned by Network Service.
 

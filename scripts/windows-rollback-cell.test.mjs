@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { forceUnsafeRetentionFolder, foreignRootApplicability, nativeFilesIn, packageVersionIn, prefixLeftovers, readMappedNatives, recoveryRecord, rollbackAssertions, skipReason, startMappingSampler, tempPackageFolders } from './windows-rollback-cell.mjs';
+import { forceUnsafeRetentionFolder, foreignRootApplicability, refusalVerdict, nativeFilesIn, packageVersionIn, prefixLeftovers, readMappedNatives, recoveryRecord, rollbackAssertions, skipReason, startMappingSampler, tempPackageFolders } from './windows-rollback-cell.mjs';
 
 const owner = { drive: 'D:\\', owner: 'S-1-5-20', applicable: true };
 const good = () => ({
@@ -177,4 +177,22 @@ test('the unsafe folder is made inside the config and its access list is read ba
     assert.deepEqual(made, { folder: 'installs', acl: ['<folder> BUILTIN\\Users:(DC)', 'NT AUTHORITY\\SYSTEM:(OI)(CI)(F)'] });
     assert.ok(!JSON.stringify(made).includes(dir), 'no runner path in the record');
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the forced-refusal cell says plainly when it refused, whether the rollback ran, and that the drive-root branch is a unit test', () => {
+  const tail = '; drive-root-owner branch: unit test only';
+  assert.equal(refusalVerdict({ refused: true, afterSwitch: true, beforeSwitch: false }), 'refused after replacement, rollback exercised' + tail);
+  assert.equal(refusalVerdict({ refused: true, afterSwitch: false, beforeSwitch: true }), 'refused before replacement, no rollback exercised' + tail);
+  assert.match(refusalVerdict({ refused: false, afterSwitch: false, beforeSwitch: false }), /^not refused/);
+  assert.match(refusalVerdict({ refused: true, afterSwitch: false, beforeSwitch: false }), /does not show the package was replaced first/);
+  for (const state of [{ refused: true, afterSwitch: true }, { refused: true, beforeSwitch: true }, { refused: false }]) assert.ok(refusalVerdict(state).endsWith(tail));
+});
+
+test('a forced-refusal cell that refused before replacement fails and carries the plain sentence in its refusal text', async () => {
+  const early = { exit: 1, stdout: '', stderr: '\u2717 connector retention path is not private: C:\\cfg\\Cotal\\installs lets another account delete its contents\nThis installation cannot update itself from this account; no changes were made' };
+  const rows = rollbackAssertions({ ...aclRun(), update: early });
+  const switchRow = rows.find(row => row.name === 'refusal came after the package was replaced');
+  assert.equal(switchRow.passed, false, 'the cell does not pass');
+  assert.equal(refusalVerdict({ refused: rows.find(row => row.name === 'update refused for the unsafe retention folder').passed, afterSwitch: switchRow.passed, beforeSwitch: switchRow.observed.beforeSwitch }),
+    'refused before replacement, no rollback exercised; drive-root-owner branch: unit test only');
 });
