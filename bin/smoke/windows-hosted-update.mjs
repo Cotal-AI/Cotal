@@ -82,6 +82,12 @@ const readAcl = folder => {
       .split(/\r?\n/).map(line => line.split(folder).join('<folder>').trim()).filter(line => line && !/^Successfully processed/i.test(line));
   } catch (error) { return `unreadable: ${String(error.message).slice(0, 120)}`; }
 };
+// Read only. The account's Cotal config folder as the system reports it: owner and access list against the account's SID.
+const configFolderFacts = () => {
+  const folder = globalConfigDir();
+  try { return { owner: native.securityInfo(toNamespacedPath(folder)).owner, self: native.userSid(), acl: readAcl(folder) }; }
+  catch (error) { return { error: String(error.message).slice(0, 200) }; }
+};
 // Read only. Polls the config folder while the update runs and records the owner of each update snapshot folder the
 // moment it appears, as the system reports it, so who made the folder is measured and not inferred.
 const watchSnapshotOwners = () => {
@@ -405,6 +411,7 @@ try {
   const optOut = await exec(node, [cli, 'telemetry', 'off', '--json'], { ...options, env: trackingEnv });
   assert.equal(JSON.parse(optOut.stdout).result.source, 'file');
   fixture = await createFixtureSpace({ root: join(scratch, 'f'), machineHome, runtime, node, env, seatBearerSeconds });
+  note('configFolder', configFolderFacts());
   seat = await installFixtureSeat({ root: join(scratch, 'f'), runtime, node, env, cwd: fixture.participant, space: fixture.space, echo: verdict === 'live', seatBearerUrl: fixture.seatBearerUrl });
   const installed = await daemon('install');
   const receipt = JSON.parse(readFileSync(taskReceipt, 'utf8'));
@@ -542,7 +549,9 @@ try {
   }
   }
 } catch (error) {
+  if (error.observation) note('failedCommand', { args: error.observation.args, code: error.observation.code, stdout: String(error.observation.stdout ?? '').slice(0, 2000), stderr: String(error.observation.stderr ?? '').slice(0, 4000) });
   if (fixture) {
+    note('configFolderAtFailure', configFolderFacts());
     const space = join(machineHome, 'daemon', spaceSegment(fixture.space));
     const manager = join(space, 'manager');
     const diagnostics = [join(machineHome, 'daemon', 'daemon.log'), join(space, 'manager-task.json.failure'), join(space, 'manager-task.json.startup.log'),
