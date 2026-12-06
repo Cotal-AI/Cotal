@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { accountPickerLabels, conversationLogoutNotice } from "../src/model.ts";
-import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
+import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, silentManagerRefusal, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
 
 test("the account picker distinguishes two unlabeled providers on one host", () => {
   const accounts = ["first", "second"].map(path => ({ provider: `https://provider.example/${path}`, host: "provider.example" }));
@@ -164,6 +164,25 @@ test("the version mismatch says what happened, what the button does and what it 
     action: "connect",
     label: "Restart background service",
   });
+});
+
+test("a Manager that could not start because the service manager was silent offers Check again with a fixed sentence", () => {
+  const view = refusalView("SERVICE_MANAGER_SILENT");
+  assert.deepEqual(view, {
+    title: "Managers can't start yet",
+    description: "This computer's service manager didn't answer in time, so Managers can't start here yet.",
+    action: "refresh",
+    label: "Check again",
+  });
+  const raw = "Linux hosted Managers require systemd-run and a running systemd user manager";
+  const silent = { space: "mine", state: "refused", startupFailure: "service-manager-silent", reason: raw };
+  const refusal = silentManagerRefusal(silent);
+  assert.equal(refusal?.code, "SERVICE_MANAGER_SILENT");
+  assert.equal(refusal?.message, view.description, "the window shows its own sentence, never the daemon's text");
+  assert.ok(!/systemd|systemctl|show-environment/i.test(`${view.title} ${view.description} ${refusal?.message}`));
+  assert.equal(silentManagerRefusal({ ...silent, startupFailure: "start-failed" }), undefined, "another failure keeps its own handling");
+  assert.equal(silentManagerRefusal({ ...silent, state: "answering" }), undefined, "a running Manager is not refused");
+  assert.equal(silentManagerRefusal(undefined), undefined);
 });
 
 test("expired credentials and pending approval refusals map to their recovery actions", () => {
