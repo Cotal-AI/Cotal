@@ -146,6 +146,9 @@ export async function checkDisplayLabelBatch(f: Fixture) {
     const phantomBatch = await ask(f, broad, batch, { channels: [phantom] });
     check("stock principal-owner validation rejects phantom retained channel in single and batch", phantomSingle.error?.code === "not-found" &&
       phantomBatch.ok && JSON.stringify(phantomBatch.data) === '{"channels":[]}', { phantomSingle, phantomBatch });
+    const empty = await ask(f, narrow, batch, { channels: [hidden[0]] });
+    check("a valid batch with only unreadable names returns an empty result", empty.ok &&
+      JSON.stringify(empty.data) === '{"channels":[]}', empty);
     await checkRevokedBatch(f, observer);
     await checkBatchRefusals(f, observer);
   } finally { observer.close(); }
