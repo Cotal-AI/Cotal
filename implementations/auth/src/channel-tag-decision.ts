@@ -1,14 +1,19 @@
 import { isDeepStrictEqual } from "node:util";
 import { continueOriginalChannelTagEntry, firstCreatorProof, type EntryResult, type Registered } from "./channel-tag-entry.js";
-import { operationStamp } from "./channel-tag-input.js";
-import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
+import { selectTagGates, type ChannelTagDecisionEvidence } from "./channel-tag-gates.js";
+import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
+import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, readChannelTagPolicy, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
 import { isAgentId, isPersonId, liveFloor, nonempty, registrationKey, terminalRefusal,
-  type ChannelTagEntryStore, type Registration, type RegistrationHead, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
+  type ChannelTagEntryStore, type RegistrationHead, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
 
-type Cut = { kind: "stopped"; reason: "A" | "K" } | { kind: "prior"; reason: "P" | "A" | "K" }
-  | { kind: "expired" } | { kind: "unresolved" };
+import { verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
 
-type Selection = Exclude<Cut, { kind: "unresolved" }> | { kind: "unresolved"; basis: number };
+type Cut = { kind: "stopped" | "prior"; reason: "A" | "K" | "P" | "F" } | { kind: "expired" | "unresolved" }
+  | { kind: "prior"; terminal: ChannelTagTerminal }
+  | { kind: "stopped"; reason: Extract<ChannelTagTerminal, { kind: "stop" }>["reason"]; terminal: ChannelTagTerminal }
+  | { kind: "unchanged"; terminal: Extract<ChannelTagTerminal, { kind: "unchanged" }> };
+type Selection = { kind: "legacy-prior"; reason: "A" | "K" | "P" | "F" } | { kind: "expired" }
+  | { kind: "unresolved"; basis: number } | { kind: "terminal"; basis: number; chosen: ChannelTagTerminal; result: "landed" | "unknown" | "prior" };
 
 function continuity(head: RegistrationHead, writer: Standing): "continues" | "lost" | "unknown" {
   const member = writer.kind === "person" ? writer.id : writer.member;
@@ -26,8 +31,9 @@ function continuity(head: RegistrationHead, writer: Standing): "continues" | "lo
 
 const relinquished = new WeakSet<Registered>();
 
-/** First decision cut only. The exclusive producer owns all clock/admission writes and the
- * selecting owner through the native CAS. No policy gate can yet authorize a decision. */
+type CreatorProof = NonNullable<ReturnType<typeof firstCreatorProof>>;
+
+/** The first creator selects under the same ordered authority that bound the pin. */
 export async function decideChannelTagWrite(original: Registered, pinned: PinnedChannelTagSpace): Promise<Cut & { application: EntryResult }> {
   const proof = firstCreatorProof(original);
   if (!proof?.row.writer || !isDeepStrictEqual(proof.request.requester, original.requester) || proof.request.transportId !== original.transportId
@@ -41,23 +47,37 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
   }
   return bound.withExclusiveSelection(async (owner) => {
     if (relinquished.has(original)) throw new Error("ChannelTagDecisionRelinquished: recovery owns the original attempt");
-    const cut = await selectCut(original, pinned, proof, owner);
-    if (cut.kind === "unresolved") {
+    const cut = await selectCut(original, pinned, proof, owner, bound.decisionEvidence);
+    const relinquish = (basis: number) => {
       relinquished.add(original);
-      proof.authority.relinquish({ key: original.key, attempt: original.attempt, basis: cut.basis });
+      proof.authority.relinquish({ key: original.key, attempt: original.attempt, basis });
+    };
+    if (cut.kind === "unresolved") relinquish(cut.basis);
+    if (cut.kind !== "terminal") {
+      const release = cut.kind === "legacy-prior" ? cut.reason === "K" ? "silent" : cut.reason === "F" ? "failed-projection" : "prior" : cut.kind;
+      const application = await continueOriginalChannelTagEntry(proof.authority, original, release);
+      if (cut.kind === "legacy-prior") return { kind: "prior", reason: cut.reason, application };
+      return { kind: cut.kind, application };
     }
-    const release = cut.kind === "stopped" || (cut.kind === "prior" && cut.reason === "K") ? "silent" : cut.kind;
-    const application = await continueOriginalChannelTagEntry(proof.authority, original, release)
-      .catch((cause: unknown) => {
-        if (cause instanceof ChannelTagStoreUnavailable) return { kind: "silent" } as const;
-        throw cause;
+    let terminal: ChannelTagTerminal | undefined = cut.result === "unknown" || cut.chosen.phase === "failed-target" ? undefined : cut.chosen;
+    const application = await continueOriginalChannelTagEntry(proof.authority, original,
+      {
+        ...(cut.chosen.phase === "failed-target" ? { failedProjection: true as const } : {}),
+        ...(cut.chosen.phase === "continuity" ? { silentAtCut: true as const } : {}),
+        observeTerminal: (observed) => { terminal = observed; },
       });
-    return cut.kind === "unresolved" ? { kind: "unresolved", application } : { ...cut, application };
+    if (!terminal) {
+      relinquish(cut.basis);
+      return { kind: "unresolved", application };
+    }
+    if (cut.result === "prior" || !isDeepStrictEqual(terminal, cut.chosen)) return { kind: "prior", terminal, application };
+    return terminal.kind === "unchanged" ? { kind: "unchanged", terminal, application }
+      : { kind: "stopped", reason: terminal.reason, terminal, application };
   });
 }
 
-async function selectCut(original: Registered, pinned: PinnedChannelTagSpace,
-  proof: NonNullable<ReturnType<typeof firstCreatorProof>>, owner: string | null,
+async function selectCut(original: Registered, pinned: PinnedChannelTagSpace, proof: CreatorProof, owner: string | null,
+  evidence: ChannelTagDecisionEvidence,
 ): Promise<Selection> {
   const { store } = proof;
   const snapshot = await store.read().catch((cause: unknown) => {
@@ -70,12 +90,15 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace,
   const unresolved = { kind: "unresolved", basis: revision } as const;
   const row = head.registrations[original.key];
   if (!row) return unresolved;
-  const { stop: _stop, decision: _decision, ...registration } = row;
+  const { stop: _stop, decision: _decision, terminal: _terminal, ...registration } = row;
   if (!isDeepStrictEqual(registration, proof.row)) return unresolved;
+  const prior = verifiedTagTerminal(row, snapshot);
+  if (prior === "unknown") return unresolved;
+  if (prior) return { kind: "terminal", basis: revision, chosen: prior, result: "prior" };
   const refusal = terminalRefusal(row, snapshot);
-  if (refusal === "A" || refusal === "K" || refusal === "P") return { kind: "prior", reason: refusal };
-  if (refusal === "F") throw new Error("ChannelTagFailedProjectionUnavailable: use the E1 failed-projection cut");
-  if (refusal === "unknown" || owner !== row.owner) return unresolved;
+  if (refusal === "unknown") return unresolved;
+  if (refusal) return { kind: "legacy-prior", reason: refusal };
+  if (owner !== row.owner) return unresolved;
   const stamp = operationStamp(row.operationId)!;
   const floor = liveFloor(head);
   if (floor === undefined || head.now === null || stamp > head.now) return unresolved;
@@ -83,17 +106,25 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace,
     if (head.floor !== floor && await appendCut(store, snapshot, { ...head, floor, lastTime: head.now }) !== "landed") return unresolved;
     return { kind: "expired" };
   }
+  const policy = readChannelTagPolicy(head);
   const admission = continuity(head, original.writer);
-  if (admission === "continues") {
-    if (revision !== pinned.position) throw new Error("ChannelTagBasisMoved: the pinned space position is no longer current");
-    throw new Error("ChannelTagGate1Unavailable: form-level tags and target projection are outside the first cut");
+  let chosen: ChannelTagTerminal | "unresolved";
+  if (admission !== "continues") {
+    chosen = { kind: "stop", phase: "continuity", reason: admission === "lost" ? "A" : "K",
+      at: head.now, predecessor: revision, revision: policy.revision };
+  } else {
+    if (!isChannelTagTuple(row.input) || !evidence) return unresolved;
+    const [, channel, tag, expected] = row.input;
+    chosen = selectTagGates(policy, { snapshot, writer: original.writer, channel, tag, registrationCeiling: row.ceiling,
+      key: original.key, attempt: original.attempt }, evidence, expected, pinned);
   }
-  if (!Number.isSafeInteger(head.fence + 1)) return unresolved;
-  const reason = admission === "lost" ? "A" : "K";
-  const terminal: Registration = { ...row, stop: reason, decision: { phase: "continuity", at: head.now, predecessor: revision } };
-  const result = await appendCut(store, snapshot, { ...head, lastTime: head.now, fence: head.fence + 1,
-    registrations: { ...head.registrations, [original.key]: terminal } });
-  return result === "landed" ? { kind: "stopped", reason } : unresolved;
+  if (chosen === "unresolved") return unresolved;
+  const fence = head.fence + (chosen.phase === "continuity" || chosen.kind === "stop" && chosen.reason === "A" ? 1 : 0);
+  if (!Number.isSafeInteger(fence)) return unresolved;
+  const result = await appendCut(store, snapshot, { ...head, lastTime: head.now, fence,
+    registrations: { ...head.registrations, [original.key]: { ...row, terminal: chosen } } });
+  if (result === "unavailable" && chosen.phase !== "continuity") return unresolved;
+  return { kind: "terminal", basis: revision, chosen, result: result === "landed" ? result : "unknown" };
 }
 
 function appendCut(store: ChannelTagEntryStore, snapshot: RegistrationSnapshot, head: RegistrationHead) {

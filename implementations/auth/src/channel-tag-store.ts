@@ -2,6 +2,7 @@ import { JetStreamApiError, type JetStreamManager, type StoredMsg, type StreamIn
 import type { KV } from "@nats-io/kv";
 import { isCasLoss, isWellFormedUnicode, parseAgentUid, assertLifecycleToken } from "@cotal-ai/core";
 import { operationStamp, type ChannelTagTuple } from "./channel-tag-input.js";
+import { tagPolicyRevision, verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
 
 export type PersonId = readonly [issuer: string, sub: string];
 export type Standing =
@@ -20,6 +21,7 @@ export interface Registration {
   fence: number;
   stop?: "A" | "F" | "K" | "P";
   decision?: { phase: "continuity" | "before-target"; at: number; predecessor: number };
+  terminal?: ChannelTagTerminal;
 }
 
 export interface RegistrationHead {
@@ -43,6 +45,7 @@ export interface ChannelTagEntryStore {
   historyProved(snapshot: RegistrationSnapshot): boolean;
   read(): Promise<RegistrationSnapshot | undefined>;
   append(snapshot: RegistrationSnapshot, head: RegistrationHead): Promise<ChannelTagAppendResult>;
+  readonly orderedTerminals?: true;
 }
 
 export const channelTagHeadKey = "entry.v1";
@@ -115,6 +118,7 @@ export function openChannelTagEntryStore(options: {
   const stream = `KV_${options.bucket}`;
   const subject = `$KV.${options.bucket}.${channelTagHeadKey}`;
   return {
+    ...(options.pinned ? { orderedTerminals: true as const } : {}),
     async read() {
       let info, message, value: unknown;
       try {
@@ -223,14 +227,20 @@ export async function recoverChannelTagEntries(store: ChannelTagEntryStore,
     const fenceAppend = "basis" in abandoned && abandoned.basis === revision;
     const own = recoveryRows(head, abandoned);
     if (!fenceAppend && !own.length) return "reconciled";
-    if (own.some(([, row]) => terminalRefusal(row, snapshot) === "unknown")) return "owed";
-    const stillLive = own.filter(([, row]) => row.stop === undefined && floor !== undefined && operationStamp(row.operationId)! >= floor);
-    if (!fenceAppend && floor === undefined) return "owed";
+    if (own.some(([, row]) => verifiedTagTerminal(row, snapshot) === "unknown" || terminalRefusal(row, snapshot) === "unknown")) return "owed";
+    const stillLive = own.filter(([, row]) => row.stop === undefined && row.terminal === undefined
+      && floor !== undefined && operationStamp(row.operationId)! >= floor);
+    if (!fenceAppend && floor === undefined && own.some(([, row]) => row.stop === undefined && row.terminal === undefined)) return "owed";
     if (!fenceAppend && !stillLive.length) return "reconciled";
     if (!Number.isSafeInteger(head.fence + 1)) return "owed";
     const registrations = { ...head.registrations };
-    for (const [key, row] of stillLive) registrations[key] = { ...row, stop: "A" };
-    const result = await store.append(snapshot, { ...head, fence: head.fence + 1, registrations });
+    for (const [key, row] of stillLive) {
+      registrations[key] = store.orderedTerminals ? { ...row, terminal: { kind: "stop", reason: "A", phase: "before-target",
+        at: head.now!, predecessor: revision, revision: tagPolicyRevision((head as RegistrationHead & { policy?: unknown }).policy) } }
+        : { ...row, stop: "A" };
+    }
+    const result = await store.append(snapshot, { ...head, lastTime: stillLive.length && store.orderedTerminals ? head.now! : head.lastTime,
+      fence: head.fence + 1, registrations });
     if (result === "unknown" || result === "unavailable") return "owed";
     if (result === "landed") return floor === undefined ? "owed" : "reconciled";
   }

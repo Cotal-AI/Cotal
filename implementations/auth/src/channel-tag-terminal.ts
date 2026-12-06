@@ -1,0 +1,49 @@
+import { isTagPolicyRevision } from "./channel-tag-input.js";
+import type { Registration, RegistrationSnapshot } from "./channel-tag-store.js";
+
+export type RuleIdentity = { id: string; incarnation: string };
+type Position = { at: number; predecessor: number; revision: string | null };
+type Projected = Position & { phase: "projected"; ceiling: string };
+export type ChannelTagTerminal =
+  | (Position & { kind: "stop"; phase: "continuity"; reason: "A" | "K" })
+  | (Position & { kind: "stop"; phase: "before-target"; reason: "A" | "K" | "P" })
+  | (Position & { kind: "stop"; phase: "failed-target"; reason: "F" })
+  | (Projected & { kind: "stop"; reason: "K" | "P" | "S" | "Q" })
+  | (Projected & { kind: "stop"; reason: "B"; blocker: RuleIdentity })
+  | (Projected & { kind: "unchanged" });
+
+export const boundedTagReference = (value: unknown): value is string => typeof value === "string"
+  && /^[A-Za-z0-9_.:-]{1,256}(?![\s\S])/.test(value);
+export const isRuleId = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{1,256}(?![\s\S])/.test(value);
+export function tagPolicyRevision(raw: unknown): string | null {
+  if (!raw || typeof raw !== "object" || !("v" in raw) || raw.v !== 1 || !("revision" in raw)) return null;
+  return isTagPolicyRevision(raw.revision) ? raw.revision : null;
+}
+
+export function verifiedTagTerminal(row: Registration, snapshot: RegistrationSnapshot): ChannelTagTerminal | "unknown" | undefined {
+  const terminal = row.terminal;
+  if (terminal === undefined) return undefined;
+  if (!terminal || row.stop !== undefined || row.decision !== undefined
+    || !Number.isSafeInteger(terminal.at) || terminal.at < row.selectedAt || !Number.isSafeInteger(snapshot.head.lastTime)
+    || terminal.at > snapshot.head.lastTime || !Number.isSafeInteger(terminal.predecessor)
+    || terminal.predecessor < 1 || terminal.predecessor >= snapshot.revision
+    || (terminal.revision !== null && !isTagPolicyRevision(terminal.revision))) return "unknown";
+  const keys = Object.keys(terminal);
+  const common = ["kind", "phase", "at", "predecessor", "revision"];
+  const exact = (...extra: string[]): boolean => keys.length === common.length + extra.length
+    && [...common, ...extra].every((key) => Object.hasOwn(terminal, key));
+  switch (terminal.phase) {
+    case "continuity": return exact("reason") && terminal.kind === "stop" && (terminal.reason === "A" || terminal.reason === "K") ? terminal : "unknown";
+    case "before-target": return exact("reason") && terminal.kind === "stop" && ["A", "K", "P"].includes(terminal.reason) ? terminal : "unknown";
+    case "failed-target": return exact("reason") && terminal.kind === "stop" && terminal.reason === "F" ? terminal : "unknown";
+    case "projected":
+      if (!boundedTagReference(terminal.ceiling)) return "unknown";
+      if (terminal.kind === "unchanged") return exact("ceiling") && terminal.revision !== null ? terminal : "unknown";
+      if (terminal.kind !== "stop") return "unknown";
+      if (terminal.reason !== "B") return exact("ceiling", "reason") && ["K", "P", "S", "Q"].includes(terminal.reason)
+        && ((terminal.reason !== "S" && terminal.reason !== "Q") || terminal.revision !== null) ? terminal : "unknown";
+      return exact("ceiling", "reason", "blocker") && terminal.blocker && Object.keys(terminal.blocker).length === 2
+        && isRuleId(terminal.blocker.id) && boundedTagReference(terminal.blocker.incarnation) ? terminal : "unknown";
+    default: return "unknown";
+  }
+}

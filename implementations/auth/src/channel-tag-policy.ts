@@ -3,9 +3,11 @@ import { isDeepStrictEqual } from "node:util";
 import { jetstream, jetstreamManager, type StreamInfo } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { isAccountNkey, isUserNkey, observeBrokerConnectionIdentity } from "@cotal-ai/core";
-import { isChannelTagName, isChannelTagValue, isTagPolicyRevision } from "./channel-tag-input.js";
+import type { ChannelTagDecisionEvidence } from "./channel-tag-gates.js";
+import { isChannelTagName, isChannelTagValue, operationStamp } from "./channel-tag-input.js";
 import { channelTagAppendResult, channelTagHeadKey, isAgentId, isPersonId, nonempty, openChannelTagEntryStore,
-  type ChannelTagEntryStore, type PersonId, type RegistrationSnapshot } from "./channel-tag-store.js";
+  liveFloor, type ChannelTagEntryStore, type PersonId, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
+import { isRuleId, tagPolicyRevision, verifiedTagTerminal } from "./channel-tag-terminal.js";
 
 interface SpaceStoreIdentity {
   account: string;
@@ -22,6 +24,7 @@ type PolicyStoreOptions = SpaceStoreIdentity & {
   user: string;
   historyProved(snapshot: RegistrationSnapshot): boolean;
   withExclusiveSelection: ExclusiveSelection;
+  decisionEvidence: ChannelTagDecisionEvidence;
 };
 
 export class ChannelTagStoreUnavailable extends Error {
@@ -31,14 +34,14 @@ export class ChannelTagStoreUnavailable extends Error {
   }
 }
 
-class ChannelTagStoreReplaced extends Error {
+class ChannelTagStoreReplaced extends ChannelTagStoreUnavailable {
   constructor() {
     super("ChannelTagStoreReplaced: the broker store does not match the provisioned incarnation");
     this.name = "ChannelTagStoreReplaced";
   }
 }
 
-const stores = new WeakMap<ChannelTagEntryStore, { identity: Readonly<SpaceStoreIdentity>; withExclusiveSelection: ExclusiveSelection }>();
+const stores = new WeakMap<ChannelTagEntryStore, Pick<PolicyStoreOptions, "withExclusiveSelection" | "decisionEvidence"> & { identity: Readonly<SpaceStoreIdentity> }>();
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 
 function verifyStream(info: StreamInfo, identity: SpaceStoreIdentity, stream: string, subject: string) {
@@ -64,13 +67,47 @@ function verifyHead(raw: unknown, identity: SpaceStoreIdentity): void {
   if (raw.incarnation !== identity.incarnation) throw new ChannelTagStoreReplaced();
 }
 
-function rawPolicy(head: RegistrationSnapshot["head"]): unknown {
+function rawPolicy(head: RegistrationHead): unknown {
   return (head as RegistrationSnapshot["head"] & { policy?: unknown }).policy;
+}
+
+function verifyRegistrationTransition(snapshot: RegistrationSnapshot, next: RegistrationHead): boolean {
+  const prior = snapshot.head.registrations;
+  const entries = Object.entries(next.registrations);
+  if (entries.length < Object.keys(prior).length) return false;
+  let added = 0, decided = 0;
+  const after = { head: next, revision: snapshot.revision + 1, indexProved: snapshot.indexProved };
+  for (const [key, row] of entries) {
+    const original = Object.hasOwn(prior, key) ? prior[key] : undefined;
+    if (!original) {
+      if (row.terminal !== undefined || row.stop !== undefined || row.decision !== undefined) return false;
+      added++;
+    } else if (!isDeepStrictEqual(original, row)) {
+      const { terminal, ...binding } = row;
+      const stamp = operationStamp(row.operationId);
+      const floor = liveFloor(snapshot.head);
+      if (!terminal || original.terminal !== undefined || original.stop !== undefined || original.decision !== undefined
+        || !isDeepStrictEqual(binding, original) || terminal.predecessor !== snapshot.revision || terminal.at !== snapshot.head.now
+        || terminal.revision !== tagPolicyRevision(rawPolicy(snapshot.head)) || verifiedTagTerminal(row, after) === "unknown"
+        || floor === undefined || stamp === undefined || stamp < floor || stamp > terminal.at
+        || ((terminal.phase === "continuity" || terminal.kind === "stop" && terminal.reason === "A") && next.fence !== snapshot.head.fence + 1)) return false;
+      decided++;
+    }
+  }
+  return Object.keys(prior).every((key) => Object.hasOwn(next.registrations, key)) && added <= 1 && !(added && decided);
+}
+
+// Terminal bytes are bounded by their schema, except the repeated exact revision. Reserve that
+// revision and each pending row's terminal, plus head time/fence growth, before admitting any Reg.
+function reservedHeadBytes(head: RegistrationHead, encoded: string): number {
+  const revision = tagPolicyRevision(rawPolicy(head));
+  const pending = Object.values(head.registrations).filter((row) => row.terminal === undefined && row.stop === undefined).length;
+  return Buffer.byteLength(encoded) + 128 + pending * (1024 + (revision?.length ?? 0));
 }
 
 /** Bind on one broker-attributed connection. Provisioning is outside this reader. */
 export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Promise<ChannelTagEntryStore> {
-  const { nc, user, account, space, created, incarnation, historyProved, withExclusiveSelection } = options;
+  const { nc, user, account, space, created, incarnation, historyProved, withExclusiveSelection, decisionEvidence } = options;
   if (!/^[A-Za-z0-9_-]+(?![\s\S])/.test(space) || !nonempty(created) || !incarnationId.test(incarnation)) {
     throw new Error("ChannelTagStoreUnsupported: invalid provisioned identity");
   }
@@ -107,7 +144,7 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
         || (position === highest && id !== latestMessageId)) {
         throw new ChannelTagStoreUnavailable("leader position does not prove a current, non-rollback head");
       }
-      const current = policyRevision(rawPolicy(head));
+      const current = tagPolicyRevision(rawPolicy(head));
       if (current !== null && latestRevision !== undefined && (current.length < latestRevision.length
         || (current.length === latestRevision.length && current < latestRevision))) {
         throw new ChannelTagStoreUnavailable("space revision rolled back within the pinned store");
@@ -127,23 +164,28 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
       if (!isDeepStrictEqual(predecessor.policy, rawPolicy(head))) {
         throw new Error("ChannelTagPolicyEditUnavailable: registration and cut controls cannot change policy");
       }
+      if (!verifyRegistrationTransition(snapshot, head)) throw new Error("ChannelTagTransitionUnproved: immutable registration or terminal");
+      const encoded = JSON.stringify(head);
+      // The server's connection payload limit also includes the fixed native expectation headers.
+      const payloadLimit = Math.min(config.config.max_msg_size, (nc.info?.max_payload ?? 0) - 512);
+      if (reservedHeadBytes(head, encoded) > payloadLimit) return "unavailable";
       // The server compares the last message ID as well as the sequence: a replaced stream can reuse a sequence.
       return channelTagAppendResult(async () => {
-        const ack = await js.publish(subject, JSON.stringify(head), { msgID: `${incarnation}:${randomUUID()}`,
+        const ack = await js.publish(subject, encoded, { msgID: `${incarnation}:${randomUUID()}`,
           expect: { streamName: stream, lastSubjectSequence: snapshot.revision, lastMsgID: predecessor.id } });
         return ack.seq;
       }, snapshot.revision);
     },
   } });
   await store.read();
-  stores.set(store, { identity, withExclusiveSelection });
+  stores.set(store, { identity, withExclusiveSelection, decisionEvidence });
   return store;
 }
 
-type AssignmentRecord = { object: { kind: "channel" | "agent"; id: string }; owner: PersonId; tag: string; record: string };
+export type AssignmentRecord = { object: { kind: "channel" | "agent"; id: string }; owner: PersonId; tag: string; record: string };
 type RuleRecord = { id: string; record: string };
 
-function rowObject(record: unknown): Record<string, unknown> | undefined {
+export function rowObject(record: unknown): Record<string, unknown> | undefined {
   if (!nonempty(record)) return undefined;
   try {
     const value: unknown = JSON.parse(record);
@@ -165,7 +207,7 @@ function assignmentKey(row: unknown): string | undefined {
 }
 
 function ruleKey(row: unknown): string | undefined {
-  return object(row) && typeof row.id === "string" && /^[0-9a-f]+(?![\s\S])/.test(row.id)
+  return object(row) && isRuleId(row.id)
     && rowObject(row.record)?.v === 1 ? row.id : undefined;
 }
 
@@ -184,15 +226,12 @@ function records(raw: unknown): readonly string[] | null {
   return Array.isArray(raw) && raw.every((row: unknown) => rowObject(row)?.v === 1) ? raw : null;
 }
 
-function policyRevision(raw: unknown): string | null {
-  return object(raw) && raw.v === 1 && isTagPolicyRevision(raw.revision) ? raw.revision : null;
-}
-
-function readPolicy(raw: unknown) {
+export function readChannelTagPolicy(head: RegistrationHead) {
+  const raw = rawPolicy(head);
   const policy = object(raw) && raw.v === 1 ? raw : undefined;
   return {
     v: 1 as const,
-    revision: policyRevision(raw),
+    revision: tagPolicyRevision(raw),
     assignments: section<AssignmentRecord>(policy?.assignments, assignmentKey),
     rules: section<RuleRecord>(policy?.rules, ruleKey),
     directGrants: records(policy?.directGrants), baselineGrants: records(policy?.baselineGrants),
@@ -201,10 +240,12 @@ function readPolicy(raw: unknown) {
   };
 }
 
+export type ChannelTagPolicy = ReturnType<typeof readChannelTagPolicy>;
+
 export type PinnedChannelTagSpace = Readonly<SpaceStoreIdentity & {
   position: number;
   revision: string | null;
-  policy: ReturnType<typeof readPolicy>;
+  policy: ChannelTagPolicy;
 }>;
 const bases = new WeakMap<PinnedChannelTagSpace, ChannelTagEntryStore>();
 
@@ -217,7 +258,11 @@ function freezeJson<T>(value: T): Readonly<T> {
 
 export function pinnedChannelTagAuthority(pinned: PinnedChannelTagSpace) {
   const store = bases.get(pinned);
-  return store && { store, withExclusiveSelection: stores.get(store)!.withExclusiveSelection };
+  return store && { store, ...stores.get(store)! };
+}
+
+export function tagDecisionEvidence(store: ChannelTagEntryStore): ChannelTagDecisionEvidence | undefined {
+  return stores.get(store)?.decisionEvidence;
 }
 
 export async function pinChannelTagSpace(store: ChannelTagEntryStore): Promise<PinnedChannelTagSpace> {
@@ -225,7 +270,7 @@ export async function pinChannelTagSpace(store: ChannelTagEntryStore): Promise<P
   if (!bound) throw new Error("ChannelTagBasisUnproved: store was not opened with its broker pin");
   const snapshot = await store.read();
   if (!snapshot || !store.historyProved(snapshot)) throw new Error("ChannelTagOrderUnproved: cannot pin the live index and broker history");
-  const policy = readPolicy(rawPolicy(snapshot.head));
+  const policy = readChannelTagPolicy(snapshot.head);
   const basis = freezeJson({ ...bound.identity, position: snapshot.revision, revision: policy.revision, policy });
   bases.set(basis, store);
   return basis;

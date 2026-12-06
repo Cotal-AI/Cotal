@@ -14,17 +14,19 @@ const otherOwner = ["https://id.example", "bob"] as const;
 type Seed = Parameters<typeof fixture>[2];
 type Phase = "before-target" | "failed-target" | "projected";
 type Stop = "P" | "K" | "F" | "Q" | "S" | "B";
-type Expected = { reason?: Stop; phase?: Phase; blocker?: { id: string; incarnation: string }; unchanged?: true;
-  application?: unknown; revision?: string | null };
+type Expected = { phase?: Phase; application?: unknown; revision?: string | null } & (
+  | { reason: Exclude<Stop, "B">; blocker?: never; unchanged?: never }
+  | { reason: "B"; blocker: { id: string; incarnation: string }; unchanged?: never }
+  | { reason?: never; blocker?: never; unchanged: true });
 
-const formReady = /ChannelTagGate4Unavailable/;
+const gate4Unavailable = /ChannelTagGate4Unavailable/;
 const blocked = (id: string, transport = originalId) => ({ kind: "reply", reply: { v: 1, id: transport, ok: false,
   error: { code: "permission-denied", message: `tag edit blocked by rule ${id}`, outcome: "not-executed",
     details: [{ kind: "ai.cotal.access.tag-edit-rule", ruleId: id }] } } });
 const unchanged = (id = originalId, full = true) => ({ kind: "reply", reply: { v: 1, id, ok: true,
   data: full ? { mutation: "unchanged", enforcement: "not-required", replacement: "not-required" } : { mutation: "unchanged" } } });
 
-function assignment(tag: string, writer = { kind: "agent", id: priorAgent } as { kind: "person" | "agent"; id: unknown },
+function assignment(tag: string, writer = { kind: "agent", id: priorAgent } as { kind: string; id: unknown },
   writerOwner: readonly [string, string] = owner, legacy = false) {
   return { object: subject, tag, owner: writerOwner, record: JSON.stringify({ v: 1, object: subject, tag,
     ...(legacy ? {} : { writerOwner }), addedBy: writer, addedAt: 850 }, null, 2) };
@@ -57,7 +59,8 @@ async function terminal(f: Fixture, expected: Expected, requester = person as ty
   const proof = { phase, revision: expected.revision === undefined ? basis?.revision : expected.revision,
     at: before.head.now, predecessor: before.position, ...(phase === "projected" ? { ceiling: decisionCap } : {}) };
   const payload = expected.unchanged ? { kind: "unchanged", ...proof } : { kind: "stop", reason, ...proof, ...(blocker ? { blocker } : {}) };
-  const application = expected.application ?? (expected.unchanged ? unchanged() : blocker ? blocked(blocker.id) : reply(originalId, reason!));
+  const application = expected.application ?? (expected.unchanged ? unchanged() : expected.reason === "B"
+    ? blocked(expected.blocker.id) : reply(originalId, expected.reason));
   assert.deepEqual(await decide(f, original, basis), expected.unchanged
     ? { kind: "unchanged", terminal: payload, application }
     : { kind: "stopped", reason, terminal: payload, application });
@@ -73,7 +76,7 @@ async function reachesG4(f: Fixture, requester = person as typeof person | typeo
   const original = await f.register(requester, supplied);
   const before = await f.read();
   const basis = await pin(f);
-  await assert.rejects(() => decide(f, original, basis), formReady);
+  await assert.rejects(() => decide(f, original, basis), gate4Unavailable);
   assert.deepEqual(await f.read(), before);
   assert.equal(f.releases(), 0);
 }
@@ -87,11 +90,17 @@ async function formBeforeTarget(broker: HostedAuthFixture, account: HostedAuthAc
     });
   }
   await scenario(broker, account, { evidence: { formTags: () => assert.fail("person has no agent prerequisite") } }, reachesG4);
+  await scenario(broker, account, { evidence: { firstFormGeneration: () => "form-1",
+    formTags: () => ({ persona: true, global: true, generation: null }), projectTarget: () => assert.fail("required generation was unreadable") } },
+    async (f) => { await terminal(f, { reason: "K", phase: "before-target" }, agent); });
+  await scenario(broker, account, { policy: { revision: null } },
+    async (f) => { await terminal(f, { reason: "K" }); });
 }
 
 async function targetProjection(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const live of ["never-used", "deleted"] as const) {
-    await scenario(broker, account, { evidence: { projectTarget: () => ({ visibility: "visible", ceiling: decisionCap, live }) } }, reachesG4);
+    await scenario(broker, account, { policy: { liveChannel: live },
+      evidence: { projectTarget: () => ({ visibility: "visible", ceiling: decisionCap }) } }, reachesG4);
   }
   await scenario(broker, account, { evidence: { projectTarget: () => ({ visibility: "absent" }) } },
     async (f) => { await terminal(f, { reason: "F", phase: "failed-target" }); assert.deepEqual(f.projections, []); });
@@ -103,7 +112,8 @@ async function targetProjection(broker: HostedAuthFixture, account: HostedAuthAc
     assert.deepEqual(f.relinquished, [original.attempt]);
     assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
     assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1,
-      registrations: { [original.key]: { ...before.head.registrations[original.key], stop: "A" } } } });
+      registrations: { [original.key]: { ...before.head.registrations[original.key], terminal: { kind: "stop", reason: "A",
+        phase: "before-target", at: before.head.now, predecessor: before.position, revision } } } } });
     assert.deepEqual(await f.call(person, "observe", "recover"), reply("recover", "A"));
   });
 }
@@ -116,7 +126,7 @@ async function effectiveTags(broker: HostedAuthFixture, account: HostedAuthAccou
 }
 
 async function exactStale(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  for (const [current, expected] of [[revision, previousRevision], [previousRevision, revision]]) {
+  for (const [current, expected] of [[revision, previousRevision], [previousRevision, revision]] as const) {
     await scenario(broker, account, { policy: { revision: current, assignments: assignments(64) },
       evidence: { baseSupport: () => assert.fail("stale preempted base") } }, async (f) => { await terminal(f, { reason: "S" }, person, expected); });
   }
@@ -131,14 +141,15 @@ async function exactStale(broker: HostedAuthFixture, account: HostedAuthAccount)
     const basis = await pin(f);
     await f.editPolicy({ revision });
     const before = await f.read();
-    await assert.rejects(() => decide(f, original, basis), formReady);
+    await assert.rejects(() => decide(f, original, basis), gate4Unavailable);
     assert.deepEqual(await f.read(), before);
   });
 }
 
 async function newKeyQuota(broker: HostedAuthFixture, account: HostedAuthAccount) {
   await scenario(broker, account, { policy: { assignments: [...assignments(63), ...assignments(64, otherOwner)] } }, reachesG4);
-  await scenario(broker, account, { policy: { assignments: assignments(64) }, evidence: { baseSupport: () => assert.fail("quota preempts base") } },
+  await scenario(broker, account, { policy: { assignments: assignments(64) },
+    evidence: { assignmentInventory: () => false, baseSupport: () => assert.fail("quota preempts base") } },
     async (f) => { await terminal(f, { reason: "Q" }); });
   await scenario(broker, account, { policy: { assignments: assignments(64) } },
     async (f) => { await terminal(f, { reason: "S" }, person, previousRevision); });
@@ -180,7 +191,7 @@ async function takeover(broker: HostedAuthFixture, account: HostedAuthAccount) {
   await scenario(broker, account, { policy: { assignments: [...assignments(63), legacy] }, evidence: {
     historicalOwner: () => true, retirement: () => true,
   } }, reachesG4);
-  const unknownKind = assignment("team:eng", { kind: "other" as "person", id: "unproved" });
+  const unknownKind = assignment("team:eng", { kind: "other", id: "unproved" });
   for (const [row, verified, retirement] of [[legacy, null, true], [unknownKind, true, true], [legacy, true, null]] as const) {
     await scenario(broker, account, { policy: { assignments: [row] }, evidence: {
       historicalOwner: () => verified, retirement: () => retirement,
@@ -229,20 +240,22 @@ async function decisionAck(broker: HostedAuthFixture, account: HostedAuthAccount
       f.loseTerminalAck(readable);
       const original = await f.register(person, previousRevision);
       const before = await f.read();
+      const basis = await pin(f);
       const payload = { kind: "stop", reason: "S", phase: "projected", revision, ceiling: decisionCap,
         at: before.head.now, predecessor: before.position };
-      assert.deepEqual(await decide(f, original, await pin(f)), readable
+      assert.deepEqual(await decide(f, original, basis), readable
         ? { kind: "stopped", reason: "S", terminal: payload, application: reply(originalId, "S") }
         : { kind: "unresolved", application: reply(originalId, "U") });
       const after = { position: before.position + 1, head: { ...before.head, lastTime: before.head.now,
         registrations: { [original.key]: { ...before.head.registrations[original.key], terminal: payload } } } };
       assert.deepEqual(await f.read(), after);
       assert.equal(f.terminalSends(), 1);
-      if (!readable) {
+    if (!readable) {
         const [ticket] = f.abandoned;
         assert(ticket);
         f.restoreHistory();
         assert.equal(await recoverChannelTagEntries(f.authority.store, ticket), "reconciled");
+        await assert.rejects(() => decide(f, original, basis), /ChannelTagDecisionRelinquished/);
       }
       assert.deepEqual(await f.call(person, "observe", "ack-observer", undefined, previousRevision), reply("ack-observer", "S"));
       assert.deepEqual(await f.read(), after);
@@ -263,11 +276,33 @@ async function decisionAck(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.equal(f.terminalSends(), 0);
     assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
     assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1,
-      registrations: { [first.key]: { ...before.head.registrations[first.key], stop: "A" } } } });
+      registrations: { [first.key]: { ...before.head.registrations[first.key], terminal: { kind: "stop", reason: "A",
+        phase: "before-target", at: before.head.now, predecessor: before.position, revision } } } } });
+  });
+  await scenario(broker, account, { capacity: 1 }, async (f) => {
+    await terminal(f, { reason: "S" }, person, previousRevision);
+    f.routeTo(agent);
+    const before = await f.read();
+    assert.deepEqual(await f.call(agent, "submit", "full"), reply("full", "V"));
+    assert.deepEqual(await f.read(), before);
   });
 }
 
 async function handoff(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  await scenario(broker, account, { evidence: { projectTarget: () => ({ visibility: "absent" }) } }, async (f) => {
+    f.loseTerminalAck(false);
+    const original = await f.register();
+    f.beforeHandoff(f.restoreHistory);
+    const before = await f.read();
+    assert.deepEqual(await decide(f, original, await pin(f)), { kind: "unresolved", application: reply(originalId, "U") });
+    const after = { position: before.position + 1, head: { ...before.head, lastTime: before.head.now,
+      registrations: { [original.key]: { ...before.head.registrations[original.key], terminal: { kind: "stop", reason: "F",
+        phase: "failed-target", at: before.head.now, predecessor: before.position, revision } } } } };
+    assert.deepEqual(await f.read(), after);
+    assert.deepEqual(f.relinquished, [original.attempt]);
+    assert.deepEqual(await f.call(person, "observe", "late-f"), reply("late-f", "F"));
+    assert.deepEqual(await f.read(), after);
+  });
   for (const change of ["none", "delete", "replace", "unreadable"] as const) {
     let readable = true;
     await scenario(broker, account, { policy: { rules: [rule("01"), rule("02")] },
@@ -280,8 +315,13 @@ async function handoff(broker: HostedAuthFixture, account: HostedAuthAccount) {
         handoffHead = await f.read();
       });
       const expect = change === "none" ? blocked("01") : reply(originalId, "U");
-      await terminal(f, { reason: "B", blocker: { id: "01", incarnation: "rule-01" }, application: expect }, person, revision, undefined,
+      const selected = await terminal(f, { reason: "B", blocker: { id: "01", incarnation: "rule-01" }, application: expect }, person, revision, undefined,
         () => handoffHead);
+      assert(handoffHead);
+      const policyEdit = change === "delete" ? { revision: "9007199254740994", rules: [rule("02")] }
+        : change === "replace" ? { rules: [rule("01", { incarnation: "replacement" }), rule("02")] } : undefined;
+      assert.deepEqual(handoffHead, policyEdit ? { position: selected.position + 1, head: { ...selected.head,
+        policy: { ...selected.head.policy as object, ...policyEdit } } } : selected);
       const before = await f.read();
       assert.deepEqual(await f.call(person, "observe", "block-observe"), change === "none" ? blocked("01", "block-observe") : reply("block-observe", "U"));
       assert.deepEqual(await f.read(), before);

@@ -1,4 +1,8 @@
 import type { EndpointReply } from "@cotal-ai/core";
+import { isDeepStrictEqual } from "node:util";
+import { isFrozenRulePresent, type DecisionCut } from "./channel-tag-gates.js";
+import { ChannelTagStoreUnavailable, readChannelTagPolicy, tagDecisionEvidence } from "./channel-tag-policy.js";
+import { verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
 import {
   channelTagInput, channelTagOperation, decodeChannelTagObject, isChannelTagTuple, operationStamp, type ChannelTagTuple,
 } from "./channel-tag-input.js";
@@ -39,6 +43,8 @@ const errors = {
   M: ["bad-request", "invalid channel tag request"], P: ["permission-denied", "write not authorized; nothing stored"],
   C: ["conflict", "policy operation ID bound to different input"], A: ["failed-precondition", "policy change did not commit"],
   K: ["failed-precondition", "write class unsupported for this caller; nothing stored"],
+  S: ["conflict", "policy write precondition changed; nothing stored"],
+  Q: ["resource-exhausted", "channel tag assignment limit reached; nothing stored"],
 } as const;
 type Refusal = keyof typeof errors;
 const silent = { kind: "silent" } as const;
@@ -88,11 +94,16 @@ function continuous(head: RegistrationHead | undefined, request: Scope, writer: 
 type Handoff = { phase: "entry" } | { phase: "observe" | "original"; writer: Standing }
   | { phase: "silent-original" };
 async function handoff(authority: EntryAuthority, request: Scope, phase: Handoff,
-  select: (snapshot: RegistrationSnapshot) => Refusal | typeof silent,
+  select: (snapshot: RegistrationSnapshot) => Refusal | EntryResult,
+  onSnapshot?: (snapshot: RegistrationSnapshot) => void,
 ): Promise<EntryResult> {
   return authority.atHandoff(request.requester, async (safe) => {
     if (safe !== true || phase.phase === "silent-original") return silent;
-    const snapshot = await authority.store.read();
+    const snapshot = await authority.store.read().catch((cause: unknown) => {
+      if (cause instanceof ChannelTagStoreUnavailable) return undefined;
+      throw cause;
+    });
+    if (snapshot) onSnapshot?.(snapshot);
     if (phase.phase === "entry") {
       if (!snapshot || !admitted(snapshot.head, request.requester)) return reply(request.transportId, "D");
     } else if (!snapshot || !continuous(snapshot.head, request, phase.writer)) {
@@ -102,6 +113,8 @@ async function handoff(authority: EntryAuthority, request: Scope, phase: Handoff
     return typeof selected === "string" ? reply(request.transportId, selected) : selected;
   });
 }
+
+type TerminalHandoff = { observeTerminal(terminal: ChannelTagTerminal): void; failedProjection?: true; silentAtCut?: true };
 
 function projectTargets(authority: EntryAuthority, snapshot: RegistrationSnapshot, request: Scope, incoming: string,
   stored: string, ceiling: string, cut: "entry" | "handoff",
@@ -118,6 +131,45 @@ function boundInput(row: Registration, writer: Standing, id: string): ChannelTag
   if (!sameStanding(row.writer, writer)) return "D";
   if (!isChannelTagTuple(row.input) || !nonempty(row.ceiling)) return "U";
   return row.input;
+}
+
+function creatorRow(authority: EntryAuthority, original: Registered, snapshot: RegistrationSnapshot): Registration | undefined {
+  const proof = firstCreatorProof(original);
+  const row = snapshot.head.registrations[original.key];
+  if (proof?.authority !== authority || !row || !authority.store.historyProved(snapshot) || snapshot.revision <= proof.predecessor) return undefined;
+  const { stop: _stop, decision: _decision, terminal: _terminal, ...binding } = row;
+  return isDeepStrictEqual(binding, proof.row) ? row : undefined;
+}
+
+function reportTerminal(authority: EntryAuthority, snapshot: RegistrationSnapshot, request: Scope, writer: Standing,
+  row: Registration, terminal: ChannelTagTerminal, invocation: "original" | "observe",
+): Refusal | EntryResult {
+  if (terminal.phase !== "projected") {
+    if (invocation === "original" && terminal.phase === "continuity") return silent;
+    return terminal.reason;
+  }
+  const evidence = tagDecisionEvidence(authority.store);
+  if (!evidence || !isChannelTagTuple(row.input)) return invocation === "original" ? silent : "U";
+  const [, channel, tag] = row.input;
+  const cut: DecisionCut = { snapshot, writer, channel, tag, registrationCeiling: row.ceiling,
+    key: registrationKey(writer, row.operationId), attempt: row.attempt };
+  if (invocation === "original" && authority.project(channel, row.ceiling, "entry", request.requester, snapshot) !== "visible") return silent;
+  const decision = evidence.decisionVisibility(cut, terminal.ceiling);
+  if (decision !== "visible") return invocation === "original" ? silent : decision === "absent" ? "F" : "U";
+  if (invocation === "original" && authority.project(channel, row.ceiling, "handoff", request.requester, snapshot) !== "visible") return silent;
+  if (terminal.kind === "unchanged") {
+    const scope = evidence.reportScope(cut, terminal.ceiling);
+    const data = { mutation: "unchanged", ...(scope.registration === true && scope.decision === true && scope.current === true
+      ? { enforcement: "not-required", replacement: "not-required" } : {}) };
+    return { kind: "reply", reply: { v: 1, id: request.transportId, ok: true, data } };
+  }
+  if (terminal.reason !== "B") return terminal.reason;
+  const { blocker } = terminal;
+  if (!isFrozenRulePresent(readChannelTagPolicy(snapshot.head), blocker)
+    || evidence.readRule(blocker, cut, terminal.ceiling) !== true) return "U";
+  return { kind: "reply", reply: { v: 1, id: request.transportId, ok: false,
+    error: { code: "permission-denied", message: `tag edit blocked by rule ${blocker.id}`, outcome: "not-executed",
+      details: [{ kind: "ai.cotal.access.tag-edit-rule", ruleId: blocker.id }] } } };
 }
 
 function observe(authority: EntryAuthority, snapshot: RegistrationSnapshot, request: Scope, writer: Standing,
@@ -137,6 +189,9 @@ function observe(authority: EntryAuthority, snapshot: RegistrationSnapshot, requ
     const projection = projectTargets(authority, current, request, input[1], stored[1], row.ceiling, "handoff");
     if (projection) return projection;
     if (input.some((value, index) => value !== stored[index])) return "C";
+    const terminal = verifiedTagTerminal(outcome, current);
+    if (terminal === "unknown") return "U";
+    if (terminal) return reportTerminal(authority, current, request, writer, outcome, terminal, "observe");
     const refusal = terminalRefusal(outcome, current);
     return refusal === undefined || refusal === "unknown" ? "U" : refusal;
   });
@@ -208,28 +263,42 @@ export async function enterChannelTagWrite(authority: EntryAuthority, request: R
 /** The trusted failed-projection cut follows a proved fresh target refusal with mutation dispatch
  * excluded. Select F only from durable proof at this cut; the handoff verifies delivery separately. */
 export async function continueOriginalChannelTagEntry(authority: EntryAuthority, original: Registered,
-  cut?: "failed-projection" | "silent" | "unresolved" | "expired" | "prior",
+  cut?: "failed-projection" | "silent" | "unresolved" | "expired" | "prior"
+    | TerminalHandoff,
 ): Promise<EntryResult> {
   const phase = { phase: "original", writer: original.writer } as const;
   if (cut === "silent") return handoff(authority, original, { phase: "silent-original" }, () => silent);
   if (cut === "unresolved") return handoff(authority, original, phase, () => "U");
-  if (cut === "failed-projection") {
-    const snapshot = await authority.store.read();
-    const row = snapshot && authority.store.historyProved(snapshot) ? snapshot.head.registrations[original.key] : undefined;
-    const selected = row?.attempt === original.attempt && row.stop === "F"
+  const pending = typeof cut === "object" ? cut : undefined;
+  let observed: ChannelTagTerminal | "unknown" | undefined;
+  let observedRow: Registration | undefined;
+  if (cut === "failed-projection" || pending?.failedProjection) {
+    const snapshot = await authority.store.read().catch((cause: unknown) => {
+      if (cause instanceof ChannelTagStoreUnavailable) return undefined;
+      throw cause;
+    });
+    const row = !snapshot ? undefined : pending ? creatorRow(authority, original, snapshot)
+      : authority.store.historyProved(snapshot) ? snapshot.head.registrations[original.key] : undefined;
+    const terminal = row && snapshot && verifiedTagTerminal(row, snapshot);
+    const selected = row?.attempt === original.attempt && (row.stop === "F" && terminal === undefined
+      || terminal && terminal !== "unknown" && terminal.phase === "failed-target")
       && typeof boundInput(row, original.writer, row.operationId) !== "string" ? "F" : "U";
+    if (selected === "F" && terminal && terminal !== "unknown") pending?.observeTerminal(terminal);
     return handoff(authority, original, phase, () => selected);
   }
-  const creator = cut === "expired" || cut === "prior" ? firstCreatorProof(original) : undefined;
-  const originalInput = creator?.row.input;
-  const originalCeiling = creator?.row.ceiling;
+  const verifyCreator = cut === "expired" || cut === "prior" || pending !== undefined;
   return handoff(authority, original, phase, (snapshot) => {
-    if (!authority.store.historyProved(snapshot)) return "U";
-    const row = snapshot.head.registrations[original.key];
+    if (pending?.silentAtCut) return silent;
+    if (!pending && !authority.store.historyProved(snapshot)) return "U";
+    const row = pending ? observedRow : verifyCreator ? creatorRow(authority, original, snapshot) : snapshot.head.registrations[original.key];
     if (!row || row.attempt !== original.attempt) return "U";
     if (!usableStanding(row.writer) || !sameStanding(row.writer, original.writer)) return "U";
-    if ((cut === "expired" || cut === "prior") && (!originalInput || !isChannelTagTuple(row.input)
-      || row.ceiling !== originalCeiling || row.input.some((value, index) => value !== originalInput[index]))) return "U";
+    const terminal = pending ? observed : verifiedTagTerminal(row, snapshot);
+    if (terminal === "unknown") return pending ? silent : "U";
+    if (terminal) {
+      return reportTerminal(authority, snapshot, original, original.writer, row, terminal, "original");
+    }
+    if (pending) return "U";
     const refusal = terminalRefusal(row, snapshot);
     if (row.decision?.phase === "continuity" && (refusal === "A" || refusal === "K")) return silent;
     if (refusal === "A" || refusal === "P") return refusal;
@@ -239,5 +308,10 @@ export async function continueOriginalChannelTagEntry(authority: EntryAuthority,
     if (time === "I" || time === "V") return "U";
     if (time === "T") return cut === "expired" && stamp >= snapshot.head.floor ? "U" : "T";
     return cut === "expired" ? "U" : silent;
-  });
+  }, pending && ((snapshot) => {
+    observedRow = creatorRow(authority, original, snapshot);
+    if (!observedRow) return;
+    observed = verifiedTagTerminal(observedRow, snapshot);
+    if (observed && observed !== "unknown") pending.observeTerminal(observed);
+  }));
 }

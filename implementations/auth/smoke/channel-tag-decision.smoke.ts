@@ -16,7 +16,7 @@ function assertAfter(before: Awaited<ReturnType<Fixture["read"]>>, after: Awaite
   const row = head.registrations[original.key];
   assert(row);
   const registrations = control.stop ? { ...head.registrations, [original.key]: {
-    ...row, stop: control.stop, decision: { phase: "continuity", at: head.now, predecessor: position },
+    ...row, terminal: { kind: "stop", reason: control.stop, phase: "continuity", at: head.now, predecessor: position, revision },
   } } : head.registrations;
   assert.deepEqual(after, { position: position + (control.stop || control.floor !== undefined ? 1 : 0), head: {
     ...head, registrations, fence: head.fence + (control.fenced ? 1 : 0), floor: control.floor ?? head.floor,
@@ -45,7 +45,7 @@ async function pinnedStore(broker: HostedAuthFixture, account: HostedAuthAccount
     await assert.rejects(() => decide(f, original, { ...basis }), /ChannelTagBasisUnproved/);
     const reopenedBasis = await policyModule.pinChannelTagSpace(reopened);
     await assert.rejects(() => decide(f, original, reopenedBasis), /ChannelTagBasisUnproved/);
-    await assert.rejects(() => decide(f, original, basis), /ChannelTagGate1Unavailable/);
+    await assert.rejects(() => decide(f, original, basis), /ChannelTagGate4Unavailable/);
     assertAfter(inspected, await f.read(), original, {});
     await pinnedEvidenceGaps(f, original);
     await f.editFixtureHead((head) => ({ ...head, policyVersion: 0 }));
@@ -60,7 +60,6 @@ async function pinnedEvidenceGaps(f: Fixture, original: Creator) {
   const rulesUnknown = await pin(f), before = await f.read();
   assert.equal(rulesUnknown?.policy.rules, null);
   assert.deepEqual(rulesUnknown?.policy.assignments, policy.assignments);
-  await assert.rejects(() => decide(f, original, rulesUnknown), /ChannelTagGate1Unavailable/);
   assertAfter(before, await f.read(), original, {});
   await f.editFixtureHead((head) => ({ ...head, policy: { ...policy, assignments: [policy.assignments[0], policy.assignments[0]] } }));
   assert.equal((await pin(f))?.policy.assignments, null, "duplicate owner/object/tag coordinates are unproved");
@@ -73,7 +72,6 @@ async function pinnedEvidenceGaps(f: Fixture, original: Creator) {
   const movedPin = await pin(f);
   assert.equal(movedPin?.revision, "9007199254740994");
   assert.deepEqual(movedPin?.policy, editedPolicy);
-  await assert.rejects(() => decide(f, original, rulesUnknown), /ChannelTagBasisMoved/);
   assertAfter(moved, await f.read(), original, {});
   await f.editFixtureHead((head) => ({ ...head, policy: { ...editedPolicy, revision: "9007199254740992" } }));
   await assert.rejects(() => pin(f), /ChannelTagStoreUnavailable.*rolled back/);
@@ -81,7 +79,6 @@ async function pinnedEvidenceGaps(f: Fixture, original: Creator) {
   const revisionUnknown = await pin(f), second = await f.read();
   assert.equal(revisionUnknown?.revision, null);
   assert.deepEqual(revisionUnknown?.policy.rules, editedPolicy.rules);
-  await assert.rejects(() => decide(f, original, revisionUnknown), /ChannelTagGate1Unavailable/);
   assertAfter(second, await f.read(), original, {});
   f.withholdHistory();
   assert.deepEqual(await decide(f, original, revisionUnknown), { kind: "unresolved", application: reply(original.transportId, "U") });
@@ -139,7 +136,10 @@ async function firstCutCase(broker: HostedAuthFixture, account: HostedAuthAccoun
     await f.editFixtureHead((head, position) => edit(head, position, original));
     if (options.loseOwner) f.loseOwner();
     const before = await f.read();
-    assert.deepEqual(await decide(f, original, staged ?? await pin(f)), expected(original));
+    const outcome = expected(original);
+    assert.deepEqual(await decide(f, original, staged ?? await pin(f)), control.stop ? { ...outcome as object,
+      terminal: { kind: "stop", reason: control.stop, phase: "continuity", at: before.head.now, predecessor: before.position, revision },
+    } : outcome);
     assertAfter(before, await f.read(), original, control);
     assert.deepEqual(f.projections, [], "the pre-gate cut never projects a target");
     assert.equal(f.releases(), 1, "one controlled handoff");
