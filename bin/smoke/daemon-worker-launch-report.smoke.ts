@@ -21,7 +21,7 @@ const source = join(unitDir, unit);
 const ownerDropIn = `${source}.d`;
 const workerDropIn = join(unitDir, `cotal-daemon-worker-${tag}-.service.d`);
 const secret = "synthetic-password-for-the-worker-smoke";
-const env = { ...process.env, PATH: `${tools}:${dirname(process.execPath)}:/usr/bin:/bin`, COTAL_HOME: state, COTAL_TELEMETRY: "off", COTAL_SKIP_CONNECTOR_SEED: "1" };
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), PATH: `${tools}:${dirname(process.execPath)}:/usr/bin:/bin`, COTAL_HOME: state, COTAL_TELEMETRY: "off", COTAL_SKIP_CONNECTOR_SEED: "1" };
 const suppliedFixture = process.env.COTAL_DAEMON_UPGRADE_FIXTURE;
 const fixture = suppliedFixture ?? join(root, "fixture");
 const entry = join(fixture, "hoisted-fix2-0.151.2", "dist", "cotal.js");

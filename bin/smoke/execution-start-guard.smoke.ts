@@ -15,6 +15,7 @@ if (process.platform !== "linux" && process.platform !== "darwin") {
   process.exit(0);
 }
 const repo = join(import.meta.dirname, "../..");
+const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
 const { engines } = JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8"));
 const scratch = mkdtempSync(join(tmpdir(), "execution-start-guard-"));
 let checks = 0;
@@ -232,7 +233,7 @@ try {
     for (let index = 1; index <= 4; index++) start("fail");
     const fallback = attempt().fallback;
     const run = (code: string) => {
-      const result = spawnSync(process.execPath, ["--input-type=module", "-e", code], { env: { ...process.env, COTAL_HOME: home, COTAL_AUTO_UPDATE: "1" }, cwd: repo, encoding: "utf8", timeout: 30_000 });
+      const result = spawnSync(process.execPath, ["--input-type=module", "-e", code], { env: { ...cleanEnv, COTAL_HOME: home, COTAL_AUTO_UPDATE: "1" }, cwd: repo, encoding: "utf8", timeout: 30_000 });
       assert.equal(result.status, 0, result.stderr);
     };
     const workspace = JSON.stringify(new URL("../../packages/workspace/dist/index.js", import.meta.url).href);
@@ -251,14 +252,14 @@ try {
     const cli = JSON.stringify(new URL("../../implementations/cli/dist/commands/update-fallback-notice.js", import.meta.url).href);
     const lines = (auto: string) => {
       const result = spawnSync(process.execPath, ["--input-type=module", "-e", `const { reportEarlierFallback } = await import(${cli}); const out = []; reportEarlierFallback(process.argv[1], { env: process.env, out: line => out.push(line) }); console.log(JSON.stringify(out));`, "0.2.0"],
-        { env: { ...process.env, COTAL_HOME: home, ...(auto ? { COTAL_AUTO_UPDATE: "1" } : {}) }, cwd: repo, encoding: "utf8", timeout: 30_000 });
+        { env: { ...cleanEnv, COTAL_HOME: home, ...(auto ? { COTAL_AUTO_UPDATE: "1" } : {}) }, cwd: repo, encoding: "utf8", timeout: 30_000 });
       assert.equal(result.status, 0, result.stderr);
       return JSON.parse(result.stdout) as string[];
     };
     void workspace;
     assert.deepEqual(lines(""), ["Cotal 0.2.0 did not start on this computer before (3 starts in a row ended with an error before the daemon answered). Installing it again; if it still cannot start, Cotal goes back to 0.1.0 again."]);
     assert.deepEqual(lines("auto"), []);
-    const other = spawnSync(process.execPath, ["--input-type=module", "-e", `const { reportEarlierFallback } = await import(${cli}); const out = []; reportEarlierFallback("0.3.0", { env: process.env, out: line => out.push(line) }); console.log(JSON.stringify(out));`], { env: { ...process.env, COTAL_HOME: home }, cwd: repo, encoding: "utf8" });
+    const other = spawnSync(process.execPath, ["--input-type=module", "-e", `const { reportEarlierFallback } = await import(${cli}); const out = []; reportEarlierFallback("0.3.0", { env: process.env, out: line => out.push(line) }); console.log(JSON.stringify(out));`], { env: { ...cleanEnv, COTAL_HOME: home }, cwd: repo, encoding: "utf8" });
     assert.deepEqual(JSON.parse(other.stdout), [], "a different version gets no notice");
   });
   check("a generation that one daemon home confirmed is never left because another home's owner fails", () => {

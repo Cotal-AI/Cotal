@@ -43,6 +43,7 @@ function assertPrivateLaunch(unit: string, directory: string): void {
 }
 
 const originalPath = process.env.PATH;
+const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
 try {
   mkdirSync(tools);
   writeFileSync(join(tools, "systemd-run"), `#!${process.execPath}\nconst fs = require('node:fs');\nfs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)), { mode: 0o600 });\nconst result = require('node:child_process').spawnSync('/usr/bin/systemd-run', process.argv.slice(2), { encoding: 'utf8' });\nfs.writeFileSync(${JSON.stringify(stderrFile)}, result.stderr ?? '', { mode: 0o600 });\nprocess.stderr.write(result.stderr ?? '');\nprocess.stdout.write(result.stdout ?? '');\nprocess.exit(result.status ?? 1);\n`, { mode: 0o700 });
@@ -54,7 +55,8 @@ try {
   systemdEnvironmentProperties(folder, unit, { COTAL_TEST_TEXT: "old value" });
   const foreign = join(folder, "cotal-foreign.service.env");
   symlinkSync(child, foreign);
-  await linuxDaemonWorkerHost.launch(unit, owner, { node: process.execPath, args: [child], root, env: { ...process.env, ...variables } }, folder);
+  const childEnv = { ...cleanEnv, PATH: process.env.PATH, ...variables };
+  await linuxDaemonWorkerHost.launch(unit, owner, { node: process.execPath, args: [child], root, env: childEnv }, folder);
   assert.ok(!existsSync(join(folder, `${stale}.env`)));
   assert.ok(existsSync(foreign));
   assert.deepEqual(await readChild(), variables);
@@ -74,7 +76,7 @@ try {
   const where = { unit: managerUnit, file: join(root, "manager-unit.json"), identity: join(root, "manager.pid"), socket: join(root, "manager.sock") };
   const ticket = { v: 1 as const, nonce: randomBytes(32).toString("hex"), version: "test" };
   const id = { pid: 1, birth: "unused", launch: "unused" };
-  const managerLaunch = { node: process.execPath, args: [child], root, env: { ...process.env, ...variables } };
+  const managerLaunch = { node: process.execPath, args: [child], root, env: childEnv };
   try {
     rmSync(seenFile);
     await linuxManagerHost.launch(where, managerLaunch, ticket);
