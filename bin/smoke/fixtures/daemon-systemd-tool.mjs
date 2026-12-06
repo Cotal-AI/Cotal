@@ -64,7 +64,7 @@ if (basename(process.argv[1]) === "loginctl") {
   }
   const fields = {
     Id: unit,
-    LoadState: "loaded",
+    LoadState: context.observeMissingUnit && !existsSync(`${context.config}/systemd/user/${unit}`) ? "not-found" : "loaded",
     FragmentPath: `${context.config}/systemd/user/${unit}`,
     DropInPaths: context.dropInPaths ?? "",
     NeedDaemonReload: context.needDaemonReload ?? "no",
@@ -120,7 +120,7 @@ if (basename(process.argv[1]) === "loginctl") {
     const args = [context.nativeEntry, "daemon", "serve"];
     const options = {
       cwd: context.home,
-      env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: context.home, COTAL_HOME: context.cotalHome, XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: context.rt, DO_NOT_TRACK: "1" },
+      env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: context.home, COTAL_HOME: context.cotalHome, XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: context.rt, DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off" },
       stdio: "ignore",
     };
     if (context.startedPidFile) {

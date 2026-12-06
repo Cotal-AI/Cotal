@@ -363,6 +363,11 @@ export function scheduledTaskService(run: NativeRun): WindowsTaskService {
       step(["/Create", "/TN", plan.unit, "/XML", plan.unitPath]);
       step(["/Run", "/TN", plan.unit]);
     },
+    finishInstall(receipt) {
+      const task = owned(receipt, true);
+      if (!task.present) this.register(receipt);
+      else if (task.enabled && task.instances === 0) this.start(receipt);
+    },
     check(receipt) {
       owned(receipt);
     },

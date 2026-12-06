@@ -59,6 +59,9 @@ import { assertScheduledEntry, reconcileInstalledSystemdOomPolicy, repairMissing
 import { serviceApplicationPath } from "../daemon/desktop-path.js";
 import { upgradedSystemdOomPolicy } from "../daemon/install-linux-repair.js";
 import { nativeRun } from "../daemon/install-native-run.js";
+import { finishNativeInstall, installNativeSource } from "../daemon/install-native-intent.js";
+import { finishSourceEdit, publishSourceEdit, sourceEditFile } from "../daemon/install-source-edit.js";
+import { readReceipt, unitReceiptFile, writeReceipt } from "../daemon/install-receipt.js";
 import { nativeDaemonLogBytes } from "../daemon/native-log.js";
 import { launchAgentLabel, launchAgentService, missingLaunchAgentProgram, renderLaunchAgent, xmlText } from "../daemon/install-darwin.js";
 import { parseDarwinMounts, refuseTemporaryRegistration } from "../daemon/temporary-copy.js";
@@ -304,6 +307,24 @@ try {
     check("register runs enable then bootstrap", r.calls.map((c) => c.args.join(" ")).join(" | ") === `enable ${target} | bootstrap gui/${uid} ${plist}`, r.calls);
 
     const receipt: UnitReceipt = { v: 1, mechanism: "launchd-agent", unit: label, unitPath: plist, unitSha256: plan.sha256, installedAt: "t" };
+    const interrupted = new Error("interrupted after publishing");
+    rmSync(plist);
+    const partial = { ...service, publish(next: typeof plan) { service.publish(next); throw interrupted; } };
+    check("LaunchAgent interruption leaves a source with no receipt", code(() => installNativeSource(paths, partial, plan, receipt)) === `throw:${interrupted.message}` && existsSync(plist) && !readReceipt(paths));
+    finishNativeInstall(paths, undefined, service, candidate => service.check(candidate));
+    check("LaunchAgent install resumes from its exact published source", readReceipt(paths)?.unitSha256 === plan.sha256);
+    const oldSource = readFileSync(plist, "utf8");
+    const interruptedSource = refreshedDaemonPath("launchd-agent", oldSource, "/opt/cotal-proof/bin:/usr/bin:/bin")!;
+    publishSourceEdit(paths, receipt, oldSource, interruptedSource, undefined, "darwin");
+    // Recreate the durable state after source publication but before the receipt rename.
+    writeReceipt(paths, receipt);
+    writeFileSync(sourceEditFile(state), JSON.stringify({ v: 1, receipt, previousSource: oldSource, nextSource: interruptedSource }), { mode: 0o600 });
+    const nativeBefore = r.calls.length;
+    finishSourceEdit(paths, undefined, undefined, candidate => service.check(candidate), () => {}, "darwin");
+    check("LaunchAgent PATH recovery restores the matching receipt without changing the native job", readReceipt(paths)?.unitSha256 === sourceDigest(interruptedSource)
+      && r.calls.slice(nativeBefore).every(call => call.args[0] === "print") && !existsSync(sourceEditFile(state)));
+    writeFileSync(plist, oldSource);
+    rmSync(unitReceiptFile(paths));
     r.calls.length = 0;
     service.check(receipt);
     check("check passes the unchanged plist after one domain read", r.calls.length === 1 && r.calls[0]!.args[0] === "print");
@@ -747,6 +768,13 @@ try {
     check("register runs /Create /XML then /Run", schtasks(r.calls) === `/Create /TN ${name} /XML ${plan.unitPath} | /Run /TN ${name}`, r.calls);
 
     const receipt: UnitReceipt = { v: 1, mechanism: "scheduled-task", unit: name, unitPath: plan.unitPath, unitSha256: plan.sha256, installedAt: "t" };
+    rmSync(plan.unitPath);
+    const partial = { ...service, publish(next: typeof plan) { service.publish(next); throw new Error("interrupted after task publication"); } };
+    check("task install interruption leaves a source with no receipt", code(() => installNativeSource(paths, partial, plan, receipt)) === "throw:interrupted after task publication" && !readReceipt(paths));
+    r.calls.length = 0;
+    finishNativeInstall(paths, undefined, service, candidate => service.check(candidate));
+    check("task install recovers its receipt and registers the existing source", readReceipt(paths)?.unitSha256 === plan.sha256 && schtasks(r.calls) === `/Create /TN ${name} /XML ${plan.unitPath} | /Run /TN ${name}`);
+    rmSync(unitReceiptFile(paths));
     const text = readFileSync(plan.unitPath).subarray(2).toString("utf16le");
     const recorded = { execute: /<Command>([^<]*)</.exec(text)![1], arguments: /<Arguments>([^<]*)</.exec(text)![1] };
     task = { present: true, ...security, state: "Running", actions: 1, ...recorded };

@@ -62,6 +62,7 @@ if (process.platform !== "linux") {
       HOME: context.home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: cotal,
       XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, XDG_STATE_HOME: join(root, "state"),
       PATH: `${join(root, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, DO_NOT_TRACK: "1", NO_COLOR: "1",
+      COTAL_TELEMETRY: "off",
     });
     mkdtempReady(join(root, "state"));
     const operations = (): string[] => existsSync(calls)
@@ -398,6 +399,18 @@ if (process.platform !== "linux") {
       && ["service-connect.json", "service-store", "register-request.json", "service-identity.json"].every((name) => !existsSync(join(recordDir, name)))
       && readFileSync(keptLog, "utf8") === "preserve Manager log"
       && after.frame?.ok === true && after.frame.result?.availability === "absent", { removed: removed.frame, after: after.frame, stderr: removed.stderr || after.stderr });
+
+    check("the service can be installed again for the interrupted removal case", run("install").status === 0);
+    patchContext({ failDaemonReload: true });
+    const interrupted = desktop({ op: "remove-service", confirm: true, agents: [] });
+    const removalIntent = join(home, "service-removal.json");
+    check("an interrupted removal retains the receipt and does not report success", interrupted.frame?.ok === false && !existsSync(unitPath) && existsSync(receiptPath) && existsSync(removalIntent), interrupted.frame);
+    patchContext({ failDaemonReload: false, observeMissingUnit: true });
+    const recovery = desktop({ op: "repair-plan" });
+    check("Repair offers to recover the interrupted removal", recovery.frame?.ok === true && recovery.stdout.includes("Removal of the background service did not finish.") && !recovery.stdout.includes("reinstall"), recovery.frame);
+    const resumed = run("install");
+    check("the next install finishes removal and publishes a matching fresh source and receipt", resumed.status === 0 && existsSync(unitPath) && existsSync(receiptPath) && !existsSync(removalIntent)
+      && JSON.parse(readFileSync(receiptPath, "utf8")).unitSha256 === createHash("sha256").update(readFileSync(unitPath)).digest("hex"), resumed);
   } finally {
     server?.close();
     rmSync(root, { recursive: true, force: true });
