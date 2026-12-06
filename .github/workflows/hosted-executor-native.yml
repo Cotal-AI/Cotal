@@ -10,7 +10,7 @@ on:
         description: Native fixture cell
         required: true
         type: choice
-        options: [continuity, executor-death-idle, executor-death-occupied]
+        options: [startup-closure, continuity, executor-death-idle, executor-death-occupied]
 permissions:
   contents: read
 env:
@@ -67,6 +67,7 @@ jobs:
           export PATH="$RUNNER_TEMP/nats-server-v2.12.12-linux-amd64:$PATH"
           args=("$CELL" --real-systemd --expect-executor)
           if [[ "$CELL" == continuity ]]; then args=(occupied --real-systemd --expect-executor --native-continuity); fi
+          if [[ "$CELL" == startup-closure ]]; then args=(idle --real-systemd --expect-executor --startup-closure); fi
           result=0
           node --import tsx bin/smoke/hosted-executor-linux-baseline.mjs "$RUNNER_TEMP/fixture/releases" "$RUNNER_TEMP/native-cell" "${args[@]}" || result=$?
           test ! -e "$HOME/.cotal"

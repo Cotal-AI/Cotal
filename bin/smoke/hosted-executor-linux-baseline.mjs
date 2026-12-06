@@ -17,6 +17,7 @@ import {daemonManagerRoot} from '../daemon/manager-root.ts';
 import {prepareUpdateParticipant} from '../../implementations/auth/smoke/update-participant.fixture.ts';
 import {configureCandidateRegistry} from '../../scripts/automatic-update-platform-baseline.mjs';
 import {registryFromUpgradeFixtures} from './hosted-executor-registry.mjs';
+import {liveUpdateClosureOwner} from '../../packages/workspace/src/update-closure.ts';
 
 const exec = promisify(execFile);
 const [fixtures, work, cell, native] = process.argv.slice(2).map((text, index) => index < 2 ? resolve(text) : text);
@@ -27,10 +28,12 @@ const gap = cell === 'gap';
 const failure = cell === 'executor-death-idle' || cell === 'executor-death-occupied';
 const expectExecutor = process.argv.includes('--expect-executor');
 const nativeContinuity = process.argv.includes('--native-continuity');
+const startupClosure = process.argv.includes('--startup-closure');
 const watchListings = nativeContinuity || process.argv.includes('--watch-listings');
 assert(occupied || cell === 'idle' || gap || failure);
 assert(!watchListings || cell === 'occupied', '--watch-listings requires the occupied update cell');
 assert(!nativeContinuity || expectExecutor, '--native-continuity requires --expect-executor');
+assert(!startupClosure || (cell === 'idle' && expectExecutor), '--startup-closure requires idle and --expect-executor');
 const A = '0.151.2', B = '0.151.3';
 const home = userInfo().homedir, cotalHome = join(home, '.cotal'), project = join(work, 'project');
 const prefix = join(work, 'prefix'), connector = join(work, 'connector');
@@ -65,6 +68,8 @@ assert(!existsSync(work));
 for (const path of [cotalHome, join(config, 'cotal'), unitFile]) {
   assert(!lstatSync(path, {throwIfNoEntry: false}), `disposable user already has ${path}`);
 }
+const claudeConfig = [join(home, '.claude'), join(home, '.claude.json'), join(home, '.cotal-setup.lock')];
+if (startupClosure) for (const path of claudeConfig) assert(!lstatSync(path, {throwIfNoEntry: false}), `disposable user already has ${path}`);
 for (const dir of [project, prefix, connector, env.TMPDIR]) mkdirSync(dir, {recursive: true, mode: 0o700});
 const registry = await registryFromUpgradeFixtures(fixtures, A, B);
 env.npm_config_registry = registry.url;
@@ -360,6 +365,7 @@ async function observeUpdate(before) {
       const scheduled = await until(() => read(attempt), row => row.result !== 'fixture due');
       console.log(cell, 'SCHEDULER', JSON.stringify({result:scheduled.result,at:Date.now()}));
     }
+    if (startupClosure) { await observeStartupClosure(before, attempt); return; }
     service = await until(status, row => row?.version === B && row.managers?.some(manager => manager.space === space && manager.state === 'answering'), nativeContinuity ? 4_260_000 : 660_000, 2_000);
   } finally {
     pending = false;
@@ -400,6 +406,56 @@ async function observeUpdate(before) {
   assert.equal(newSeat.coreVersion, A, 'baseline keeps using the old connector core');
   await until(() => read(attempt), row => row.result === `updated to ${B}`, 120_000, 1000);
   if (nativeContinuity) await proveSuccessor(after.manager);
+}
+
+function exposeClaudeStub() {
+  const marker = join(work, 'claude-wake.json');
+  const plugin = join(cotalHome, 'claude-plugin', 'cotal');
+  writeFileSync(join(prefix, 'bin', 'claude'), `#!${process.execPath}
+const {existsSync,writeFileSync}=require('node:fs');
+const [family, group, verb, ...args]=process.argv.slice(2);
+const marker=${JSON.stringify(marker)}, plugin=${JSON.stringify(plugin)};
+if(family==='--version'){console.log('2.1.327 (Claude Code)');return;}
+if(family==='plugin'){
+  if(group==='marketplace'&&verb==='list')console.log('[]');
+  else if(group==='list')console.log(JSON.stringify(existsSync(plugin+'/.claude-plugin/plugin.json')?[{id:'cotal@cotal-mesh',scope:'user',enabled:true,readFromFolder:plugin}]:[]));
+  else if(!['install','update','marketplace'].includes(group))process.exitCode=2;
+  return;
+}
+if(family==='mcp'&&group==='add'){
+  const [command,...argv]=args.slice(args.indexOf('--')+1);
+  writeFileSync(${JSON.stringify(join(home, '.claude.json'))},JSON.stringify({mcpServers:{cotal:{command,args:argv}}}),{mode:0o600});
+  writeFileSync(marker,JSON.stringify({at:Date.now()}),{mode:0o600});
+  return;
+}
+process.exitCode=2;`, {mode: 0o700, flag: 'wx'});
+  return marker;
+}
+
+async function observeStartupClosure(before, attempt) {
+  const recovery = join(cotalHome, 'update-recovery.json');
+  const active = row => row.phase === 'verified-ready' && row.installed === B && liveUpdateClosureOwner(row);
+  const updater = await until(() => read(recovery), active, 420_000, 25);
+  assert.equal((await seats()).length, 0, 'startup-closure may signal only an empty Manager');
+  assert(active(read(recovery)), 'the updater released the closure before this cell could force a fresh start');
+  const marker = exposeClaudeStub();
+  assert.equal(processBirth(before.manager.pid), before.manager.start);
+  process.kill(before.manager.pid, 'SIGTERM');
+  console.log(cell, 'VERIFIED CLOSURE AT IDLE FRONT EXIT', JSON.stringify({updaterPid: updater.owner.pid, front: before.manager.pid}));
+  const after = await until(status, row => row.version === B && row.managers.some(mgr => mgr.space === space && mgr.pid && mgr.pid !== before.manager.pid), 90_000, 200);
+  const replacement = after.managers.find(mgr => mgr.space === space);
+  identity(replacement.pid);
+  assert.equal(replacement.managerVersion, B);
+  await proveExecutor(replacement);
+  const outcome = await until(() => ({wake: existsSync(marker), closure: liveUpdateClosureOwner(updater)}), ({wake, closure}) => {
+    // Releasing the lock without reaching the stock wake path is the failure, not a successful retry.
+    return wake || !closure;
+  }, 90_000, 100);
+  assert(outcome.wake && outcome.closure, 'fresh hosted Manager did not perform stock Claude wake setup under the verified update closure');
+  const readyState = await until(status, row => row.managers.some(mgr => mgr.space === space && mgr.pid === replacement.pid && mgr.state === 'answering' && mgr.connectors?.some(connector => connector.agent === 'claude' && connector.state === 'available')), 90_000);
+  assert.equal(readyState.version, B);
+  await until(() => read(attempt), row => row.result === `updated to ${B}`, 120_000);
+  console.log(cell, 'CLOSURE STARTUP READY', JSON.stringify({updaterPid: updater.owner.pid, managerPid: replacement.pid, wake: read(marker)}));
 }
 
 async function openTerminal() {
@@ -557,6 +613,7 @@ try {
     if (process.env.HOSTED_EXECUTOR_KEEP_CELL !== '1') rmSync(work, {recursive: true});
     rmSync(join(config, 'cotal'), {recursive: true, force: true});
     rmSync(cotalHome, {recursive: true, force: true});
+    if (startupClosure) for (const path of claudeConfig) rmSync(path, {recursive: true, force: true});
     console.log(cell, 'REMOVED', cotalHome, join(config, 'cotal'));
   } finally {
     if (ownsEnvironment) await ctl('unset-environment', ...keys);
