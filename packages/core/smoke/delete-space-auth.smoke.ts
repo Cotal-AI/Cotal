@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { JetStreamApiCodes, JetStreamApiError, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import {
-  canonicalBackupStreamConfig, createSpaceAuth, deleteSpace, isReachable, isStreamNotFound, mintCreds, mintLifecycleUid, newIdentity,
+  canonicalBackupStreamConfig, createSpaceAuth, deleteSpace, displayLabelStream, displayLabelStreamConfig, isReachable, isStreamNotFound, mintCreds, mintLifecycleUid, newIdentity,
   pluginFanoutDurableConfig, serverConfig, setupSpaceStreams,
   spaceDeletionStreams, standaloneConnectOpts,
 } from "../src/index.js";
@@ -70,12 +70,15 @@ async function present(): Promise<string[]> {
 async function pluginTeardown(): Promise<void> {
   const other = `${space}_other`;
   const history = pluginChannelStream(space), decoy = pluginChannelStream(other);
+  const label = displayLabelStream(space), otherLabel = displayLabelStream(other);
   const actor = newIdentity().id;
   const subject = (name: string) => pluginChannelSubject(name, actor, actor, `${PLUGIN_CHANNEL_ROOT}.fixture.post`);
   const nc = await openSigned(servers, auth, "plugin_teardown_fixture", {
     pub: { allow: ["$JS.API.INFO", subject(space), subject(other), ...[history, decoy].flatMap((name) => [
       `$JS.API.STREAM.CREATE.${name}`, `$JS.API.STREAM.INFO.${name}`, `$JS.API.STREAM.MSG.GET.${name}`,
       `$JS.API.CONSUMER.CREATE.${name}.>`, `$JS.API.CONSUMER.INFO.${name}.${PLUGIN_FANOUT_DURABLE}`,
+    ]), ...[label, otherLabel].flatMap((name) => [
+      `$JS.API.STREAM.CREATE.${name}`, `$JS.API.STREAM.INFO.${name}`, `$JS.API.STREAM.UPDATE.${name}`,
     ])] },
     sub: { allow: ["_INBOX_plugin_teardown_fixture.>"] },
   });
@@ -88,6 +91,12 @@ async function pluginTeardown(): Promise<void> {
       await jsm.consumers.add(stream, pluginFanoutDurableConfig(name));
       assert.equal((await jetstream(nc).publish(subject(name), new Uint8Array([42]))).stream, stream);
     }
+    for (const owner of [space, other]) {
+      const config = displayLabelStreamConfig(owner);
+      await jsm.streams.add(config);
+      const sealed = { ...config, sealed: true };
+      await jsm.streams.update(config.name, sealed);
+    }
     const unscoped = await connect({ servers, ...standaloneConnectOpts({ creds: await mint([]), tls: false }) });
     try {
       const observer = await jetstreamManager(unscoped, { timeout: 1_000 });
@@ -96,14 +105,19 @@ async function pluginTeardown(): Promise<void> {
       await assert.rejects(() => observer.streams.delete(history), /permissions violation/i);
     } finally { await unscoped.close(); }
     await assert.rejects(() => mint([decoy]), /teardown transferStreams names/);
-    const exact = await connect({ servers, ...standaloneConnectOpts({ creds: await mint([history]), tls: false }) });
+    await assert.rejects(() => mint([otherLabel]), /teardown transferStreams names/);
+    const exact = await connect({ servers, ...standaloneConnectOpts({ creds: await mint([history, label]), tls: false }) });
     try {
       const observer = await jetstreamManager(exact, { timeout: 1_000 });
       assert.equal((await observer.streams.info(history)).state.messages, 1);
+      assert.equal((await observer.streams.info(label)).config.sealed, true);
       await assert.rejects(() => observer.streams.delete(decoy), /permissions violation/i);
+      await assert.rejects(() => observer.streams.delete(otherLabel), /permissions violation/i);
     } finally { await exact.close(); }
     await deleteSpace({ servers, auth, space });
     await assert.rejects(() => jsm.streams.info(history), isStreamNotFound);
+    await assert.rejects(() => jsm.streams.info(label), isStreamNotFound);
+    assert.equal((await jsm.streams.info(otherLabel)).config.sealed, true);
     await assert.rejects(() => jsm.consumers.info(history, PLUGIN_FANOUT_DURABLE), isStreamNotFound);
     assert.equal((await jsm.streams.getMessage(decoy, { last_by_subj: subject(other) }))?.data[0], 42);
     assert.equal((await jsm.consumers.info(decoy, PLUGIN_FANOUT_DURABLE)).num_pending, 1);
