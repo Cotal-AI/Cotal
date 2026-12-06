@@ -122,6 +122,14 @@ const conptyHolders = async () => {
   } catch (error) { return { error: String(error.message).slice(0, 200) }; }
 };
 const noteConptyHolders = async key => note(key, await conptyHolders());
+// Read only. What the paused state shows: the service's own status reply and the update's records, as they are on disk.
+const failedState = async () => {
+  const records = {};
+  for (const name of ['update-recovery.json', 'update-attempt.json', 'update-windows.json', 'update-windows-paused.json'])
+    try { records[name] = JSON.parse(readFileSync(join(machineHome, name), 'utf8')); } catch (error) { records[name] = error.code === 'ENOENT' ? null : `unreadable: ${error.code ?? error.message}`; }
+  const status = await run(['daemon', 'status', '--json']);
+  return { status: { code: status.code, stdout: status.stdout?.slice(0, 6000), stderr: status.stderr?.slice(0, 2000) }, records };
+};
 const observedUpdate = async (label, args, cwd) => {
   await noteConptyHolders(`${label}ConptyHoldersBefore`);
   const stop = watchSnapshotOwners();
