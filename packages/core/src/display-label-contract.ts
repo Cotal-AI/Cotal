@@ -25,11 +25,19 @@ const singleRows = (Object.keys(DISPLAY_LABEL_COMMANDS) as Array<keyof typeof DI
   };
 });
 
-export const displayLabelRows = [...singleRows, {
+function freezeSchema<T>(value: T): T {
+  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeSchema(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+export const displayLabelRows = freezeSchema([...singleRows, {
   name: DISPLAY_LABEL_LIST_MANY, handler: DISPLAY_LABEL_LIST_MANY, capability: TAGS_CAPABILITY, targeted: false,
   input: closed({ channels: { type: "array", items: channel, minItems: 1, maxItems: DISPLAY_LABEL_BATCH_LIMIT, uniqueItems: true } }),
   output: closed({ channels: { type: "array", items: labelList, maxItems: DISPLAY_LABEL_BATCH_LIMIT } }),
-} as const];
+} as const] as const);
 
 export type DisplayLabelCommand = typeof DISPLAY_LABEL_COMMANDS[keyof typeof DISPLAY_LABEL_COMMANDS] | typeof DISPLAY_LABEL_LIST_MANY;
 
