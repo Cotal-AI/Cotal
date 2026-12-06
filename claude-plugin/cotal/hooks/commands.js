@@ -247,12 +247,12 @@ async function answerFor($, request) {
   }
 }
 
-async function serve($, line) {
+async function serve($, line, node) {
   const request = JSON.parse(line);
-  if (request.op === 'stream') return streamTo(request);
+  if (request.op === 'stream') return streamTo(request, node);
   const answer = await answerFor($, request);
   if (answer.reason !== undefined) answer.reason = clip(answer.reason, MAX_REASON);
-  await $.process.run(['node', $.plugin.root + '/dist/command-reader.cjs', 'answer', request.route], {
+  await $.process.run([node, $.plugin.root + '/dist/command-reader.cjs', 'answer', request.route], {
     stdin: JSON.stringify({ id: request.id, ...answer }),
   });
 }
@@ -261,13 +261,16 @@ async function serve($, line) {
 // waits on. Each request is served on its own, so an interrupt is not held behind a queued run.
 async function listen($) {
   const { version } = await $.session.version();
-  const reader = $.process.spawn({ argv: ['node', $.plugin.root + '/dist/command-reader.cjs', 'read', '--claude', version] });
+  // Setup binds the MCP server to its Node executable; a graphical host need not have node on PATH.
+  const node = JSON.parse(await $.fs.read($.plugin.root + '/.mcp.json')).mcpServers.cotal.command;
+  if (typeof node !== 'string' || !node) throw new Error('Missing Cotal MCP server executable');
+  const reader = $.process.spawn({ argv: [node, $.plugin.root + '/dist/command-reader.cjs', 'read', '--claude', version] });
   let buffer = '';
   for await (const piece of reader) {
     if (piece.stream !== 'stdout') continue;
     buffer += piece.text;
     // An answer that cannot be sent has no way back; the server's caller times the request out.
-    for (let end; (end = buffer.indexOf('\n')) >= 0; buffer = buffer.slice(end + 1)) serve($, buffer.slice(0, end)).catch(() => {});
+    for (let end; (end = buffer.indexOf('\n')) >= 0; buffer = buffer.slice(end + 1)) serve($, buffer.slice(0, end), node).catch(() => {});
   }
 }
 
