@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { progressCopy, showActionProgress } from "./action-progress";
 
 type Presence = { loginEnabled: boolean; loginError?: string; relocationOffer: boolean; pinOffer: boolean; pinMessage: string; preferenceNotice?: string };
 let offerShown = false;
@@ -8,7 +9,7 @@ let working = false;
 let preferenceNoticeShown = false;
 let report: (message: string, error?: boolean) => void;
 
-function offer(id: string, message: string, primary: string, accept: () => Promise<void>, decline: () => Promise<void>): void {
+function offer(id: string, message: string, primary: string, pending: string, accept: () => Promise<void>, decline: () => Promise<void>): void {
   if (document.getElementById(id)) return;
   const box = document.createElement("section"); box.id = id; box.setAttribute("aria-label", primary);
   const explanation = document.createElement("p"); explanation.textContent = message;
@@ -18,7 +19,11 @@ function offer(id: string, message: string, primary: string, accept: () => Promi
     yes.disabled = no.disabled = true;
     try { await fn(); box.remove(); } catch (error) { report(String(error), true); yes.disabled = no.disabled = false; }
   };
-  yes.addEventListener("click", () => void act(accept)); no.addEventListener("click", () => void act(decline));
+  yes.addEventListener("click", () => void showActionProgress(pending, () => act(accept), id));
+  no.addEventListener("click", () => {
+    box.hidden = true;
+    void decline().then(() => box.remove(), error => { box.hidden = false; report(String(error), true); });
+  });
   const actions = document.createElement("div"); actions.className = "actions";
   actions.append(yes, no);
   box.append(explanation, actions);
@@ -53,12 +58,12 @@ export async function refreshPresence(connected = false): Promise<void> {
     }
     if (p.relocationOffer && !relocationShown) {
       relocationShown = true;
-      offer("move-offer", "Move Cotal to Applications so its Dock icon and Open at login use a permanent location. Cotal will reopen there. An existing installation will not be replaced.", "Move to Applications", () => invoke("move_to_applications"), () => invoke("dismiss_presence_offer", { offer: "relocation" }));
+      offer("move-offer", "Move Cotal to Applications so its Dock icon and Open at login use a permanent location. Cotal will reopen there. An existing installation will not be replaced.", "Move to Applications", progressCopy.moveApp, () => invoke("move_to_applications"), () => invoke("dismiss_presence_offer", { offer: "relocation" }));
     }
     if (connected && !offerShown) {
       if (p.pinOffer) {
         offerShown = true;
-        offer("pin-offer", "Keep Cotal within reach after you close its window. Windows will ask you to approve.", "Pin Cotal to the taskbar", async () => {
+        offer("pin-offer", "Keep Cotal within reach after you close its window. Windows will ask you to approve.", "Pin Cotal to the taskbar", progressCopy.pinApp, async () => {
           const pinned = await invoke<boolean>("pin_to_taskbar");
           report(pinned ? "Cotal is pinned to your taskbar." : "Windows did not pin Cotal. Your connection is unchanged.");
         }, () => invoke("dismiss_presence_offer", { offer: "pin" }));
