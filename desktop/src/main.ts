@@ -151,8 +151,6 @@ function updateProgress(): { text: string; failed?: true; startedAt?: number } |
 }
 /** One reading of the status frame for the sidebar word, its dot, and the tray. */
 function readSurface(anyConnected: boolean): SurfaceState {
-  const loss = continuityLoss(appliedUpdate);
-  if (loss && appVersion === appliedUpdate?.target) return { word: "Updated", dot: "problem", title: loss, description: "" };
   const progress = updateProgress();
   if (progress && !progress.failed) return { word: "Updating", dot: "waiting", title: "Cotal is being updated", description: progress.text };
   if (progress?.failed) return { word: "Repair needed", dot: "problem", title: "Cotal couldn't finish updating", description: progress.text };
@@ -413,7 +411,7 @@ function renderSettings(): void {
   el("update-banner").hidden = !noticeAllowed || settingsOpen || !latest || Boolean(updateProgress()) || updateStillClosing(appliedUpdate);
   text("settings-computer", savedComputerName);
   text("settings-versions", `App ${appVersion ?? "Unavailable"} · Service ${daemonVersion}`);
-  const applied = continuityLoss(appliedUpdate) ?? (appliedUpdate && appliedUpdate === verifiedUpdate ? `Updated to Cotal ${appliedUpdate.target}.` : appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates));
+  const applied = continuityLoss(appliedUpdate) ?? (appliedUpdate && appliedUpdate === verifiedUpdate && appliedUpdate.outcome !== "started-unconfirmed" ? `Updated to Cotal ${appliedUpdate.target}.` : appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates));
   // While setup is interrupted after it stopped partway, the recovery card says this with its button.
   const onCard = problem === "SETUP_INTERRUPTED" && stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) !== undefined;
   el("applied-update").hidden = !applied || onCard || Boolean(updateProgress());
@@ -911,12 +909,9 @@ function showStage(next: Stage, focus = false): void {
   else updateWaitStarted = undefined;
   const issue = problem === "SETUP_RUNNING" ? undefined : problem === "NOT_ANSWERING" ? problem : surface.word === "Disk full" ? "DISK_FULL" : serviceAvailability === "stopped" && !problem ? "SERVICE_STOPPED" : problem ?? (!setupActive && applicationRefusals.get(selectedSpace()) === "missing" ? "NO_AVAILABLE_CONNECTOR" : !setupActive && upgradeNeeded && !(finished && runningAgents() !== undefined) && (selectedSpace() || computerAccount?.hostSupport === "supported" || watchMode === "refused-unknown-op" || watchMode === "version-mismatch") ? "VERSION_MISMATCH" : undefined);
   const networkLoss = surface.title === CONNECTION_COPY.offline.title || surface.title === CONNECTION_COPY.unreachable.title;
-  const recovery = continuityLoss(appliedUpdate) ? undefined : updating ? updating.failed ? { title: surface.title, description: updating.text, action: "repair", label: "Repair" } : undefined
+  const recovery = updating ? updating.failed ? { title: surface.title, description: updating.text, action: "repair", label: "Repair" } : undefined
     : issue && !networkLoss && !needsSignIn ? (issue === "SETUP_INTERRUPTED" ? stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) : undefined) ?? refusalView(issue, applications) : undefined;
-  if (continuityLoss(appliedUpdate)) {
-    title = surface.title;
-    description = surface.description;
-  } else if (updating) {
+  if (updating) {
     title = surface.title;
     description = surface.description;
     for (const id of ["sign-in-panel", "space-panel", "connect-panel", "setup-progress", "connected-panel", "refresh"]) el(id).hidden = true;
@@ -2495,6 +2490,8 @@ async function start(): Promise<void> {
   lastTickAt = Date.now();
   document.querySelector(".app")!.classList.remove("loading");
   showStage(stage);
+  const lostUpdate = continuityLoss(appliedUpdate);
+  if (lostUpdate && appVersion === appliedUpdate?.target) notice(lostUpdate);
   if (ready) startStatusWatch();
   schedulePoll();
 }

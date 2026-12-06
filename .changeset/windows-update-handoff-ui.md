@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-The Windows desktop app keeps update progress visible during a service restart and reports the installer’s verified agent continuity result without showing setup codes as instructions.
+On Windows, the desktop app now says in plain words why an update is waiting for a running agent, and keeps showing the update while the background service restarts.

@@ -162,7 +162,7 @@ export function computerSummary(rows: readonly ComputerSpace[], anyConnected: bo
 
 /** The ten words the window, pill, dot, tray menu and tooltip share. A problem names itself; there is no
  *  generic "needs attention". The dot follows the word, so the two cannot disagree. */
-export type SurfaceWord = "Connected" | "Starting" | "Offline" | "Can't connect" | "Sign in required" | "Service stopped" | "Updating" | "Updated" | "Not set up" | "Disk full" | "Repair needed";
+export type SurfaceWord = "Connected" | "Starting" | "Offline" | "Can't connect" | "Sign in required" | "Service stopped" | "Updating" | "Not set up" | "Disk full" | "Repair needed";
 /** The one Start the stopped card and the tray send. It asks the service to start; it does not install it. */
 export const SERVICE_START: { op: "start" } = { op: "start" };
 export interface SurfaceState { word: SurfaceWord; dot: "ok" | "waiting" | "problem"; title: string; description: string }
