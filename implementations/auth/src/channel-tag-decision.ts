@@ -151,6 +151,7 @@ async function stageDecision(original: Registered, cut: GateCut, proof: CreatorP
   const { store } = proof;
   if (controls.length && !Number.isSafeInteger(head.fence + 1)) return { kind: "unresolved", basis: initial.basis };
   const installed = await acquireTagControls(authority, operation, controls);
+  await authority.beforeRevalidate?.(cut);
   const final = decisionCut(await readCut(store), original, proof, operation.owner, initial.basis);
   if (final.kind === "expiry") return closeExpired(store, final);
   if (final.kind !== "live") return final;

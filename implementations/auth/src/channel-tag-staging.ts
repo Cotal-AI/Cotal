@@ -15,6 +15,7 @@ export interface TagGate6Authority {
   // Acquire follows registered intent, and cannot install after its owner is fenced.
   register(operation: TagControlOwner, intents: readonly TagControl[]): Promise<boolean>;
   acquire(operation: TagControlOwner, intent: TagControl): Promise<boolean>;
+  beforeRevalidate?(cut: DecisionCut): Promise<void>;
   inspect(cut: DecisionCut, intent: TagControl): { generation: string | null; owner: TagControlOwner | "absent" | null };
   // Retire only this owner; reopen only where current policy and all other controls permit it.
   retire(operation: TagControlOwner, intent: TagControl, fence: number): Promise<void>;

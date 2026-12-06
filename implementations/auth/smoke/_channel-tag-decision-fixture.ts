@@ -184,12 +184,12 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
     expectedRevision = revision, channel = "build", tag = "team:eng") => ordered(() => enterChannelTagWrite(authority, {
     requester, transportId, raw: new TextEncoder().encode(JSON.stringify({ form, operationId: id, channel, tag, expectedRevision })),
   }));
-  const register = async (requester: Requester = person, expectedRevision = revision, tag = "team:eng") => {
+  const register = async (requester: Requester = person, expectedRevision = revision, tag = "team:eng", id = operationId) => {
     safe = requester;
-    const result = await call(requester, "submit", undefined, undefined, expectedRevision, "build", tag);
+    const result = await call(requester, "submit", undefined, id, expectedRevision, "build", tag);
     assert.equal(result.kind, "registered");
     const saved = await read();
-    assert.equal(Object.keys(saved.head.registrations).length, 1);
+    if (id === operationId) assert.equal(Object.keys(saved.head.registrations).length, 1);
     assert.equal(saved.head.registrations[result.key]?.attempt, result.attempt);
     if (!seed) assert.deepEqual(saved.head.policy, policy);
     return result;

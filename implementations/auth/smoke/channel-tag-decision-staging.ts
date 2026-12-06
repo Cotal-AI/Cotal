@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import type { DecisionCut } from "../src/channel-tag-gates.js";
 import type { TagProfile } from "../src/channel-tag-profiles.js";
-import { agent, decide, pin, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { agent, decide, operationId, pin, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { alice, child, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
+import { gainProfileEffect, memberSchedule, native, nativeAssurance, nativeProof } from "./channel-tag-decision-guarantee.js";
 
 const emptyGuarantee = (cut: DecisionCut) => ({ position: cut.snapshot.revision, native: [], service: null, window: null });
 
@@ -163,6 +164,7 @@ export const stagingCells = [
   ["G6 partial installs fence and clean only owned holds", partialInstalls],
   ["G6 first-use change beats unreadability", firstUse],
   ["G6 revision movement uses the current early gates", revisionMovement],
+  ["G6 deciding-slot ledger and fresh ID after W", decidingLedger],
 ] as const;
 
 function mixedInventory() {
@@ -328,6 +330,70 @@ async function revisionMovement(broker: HostedAuthFixture, account: HostedAuthAc
         ...intents.map((intent) => ["acquire", intent, operation]), ...intents.map((intent) => ["inspect", intent]),
         ...intents.map((intent) => ["retire", intent, operation])]);
       await assertNoEdit(f, moved, 1);
+    } finally { await f.close(); }
+  }
+}
+
+async function decidingLedger(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const owner = fact(alice), reader = fact(worker);
+  const profile = native("worker", worker), proof = await nativeProof(profile);
+  const ledger = { revision: "1", start: 0, end: 2, spent: 0, carry: 0, unresolved: false };
+  const service = { outstanding: [], windows: [{ at: 9, units: 1, spent: 0, reserved: 0 }], offline: [] };
+  for (const variant of ["spent", "unknown", "open"] as const) {
+    const trace: Trace[] = [];
+    const paths = pathAuthority(trace);
+    let ticked = false;
+    const gate6 = { ...paths, beforeRevalidate: async () => {
+      if (ticked) return;
+      ticked = true;
+      await f.editHere((head) => ({ ...head, now: 2100, lastTime: 2100 }));
+    } };
+    const extraEvidence = { gate6 };
+    const { f, withVisibility } = await effectFixture(broker, account, { profiles: [profile], rules: [rule("01")], grants: [grant("owner", owner)],
+      schedules: [memberSchedule()], extraEvidence, guarantee: (cut) => {
+        const now = cut.snapshot.head.now!;
+        const later = now >= 2000, reopened = now >= 4000;
+        const active = { ...ledger, start: reopened ? 4 : later ? 2 : 0, end: reopened ? 6 : later ? 4 : 2,
+          spent: later && !reopened && variant === "spent" ? 2 : 0 };
+        return { position: cut.snapshot.revision, native: [{ ...proof, replacement: { ...proof.replacement, due: 9 } }],
+          service, window: later && !reopened && variant === "unknown" ? null : active };
+      } });
+    const assertReady = async (original: Creator, end: number, before: Awaited<ReturnType<Fixture["read"]>>, advance: boolean) => {
+      const seen = await decide(f, original, await pin(f)).catch((error: unknown) => error);
+      assert(seen instanceof Error, JSON.stringify(seen));
+      assert.equal(seen.message, "ChannelTagSaveUnavailable: installed and revalidated registration requires Save");
+      const assurance = nativeAssurance(proof, "fixture.read.build");
+      assert.deepEqual(seen.cause, { kind: "may-save", key: original.key, attempt: original.attempt, fence: before.head.fence,
+        at: advance ? 2100 : before.head.now, predecessor: before.position + Number(advance), revision: "7", ceiling: "cap-2", controls: [], application: silent,
+        analysis: { overlay: { before: null, after: { v: 1, object: { kind: "channel", id: "build" }, tag: "team:eng",
+          writerOwner: alice.id, addedBy: alice, addedAt: null } }, before: withVisibility([owner]), after: withVisibility([owner, reader]),
+          profiles: [gainProfileEffect(profile)], classification: { kind: "gain", gains: [reader], losses: [], addedSupport: [], lostSupport: [], mixedHold: false } },
+        assurance: { ...assurance, window: { ...assurance.window, start: end - 2, end } } });
+      assert.deepEqual(await f.read(), advance ? { position: before.position + 1, head: { ...before.head, now: 2100, lastTime: 2100 } } : before);
+      await assertNoEdit(f, before, Number(advance));
+    };
+    try {
+      await f.editFixtureHead((head) => ({ ...head, horizon: 5000 }));
+      const original = await f.register(alice, "7");
+      const before = await f.read();
+      if (variant === "open") await assertReady(original, 4, before, true);
+      else {
+        const reason = variant === "spent" ? "W" : "K";
+        const terminal = { kind: "stop", reason, phase: "projected", ceiling: "cap-2", revision: "7", at: 2100, predecessor: before.position + 1,
+          ...(reason === "W" ? { windowEnd: 4 } : {}) };
+        assert.deepEqual(await decide(f, original, await pin(f)), { kind: "stopped", reason, terminal, application: reply(original.transportId, reason, 4) });
+        assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head, now: 2100, lastTime: 2100, registrations: {
+          [original.key]: { ...before.head.registrations[original.key], terminal },
+        } } });
+        await assertNoEdit(f, before, 2);
+        if (reason === "W") {
+          await f.editFixtureHead((head) => ({ ...head, now: 4100, lastTime: 4100 }));
+          assert.deepEqual(await f.call(alice, "submit", "old-id", operationId, "7"), reply("old-id", "W", 4));
+          const fresh = await f.register(alice, "7", "team:eng", operationId.replace(/1$/, "2"));
+          await assertReady(fresh, 6, await f.read(), false);
+        }
+      }
+      assert.deepEqual(trace, Array.from({ length: variant === "spent" ? 4 : 2 }, () => ["generations"]));
     } finally { await f.close(); }
   }
 }

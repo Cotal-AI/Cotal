@@ -8,20 +8,20 @@ import { alice, bob, child, worker, exercise, fact, grant, rule } from "./channe
 const ownerRead = fact(alice), bobRead = fact(bob), workerRead = fact(worker), childRead = fact(child);
 const subject = "fixture.read.build", fixed = "fixture.fixed";
 const block = (subject: string) => JSON.stringify({ pub: { allow: [fixed] }, sub: { allow: [subject] } });
-const native = (id: string, principal: typeof worker | typeof child, placement = id, row = subject): TagProfile => ({
+export const native = (id: string, principal: typeof worker | typeof child, placement = id, row = subject): TagProfile => ({
   id, principal, state: "current", lineage: `${id}-lineage`, placements: [placement], ceiling: [fact(principal)], accepted: [],
   controlled: true, acceptedBlock: null, paths: [{ placement, generation: "g1", kind: "native", controlled: true, downstream: true,
     rows: [{ fact: fact(principal), subject: row }] }],
 });
 
 const common = { grants: [grant("owner", ownerRead)], rules: [rule("01")], nowBefore: [ownerRead], nowAfter: [ownerRead, workerRead] };
-const memberSchedule = (limit = 2) => JSON.stringify({ v: 1, kind: "member", member: alice.id, revision: "1", anchor: 0, duration: 2, limit });
+export const memberSchedule = (limit = 2) => JSON.stringify({ v: 1, kind: "member", member: alice.id, revision: "1", anchor: 0, duration: 2, limit });
 const window = { revision: "1", start: 0, end: 2, spent: 0, carry: 0, unresolved: false };
 const service = (units: number) => ({ outstanding: [{ lineage: "old-owed", due: 0 }],
   windows: [{ at: 2, units, spent: 0, reserved: 0 }], offline: [] });
 
 // STAND-IN: the bounded exact credential and a full private transport frame, produced without release.
-async function nativeProof(profile: TagProfile, limits = { signed: 16384, transport: 16384, outside: 2048 }) {
+export async function nativeProof(profile: TagProfile, limits = { signed: 16384, transport: 16384, outside: 2048 }) {
   const account = createAccount(), user = createUser();
   const signed = await encodeUser("bounded-profile", user, account, { pub: { allow: [fixed] }, sub: { allow: profile.paths![0]!.rows.map(({ subject }) => subject) } });
   return { profile: profile.id, placement: profile.placements[0], generation: "g1", limits,
@@ -49,10 +49,10 @@ async function finalMediated(broker: HostedAuthFixture, account: HostedAuthAccou
     nowBefore: [ownerRead, ownerPost, workerPost], nowAfter: [ownerRead, ownerPost, workerRead, workerPost] });
 }
 
-const gainProfileEffect = (profile: TagProfile, reader = workerRead) => ({ ...profile, before: [], after: [reader], gained: [reader], lost: [],
+export const gainProfileEffect = (profile: TagProfile, reader = workerRead) => ({ ...profile, before: [], after: [reader], gained: [reader], lost: [],
   held: [], affected: true, outsideBefore: [], outsideAfter: [], compiledGains: [reader], compiledLosses: [], deferredNative: [] });
 
-function nativeAssurance(proof: Awaited<ReturnType<typeof nativeProof>>, subject: string) {
+export function nativeAssurance(proof: Awaited<ReturnType<typeof nativeProof>>, subject: string) {
   const { candidate } = proof.replacement;
   const encoded = Buffer.byteLength(JSON.stringify(subject)) + 1 + Buffer.byteLength(JSON.stringify(fixed)) + 1;
   const signed = Math.ceil(4 * (350 + encoded) / 3) + 90;
