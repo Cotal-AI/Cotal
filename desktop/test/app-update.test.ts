@@ -80,7 +80,7 @@ test("code 23 readiness and continuity loss are distinct outcomes", () => {
     assert.equal(appliedUpdateSummary(receipt("updated-with-loss", "lost", [...lost]), "0.164.9", undefined), expected);
   }
   const targetReady = { state: "ready", version: "0.164.9", managers: [], agents: [] };
-  assert.notEqual(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", targetReady), "Checking agent apps…");
+  assert.equal(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", targetReady), "Updated to Cotal 0.164.9.");
 });
 
 test("a program still running from the installation is named as the thing to close, with one Try again", () => {
