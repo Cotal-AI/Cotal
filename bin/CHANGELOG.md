@@ -1,5 +1,46 @@
 # cotal-ai
 
+## 0.199.0
+
+### Patch Changes
+
+- ffcbab5: Report an unavailable broker when a roster read or static manager access preparation loses its connection before the broker greeting. Name the selected space and do not retry the manager request.
+- Updated dependencies [ffcbab5]
+- Updated dependencies [285794c]
+- Updated dependencies [285794c]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [c12b8d9]
+- Updated dependencies [eafa6c1]
+- Updated dependencies [7f5c051]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [ffcbab5]
+  - @cotal-ai/cli@0.199.0
+  - @cotal-ai/manager@0.199.0
+  - @cotal-ai/core@0.199.0
+  - @cotal-ai/workspace@0.199.0
+  - @cotal-ai/delivery@0.199.0
+  - @cotal-ai/auth@0.199.0
+  - @cotal-ai/connector-core@0.199.0
+  - @cotal-ai/registry@0.199.0
+  - @cotal-ai/runtime@0.199.0
+  - @cotal-ai/owner-session@0.199.0
+  - @cotal-ai/seat@0.199.0
+
 ## 0.198.0
 
 ### Minor Changes
