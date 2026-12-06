@@ -43,6 +43,8 @@ const home = join(root, "home");
 const rtDir = join(root, "rt");
 const otherRtDir = join(root, "other-rt");
 const absentRtDir = join(root, "absent-rt");
+/** Hides /run/user/<uid>, so an unusable configured runtime is refused as on a machine with no per-user directory. */
+const noPerUserRuntime = new URL("fixtures/no-per-user-runtime.mjs", import.meta.url).href;
 const configDir = join(root, "config");
 const nativeDir = join(root, "native");
 const systemctlLog = join(root, "systemctl-calls.log");
@@ -500,7 +502,7 @@ try {
 
   // G4 (B2): private missing XDG_RUNTIME_DIR reaches NO_RUNTIME_DIR without touching /run/user/<uid>.
   const beforeG4Reqs = signOutRequests;
-  const g4 = await runLogoutCli(["--idp", idpUrl, "--json"], { XDG_RUNTIME_DIR: absentRtDir });
+  const g4 = await runLogoutCli(["--idp", idpUrl, "--json"], { XDG_RUNTIME_DIR: absentRtDir, NODE_OPTIONS: `--import ${noPerUserRuntime}` });
   check("G4 private missing XDG_RUNTIME_DIR reaches NO_RUNTIME_DIR and refuses when hosted artifacts exist",
     g4.code === 2 && g4.doc?.error?.code === "DEPENDENCY_UNAVAILABLE"
     && String(g4.doc?.error?.message ?? "").includes(absentRtDir)
@@ -574,7 +576,7 @@ try {
   rmSync(accountSpacesFile, { force: true });
   seedMeshAndSession(false);
   const beforeG4bReqs = signOutRequests;
-  const g4Clean = await runLogoutCli(["--idp", idpUrl, "--json"], { XDG_RUNTIME_DIR: absentRtDir });
+  const g4Clean = await runLogoutCli(["--idp", idpUrl, "--json"], { XDG_RUNTIME_DIR: absentRtDir, NODE_OPTIONS: `--import ${noPerUserRuntime}` });
   check("G4b private missing XDG_RUNTIME_DIR with no hosted artifacts signs out cleanly",
     g4Clean.code === 0 && signOutRequests === beforeG4bReqs + 1 && loadIdpSession(home, idpUrl) === undefined,
     g4Clean);
