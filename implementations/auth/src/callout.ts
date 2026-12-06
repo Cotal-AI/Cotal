@@ -513,6 +513,9 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       c.actor = validated.act.actor;
       // Before any ledger read or issuance write: a reconnect loop stops here once it is limited.
       limiter.take({ owner: validated.owner, actor: validated.act.actor });
+      // Parsing a linked bearer is reader compatibility. No authority can verify its current link yet.
+      if (validated.act.agentUid !== undefined)
+        throw new Error("callout: permanent agent link verification is unavailable");
       // Both arms accept legacy names and validate principal-bound names against the bearer before
       // issuance. The broker's connection nkey is not known to the client when it chooses its inbox.
       const connId = assertUserInboxConnId(req.connect_opts?.name ?? "", validated.owner, validated.act.actor);
