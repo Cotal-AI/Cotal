@@ -1,0 +1,335 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { Kvm } from "@nats-io/kv";
+import { isReachable, mintLifecycleUid, type EpCaller, type IssuedCaller } from "@cotal-ai/core";
+import { awaitBrokerReady, createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { pickFreePort } from "./_free-port.js";
+import type { DisplayLabelAccess, DisplayLabelAuthority, DisplayLabelBoundary, DisplayLabelOperation,
+  openDisplayLabels } from "../src/display-labels.js";
+
+const suite = createSuite();
+const SPACE = "labels", BUCKET = `cotal_display_labels_${SPACE}`, STREAM = `KV_${BUCKET}`;
+const KIND = "channel-display-labels";
+const owner = `u_${"a".repeat(26)}`;
+const a: IssuedCaller = { owner, actor: "alpha", uid: mintLifecycleUid(), generation: mintLifecycleUid() };
+const b: EpCaller = { owner, actor: "backend", uid: mintLifecycleUid() };
+const successor: EpCaller = { ...a, uid: mintLifecycleUid() };
+delete (successor as Partial<IssuedCaller>).generation;
+const ready = { mode: "user", authenticated: true, tags: true, read: { lifecycleUid: a.uid,
+  current: [">"], issued: [">"], pluginChannelsEnabled: false } } satisfies DisplayLabelAccess;
+const grant = (caller: EpCaller): DisplayLabelAccess => ({ ...ready, read: { ...ready.read, lifecycleUid: caller.uid } });
+const target = (channel: string) => ({ kind: "channel", channel });
+const add = (tag: string) => ({ kind: "add" as const, tag });
+const remove = (tag: string) => ({ kind: "remove" as const, tag });
+const set = (tag: string) => ({ kind: "set" as const, tag });
+const list = { kind: "list" as const };
+const result = (kind: string, version: number, labels: string[]) => ({ kind, version, labels });
+const refused = (reason: string) => ({ kind: "refused", reason });
+const row = (channel: string, version: number, labels: string[], op: Exclude<DisplayLabelOperation, { kind: "list" }>, caller = b, space = SPACE) =>
+  ({ kind: KIND, v: 1, space, channel, version, labels, audit: { operation: op.kind, tag: op.tag, principal: { kind: "endpoint-caller", ...caller } } });
+
+// STAND-IN: the next pass owns real identity-provider, capability, and lifecycle-scoped ACL
+// snapshots and their ordering with revocation. Pause before entering this fixture boundary;
+// it calls use with one joint snapshot, and never changes it mid-commit.
+function standIn() {
+  const access = new Map<string, DisplayLabelAccess>([[a.uid, grant(a)], [b.uid, grant(b)]]);
+  let hook: ((request: DisplayLabelBoundary) => Promise<void> | void) | undefined;
+  const authority: DisplayLabelAuthority = async (request, use) => {
+    await hook?.(request);
+    const current = access.get(request.caller.uid) ?? { ...grant(request.caller), tags: false };
+    return await use(current);
+  };
+  return { access, authority, hook: (next: typeof hook) => { hook = next; } };
+}
+
+async function history(jsm: JetStreamManager, channel: string, bucket = BUCKET): Promise<unknown[]> {
+  const rows: unknown[] = [];
+  let seq = 1;
+  for (;;) {
+    const m = await jsm.streams.getMessage(`KV_${bucket}`, { next_by_subj: `$KV.${bucket}.channel.${channel}`, seq });
+    if (!m) return rows;
+    assert.equal(m.subject, `$KV.${bucket}.channel.${channel}`);
+    rows.push(m.header?.get("KV-Operation") === "DEL" ? { marker: "DEL" } : m.json());
+    seq = m.seq + 1;
+  }
+}
+
+function fixture(open: typeof openDisplayLabels, nc: NatsConnection, jsm: JetStreamManager) {
+  const gates = standIn();
+  return {
+    ...gates,
+    open: (space = SPACE) => open(nc, space, gates.authority),
+    cell: async (name: string, actual: unknown, want: unknown, channel: string, audit: unknown[], bucket = BUCKET) => {
+      const stored = await history(jsm, channel, bucket);
+      suite.check(name, isDeepStrictEqual({ actual, stored }, { actual: want, stored: audit }), { actual, want, stored, audit });
+    },
+    nc, jsm,
+  };
+}
+type Fixture = ReturnType<typeof fixture>;
+type Store = Awaited<ReturnType<typeof openDisplayLabels>>;
+
+async function shared({ cell, open }: Fixture, labels: Store) {
+  const t = target("team.general"), c = t.channel;
+  const cases = [
+    [a, add("status:old"), ["status:old"]],
+    [b, add("status:older"), ["status:old", "status:older"]],
+    [a, add("status"), ["status", "status:old", "status:older"]],
+    [b, add("urgent"), ["status", "status:old", "status:older", "urgent"]],
+    [a, remove("urgent"), ["status", "status:old", "status:older"]],
+    [b, set("status:new"), ["status", "status:new"]],
+  ] as const;
+  const audit: unknown[] = [];
+  for (const [caller, op, expected] of cases) {
+    const version = audit.length + 1;
+    audit.push(row(c, version, [...expected], op, caller));
+    await cell(`${caller.actor} ${op.kind} ${op.tag}`, await labels.execute(caller, t, op), result("stored", version, [...expected]), c, audit);
+  }
+  await cell("list shared labels", await labels.execute(a, t, list), result("listed", 6, ["status", "status:new"]), c, audit);
+  await cell("add twice", await labels.execute(a, t, add("status:new")), result("unchanged", 6, ["status", "status:new"]), c, audit);
+  await cell("remove absent", await labels.execute(b, t, remove("not-there")), result("unchanged", 6, ["status", "status:new"]), c, audit);
+  await cell("set same single value", await labels.execute(b, t, set("status:new")), result("unchanged", 6, ["status", "status:new"]), c, audit);
+  await cell("set refuses bare label", await labels.execute(a, t, set("status")), refused("category-value-required"), c, audit);
+  const other = target("other");
+  await cell("other channel version starts at one", await labels.execute(b, other, add("other")), result("stored", 1, ["other"]), other.channel,
+    [row(other.channel, 1, ["other"], add("other"))]);
+  await cell("another channel does not move original version", await labels.execute(a, t, list), result("listed", 6, ["status", "status:new"]), c, audit);
+  const otherSpace = await open("other-space");
+  await cell("same channel name in another space has no labels", await otherSpace.execute(a, t, list), result("listed", 0, []), c, [], "cotal_display_labels_other-space");
+  await cell("remove last label keeps channel-local version and audit", await labels.execute(a, other, remove("other")), result("stored", 2, []), other.channel,
+    [row(other.channel, 1, ["other"], add("other")), row(other.channel, 2, [], remove("other"), a)]);
+}
+
+function hold() {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  return { entered: entered.promise, release: () => release.resolve(), pause: () => { entered.resolve(); return release.promise; } };
+}
+
+async function race({ cell, hook, open }: Fixture, labels: Store, first: EpCaller, second: EpCaller) {
+  const t = target(`race-${first.actor}`), c = t.channel, gap = hold();
+  const peer = await open();
+  let attempts = 0;
+  hook(r => { if (r.phase === "commit" && r.caller.uid === second.uid && ++attempts === 1) return gap.pause(); });
+  const pending = peer.execute(second, t, add("second"));
+  await gap.entered;
+  const one = row(c, 1, ["first"], add("first"), first);
+  try { await cell(`race ${first.actor} wins first`, await labels.execute(first, t, add("first")), result("stored", 1, ["first"]), c, [one]); }
+  finally { gap.release(); }
+  await cell(`race ${second.actor} re-reads and adds without loss`, [await pending, attempts], [result("stored", 2, ["first", "second"]), 2], c,
+    [one, row(c, 2, ["first", "second"], add("second"), second)]);
+  hook(undefined);
+}
+
+async function setRace({ cell, hook }: Fixture, labels: Store) {
+  const t = target("set-race"), c = t.channel, before = hold(), retry = hold();
+  const old = row(c, 1, ["state:old"], add("state:old"), a);
+  await cell("set race seed", await labels.execute(a, t, add("state:old")), result("stored", 1, ["state:old"]), c, [old]);
+  let attempts = 0;
+  hook(r => { if (r.phase === "commit" && r.caller.uid === a.uid) return (++attempts === 1 ? before : retry).pause(); });
+  const pending = labels.execute(a, t, set("state:new"));
+  await before.entered;
+  const winner = row(c, 2, ["flag", "state:old"], add("flag"));
+  try { await cell("competing add wins over stale set", await labels.execute(b, t, add("flag")), result("stored", 2, ["flag", "state:old"]), c, [old, winner]); }
+  finally { before.release(); }
+  await retry.entered;
+  try { await cell("losing set did not remove the old value or write audit", attempts, 2, c, [old, winner]); }
+  finally { retry.release(); }
+  await cell("retried set replaces old value in one audit", await pending, result("stored", 3, ["flag", "state:new"]), c,
+    [old, winner, row(c, 3, ["flag", "state:new"], set("state:new"), a)]);
+  hook(undefined);
+}
+
+async function exhausted({ cell, hook }: Fixture, labels: Store) {
+  const t = target("exhausted"), c = t.channel, audit: unknown[] = [];
+  hook(async r => {
+    if (r.phase !== "commit" || r.caller.uid !== a.uid) return;
+    const n = audit.length + 1, op = add(`winner${n}`);
+    const expected = Array.from({ length: n }, (_, i) => `winner${i + 1}`);
+    assert.deepEqual(await labels.execute(b, t, op), result("stored", n, expected));
+    audit.push(row(c, n, expected, op));
+  });
+  await cell("bounded compare-and-set conflict", [await labels.execute(a, t, add("loser")), audit.length], [{ kind: "conflict" }, 3], c, audit);
+  hook(undefined);
+}
+
+async function revoke({ access, cell, hook }: Fixture, labels: Store) {
+  const fences = [
+    ["tags", (g: typeof ready) => ({ ...g, tags: false }), "tags-required"],
+    ["read", (g: typeof ready) => ({ ...g, read: { ...g.read, current: [] } }), "channel-read-required"],
+    ["auth", (g: typeof ready) => ({ ...g, authenticated: false }), "authentication-required"],
+  ] as const;
+  for (const [label, change, reason] of fences) {
+    for (const phase of ["commit", "release"] as const) {
+      const t = target(`revoke-${label}-${phase}`), c = t.channel, op = add("new");
+      hook(r => { if (r.phase === phase) access.set(a.uid, change(ready)); });
+      await cell(`${label} lost at ${phase}`, await labels.execute(a, t, op), refused(reason), c,
+        phase === "commit" ? [] : [row(c, 1, ["new"], op, a)]);
+      hook(undefined);
+      access.set(a.uid, ready);
+    }
+  }
+  const t = target("list-revoke"), audit = [row(t.channel, 1, ["secret"], add("secret"), a)];
+  await cell("list/no-op revoke seed", await labels.execute(a, t, add("secret")), result("stored", 1, ["secret"]), t.channel, audit);
+  for (const op of [list, add("secret")]) {
+    hook(r => { if (r.phase === "release") access.set(a.uid, { ...ready, tags: false }); });
+    await cell(`${op.kind} withholds held result on revocation`, await labels.execute(a, t, op), refused("tags-required"), t.channel, audit);
+    hook(undefined);
+    access.set(a.uid, ready);
+  }
+}
+
+async function admission({ access, cell }: Fixture, labels: Store) {
+  const t = target("admission"), c = t.channel;
+  for (const mode of ["open", "static"] as const) {
+    access.set(a.uid, { mode });
+    for (const op of [add("tag"), remove("tag"), set("cat:value"), list]) {
+      await cell(`${mode} mesh refuses ${op.kind}`, await labels.execute(a, t, op), refused("user-auth-required"), c, []);
+    }
+  }
+  access.set(a.uid, { ...ready, tags: false });
+  await cell("no tags permission", await labels.execute(a, t, add("tag")), refused("tags-required"), c, []);
+  access.set(a.uid, { ...ready, read: { ...ready.read, issued: [] } });
+  await cell("issued ACL must also permit read", await labels.execute(a, t, list), refused("channel-read-required"), c, []);
+  access.set(a.uid, ready);
+  await cell("unsupported target kind", await labels.execute(a, { ...t, kind: "agent" }, list), refused("unsupported-target"), c, []);
+  for (const name of ["", "team.*", "team.>", "team..general", "admission ", "#admission"]) {
+    await cell(`invalid concrete channel ${JSON.stringify(name)}`, await labels.execute(a, target(name), list), refused("invalid-channel"), c, []);
+  }
+  for (const tag of ["UP", "_x", "x:", "x:y:z", "tag\n", "é", "a".repeat(65), `a:${"b".repeat(65)}`]) {
+    await cell(`invalid spelling ${JSON.stringify(tag)}`, await labels.execute(a, t, add(tag)), refused("invalid-label"), c, []);
+  }
+  const exact = `${"a".repeat(64)}:${"b".repeat(64)}`;
+  await cell("129-byte spelling is accepted", await labels.execute(a, t, set(exact)), result("stored", 1, [exact]), c,
+    [row(c, 1, [exact], set(exact), a)]);
+}
+
+async function nameReuse({ access, cell }: Fixture, labels: Store) {
+  const t = target("name-reuse"), c = t.channel, op = add("shared");
+  const original = row(c, 1, ["shared"], op, a);
+  await cell("original holder writes shared label", await labels.execute(a, t, op), result("stored", 1, ["shared"]), c, [original]);
+  access.set(a.uid, { ...ready, authenticated: false });
+  await cell("predecessor cannot read after retirement", await labels.execute(a, t, list), refused("authentication-required"), c, [original]);
+  await cell("successor does not inherit tags", await labels.execute(successor, t, list), refused("tags-required"), c, [original]);
+  access.set(successor.uid, { ...ready });
+  await cell("successor cannot use predecessor ACL", await labels.execute(successor, t, remove("shared")), refused("channel-read-required"), c, [original]);
+  access.set(successor.uid, grant(successor));
+  await cell("independently authorized successor removes shared label", await labels.execute(successor, t, remove("shared")), result("stored", 2, []), c,
+    [original, row(c, 2, [], remove("shared"), successor)]);
+  access.set(a.uid, ready);
+}
+
+async function bounds({ cell, jsm, nc }: Fixture, labels: Store) {
+  const t = target("count-limit"), audit: unknown[] = [], expected: string[] = [];
+  for (let i = 0; i < 64; i++) {
+    const op = add(`n${String(i).padStart(2, "0")}`);
+    expected.push(op.tag);
+    audit.push(row(t.channel, i + 1, [...expected], op));
+    assert.deepEqual(await labels.execute(b, t, op), result("stored", i + 1, expected));
+  }
+  await cell("65th label refused, past audit retained", await labels.execute(b, t, add("too-many")), refused("label-count-limit"), t.channel, audit);
+  const c = "byte-limit", byteAudit: unknown[] = [], long: string[] = [];
+  const max = nc.info!.max_payload, streamLimit = (await jsm.streams.info(STREAM)).config.max_msg_size;
+  assert.equal(max, 4096);
+  assert.equal(streamLimit, 16_384);
+  let version = 0;
+  for (let i = 0; i < 64; i++) {
+    const op = add(`${String(i).padStart(2, "0")}${"a".repeat(62)}:${"b".repeat(64)}`);
+    const labelsAfter = [...long, op.tag];
+    const next = row(c, version + 1, labelsAfter, op);
+    const seq = (await jsm.streams.getMessage(STREAM, { last_by_subj: `$KV.${BUCKET}.channel.${c}` }))?.seq ?? 0;
+    const bytes = Buffer.byteLength(JSON.stringify(next));
+    const overhead = Buffer.byteLength(`NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: ${seq}\r\n\r\n`);
+    const actual = await labels.execute(b, target(c), op);
+    if (bytes + overhead > max) {
+      assert.ok(version > 0);
+      console.log(`  broker max_payload=${max}; stream max_msg_size=${streamLimit}; rejected ${bytes} JSON bytes + ${overhead} header bytes, ${version} labels stored`);
+      await cell("native value byte limit refuses before the 64 label limit", actual, refused("label-byte-limit"), c, byteAudit);
+      return;
+    }
+    version++;
+    long.push(op.tag);
+    byteAudit.push(next);
+    assert.deepEqual(actual, result("stored", version, long));
+  }
+  throw new Error("fixture failed to reach the broker byte limit");
+}
+
+async function foreign({ cell, nc }: Fixture, labels: Store) {
+  const kv = await new Kvm(nc).open(BUCKET, { allow_direct: false });
+  for (const [c, record, reason] of [
+    ["foreign", { ...row("foreign", 1, ["x"], add("x")), kind: "access-tag" }, "foreign-record-kind"],
+    ["incomplete", { kind: KIND, v: 1, space: SPACE, channel: "incomplete", version: 1, labels: ["x"] }, "invalid-label-record"],
+    ["wrong-coordinate", row("wrong-channel", 1, ["x"], add("x")), "invalid-label-record"],
+  ] as const) {
+    await kv.put(`channel.${c}`, JSON.stringify(record), { previousSeq: 0 });
+    await cell(`${c} read refuses`, await labels.execute(a, target(c), list), refused(reason), c, [record]);
+    await cell(`${c} write refuses`, await labels.execute(a, target(c), add("new")), refused(reason), c, [record]);
+  }
+  await kv.delete("channel.marker");
+  await cell("tombstone is not absence", await labels.execute(a, target("marker"), add("new")), refused("invalid-label-record"), "marker", [{ marker: "DEL" }]);
+}
+
+async function unknown({ cell, nc }: Fixture, labels: Store) {
+  const t = target("unknown"), c = t.channel, op = add("landed");
+  const original = nc.request;
+  let writes = 0;
+  // Lose the acknowledgement after the actual broker has accepted the write.
+  nc.request = async (subject, data, opts) => {
+    if (subject !== `$KV.${BUCKET}.channel.${c}`) return original.call(nc, subject, data, opts);
+    writes++;
+    await original.call(nc, subject, data, opts);
+    throw new Error("fixture lost the broker acknowledgement");
+  };
+  const audit = [row(c, 1, ["landed"], op)];
+  try { await cell("unknown outcome is reported and never retried", [await labels.execute(b, t, op), writes], [{ kind: "unknown" }, 1], c, audit); }
+  finally { nc.request = original; }
+  await cell("fresh authorized list shows current state", await labels.execute(a, t, list), result("listed", 1, ["landed"]), c, audit);
+}
+
+const port = await pickFreePort();
+assert.notEqual(port, 4222);
+const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+const conf = join(dir, "server.conf");
+writeFileSync(conf, `host: 127.0.0.1\nport: ${port}\nmax_payload: 4096\njetstream { store_dir: ${JSON.stringify(dir)} }\n`);
+let output = "";
+const broker = spawn("nats-server", ["-c", conf], { stdio: ["ignore", "ignore", "pipe"] });
+const cleanup = teardownOnSignal(broker, dir);
+broker.stderr.on("data", (part: Buffer) => { output = (output + part.toString()).slice(-4000); });
+let nc: NatsConnection | undefined;
+try {
+  const servers = `nats://127.0.0.1:${port}`;
+  await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 100, delayMs: 100, output: () => output });
+  nc = await connect({ servers, reconnect: false });
+  console.log(`  owned NATS ${nc.info?.version}, max_payload=${nc.info?.max_payload}`);
+  const { openDisplayLabels } = await import("../src/display-labels.js");
+  const fx = fixture(openDisplayLabels, nc, await jetstreamManager(nc));
+  const labels = await fx.open();
+  await shared(fx, labels);
+  await race(fx, labels, a, b);
+  await race(fx, labels, b, a);
+  await setRace(fx, labels);
+  await exhausted(fx, labels);
+  await revoke(fx, labels);
+  await admission(fx, labels);
+  await nameReuse(fx, labels);
+  await bounds(fx, labels);
+  await foreign(fx, labels);
+  await unknown(fx, labels);
+} catch (error) {
+  suite.check("display label smoke", false, error);
+} finally {
+  await nc?.close();
+  await killAndAwaitExit(broker);
+  cleanup();
+  const expected = 75;
+  const count = suite.passed() + suite.failed();
+  if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
+  suite.finish();
+}
+process.exit(process.exitCode ?? 0);
