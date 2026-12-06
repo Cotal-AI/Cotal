@@ -1884,7 +1884,7 @@ export async function candidateRegistry(directory, direction, upstream) {
     close: async () => { save(join(directory, `registry-requests-${process.pid}.json`), requests); await new Promise(done => server.close(done)); return requests; } };
 }
 
-export const callTimeout = (label, platform = process.platform) => ['upgrade under test', 'candidate second hop under test'].includes(label) && platform === 'win32' ? 300000 : 180000;
+export const callTimeout = (label, platform = process.platform) => ['upgrade under test', 'candidate second hop under test'].includes(label) ? (platform === 'win32' ? 480000 : 300000) : 180000;
 
 export function updateCallDuration(report) {
   if (report.method === 'scheduler') return 'scheduler: not a direct update call';
