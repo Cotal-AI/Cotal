@@ -2398,13 +2398,13 @@ async function start(): Promise<void> {
       if (appliedUpdate?.phase === "failed") nextAppApplyTick = Date.now() + 600_000;
       // Setup stopped partway, so the background service is off: finish the update once by itself, with
       // the card showing its progress. Once per stopped version, so a second stop waits for the button.
-      if (stoppedUpdate && localStorage.getItem("finished-stopped-update") !== stoppedUpdate.target) {
+      if (stoppedUpdate && interrupted?.code === "SETUP_INTERRUPTED" && localStorage.getItem("finished-stopped-update") !== stoppedUpdate.target) {
         localStorage.setItem("finished-stopped-update", stoppedUpdate.target);
         void reinstallAfterStop();
       }
     }
     catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
-    void checkAppUpdates();
+    if (!reinstallRunning) void checkAppUpdates();
     if (interrupted) throw interrupted;
     if (updateProgress()) {
       document.querySelector(".app")!.classList.remove("loading");

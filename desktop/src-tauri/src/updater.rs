@@ -180,6 +180,9 @@ mod configured {
                             }
                         }
                     }
+                    if crate::update_receipt::stopped_partway(&receipt) {
+                        if let Err(error) = write_receipt(app, &receipt) { eprintln!("{error}"); }
+                    }
                     receipt
                 };
                 Some(Ok(receipt))
@@ -293,7 +296,7 @@ mod configured {
 
     pub async fn download_only(app: &AppHandle, state: &Updates) -> Result<UpdateView, String> {
         let _gate = state.gate.try_lock().map_err(|_| "A desktop update check or download is already running.")?;
-        crate::native_presence::updater_location(app)?;
+        crate::native_presence::updater_location(app, false)?;
         if with_pending(state, |pending| pending.bytes.is_some())? { return publish(app, state); }
         download(app, state).await
     }
@@ -382,7 +385,7 @@ mod configured {
     }
 
     fn unprivileged_replacement(app: &AppHandle) -> Result<bool, String> {
-        let bundle = crate::native_presence::updater_location(app)?;
+        let bundle = crate::native_presence::updater_location(app, false)?;
         #[cfg(unix)]
         let directory = {
             use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -413,7 +416,7 @@ mod configured {
         };
         if !with_pending(state, |pending| pending.update.is_some())? { return with_pending(state, |pending| pending.view.clone()); }
         if !explicit && windows(&app, false).await? { return with_pending(state, |pending| pending.view.clone()); }
-        if let Err(reason) = crate::native_presence::updater_location(&app) { return waiting(&app, state, &reason); }
+        if let Err(reason) = crate::native_presence::updater_location(&app, explicit) { return waiting(&app, state, &reason); }
         if !explicit && !unprivileged_replacement(&app)? {
             return waiting(&app, state, "This app needs administrator permission to update. Update from Settings or use the installer.");
         }
@@ -424,7 +427,8 @@ mod configured {
                 return waiting(&app, state, &reason);
             }
         }
-        clear_failed_receipt(&app)?;
+        let recovery_reason = receipt_path(&app).and_then(|path| crate::update_receipt::read(&path))?.filter(crate::update_receipt::stopped_partway).and_then(|receipt| receipt.reason);
+        if recovery_reason.is_none() { clear_failed_receipt(&app)?; }
         *state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")? = None;
         if !with_pending(state, |pending| pending.bytes.is_some())? {
             // No replacement admission during network activity: Open, app operations and Quit still work.
@@ -460,7 +464,7 @@ mod configured {
                     return waiting(&app, state, &reason);
                 }
             }
-            crate::native_presence::updater_location(&app)?;
+            crate::native_presence::updater_location(&app, explicit)?;
             if !explicit && !unprivileged_replacement(&app)? {
                 return waiting(&app, state, "This app needs administrator permission to update. Use Restart to update or the installer.");
             }
@@ -469,7 +473,7 @@ mod configured {
                 Ok::<_, String>((pending.update.clone().ok_or("The verified update is unavailable.")?, pending.bytes.take().ok_or("The verified download is unavailable.")?))
             })??;
             crate::app::stop_watch(&app);
-            let mut receipt = Receipt { schema: 1, from: app.package_info().version.to_string(), target: update.version.clone(), phase: "installing".into(), reopen: explicit || activity.take_show_request()?, relaunch_pending: true, reason: None };
+            let mut receipt = Receipt { schema: 1, from: app.package_info().version.to_string(), target: update.version.clone(), phase: "installing".into(), reopen: explicit || activity.take_show_request()?, relaunch_pending: true, reason: recovery_reason };
             #[cfg(target_os = "windows")]
             let update = {
                 let quit = activity.finish()?;
@@ -483,7 +487,7 @@ mod configured {
             publish(&app, state)?;
             let install = tauri::async_runtime::spawn_blocking(move || update.install(&bytes)).await.map_err(|error| error.to_string())?;
             if let Err(error) = install {
-                receipt.phase = "failed".into(); receipt.relaunch_pending = false; receipt.reason = Some(error.to_string());
+                receipt.phase = "failed".into(); receipt.relaunch_pending = false; if !crate::update_receipt::stopped_partway(&receipt) { receipt.reason = Some(error.to_string()); }
                 write_receipt(&app, &receipt)?;
                 return Err(error.to_string());
             }
