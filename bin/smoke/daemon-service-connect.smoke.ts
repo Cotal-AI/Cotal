@@ -7251,10 +7251,30 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             return;
           }
           let activeTarget: Awaited<ReturnType<typeof resolveControlTarget>> | undefined;
+          const watcherSeatRepro = process.argv.includes("--watcher-seat-repro");
+          const watcherCaller = { versionSkew: (text: string) => text, roster: async () => [] };
+          const readUpgradeCustody = async () => {
+            assert.ok(activeTarget);
+            const daemon = resultOf(await ask(paths.socket, { op: "status" }));
+            const hosted = daemon.managers?.find((row: { space: string }) => row.space === ON);
+            const target = { instanceId: manager.instanceId };
+            const health = await askManager(watcherCaller, ON, activeTarget.server, "managerStatus", undefined, activeTarget.auth, "owner", 5000, target);
+            const seats = await askManager(watcherCaller, ON, activeTarget.server, "ps", undefined, activeTarget.auth, "owner", 5000, target);
+            assert.ok(health.ok && seats.ok && hosted?.pid);
+            const { lifecycleUid } = health.data as { lifecycleUid?: string };
+            const seat = (seats.data as { name: string; id: string; pid: number; lifecycleUid: string }[]).find(row => row.name === "npm_upgrade_custody");
+            assert.ok(lifecycleUid && seat?.id && seat.pid && seat.lifecycleUid);
+            const managerBirth = processBirth(hosted.pid), seatBirth = processBirth(seat.pid);
+            assert.ok(managerBirth && seatBirth);
+            return { manager: { pid: hosted.pid, birth: managerBirth, instanceId: hosted.instanceId, epoch: health.managerEpoch, lifecycleUid },
+              seat: { id: seat.id, pid: seat.pid, birth: seatBirth, lifecycleUid: seat.lifecycleUid } };
+          };
+          let custodyBefore: Awaited<ReturnType<typeof readUpgradeCustody>> | undefined;
           if (process.argv.includes("--upgrade-active-repro")) {
             activeTarget = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
             const launched = await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "start", { name: "npm_upgrade_custody", agent: "daemon-smoke", events: false, persona: { prompt: "Owned direct upgrade custody smoke.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, activeTarget.auth, "owner", 40_000, { instanceId: manager.instanceId });
             check("U1 direct upgrade starts with a real legacy seat", launched.ok, launched.error);
+            if (watcherSeatRepro && launched.ok) custodyBefore = await readUpgradeCustody();
           }
           if (process.argv.includes("--notify-check-repro")) {
             writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: false, notify: true }));
@@ -7655,12 +7675,35 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             const held = await cli("status", "--space", ON);
             const status = await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "managerStatus", undefined, activeTarget.auth, "owner", 3000, { instanceId: manager.instanceId });
             check("U1 installed replacement waits without killing active legacy custody", held.doc.result?.version === "0.151.2" && status.ok && (status.data as { agentCount?: number }).agentCount === 1, { held, status });
-            if (process.argv.includes("--watcher-seat-repro")) {
+            if (watcherSeatRepro) {
               const waiting = held.doc.result?.generation;
               check("R2-1 occupied replacement is visible in daemon status", waiting?.installed === "0.151.3" && waiting?.waiting?.includes("1 seat(s)") && waiting?.waiting?.includes(ON), held);
               const admitted = await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "start", { name: "watcher_admission", agent: "daemon-smoke", events: false, persona: { prompt: "Owned admission during pending version.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, activeTarget.auth, "owner", 40_000, { instanceId: manager.instanceId });
               check("R2-1 waiting version does not block a new seat", admitted.ok, admitted);
+              const custodyAfter = await readUpgradeCustody();
+              assert.deepEqual(custodyAfter.manager, custodyBefore?.manager, "the original Manager PID and lifecycle survive the new start");
+              assert.deepEqual(custodyAfter.seat, custodyBefore?.seat, "the original agent PID and lifecycle survive the new start");
+              check("R2-1 new start preserves the Manager and running agent", true);
               await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "stop", { name: "watcher_admission" }, activeTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
+              if (admitted.ok) {
+                const entry = realpathSync(cliEntry);
+                const sets = join(root, "config", "cotal", "installs", createHash("sha256").update(entry).digest("hex"), "sets");
+                const selection = join(sets, "0.151.2", "selection.json");
+                const original = JSON.parse(readFileSync(selection, "utf8"));
+                const lineage = readFileSync(join(sets, "current.json"));
+                const managerLog = join(daemonManagerRoot(ON, home), "manager.log");
+                const recoveries = () => readFileSync(managerLog, "utf8").split("\n")
+                  .filter(line => line.endsWith("restored the connector selection for the release this Manager runs")).length;
+                const loggedBefore = recoveries();
+                rmSync(selection);
+                const repaired = await askManager(watcherCaller, ON, activeTarget.server, "start", { name: "watcher_repaired_selection", agent: "daemon-smoke", events: false, persona: { prompt: "Owned admission with a missing connector selection.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, activeTarget.auth, "owner", 40_000, { instanceId: manager.instanceId });
+                check("R2-1 a missing selection is repaired from the held connector copy", repaired.ok && existsSync(selection), repaired);
+                assert.deepEqual(JSON.parse(readFileSync(selection, "utf8")), original);
+                assert.deepEqual(readFileSync(join(sets, "current.json")), lineage);
+                assert.deepEqual(await readUpgradeCustody(), custodyBefore);
+                assert.equal(recoveries(), loggedBefore + 1);
+                if (repaired.ok) await askManager(watcherCaller, ON, activeTarget.server, "stop", { name: "watcher_repaired_selection" }, activeTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
+              }
             }
             await askManager({ versionSkew: (text: string) => text, roster: async () => [] }, ON, activeTarget.server, "stop", { name: "npm_upgrade_custody" }, activeTarget.auth, "owner", 10_000, { instanceId: manager.instanceId });
           }
