@@ -834,7 +834,7 @@ try {
   assertEphemeralBroker(jsServers);
   const jsConfig = join(dir, "js-health.conf");
   const writeJsConfig = (enabled: boolean): void => writeFileSync(jsConfig,
-    `host: 127.0.0.1\nport: ${jsPort}\n${enabled ? `jetstream { store_dir: "${join(dir, "js-health")}" }` : "jetstream: disabled"}\n`);
+    `host: 127.0.0.1\nport: ${jsPort}\nserver_name: diagnostic-broker\n${enabled ? `jetstream { store_dir: "${join(dir, "js-health")}" }` : "jetstream: disabled"}\n`);
   writeJsConfig(true);
   jsBroker = startBroker(jsConfig);
   releases.push(teardownOnSignal(jsBroker, dir));
@@ -858,11 +858,15 @@ try {
   const jsStatus = async (): Promise<Record<string, unknown>> => JSON.parse((await tool("cotal_connection_status")).text);
   const healthyJs = await jsStatus();
   check("a live JetStream-enabled MCP session starts ready", healthyJs.state === "ready", healthyJs);
+  const escalation: Error[] = [];
+  jsAgent.ep.on("warning", (error: Error) => { if (error.name === "PresenceWriteStuckError") escalation.push(error); });
+  const lastHealthyReply = Date.now();
 
   writeJsConfig(false);
   jsBroker.kill("SIGHUP");
   const refusedJs = await until(() => (jsAgent!.presenceWriteFailure?.consecutiveFailures ?? 0) >= 2, 15_000);
   const coreConnection = await connect({ servers: jsServers });
+  const expectedServerId = coreConnection.info?.server_id;
   try {
     await coreConnection.flush();
     check("core NATS still answers after the owned broker disables JetStream", refusedJs && jsAgent.transportConnected, jsAgent.presenceWriteFailure);
@@ -882,6 +886,17 @@ try {
       failedJs.connectionIssue.includes("jetstream is not enabled"),
     failedJs,
   );
+  const brokerFacts = failedJs.broker as { serverName?: string; serverId?: string; connectedHost?: string; lastRttMs?: number; lastJetStreamReplyAt?: string } | undefined;
+  check("degraded MCP status includes safe broker identity and observed timings",
+    brokerFacts?.serverName === "diagnostic-broker" && typeof expectedServerId === "string" && brokerFacts.serverId === expectedServerId &&
+    brokerFacts.connectedHost === "127.0.0.1" && typeof brokerFacts.lastRttMs === "number" && brokerFacts.lastRttMs >= 0 &&
+    typeof brokerFacts.lastJetStreamReplyAt === "string" && Date.parse(brokerFacts.lastJetStreamReplyAt) <= lastHealthyReply,
+    brokerFacts);
+  check("presence escalation logs the same broker identity and last successful API reply",
+    await until(() => escalation.some((error) => error.message.includes(`\"serverName\":\"diagnostic-broker\"`) &&
+      error.message.includes(`\"serverId\":\"${brokerFacts?.serverId}\"`) &&
+      error.message.includes(`\"lastJetStreamReplyAt\":\"${brokerFacts?.lastJetStreamReplyAt}\"`) &&
+      error.message.includes(`\"lastRttMs\":`)), 12_000), escalation.map((error) => error.message));
   const refusedReconnect = await tool("cotal_reconnect");
   check(
     "reconnect while JetStream remains unavailable does not claim success",
@@ -1162,7 +1177,7 @@ try {
   for (const release of releases) release();
 }
 
-const EXPECTED_CELLS = 57;
+const EXPECTED_CELLS = 59;
 const ran = pass + fail;
 console.log(`\n${fail === 0 ? "PASS" : "FAIL"}: ${pass} passed, ${fail} failed`);
 console.log(`SUITE COMPLETE: ${ran} cells`);
