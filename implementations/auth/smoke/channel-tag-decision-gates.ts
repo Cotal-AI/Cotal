@@ -10,6 +10,8 @@ const decisionCap = "cap-2";
 const originalId = "first-transport";
 const priorAgent = `ag_${"b".repeat(26)}`;
 const otherOwner = ["https://id.example", "bob"] as const;
+const allowDelegation = { recordedSideAuthority: true, entireReachAuthority: true, eligibleFutureReachAuthority: true };
+const deniedDelegation = { recordedSideAuthority: false, entireReachAuthority: true, eligibleFutureReachAuthority: true };
 
 type Seed = Parameters<typeof fixture>[2];
 type Phase = "before-target" | "failed-target" | "projected";
@@ -160,7 +162,7 @@ async function newKeyQuota(broker: HostedAuthFixture, account: HostedAuthAccount
 async function sameKey(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const row of [assignment("team:eng"), assignment("team:eng", person), assignment("team:eng", undefined, owner, true)]) {
     await scenario(broker, account, { policy: { assignments: [...assignments(63), row] }, evidence: {
-      retirement: () => false, historicalOwner: () => true, delegate: () => assert.fail("no-op must not consult delegation"),
+      retirement: () => false, historicalOwner: () => true, delegationFacts: () => assert.fail("no-op must not consult delegation"),
     } }, async (f) => {
       await terminal(f, { unchanged: true });
       await f.editPolicy({ revision: "9007199254740994", assignments: [] });
@@ -203,15 +205,15 @@ async function blockerOrder(broker: HostedAuthFixture, account: HostedAuthAccoun
   const items = [rule("01"), rule("02"), rule("03")];
   for (const rules of [items, [...items].reverse()]) {
     await scenario(broker, account, { policy: { rules }, evidence: { ruleInventory: () => false,
-      delegate: () => false, readRule: (key) => key.id !== "01" } }, async (f) => {
+      delegationFacts: () => deniedDelegation, readRule: (key) => key.id !== "01" } }, async (f) => {
       await terminal(f, { reason: "B", blocker: { id: "02", incarnation: "rule-02" } }, person, previousRevision);
     });
   }
   for (const denied of [true, false]) {
     await scenario(broker, account, { policy: { rules: items }, evidence: { ruleInventory: () => denied,
-      delegate: () => !denied, readRule: () => null } }, async (f) => { await terminal(f, { reason: "K" }, person, previousRevision); });
+      delegationFacts: () => denied ? deniedDelegation : allowDelegation, readRule: () => null } }, async (f) => { await terminal(f, { reason: "K" }, person, previousRevision); });
   }
-  await scenario(broker, account, { policy: { rules: [rule("01")] }, evidence: { delegate: () => false } }, async (f) => {
+  await scenario(broker, account, { policy: { rules: [rule("01")] }, evidence: { delegationFacts: () => deniedDelegation } }, async (f) => {
     await terminal(f, { reason: "B", revision: "9007199254740994", blocker: { id: "02", incarnation: "rule-02" } }, person, revision,
       async () => f.editPolicy({ revision: "9007199254740994", rules: [rule("02")] }));
   });
@@ -223,7 +225,12 @@ async function allConsulting(broker: HostedAuthFixture, account: HostedAuthAccou
     rule("02", { action: "post", side: "object", reach: "future-owner-agents", forbid: true })]) {
     const checks: unknown[] = [];
     await scenario(broker, account, { policy: { rules: [rule("01"), extra] }, evidence: {
-      delegate: (entry, cut) => { checks.push([entry.id, entry.side, entry.reach, cut.writer.kind]); return entry.id === "01"; },
+      delegationFacts: (entry, cut) => {
+        checks.push([entry.id, entry.side, entry.reach, cut.writer.kind]);
+        if (entry.id === "01") return allowDelegation;
+        return entry.reach === "future-owner-agents" ? { ...allowDelegation, eligibleFutureReachAuthority: false }
+          : { ...allowDelegation, entireReachAuthority: false };
+      },
     } }, async (f) => {
       await terminal(f, { reason: "B", blocker: { id: "02", incarnation: "rule-02" } }, agent);
       const { side, reach } = JSON.parse(extra.record);
@@ -231,7 +238,9 @@ async function allConsulting(broker: HostedAuthFixture, account: HostedAuthAccou
     });
   }
   await scenario(broker, account, { policy: { rules: [rule("01"), rule("02", { action: "post", trustedOwners: [otherOwner] })] },
-    evidence: { delegate: (entry) => { assert.equal(entry.id, "01"); return true; } } }, reachesG4);
+    evidence: { delegationFacts: (entry) => { assert.equal(entry.id, "01"); return allowDelegation; } } }, reachesG4);
+  await scenario(broker, account, { policy: { rules: [rule("01"), rule("02", { action: "post", unsupportedPredicate: true })] } },
+    async (f) => { await terminal(f, { reason: "K" }); });
 }
 
 async function decisionAck(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -286,6 +295,22 @@ async function decisionAck(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.deepEqual(await f.call(agent, "submit", "full"), reply("full", "V"));
     assert.deepEqual(await f.read(), before);
   });
+  await scenario(broker, account, { capacity: 2, maxHeadBytes: 4096 }, async (f) => {
+    const original = await f.register(person, previousRevision);
+    const before = await f.read();
+    const row = before.head.registrations[original.key];
+    assert(row);
+    const room = 4096 - Buffer.byteLength(JSON.stringify(before.head)) - 1024 - revision.length;
+    assert(room > 0);
+    f.routeTo(agent);
+    assert.deepEqual(await f.call(agent, "submit", "byte-full", undefined, revision, "x".repeat(Math.min(room, 4096))), reply("byte-full", "V"));
+    assert.deepEqual(await f.read(), before);
+    f.routeTo(person);
+    const payload = { kind: "stop", phase: "projected", reason: "S", at: before.head.now, predecessor: before.position, revision, ceiling: decisionCap };
+    assert.deepEqual(await decide(f, original, await pin(f)), { kind: "stopped", reason: "S", terminal: payload, application: reply(originalId, "S") });
+    assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head,
+      registrations: { ...before.head.registrations, [original.key]: { ...row, terminal: payload } } } });
+  });
 }
 
 async function handoff(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -306,7 +331,7 @@ async function handoff(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const change of ["none", "delete", "replace", "unreadable"] as const) {
     let readable = true;
     await scenario(broker, account, { policy: { rules: [rule("01"), rule("02")] },
-      evidence: { delegate: () => false, readRule: () => readable } }, async (f) => {
+      evidence: { delegationFacts: () => deniedDelegation, readRule: () => readable } }, async (f) => {
       let handoffHead: Awaited<ReturnType<Fixture["read"]>> | undefined;
       f.beforeHandoff(async () => {
         if (change === "delete") await f.editPolicyHere({ revision: "9007199254740994", rules: [rule("02")] });
@@ -336,6 +361,13 @@ async function handoff(broker: HostedAuthFixture, account: HostedAuthAccount) {
       assert.deepEqual(await f.read(), before);
     });
   }
+  await scenario(broker, account, { evidence: { effectiveTags: () => false, decisionVisibility: () => "unknown" } }, async (f) => {
+    await terminal(f, { reason: "P", application: silent });
+    const before = await f.read();
+    f.beforeHandoff(() => { f.setVisibility("absent"); });
+    assert.deepEqual(await f.call(person, "observe", "historical-decision"), reply("historical-decision", "U"));
+    assert.deepEqual(await f.read(), before);
+  });
   for (const scope of [true, false, null]) {
     await scenario(broker, account, { policy: { assignments: [assignment("team:eng", person)] }, evidence: {
       reportScope: () => ({ registration: true, decision: true, current: scope }),
@@ -346,7 +378,7 @@ async function handoff(broker: HostedAuthFixture, account: HostedAuthAccount) {
       assert.deepEqual(await f.read(), before);
     });
   }
-  await scenario(broker, account, { evidence: { delegate: () => false } }, async (f) => {
+  await scenario(broker, account, { evidence: { delegationFacts: () => deniedDelegation } }, async (f) => {
     await terminal(f, { reason: "B", blocker: { id: "01", incarnation: "rule-01" } });
     const before = await f.read();
     assert.deepEqual(await f.call(person, "observe", "mismatch", undefined, previousRevision), reply("mismatch", "C"));

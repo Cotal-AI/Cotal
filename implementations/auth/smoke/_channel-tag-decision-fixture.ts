@@ -9,6 +9,7 @@ import { credsFromJwt, newIdentity, standaloneConnectOpts } from "@cotal-ai/core
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { continueOriginalChannelTagEntry, enterChannelTagWrite, type EntryAuthority, type EntryResult, type Requester } from "../src/channel-tag-entry.js";
 import type { ChannelTagDecisionEvidence } from "../src/channel-tag-gates.js";
+import type { PinnedChannelTagSpace } from "../src/channel-tag-policy.js";
 import { openChannelTagEntryStore, type AbandonedAppend, type ChannelTagAppendResult, type RegistrationHead, type RegistrationSnapshot } from "../src/channel-tag-store.js";
 
 export const person = { kind: "person", id: ["https://id.example", "alice"] } as const;
@@ -70,7 +71,7 @@ async function seedFixtureHead(manager: JetStreamManager, js: JetStreamClient, s
 ) {
   const info = await manager.streams.add({ name: stream, subjects: [subject], storage: StorageType.File,
     retention: RetentionPolicy.Limits, discard: DiscardPolicy.New, max_msgs_per_subject: 16,
-    max_msg_size: 512 * 1024, deny_delete: true, deny_purge: true,
+    max_msg_size: seed?.maxHeadBytes ?? 512 * 1024, deny_delete: true, deny_purge: true,
     metadata: { cotal_tag_incarnation: incarnation },
   });
   const head: FixtureHead = { v: 1, policyVersion: 1, incarnation, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: seed?.capacity ?? 8,
@@ -102,13 +103,13 @@ const defaultEvidence: ChannelTagDecisionEvidence = {
   historicalOwner: () => true,
   retirement: () => false,
   ruleInventory: () => true,
-  delegate: () => true,
+  delegationFacts: () => ({ recordedSideAuthority: true, entireReachAuthority: true, eligibleFutureReachAuthority: true }),
   readRule: () => true,
   decisionVisibility: () => "visible",
   reportScope: () => ({ registration: true, decision: true, current: true }),
   baseSupport: () => defaultBase,
 };
-type Seed = { policy?: PolicySeed; capacity?: number; evidence?: Partial<ChannelTagDecisionEvidence>; base?: Partial<Base> };
+type Seed = { policy?: PolicySeed; capacity?: number; maxHeadBytes?: number; evidence?: Partial<ChannelTagDecisionEvidence>; base?: Partial<Base> };
 
 export async function fixture(broker: HostedAuthFixture, account: HostedAuthAccount, seed?: Seed) {
   const writer = await openConnection(broker, account);
@@ -204,7 +205,7 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
 export type Fixture = Awaited<ReturnType<typeof fixture>>;
 export type Creator = Extract<EntryResult, { kind: "registered" }>;
 
-export async function pin(fixture: Fixture) {
+export async function pin(fixture: Fixture): Promise<PinnedChannelTagSpace | undefined> {
   if (fixture.pinnedStore && policyModule) return policyModule.pinChannelTagSpace(fixture.pinnedStore);
   return undefined;
 }

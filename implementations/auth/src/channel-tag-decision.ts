@@ -5,10 +5,9 @@ import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
 import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, readChannelTagPolicy, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
 import { isAgentId, isPersonId, liveFloor, nonempty, registrationKey, terminalRefusal,
   type ChannelTagEntryStore, type RegistrationHead, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
-
 import { verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
 
-type Cut = { kind: "stopped" | "prior"; reason: "A" | "K" | "P" | "F" } | { kind: "expired" | "unresolved" }
+type Cut = { kind: "prior"; reason: "A" | "K" | "P" | "F" } | { kind: "expired" } | { kind: "unresolved" }
   | { kind: "prior"; terminal: ChannelTagTerminal }
   | { kind: "stopped"; reason: Extract<ChannelTagTerminal, { kind: "stop" }>["reason"]; terminal: ChannelTagTerminal }
   | { kind: "unchanged"; terminal: Extract<ChannelTagTerminal, { kind: "unchanged" }> };
@@ -57,9 +56,9 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
       const release = cut.kind === "legacy-prior" ? cut.reason === "K" ? "silent" : cut.reason === "F" ? "failed-projection" : "prior" : cut.kind;
       const application = await continueOriginalChannelTagEntry(proof.authority, original, release);
       if (cut.kind === "legacy-prior") return { kind: "prior", reason: cut.reason, application };
-      return { kind: cut.kind, application };
+      return cut.kind === "expired" ? { kind: "expired", application } : { kind: "unresolved", application };
     }
-    let terminal: ChannelTagTerminal | undefined = cut.result === "unknown" || cut.chosen.phase === "failed-target" ? undefined : cut.chosen;
+    let terminal: ChannelTagTerminal | undefined = cut.chosen.phase !== "failed-target" && cut.result === "prior" ? cut.chosen : undefined;
     const application = await continueOriginalChannelTagEntry(proof.authority, original,
       {
         ...(cut.chosen.phase === "failed-target" ? { failedProjection: true as const } : {}),
@@ -67,8 +66,12 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
         observeTerminal: (observed) => { terminal = observed; },
       });
     if (!terminal) {
-      relinquish(cut.basis);
-      return { kind: "unresolved", application };
+      if (cut.result === "landed" && cut.chosen.phase !== "failed-target" && application.kind === "silent") {
+        terminal = cut.chosen;
+      } else {
+        relinquish(cut.basis);
+        return { kind: "unresolved", application };
+      }
     }
     if (cut.result === "prior" || !isDeepStrictEqual(terminal, cut.chosen)) return { kind: "prior", terminal, application };
     return terminal.kind === "unchanged" ? { kind: "unchanged", terminal, application }

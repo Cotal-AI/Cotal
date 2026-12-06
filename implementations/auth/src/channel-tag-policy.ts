@@ -72,6 +72,9 @@ function rawPolicy(head: RegistrationHead): unknown {
 }
 
 function verifyRegistrationTransition(snapshot: RegistrationSnapshot, next: RegistrationHead): boolean {
+  if (!isDeepStrictEqual(snapshot.head.members, next.members) || !isDeepStrictEqual(snapshot.head.agents, next.agents)
+    || snapshot.head.now !== next.now || snapshot.head.capacity !== next.capacity || next.fence < snapshot.head.fence
+    || !Number.isSafeInteger(next.fence)) return false;
   const prior = snapshot.head.registrations;
   const entries = Object.entries(next.registrations);
   if (entries.length < Object.keys(prior).length) return false;
@@ -81,6 +84,7 @@ function verifyRegistrationTransition(snapshot: RegistrationSnapshot, next: Regi
     const original = Object.hasOwn(prior, key) ? prior[key] : undefined;
     if (!original) {
       if (row.terminal !== undefined || row.stop !== undefined || row.decision !== undefined) return false;
+      if (typeof snapshot.head.capacity !== "number" || !Number.isSafeInteger(snapshot.head.capacity) || entries.length > snapshot.head.capacity) return false;
       added++;
     } else if (!isDeepStrictEqual(original, row)) {
       const { terminal, ...binding } = row;
@@ -164,10 +168,11 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
       if (!isDeepStrictEqual(predecessor.policy, rawPolicy(head))) {
         throw new Error("ChannelTagPolicyEditUnavailable: registration and cut controls cannot change policy");
       }
-      if (!verifyRegistrationTransition(snapshot, head)) throw new Error("ChannelTagTransitionUnproved: immutable registration or terminal");
+      if (!historyProved(snapshot)) return "unavailable";
+      if (!snapshot.indexProved || !verifyRegistrationTransition(snapshot, head)) throw new Error("ChannelTagTransitionUnproved: immutable registration or terminal");
       const encoded = JSON.stringify(head);
       // The server's connection payload limit also includes the fixed native expectation headers.
-      const payloadLimit = Math.min(config.config.max_msg_size, (nc.info?.max_payload ?? 0) - 512);
+      const payloadLimit = Math.min(config.config.max_msg_size, (nc.info?.max_payload ?? 0) - 512 - Buffer.byteLength(stream));
       if (reservedHeadBytes(head, encoded) > payloadLimit) return "unavailable";
       // The server compares the last message ID as well as the sequence: a replaced stream can reuse a sequence.
       return channelTagAppendResult(async () => {
@@ -200,7 +205,7 @@ function assignmentKey(row: unknown): string | undefined {
   const record = rowObject(row.record);
   if (record?.v !== 1 || !object(record.object) || record.object.kind !== kind || record.object.id !== id || record.tag !== row.tag
     || typeof record.addedAt !== "number" || !Number.isSafeInteger(record.addedAt) || record.addedAt < 0 || !object(record.addedBy)
-    || (record.addedBy.kind === "person" ? !isPersonId(record.addedBy.id)
+    || (record.addedBy.kind === "person" ? !isPersonId(record.addedBy.id) || !isDeepStrictEqual(record.addedBy.id, row.owner)
       : record.addedBy.kind !== "agent" || !isAgentId(record.addedBy.id))
     || (record.writerOwner !== undefined && JSON.stringify(record.writerOwner) !== JSON.stringify(row.owner))) return undefined;
   return JSON.stringify([kind, id, row.tag, row.owner]);

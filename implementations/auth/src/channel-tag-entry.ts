@@ -156,7 +156,8 @@ function reportTerminal(authority: EntryAuthority, snapshot: RegistrationSnapsho
   if (invocation === "original" && authority.project(channel, row.ceiling, "entry", request.requester, snapshot) !== "visible") return silent;
   const decision = evidence.decisionVisibility(cut, terminal.ceiling);
   if (decision !== "visible") return invocation === "original" ? silent : decision === "absent" ? "F" : "U";
-  if (invocation === "original" && authority.project(channel, row.ceiling, "handoff", request.requester, snapshot) !== "visible") return silent;
+  const current = authority.project(channel, row.ceiling, "handoff", request.requester, snapshot);
+  if (current !== "visible") return invocation === "original" ? silent : current === "absent" ? "F" : "U";
   if (terminal.kind === "unchanged") {
     const scope = evidence.reportScope(cut, terminal.ceiling);
     const data = { mutation: "unchanged", ...(scope.registration === true && scope.decision === true && scope.current === true
@@ -186,10 +187,15 @@ function observe(authority: EntryAuthority, snapshot: RegistrationSnapshot, requ
     if (!outcome || outcome.attempt !== row.attempt || outcome.ceiling !== row.ceiling) return "U";
     const currentInput = boundInput(outcome, writer, row.operationId);
     if (typeof currentInput === "string" || currentInput.some((value, index) => value !== stored[index])) return "U";
+    if (input.some((value, index) => value !== stored[index])) {
+      return projectTargets(authority, current, request, input[1], stored[1], row.ceiling, "handoff") ?? "C";
+    }
+    const terminal = verifiedTagTerminal(outcome, current);
+    if (terminal && terminal !== "unknown" && terminal.phase === "projected") {
+      return reportTerminal(authority, current, request, writer, outcome, terminal, "observe");
+    }
     const projection = projectTargets(authority, current, request, input[1], stored[1], row.ceiling, "handoff");
     if (projection) return projection;
-    if (input.some((value, index) => value !== stored[index])) return "C";
-    const terminal = verifiedTagTerminal(outcome, current);
     if (terminal === "unknown") return "U";
     if (terminal) return reportTerminal(authority, current, request, writer, outcome, terminal, "observe");
     const refusal = terminalRefusal(outcome, current);

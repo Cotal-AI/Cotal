@@ -13,7 +13,7 @@ export type DecisionCut = { snapshot: RegistrationSnapshot; writer: Standing; ch
   key: string; attempt: string };
 type Rule = RuleIdentity & {
   action: string; side: "subject" | "object"; reach: "all-eligible" | "future-owner-agents";
-  target: string; tags: string[]; except: string[]; trustedOwners: PersonId[];
+  target: string; tags: string[]; except: string[]; trustedOwners: PersonId[]; forbid: boolean;
 };
 type Visibility = "visible" | "absent" | "unknown";
 type Projection = { visibility: "visible"; ceiling: string } | { visibility: Exclude<Visibility, "visible"> };
@@ -27,7 +27,7 @@ export interface ChannelTagDecisionEvidence {
   historicalOwner(row: AssignmentRecord, cut: DecisionCut): Fact;
   retirement(writer: string, cut: DecisionCut): Fact;
   ruleInventory(cut: DecisionCut): Fact;
-  delegate(rule: Rule, cut: DecisionCut): Fact;
+  delegationFacts(rule: Rule, cut: DecisionCut): { recordedSideAuthority: Fact; entireReachAuthority: Fact; eligibleFutureReachAuthority: Fact };
   readRule(rule: RuleIdentity, cut: DecisionCut, decisionCeiling: string): Fact;
   baseSupport(cut: DecisionCut): BaseSupport;
   decisionVisibility(cut: DecisionCut, ceiling: string): Visibility;
@@ -36,36 +36,40 @@ export interface ChannelTagDecisionEvidence {
 }
 
 type GateResult = ChannelTagTerminal | "unresolved";
+type RecordedWriter = { kind: "agent"; id: string } | { kind: "person"; id: PersonId };
 
 function readRuleRecord(id: string, record: string): Rule | undefined {
   const value = rowObject(record);
-  if (!value || !isRuleId(id) || !boundedTagReference(value.incarnation) || !boundedTagReference(value.action)
+  if (!value || value.v !== 1 || Object.keys(value).some((key) => !["v", "incarnation", "action", "side", "reach", "target", "tags", "except", "trustedOwners", "forbid"].includes(key))
+    || (value.forbid !== undefined && typeof value.forbid !== "boolean")
+    || !isRuleId(id) || !boundedTagReference(value.incarnation) || !boundedTagReference(value.action)
     || (value.side !== "subject" && value.side !== "object") || (value.reach !== "all-eligible" && value.reach !== "future-owner-agents")
     || !isChannelTagName(value.target) || !Array.isArray(value.tags) || !value.tags.every(isChannelTagValue)
     || !Array.isArray(value.except) || !value.except.every(isChannelTagValue)
     || !Array.isArray(value.trustedOwners) || !value.trustedOwners.every(isPersonId)) return undefined;
   const { incarnation, action, side, reach, target, tags, except, trustedOwners } = value;
-  return { id, incarnation, action, side, reach, target, tags, except, trustedOwners };
+  return { id, incarnation, action, side, reach, target, tags, except, trustedOwners, forbid: value.forbid === true };
 }
 
 function assignmentEdit(cut: DecisionCut, evidence: ChannelTagDecisionEvidence, rows: ChannelTagPolicy["assignments"], owner: PersonId) {
   if (!rows) return "unknown";
+  let sameOwner: RecordedWriter | undefined;
   for (const row of rows) {
     if (row.object.kind !== "channel" || row.object.id !== cut.channel || row.tag !== cut.tag) continue;
-    const recorded = JSON.parse(row.record) as { writerOwner?: PersonId; addedBy: { kind: "agent"; id: string } | { kind: "person"; id: PersonId } };
+    const recorded = JSON.parse(row.record) as { writerOwner?: PersonId; addedBy: RecordedWriter };
     if (recorded.writerOwner === undefined && evidence.historicalOwner(row, cut) !== true) return "unknown";
-    if (!isDeepStrictEqual(row.owner, owner)) continue;
-    if (recorded.addedBy.kind === "person") return "unchanged";
-    const retired = evidence.retirement(recorded.addedBy.id, cut);
-    return retired === true ? "replace" : retired === false ? "unchanged" : "unknown";
+    if (isDeepStrictEqual(row.owner, owner)) sameOwner = recorded.addedBy;
   }
-  return "new";
+  if (!sameOwner) return "new";
+  if (sameOwner.kind === "person") return "unchanged";
+  const retired = evidence.retirement(sameOwner.id, cut);
+  return retired === true ? "replace" : retired === false ? "unchanged" : "unknown";
 }
 
 function ruleConsultation(policy: ChannelTagPolicy, cut: DecisionCut, evidence: ChannelTagDecisionEvidence, owner: PersonId, ceiling: string,
   actualEdit: boolean,
 ) {
-  let complete = policy.rules !== null && (!actualEdit || evidence.ruleInventory(cut) === true);
+  let complete = policy.rules !== null && evidence.ruleInventory(cut) === true;
   let blocker: RuleIdentity | undefined;
   let consultingRead = false;
   for (const row of policy.rules ?? []) {
@@ -75,10 +79,11 @@ function ruleConsultation(policy: ChannelTagPolicy, cut: DecisionCut, evidence: 
       || (!rule.tags.includes(cut.tag) && !rule.except.includes(cut.tag))) continue;
     if (rule.action === "read") consultingRead = true;
     if (!actualEdit) continue;
-    const access = evidence.delegate(rule, cut);
-    if (access === true) continue;
+    const facts = evidence.delegationFacts(rule, cut);
+    const proofs = [facts.recordedSideAuthority, facts.entireReachAuthority, facts.eligibleFutureReachAuthority];
+    if (proofs.every((proof) => proof === true)) continue;
     complete = false;
-    if (access === false && evidence.readRule(rule, cut, ceiling) === true && (!blocker || rule.id < blocker.id)) {
+    if (proofs.includes(false) && evidence.readRule(rule, cut, ceiling) === true && (!blocker || rule.id < blocker.id)) {
       blocker = { id: rule.id, incarnation: rule.incarnation };
     }
   }
@@ -147,8 +152,8 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
     if (count === undefined) return stop("K");
     if (count >= 64) return stop("Q");
   }
-  if (!(rules ?? ruleConsultation(policy, cut, evidence, owner, projection.ceiling, false)).consultingRead
-    || !supported(evidence.baseSupport(cut))) return stop("K");
+  const consultation = rules ?? ruleConsultation(policy, cut, evidence, owner, projection.ceiling, false);
+  if (!consultation.complete || !consultation.consultingRead || !supported(evidence.baseSupport(cut))) return stop("K");
   if (edit === "unchanged") return { ...projected, kind: "unchanged" };
   throw new Error("ChannelTagGate4Unavailable: whole-effect proof is required for an actual edit");
 }

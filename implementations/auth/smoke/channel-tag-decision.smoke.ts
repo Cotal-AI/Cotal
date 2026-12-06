@@ -93,6 +93,7 @@ async function lostOrReplacedStore(f: Fixture) {
   assert(saved && Object.isFrozen(saved.head));
   const policyEdit = { ...saved.head, policy: null };
   await assert.rejects(() => f.pinnedStore!.append(saved, policyEdit), /ChannelTagPolicyEditUnavailable/);
+  assert.equal(await f.pinnedStore.append(saved, saved.head), "unavailable", "missing non-rollback proof cannot publish a control");
   const config = (await f.manager.streams.info(f.stream)).config;
   const previous = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
   assert(previous);
