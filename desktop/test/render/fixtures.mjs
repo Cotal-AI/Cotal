@@ -34,6 +34,7 @@ export function nativeStub(scenario) {
         state.appChecks = [...(state.appChecks ?? []), { manual: args?.manual === true }];
         if (state.nativeCheckError) throw new Error("Native check unavailable");
         if (state.nativeCheckPending) await new Promise(() => {});
+        if (state.nativeManualCheckHold && args?.manual === true) await new Promise(resolve => { window.__releaseCheck = resolve; });
         // A cell can model the updater learning of a release only when someone checks by hand.
         if (state.appUpdateAfterCheck && args?.manual === true) state.appUpdate = state.appUpdateAfterCheck;
         return state.appUpdate ?? { phase: "unconfigured" };
@@ -3320,6 +3321,32 @@ export const scenarios = [
     assert.deepEqual(await tab.evaluate(el => { const box = el.getBoundingClientRect(); return [box.width, box.height]; }), await page.evaluate(() => window.__tabBefore), "the tab keeps its box");
     assert.equal(await page.locator(".sidebar").evaluate(el => el.scrollWidth <= el.clientWidth && el.querySelector("#desktop-views").scrollWidth <= el.querySelector("#desktop-views").clientWidth), true, "the sidebar does not scroll sideways");
     await page.evaluate(() => window.__releaseService());
+  } },
+  { name: "sign-in-line-ends-when-the-browser-opens", state: { waiting: true }, act: async page => {
+    await page.click("#login");
+    await page.locator("#approval").waitFor();
+    await page.waitForFunction(() => !document.body.textContent.includes("Opening your browser to sign in…"));
+  }, expect: async page => {
+    assert.equal(await page.getByText("Opening your browser to sign in…").count(), 0, "no stale line on Home once the approval stage shows");
+    await page.click("#view-settings");
+    assert.equal(await page.locator("#settings-panel [data-action-progress]").count(), 0, "no progress line in Settings for work started on Home");
+    assert.equal(await page.locator("#settings-panel .action-progress").count(), 0);
+    await page.click("#view-connection");
+    assert.equal(await page.locator("#connection-title").textContent(), "Approve sign-in in your browser");
+    assert.equal(await page.locator("#approval").isVisible(), true);
+    assert.equal(await page.getByText("Opening your browser to sign in…").count(), 0, "no stale line after coming back");
+  } },
+  { name: "settings-check-now-line-stays-in-settings", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, nativeManualCheckHold: true, appUpdate: { phase: "current", checkedAt: Date.now() }, update }, act: async page => {
+    await page.click("#view-settings");
+    await page.click("#check-updates");
+    await page.waitForFunction(() => document.querySelector("#settings-update-summary").hasAttribute("data-action-progress"));
+    await page.click("#view-connection");
+  }, expect: async page => {
+    assert.equal(await page.locator("[data-action-progress]:visible").count(), 0, "no progress line on Home for work started in Settings");
+    await page.click("#view-settings");
+    await page.waitForFunction(() => document.querySelector("#settings-update-summary").hasAttribute("data-action-progress"));
+    await page.evaluate(() => window.__releaseCheck());
+    await page.waitForFunction(() => !document.querySelector("#settings-update-summary").hasAttribute("data-action-progress"));
   } },
   { name: "tab-then-repair-in-one-task", state: { installed: true, signedIn: true, connected: true, holdRepairPlan: true }, act: async page => {
     await page.evaluate(() => { document.querySelector("#view-settings").click(); document.querySelector("#settings-repair").click(); });

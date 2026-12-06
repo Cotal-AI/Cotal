@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { build } from "vite";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
-const page = '<div role="tablist"><button id="tab" role="tab" type="button">Settings</button></div><main><section id="pane" role="tabpanel"><div id="notice-wrap"></div><button id="a" type="button">A</button><button id="b" type="button">B</button><form id="form"><button id="save" type="submit">Save</button></form></section></main>';
+const page = '<div role="tablist"><button id="tab" role="tab" type="button">Settings</button></div><main><section id="other" role="tabpanel" hidden><div id="other-top"></div></section><section id="pane" role="tabpanel"><div id="notice-wrap"></div><button id="a" type="button">A</button><button id="b" type="button">B</button><form id="form"><button id="save" type="submit">Save</button></form></section></main>';
 const later = () => new Promise<void>(resolve => setTimeout(resolve, 5));
 
 async function presenter() {
@@ -64,6 +64,36 @@ test("two quick presses on two action buttons mark the second", async () => {
     second();
     first();
     await later();
+  } finally { dom.window.close(); }
+});
+
+test("a submit with no press before it credits the form's submit button", async () => {
+  const { dom, doc, api, marked } = await presenter();
+  try {
+    doc.getElementById("form")!.addEventListener("submit", event => event.preventDefault());
+    doc.getElementById("form")!.dispatchEvent(new dom.window.SubmitEvent("submit", { bubbles: true, cancelable: true }));
+    const end = api.beginActionProgress("Saving…");
+    assert.deepEqual(marked(), ["save"]);
+    end();
+    await later();
+  } finally { dom.window.close(); }
+});
+
+test("a progress line shows only in the pane that was on screen when the work began, and returns with it", async () => {
+  const { dom, doc, api } = await presenter();
+  try {
+    const end = api.beginActionProgress("Working…");
+    assert.equal(doc.querySelectorAll("[data-action-progress]").length, 1);
+    doc.getElementById("pane")!.hidden = true;
+    doc.getElementById("other")!.hidden = false;
+    await later();
+    assert.equal(doc.querySelectorAll("[data-action-progress]").length, 0, "nothing is drawn in a pane that did not start the work");
+    doc.getElementById("other")!.hidden = true;
+    doc.getElementById("pane")!.hidden = false;
+    await later();
+    assert.equal(doc.querySelector("[data-action-progress]")?.textContent, "Working…");
+    end();
+    assert.equal(doc.querySelector("[data-action-progress]"), null);
   } finally { dom.window.close(); }
 });
 
