@@ -27,6 +27,7 @@ import {
   type PromptContent, type PromptEffect, type PromptOption, type PromptOutcome, type PromptSeen, type PromptState,
   type PromptSummary, type PromptsOutput,
 } from "@cotal-ai/core";
+import { isDisplayLabelToolCall } from "./agent-display-labels.js";
 
 /** The desk serves only on a connection whose `max_payload` is at least this many bytes, which covers
  *  the largest `prompts` and `prompt` replies with their envelopes. */
@@ -448,6 +449,11 @@ class Desk implements ServedPromptDesk {
     if (content.form !== undefined && !content.options.some((o) => o.form === "required"))
       throw invalid("the content has a form, and no option submits it");
     const input = content.subject?.type === "tool" ? (content.subject as { input: { kind: string } }).input : undefined;
+    if (content.subject?.type === "tool") {
+      const subject = content.subject as { name: string; input: { kind: string; value?: unknown } };
+      if (subject.input.kind === "shown" && isDisplayLabelToolCall(subject.name, subject.input.value))
+        throw invalid("display label arguments cannot be shared on the remote prompt desk");
+    }
     if (input?.kind === "omitted" && content.options.some((o) => o.effect === "proceed"))
       throw invalid("a tool input that is omitted can be refused remotely, never approved: no option may proceed");
     let form: ContractValidator | undefined;

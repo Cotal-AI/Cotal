@@ -12,6 +12,14 @@ export function displayLabelAction(endpoint: string, command: string): Action | 
   return (Object.keys(DISPLAY_LABEL_COMMANDS) as Action[]).find(action => DISPLAY_LABEL_COMMANDS[action] === command);
 }
 
+export function isDisplayLabelToolCall(tool: string, args: unknown): boolean {
+  const name = /^mcp__.+__(cotal_[a-z0-9_]+)$/.exec(tool)?.[1] ?? tool;
+  if (name === "cotal_tags") return true;
+  if (name !== "cotal_invoke" || typeof args !== "object" || args === null) return false;
+  const { endpoint, command } = args as { endpoint?: unknown; command?: unknown };
+  return typeof endpoint === "string" && typeof command === "string" && displayLabelAction(endpoint, command) !== undefined;
+}
+
 export class AgentDisplayLabels {
   connection?: NatsConnection;
   bearer?: string;

@@ -1,5 +1,9 @@
 /** Real user-auth broker and managed seat through the connector's in-memory MCP transport. */
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -7,7 +11,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import {
   CotalEndpoint, DISPLAY_LABEL_COMMANDS, mintCreds, mintLifecycleUid, newIdentity,
-  provisionAgentDurables, seedChannelRegistry, setupSpaceStreams,
+  eventChannel, provisionAgentDurables, seedChannelRegistry, setupSpaceStreams,
 } from "@cotal-ai/core";
 import { MeshAgent, registerCotalTools, type AgentConfig } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
@@ -15,23 +19,51 @@ import { startHostedAuthFixture } from "../../../implementations/auth/smoke/_hos
 import { openAuthorityClient } from "../../../implementations/auth/src/authority-client.js";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, findManagedActor, grantActor, grantManagedActor, loadOwnerSecret, revokeActor, startAuthService } from "../../../implementations/auth/src/index.js";
 import { registryService } from "../../../implementations/registry/src/host.js";
+import { checkDisplayLabelEvents, checkDisplayLabelPermissionPrompt } from "./_display-label-events.js";
 
 const suite = createSuite();
 const fx = await startHostedAuthFixture("tags-tools", 1);
 const account = fx.accounts[0]!;
 const { space, stateDir, sentinelCreds, store, auth } = account;
 const { servers } = fx;
-const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(store, space))!, "http://127.0.0.1:1", "tags-owner");
+const { privateKey, publicKey } = await generateKeyPair("EdDSA");
+const jwk = { ...await exportJWK(publicKey), kid: "tags-smoke", alg: "EdDSA" };
+const idp = createServer((_req, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ keys: [jwk] })); });
+await new Promise<void>(resolve => idp.listen(0, "127.0.0.1", resolve));
+const origin = `http://127.0.0.1:${(idp.address() as import("node:net").AddressInfo).port}`;
+writeFileSync(join(stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${origin}/api/auth`, issuer: origin, audience: origin, jwksUri: `${origin}/jwks` }), { mode: 0o600 });
+const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(store, space))!, origin, "tags-owner");
 const channel = "labels.shared";
 const tag = "status:managed";
 const commands = Object.values(DISPLAY_LABEL_COMMANDS).sort();
-const stops: Array<() => Promise<unknown>> = [];
+const stops: Array<() => Promise<unknown>> = [() => new Promise<void>(resolve => idp.close(() => resolve()))];
+
+async function openPerson(service: Awaited<ReturnType<typeof startAuthService>>, events: string) {
+  const actor = "person";
+  const grant = grantActor(stateDir, { owner, actor, scope: [], allowSubscribe: [events], allowPublish: [] });
+  const bearer = async () => {
+    const idpToken = await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setSubject("tags-owner")
+      .setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime("10m").sign(privateKey);
+    const response = await fetch(`${service.url}/exchange`, {
+      method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service.cap}` },
+      body: JSON.stringify({ actor, idpToken }),
+    });
+    assert.equal(response.status, 200, "observer bearer exchange");
+    return (await response.json() as { token: string }).token;
+  };
+  const person = new CotalEndpoint({ space, servers, bearer, sentinelCreds, lifecycleUid: grant.lifecycleUid!,
+    card: { owner, actor, name: actor, kind: "agent" }, channels: [], consume: false, registerPresence: false, watchPresence: false });
+  person.on("error", error => console.error("tool approval observer:", error));
+  stops.push(() => person.stop());
+  await person.start();
+  return person;
+}
 
 async function openSeat(provisioner: CotalEndpoint, service: Awaited<ReturnType<typeof startAuthService>>,
-  actor: string, scope: string[], allowSubscribe: string[], parent?: string) {
+  actor: string, scope: string[], allowSubscribe: string[], parent?: string, allowPublish: string[] = []) {
   const lifecycleUid = mintLifecycleUid();
   const grant = await cotalAuthProvider.grantAgent({ store, dir: stateDir, space, broker: { server: servers }, owner, actor,
-    scope, allowSubscribe, allowPublish: [], parent, lifecycleUid, fresh: true, custody: { kind: "foreground" } });
+    scope, allowSubscribe, allowPublish, parent, lifecycleUid, fresh: true, custody: { kind: "foreground" } });
   await provisionAgentDurables(provisioner, { owner, actor, lifecycleUid }, { subscribe: [], allowSubscribe });
   const bearer = async () => {
     const response = await fetch(`${service.url}/exchange`, {
@@ -43,7 +75,7 @@ async function openSeat(provisioner: CotalEndpoint, service: Awaited<ReturnType<
     return token;
   };
   const config: AgentConfig = { space, servers, kind: "agent", name: actor, lifecycleUid, subscribe: [],
-    allowSubscribe, allowPublish: [], capabilities: scope, tls: false, userAuth: { owner, actor, sentinelCreds, bearer } };
+    allowSubscribe, allowPublish, capabilities: scope, tls: false, userAuth: { owner, actor, sentinelCreds, bearer } };
   const agent = new MeshAgent(config, {});
   agent.on("error", error => console.error("managed connector:", error));
   stops.push(() => agent.stop());
@@ -56,7 +88,7 @@ async function openSeat(provisioner: CotalEndpoint, service: Awaited<ReturnType<
   await client.connect(caller);
   await Promise.all([agent.start(), agent.waitUntilConnected()]);
   const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
-  return { agent, call, lifecycleUid };
+  return { agent, call, lifecycleUid, bearer };
 }
 
 type Seat = Awaited<ReturnType<typeof openSeat>>;
@@ -179,7 +211,8 @@ async function checkTagsTool(editor: Seat, noTags: Seat, writer: NatsConnection)
 try {
   const creds = await mintCreds(auth, newIdentity(), "provisioner");
   await setupSpaceStreams({ space, servers, creds });
-  await seedChannelRegistry({ space, servers, creds, file: { defaults: {}, channels: { [channel]: {} } } });
+  const events = eventChannel({ owner, actor: "editor" });
+  await seedChannelRegistry({ space, servers, creds, file: { defaults: {}, channels: { [channel]: {}, [events]: { replay: true } } } });
   const provisioner = new CotalEndpoint({ space, servers, creds, channels: [], consume: false, registerPresence: false,
     watchChannels: false, watchPresence: false, card: { name: "provisioner", kind: "endpoint" } });
   stops.push(() => provisioner.stop());
@@ -190,13 +223,16 @@ try {
   stops.push(() => service.close());
   const starter = grantActor(stateDir, { owner, actor: "starter", scope: ["spawn", "tags"], allowSubscribe: [channel], allowPublish: [] });
   const parent = `${starter.owner}.${starter.actor}`;
-  const editor = await openSeat(provisioner, service, "editor", ["tags"], [channel]);
+  const editor = await openSeat(provisioner, service, "editor", ["tags"], [channel], undefined, [events]);
   const noTags = await openSeat(provisioner, service, "no_tags", [], [channel], parent);
   const noRead = await openSeat(provisioner, service, "no_read", ["tags"], []);
   await checkGenericTools(editor, noTags, noRead);
   await checkManagedAuthority(provisioner, service);
   assert.ok(writer);
   await checkTagsTool(editor, noTags, writer);
+  const watcher = await openSeat(provisioner, service, "watcher", [], [events]);
+  await checkDisplayLabelEvents({ editor, watcher, space, servers, sentinelCreds, owner, channel, events, dir: fx.dir, check: suite.check });
+  await checkDisplayLabelPermissionPrompt(editor, await openPerson(service, events), channel, suite.check);
 } catch (error) {
   suite.check("managed connector fixture completed", false, error);
 } finally {
