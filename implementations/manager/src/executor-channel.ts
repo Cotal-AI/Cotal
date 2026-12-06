@@ -4,6 +4,8 @@ const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_TERMINAL_QUEUE_BYTES = 2 * 1024 * 1024;
 const MAX_CALLS = 256;
 const CALL_TIMEOUT_MS = 90_000;
+const PROBE_TIMEOUT_MS = 15_000;
+const HANDLE_CALLS = new Set(["spawn", "spawn-delegated", "adopt", "reserve"]);
 
 type Frame = { v: 1; kind: "call"; id: number; method: string; args: unknown[] }
   | { v: 1; kind: "reply"; id: number; result: unknown }
@@ -45,7 +47,13 @@ export function executorChannel(send: (frame: Frame, done: (error: Error | null)
       if (pending.size >= MAX_CALLS) return Promise.reject(new Error("Manager executor has too many active calls"));
       const request = ++id;
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => complete(new Error(`Manager executor ${method} did not confirm the result`)), CALL_TIMEOUT_MS);
+        // A live executor may still return an owned handle after the request deadline. Only
+        // channel loss can end the wait without a result; timing out here would orphan it.
+        const timer = HANDLE_CALLS.has(method) ? undefined : setTimeout(() => {
+          const error = new Error(`Manager executor ${method} did not confirm the result`);
+          if (method === "probe") fault(error);
+          else complete(error);
+        }, method === "probe" ? PROBE_TIMEOUT_MS : CALL_TIMEOUT_MS);
         const complete = (error?: Error, result?: unknown) => {
           clearTimeout(timer);
           pending.delete(request);
@@ -74,9 +82,11 @@ export function executorChannel(send: (frame: Frame, done: (error: Error | null)
         pending.get(request)?.(new ExecutorError(frame.code, frame.message));
         return;
       }
-      if (frame.kind !== "call" || typeof frame.method !== "string" || !Array.isArray(frame.args) || incoming >= MAX_CALLS)
-        return fault(new Error("Invalid or excess Manager executor calls"));
+      if (frame.kind !== "call" || typeof frame.method !== "string" || !Array.isArray(frame.args))
+        return fault(new Error("Invalid Manager executor call"));
       const { method, args } = frame;
+      if (method === "probe" && args.length === 0) { write({ v: 1, kind: "reply", id: request, result: true }); return; }
+      if (incoming >= MAX_CALLS) return fault(new Error("Excess Manager executor calls"));
       incoming++;
       void Promise.resolve().then(() => invoke(method, args)).then(
         result => { if (!closed) write({ v: 1, kind: "reply", id: request, result }); },

@@ -23,11 +23,16 @@ export async function startHostedExecutor(space: string, version: string): Promi
   const child = fork(join(dirname(identity.loadedEntry), "daemon", "manager-executor-entry.js"), [], {
     stdio: ["ignore", "inherit", "inherit", "ipc"], serialization: "advanced", execArgv: process.execArgv, env,
   });
-  const channel = executorChannel((frame, done) => { child.send(frame, done); }, () => child.kill("SIGTERM"));
+  const channel = executorChannel((frame, done) => { child.send(frame, done); }, () => child.kill("SIGKILL"));
   const runtime = executorRuntimeClient(channel.call, error => console.error(`Manager executor: ${error instanceof Error ? error.message : String(error)}`));
   let ready = false;
   let reportedExit = false;
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  const watch = () => {
+    watchdog = setTimeout(() => { void channel.call("probe").then(watch, () => child.kill("SIGKILL")); }, 5_000).unref();
+  };
   const closed = () => {
+    clearTimeout(watchdog);
     channel.close(new Error("The hosted Manager executor exited"));
     if (!ready || reportedExit) return;
     reportedExit = true;
@@ -44,6 +49,7 @@ export async function startHostedExecutor(space: string, version: string): Promi
     const boot = await channel.call("boot", space, identity) as { pid: number; version: string; runtime: Parameters<typeof runtime.runtime>[0] };
     if (boot.pid !== child.pid || boot.version !== version) throw new Error("The hosted Manager executor did not confirm its PID and version");
     ready = true;
+    watch();
     console.error(`manager execution: front pid ${process.pid} version ${VERSION}; executor pid ${boot.pid} version ${boot.version}`);
     return { ...executorConnectorClient(channel.call), defaultRuntime: runtime.runtime(boot.runtime), loadRuntime: runtime.loadRuntime };
   } catch (error) {

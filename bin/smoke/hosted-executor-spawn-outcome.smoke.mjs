@@ -20,6 +20,10 @@ try {
   await pending;
   assert.deepEqual(outcome, {handle: {id: 42}}, 'the late handle must still be delivered to the owner');
   assert.deepEqual(faults, []);
+  const failure = assert.rejects(channel.call('probe'), /probe did not confirm/);
+  mock.timers.tick(15_001);
+  await failure;
+  assert.equal(faults.length, 1, 'a connected executor that cannot answer its probe faults the channel');
   console.log('Executor returned the late spawn handle to its owner');
 } finally {
   channel.close(new Error('test completed'));
