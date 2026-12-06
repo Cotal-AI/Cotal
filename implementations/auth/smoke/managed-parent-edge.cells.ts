@@ -41,13 +41,13 @@ export async function checkManagedParentEdge(nc: NatsConnection, space: string, 
     const admission = readParentAdmission(dir, space, "spawn", subject);
     beforeCommit?.();
     return withManagedGrantTransaction(dir, tx => tx.grantManaged(child, false,
-      verified && admission && captureManagedParent(tx.read, space, child, { ...verified, grantOccurrence: admission.grantOccurrence }, false, assertWithinRunDelegation)));
+      verified && admission && captureManagedParent(tx.read, space, child, { ...verified, grantOccurrence: admission.grantOccurrence }, false, assertWithinRunDelegation, dir)));
   };
   const middle = await delegate(root, "intermediate");
   const leaf = await delegate(middle, "leaf");
   check("verified hosted grant stores its immediate parent and ceiling", findManagedActor(dir, owner, leaf.actor)?.originalDelegation?.parent.lifecycleUid === middle.lifecycleUid);
   const retained = () => withManagedGrantTransaction(dir, tx =>
-    assertManagedParentContinuity(tx.read, space, leaf.originalDelegation!, false, assertWithinRunDelegation));
+    assertManagedParentContinuity(tx.read, space, leaf.originalDelegation!, false, assertWithinRunDelegation, dir));
   retained();
   const legacy = await delegate(root, "legacy", false);
   check("alias-only grant carries no new edge", findManagedActor(dir, owner, legacy.actor)?.originalDelegation === undefined);

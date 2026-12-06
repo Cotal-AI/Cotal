@@ -10,6 +10,9 @@ import type { AuthorityClientOpts } from "./authority-client.js";
 import type { managedRetirementAuthority } from "./service-managed-retirement.js";
 import type { AuthAuthorityPlane } from "./service-plane-types.js";
 import type { OpenAuthAuthorityPlaneOptions } from "./service.js";
+import { assertIssuedDelegation, assertManagedParentContinuity, captureManagedParent, verifyIssuedSpawnDelegation } from "./managed-parent-edge.js";
+import { withIssuerSession, type IssuerSession, type IssuedSourceRef } from "@cotal-ai/core";
+import { readParentAdmission } from "./managed-parent-admission.js";
 
 /** What managedAgentAuthority reads from the authority-plane closure. Each is a closure constant
  *  or parameter bound once before the plane's operations are built, never reassigned. */
@@ -20,6 +23,7 @@ export interface ManagedAgentDeps {
   observeLegacyManagerGate: ReturnType<typeof managerGateReads>["observeLegacyManagerGate"];
   refuseIfFenced: () => void;
   issuerAuth: () => SpaceAuth;
+  composedSourceIsLive: (session: IssuerSession) => (source: IssuedSourceRef) => Promise<boolean>;
   takeObservedSpawnRequest: (subject: string, enrollment: { actor: string; tokenHash: string }) => Promise<boolean>;
   readRunStarterAdmission: (runId: string) => Promise<Awaited<ReturnType<typeof readRunAdmission>>["admission"]>;
   deprovisionManagedFootprint: (owner: string, actor: string, lifecycleUid: string, memberChannels: string[]) => Promise<void>;
@@ -97,6 +101,21 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
         });
         const { enabled } = await resolvePluginChannelState(space);
         const allowSubscribe = resolveReadAcl(subscribe, t.allowSubscribe, enabled);
+        const grant = { owner, actor: t.actor, scope: t.capabilities ?? [], allowSubscribe,
+          allowPublish: t.allowPublish ?? [], ...(t.role !== undefined ? { role: t.role } : {}) };
+        const candidate = spawner?.proof;
+        const association = candidate && (candidate.occurrence.kind === "issued-spawn"
+          ? readParentAdmission(opts.dir, space, "spawn", candidate.occurrence.subject)
+          : readParentAdmission(opts.dir, space, "run", candidate.occurrence.admissionDigest));
+        const proof = association && candidate && association.owner === candidate.caller.owner && association.actor === candidate.caller.actor &&
+          association.lifecycleUid === candidate.caller.uid ? { ...candidate, grantOccurrence: association.grantOccurrence } : undefined;
+        if (proof?.occurrence.kind === "issued-spawn") {
+          const subject = proof.occurrence.subject;
+          await withIssuerSession({ servers: server, space, auth: issuerAuth(), tls: false }, session =>
+            verifyIssuedSpawnDelegation(session.store, deps.composedSourceIsLive(session), space, proof.caller, subject, grant, enabled));
+        } else if (proof && spawner?.run) {
+          assertIssuedDelegation(space, proof.caller, spawner.run.ceiling, grant, enabled);
+        }
         // ONE synchronous transaction for the read, the decision and the write, so an
         // enrollment in another process (or a provider grant) cannot land between them.
         const decided = withManagedGrantTransaction(opts.dir, (tx) => {
@@ -120,6 +139,7 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
           // first answer, and provisioning would restore what it took away.
           if (held !== undefined) {
             assertWithinSpawnerGrant(opts.dir, held, "spawn", enabled);
+            if (held.originalDelegation) assertManagedParentContinuity(tx.read, space, held.originalDelegation, enabled, assertWithinRunDelegation, opts.dir);
             return { lifecycleUid: held.lifecycleUid!, row: held, wrote: false };
           }
           if (spawner === undefined)
@@ -133,20 +153,16 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
           // A fresh uid is never one a retirement tombstoned, and only the host can make that
           // promise. The grant's envelope walk refuses an over-wide request before any durable exists.
           const lifecycleUid = mintLifecycleUid();
-          const row = tx.grantManaged({
-            owner,
-            actor: t.actor,
-            scope: t.capabilities ?? [],
-            allowSubscribe,
-            allowPublish: t.allowPublish ?? [],
+          const child = {
+            ...grant,
             ...(t.eventPayloads === false || opts.eventPayloadsWithheld === true ? { eventPayloads: false as const } : {}),
-            ...(t.role !== undefined ? { role: t.role } : {}),
             ...(t.label !== undefined ? { label: t.label } : {}),
             parent: spawner.parent,
             lifecycleUid,
             tokenHash: t.tokenHash,
             custody,
-          }, enabled);
+          };
+          const row = tx.grantManaged(child, enabled, proof && captureManagedParent(tx.read, space, child, proof, enabled, assertWithinRunDelegation, opts.dir));
           return { lifecycleUid, row, wrote: true };
         });
         const { lifecycleUid, row } = decided;
