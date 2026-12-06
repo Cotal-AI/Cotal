@@ -19,8 +19,11 @@ const mappedScript = [
 const powershell = (script, path) => ['powershell', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, COTAL_PROBE_PATH: path } }];
 const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/** The owner SID of a path, as the product's access check reads it. */
+export const pathOwner = target => execFileSync(...powershell(ownerScript, target)).trim();
+
 /** The drive root the cell stays on must be owned by Network Service, or the product has nothing to refuse. */
-export function foreignRootApplicability(path, read = target => execFileSync(...powershell(ownerScript, target)).trim()) {
+export function foreignRootApplicability(path, read = pathOwner) {
   const drive = win32.parse(path).root;
   const owner = read(drive);
   return { drive, owner, applicable: owner === NETWORK_SERVICE };

@@ -70,6 +70,8 @@ product coordinates:
 | Existing project `.cotal` trust across `status`, foreground `spawn`, background Manager `spawn --detach`, prepared spaces, symlinks and untrusted-project refusals on all three platforms, from the frozen predecessor and from pinned 0.182.1 | 6 |
 | Windows npm self-update from pinned source 0.182.1 on a drive root another account owns, refused and rolled back | 1 |
 | Windows npm self-update from pinned source 0.182.1 with a config folder the Users group may delete from, refused and rolled back | 1 |
+| Windows npm self-update from pinned source 0.183.0 with the connector storage folder owned by Administrators: the update makes the account its owner and completes | 1 |
+| The same with the folder owned by another account, or owned by Administrators and writable by the Users group: the update refuses with a sentence naming the folder's owner and changes nothing | 2 |
 | The target release's own manual updater to a synthetic next version, with the service installed, on all three platforms | 3 |
 | The target release's own manual updater to a synthetic next version after stopping the installed native service, on all three platforms | 3 |
 | POSIX manual updater to a synthetic next version with the recorded user service disabled (`systemctl --user disable --now` on Linux, `launchctl disable` + `launchctl bootout` on macOS), staying stopped and reporting `service is disabled; not started` | 2 |
@@ -274,7 +276,7 @@ Both public latest resolutions must match the frozen target. The published next-
 explicit paired synthetic target while retaining the public source bytes. If a newer release supersedes
 the frozen public target, the cell fails rather than certifying the wrong version.
 
-Each cell runs in a fresh disposable hosted runner. The release matrix admits up to 56 required
+Each cell runs in a fresh disposable hosted runner. The release matrix admits up to 58 required
 product cells concurrently. GitHub runner availability still controls when a job starts. The six native builders
 retain their separate concurrency limit. Artifact timestamps record actual durations; neither the
 workflow limit nor the per-job timeout is a publication-time guarantee.

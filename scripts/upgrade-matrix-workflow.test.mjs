@@ -19,7 +19,7 @@ const program = summary.split("<<'NODE'\n")[1].split('\nNODE')[0];
 test('all required release coordinates fit in the concurrency budget without waiting for macOS', () => {
   const plan = planRelease({ inputs: { phase: 'candidate', source_sha: 'a'.repeat(40), target_version: '0.195.1', profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion: '0.195.0' });
   const cells = workflow.jobs['release-cells'];
-  assert.equal(plan.matrix.include.length, 56);
+  assert.equal(plan.matrix.include.length, 59);
   assert.equal(cells.strategy['max-parallel'], plan.matrix.include.length);
   assert.deepEqual(cells.needs, ['select', 'release-pack', 'release-next']);
   assert.equal(cells.strategy['fail-fast'], false);
@@ -43,7 +43,7 @@ test('paired next-hop builders are explicit in both phases and stamp B and C bef
   assert(!next.steps.some(step => step.run?.includes('pnpm --workspace-concurrency 3 build')));
   assert(next.steps.some(step => step.run?.includes('node scripts/pack-candidate-next.mjs --source-root')));
   assert(next.steps.some(step => step.run?.includes('--offset 2000')));
-  assert.equal(workflow.jobs['release-cells'].strategy['max-parallel'], 56);
+  assert.equal(workflow.jobs['release-cells'].strategy['max-parallel'], 59);
   for (const job of ['release-native', 'release-pack', 'release-next']) assert(workflow.jobs[job]);
 });
 test('Corepack Node fallback runs on the frozen source independently of the upgrade coordinates', () => {
@@ -1025,4 +1025,21 @@ test('the census grades the ACL rollback cell on its own rows and not on the dri
   assert.equal(grade(acl, driveRows), false, 'drive-root rows do not satisfy the ACL cell');
   for (const missing of aclRows) assert.equal(grade(acl, aclRows.filter(name => name !== missing)), false, `the ACL cell needs: ${missing}`);
   assert.equal(grade({ windowsRollbackAcl: true }, aclRows), false, 'only a rollback cell can pass');
+});
+
+test('the census grades each owner repair case on its own rows', () => {
+  const summary = workflow.jobs['release-summary'].steps.find(step => step.name === 'Verify expected coordinate census and assertion contract').run;
+  const start = summary.indexOf("'windows-owner-repair':");
+  const expression = summary.slice(start, summary.indexOf("'windows-rollback':", start)).replace(/^'windows-owner-repair':\s*/, '').replace(/,\s*$/, '');
+  const grade = (cell, passedRows) => new Function('cell', 'ok', `return (${expression});`)(cell, name => passedRows.includes(name));
+  const repair = ['folder made as the case requires', 'update completed', 'selected CLI is the target', 'no paused recovery record and status exits zero', 'folder owner is now the account', 'access list unchanged', 'owner change reported'];
+  const refuse = ['folder made as the case requires', 'update refused with the approved sentence', 'owner and access list unchanged', 'previous version restored and reconciled', 'no owner change reported'];
+  const repairCell = { windowsOwnerRepair: true, windowsOwnerRepairMode: 'repair' }, refuseCell = { windowsOwnerRepair: true, windowsOwnerRepairMode: 'other-owner' };
+  assert.equal(grade(repairCell, repair), true);
+  assert.equal(grade(refuseCell, refuse), true);
+  assert.equal(grade(repairCell, refuse), false, 'refusal rows do not satisfy the repair case');
+  assert.equal(grade(refuseCell, repair), false, 'repair rows do not satisfy a refusal case');
+  for (const missing of repair) assert.equal(grade(repairCell, repair.filter(name => name !== missing)), false, `repair needs: ${missing}`);
+  for (const missing of refuse) assert.equal(grade(refuseCell, refuse.filter(name => name !== missing)), false, `refusal needs: ${missing}`);
+  assert.equal(grade({ windowsOwnerRepairMode: 'repair' }, repair), false, 'only an owner repair cell can pass');
 });
