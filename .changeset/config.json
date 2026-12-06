@@ -44,6 +44,7 @@
   },
   "ignore": [
     "@cotal-ai/example-01-lateral-coordination",
-    "@cotal-ai/example-02-self-improving-console"
+    "@cotal-ai/example-02-self-improving-console",
+    "@cotal-ai/reference-direct-store"
   ]
 }
