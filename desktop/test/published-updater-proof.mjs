@@ -91,6 +91,8 @@ async function fixtureHelpers() {
   cpSync(join(runtime, 'node_modules'), join(root, 'node_modules'), { recursive: true });
   const kit = join(root, 'smoke-kit');
   cpSync(join(repo, 'packages/smoke-kit'), kit, { recursive: true });
+  mkdirSync(join(scratch, 'scripts'));
+  cpSync(join(repo, 'scripts/mutation-command-safety.mjs'), join(scratch, 'scripts/mutation-command-safety.mjs'));
   symlinkSync(kit, join(root, 'node_modules/@cotal-ai/smoke-kit'), windows ? 'junction' : 'dir');
   for (const name of ['_fixture-space.mjs', '_fixture-seat.mjs']) cpSync(join(repo, 'bin/smoke', name), join(root, name));
   const workspace = await import(pathToFileURL(join(root, 'node_modules/@cotal-ai/workspace/dist/index.js')).href);
