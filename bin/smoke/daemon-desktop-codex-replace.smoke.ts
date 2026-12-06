@@ -54,7 +54,7 @@ const bridgeDiagnostics = `data:text/javascript,${encodeURIComponent(`
   setInterval(() => console.error('[Codex smoke preload] active resources', resources()), 15_000).unref();
 `)}`;
 
-async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, label: string, options: { replace?: true; inventory?: true; resume?: true; fault?: string; skipInstaller?: true; completed?: true } = {}): Promise<Frame[]> {
+async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, label: string, options: { replace?: true; inventory?: true; resume?: true; fault?: string; skipInstaller?: true; completed?: true; separate?: true } = {}): Promise<Frame[]> {
   const { replace, inventory, resume, fault, skipInstaller, completed } = options;
   console.log(`[Codex smoke] ${label}: starting bridge`);
   // Service planning validates process.execArgv for the scheduled task. Keep the smoke preload out of it.
@@ -64,7 +64,7 @@ async function request(census: Awaited<ReturnType<typeof watchCodexProcesses>>, 
   });
   const exited = once(child, "exit");
   assert.ok(child.pid, "The Codex installer bridge did not start");
-  const checked = census.inspect(label, child.pid, startedAt, exited, resume || fault || skipInstaller ? "absent" : replace ? "required" : undefined);
+  const checked = census.inspect(label, child.pid, startedAt, exited, resume || fault || skipInstaller || options.separate ? "absent" : replace ? "required" : undefined);
   const drained = once(child.stderr, "end");
   child.stdin.end(JSON.stringify(inventory ? { op: "agent-apps" } : { op: "agent-app-install", name: "codex", ...(replace ? { replace } : {}) }) + "\n");
   child.stderr.pipe(process.stderr, { end: false });
@@ -118,7 +118,7 @@ async function seedNpmConflict() {
 }
 
 let census: Awaited<ReturnType<typeof watchCodexProcesses>> | undefined;
-try {
+proof: try {
   mkSecretDir(root);
   mkSecretDir(daemonHome);
   for (const dir of [env.HOME!, env.COTAL_HOME!, env.XDG_CONFIG_HOME!, env.APPDATA!, env.TEMP!, bin]) mkdirSync(dir, { recursive: true });
@@ -147,17 +147,34 @@ try {
   assert.equal(mismatch?.error?.native?.code, "CODEX_REPLACE_FAILED");
   assert.equal(mismatch?.error?.native?.detail?.recovery, "check-again");
 
-  writeFileSync(extra, "keep this file");
-  const refusalFrames = await request(census, "2: unrelated file", { replace: true });
-  const refused = refusalFrames.at(-1)!;
-  assert.equal(refused.ok, false);
-  assert.equal(refused.error?.native?.code, "CODEX_REPLACE_FAILED", JSON.stringify(refused));
-  assert.equal(refused.error?.native?.detail?.recovery, "folder");
-  assert.match(refused.error?.native?.detail?.output ?? "", /Refusing to replace non-empty directory/);
-  assert.equal(readFileSync(extra, "utf8"), "keep this file");
-  assert.ok(!refusalFrames.some(frame => frame.line === "Replacing the older Codex installation…"), "the real installer refused before asking for approval");
-  assert.ok(!existsSync(join(env.COTAL_HOME!, "codex-replacement.json")), "an installer that never asks for approval leaves no journal");
-  rmSync(extra);
+  if (process.env.CODEX_SMOKE_PRESERVE_FILES === "1") {
+    writeFileSync(extra, "keep this file");
+    const extraBefore = lstatSync(extra, { bigint: true });
+    const refusalFrames = await request(census, "2: unrelated file", { replace: true, separate: true });
+    const refused = refusalFrames.at(-1)!;
+    assert.equal(readFileSync(extra, "utf8"), "keep this file", "Unrelated file must stay at its original path");
+    const extraAfter = lstatSync(extra, { bigint: true });
+    assert.equal(extraAfter.mtimeNs, extraBefore.mtimeNs);
+    assert.equal(extraAfter.birthtimeNs, extraBefore.birthtimeNs);
+    assert.equal(extraAfter.ino, extraBefore.ino);
+    assert.equal(refused.ok, true, `Codex update must finish without manual file sorting: ${JSON.stringify(refused)}`);
+    assert.match(refused.result?.app?.version ?? "", /^\d+\.\d+\.\d+/);
+    const apps = (await request(census, "inventory after preserving unrelated file", { inventory: true })).at(-1)?.result?.apps;
+    assert.equal(apps?.find(app => app.name === "codex")?.version, refused.result?.app?.version);
+    const selectionFile = join(env.COTAL_HOME!, "codex-selection.json");
+    const selected = JSON.parse(readFileSync(selectionFile, "utf8"));
+    assert.match(selected.executable, /\\cotal-standalone-[A-Za-z0-9]{6}\\bin\\codex\.exe$/);
+    assert.equal(dirname(dirname(dirname(selected.executable))), dirname(bin));
+    assert.equal(readFileSync(join(bin, "codex.exe"), "utf8"), "old Codex fixture");
+    assert.equal(readFileSync(join(bin, "rg.exe"), "utf8"), "old ripgrep fixture");
+    const accountPath = await windowsApplicationPath();
+    console.log(`[Codex smoke] normal terminal selects ${resolveOnPath("codex", { ...env, PATH: accountPath }) ?? "nothing"}`);
+    const replay = await request(census, "repeat separate installation", { replace: true, resume: true, completed: true });
+    assert.equal(replay.at(-1)?.result?.app?.version, refused.result?.app?.version);
+    assert.equal(JSON.parse(readFileSync(selectionFile, "utf8")).executable, selected.executable);
+    console.log("[Codex smoke] Update finished and unrelated file remains in place");
+    break proof;
+  }
 
   const approvalJournal = join(env.COTAL_HOME!, "codex-replacement.json");
   const standalone = join(env.CODEX_HOME!, "packages", "standalone");
@@ -167,7 +184,7 @@ try {
     ["unrelated sharing violation", `The process cannot access '${join(standalone, "current")}' because it is being used by another process.`, undefined, /stopped before completing/],
     ["sibling sharing violation", `The process cannot access '${bin}.backup.1' because it is being used by another process.`, undefined, /stopped before completing/],
     ["visible folder sharing violation", "The process cannot access the file because it is being used by another process.", undefined, /Close any running Codex/],
-    ["visible folder is non-empty", `Refusing to replace non-empty directory at ${bin.toUpperCase()} with a junction.`, "folder", /Move any unrelated files/],
+    ["visible folder is non-empty", `Refusing to replace non-empty directory at ${bin.toUpperCase()} with a junction.`, undefined, /The installer stopped before finishing/],
   ] as const) {
     const result = (await request(census, label, { replace: true, fault: interruptionPreload("before-swap", "", approvalJournal, line) })).at(-1);
     assert.equal(result?.error?.native?.code, "CODEX_REPLACE_FAILED");
