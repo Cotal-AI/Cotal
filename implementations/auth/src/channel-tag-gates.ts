@@ -1,8 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
-import { isChannelTagName, isChannelTagValue } from "./channel-tag-input.js";
+import type { TagEffectDomain } from "./channel-tag-effect-domain.js";
+import { analyzeChannelTagEffects } from "./channel-tag-effects.js";
+import { consultsChannelTag, readTagRule, type TagActor, type TagRule } from "./channel-tag-match.js";
 import { rowObject, type AssignmentRecord, type ChannelTagPolicy } from "./channel-tag-policy.js";
-import { isPersonId, type PersonId, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
-import { boundedTagReference, isRuleId, type ChannelTagTerminal, type RuleIdentity } from "./channel-tag-terminal.js";
+import { type PersonId, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
+import { boundedTagReference, type ChannelTagTerminal, type RuleIdentity } from "./channel-tag-terminal.js";
 
 type Fact = boolean | null;
 type BaseSupport = {
@@ -11,10 +13,6 @@ type BaseSupport = {
 };
 export type DecisionCut = { snapshot: RegistrationSnapshot; writer: Standing; channel: string; tag: string; registrationCeiling: string;
   key: string; attempt: string };
-type Rule = RuleIdentity & {
-  action: string; side: "subject" | "object"; reach: "all-eligible" | "future-owner-agents";
-  target: string; tags: string[]; except: string[]; trustedOwners: PersonId[]; forbid: boolean;
-};
 type Visibility = "visible" | "absent" | "unknown";
 type Projection = { visibility: "visible"; ceiling: string } | { visibility: Exclude<Visibility, "visible"> };
 
@@ -27,36 +25,23 @@ export interface ChannelTagDecisionEvidence {
   historicalOwner(row: AssignmentRecord, cut: DecisionCut): Fact;
   retirement(writer: string, cut: DecisionCut): Fact;
   ruleInventory(cut: DecisionCut): Fact;
-  delegationFacts(rule: Rule, cut: DecisionCut): { recordedSideAuthority: Fact; entireReachAuthority: Fact; eligibleFutureReachAuthority: Fact };
+  delegationFacts(rule: TagRule, cut: DecisionCut): { recordedSideAuthority: Fact; entireReachAuthority: Fact; eligibleFutureReachAuthority: Fact };
   readRule(rule: RuleIdentity, cut: DecisionCut, decisionCeiling: string): Fact;
   baseSupport(cut: DecisionCut): BaseSupport;
   decisionVisibility(cut: DecisionCut, ceiling: string): Visibility;
   reportScope(cut: DecisionCut, decisionCeiling: string): { registration: Fact; decision: Fact; current: Fact };
   firstFormGeneration(cut: DecisionCut, preliminaryPosition: number): string | null;
+  effectDomain?(cut: DecisionCut): TagEffectDomain | null;
 }
 
 type GateResult = ChannelTagTerminal | "unresolved";
-type RecordedWriter = { kind: "agent"; id: string } | { kind: "person"; id: PersonId };
-
-function readRuleRecord(id: string, record: string): Rule | undefined {
-  const value = rowObject(record);
-  if (!value || value.v !== 1 || Object.keys(value).some((key) => !["v", "incarnation", "action", "side", "reach", "target", "tags", "except", "trustedOwners", "forbid"].includes(key))
-    || (value.forbid !== undefined && typeof value.forbid !== "boolean")
-    || !isRuleId(id) || !boundedTagReference(value.incarnation) || !boundedTagReference(value.action)
-    || (value.side !== "subject" && value.side !== "object") || (value.reach !== "all-eligible" && value.reach !== "future-owner-agents")
-    || !isChannelTagName(value.target) || !Array.isArray(value.tags) || !value.tags.every(isChannelTagValue)
-    || !Array.isArray(value.except) || !value.except.every(isChannelTagValue)
-    || !Array.isArray(value.trustedOwners) || !value.trustedOwners.every(isPersonId)) return undefined;
-  const { incarnation, action, side, reach, target, tags, except, trustedOwners } = value;
-  return { id, incarnation, action, side, reach, target, tags, except, trustedOwners, forbid: value.forbid === true };
-}
 
 function assignmentEdit(cut: DecisionCut, evidence: ChannelTagDecisionEvidence, rows: ChannelTagPolicy["assignments"], owner: PersonId) {
   if (!rows) return "unknown";
-  let sameOwner: RecordedWriter | undefined;
+  let sameOwner: TagActor | undefined;
   for (const row of rows) {
     if (row.object.kind !== "channel" || row.object.id !== cut.channel || row.tag !== cut.tag) continue;
-    const recorded = JSON.parse(row.record) as { writerOwner?: PersonId; addedBy: RecordedWriter };
+    const recorded = JSON.parse(row.record) as { writerOwner?: PersonId; addedBy: TagActor };
     if (recorded.writerOwner === undefined && evidence.historicalOwner(row, cut) !== true) return "unknown";
     if (isDeepStrictEqual(row.owner, owner)) sameOwner = recorded.addedBy;
   }
@@ -72,11 +57,12 @@ function ruleConsultation(policy: ChannelTagPolicy, cut: DecisionCut, evidence: 
   let complete = policy.rules !== null && evidence.ruleInventory(cut) === true;
   let blocker: RuleIdentity | undefined;
   let consultingRead = false;
+  const parsed: TagRule[] = [];
   for (const row of policy.rules ?? []) {
-    const rule = readRuleRecord(row.id, row.record);
+    const rule = readTagRule(row.id, row.record);
     if (!rule) { complete = false; continue; }
-    if (rule.target !== cut.channel || !rule.trustedOwners.some((trusted) => isDeepStrictEqual(trusted, owner))
-      || (!rule.tags.includes(cut.tag) && !rule.except.includes(cut.tag))) continue;
+    parsed.push(rule);
+    if (!consultsChannelTag(rule, cut.channel, cut.tag, owner)) continue;
     if (rule.action === "read") consultingRead = true;
     if (!actualEdit) continue;
     const facts = evidence.delegationFacts(rule, cut);
@@ -87,12 +73,12 @@ function ruleConsultation(policy: ChannelTagPolicy, cut: DecisionCut, evidence: 
       blocker = { id: rule.id, incarnation: rule.incarnation };
     }
   }
-  return { blocker, complete, consultingRead };
+  return { blocker, complete, consultingRead, parsed };
 }
 
 export function isFrozenRulePresent(policy: ChannelTagPolicy, identity: RuleIdentity): boolean {
   const row = policy.rules?.find((item) => item.id === identity.id);
-  return !!row && readRuleRecord(row.id, row.record)?.incarnation === identity.incarnation;
+  return !!row && readTagRule(row.id, row.record)?.incarnation === identity.incarnation;
 }
 
 function countOwnerAssignments(policy: ChannelTagPolicy, cut: DecisionCut, evidence: ChannelTagDecisionEvidence, owner: PersonId) {
@@ -155,5 +141,8 @@ export function selectTagGates(policy: ChannelTagPolicy, cut: DecisionCut, evide
   const consultation = rules ?? ruleConsultation(policy, cut, evidence, owner, projection.ceiling, false);
   if (!consultation.complete || !consultation.consultingRead || !supported(evidence.baseSupport(cut))) return stop("K");
   if (edit === "unchanged") return { ...projected, kind: "unchanged" };
-  throw new Error("ChannelTagGate4Unavailable: whole-effect proof is required for an actual edit");
+  if (!evidence.effectDomain) throw new Error("ChannelTagGate4Unavailable: no whole-policy producer is configured");
+  const analysis = analyzeChannelTagEffects(policy, cut, evidence, evidence.effectDomain(cut), consultation.parsed, owner);
+  if (typeof analysis === "string") return stop("K");
+  throw new Error("ChannelTagGate4Unavailable: withdrawal, attribution and profile closure are required", { cause: analysis });
 }
