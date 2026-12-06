@@ -39,6 +39,7 @@ function verifyStream(info: StreamInfo, identity: SpaceStoreIdentity, stream: st
   if (config.name !== stream || config.subjects?.length !== 1 || config.subjects[0] !== subject || config.storage !== "file"
     || config.retention !== "limits" || config.discard !== "new" || config.max_age !== 0 || config.allow_msg_ttl
     || config.max_msgs !== -1 || config.max_bytes !== -1 || config.max_msgs_per_subject < 2 || config.no_ack
+    || !Number.isSafeInteger(config.max_msg_size) || config.max_msg_size <= 0 || config.sealed
     || !config.deny_delete || !config.deny_purge || config.allow_rollup_hdrs || config.mirror || config.sources?.length
     || config.subject_transform || config.republish) {
     throw new Error("ChannelTagStoreUnsupported: the stream cannot retain the private ordered head");
@@ -69,6 +70,7 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
     unavailable,
     verifyStream(info) {
       if (nc.info?.server_id !== server || nc.isClosed()) throw new ChannelTagStoreUnavailable("broker connection identity changed");
+      if (info.config.max_msg_size > (nc.info?.max_payload ?? 0)) throw new Error("ChannelTagStoreUnsupported: head limit exceeds the broker payload limit");
       verifyStream(info, identity, stream, subject);
     },
     verifyHead(raw) {
@@ -113,6 +115,9 @@ function assignmentKey(row: unknown): string | undefined {
   if ((kind === "channel" ? !isChannelTagName(id) : kind !== "agent" || !isAgentId(id)) || !isChannelTagValue(row.tag)) return undefined;
   const record = rowObject(row.record);
   if (record?.v !== 1 || !object(record.object) || record.object.kind !== kind || record.object.id !== id || record.tag !== row.tag
+    || typeof record.addedAt !== "number" || !Number.isSafeInteger(record.addedAt) || record.addedAt < 0 || !object(record.addedBy)
+    || (record.addedBy.kind === "person" ? !isPersonId(record.addedBy.id)
+      : record.addedBy.kind !== "agent" || !isAgentId(record.addedBy.id))
     || (record.writerOwner !== undefined && JSON.stringify(record.writerOwner) !== JSON.stringify(row.owner))) return undefined;
   return JSON.stringify([kind, id, row.tag, row.owner]);
 }

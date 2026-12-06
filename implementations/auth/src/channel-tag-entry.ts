@@ -164,11 +164,12 @@ async function create(authority: EntryAuthority, request: Scope, writer: Standin
     const attempt = globalThis.crypto.randomUUID();
     const row: Registration = { v: 1, operationId: id, writer, input, ceiling, selectedAt: head.now!, attempt, owner: authority.owner, fence: head.fence };
     const store = authority.store;
+    const requester = structuredClone(request.requester);
     const result = await store.append(snapshot, { ...head, registrations: { ...head.registrations, [coordinate]: row } });
     if (result === "landed") {
       const original: Registered = { kind: "registered", attempt, key: coordinate, writer, requester: request.requester, transportId: request.transportId };
       firstCreators.set(original, { authority, store, row: structuredClone(row), predecessor: snapshot.revision,
-        request: { requester: structuredClone(request.requester), transportId: request.transportId } });
+        request: { requester, transportId: request.transportId } });
       return original;
     }
     if (result === "unavailable") return handoff(authority, request, phase, () => "V");

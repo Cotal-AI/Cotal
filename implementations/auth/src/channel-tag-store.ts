@@ -137,6 +137,15 @@ export function openChannelTagEntryStore(options: {
       return { head, revision: message.seq, indexProved: provedIndex(head) };
     },
     async append(snapshot, head) {
+      if (options.pinned) {
+        try {
+          const info = await options.manager.streams.info(stream);
+          options.pinned.verifyStream(info);
+          options.pinned.verifyHead(head);
+          if (info.state.last_seq > snapshot.revision) return "moved";
+          options.pinned.verifyPosition(info, snapshot.revision, snapshot.head);
+        } catch { return "unavailable"; }
+      }
       try {
         const revision = await options.kv.update(channelTagHeadKey, JSON.stringify(head), snapshot.revision);
         return integer(revision) && revision > snapshot.revision ? "landed" : "unknown";

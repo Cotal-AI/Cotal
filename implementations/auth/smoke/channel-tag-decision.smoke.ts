@@ -207,8 +207,11 @@ async function pinnedEvidenceGaps(f: Fixture, original: Creator) {
   assert.deepEqual(rulesUnknown?.policy.assignments, policy.assignments);
   await assert.rejects(() => decide(f, original, rulesUnknown), /ChannelTagGate1Unavailable/);
   assertAfter(before, await f.read(), original, {});
+  await f.editFixtureHead((head) => ({ ...head, policy: { ...policy, assignments: [policy.assignments[0], policy.assignments[0]] } }));
+  assert.equal((await pin(f))?.policy.assignments, null, "duplicate owner/object/tag coordinates are unproved");
   await f.editFixtureHead((head) => ({ ...head, policy: { ...policy, revision: "9007199254740994" } }));
   const moved = await f.read();
+  assert.equal((await pin(f))?.revision, "9007199254740994");
   await assert.rejects(() => decide(f, original, rulesUnknown), /ChannelTagBasisMoved/);
   assertAfter(moved, await f.read(), original, {});
   await f.editFixtureHead((head) => ({ ...head, policy: { ...policy, revision: "9007199254740992" } }));
