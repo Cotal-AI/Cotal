@@ -57,7 +57,7 @@ type Scenario = {
   previous?: ReturnType<typeof assignment>;
   nowBefore?: Fact[];
   nowAfter?: Fact[];
-  stop?: "K" | "B" | "Zs" | "Zt" | "W" | "S";
+  stop?: "K" | "B" | "Q" | "Zs" | "Zt" | "W" | "S";
   consulted?: readonly string[];
   windowEnd?: number;
   guarantee?: NonNullable<ChannelTagDecisionEvidence["tagGuarantee"]>;

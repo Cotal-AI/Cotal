@@ -120,6 +120,16 @@ async function nonReadSupport(broker: HostedAuthFixture, account: HostedAuthAcco
   await exercise(broker, account, { ...seed, removable: ["retained-post"], guarantee: G4Only, stop: "K" });
 }
 
+async function ownerQuota(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const channel = { kind: "channel", id: "build" } as const;
+  const assigned = Array.from({ length: 64 }, (_, idx) => `seed:${idx}`);
+  const otherOwner = assigned.map((tag) => assignment(channel, tag, bob, bob.id));
+  const own = assigned.map((tag) => assignment(channel, tag, alice));
+  const seed = { ...mediated, rules: [rule("01")], nowAfter: [ownerRead, workerRead] };
+  await exercise(broker, account, { ...seed, assignments: [...otherOwner, ...own.slice(1)] });
+  await exercise(broker, account, { ...seed, assignments: [...otherOwner, ...own], stop: "Q", guarantee: G4Only });
+}
+
 export const finalReadyCells = [
   ["13 final exact, category-any and prefix", values],
   ["13 final equal, unequal and absent peer values", sameOwnerJoin],
@@ -130,4 +140,5 @@ export const finalReadyCells = [
   ["17 final forbid defeats direct and launch grants in both orders", forbidWins],
   ["17 final controller admission and inherited forbids (OWNER CHOICE 6)", chosenForbids],
   ["18(c) final consulting non-read with lawful support controls", nonReadSupport],
+  ["R22 final ready at 63 in the owner slice, quota at 64", ownerQuota],
 ] as const;
