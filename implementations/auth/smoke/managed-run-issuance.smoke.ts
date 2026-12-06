@@ -226,7 +226,12 @@ try {
     agentBearerExchangeUrl: service.publicUrl!,
     enrollManagedAgent: async ({ target, spawn }) => {
       const request = remote.remoteManagedAgentEnrollmentRequest(state, "cli", proof, registered.processEpoch, target, spawn);
-      return remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
+      const enrolled = remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
+      if (target.actor === "attested") {
+        const retried = remote.remoteManagedAgentEnrollmentMaterial(await post("/manager-service-authority", { idpToken, request }), request);
+        assert.equal(retried.lifecycleUid, enrolled.lifecycleUid);
+      }
+      return enrolled;
     },
     runHosting: { ...runHosting, issueOperator: async (args) => {
       if (args.runId === undefined) {
