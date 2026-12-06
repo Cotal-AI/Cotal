@@ -2,6 +2,28 @@ use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::{Command, Stdio};
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct TerminalAvailability(std::sync::Mutex<Option<bool>>);
+
+#[cfg(target_os = "linux")]
+impl TerminalAvailability {
+    fn get(&self, probe: impl FnOnce() -> bool) -> bool {
+        let mut cached = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        *cached.get_or_insert_with(probe)
+    }
+
+    fn refresh<T>(&self, probe: impl FnOnce() -> Option<T>) -> Option<T> {
+        let mut cached = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let terminal = probe();
+        *cached = Some(terminal.is_some());
+        terminal
+    }
+}
+
+#[cfg(target_os = "linux")]
+static TERMINAL_AVAILABILITY: TerminalAvailability = TerminalAvailability(std::sync::Mutex::new(None));
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn desktop_environment(command: &mut Command) -> &mut Command {
     command.env_clear().envs(std::env::vars_os().filter(|(key, _)| ["PATH", "HOME", "USER", "LOGNAME", "LANG", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CURRENT_DESKTOP", "DBUS_SESSION_BUS_ADDRESS"].iter().any(|allowed| key == *allowed)))
@@ -21,7 +43,7 @@ fn linux_terminal() -> Option<std::path::PathBuf> {
 
 pub(crate) fn available() -> bool {
     #[cfg(target_os = "linux")]
-    { linux_terminal().is_some() }
+    { TERMINAL_AVAILABILITY.get(|| linux_terminal().is_some()) }
     #[cfg(not(target_os = "linux"))]
     { cfg!(target_os = "macos") }
 }
@@ -54,7 +76,7 @@ pub(crate) fn launch(argv: &[String]) -> Result<(), String> {
     return Err("No supported default terminal is available.".into());
     #[cfg(target_os = "linux")]
     let mut command = {
-        let terminal = linux_terminal().ok_or("No supported default terminal is available.")?;
+        let terminal = TERMINAL_AVAILABILITY.refresh(linux_terminal).ok_or("No supported default terminal is available.")?;
         let mut command = Command::new(terminal);
         command.args(linux_args(argv));
         command
@@ -95,6 +117,17 @@ pub(crate) fn launch(argv: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_availability_reads_once_and_refreshes_after_launch_attempt() {
+        let cache = TerminalAvailability::default();
+        assert!(cache.get(|| true));
+        assert!(cache.get(|| panic!("repeated status must not start a terminal probe")));
+        assert_eq!(cache.refresh(|| None::<()>), None);
+        assert!(!cache.get(|| panic!("unavailable result is cached too")));
+        assert_eq!(cache.refresh(|| Some(())), Some(()));
+        assert!(cache.get(|| panic!("updated result is cached")));
+    }
     #[test]
     fn terminal_command_requires_absolute_paths_and_a_seat_name() {
         let root = std::env::temp_dir();

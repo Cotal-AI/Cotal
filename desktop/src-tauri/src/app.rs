@@ -207,7 +207,6 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
         Some(child)
     };
     let read_events = async {
-        let mut agent_terminal = None;
         let mut result = None;
         let mut output_bytes = 0usize;
         while let Some(event) = events.recv().await {
@@ -222,8 +221,7 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
                     match frame.get("event").and_then(Value::as_str) {
                         Some("login-prompt" | "setup-progress" | "agent-app-progress" | "repair-progress") => on_event.as_ref().ok_or("Unexpected progress from the update preference reader.")?.send(frame).map_err(|_| "The application closed its progress view.")?,
                         Some("status") if is_watch => {
-                            if agent_terminal.is_none() { agent_terminal = Some(terminal_available().await); }
-                            frame["result"]["agentTerminal"] = Value::Bool(agent_terminal.unwrap_or(false));
+                            frame["result"]["agentTerminal"] = Value::Bool(terminal_available().await);
                             write_tray(app, &frame)?;
                             if let Err(message) = native_presence::observe(app, "status", &frame) {
                                 app.emit("desktop-presence-error", message).map_err(|e| e.to_string())?;
