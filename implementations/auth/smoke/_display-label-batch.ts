@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { chatSubject, channelBucket, invokeCommand, recordsBucket, type EndpointReply, type EpCaller, type IssuedCaller, type ResolvedService } from "@cotal-ai/core";
+import { randomBytes } from "node:crypto";
+import { chatSubject, channelBucket, epReplySubject, epRequestSubject, invokeCommand, parseEndpointReply, recordsBucket,
+  type EndpointReply, type EpCaller, type IssuedCaller, type ResolvedService } from "@cotal-ai/core";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { openAuthorityClient } from "../src/authority-client.js";
 
@@ -13,6 +15,7 @@ type Fixture = {
   dataAccount: { pub: string; signingSeed: string };
   narrow: Caller;
   broad: Caller;
+  noTags: Caller;
   hold(): { paused: Promise<void>; release(): void; wait(): Promise<void> };
   setNarrow(tags: boolean, read: boolean): void;
   setBroadRead(names: string[]): void;
@@ -23,12 +26,36 @@ const id = "display-label-batch-smoke";
 const hidden = Array.from({ length: 8 }, (_, index) => `batch.hidden-${index}`);
 const brokenName = "batch.hidden-broken";
 const phantom = "batch.phantom";
+const correlation = { traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" };
 
 function ask(f: Fixture, c: Caller, command: string, args: Record<string, unknown>, useIssued = true): Promise<EndpointReply> {
   return invokeCommand(c.nc, f.space, c.resolved, command, args, { id, deadlineMs: 8000, noInstanceRepair: true,
     ...(useIssued ? { caller: c.issued } : {}) }).then(result => result.reply).catch((error: unknown) => ({
       v: 1, id, ok: false, error: { code: (error as NonNullable<EndpointReply["error"]>).code ?? "internal", message: (error as Error).message },
     }));
+}
+
+/** Use the advertised digests but send the input directly, so the service's own validator is graded. */
+async function askBatchWire(f: Fixture, c: Caller, channels: string[], useIssued = true): Promise<EndpointReply> {
+  const caller = useIssued ? c.issued : c.resolved.caller;
+  const nonce = randomBytes(18).toString("base64url");
+  const { endpoint, responder } = c.resolved;
+  const op = { endpoint, command: batch };
+  const request = epRequestSubject(f.space, { ...op, caller, nonce, route: { mode: "one" } });
+  const response = epReplySubject(f.space, { endpoint, ...responder, caller, nonce });
+  const contract = c.resolved.commands.get(batch)?.contract;
+  if (!contract) throw new Error("batch command missing from the auth service as described to this caller");
+  const body = new TextEncoder().encode(JSON.stringify({ v: 1, id, correlation,
+    op: { ...op, inputDigest: contract.input.closureDigest, outputDigest: contract.output.closureDigest },
+    class: "ephemeral", replyExpected: true, deadlineMs: 8000, bind: responder, args: { channels },
+    from: { id: `${caller.owner}.${caller.actor}`, name: caller.actor },
+  }));
+  const sub = c.nc.subscribe(response, { max: 1, timeout: 8000 });
+  try {
+    c.nc.publish(request, body);
+    for await (const msg of sub) return parseEndpointReply(msg.json());
+    throw new Error("batch command did not return a reply");
+  } finally { sub.unsubscribe(); }
 }
 
 async function seed(f: Fixture, caller: EpCaller) {
@@ -93,12 +120,12 @@ export async function checkDisplayLabelBatch(f: Fixture) {
   const { check, channel, narrow, broad } = f;
   const observer = observe(f);
   try {
-    const args = { channels: [hidden[0], channel, ...hidden.slice(1), brokenName] };
+    const names = [hidden[0]!, channel, ...hidden.slice(1), brokenName];
     const single = await ask(f, narrow, "label-list", { channel });
     observer.seen.length = 0;
-    const absent = await ask(f, narrow, batch, args);
+    const absent = await askBatchWire(f, narrow, names);
     await seed(f, { owner: broad.issued.owner, actor: broad.issued.actor, uid: broad.issued.uid });
-    const invisible = await ask(f, narrow, batch, args);
+    const invisible = await askBatchWire(f, narrow, names);
     check("same correlation and visible bytes with absent vs oversized and unreadable hidden rows", absent.ok && invisible.ok &&
       JSON.stringify(absent) === JSON.stringify(invisible) && JSON.stringify(invisible.data) === JSON.stringify({ channels: [single.data] }), { absent, invisible });
     check("unreadable names make zero registry, history or display label reads", absent.ok &&
@@ -127,15 +154,23 @@ export async function checkDisplayLabelBatch(f: Fixture) {
 async function checkBatchRefusals(f: Fixture, observer: ReturnType<typeof observe>) {
   const { channel, narrow, check } = f;
   observer.seen.length = 0;
-  for (const channels of [[channel, channel], [channel, "batch.*"], [channel, "batch..invalid"]]) {
-    const reply = await ask(f, narrow, batch, { channels });
-    check(`batch rejects ${channels[1]} as public bad input before discovery`, reply.error?.code === "bad-request" && observer.seen.length === 0, reply);
+  const boundary = Array.from({ length: 49 }, (_, index) => `batch.absent-${index}`);
+  for (const [label, channels] of [["duplicates", [channel, channel]], ["pattern", [channel, "batch.*"]],
+    ["empty segment", [channel, "batch..invalid"]], ["empty array", []], ["51 names", [channel, "extra", ...boundary]]] as const) {
+    const reply = await askBatchWire(f, narrow, [...channels]);
+    check(`batch rejects ${label} as public bad input before discovery`, reply.error?.code === "bad-request" && observer.seen.length === 0, reply);
   }
+  const full = await askBatchWire(f, narrow, [channel, ...boundary]);
+  check("batch accepts 50 uniquely named channels and omits the unreadable ones", full.ok &&
+    (full.data as { channels: unknown[] }).channels.length === 1, full);
+  observer.seen.length = 0;
   const legacy = await ask(f, narrow, batch, { channels: [channel] }, false);
+  const neverGranted = await ask(f, f.noTags, batch, { channels: [channel] });
   f.setNarrow(false, true);
   const noTags = await ask(f, narrow, batch, { channels: [channel, hidden[0]] });
-  check("legacy and withdrawn tags refuse the whole batch without discovery", legacy.error?.code === "permission-denied" &&
-    noTags.error?.code === "permission-denied" && observer.seen.length === 0, { legacy, noTags });
+  check("legacy, never-granted and withdrawn tags refuse the whole batch without discovery", legacy.error?.code === "permission-denied" &&
+    neverGranted.error?.code === "permission-denied" && noTags.error?.code === "permission-denied" && observer.seen.length === 0,
+    { legacy, neverGranted, noTags });
   f.setNarrow(true, true);
   observer.failAuthority();
   const unknown = await ask(f, narrow, batch, { channels: [hidden[0], channel] });

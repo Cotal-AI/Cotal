@@ -204,10 +204,10 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
       audience: idpOrigin, jwksUri: `${idpOrigin}/api/auth/jwks` }), { mode: 0o600 });
     await setupSpaceStreams({ space: a.space, servers: fixture.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
     const secret = (await loadOwnerSecret(a.store, a.space))!;
-    const grant = (token: string, scope: string[], lifecycleUid = mintLifecycleUid(), allowSubscribe = [channel]) => {
+    const grant = (token: string, scope: string[], lifecycleUid = mintLifecycleUid(), allowSubscribe = [channel], actor = "cli") => {
       const owner = deriveOwnerForIdpSubject(secret, idpOrigin, decodeJwt(token).sub!);
-      grantActor(stateDir, { owner, actor: "cli", lifecycleUid, scope, allowSubscribe, allowPublish: [] });
-      return { owner, actor: "cli", uid: lifecycleUid };
+      grantActor(stateDir, { owner, actor, lifecycleUid, scope, allowSubscribe, allowPublish: [] });
+      return { owner, actor, uid: lifecycleUid };
     };
     const alpha = grant(alphaToken, ["tags"]), beta = grant(betaToken, ["tags"]);
     service = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() },
@@ -225,7 +225,9 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
     grant(alphaToken, ["tags"], alpha.uid);
     grant(betaToken, ["tags"], beta.uid, [">"]);
     const broad = await connectPerson(a, fixture.servers, service, beta, betaToken); callers.push(broad);
-    await checkDisplayLabelBatch({ check, channel, space: a.space, writer, server: fixture.servers, dataAccount, narrow: first, broad, hold,
+    const noTags = await connectPerson(a, fixture.servers, service, grant(betaToken, [], undefined, [">"], "no_tags"), betaToken);
+    callers.push(noTags);
+    await checkDisplayLabelBatch({ check, channel, space: a.space, writer, server: fixture.servers, dataAccount, narrow: first, broad, noTags, hold,
       setNarrow: (tags, read) => { grant(alphaToken, tags ? ["tags"] : [], alpha.uid, read ? [channel] : ["elsewhere"]); },
       setBroadRead: names => { grant(betaToken, ["tags"], beta.uid, names); } });
     const calloutKey = authCalloutKey(a.space);
