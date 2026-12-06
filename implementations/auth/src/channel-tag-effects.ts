@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { actorKey, readTagDomain, readTagFact, tagFactKey, type ProvedTagDomain, type TagEffectDomain, type TagFact } from "./channel-tag-effect-domain.js";
+import { closeTagProfiles } from "./channel-tag-profiles.js";
 import { compareTagSupport, type TagClassification } from "./channel-tag-support.js";
 import { tagFixedPoint, type EffectAssignment, type EffectGrant, type EffectRule } from "./channel-tag-fixed-point.js";
 import type { ChannelTagDecisionEvidence, DecisionCut } from "./channel-tag-gates.js";
@@ -11,9 +12,9 @@ type Overlay = {
   before: AssignmentRecord | null;
   after: { v: 1; object: { kind: "channel"; id: string }; tag: string; writerOwner: PersonId; addedBy: TagActor; addedAt: number | null };
 };
-type TagEffectAnalysis = { overlay: Overlay; before: TagFact[]; after: TagFact[]; classification: TagClassification };
+type TagEffectAnalysis = { overlay: Overlay; before: TagFact[]; after: TagFact[]; classification: TagClassification; profiles: NonNullable<ReturnType<typeof closeTagProfiles>> };
 type Rejection = "domain-unproved" | "rules-unproved" | "assignments-unproved" | "sources-unproved" | "non-read-effect"
-  | "non-read-support-unproved" | "non-read-support-changed";
+  | "profiles-unproved" | "non-read-support-unproved" | "non-read-support-changed";
 
 function readEffectRules(rules: readonly TagRule[], domain: ProvedTagDomain): EffectRule[] | undefined {
   const parsed: EffectRule[] = [];
@@ -105,6 +106,8 @@ export function analyzeChannelTagEffects(policy: ChannelTagPolicy, cut: Decision
   if (nonRead.some((key) => left.has(key) !== right.has(key))) return "non-read-effect";
   const classification = compareTagSupport(domain, grants, before, after, left, right);
   if (typeof classification === "string") return classification;
-  return { classification, overlay, before: domain.facts.filter((fact) => left.has(tagFactKey(fact))),
+  const profiles = closeTagProfiles(domain, domainInput!.profiles, classification, left, right);
+  if (!profiles) return "profiles-unproved";
+  return { classification, profiles, overlay, before: domain.facts.filter((fact) => left.has(tagFactKey(fact))),
     after: domain.facts.filter((fact) => right.has(tagFactKey(fact))) };
 }

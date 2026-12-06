@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { TagProfile } from "../src/channel-tag-profiles.js";
 import type { TagEffectDomain, TagFact } from "../src/channel-tag-effect-domain.js";
 import type { ChannelTagDecisionEvidence } from "../src/channel-tag-gates.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -43,6 +44,8 @@ type Scenario = {
   removable?: string[] | null;
   removals?: { source: string; member: TagEffectDomain["spaceOwner"]; requires: Fact[] }[];
   classification?: unknown;
+  profiles?: readonly TagProfile[] | null;
+  profileEffects?: unknown;
   retirement?: boolean;
   refuseRule?: string;
   replacementOnly?: boolean;
@@ -75,7 +78,7 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
   const effectDomain: NonNullable<ChannelTagDecisionEvidence["effectDomain"]> = (cut): TagEffectDomain => {
     domainReads++;
     return { position: cut.snapshot.revision, spaceOwner: alice.id, principals, ceilings, channels,
-      actions, mode: scenario.choice6 === true ? "OWNER CHOICE 6" : scenario.choice6 || "subject-only",
+      actions, profiles: scenario.profiles === undefined ? [] : scenario.profiles, mode: scenario.choice6 === true ? "OWNER CHOICE 6" : scenario.choice6 || "subject-only",
       removals: scenario.removals ?? (scenario.removable === null ? null : (scenario.removable ?? []).map((source) => ({ source, member: bob.id }))) };
   };
   const evidence = { effectDomain, retirement: () => scenario.retirement ?? false, delegationFacts: (row: { id: string }) => {
@@ -114,7 +117,7 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
         `expected the named G4 boundary for ${tag}, received ${JSON.stringify(seen)}`);
       assert.deepEqual(seen.cause, { overlay: { before: scenario.previous ?? null, after: { v: 1, object: build, tag,
         writerOwner: alice.id, addedBy: alice, addedAt: scenario.previous ? 850 : null } },
-        before: withVisibility(scenario.nowBefore!), after: withVisibility(scenario.nowAfter!), classification: scenario.classification ?? {
+        profiles: scenario.profileEffects ?? [], before: withVisibility(scenario.nowBefore!), after: withVisibility(scenario.nowAfter!), classification: scenario.classification ?? {
           kind: scenario.nowAfter!.some((row) => !scenario.nowBefore!.some((before) => JSON.stringify(before) === JSON.stringify(row))) ? "gain" : "neutral",
           gains: withVisibility(scenario.nowAfter!).filter((row) => row.action === "read" && !withVisibility(scenario.nowBefore!).includes(row)),
           losses: [], addedSupport: [], lostSupport: [], mixedHold: false,

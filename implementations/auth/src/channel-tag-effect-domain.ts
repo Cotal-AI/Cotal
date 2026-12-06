@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import type { TagProfile } from "./channel-tag-profiles.js";
 import type { DecisionCut } from "./channel-tag-gates.js";
 import { isChannelTagName } from "./channel-tag-input.js";
 import { isTagActor, type TagActor } from "./channel-tag-match.js";
@@ -22,6 +23,7 @@ export type TagEffectDomain = {
   // Complete common withdrawals in this fragment: the named member can unconditionally remove this other grant in both views.
   // Null means the fragment's completeness or authorization is unproved; empty means all sources are fixed.
   removals: readonly TagSourceRemoval[] | null;
+  profiles?: readonly TagProfile[] | null;
 };
 
 // OWNER CHOICE 6: the private marked fixture permits controller admission and inherits ancestor forbids.
