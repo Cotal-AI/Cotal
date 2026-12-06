@@ -1,8 +1,8 @@
-import { configFromEnv, controlFromEnv, eventPlaneArmed, scrubLaunchMaterial } from "@cotal-ai/connector-core";
+import { briefing, configFromEnv, controlFromEnv, eventPlaneArmed, scrubLaunchMaterial } from "@cotal-ai/connector-core";
 import { LAUNCH_MATERIAL_ENV } from "@cotal-ai/core";
 import { isAbsolute } from "node:path";
 import { nativeHeaders } from "./native-rows2.js";
-import type { OpenCodeApi } from "./opencode2-http.js";
+import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
 import { forkApprovedOpenCodeSession, takeApprovedForkSource } from "./approved-fork2.js";
 import { continuationTargetFromEnv, lookupSession, resolveContinuation, sessionStatePathFromEnv } from "./session-continuation.js";
 import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
@@ -74,4 +74,31 @@ export async function resolveOpencode2Root(launch: Launch, api: OpenCodeApi, tit
   const next = await resolveContinuation({ reopenSession: root.id }, (id) => lookupRoot(api, id));
   if (next.directory !== root.directory) throw new Error("opencode connector: original native session moved to another location");
   return next;
+}
+
+const INSTRUCTION_KEY = "cotal-persona";
+const MAX_INSTRUCTION_BYTES = 256 * 1024;
+
+/** Prove the exact root has the additive instructions before announcing it or joining the mesh. */
+export async function provisionOpencode2Instructions(
+  api: OpenCodeApi, root: RootSession, config: Launch["config"], persona: string, version: string | undefined, signal: AbortSignal,
+): Promise<void> {
+  const refusal = `OpenCode ${version?.trim() || "(unknown version)"}: the agent's instructions could not be given to it`;
+  if (!root.id) throw new Error(`${refusal}: OpenCode returned no session ID`);
+  const value = [persona, briefing(config, "opencode")].filter(Boolean).join("\n\n");
+  const size = Buffer.byteLength(JSON.stringify(value));
+  if (size > MAX_INSTRUCTION_BYTES) throw new Error(`${refusal}: ${size} bytes exceeds the ${MAX_INSTRUCTION_BYTES}-byte limit`);
+  const path = `/api/experimental/session/${encodeURIComponent(root.id)}/instructions/entries`;
+  try {
+    const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+    await api(`${path}/${INSTRUCTION_KEY}`, { method: "PUT", body: JSON.stringify({ value }), redirect: "error", signal: requestSignal }, undefined, MAX_INSTRUCTION_BYTES);
+    const answer = await api<{ data?: unknown }>(path, { redirect: "error", signal: requestSignal }, undefined, 4 * MAX_INSTRUCTION_BYTES);
+    const entries = Array.isArray(answer?.data) ? answer.data.filter((entry) => entry?.key === INSTRUCTION_KEY) : [];
+    if (entries.length === 1 && entries[0].value === value) return;
+  } catch (error) {
+    // Error response bodies can contain the submitted text. Report only the status or failed check.
+    const detail = error instanceof OpenCodeHttpError ? `OpenCode returned HTTP ${error.status}` : "the instruction write or read-back failed";
+    throw new Error(`${refusal}: ${detail}`);
+  }
+  throw new Error(`${refusal}: OpenCode did not return the stored instructions`);
 }

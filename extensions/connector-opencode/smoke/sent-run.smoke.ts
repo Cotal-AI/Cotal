@@ -53,7 +53,7 @@ console.log("\nOpenCode 2.x");
   const posts: Record<string, unknown>[] = [];
   const commands = opencode2Commands({
     api: async (path, init) => { if (path.endsWith("/prompt")) posts.push(JSON.parse(String(init?.body))); return undefined as never; },
-    ensureSession: async () => "ses_2", session: () => "ses_2", compactSession: () => "ses_2", firstTurnSystem: () => undefined, primed: () => {},
+    ensureSession: async () => "ses_2", session: () => "ses_2", compactSession: () => "ses_2",
     signal: new AbortController().signal, owned: s.owned,
   });
   const lane = createCommandLane(commands.dispatcher, () => {}, undefined, s.store);
