@@ -1,5 +1,7 @@
 name: Published desktop update
 on:
+  push:
+    branches: [verify/published-update-control-2]
   workflow_dispatch:
     inputs:
       previous:
@@ -46,12 +48,12 @@ jobs:
           Expand-Archive $zip (Join-Path $env:RUNNER_TEMP 'nats')
           (Join-Path $env:RUNNER_TEMP "nats/nats-server-v$version-windows-amd64") >> $env:GITHUB_PATH
       - name: Exercise published app on the real feed
-        if: runner.os == 'macOS' || inputs.hold_new_service_seconds == '0'
+        if: runner.os == 'macOS' || (inputs.hold_new_service_seconds || '0') == '0'
         env:
           GH_TOKEN: ${{ github.token }}
-          PREVIOUS_VERSION: ${{ inputs.previous }}
-          TARGET_VERSION: ${{ inputs.target }}
-          HOLD_NEW_SERVICE_SECONDS: ${{ inputs.hold_new_service_seconds }}
+          PREVIOUS_VERSION: ${{ inputs.previous || '0.197.1' }}
+          TARGET_VERSION: ${{ inputs.target || '0.198.0' }}
+          HOLD_NEW_SERVICE_SECONDS: ${{ inputs.hold_new_service_seconds || '0' }}
         run: npm exec --yes --package=tsx@4.23.0 -- tsx desktop/test/published-updater-proof.mjs
       - name: Scope of this proof
         if: always()
@@ -62,7 +64,7 @@ jobs:
           Does not prove a real signed-in account and space, a browser download on macOS, or Windows SmartScreen.
           EOF
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: always() && (runner.os == 'macOS' || inputs.hold_new_service_seconds == '0')
+        if: always() && (runner.os == 'macOS' || (inputs.hold_new_service_seconds || '0') == '0')
         with:
           name: published-update-${{ matrix.runner }}
           path: ${{ runner.temp }}/published-updater-result/
