@@ -1,5 +1,19 @@
 # @cotal-ai/manager
 
+## 0.198.0
+
+### Patch Changes
+
+- 2c18c81: Linux Managers started by `cotal manager start` or `cotal up` can keep launching agents after npm replaces Cotal. Supported npm installations keep the Manager's runtime and connector copy until it finishes. Startup reports when it needs to copy a runtime. If the private copy cannot be prepared, the Manager starts from the installation and reports the reason.
+- Updated dependencies [b8f0fef]
+- Updated dependencies [1ec212a]
+- Updated dependencies [8d7f825]
+- Updated dependencies [2c18c81]
+- Updated dependencies [d0a69e4]
+  - @cotal-ai/core@0.198.0
+  - @cotal-ai/workspace@0.198.0
+  - @cotal-ai/seat@0.198.0
+
 ## 0.197.1
 
 ### Patch Changes
