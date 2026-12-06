@@ -10,14 +10,15 @@ const lines = update => `${update.stdout}${update.stderr}`.split(/\r?\n/).filter
 
 /** Leave the folder the product keeps connector sets in owned by the Administrators group, as a folder made from an
  *  elevated shell is. The source release does not create it on Windows, so the cell does, in the config the update reads. */
-export function makeAdministratorsOwnedFolder(config, { icacls = args => execFileSync('icacls.exe', args, { encoding: 'utf8', windowsHide: true }), owner = pathOwner } = {}) {
+export function makeAdministratorsOwnedFolder(config, { tree = false, icacls = args => execFileSync('icacls.exe', args, { encoding: 'utf8', windowsHide: true }), owner = pathOwner } = {}) {
   const installs = join(config, 'installs');
   try {
     mkdirSync(installs, { recursive: true });
     const ownerBefore = owner(installs);
-    icacls([installs, '/setowner', `*${ADMINISTRATORS}`]);
-    return { folder: relative(config, installs), ownerBefore, ownerAfter: owner(installs) };
-  } catch (error) { return { folder: relative(config, installs), error: String(error.message).slice(0, 300) }; }
+    // The tree variant is what an elevated shell leaves when it created the whole config folder.
+    icacls(tree ? [config, '/setowner', `*${ADMINISTRATORS}`, '/t', '/c'] : [installs, '/setowner', `*${ADMINISTRATORS}`]);
+    return { folder: relative(config, installs), ownerBefore, ownerAfter: owner(installs), ...(tree ? { tree: true, configOwnerAfter: owner(config) } : {}) };
+  } catch (error) { return { folder: relative(config, installs), ...(tree ? { tree: true } : {}), error: String(error.message).slice(0, 300) }; }
 }
 
 /** The installed release, the recovery record and whether `status` runs, read without changing anything. */
@@ -44,7 +45,7 @@ export function adminOwnedAssertions({ source, made, first, afterFirst, second, 
   const final = stuck ? afterSecond : afterFirst;
   const restored = !!final && final.recovery === null && final.selected === source && final.statusExit === 0;
   return [
-    { name: 'retention folder owned by Administrators', passed: made.ownerAfter === ADMINISTRATORS && made.error === undefined, observed: made },
+    { name: 'retention folder owned by Administrators', passed: made.ownerAfter === ADMINISTRATORS && (!made.tree || made.configOwnerAfter === ADMINISTRATORS) && made.error === undefined, observed: made },
     { name: 'first update did not complete', passed: first.exit !== 0, observed: { exit: first.exit, lines: lines(first), ownerRefusalInOutput: ownerRefusal.test(`${first.stdout}${first.stderr}`) } },
     { name: 'command the refusal names works from the refused state', passed: restored, observed: { stuck, afterFirst, ...(second ? { second: { exit: second.exit, lines: lines(second) } } : {}), final, expectedSource: source } },
   ];

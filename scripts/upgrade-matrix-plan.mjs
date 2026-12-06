@@ -179,6 +179,10 @@ export function boundedCells(plan) {
   add("win32", "npm", "windows-admin-owned-0.183.0", null, {
     sourceVersion: "0.183.0", sourceKind: "npm-exact-source", windowsAdminOwned: true, requiredAssertions: ["windows-admin-owned"],
   });
+  // The same, for a whole config folder an elevated shell created, so every folder of the chain has that owner.
+  add("win32", "npm", "windows-admin-owned-tree-0.183.0", null, {
+    sourceVersion: "0.183.0", sourceKind: "npm-exact-source", windowsAdminOwned: true, windowsAdminOwnedTree: true, requiredAssertions: ["windows-admin-owned"],
+  });
   for (const platform of platforms) add(platform, "npm", "daemon-self");
   for (const platform of ["linux", "darwin"]) add(platform, "installer", "daemon-self");
   {

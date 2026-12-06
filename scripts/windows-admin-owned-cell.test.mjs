@@ -58,3 +58,15 @@ test('the verdict names what the first update left and what the second did', () 
   assert.match(adminOwnedVerdict({ firstFailed: true, stuck: true, restored: true }), /restored the source from that state/);
   assert.match(adminOwnedVerdict({ firstFailed: true, stuck: false, restored: true }), /left no recovery record/);
 });
+
+test('the tree variant sets the owner of the whole config with its contents, and the first row needs the config owned too', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'admin-owned-'));
+  try {
+    const calls = [], owners = [ME, ADMIN, ADMIN];
+    const result = makeAdministratorsOwnedFolder(dir, { tree: true, icacls: args => { calls.push(args); return ''; }, owner: () => owners.shift() });
+    assert.deepEqual(calls, [[dir, '/setowner', '*S-1-5-32-544', '/t', '/c']]);
+    assert.deepEqual(result, { ...made, tree: true, configOwnerAfter: ADMIN });
+    assert.equal(graded({ made: result, first: refused, afterFirst: clean })['retention folder owned by Administrators'], true);
+    assert.equal(graded({ made: { ...result, configOwnerAfter: ME }, first: refused, afterFirst: clean })['retention folder owned by Administrators'], false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

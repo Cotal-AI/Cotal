@@ -378,7 +378,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 57
+      max-parallel: 58
       matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -555,7 +555,7 @@ jobs:
           const states = { fresh: 'fresh', configured: 'configured', 'stale-self': 'stale-extensions', 'configured-rerun': 'configured', 'daemon-scheduler': 'daemon', 'daemon-self': 'daemon', 'candidate-next-daemon-self': 'daemon', 'candidate-next-stopped-daemon-self': 'daemon', 'candidate-next-disabled-daemon-self': 'daemon', 'candidate-next-stopped-desktop-self': 'daemon', 'candidate-next-second-self': 'daemon', 'candidate-next-manual-npm': 'daemon', 'candidate-next-installer-rerun': 'daemon', 'source-0.164.10-daemon-self-chain': 'daemon', 'agent-stop-consent': 'agent', 'standalone-stop-consent': 'agent', 'foreign-config-recovery': 'recovery', 'candidate-next-foreign-config-recovery': 'recovery', 'container-manager': 'configured' };
           const method = cell.scenario === 'configured-rerun' ? 'installer' : ['daemon-scheduler', 'aged-state'].includes(cell.scenario) ? 'scheduler' : 'self';
           if (cell.scenario === 'aged-state') states[cell.scenario] = 'aged-state';
-          if (['interrupted-snapshot-copy', 'project-trust-migration', 'project-trust-migration-0.182.1', 'windows-rollback-0.182.1', 'windows-rollback-acl-0.182.1', 'windows-admin-owned-0.183.0'].includes(cell.scenario)) states[cell.scenario] = 'configured';
+          if (['interrupted-snapshot-copy', 'project-trust-migration', 'project-trust-migration-0.182.1', 'windows-rollback-0.182.1', 'windows-rollback-acl-0.182.1', 'windows-admin-owned-0.183.0', 'windows-admin-owned-tree-0.183.0'].includes(cell.scenario)) states[cell.scenario] = 'configured';
           const args = ['scripts/automatic-update-platform-baseline.mjs', '--source', cell.sourceVersion, '--layout', cell.channel, '--state', (cell.deadUpdater || cell.otherHomeAuth ? 'daemon' : states[cell.scenario]), '--method', method, '--expected-target', cell.targetVersion, '--output', directory];
           const paired = cell.scenario === 'candidate-next-daemon-self' || cell.scenario === 'candidate-next-stopped-daemon-self' || cell.scenario === 'candidate-next-disabled-daemon-self' || cell.scenario === 'candidate-next-stopped-desktop-self' || cell.scenario === 'candidate-next-foreign-config-recovery' || Boolean(cell.followOnAction) || cell.chain === true || cell.deadUpdater === true || cell.otherHomeAuth === true;
           const candidate = process.env.RUNNER_TEMP + '/release-candidate';
@@ -583,6 +583,7 @@ jobs:
           if (cell.scenario === 'windows-rollback-0.182.1') args.push('--windows-rollback', 'true');
           if (cell.scenario === 'windows-rollback-acl-0.182.1') args.push('--windows-rollback', 'acl');
           if (cell.scenario === 'windows-admin-owned-0.183.0') args.push('--windows-admin-owned', 'true');
+          if (cell.scenario === 'windows-admin-owned-tree-0.183.0') args.push('--windows-admin-owned', 'tree');
           if (cell.platform === 'darwin' && method === 'scheduler') {
             args.push('--launchd-proof', 'transition');
             if (process.env.PHASE === 'published') args.push('--published-launchd', 'true');
@@ -800,7 +801,7 @@ jobs:
               const method = cell.scenario === 'configured-rerun' ? 'installer' : ['daemon-scheduler', 'aged-state'].includes(cell.scenario) ? 'scheduler' : 'self';
               if (cell.scenario === 'aged-state') states[cell.scenario] = 'aged-state';
               assert.equal(report.layout, cell.channel);
-              if (['interrupted-snapshot-copy', 'project-trust-migration', 'project-trust-migration-0.182.1', 'windows-rollback-0.182.1', 'windows-rollback-acl-0.182.1', 'windows-admin-owned-0.183.0'].includes(cell.scenario)) states[cell.scenario] = 'configured';
+              if (['interrupted-snapshot-copy', 'project-trust-migration', 'project-trust-migration-0.182.1', 'windows-rollback-0.182.1', 'windows-rollback-acl-0.182.1', 'windows-admin-owned-0.183.0', 'windows-admin-owned-tree-0.183.0'].includes(cell.scenario)) states[cell.scenario] = 'configured';
               assert.equal(report.state, (cell.deadUpdater || cell.otherHomeAuth ? 'daemon' : states[cell.scenario]));
               assert.equal(report.method, method);
               assert.equal(report.environment?.hostedDisposable, true, 'real hosted evidence required');

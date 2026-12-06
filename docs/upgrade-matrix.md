@@ -71,6 +71,7 @@ product coordinates:
 | Windows npm self-update from pinned source 0.182.1 on a drive root another account owns, refused and rolled back | 1 |
 | Windows npm self-update from pinned source 0.182.1 with a config folder the Users group may delete from, refused and rolled back | 1 |
 | Windows npm self-update from pinned source 0.183.0 with the connector retention folder owned by Administrators, and the update that follows | 1 |
+| The same with every folder of the config owned by Administrators | 1 |
 | The target release's own manual updater to a synthetic next version, with the service installed, on all three platforms | 3 |
 | The target release's own manual updater to a synthetic next version after stopping the installed native service, on all three platforms | 3 |
 | POSIX manual updater to a synthetic next version with the recorded user service disabled (`systemctl --user disable --now` on Linux, `launchctl disable` + `launchctl bootout` on macOS), staying stopped and reporting `service is disabled; not started` | 2 |
@@ -129,7 +130,7 @@ An administrator-owned cell starts from published 0.183.0. Before the update it 
 the config and sets its owner to the Administrators group, as a folder made from an elevated shell is owned. It runs the
 update, reads the machine, and when the update left an interrupted-update record it runs the update again from that
 state. The cell requires that the second update restores the source with no recovery record and a working `status`, or
-that the first update left nothing to repair. The folder check is not changed or bypassed. The cell fails when the
+that the first update left nothing to repair. A second cell sets the owner of the whole config folder and everything in it, as an elevated shell that created the folder leaves it. The folder check is not changed or bypassed. The cell fails when the
 command a refusal names does not work from the refused state, and its report says what the first update left.
 
 The killed-updater cells use the installed target's public updater and native service. They hold the
@@ -282,7 +283,7 @@ Both public latest resolutions must match the frozen target. The published next-
 explicit paired synthetic target while retaining the public source bytes. If a newer release supersedes
 the frozen public target, the cell fails rather than certifying the wrong version.
 
-Each cell runs in a fresh disposable hosted runner. The release matrix admits up to 57 required
+Each cell runs in a fresh disposable hosted runner. The release matrix admits up to 58 required
 product cells concurrently. GitHub runner availability still controls when a job starts. The six native builders
 retain their separate concurrency limit. Artifact timestamps record actual durations; neither the
 workflow limit nor the per-job timeout is a publication-time guarantee.
