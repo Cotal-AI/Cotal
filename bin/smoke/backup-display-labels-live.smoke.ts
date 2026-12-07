@@ -397,7 +397,7 @@ async function nativeInventoryFaults(withLabels: string): Promise<void> {
     const result = invoke(["backup", "restore", withLabels, "--store-dir", target, "--json"], `inventory-${phase}:${name}`);
     const report = result.stdout + result.stderr;
     assert.notEqual(result.status, 0, report);
-    assert.match(report, new RegExp(`smoke-injected ${phase} inventory refusal`));
+    assert.match(report, new RegExp(`smoke-injected ${phase} inventory refusal after reading ${spaceBackupInventory(space, false, true).full.length} streams: missing \\[\\], unexpected \\[\\]`));
     assert.equal(readMaintenanceJournal(root)?.state, "ready");
     assert.equal(existsSync(target), false);
     const after: BigIntStats = lstatSync(ready.source.path, { bigint: true });
@@ -534,6 +534,8 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--unlisted-only"], 1, FAULT_CELLS],
   [["--lost-cold-only"], 1, FAULT_CELLS],
   [["--unpersisted-seal-only"], 1, FAULT_CELLS],
+  [["--capture-named-only"], 6, FAULT_CELLS],
+  [["--teardown-named-only"], 3, FAULT_CELLS],
   [["--earlier-release-only"], 3],
   [["--old-active-only"], 1],
   [["--resume-seal-only"], 1],
@@ -696,9 +698,9 @@ try {
     await trustDrift();
     assert.equal(cells, 58);
     runFocusedModes();
-    assert.equal(FOCUSED_MODES.length, 33);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 59);
-    assert.equal(counted(), 58 + 59);
+    assert.equal(FOCUSED_MODES.length, 35);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 68);
+    assert.equal(counted(), 58 + 68);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
@@ -1075,6 +1077,35 @@ async function interruptEarlierReleaseRestore(artifact: string, label: "pre-labe
   return { older, labelDir };
 }
 
+/** An earlier-release restore whose migration is killed after it sealed and cold-checked the label stream and
+ *  before it wrote its seal into the journal. */
+async function interruptMigrationAfterSeal(artifact: string): Promise<{ older: NonNullable<ReturnType<typeof readMaintenanceJournal>>; labelDir: string }> {
+  const journalPath = join(root, ".cotal", "maintenance", "v1", "journal.json");
+  const first = await interruptEarlierReleaseRestore(artifact, "pre-label");
+  const preload = join(root, "kill-before-seal-record.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to === ${JSON.stringify(journalPath)} && JSON.parse(fs.readFileSync(from, 'utf8')).launch.displayLabelCut === null) process.kill(process.pid, 'SIGKILL');
+      return rename(from, to);
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const killed = invoke(["up"], undefined, root, sandbox, preload);
+  assert.equal(killed.signal, "SIGKILL", killed.stdout + killed.stderr);
+  assert.deepEqual(readMaintenanceJournal(root), first.older, "the migration died before journaling its seal");
+  assert.equal(JSON.parse(readFileSync(join(first.labelDir, "meta.inf"), "utf8")).sealed, true, "the stopped target holds the sealed stream the migration made");
+  assert.equal(await isReachable(server), false);
+  return first;
+}
+
+/** What the label stream's files hold, by content, for a before and after comparison. */
+function labelFiles(dir: string): Record<string, string> {
+  const files = ["meta.inf", "meta.sum", ...(existsSync(join(dir, "msgs")) ? readdirSync(join(dir, "msgs")).filter((file) => file.endsWith(".blk")).map((file) => join("msgs", file)) : [])];
+  return Object.fromEntries(files.map((file) => [file, createHash("sha256").update(readFileSync(join(dir, file))).digest("hex")]));
+}
+
 async function assertRecoveredEarlierRelease(): Promise<void> {
   const journal = readMaintenanceJournal(root);
   assert.ok(journal?.state === "active");
@@ -1085,9 +1116,12 @@ async function assertRecoveredEarlierRelease(): Promise<void> {
 }
 
 /** Keep a copy of the label stream's directory as a source store holds it, for a target to be given. */
-async function savedLabelStream(variant: "empty" | "full", saved: string): Promise<void> {
+async function savedLabelStream(variant: "full" | "sealed-full", saved: string): Promise<void> {
   must("up", "--detach");
-  await seed(variant);
+  await seed("full");
+  if (variant === "sealed-full") await broker(async (_, manager) => {
+    await manager.streams.update(name, { ...displayLabelStreamConfig(space), sealed: true, description: "Cotal restored display labels; read-only; history started empty at restore" } as Parameters<typeof manager.streams.update>[1]);
+  });
   stop();
   const ready = readMaintenanceJournal(root);
   assert.ok(ready?.state === "ready");
@@ -1096,10 +1130,10 @@ async function savedLabelStream(variant: "empty" | "full", saved: string): Promi
 
 async function recoverEarlierReleaseRestores(absent: string): Promise<void> {
   const artifact = legacyArtifact(absent, 3);
-  const unsealed = join(root, "label-stream-unsealed.saved");
   const withRows = join(root, "label-stream-rows.saved");
-  await savedLabelStream("empty", unsealed);
+  const sealedRows = join(root, "label-stream-sealed-rows.saved");
   await savedLabelStream("full", withRows);
+  await savedLabelStream("sealed-full", sealedRows);
   const finish = () => { retireRestore(); stop(); };
 
   const noStream = await interruptEarlierReleaseRestore(artifact, "pre-label");
@@ -1110,31 +1144,35 @@ async function recoverEarlierReleaseRestores(absent: string): Promise<void> {
   pass("an interrupted restore of an earlier release recovers with plain up, seals the label stream empty and records the seal");
   finish();
 
-  await interruptEarlierReleaseRestore(artifact, "sealed");
+  await interruptMigrationAfterSeal(artifact);
   const second = run("up");
   assert.equal(second.status, 0, second.stdout + second.stderr);
   await assertRecoveredEarlierRelease();
   pass("a crash between the label seal and the journal write recovers on the next plain up and records the seal");
   finish();
 
-  for (const [kind, copy] of [["unsealed empty", unsealed], ["non-empty", withRows]] as const) {
-    const { older, labelDir } = await interruptEarlierReleaseRestore(artifact, "sealed");
+  for (const [kind, copy] of [["unsealed with rows", withRows], ["sealed over rows", sealedRows]] as const) {
+    const { older, labelDir } = await interruptMigrationAfterSeal(artifact);
     const good = join(root, `label-stream-good-${kind.replace(" ", "-")}.saved`);
     cpSync(labelDir, good, { recursive: true });
     rmSync(labelDir, { recursive: true });
     cpSync(copy, labelDir, { recursive: true });
+    const stored = labelFiles(labelDir);
+    assert.ok(Object.keys(stored).length >= 2);
     const refused = run("up");
     assert.notEqual(refused.status, 0, `${kind}: ${refused.stdout}${refused.stderr}`);
     assert.match(refused.stdout + refused.stderr, new RegExp(`${name}: the target holds a stream that is not exactly the sealed empty display label stream`), kind);
     assert.equal(await isReachable(server), false, `${kind}: no listener opened`);
     assert.deepEqual(readMaintenanceJournal(root), older, `${kind}: the journal is unchanged`);
+    assert.deepEqual(labelFiles(labelDir), stored, `${kind}: the stored label stream is unchanged`);
+    assert.equal(JSON.parse(readFileSync(join(labelDir, "meta.inf"), "utf8")).sealed, kind === "sealed over rows", `${kind}: the fixture is ${kind === "sealed over rows" ? "sealed" : "unsealed"}`);
     rmSync(labelDir, { recursive: true });
     cpSync(good, labelDir, { recursive: true });
     must("up");
     await assertRecoveredEarlierRelease();
     finish();
   }
-  pass("a target whose label stream is unsealed or holds rows refuses by name, opens no listener and leaves the journal unchanged");
+  pass("a target whose label stream holds rows, sealed or not, refuses by name, opens no listener and leaves the journal and the stored stream unchanged");
 }
 
 async function recoverOldActiveRestore(absent: string): Promise<void> {
@@ -1153,7 +1191,14 @@ async function recoverOldActiveRestore(absent: string): Promise<void> {
   assert.equal(await isReachable(server), true);
   assert.equal(readMaintenanceJournal(root)?.state, "active");
   await assertSealed([], null, "empty");
-  pass("bare up starts a stopped active restore that an earlier release journaled, as it does on main");
+  must("down", "--yes");
+  const target = readMaintenanceJournal(root);
+  assert.ok(target?.state === "active");
+  rmSync(join(target.restore.target.path, "jetstream", "$G", "streams", name), { recursive: true });
+  must("up", "--detach");
+  assert.equal(readMaintenanceJournal(root)?.state, "active");
+  await broker(async (_, manager) => { await assert.rejects(() => manager.streams.info(name), /stream not found/i); });
+  pass("bare up starts a stopped active restore that an earlier release journaled, sealed or with no label stream at all, as it does on main");
 }
 
 async function resumeSealCheck(absent: string): Promise<void> {

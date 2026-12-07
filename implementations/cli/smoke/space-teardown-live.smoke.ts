@@ -106,7 +106,7 @@ const { observeServiceProcess, serviceInstances, serviceInstanceStore } = await 
 const { shellWord } = await import("../src/lib/endpoint-errors.js");
 const { readStackJournal } = await import("../src/lib/stack-journal.js");
 
-const { check, finish } = createSuite();
+const { check, finish, passed, failed } = createSuite();
 const anchors = new Map<string, SmokeSandboxAnchor>();
 const roots: string[] = [];
 
@@ -1133,4 +1133,6 @@ try {
 } finally {
   for (const root of roots) if (anchors.has(root)) cli(root, "down", "--yes", "--json");
 }
+const EXPECTED_CHECKS = 213;
+if (passed() + failed() !== EXPECTED_CHECKS) check(`the suite ran ${EXPECTED_CHECKS} checks`, false, { ran: passed() + failed() });
 finish();

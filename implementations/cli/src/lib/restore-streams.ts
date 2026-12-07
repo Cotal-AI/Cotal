@@ -74,7 +74,7 @@ type RestorePass = "quarantine" | "target";
 /** Smoke hook: `COTAL_SMOKE_FAIL_RESTORE_STREAM=<stream>` fires on any pass; `<pass>:<stream>`
  *  fires only on that pass (so the target pass is reachable after quarantine succeeded), and
  *  `age:<stream>` fires while applying its recorded age. `inventory-<pass>:<stream>` makes that
- *  phase's membership check throw before it reads the broker, and `seal-update:<stream>` makes the
+ *  phase's membership check throw once it has read the broker and found the set exact, and `seal-update:<stream>` makes the
  *  seal step throw after it created the stream and before it updated it. */
 function smokeFailRestoreStream(pass: RestorePass | "age" | "seal-update" | `inventory-${RestorePass}`, stream: string): boolean {
   const spec = process.env.COTAL_SMOKE_FAIL_RESTORE_STREAM;
@@ -347,15 +347,13 @@ export async function assertRestoredInventory(broker: Pick<IsolatedBroker, "serv
     const duplicate = actual.find((name, index) => index > 0 && name === actual[index - 1]);
     if (missing.length || unexpected.length || duplicate !== undefined)
       throw new Error(`${pass} inventory mismatch: missing [${missing.join(", ")}], unexpected [${unexpected.join(", ")}]${duplicate === undefined ? "" : `, duplicate ${duplicate}`}`);
+    const label = wanted.find((name) => name.startsWith("KV_cotal_display_labels_"));
+    if (label && smokeFailRestoreStream(`inventory-${pass}`, label))
+      throw new Error(`smoke-injected ${pass} inventory refusal after reading ${actual.length} streams: missing [${missing.join(", ")}], unexpected [${unexpected.join(", ")}]`);
   } finally { await drainAndClose(nc).catch(() => {}); }
 }
 
-function smokeInventoryRefusal(space: string, pass: RestorePass): void {
-  if (smokeFailRestoreStream(`inventory-${pass}`, displayLabelStream(space))) throw new Error(`smoke-injected ${pass} inventory refusal`);
-}
-
 export async function assertPreactivationInventory(broker: Pick<IsolatedBroker, "server" | "addLogin">, space: string, restored: readonly string[]): Promise<void> {
-  smokeInventoryRefusal(space, "target");
   const pluginChannels = spacePluginStreams(space).some((stream) => restored.includes(stream));
   const inventory = spaceBackupInventory(space, pluginChannels, true);
   await assertRestoredInventory(broker, [...inventory.full, ...inventory.excluded.map(({ name }) => name)], "target");
@@ -467,7 +465,6 @@ export async function restoreAndValidate(
   }
   for (const name of wanted)
     await validateRestoredStream(broker, space, staged.manifest.streams.find((entry) => entry.stream === name)!, 0);
-  if (pass === "quarantine") smokeInventoryRefusal(space, pass);
   await assertRestoredInventory(broker, wanted, pass);
   if (pass === "quarantine" && onlyRegistry && staged.manifest.displayLabels === "snapshot") {
     const record = staged.manifest.streams.find((entry) => entry.stream === label)!;
