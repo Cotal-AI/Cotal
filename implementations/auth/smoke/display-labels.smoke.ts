@@ -8,10 +8,10 @@ import { isDeepStrictEqual } from "node:util";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { clearChannel, isReachable, mintLifecycleUid, type EpCaller, type IssuedCaller } from "@cotal-ai/core";
+import { clearChannel, isReachable, mintLifecycleUid, type DisplayLabelEdit, type EpCaller, type IssuedCaller } from "@cotal-ai/core";
 import { awaitBrokerReady, createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
-import type { DisplayLabelAccess, DisplayLabelAuthority, DisplayLabelBoundary, DisplayLabelOperation,
+import type { DisplayLabelAccess, DisplayLabelAuthority, DisplayLabelBoundary,
   openDisplayLabels } from "../src/display-labels.js";
 
 const suite = createSuite();
@@ -21,17 +21,16 @@ const owner = `u_${"a".repeat(26)}`;
 const a: IssuedCaller = { owner, actor: "alpha", uid: mintLifecycleUid(), generation: randomBytes(16).toString("hex") };
 const b: EpCaller = { owner, actor: "backend", uid: mintLifecycleUid() };
 const successor: EpCaller = { owner, actor: a.actor, uid: mintLifecycleUid() };
-const ready = { mode: "user", authenticated: true, tags: true, read: { lifecycleUid: a.uid,
+const ready = { authenticated: true, tags: true, read: { lifecycleUid: a.uid,
   current: [">"], issued: [">"], pluginChannelsEnabled: false } } satisfies DisplayLabelAccess;
 const grant = (caller: EpCaller): DisplayLabelAccess => ({ ...ready, read: { ...ready.read, lifecycleUid: caller.uid } });
 const target = (channel: string) => ({ kind: "channel", channel });
 const add = (tag: string) => ({ kind: "add" as const, tag });
 const remove = (tag: string) => ({ kind: "remove" as const, tag });
 const set = (tag: string) => ({ kind: "set" as const, tag });
-const list = { kind: "list" as const };
 const result = (kind: string, version: number, labels: string[]) => ({ kind, version, labels });
 const refused = (reason: string) => ({ kind: "refused", reason });
-const row = (channel: string, version: number, labels: string[], op: Exclude<DisplayLabelOperation, { kind: "list" }>, caller = b, space = SPACE) =>
+const row = (channel: string, version: number, labels: string[], op: DisplayLabelEdit, caller = b, space = SPACE) =>
   ({ kind: KIND, v: 1, space, channel, version, labels, audit: { operation: op.kind, tag: op.tag, principal: { kind: "endpoint-caller", ...caller } } });
 
 // STAND-IN: the next pass owns real identity-provider, capability, and lifecycle-scoped ACL
@@ -94,7 +93,6 @@ async function shared({ cell, open }: Fixture, labels: Store) {
     audit.push(row(c, version, [...expected], op, caller));
     await cell(`${caller.actor} ${op.kind} ${op.tag}`, await labels.execute(caller, t, op), result("stored", version, [...expected]), c, audit);
   }
-  await cell("list shared labels", await labels.execute(a, t, list), result("listed", 6, ["status", "status:new"]), c, audit);
   await cell("add twice", await labels.execute(a, t, add("status:new")), result("unchanged", 6, ["status", "status:new"]), c, audit);
   await cell("remove absent", await labels.execute(b, t, remove("not-there")), result("unchanged", 6, ["status", "status:new"]), c, audit);
   await cell("set same single value", await labels.execute(b, t, set("status:new")), result("unchanged", 6, ["status", "status:new"]), c, audit);
@@ -106,9 +104,11 @@ async function shared({ cell, open }: Fixture, labels: Store) {
   const other = target("other");
   await cell("other channel version starts at one", await labels.execute(b, other, add("other")), result("stored", 1, ["other"]), other.channel,
     [row(other.channel, 1, ["other"], add("other"))]);
-  await cell("another channel does not move original version", await labels.execute(a, t, list), result("listed", 8, ["status:final"]), c, audit);
+  const original = await labels.read(c);
+  await cell("another channel does not move original version", typeof original !== "string" && [original.version, original.labels], [8, ["status:final"]], c, audit);
   const otherSpace = await open("other-space");
-  await cell("same channel name in another space has no labels", await otherSpace.execute(a, t, list), result("listed", 0, []), c, [], "cotal_display_labels_other-space");
+  const separate = await otherSpace.read(c);
+  await cell("same channel name in another space has no labels", typeof separate !== "string" && [separate.version, separate.labels], [0, []], c, [], "cotal_display_labels_other-space");
   await cell("remove last label keeps channel-local version and audit", await labels.execute(a, other, remove("other")), result("stored", 2, []), other.channel,
     [row(other.channel, 1, ["other"], add("other")), row(other.channel, 2, [], remove("other"), a)]);
 }
@@ -159,12 +159,12 @@ async function purgeFences({ nc, open }: Fixture, labels: Store, servers: string
       await clearChannel({ servers, space: SPACE, channel });
     } finally { nc.request = original; gap.release(); }
     const old = await pending;
-    const after = await labels.execute(b, t, list);
+    const after = await labels.read(channel);
     suite.check(`${channel}: purge fences an already admitted broker write`, old.kind === "conflict" &&
-      isDeepStrictEqual(after, result("listed", initialVersion + 1, [])), { old, after });
-    const separate = await otherSpace.execute(b, t, list);
+      typeof after !== "string" && after.version === initialVersion + 1 && after.generation === initialVersion + 1 && after.labels.length === 0, { old, after });
+    const separate = await otherSpace.read(channel);
     suite.check(`${channel}: purge leaves the same name in another space alone`,
-      isDeepStrictEqual(separate, result("listed", 1, ["separate"])), separate);
+      typeof separate !== "string" && separate.version === 1 && isDeepStrictEqual(separate.labels, ["separate"]), separate);
   }
 }
 
@@ -215,7 +215,9 @@ async function revoke({ access, cell, hook }: Fixture, labels: Store) {
       await gap.expect(pending);
       const committed = phase === "commit" ? [] : [row(c, 1, ["new"], op, a)];
       try {
-        assert.deepEqual(await labels.execute(b, t, list), phase === "commit" ? result("listed", 0, []) : result("listed", 1, ["new"]));
+        const observed = await labels.read(c);
+        assert.ok(typeof observed !== "string");
+        assert.deepEqual([observed.version, observed.labels], phase === "commit" ? [0, []] : [1, ["new"]]);
         access.set(a.uid, change(ready));
       } finally { gap.release(); }
       await cell(`${label} lost at ${phase}`, await pending, refused(reason), c, committed);
@@ -223,32 +225,24 @@ async function revoke({ access, cell, hook }: Fixture, labels: Store) {
       access.set(a.uid, ready);
     }
   }
-  const t = target("list-revoke"), audit = [row(t.channel, 1, ["secret"], add("secret"), a)];
-  await cell("list/no-op revoke seed", await labels.execute(a, t, add("secret")), result("stored", 1, ["secret"]), t.channel, audit);
-  for (const op of [list, add("secret")]) {
-    hook(r => { if (r.phase === "release") access.set(a.uid, { ...ready, tags: false }); });
-    await cell(`${op.kind} withholds held result on revocation`, await labels.execute(a, t, op), refused("tags-required"), t.channel, audit);
-    hook(undefined);
-    access.set(a.uid, ready);
-  }
+  const t = target("noop-revoke"), audit = [row(t.channel, 1, ["secret"], add("secret"), a)];
+  await cell("no-op revoke seed", await labels.execute(a, t, add("secret")), result("stored", 1, ["secret"]), t.channel, audit);
+  hook(r => { if (r.phase === "release") access.set(a.uid, { ...ready, tags: false }); });
+  await cell("no-op edit withholds held result on revocation", await labels.execute(a, t, add("secret")), refused("tags-required"), t.channel, audit);
+  hook(undefined);
+  access.set(a.uid, ready);
 }
 
 async function admission({ access, cell }: Fixture, labels: Store) {
   const t = target("admission"), c = t.channel;
-  for (const mode of ["open", "static"] as const) {
-    access.set(a.uid, { mode });
-    for (const op of [add("tag"), remove("tag"), set("cat:value"), list]) {
-      await cell(`${mode} mesh refuses ${op.kind}`, await labels.execute(a, t, op), refused("user-auth-required"), c, []);
-    }
-  }
   access.set(a.uid, { ...ready, tags: false });
   await cell("no tags permission", await labels.execute(a, t, add("tag")), refused("tags-required"), c, []);
   access.set(a.uid, { ...ready, read: { ...ready.read, issued: [] } });
-  await cell("issued ACL must also permit read", await labels.execute(a, t, list), refused("channel-read-required"), c, []);
+  await cell("issued ACL must also permit read", await labels.execute(a, t, add("tag")), refused("channel-read-required"), c, []);
   access.set(a.uid, ready);
-  await cell("unsupported target kind", await labels.execute(a, { ...t, kind: "agent" }, list), refused("unsupported-target"), c, []);
+  await cell("unsupported target kind", await labels.execute(a, { ...t, kind: "agent" }, add("tag")), refused("unsupported-target"), c, []);
   for (const name of ["", "team.*", "team.>", "team..general", "admission ", "#admission"]) {
-    await cell(`invalid concrete channel ${JSON.stringify(name)}`, await labels.execute(a, target(name), list), refused("invalid-channel"), c, []);
+    await cell(`invalid concrete channel ${JSON.stringify(name)}`, await labels.execute(a, target(name), add("tag")), refused("invalid-channel"), c, []);
   }
   for (const tag of ["UP", "_x", "x:", "x:y:z", "tag\n", "é", "a".repeat(65), `a:${"b".repeat(65)}`]) {
     await cell(`invalid spelling ${JSON.stringify(tag)}`, await labels.execute(a, t, add(tag)), refused("invalid-label"), c, []);
@@ -263,8 +257,8 @@ async function nameReuse({ access, cell }: Fixture, labels: Store) {
   const original = row(c, 1, ["shared"], op, a);
   await cell("original holder writes shared label", await labels.execute(a, t, op), result("stored", 1, ["shared"]), c, [original]);
   access.set(a.uid, { ...ready, authenticated: false });
-  await cell("predecessor cannot read after retirement", await labels.execute(a, t, list), refused("authentication-required"), c, [original]);
-  await cell("successor does not inherit tags", await labels.execute(successor, t, list), refused("tags-required"), c, [original]);
+  await cell("predecessor cannot edit after retirement", await labels.execute(a, t, remove("shared")), refused("authentication-required"), c, [original]);
+  await cell("successor does not inherit tags", await labels.execute(successor, t, remove("shared")), refused("tags-required"), c, [original]);
   access.set(successor.uid, { ...ready });
   await cell("successor cannot use predecessor ACL", await labels.execute(successor, t, remove("shared")), refused("channel-read-required"), c, [original]);
   access.set(successor.uid, grant(successor));
@@ -320,7 +314,7 @@ async function foreign({ cell, nc }: Fixture, labels: Store) {
     ["wrong-coordinate", row("wrong-channel", 1, ["x"], add("x")), "invalid-label-record"],
   ] as const) {
     await kv.put(`channel.${c}`, JSON.stringify(record), { previousSeq: 0 });
-    await cell(`${c} read refuses`, await labels.execute(a, target(c), list), refused(reason), c, [record]);
+    await cell(`${c} read refuses`, await labels.read(c), reason, c, [record]);
     await cell(`${c} write refuses`, await labels.execute(a, target(c), add("new")), refused(reason), c, [record]);
   }
   await kv.delete("channel.marker");
@@ -341,7 +335,8 @@ async function unknown({ cell, nc }: Fixture, labels: Store) {
   const audit = [row(c, 1, ["landed"], op)];
   try { await cell("unknown outcome is reported and never retried", [await labels.execute(b, t, op), writes], [{ kind: "unknown" }, 1], c, audit); }
   finally { nc.request = original; }
-  await cell("fresh authorized list shows current state", await labels.execute(a, t, list), result("listed", 1, ["landed"]), c, audit);
+  const stored = await labels.read(c);
+  await cell("fresh store read shows current state", typeof stored !== "string" && [stored.version, stored.labels], [1, ["landed"]], c, audit);
 }
 
 const port = await pickFreePort();
@@ -380,7 +375,7 @@ try {
   await nc?.close();
   await killAndAwaitExit(broker);
   cleanup();
-  const expected = 146;
+  const expected = 136;
   const count = suite.passed() + suite.failed();
   if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
   suite.finish();

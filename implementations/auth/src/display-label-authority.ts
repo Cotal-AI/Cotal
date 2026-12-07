@@ -38,7 +38,7 @@ export function labelRequestCaller(ctx: EpServeContext): IssuedCaller {
 export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, request?: { subject?: string; channel: string }): Promise<DisplayLabelAccess> {
   const { space, dir } = deps;
   const { owner, actor, uid } = caller;
-  const denied = { mode: "user", authenticated: true, tags: false, read: null } as const;
+  const denied = { authenticated: true, tags: false, read: null } as const;
   deps.refuse();
   const { state: { enabled } } = await readPluginChannelSpaceState(deps.records, space);
   const actorSource = actorLedgerSource(space, owner, actor, uid);
@@ -68,7 +68,7 @@ export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps,
   deps.refuse();
   if (!eligible) return denied;
   const read = request && canRead(request.channel) && channelInAllow(eligible.allowSubscribe, request.channel, enabled) ? { lifecycleUid: uid, current: eligible.allowSubscribe, issued: [request.channel], pluginChannelsEnabled: enabled } : null;
-  return { mode: "user", authenticated: true, tags: true, read, principalKind: "person" };
+  return { authenticated: true, tags: true, read, principalKind: "person" };
 }
 
 function currentDisplayLabelGrant(dir: string, caller: IssuedCaller, enabled: boolean,

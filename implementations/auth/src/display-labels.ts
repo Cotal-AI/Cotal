@@ -3,11 +3,9 @@ import { channelInAllow, DISPLAY_LABEL_KIND, DISPLAY_LABEL_LIMIT, displayLabelCa
   type DisplayLabelEdit, type DisplayLabelTarget, type EpCaller } from "@cotal-ai/core";
 import type { NatsConnection } from "@nats-io/transport-node";
 
-export type DisplayLabelOperation = DisplayLabelEdit | { kind: "list" };
 export type DisplayLabelBoundary = Readonly<{ space: string; caller: Readonly<EpCaller>; channel: string;
   phase: "inspect" | "commit" | "release"; outcome?: "executed" | "not-executed" | "unknown" }>;
-export type DisplayLabelAccess = { readonly mode: "open" | "static" } | Readonly<{
-  mode: "user";
+export type DisplayLabelAccess = Readonly<{
   authenticated: boolean;
   tags: boolean;
   principalKind?: "person" | "agent";
@@ -19,16 +17,15 @@ export type DisplayLabelAccess = { readonly mode: "open" | "static" } | Readonly
 export type DisplayLabelAuthority = <T>(request: DisplayLabelBoundary, use: (access: DisplayLabelAccess) => T | Promise<T>) => Promise<T>;
 
 type Refusal = "unsupported-target" | "invalid-channel" | "invalid-label" | "category-value-required" | "invalid-operation" | "channel-not-found" | "channel-discovery-failed" |
-  "user-auth-required" | "authentication-required" | "tags-required" | "channel-read-required" | "invalid-label-record" |
+  "authentication-required" | "tags-required" | "channel-read-required" | "invalid-label-record" |
   "foreign-record-kind" | "label-count-limit" | "label-byte-limit" | "label-version-limit";
 type DisplayLabelResult = { kind: "refused"; reason: Refusal } | { kind: "unknown" | "conflict" } |
-  { kind: "listed" | "stored" | "unchanged"; version: number; labels: string[] };
+  { kind: "stored" | "unchanged"; version: number; labels: string[] };
 
 const refused = (reason: Refusal): DisplayLabelResult => ({ kind: "refused", reason });
 const MAX_ATTEMPTS = 3;
 
 function accessRefusal(access: DisplayLabelAccess, request: DisplayLabelBoundary): Refusal | undefined {
-  if (access?.mode !== "user") return "user-auth-required";
   if (access.authenticated !== true) return "authentication-required";
   if (access.tags !== true) return "tags-required";
   const acl = access.read;
@@ -45,7 +42,7 @@ function authorizeBoundary<T, R>(authority: DisplayLabelAuthority, request: Omit
   const boundary = Object.freeze({ ...request, phase });
   return authority<T | R>(boundary, access => {
     const reason = accessRefusal(access, boundary);
-    return reason === undefined && access.mode === "user" ? use(access.principalKind) : refuse(reason ?? "user-auth-required");
+    return reason === undefined ? use(access.principalKind) : refuse(reason);
   });
 }
 
@@ -53,18 +50,16 @@ export async function openDisplayLabels(nc: NatsConnection, space: string, defau
   const store = await openDisplayLabelBucket(nc, space, true);
   return {
     read: (channel: string) => readDisplayLabels(store, space, channel),
-    async execute(caller: EpCaller, target: DisplayLabelTarget, operation: DisplayLabelOperation, authority = defaultAuthority,
+    async execute(caller: EpCaller, target: DisplayLabelTarget, operation: DisplayLabelEdit, authority = defaultAuthority,
       exists?: (channel: string) => Promise<boolean>): Promise<DisplayLabelResult> {
       if (!authority) throw new Error("display labels: missing authority");
       if (target.kind !== "channel") return refused("unsupported-target");
       const channel = displayLabelChannel(target);
       if (channel === undefined) return refused("invalid-channel");
-      const op = operation.kind === "list" ? { kind: "list" as const } : { kind: operation.kind, tag: operation.tag };
-      if (op.kind !== "list") {
-        if (op.kind !== "add" && op.kind !== "remove" && op.kind !== "set") return refused("invalid-operation");
-        if (!validDisplayLabel(op.tag)) return refused("invalid-label");
-        if (op.kind === "set" && !op.tag.includes(":")) return refused("category-value-required");
-      }
+      const { kind, tag } = operation;
+      if (kind !== "add" && kind !== "remove" && kind !== "set") return refused("invalid-operation");
+      if (!validDisplayLabel(tag)) return refused("invalid-label");
+      if (kind === "set" && !tag.includes(":")) return refused("category-value-required");
       let principal;
       try { principal = displayLabelCaller(caller); } catch { return refused("authentication-required"); }
       const { kind: _, ...verified } = principal;
@@ -78,8 +73,6 @@ export async function openDisplayLabels(nc: NatsConnection, space: string, defau
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
         const before = await authorizeBoundary(authority, request, "inspect", () => readDisplayLabels(store, space, channel), denied);
         if (typeof before !== "string" && "refused" in before) return refused(before.refused);
-        if (op.kind === "list") return release(typeof before === "string" ? refused(before)
-          : { kind: "listed", version: before.version, labels: before.labels });
         if (typeof before !== "string" && generation !== undefined && before.generation !== generation)
           return release({ kind: "conflict" });
         if (exists) {
@@ -88,15 +81,15 @@ export async function openDisplayLabels(nc: NatsConnection, space: string, defau
         }
         if (typeof before === "string") return release(refused(before));
         generation ??= before.generation;
-        const labels = nextLabels(before.labels, op);
+        const labels = nextLabels(before.labels, { kind, tag });
         if (labels.length === before.labels.length && labels.every((label, i) => label === before.labels[i]))
           return release({ kind: "unchanged", version: before.version, labels });
         if (labels.length > DISPLAY_LABEL_LIMIT) return release(refused("label-count-limit"));
         if (before.version === Number.MAX_SAFE_INTEGER) return release(refused("label-version-limit"));
         const version = before.version + 1;
-        const outcome = await authorizeBoundary(authority, request, "commit", (kind) => writeDisplayLabels(store,
+        const outcome = await authorizeBoundary(authority, request, "commit", (principalKind) => writeDisplayLabels(store,
           { kind: DISPLAY_LABEL_KIND, v: 1, space, channel, version, labels, ...(generation ? { generation } : {}),
-            audit: { operation: op.kind, tag: op.tag, principal: kind ? { ...principal, kind } : principal } }, before.revision), denied);
+            audit: { operation: kind, tag, principal: principalKind ? { ...principal, kind: principalKind } : principal } }, before.revision), denied);
         if (typeof outcome !== "string") return refused(outcome.refused);
         if (outcome === "conflict") continue;
         if (outcome === "stored") return release({ kind: "stored", version, labels });
