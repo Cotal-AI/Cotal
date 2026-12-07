@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 
 const counted = countedAssert(strictAssert);
@@ -14,7 +14,7 @@ if (process.platform !== "linux") skipSuite("daemon-desktop-lost: Linux process 
 const root = mkdtempSync(join(tmpdir(), "dlost-"));
 const home = join(root, "home"), machine = join(root, "machine"), runtime = join(root, "rt");
 for (const path of [home, runtime, machine, join(root, "cotal")]) mkdirSync(path, { mode: 0o700 });
-const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: home, TMPDIR: root, XDG_CONFIG_HOME: join(root, "config"), XDG_RUNTIME_DIR: runtime, COTAL_HOME: join(root, "cotal"), DO_NOT_TRACK: "1" };
+const env = smokeTelemetryEnv({ PATH: process.env.PATH, HOME: home, TMPDIR: root, XDG_CONFIG_HOME: join(root, "config"), XDG_RUNTIME_DIR: runtime, COTAL_HOME: join(root, "cotal") });
 const cli = resolve("bin/dist/cotal.js");
 let deviceCodes = 0;
 // A loopback IdP that issues one device code and keeps the sign-in pending.
