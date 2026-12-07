@@ -165,6 +165,8 @@ async function provision(values: FlagValues<typeof appIdentityFlags>): Promise<A
     const connection = await provisionUserApp(t, name, values.session, values.events === true, selection, values["watch-approval"] === true);
     return "pending" in connection ? { ok: false, pending: true, watchOnly: true, ...connection.pending, ...(connection.reason ? { error: connection.reason } : {}) } : { ok: true, ...connection };
   }
+  if (selection?.capabilities.includes("tags"))
+    return { ok: false, error: "conversation display labels require approval on a signed-in mesh; no identity was opened" };
   // What a host that died without retiring left behind is retired first.
   const retired = await retireOrphans();
   return provisionLocal(t, name, values.session, values.events === true, selection, retired);

@@ -1,5 +1,5 @@
 import {
-  assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, conversationGrant, principalKey,
+  assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, conversationGrant, principalKey, TAGS_CAPABILITY,
   type ConversationApprovalDecision, type ConversationGrant, type ConversationSelection, type SignedInSpace,
 } from "@cotal-ai/core";
 import { checkUserBundle, discoveryDocumentUrl, pinnedFetch, type MeshTarget, type UserBundle } from "@cotal-ai/workspace";
@@ -11,6 +11,8 @@ export interface ConversationAuthority {
   selection: boolean;
   /** The authority advertises connection approval v1: a person decides every new request. */
   approval: boolean;
+  /** The approval issuer advertises display label delegation for conversations. */
+  displayLabels: boolean;
   resume?: boolean;
 }
 
@@ -37,8 +39,15 @@ export async function discoverConversationAuthority(target: Pick<MeshTarget, "sp
   const authority = secureUrl(capability.url);
   if (authority.origin !== url.origin || authority.pathname !== `/api/spaces/${encodeURIComponent(target.space)}/conversation-identities` || authority.search)
     throw new Error("conversation identity authority does not name the selected origin and space");
-  return { url: authority.href, bundle, selection: capabilities?.conversationIdentitySelection?.version === 1,
-    approval: capabilities?.connectionApproval?.version === 1, resume: capabilities?.conversationResume?.version === 1 };
+  const approval = capabilities?.connectionApproval?.version === 1;
+  const selection = capabilities?.conversationIdentitySelection?.version === 1;
+  return { url: authority.href, bundle, selection, approval, resume: capabilities?.conversationResume?.version === 1,
+    displayLabels: approval && selection && capabilities?.conversationDisplayLabels?.version === 1 };
+}
+
+export function requireConversationDisplayLabels(selection: ConversationSelection | undefined, authority: ConversationAuthority | undefined): void {
+  if (selection?.capabilities.includes(TAGS_CAPABILITY) && !authority?.displayLabels)
+    throw new Error("the selected mesh does not advertise display labels for conversation approval; no identity was requested");
 }
 
 /** A signed-in space with the hosted connector its discovery document advertises, read the way
@@ -114,6 +123,8 @@ export function checkConversationMaterial(
   const principal = { owner: body.owner, actor: body.actor };
   if (body.approval === undefined || body.approval === null) {
     if (approval) throw new Error("conversation identity was issued without a recorded approval");
+    if (selection?.capabilities.includes(TAGS_CAPABILITY))
+      throw new Error("conversation display labels require a recorded approval");
     if (canonicalJson(object(body.grant)) !== canonicalJson(conversationGrant(principal, selection)))
       throw new Error(selection ? "conversation identity grant is not the exact grant its selection asked for"
         : "conversation identity grant is not the exact own-event-only grant");
@@ -122,6 +133,7 @@ export function checkConversationMaterial(
     if (approval?.id !== undefined && decision.id !== approval.id) throw new Error("conversation identity names another approval than the one requested");
     if (canonicalJson(object(body.grant)) !== canonicalJson(conversationGrant(principal, decision.approved)))
       throw new Error("conversation identity grant is not the exact grant the person approved");
+    if (use === "connect") requireConversationDisplayLabels(decision.approved, authority);
   }
   // Ending an exact lifecycle does not adopt its event policy. Every grant and trust pin still binds it.
   if (use === "connect" && canonicalJson(body.policy ?? null) !== canonicalJson(authority.bundle.policy ?? null))

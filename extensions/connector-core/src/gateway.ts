@@ -22,7 +22,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { McpError, ErrorCode, type ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { assertValidName, conversationSelection, MAX_NAME_LENGTH, SELECTION_MAX_ITEMS, type ConversationPending, type ConversationSelection } from "@cotal-ai/core";
+import { assertValidName, conversationSelection, MAX_NAME_LENGTH, SELECTION_MAX_ITEMS, TAGS_CAPABILITY, type ConversationPending, type ConversationSelection } from "@cotal-ai/core";
 import { DOCS_VERSION } from "./docs.js";
 import { cotalToolSpecs, orientationCard, parseToolArgs, PATTERN_SEND_HELP, type CotalToolSpec, type ToolResult } from "./tool-specs.js";
 import { connectionNotReadyWarning, stalledInboxNotice } from "./tool-specs-inbox.js";
@@ -197,7 +197,7 @@ const SELECTION_TEXT =
   "allows direct messages and publication of this conversation's own activity. Only the person's approved " +
   "permissions within their current access may be issued. Joining an approved channel is a separate step.";
 
-const SELECTION_SHAPE = {
+const selectionShape = (displayLabels: boolean | undefined) => ({
   channels: z
     .array(z.strictObject({ channel: z.string().min(1), access: z.enum(["read", "read-post"]) }))
     .max(SELECTION_MAX_ITEMS)
@@ -205,10 +205,11 @@ const SELECTION_SHAPE = {
     .describe("Channels this connection may join and read, or read and post to. A pattern such as team.* or team.> covers every matching channel, including ones created later."),
   role: z.string().min(1).optional().describe("A role to hold, so role requests (cotal_anycast) reach this connection."),
   capabilities: z
-    .array(z.enum(["spawn", "run", "artifacts"]))
+    .array(displayLabels ? z.enum(["spawn", "run", "artifacts", TAGS_CAPABILITY]) : z.enum(["spawn", "run", "artifacts"]))
     .optional()
-    .describe("spawn: start and stop agents through a manager. run: start and manage workflow runs. artifacts: put, fetch and list artifacts on the channels you may read."),
-};
+    .describe("spawn: start and stop agents through a manager. run: start and manage workflow runs. artifacts: put, fetch and list artifacts on the channels you may read." +
+      (displayLabels ? " tags: list or edit shared display labels on channels you may read, if the person approves." : "")),
+});
 
 /** The canonical selection a `cotal_connect` call names, or undefined when it names none. */
 function selectionOf(input: Record<string, unknown>): ConversationSelection | undefined {
@@ -243,6 +244,8 @@ export interface GatewayOptions {
   /** `cotal_connect` takes the channels, role and capabilities a connection requests
    *  within the person's own access, and hands the canonical selection to {@link GatewayHost.open}. */
   selection?: boolean;
+  /** Offer `tags` in selection only when the authenticated approval issuer supports it. */
+  conversationDisplayLabels?: boolean;
   /** Let `cotal_connect` name a space and pass it to {@link GatewayHost.open}. A hosted embedder
    *  may enable this when it checks membership and approval for the chosen space. */
   space?: boolean;
@@ -619,7 +622,7 @@ export function registerCotalGatewayTools(
         ...(options.connectContext ? { context: z.string().min(1).max(128).optional().describe("Conversation binding supplied by the native host.") } : {}),
         ...(options.space ? { space: z.string().min(1).max(64).optional()
           .describe("Space to join for this conversation. Omit it to use the host's default space. A blank name is refused.") } : {}),
-        ...(options.selection ? SELECTION_SHAPE : {}),
+        ...(options.selection ? selectionShape(options.conversationDisplayLabels) : {}),
         ...(options.approvalResume ? { approval_id: z.string().regex(/^[a-z2-7]{26}$/).optional()
           .describe("The approval.id from THIS conversation's pending result. Resumes only that unchanged request; it does not approve it.") } : {}),
       }),
@@ -900,6 +903,8 @@ export interface GatewayRequest {
   approvalResume?: boolean;
   /** See {@link GatewayOptions.selection}. */
   selection?: boolean;
+  /** See {@link GatewayOptions.conversationDisplayLabels}. */
+  conversationDisplayLabels?: boolean;
   /** See {@link GatewayOptions.space}. */
   space?: boolean;
   /** See {@link GatewayOptions.waitSeconds}. */
@@ -935,7 +940,7 @@ export async function handleGatewayRequest(host: GatewayHost, r: GatewayRequest)
   const approvalHoldSeconds = r.approvalHoldSeconds
     ?? (r.approvalResume ? Math.max(0, (r.waitSeconds ?? GATEWAY_WAIT_SECONDS) - APPROVAL_SETTLE_SECONDS) : 0);
   registerCotalGatewayTools(server, host, r.source, {
-    approvalResume: r.approvalResume, selection: r.selection, space: r.space, approvalHoldSeconds, tools: r.tools,
+    approvalResume: r.approvalResume, selection: r.selection, conversationDisplayLabels: r.conversationDisplayLabels, space: r.space, approvalHoldSeconds, tools: r.tools,
     ...(r.waitSeconds === undefined ? {} : { waitSeconds: r.waitSeconds }),
   });
   if (r.events) {
@@ -987,6 +992,8 @@ export interface GatewayStdio {
   tools?: ReadonlySet<string>;
   /** See {@link GatewayOptions.selection}. */
   selection?: boolean;
+  /** See {@link GatewayOptions.conversationDisplayLabels}. */
+  conversationDisplayLabels?: boolean;
   /** See {@link GatewayOptions.space}. */
   space?: boolean;
   /** See {@link GatewayOptions.approvalResume}. */
@@ -1010,7 +1017,7 @@ export async function serveGatewayStdio(host: GatewayHost, o: GatewayStdio = {})
     connectDescription: o.connectDescription,
     ...(o.connectContext ? { connectContext: true } : {}),
     ...(o.tools ? { tools: o.tools } : {}),
-    ...(o.selection ? { selection: true } : {}),
+    ...(o.selection ? { selection: true, conversationDisplayLabels: o.conversationDisplayLabels } : {}),
     ...(o.space ? { space: true } : {}),
     ...(o.approvalResume ? { approvalResume: true } : {}),
     ...(o.waitSeconds === undefined ? {} : { waitSeconds: o.waitSeconds }),
