@@ -61,8 +61,8 @@
       "import": "./dist/lib/service-systemd.js"
     },
     "./space-catalog": {
-      "types": "./dist/lib/space-catalog.d.ts",
-      "import": "./dist/lib/space-catalog.js"
+      "types": "./dist/lib/daemon-space-catalog.d.ts",
+      "import": "./dist/lib/daemon-space-catalog.js"
     },
     "./service-unit": {
       "types": "./dist/service-unit.d.ts",
