@@ -81,7 +81,7 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
       ...(displayLabelWarning ? [displayLabelWarning] : []),
       ...(historyWarning ? [historyWarning] : []),
       ...(data.seatResume === "requested" ? [{ code: "AGENT_READINESS_NOT_CHECKED", target: { space: result.space }, message: "Retained seats were offered to the manager's resume; whether each one joined is not checked." }] : []),
-      ...(leftOutLines.length ? [{ code: registryOnly ? "HISTORY_NOT_RESTORED" : onlyCopy?.newer ? "NEWER_HISTORY_NOT_RESTORED" : onlyCopy?.leftOut.startsWith("workflow runs") ? "RUNS_NOT_RESTORED" : "OTHER_ACCOUNTS_NOT_RESTORED", target: { space: result.space, ...(previousStore ? { previousStore } : {}), ...(onlyCopy?.otherAccounts.length ? { otherAccounts: onlyCopy.otherAccounts } : {}), ...(onlyCopy?.rolledBack.runs.length ? { rolledBackRuns: onlyCopy.rolledBack.runs } : {}) }, message: leftOutLines.join(" ") }] : []),
+      ...(leftOutLines.length ? [{ code: registryOnly ? "HISTORY_NOT_RESTORED" : onlyCopy?.newer ? "NEWER_HISTORY_NOT_RESTORED" : onlyCopy?.leftOut.includes("possible display label history") ? "DISPLAY_LABEL_HISTORY_NOT_RESTORED" : onlyCopy?.leftOut.startsWith("workflow runs") ? "RUNS_NOT_RESTORED" : "OTHER_ACCOUNTS_NOT_RESTORED", target: { space: result.space, ...(previousStore ? { previousStore } : {}), ...(onlyCopy?.otherAccounts.length ? { otherAccounts: onlyCopy.otherAccounts } : {}), ...(onlyCopy?.rolledBack.runs.length ? { rolledBackRuns: onlyCopy.rolledBack.runs } : {}) }, message: leftOutLines.join(" ") }] : []),
     ],
   }, (row): Report => ({ sections: [
     { title: "Backup restored", blocks: [

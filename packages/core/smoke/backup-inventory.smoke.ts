@@ -237,6 +237,11 @@ async function verifyIncompleteLabelConfig(): Promise<void> {
     };
     await manager.streams.add(config);
     await jetstream(nc).publish(subject, Uint8Array.of(42));
+    const writable: Record<string, unknown> = { ...(await manager.streams.info(name)).config };
+    assert.ok(Object.hasOwn(writable, "allow_msg_ttl"), "broker sends allow_msg_ttl on a writable stream");
+    validateCanonicalBackupStreamConfig(SPACE, name, writable);
+    delete writable.allow_msg_ttl;
+    assert.throws(() => validateCanonicalBackupStreamConfig(SPACE, name, writable), new RegExp(`${name}.*missing.*allow_msg_ttl`));
     const sealed = { ...config, sealed: true, description: "Cotal restored display labels; read-only; snapshot cut not recorded" };
     await manager.streams.update(name, sealed);
     const before = await manager.streams.info(name);
@@ -253,7 +258,7 @@ async function verifyIncompleteLabelConfig(): Promise<void> {
     assert.deepEqual(after.state, before.state);
     assert.deepEqual((await manager.streams.getMessage(name, { seq: 1 }))?.data, Uint8Array.of(42));
     await manager.streams.delete(name);
-    check("a sealed label observation must carry all eight probed native fields", true);
+    check("a label observation, writable or sealed, must carry all eight probed native fields", true);
   } finally { await nc.close(); }
 }
 process.exit(fail === 0 ? 0 : 1);

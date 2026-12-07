@@ -279,7 +279,9 @@ the age difference alone. If the check finds additional state or cannot rule it 
 `NEWER_HISTORY_NOT_RESTORED` and cleanup still requires `--discard-history`.
 When the store a restore replaced also held another account's streams, the receipt says they are not
 restored and names the accounts in `otherAccounts`. That is an `OTHER_ACCOUNTS_NOT_RESTORED` warning,
-or the warning above when the restore also left out history or workflow runs. Deleting the previous
+or the warning above when the restore also left out history or workflow runs. A restore that left out
+possible display label history, because the previous store held rows or could not be inspected, warns
+with `DISPLAY_LABEL_HISTORY_NOT_RESTORED` instead. Deleting the previous
 store requires `--discard-history` in either case. `previousStore` names the store the restore set
 aside, or is null if it retained no store. A restore
 made by an earlier release recorded no other accounts. For it, `status`, the cleanup preview and
@@ -295,7 +297,7 @@ store it set aside. A reopened step accepts an answer again. `cotal status` and 
 the prior run journals on the same isolated copy of the store it sets aside, so such a restore takes
 longer and needs disk space for that copy.
 When a restore retains the previous store, it also checks display label history on an isolated copy,
-which takes time and disk space. If the check cannot inspect that store, the restore continues, the
+which takes time and disk space. If the check cannot inspect that store, the restore usually continues, the
 receipt and cleanup preview say so, and deleting the previous store requires `--discard-history`.
 
 Restore refuses `USAGE_INVALID` (exit 1) before staging if `--store-dir` names a symbolic link or a regular file, or if a regular file blocks the path. The only store path allowed inside `.cotal` is the project's default store. For an alternate store, choose an unused path in an existing writable directory outside `.cotal`. The restore creates the store directory.
@@ -374,7 +376,10 @@ release. Restore still accepts `v3`, `v2` without EVP, and `v1` without EVP or w
 A restore that an earlier release began and left interrupted, before it committed its listener, did not
 record a label seal, so bare `up` refuses it and starts nothing. This release has no command that
 finishes, rolls back or retires such a restore; finish it with `cotal up` from the release that began
-it, then upgrade. An earlier release's active or degraded restore starts as before.
+it, then upgrade. An earlier release's active or degraded restore starts as before. Resuming an interrupted restore that
+recorded a seal checks the sealed label stream again in the stopped target before any listener starts,
+and refuses by name if it is missing or not sealed. A restore that was already retired is not checked
+again: if its label stream later disappears from disk, startup does not notice.
 
 Stopped client-managed KV ordered consumers are ephemeral read residue, not backup state. Backup
 ignores only the pinned client's exact stopped shapes: ordinary last-value watchers, a watcher of one
@@ -411,7 +416,7 @@ one of these three outcomes:
 - `Cotal restored display labels; read-only; snapshot cut not recorded` for an undated snapshot.
 - `Cotal restored display labels; read-only; history started empty at restore` when no snapshot was restored.
 
-This space runs without authentication: any client can replace the display label store.
+In a space that runs without authentication, the receipt adds: "This space runs without authentication: any client can replace the display label store."
 
 A restored label is the value in the restored space, and cannot create a channel or grant access.
 Until display labels ship, a channel purge leaves the sealed store's rows in place.

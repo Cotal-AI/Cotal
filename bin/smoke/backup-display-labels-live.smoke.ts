@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 import { displayLabelStreamConfig, isReachable, spaceBackupInventory } from "@cotal-ai/core";
 import { authDir, loadSoleSpaceAuth, readMaintenanceJournal, rotateSystemCreds } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, awaitBrokerReady, freePort, killAndAwaitExit, recordSmokeSandbox, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { jetstream, jetstreamManager, JetStreamApiError, PubHeaders } from "@nats-io/jetstream";
+import { AckPolicy, jetstream, jetstreamManager, JetStreamApiError, PubHeaders } from "@nats-io/jetstream";
 import { connect, headers } from "@nats-io/transport-node";
 import type { BackupManifest } from "../../implementations/cli/src/lib/backup-artifact.js";
 import type { IsolatedMaintenanceScope } from "../../implementations/cli/src/lib/isolated-broker.js";
@@ -531,6 +531,9 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number])[] = [
   [["--old-intent-only"], 1],
   [["--old-active-only"], 1],
   [["--resume-seal-only"], 1],
+  [["--empty-history-rows-only"], 2],
+  [["--label-consumer-only"], 2],
+  [["--noncanonical-cut-only"], 2],
   [["--unreadable-label-only"], 1],
   [["--unreadable-label-only", "--capture"], 2],
   [["--older-label-cut-only"], 1],
@@ -569,6 +572,15 @@ try {
     stop();
     await sealMetadataFailure(backup("full"));
     assert.equal(cells, 1);
+  } else if (process.argv.includes("--noncanonical-cut-only")) {
+    await noncanonicalCut();
+    assert.equal(cells, 2);
+  } else if (process.argv.includes("--label-consumer-only")) {
+    await labelStreamConsumer();
+    assert.equal(cells, 2);
+  } else if (process.argv.includes("--empty-history-rows-only")) {
+    await emptyHistoryWithRows();
+    assert.equal(cells, 2);
   } else if (process.argv.includes("--resume-seal-only")) {
     await resumeSealCheck(legacySource());
     assert.equal(cells, 1);
@@ -776,6 +788,7 @@ async function damagedPreviousStore(absent: string, failClone: boolean): Promise
   assert.match(blocked.stdout + blocked.stderr, /possible display label history/);
   assert.deepEqual(readFileSync(metadata), invalid);
   assert.match(JSON.stringify(report.warnings), /the previous store.*could not be inspected/i);
+  assert.deepEqual(report.warnings.filter(({ message }: { message: string }) => /could not be inspected/.test(message)).map(({ code }: { code: string }) => code), ["DISPLAY_LABEL_HISTORY_NOT_RESTORED"]);
   assert.match(preview, /the previous store.*could not be inspected/i);
   retireRestore();
   assert.equal(existsSync(ready.source.path), false);
@@ -1073,6 +1086,50 @@ async function resumeSealCheck(absent: string): Promise<void> {
   assert.equal(readMaintenanceJournal(root)?.state, "active");
   await assertSealed([], null, "empty");
   pass("resuming an interrupted restore re-checks the sealed label stream cold, refuses a vanished one and starts nothing");
+}
+
+async function emptyHistoryWithRows(): Promise<void> {
+  must("up", "--detach", "--open", "--server", server, "--space", space);
+  await seed("full");
+  await broker(async (_, manager) => {
+    const sealed = { ...displayLabelStreamConfig(space), sealed: true, description: "Cotal restored display labels; read-only; history started empty at restore" };
+    await manager.streams.update(name, sealed as Parameters<typeof manager.streams.update>[1]);
+    const { config, state } = await manager.streams.info(name);
+    assert.equal(config.description, sealed.description);
+    assert.equal(state.messages, bodies.length);
+  });
+  stop();
+  refuseCreate("sealed label stream that says its history started empty but holds rows", new RegExp(`${name}.*history started empty.*stored label rows`));
+}
+
+async function labelStreamConsumer(): Promise<void> {
+  must("up", "--detach", "--open", "--server", server, "--space", space);
+  await seed("full");
+  await broker(async (_, manager) => { await manager.consumers.add(name, { durable_name: "extra_reader", ack_policy: AckPolicy.Explicit }); });
+  stop();
+  refuseCreate("label stream with a persistent consumer", new RegExp(`unsupported persistent consumer ${name}/extra_reader`));
+}
+
+async function noncanonicalCut(): Promise<void> {
+  must("up", "--detach", "--open", "--server", server, "--space", space);
+  stop();
+  const journalPath = join(root, ".cotal", "maintenance", "v1", "journal.json");
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  const observed = ready.cutCompletion.observedAt;
+  assert.match(observed, /\.\d{3}Z$/);
+  const edited = { ...ready, cutCompletion: { ...ready.cutCompletion, observedAt: observed.replace(/\.\d{3}Z$/, "Z") } };
+  writeFileSync(journalPath, JSON.stringify(edited));
+  assert.equal(readMaintenanceJournal(root)?.state, "ready");
+  for (const selection of ["full", "registry"]) {
+    const path = join(root, `noncanonical-${selection}`);
+    const result = run("backup", "create", path, "--only", selection, "--json");
+    assert.notEqual(result.status, 0);
+    assert.match(result.stdout + result.stderr, /not a canonical UTC timestamp/);
+    assert.equal(existsSync(path), false);
+    assert.deepEqual(readMaintenanceJournal(root), edited);
+    pass(`${selection} backup refuses a preserved cut whose time is not canonical, by name, and writes no archive`);
+  }
 }
 
 async function unreadableLabelStore(absent: string, captureOnly: boolean): Promise<void> {

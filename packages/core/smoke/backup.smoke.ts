@@ -279,6 +279,7 @@ const inspectRegistry = backupProfilePermissions(space, connId, {
 assert.deepEqual(inspectRegistry.pub.allow, [
   "$JS.API.STREAM.NAMES",
   `$JS.API.STREAM.INFO.KV_cotal_display_labels_${space}`,
+  `$JS.API.CONSUMER.LIST.KV_cotal_display_labels_${space}`,
   `$JS.API.STREAM.INFO.${inventory.registry[0]}`,
   `$JS.API.CONSUMER.LIST.${inventory.registry[0]}`,
 ]);
