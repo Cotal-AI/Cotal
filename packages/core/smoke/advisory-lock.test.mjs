@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { inspect } from "node:util";
-import { LockTimeoutError, acquireLock, acquireLockAsync, inspectLock } from "../dist/index.js";
+import { LockReclaimError, LockTimeoutError, acquireLock, acquireLockAsync, inspectLock } from "../dist/index.js";
 
 // Count real filesystem operations at the same built entrypoints consumers use.
 // Hooks replace only this test's canonical file at the sentinel publication boundary.
@@ -159,9 +159,9 @@ test("lock inspection pins each verdict to one owner read", async (t) => {
   }
 });
 
-// A wait that runs out throws a typed error a caller can explain from, and every caller that reads the
-// error as text, prints it or serializes it sees what the plain error it replaces gave.
-test("a wait that runs out throws LockTimeoutError with the plain error's text", async (t) => {
+// A wait that runs out, or a reclaim left behind, throws a typed error a caller can explain from, and
+// every caller that reads the error as text, prints it or serializes it sees what the plain error gave.
+test("a lock that stays in the way throws a typed error with the plain error's text", async (t) => {
   const root = fs.mkdtempSync(join(tmpdir(), "cotal-lock-timeout-"));
   const path = join(root, "owner.lock");
   const sentinel = `${path}.reclaim`;
@@ -195,6 +195,21 @@ test("a wait that runs out throws LockTimeoutError with the plain error's text",
           assert.equal(e.reclaiming, true);
           assert.equal(e.owner.nonce, "live-owner");
           assert.deepEqual(JSON.parse(fs.readFileSync(path, "utf8")), stale);
+        } finally { fs.rmSync(sentinel, { force: true }); }
+      });
+      await t.test(`${acquire.name}: a .reclaim file no running process holds`, async () => {
+        fs.writeFileSync(path, JSON.stringify(stale));
+        fs.writeFileSync(sentinel, JSON.stringify(stale));
+        try {
+          const e = await caught(() => acquire(path, { waitMs: 0 }));
+          const text = `a lock reclaim was interrupted and its sentinel remains (${sentinel}) - if no cotal process is running, remove it and retry`;
+          assert.ok(e instanceof LockReclaimError);
+          assert.equal(e.message, text);
+          assert.equal(String(e), `Error: ${text}`);
+          assert.deepEqual(Object.keys(e), []);
+          assert.equal(JSON.stringify(e), "{}");
+          assert.equal(e.path, path);
+          assert.deepEqual(JSON.parse(fs.readFileSync(sentinel, "utf8")), stale);
         } finally { fs.rmSync(sentinel, { force: true }); }
       });
       await t.test(`${acquire.name}: a caller's own timeout error is unchanged`, async () => {
