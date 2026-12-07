@@ -1,6 +1,6 @@
 use crate::{emit, title, TrialResult};
 use serde_json::json;
-use std::{cell::RefCell, path::PathBuf};
+use std::{cell::RefCell, path::PathBuf, time::Instant};
 use tauri::Window;
 use wry::{dpi::{LogicalPosition, LogicalSize}, Rect, WebContext, WebView, WebViewBuilder};
 
@@ -51,6 +51,12 @@ fn builder(context: Option<&mut WebContext>) -> WebViewBuilder<'_> {
         .with_on_page_load_handler(|phase, url| {
             let phase = match phase { wry::PageLoadEvent::Started => "started", wry::PageLoadEvent::Finished => "finished" };
             emit("load", json!({"phase":phase,"url":url}));
+            if phase == "finished" && std::env::var_os("TRIAL_COOKIE_CALLBACK").is_some()
+                && tauri::Url::parse(&url).is_ok_and(|url| url.path() == "/private-native") {
+                if let Err(error) = read_cookie("inside", &url) {
+                    emit("cookie-driver-error", json!(error.to_string()));
+                }
+            }
         })
         .with_new_window_req_handler(|url, _| {
             emit("popup", json!({"url":url,"action":"deny"}));
@@ -84,9 +90,16 @@ fn builder(context: Option<&mut WebContext>) -> WebViewBuilder<'_> {
     builder
 }
 
-pub fn make(window: &Window, mode: &str) -> TrialResult {
+pub fn make(window: &Window, mode: &str, profile: &str) -> TrialResult {
     discard();
-    let mut context = WebContext::new(Some(PathBuf::from(std::env::var("TRIAL_PROFILE")?)));
+    let mut directory = PathBuf::from(std::env::var("TRIAL_PROFILE")?);
+    if !profile.is_empty() {
+        if !profile.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+            return Err("invalid profile name".into());
+        }
+        directory.push(profile);
+    }
+    let mut context = WebContext::new(Some(directory));
     let builder = builder((std::env::var_os("TRIAL_NO_CONTEXT").is_none()).then_some(&mut context));
     #[cfg(windows)]
     let host = if mode == "nested" { Some(win_host::Host::new(window)?) } else { None };
@@ -132,7 +145,22 @@ pub fn discard() {
 }
 
 pub fn with_view<T>(f: impl FnOnce(&WebView) -> TrialResult<T>) -> TrialResult<T> {
-    CHILD.with(|slot| f(&slot.borrow().as_ref().ok_or("child view missing")?.view))
+    CHILD.with(|slot| f(&slot.try_borrow()?.as_ref().ok_or("child view missing")?.view))
+}
+
+pub fn read_cookie(scope: &str, url: &str) -> TrialResult {
+    with_view(|view| {
+        let start = Instant::now();
+        emit("cookie-read-start", json!({"scope":scope}));
+        let result = view.cookies_for_url(url);
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        match result {
+            Ok(cookies) => emit("cookie-read-return", json!({"scope":scope,"elapsedMs":elapsed_ms,
+                "present":cookies.iter().any(|cookie| cookie.name() == "__Host-fixture-view" && cookie.value() == "1")})),
+            Err(error) => emit("cookie-read-return", json!({"scope":scope,"elapsedMs":elapsed_ms,"error":error.to_string()})),
+        }
+        Ok(())
+    })
 }
 
 pub fn resize(window: &Window) -> TrialResult {

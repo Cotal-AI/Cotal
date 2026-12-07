@@ -62,7 +62,10 @@ fn inventory(window: &Window) -> TrialResult {
 fn command(local: &WebviewWindow, window: &Window, line: &str) -> TrialResult {
     let (name, arg) = line.split_once(' ').unwrap_or((line, ""));
     match name {
-        "make" => child::make(window, arg)?,
+        "make" => {
+            let (mode, profile) = arg.split_once(' ').unwrap_or((arg, ""));
+            child::make(window, mode, profile)?;
+        }
         "drop" => child::discard(),
         "geometry" => geometry(window)?,
         "inventory" => inventory(window)?,
@@ -77,6 +80,7 @@ fn command(local: &WebviewWindow, window: &Window, line: &str) -> TrialResult {
         "eval" => child::with_view(|view| Ok(view.evaluate_script(arg)?))?,
         "load" => child::with_view(|view| Ok(view.load_url(arg)?))?,
         "url" => child::with_view(|view| { emit("url", json!(view.url()?)); Ok(()) })?,
+        "read-cookie" => child::read_cookie("outside", arg)?,
         "fullscreen" => child::with_view(|view| native::fullscreen(view, arg == "on"))?,
         "preview" => child::with_view(|view| native::preview(view))?,
         #[cfg(target_os = "macos")]

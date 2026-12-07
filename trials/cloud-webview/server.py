@@ -20,6 +20,9 @@ ASSETS = {
     '/menu': ('menu.html', 'text/html'),
     '/menu.js': ('menu.js', 'text/javascript'),
     '/private': ('private.html', 'text/html'),
+    '/private-pair': ('private.html', 'text/html'),
+    '/private-native': ('private.html', 'text/html'),
+    '/private-marker': ('private.html', 'text/html'),
     '/private.js': ('private.js', 'text/javascript'),
 }
 
@@ -52,6 +55,9 @@ class Fixture(BaseHTTPRequestHandler):
         if path in ASSETS:
             file, mime = ASSETS[path]
             headers = {'Set_Cookie': 'fixture_private=one; Path=/; Max-Age=86400'} if self.path == '/private?write=1' else {}
+            if path in ('/private-native', '/private-marker') or self.path == '/private-pair?write=1':
+                value = self.server.fixture_marker if path == '/private-marker' else '1'
+                headers['Set_Cookie'] = f'__Host-fixture-view={value}; Secure; Path=/; SameSite=Lax; Max-Age=86400'
             self.reply(Path(file).read_bytes(), mime, **headers)
         elif path == '/redirect-a':
             self.reply(b'', status=302, Location='/redirect-b')
@@ -113,10 +119,11 @@ def fixture_pdf():
 
 
 @contextmanager
-def serving(requests=None, tls=None, page_reports=None):
+def serving(requests=None, tls=None, page_reports=None, fixture_marker=None):
     with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
         server.requests = [] if requests is None else requests
         server.page_reports = [] if page_reports is None else page_reports
+        server.fixture_marker = fixture_marker
         if tls:
             server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = Thread(target=server.serve_forever, daemon=True)

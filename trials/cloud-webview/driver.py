@@ -485,6 +485,12 @@ def run(root, result):
             return {'requests': requests}
         record(items, 'refusals', 'Run native refusal fixtures', observe_refusals)
         write_results(result)
+        def observe_private_isolation():
+            import private_isolation
+
+            private_isolation.run(root, mode, items, App, record, OS)
+        record(items, 'privateIsolation', 'Run private child isolation, native reads, and marker scans', observe_private_isolation)
+        write_results(result)
 
 
 def write_results(result):
