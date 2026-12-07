@@ -236,13 +236,16 @@ const settingsOwnerRun = async mode => {
 // person would run, then `ext seed --repair` and `status`, then a later update to the second fixed build. Every step records its exit code, the first error line, the installed version afterwards and the owners
 // of the settings folders. It asserts nothing and ends without an error.
 const installedRelease = () => { try { return JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version; } catch (error) { return `unreadable: ${error.code ?? error.message}`; } };
+const shownLines = (text, count) => String(text ?? '').replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/).filter(line => line.trim()).slice(0, count)
+  .map(line => commandLike(line) ? '<line withheld: command line>' : placeholders(line).slice(0, 300));
 const releaseStep = async (name, args) => {
   const before = { version: installedRelease(), owners: roots() };
   const result = await run(args, fixture.participant);
   const first = String(result.stderr ?? '').split(/\r?\n/).find(line => line.trim());
-  const row = { step: name, exit: result.code, firstStderrLine: first ? scrub(inConfig(first)).slice(0, 300) : null, stdoutTail: scrub(String(result.stdout ?? '').trim().split(/\r?\n/).slice(-3).join(' | ')).slice(0, 300), versionBefore: before.version, versionAfter: installedRelease(), ownersBefore: before.owners, ownersAfter: roots() };
+  const row = { step: name, exit: result.code, firstStderrLine: first ? scrub(inConfig(first)).slice(0, 300) : null, stderrLines: shownLines(result.stderr, 8), stdoutTail: scrub(String(result.stdout ?? '').trim().split(/\r?\n/).slice(-3).join(' | ')).slice(0, 300), versionBefore: before.version, versionAfter: installedRelease(), ownersBefore: before.owners, ownersAfter: roots() };
   const fresh = await run(['--version'], fixture.participant);
   row.newProcessVersion = scrub(String(fresh.stdout ?? '').trim()).slice(0, 80);
+  row.newProcessVersionLines = shownLines(fresh.stdout, 8);
   return row;
 };
 // The case where a connector set already exists under an Administrators-owned settings folder. The folders are made the account's
