@@ -13,6 +13,7 @@ import { openAuthorityClient } from "../src/authority-client.js";
 import { authCalloutKey, saveAuthServiceInfo } from "../src/store.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { checkDisplayLabelBatch, checkManagedLabelReads } from "./_display-label-batch.js";
+import { checkPurgeCallers } from "./_display-label-callers.js";
 import { checkEditInPurgeWindow } from "./_display-label-purge-window.js";
 import { checkPurgeAuditAndChecks } from "./_display-label-purge-checks.js";
 import { checkAdminLostAfterClear, checkBrokenStoreBatch, checkCorruptPersonGrant, checkEditHeldAcrossPurge, checkGrantLockHeld, checkNoRegistryBucket } from "./_display-label-review.js";
@@ -394,6 +395,7 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
         setAdmin: (enabled: boolean) => { grant(alphaToken, enabled ? ["admin", "tags"] : ["tags"], alpha.uid, [">"]); } };
       await checkEditHeldAcrossPurge(purge);
       await checkAdminLostAfterClear(purge);
+      await checkPurgeCallers({ ...purge, home, cli });
       grant(alphaToken, ["tags"], alpha.uid);
     } finally {
       removeMesh(a.space);
