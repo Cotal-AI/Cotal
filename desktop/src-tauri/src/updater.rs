@@ -54,9 +54,7 @@ mod disabled_tests {
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 mod configured {
     use super::UpdateView;
-    use crate::update_view::Cache;
-    #[cfg(target_os = "windows")]
-    use crate::update_view::UpdateReasonCode;
+    use crate::update_view::{Cache, UpdateReasonCode};
     use crate::update_check_time::{cached_success, last_success};
     use crate::{app::RequestSlots, app_activity::Activity, DesktopRequest};
     use std::{fs, io::{Read, Write}, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
@@ -268,7 +266,10 @@ mod configured {
         })??;
         // The manifest has a total deadline; the archive uses only the client's connect/read limits.
         update.timeout = None;
-        with_pending(&state, |pending| { pending.view.phase = "downloading"; pending.view.downloaded = Some(0); pending.view.total = None; pending.view.reason = None; pending.bytes = None; })?;
+        with_pending(&state, |pending| { pending.view.phase = "downloading"; pending.view.downloaded = Some(0); pending.view.total = None; pending.view.reason = None; pending.bytes = None;
+            #[cfg(target_os = "windows")]
+            if matches!(pending.view.reason_code, Some(UpdateReasonCode::AgentsRunning)) { pending.view.reason_code = None; }
+        })?;
         publish(&app, &state)?;
         let result = update.download(|chunk, total| {
             if let Ok(mut pending) = state.pending.lock() {
@@ -398,7 +399,7 @@ mod configured {
     const ALLOW_AUTOMATIC_RETAINED_HANDOFF: bool = false;
 
     #[cfg(target_os = "windows")]
-    async fn windows_active_agents(app: &AppHandle) -> Result<Option<String>, String> {
+    async fn windows_active_agents(app: &AppHandle) -> Result<Option<crate::update_receipt::AgentInventoryWait>, String> {
         let slots = app.state::<RequestSlots>();
         let frame = crate::app::run_request(app, &slots, DesktopRequest::Status {}, None).await?;
         // Stock status alone is not retained admission. Until the native preflight is
@@ -450,12 +451,26 @@ mod configured {
     }
 
     fn waiting(app: &AppHandle, state: &Updates, reason: &str) -> Result<UpdateView, String> {
+        waiting_with_code(app, state, reason, None)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn waiting_for_agents(app: &AppHandle, state: &Updates, wait: crate::update_receipt::AgentInventoryWait) -> Result<UpdateView, String> {
+        use crate::update_receipt::AgentInventoryWait;
+        match wait {
+            AgentInventoryWait::Unreadable(reason) => waiting(app, state, reason),
+            AgentInventoryWait::Occupied(reason) => waiting_with_code(app, state, &reason, Some(UpdateReasonCode::AgentsRunning)),
+        }
+    }
+
+    fn waiting_with_code(app: &AppHandle, state: &Updates, reason: &str, code: Option<UpdateReasonCode>) -> Result<UpdateView, String> {
         with_pending(state, |pending| {
-            if pending.view.reason_code.take().is_some() {
+            if matches!(pending.view.reason_code, Some(UpdateReasonCode::StatusTimeout)) {
                 // The status timeout leaves the verified bytes in memory.
                 pending.view.phase = "ready";
             }
             pending.view.reason = Some(reason.into());
+            pending.view.reason_code = code;
         })?;
         publish(app, state)
     }
@@ -496,6 +511,10 @@ mod configured {
             Err(_) if !explicit => return with_pending(state, |pending| pending.view.clone()),
             Err(_) => return waiting(&app, state, "A desktop update check or download is already running."),
         };
+        #[cfg(target_os = "windows")]
+        with_pending(state, |pending| {
+            if matches!(pending.view.reason_code, Some(UpdateReasonCode::AgentsRunning)) { pending.view.reason_code = None; }
+        })?;
         if !with_pending(state, |pending| pending.update.is_some())? { return with_pending(state, |pending| pending.view.clone()); }
         if !explicit && windows(&app, false).await? { return with_pending(state, |pending| pending.view.clone()); }
         if let Err(reason) = crate::native_presence::updater_location(&app, explicit) { return waiting(&app, state, &reason); }
@@ -506,7 +525,7 @@ mod configured {
         #[cfg(target_os = "windows")]
         if !explicit {
             if let Some(reason) = windows_active_agents(&app).await? {
-                return waiting(&app, state, &reason);
+                return waiting_for_agents(&app, state, reason);
             }
         }
         let recovery_reason = receipt_path(&app).and_then(|path| crate::update_receipt::read(&path))?.filter(crate::update_receipt::stopped_partway).and_then(|receipt| receipt.reason);
@@ -565,7 +584,7 @@ mod configured {
                         "The background service status did not answer within five seconds. No app files were changed.".to_string()
                     })??;
                 if let Some(reason) = reason {
-                    return waiting(&app, state, &reason);
+                    return waiting_for_agents(&app, state, reason);
                 }
             }
             crate::native_presence::updater_location(&app, explicit)?;
