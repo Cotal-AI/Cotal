@@ -795,6 +795,21 @@ test("relaunch after a refused Windows setup names running agents without immedi
   } finally { a.dom.window.close(); }
 });
 
+for (const [code, reason] of [[21, "Close programs using this installation before retrying: node.exe (5724). No files were replaced."], [24, "Programs from this installation were still running. The previous version is still installed and its background service is running again."]] as const) {
+  test(`Settings shows the held code ${code} refusal beside Try again`, async () => {
+    const a = await app({ installed: true, connected: true, platform: "win32", appReceipt: { schema: 1, from: "0.164.8", target: "0.165.0", phase: "failed", reopen: true, reason: `Setup code ${code}: ${reason}` }, appUpdate: { phase: "available", version: "0.165.0" } });
+    try {
+      const home = a.node("applied-update").textContent;
+      assert.match(home!, /choose Try again/);
+      await a.emit("desktop-open-settings");
+      assert.equal(a.node("settings-update-summary").textContent, home);
+      assert.equal(a.node("restart-update").textContent, "Try again");
+      await a.click("restart-update");
+      assert.equal(a.applyArgs.length, 1);
+    } finally { a.dom.window.close(); }
+  });
+}
+
 test("Linux deb/rpm builds never request app replacement", async () => {
   const a = await app({ installed: true, connected: true, platform: "linux", appUpdate: { phase: "available", version: "0.165.0" } });
   try {

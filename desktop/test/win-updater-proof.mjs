@@ -356,7 +356,7 @@ async function proveIdleManagerUpdate(previous, processBirth) {
   await ui('settings');
   assertReceiptStarts('stray refusal receipt startup', beforeStray);
   await ui('click', 'check-updates');
-  await until('candidate after stray refusal', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
+  await until('candidate after stray refusal', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Close it, then choose Try again.'));
   const occupied = await seat.spawn(previous.instanceId);
   seatStarted = true;
   const occupiedBirth = await processBirth(occupied.pid);
