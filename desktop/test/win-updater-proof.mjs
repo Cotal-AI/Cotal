@@ -420,7 +420,7 @@ async function observeAfterDespawn() {
     samples.push({ at, observedAt: new Date().toISOString(), processes, update: status.result?.update, service: status.result?.state, sentence, held, heldSource: 'last setup held-file diagnostic, not a live handle census' });
     writeFileSync(join(out, 'after-despawn-samples.json'), JSON.stringify(samples, null, 2));
     return sentence;
-  }, text => typeof text === 'string' && text.includes('0.164.9') && text.includes('Download update'));
+  }, text => text === "Cotal 0.164.9 wasn't installed because an agent was using files it replaces. Nothing changed. Cotal installs it by itself once no agent is running and this window is closed.");
 }
 proof: try {
   assert.equal(existsSync(installDir), false, 'Hosted app destination must be absent');
