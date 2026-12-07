@@ -93,6 +93,8 @@ export interface OpenCode2Mapper {
   forgetOpenRun: (runId: string) => void;
   /** Every message a read of the session fetched: the counts a step wrote after its last record. */
   refresh: (messages: readonly OpenCode2Message[]) => void;
+  /** A session whose parent is this run's session was created: its steps are not in this run's record. */
+  childSession: () => void;
 }
 
 /** A step's reading: final once OpenCode marks the message completed, which is after the step has
@@ -228,6 +230,7 @@ export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Ma
       if (open === runId) open = null;
       ledger.forget(runId);
     },
+    childSession: () => undefined,
     refresh: (messages) => {
       for (const message of messages) if (message.type === "assistant") ledger.refresh(message.id, stepReading(message));
     },

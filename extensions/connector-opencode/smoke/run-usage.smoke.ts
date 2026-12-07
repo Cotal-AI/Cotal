@@ -70,6 +70,22 @@ const cotalOf = (e: AguiEvent | undefined): unknown => (e as { cotal?: CotalMeta
 }
 
 {
+  // a child session (made through execute, batch or subtask, which `session.created` announces with a parentID) spends in a session of its own
+  let n = 0;
+  const mapper = createOpenCode2Mapper({ threadId: "s", mintRunId: () => `run-${++n}` });
+  const take = (m: OpenCode2Message): AguiEvent[] => { const u = mapper.map({ message: m, index: -2 }); return u !== null && "events" in u ? applyAguiEgressPolicy(u.events) : []; };
+  take(prompt("msg_01", 10));
+  take(done("msg_02", 11, "claude-sonnet-5-5", tok(5, 2, 0, 0)));
+  mapper.childSession();
+  const closes = take(idle("msg_03", 20, "succeeded")).filter((e) => e.type === T.RUN_FINISHED);
+  check("2.x: a run in which a child session was created reports no block, whichever tool made it", closes.length === 1 && cotalOf(closes[0]) === undefined, closes[0]);
+  take(prompt("msg_04", 30));
+  take(done("msg_05", 31, "claude-sonnet-5-5", tok(3, 1, 0, 0)));
+  const next = take(idle("msg_06", 40, "succeeded")).filter((e) => e.type === T.RUN_FINISHED);
+  check("2.x: a child session of an earlier run does not silence the next run", (cotalOf(next[0]) as { usage?: { inputTokens?: number } } | undefined)?.usage?.inputTokens === 3, cotalOf(next[0]));
+}
+
+{
   // a compaction is a model call OpenCode records no counts for (measured: its message holds status, reason, summary, recent, time)
   const compaction: OpenCode2Message = { id: "msg_03", type: "compaction", time: { created: 12 } };
   const compacted = await published([[prompt("msg_01", 10), done("msg_02", 11, "claude-sonnet-5-5", tok(5, 2, 0, 0)), compaction, done("msg_04", 13, "claude-sonnet-5-5", tok(3, 1, 0, 0)), idle("msg_05", 20, "succeeded")]]);
@@ -151,6 +167,6 @@ const cotalOf = (e: AguiEvent | undefined): unknown => (e as { cotal?: CotalMeta
     (cotalOf(closes[0]) as { usage?: { model?: string } })?.usage?.model === "us.anthropic.claude-sonnet-4-20250514-v1:0" && !JSON.stringify(closes[0]).includes("123456789012"), cotalOf(closes[0]));
 }
 
-const EXPECTED = 21;
+const EXPECTED = 23;
 check(`meta: every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
