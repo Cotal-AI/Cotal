@@ -23,8 +23,8 @@ import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
-  CotalEndpoint, createSpaceAuth, isReachable, membershipBucket, mintCreds, mintMembershipObserverCreds, newIdentity,
-  serverConfig, setupSpaceStreams, standaloneConnectOpts, startMembershipFeed, type MembershipChange, type MembershipFeedHandle,
+  CotalEndpoint, createSpaceAuth, DEV_OWNER, isReachable, membershipBucket, mintCreds, mintMembershipObserverCreds, newIdentity,
+  principalKey, serverConfig, setupSpaceStreams, standaloneConnectOpts, startMembershipFeed, type MembershipChange, type MembershipFeedHandle,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -78,6 +78,8 @@ const consumerCount = async (): Promise<number> => {
   return (jsz.account_details ?? []).flatMap((a) => a.stream_detail ?? [])
     .filter((st) => st.name === `KV_${membershipBucket(space)}`).reduce((n, st) => n + (st.consumer_detail?.length ?? 0), 0);
 };
+/** Member keys in the shape the feed writes: `<owner>.<actor>`. */
+const keys = { before: principalKey(DEV_OWNER, newIdentity().id).key, after: principalKey(DEV_OWNER, newIdentity().id).key, late: principalKey(DEV_OWNER, newIdentity().id).key };
 const puts = (rows: { change: MembershipChange }[], id: string) =>
   rows.filter(({ change }) => change.type === "member" && change.id === id && change.operation === "PUT" && change.update).length;
 
@@ -110,8 +112,8 @@ try {
   const closed: { at: number; change: MembershipChange }[] = [];
   const closedWatch = await endpoint.watchMembership((change) => { closed.push({ at: Date.now(), change }); });
   check("before the restart the watch delivers its replay", await until(() => deliveries.length > 0 && closed.length > 0, 5_000), deliveries.length);
-  await putFeedKey("probe-before");
-  check("a change made before the restart is delivered once", await until(() => puts(deliveries, "probe-before") > 0, 5_000) && (await wait(500), puts(deliveries, "probe-before") === 1), puts(deliveries, "probe-before"));
+  await putFeedKey(keys.before);
+  check("a change made before the restart is delivered once", await until(() => puts(deliveries, keys.before) > 0, 5_000) && (await wait(500), puts(deliveries, keys.before) === 1), puts(deliveries, keys.before));
   await closedWatch.stop();
   const closedAtStop = closed.length;
 
@@ -128,9 +130,9 @@ try {
   console.log(`  first watch delivery after the restart: ${seconds === undefined ? `none in ${GIVE_UP_MS / 1000} s` : `${seconds} s`} (bound ${BOUND_S} s)`);
   check(`the first watch delivery after the restart arrives within ${BOUND_S} s`, delivered && seconds !== undefined && seconds <= BOUND_S, { seconds });
 
-  await putFeedKey("probe-after");
-  check("a change made after the restart is delivered once", await until(() => puts(deliveries, "probe-after") > 0, 5_000) && (await wait(1_000), puts(deliveries, "probe-after") === 1), puts(deliveries, "probe-after"));
-  check("the change made before the restart is not delivered again", puts(deliveries, "probe-before") === 1, puts(deliveries, "probe-before"));
+  await putFeedKey(keys.after);
+  check("a change made after the restart is delivered once", await until(() => puts(deliveries, keys.after) > 0, 5_000) && (await wait(1_000), puts(deliveries, keys.after) === 1), puts(deliveries, keys.after));
+  check("the change made before the restart is not delivered again", puts(deliveries, keys.before) === 1, puts(deliveries, keys.before));
   const consumers = await consumerCount();
   check("the re-armed watch holds one broker consumer and the closed one holds none", consumers === 1, consumers);
   check("a watch closed before the restart delivers nothing after it", closed.length === closedAtStop, { closedAtStop, now: closed.length });
@@ -173,8 +175,8 @@ try {
   const lateSeconds = lateFirst ? Number((Math.max(0, lateFirst.at - bootDoneAt) / 1000).toFixed(1)) : undefined;
   console.log(`  first watch delivery when the space boot finished ${((bootDoneAt - lateRestartedAt) / 1000).toFixed(1)} s after the restart: ${lateSeconds === undefined ? `none in ${LATE_GIVE_UP_MS / 1000} s` : `${lateSeconds} s after the boot finished`} (bound ${BOUND_S} s)`);
   check(`when the space boot runs after the transport is back, the first watch delivery arrives within ${BOUND_S} s of the boot`, lateDelivered && lateSeconds !== undefined && lateSeconds <= BOUND_S, { lateSeconds });
-  await putFeedKey("probe-late");
-  check("a change made after the late re-arm is delivered once", await until(() => puts(deliveries, "probe-late") > 0, 5_000) && (await wait(1_000), puts(deliveries, "probe-late") === 1), puts(deliveries, "probe-late"));
+  await putFeedKey(keys.late);
+  check("a change made after the late re-arm is delivered once", await until(() => puts(deliveries, keys.late) > 0, 5_000) && (await wait(1_000), puts(deliveries, keys.late) === 1), puts(deliveries, keys.late));
   const lateConsumers = await consumerCount();
   check("after the late re-arm the stream holds the one live watch's consumer", lateConsumers === 1, lateConsumers);
   check("a watch closed while the retry was pending delivers nothing after the boot", pending.length === pendingAtStop && closed.length === closedAtStop, { pendingAtStop, pending: pending.length, closedAtStop, closed: closed.length });
