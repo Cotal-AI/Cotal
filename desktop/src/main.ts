@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
+import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -455,7 +455,14 @@ function renderSettings(): void {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
   } else if (appUpdaterConfigured()) {
-    if (appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""))) {
+    // The updater started the new service and it never answered: Settings says what Home says, and the update view's own
+    // message and raw setup line stay out of it. The raw line remains in Details.
+    if (serviceNotConfirmed(appliedUpdate) && serviceStatus?.version !== appliedUpdate?.target) {
+      text("settings-update-summary", restartWaitProgress(appliedUpdate, serviceStatus, undefined)?.text ?? "");
+      el("settings-update-summary").dataset.updateState = "service-not-confirmed";
+      // Windows puts setup's own line in the update view's reason. It stays readable in Details, closed, and only when Details is free.
+      if (appUpdate?.reason && !el("refusal-detail").textContent) { text("refusal-detail", appUpdate.reason); el("details").hidden = false; }
+    } else if (appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""))) {
       text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates) ?? "");
       el("settings-update-summary").dataset.updateState = appUpdate!.phase;
     } else renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
