@@ -7,7 +7,7 @@ import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { acquireLockAsync, writeSecretFile } from "@cotal-ai/core";
-import { submitSystemdUnitControl, submitSystemdUnitRegistration } from "@cotal-ai/cli";
+import { submitSystemdUnitControl, submitSystemdUnitRegistration } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { openVerified } from "./client.js";

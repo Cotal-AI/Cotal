@@ -20,6 +20,10 @@
       "types": "./dist/commands/app-identity.d.ts",
       "import": "./dist/commands/app-identity.js"
     },
+    "./app-user-identity": {
+      "types": "./dist/lib/conversation-sign-out.d.ts",
+      "import": "./dist/lib/conversation-sign-out.js"
+    },
     "./default-persona": {
       "types": "./dist/lib/default-persona.d.ts",
       "import": "./dist/lib/default-persona.js"
@@ -47,6 +51,18 @@
     "./version": {
       "types": "./dist/lib/version.d.ts",
       "import": "./dist/lib/version.js"
+    },
+    "./service-systemd-files": {
+      "types": "./dist/lib/service-systemd-files.d.ts",
+      "import": "./dist/lib/service-systemd-files.js"
+    },
+    "./service-systemd": {
+      "types": "./dist/lib/service-systemd.d.ts",
+      "import": "./dist/lib/service-systemd.js"
+    },
+    "./space-catalog": {
+      "types": "./dist/lib/daemon-space-catalog.d.ts",
+      "import": "./dist/lib/daemon-space-catalog.js"
     },
     "./service-unit": {
       "types": "./dist/service-unit.d.ts",

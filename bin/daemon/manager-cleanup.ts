@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } fr
 import { dirname, isAbsolute, join } from "node:path";
 import { assertLifecycleToken, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { spaceSegment, workspaceSecretStore } from "@cotal-ai/workspace";
-import { remoteManagerClient } from "@cotal-ai/manager";
+import { loadRemoteManagerInstanceId } from "@cotal-ai/manager/remote-authority";
 import { daemonManagerRoot } from "./manager-root.js";
 import type { StaleCleanup } from "./manager-stale-cleanup.js";
 
@@ -15,7 +15,7 @@ export function readStaleManagerCleanup(home: string, space: string): (StaleClea
   const recorded = readManagerCleanup(home, space)?.instanceId;
   if (!recorded) return undefined;
   let current: string | undefined;
-  try { current = remoteManagerClient.loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space); }
+  try { current = loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space); }
   catch { return undefined; }
   return current && current !== recorded ? { space, recorded, current } : undefined;
 }

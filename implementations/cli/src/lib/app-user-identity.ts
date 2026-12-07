@@ -755,6 +755,11 @@ export const conversationSignOut: ConversationSignOut = {
   },
 };
 
+/** Register the native handler for a composition that can sign in or out. */
+export function registerConversationSignOut(): void {
+  if (!registry.has(conversationSignOut.kind, conversationSignOut.name)) registry.register(conversationSignOut);
+}
+
 function isUnconfirmedDirectory(entry: string): boolean {
   return /^unconfirmed-[A-Za-z0-9_-]{22,81}$/.test(entry);
 }
