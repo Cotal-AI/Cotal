@@ -709,9 +709,11 @@ used. A missing or redirected global bin link, a conflicting `npm_config_prefix`
 root that disagrees with that prefix refuses before installation. Local/npx copies and source
 checkouts still install a separate global copy; Windows keeps npm's configured global root.
 
-On Windows, your account must own the connector retention directory. Other ordinary accounts
-must be unable to write it, delete its contents, or replace its parent directories. The path
-check refuses a drive root owned by Network Service. If connector reconciliation refuses, the
+On Windows, your account must own the connector retention directory, or Administrators or the
+system must: a first run from an administrator session leaves a folder owned by Administrators,
+and that is accepted for Cotal's private folders and files. TrustedInstaller is not accepted as
+their owner. Other ordinary accounts must be unable to write it, delete its contents, or replace
+its parent directories. The path check refuses a drive root owned by Network Service. If connector reconciliation refuses, the
 npm updater attempts to restore the previous version.
 The CLI checks Windows extension staging and rollback scratch paths under the global config
 folder with the same drive-root ownership and access rules. The separate `COTAL_HOME` write

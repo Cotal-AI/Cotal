@@ -150,8 +150,14 @@ check(windowsWriterGap([retention, { ...volume, path: "D:\\parent" }], SELF, tru
   "Network Service ownership is not trusted below the volume root");
 for (const owner of [SYSTEM, ADMINS, TRUSTED_INSTALLER]) {
   check(windowsWriterGap([retention, { ...volume, security: inherited(owner) }], SELF, true) === undefined, "a privileged ancestor owner is allowed");
-  check(windowsWriterGap([{ ...retention, security: inherited(owner) }, volume], SELF, true)?.path === retention.path, "retention itself must be owned by this account");
 }
+// The retention entry itself is private: this account, Administrators or SYSTEM may own it, and TrustedInstaller may not. It is
+// judged under a volume owned by SYSTEM so the only thing that can refuse it is its own owner.
+for (const owner of [SYSTEM, ADMINS]) {
+  check(windowsWriterGap([{ ...retention, security: inherited(owner) }, trustedVolume], SELF, true) === undefined, "retention owned by Administrators or SYSTEM is accepted");
+}
+check(windowsWriterGap([{ ...retention, security: inherited(TRUSTED_INSTALLER) }, trustedVolume], SELF, true)?.path === retention.path, "retention owned by TrustedInstaller is refused at the retention folder");
+check(windowsWriterGap([{ ...retention, security: inherited(TRUSTED_INSTALLER) }, trustedVolume], SELF, true)?.reason === "is owned by another account", "retention owned by TrustedInstaller is refused for its owner");
 
 // W15: an access entry of a type this check does not understand (here 9, a callback allow) is a gap
 // with its own reason, on the entry and on the parent; an inherit-only one does not apply.
