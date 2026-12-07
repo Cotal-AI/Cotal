@@ -2627,6 +2627,22 @@ export const scenarios = [
     await row.getByText("Connected", { exact: true }).waitFor();
     assert.equal(await move.count(), 0);
   } },
+  ...[
+    ["ended", "Ended by the space"],
+    ["refused", "Refused"],
+    ["account-mismatch", "Account mismatch"],
+    ["unsupported", "Unsupported by this space"],
+    ["stopped", "Stopped"],
+    ["credential-expired", "Credential expired"],
+    ["not-signed-in", "Not signed in"],
+  ].map(([observed, label]) => ({ name: `settled-space-${observed}`, state: { installed: true, signedIn: true, connected: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed }] } }, expect: async page => {
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Can't connect");
+    assert.equal(await page.locator("#connection-title").textContent(), "Can't connect to your spaces");
+    assert.equal(await page.locator("#connection-description").textContent(), "Each space below shows what happened.");
+    const row = page.locator('[data-testid="connected-space-row"]');
+    assert.equal(await row.locator(".space-state").textContent(), label);
+    assert.deepEqual(await row.locator("button").allTextContents(), ["Remove"]);
+  } })),
   // A failed removal is still on this computer. The row stays in the main list with its fix, and the pill names it.
   { name: "removed-refusal-main", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
     { space: "acme-team", desired: true, observed: "removed on this computer", lastRefusal: "local removal could not stop the space; inspect daemon status" },
