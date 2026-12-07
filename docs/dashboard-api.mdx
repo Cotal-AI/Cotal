@@ -2159,13 +2159,23 @@ These schemas describe the HTTP request and response wrappers. The downloadable 
     },
     "removed": {
       "type": "boolean"
+    },
+    "displayLabels": {
+      "description": "What happened to the channel's display labels: cleared, checked (discovery found nothing, so the store was only checked), not-present, or restored-empty (a restored space whose label history started empty).",
+      "enum": [
+        "cleared",
+        "not-present",
+        "checked",
+        "restored-empty"
+      ]
     }
   },
   "required": [
     "ok",
     "channel",
     "purged",
-    "removed"
+    "removed",
+    "displayLabels"
   ],
   "additionalProperties": false
 }

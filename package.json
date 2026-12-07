@@ -198,6 +198,7 @@
     "smoke:no-npx-tsx": "tsx bin/smoke/no-npx-tsx.smoke.ts",
     "smoke:auth-openapi": "tsx implementations/auth/smoke/openapi.smoke.ts",
     "smoke:web-openapi": "node website/scripts/sync-docs.mjs && tsx implementations/web/smoke/openapi.smoke.ts",
+    "smoke:web-channel-delete-schema": "tsx implementations/web/smoke/channel-delete-schema.smoke.ts",
     "smoke:windows-writer-gap": "tsx packages/workspace/smoke/windows-writer-gap.smoke.ts",
     "smoke:web-harness": "tsx implementations/web/smoke/harness.smoke.ts",
     "smoke:web-parts": "tsx implementations/web/smoke/parts-non-silence.smoke.ts",
