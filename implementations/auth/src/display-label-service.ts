@@ -1,4 +1,4 @@
-import { assertInboxConnId, channelBucket, chatStream, DEV_OWNER, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_READ_FAILED_DETAIL, EpEnvelopeError,
+import { assertInboxConnId, channelBucket, chatStream, DEV_OWNER, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, EpEnvelopeError,
   DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream, mintLifecycleUid, newIdentity, principalKey, recordsBucket, registerServingInstance,
   type EpServeContext, type SecretStore } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -9,7 +9,7 @@ import { openAuthorityClient, registrationExecutorGrants } from "./authority-cli
 import { AUTH_SERVICE_ENDPOINT, authClusterArtifacts, authContractArtifactValues } from "./auth-service-contract.js";
 import type { AuthServiceHandlers } from "./auth-service-contract.js";
 import { labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
-import { channelExists, labelChannelNotFound, labelListHandler } from "./display-label-list.js";
+import { channelExists, labelChannelNotFound, labelListHandler, labelReadFailure } from "./display-label-list.js";
 import { openDisplayLabels, type DisplayLabelAuthority } from "./display-labels.js";
 import { registerSelfAuthorizedInstance } from "./service-registration.js";
 import { claimAuthInstanceIdentity } from "./store.js";
@@ -63,8 +63,9 @@ function labelRefusal(reason: string, outcome: "executed" | "not-executed" | "un
   if (["tags-required", "authentication-required", "channel-read-required"].includes(reason))
     return new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, outcome);
   if (reason === "channel-not-found") return labelChannelNotFound();
-  if (reason === "channel-discovery-failed")
-    return new EpEnvelopeError("unavailable", "The display label state could not be read.", [{ kind: DISPLAY_LABEL_READ_FAILED_DETAIL }], outcome);
+  if (reason === "channel-discovery-failed" || reason === "label-read-failed") return labelReadFailure();
+  if (reason === "restored-read-only")
+    return new EpEnvelopeError("failed-precondition", "Display labels are read-only in this restored space.", undefined, "not-executed");
   if (reason.endsWith("-limit"))
     return new EpEnvelopeError("resource-exhausted", "The channel's display label limit would be exceeded.", [{ kind: "ai.cotal.tags.channel-label-limit" }], outcome);
   if (reason.endsWith("-record") || reason === "foreign-record-kind")

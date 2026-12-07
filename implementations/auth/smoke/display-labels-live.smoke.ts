@@ -186,6 +186,16 @@ async function checkPurgerNamespace(person: Awaited<ReturnType<typeof signUp>>, 
       issuedPermitsSubject(permissions.publish, rowSubject) &&
       !issuedPermitsSubject(permissions.publish, `$JS.API.DIRECT.GET.${stream}.${rowSubject}`) &&
       !issuedPermitsSubject(permissions.publish, `$KV.${bucket}_other.channel.${channel}`));
+    if (process.env.COTAL_SMOKE_RESTORED_LABELS === "edits") {
+      const state = (await jsm.streams.info(stream)).state;
+      const denied = await Promise.all(["DELETE", "UPDATE", "PURGE"].map(verb => nc.request(`$JS.API.STREAM.${verb}.${stream}`, undefined, { timeout: 2000 })
+        .then(() => false, isPublishPermissionDenied)));
+      const after = (await jsm.streams.info(stream)).state;
+      const current = await jsm.streams.getMessage(stream, { last_by_subj: rowSubject });
+      suite.check("the real purger lacks all three label stream mutation verbs", denied.length === 3 && denied.every(Boolean) &&
+        state.messages === after.messages && state.bytes === after.bytes && state.last_seq === after.last_seq &&
+        row?.seq === current?.seq && Buffer.from(row!.data).equals(Buffer.from(current!.data)), { denied, state, after });
+    }
   } finally { await nc.close(); }
 }
 
@@ -382,7 +392,7 @@ try {
   else suite.check("fixture shutdown confirmed", false, stop);
 }
 const restoredCase = process.env.COTAL_SMOKE_RESTORED_LABELS;
-const expected = backupCase ? 4 : (process.argv[2] ? 111 : 108) + (restoredCase ? 12 : 0);
+const expected = backupCase ? 4 : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 30 : restoredCase ? 12 : 0);
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
