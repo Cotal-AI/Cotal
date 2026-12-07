@@ -61,7 +61,7 @@ try {
 
   writeFileSync(control, "outage");
   assert.deepEqual((await managers.start("startup-proof")).connection,
-    { state: "offline", reason: `this computer cannot look up ${missing} (ENOTFOUND)` });
+    { state: "unreachable", reason: `${missing} did not resolve (ENOTFOUND)` });
   writeFileSync(control, "hold");
   const restart = managers.start("startup-proof");
   try {

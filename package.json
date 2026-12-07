@@ -1218,6 +1218,7 @@
     "smoke:daemon-lifetime": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-lifetime.smoke.ts",
     "smoke:daemon-endpoint": "tsx bin/smoke/daemon-endpoint.smoke.ts",
     "smoke:daemon-lost-connection": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-lost-connection.smoke.ts",
+    "smoke:daemon-lost-connection-scope": "tsx bin/smoke/daemon-lost-connection-scope.smoke.ts",
     "smoke:daemon-startup-recovery": "pnpm --filter cotal-ai... build && tsx bin/smoke/daemon-startup-recovery.smoke.ts",
     "smoke:manager-preset:live": "tsx bin/smoke/manager-preset-live.smoke.ts",
     "smoke:service-commands": "tsx bin/smoke/service-commands.smoke.ts",

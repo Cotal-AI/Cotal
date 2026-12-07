@@ -7,7 +7,7 @@
  * Manager re-dials at once (no report), a reset link that stays down, and a silent drop where nothing
  * is reset and nothing answers (a laptop whose Wi-Fi went away). The last phase runs a Manager built
  * before the connection question, which must not be read as failing its health check.
- * The first cells drive the shipped lookup that tells "no internet" from "the space is not answering".
+ * The first cells drive the shipped lookup. A host that does not resolve is that space being unreachable; "offline" is only a computer with no usable network interface.
  */
 import assert from "node:assert/strict";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -93,7 +93,7 @@ function readCliStatus(entry: string, cwd: string, env: NodeJS.ProcessEnv, ...ar
   check("U1 a broker at an address needs no lookup: the space is not answering", calls === 0 && ip.state === "unreachable" && ip.reason === "127.0.0.1 is not answering" && ip6.state === "unreachable" && ip6.reason === "::1 is not answering", { calls, ip, ip6 });
   const notFound = await lostConnection("wss://cloud.example.test/nats", counted(failure("ENOTFOUND")));
   const again = await lostConnection("nats://dns-again.example.test:4222", counted(failure("EAI_AGAIN")));
-  check("U2 a failed lookup means no internet connection, naming the host and the code", notFound.state === "offline" && notFound.reason === "this computer cannot look up cloud.example.test (ENOTFOUND)" && again.state === "offline" && again.reason.endsWith("(EAI_AGAIN)"), { notFound, again });
+  check("U2 a failed lookup is that space being unreachable, naming the host and the code", notFound.state === "unreachable" && notFound.reason === "cloud.example.test did not resolve (ENOTFOUND)" && again.state === "unreachable" && again.reason.endsWith("(EAI_AGAIN)"), { notFound, again });
   const found = await lostConnection("tls://up.example.test:4222", counted(() => Promise.resolve({ address: "192.0.2.1", family: 4 })));
   check("U3 a working lookup means the space is not answering", found.state === "unreachable" && found.reason === "up.example.test is not answering", found);
   calls = 0;
@@ -101,13 +101,13 @@ function readCliStatus(entry: string, cwd: string, env: NodeJS.ProcessEnv, ...ar
   const t = Date.now();
   const [first, second] = await Promise.all([lostConnection("nats://stalled.example.test:4222", stalled), lostConnection("nats://stalled.example.test:4222", stalled)]);
   const third = await lostConnection("nats://stalled.example.test:4222", stalled);
-  check("U4 a lookup that does not finish means no internet connection, and a host keeps one lookup in flight", first.state === "offline" && first.reason.endsWith("(ETIMEOUT)") && second.state === "offline" && third.state === "offline" && calls === 1 && Date.now() - t < 10_000, { first, calls, ms: Date.now() - t });
+  check("U4 a lookup that does not finish is that space being unreachable, and a host keeps one lookup in flight", first.state === "unreachable" && first.reason.endsWith("(ETIMEOUT)") && second.state === "unreachable" && third.state === "unreachable" && calls === 1 && Date.now() - t < 10_000, { first, calls, ms: Date.now() - t });
   calls = 0;
   const byHost = (answers: Record<string, () => Promise<unknown>>) => (host: string) => { calls++; return answers[host]!(); };
   const listUp = await lostConnection("nats://down.example.test:4222, nats://up2.example.test:4222", byHost({ "down.example.test": failure("ENOTFOUND"), "up2.example.test": () => Promise.resolve({ address: "192.0.2.2", family: 4 }) }));
   const listDown = await lostConnection("nats://a.example.test:4222,nats://b.example.test:4222", byHost({ "a.example.test": failure("ENOTFOUND"), "b.example.test": failure("EAI_AGAIN") }));
   const listAddress = await lostConnection("nats://c.example.test:4222,nats://192.0.2.7:4222", byHost({}));
-  check("U5 a server list: one host that looks up means not answering, every lookup failing means no internet, an address needs no lookup", listUp.state === "unreachable" && listUp.reason === "up2.example.test is not answering" && listDown.state === "offline" && listDown.reason === "this computer cannot look up a.example.test (ENOTFOUND)" && listAddress.state === "unreachable" && listAddress.reason === "192.0.2.7 is not answering" && calls === 4, { listUp, listDown, listAddress, calls });
+  check("U5 a server list: one host that looks up means not answering, every lookup failing is still that space unreachable, an address needs no lookup", listUp.state === "unreachable" && listUp.reason === "up2.example.test is not answering" && listDown.state === "unreachable" && listDown.reason === "a.example.test did not resolve (ENOTFOUND)" && listAddress.state === "unreachable" && listAddress.reason === "192.0.2.7 is not answering" && calls === 4, { listUp, listDown, listAddress, calls });
 }
 
 class MemoryStore implements SecretStore {
@@ -598,12 +598,12 @@ if (control) {
   offline = true;
   for (const link of tcpLinks) link.destroy();
   const flapAt = Date.now();
-  const flapLost = await until(20_000, () => frames.some((f) => f.at >= flapAt && f.connection?.state === "offline"));
+  const flapLost = await until(20_000, () => frames.some((f) => f.at >= flapAt && f.connection?.state === "unreachable"));
   await sleep(40_000);
   const flapFrames = frames.filter((f) => f.at >= flapAt && f.connection !== undefined);
   const reasons = flapFrames.map((f) => f.connection!.reason).filter((reason, i, all) => i === 0 || reason !== all[i - 1]);
   const lossLines = connectionLines.filter((l) => l.at >= flapAt && l.line.includes("lost its connection"));
-  check(`L1 an outage whose lookup error keeps changing logs the loss once (${reasons.length} reasons in turn on the feed, ${lossLines.length} log lines)`, flapLost && flapFrames.every((f) => f.connection!.state === "offline") && reasons.length >= 3 && lossLines.length === 1, { reasons, lossLines: lossLines.map((l) => l.line) });
+  check(`L1 an outage whose lookup error keeps changing logs the loss once (${reasons.length} reasons in turn on the feed, ${lossLines.length} log lines)`, flapLost && flapFrames.every((f) => f.connection!.state === "unreachable") && reasons.length >= 3 && lossLines.length === 1, { reasons, lossLines: lossLines.map((l) => l.line) });
   recordMesh(record);
   rmSync(lookupControl, { force: true });
   reconnectNetwork();

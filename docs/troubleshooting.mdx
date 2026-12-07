@@ -13,8 +13,8 @@ Check on the computer that runs the agent, even if you're using Cotal Cloud on a
 
 | Symptom | Likely cause | What to do |
 | --- | --- | --- |
-| Desktop shows **Offline**. | The computer can't look up the space's host. Lost internet access or a VPN's network settings can cause this. | Wake the computer and check its connection. If other sites work, check whether your VPN or network can reach the Cotal host. Desktop reconnects on its own when access returns. |
-| Desktop shows **Can't connect**. | The computer can look up the host but isn't getting an answer. | Try opening Cotal Cloud from that computer. Check **Computers** for the selected space, and use **Troubleshoot** if the computer still doesn't answer. |
+| Desktop shows **Offline**. | The computer has no network connection: none of its network interfaces is up. | Wake the computer and check its connection. Desktop reconnects on its own when access returns. |
+| Desktop shows **Can't connect**. | The computer has a network connection, but a space's host does not answer. That includes a host whose name does not resolve, which one space's DNS record, a VPN or a captive portal can cause while other sites work. | Open **Computers** for the selected space and read the host in Details. If other sites work, check whether your VPN or network can reach that host. Use **Troubleshoot** if the computer still doesn't answer. Desktop keeps trying on its own. |
 | Desktop shows **Connected** and says **No space is using this computer**. | The computer is on your account, but no space is enabled. | Open **Computers**, select the computer, and turn on the intended space under **Spaces**. In Desktop, wait for that space's row to show **Connected**. The header alone doesn't tell you which space is ready to launch. |
 | Desktop offers **Start service**. | The background service isn't running. | Choose **Start service**, then check the space's row again. Quitting Desktop isn't the same as stopping its service. |
 
