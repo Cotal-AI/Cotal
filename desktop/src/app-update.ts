@@ -9,6 +9,7 @@ export interface AppUpdate {
   downloaded?: number;
   total?: number;
   reason?: string;
+  reasonCode?: "status-timeout";
   moveRequired?: boolean;
 }
 
@@ -211,6 +212,10 @@ function appUpdateResult(state: AppUpdate, automatic: AutomaticUpdatePreference)
   const message = updatePhaseSummary(state, automatic);
   return state.reason && !["failed", "download-failed", "unconfigured"].includes(state.phase) ? `${message} ${state.reason}` : message;
 }
+export function appUpdateFailure(reason: string): string {
+  return `Desktop update failed: ${reason}${reason.endsWith(".") ? "" : "."}`;
+}
+
 function updatePhaseSummary(state: AppUpdate, automatic: AutomaticUpdatePreference): string {
   switch (state.phase) {
     case "unconfigured": return state.reason ?? "This build cannot update itself. Use the installer to update Cotal.";
@@ -223,7 +228,10 @@ function updatePhaseSummary(state: AppUpdate, automatic: AutomaticUpdatePreferen
     case "download-failed": return state.reason ?? "The download was interrupted.";
     case "ready": return `Cotal ${state.version} is downloaded and verified.${state.reason ? "" : automatic === true ? " Restart to update, or close the window to update automatically." : " Choose Restart to update."}`;
     case "preparing": return "The newest release is still being prepared.";
-    case "failed": return `Desktop update failed: ${state.reason ?? "Unknown failure"}. It will retry at the next check.`;
+    case "failed": {
+      const retry = state.reasonCode === "status-timeout" ? "It will retry in about ten minutes." : "It will retry at the next check.";
+      return `${appUpdateFailure(state.reason ?? "Unknown failure")} ${retry}`;
+    }
   }
 }
 
@@ -232,8 +240,8 @@ export function appUpdateNotice(state: AppUpdate, dismissed?: string): string | 
   return state.version && state.version !== dismissed && ["available", "downloading", "download-failed", "ready", "preparing", "failed"].includes(state.phase) ? state.version : undefined;
 }
 
-export function renderAppUpdate(node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference): void {
-  const message = appUpdateSummary(state, automatic);
+export function renderAppUpdate(node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference, retrying = false): void {
+  const message = retrying ? "Trying the update again…" : appUpdateSummary(state, automatic);
   if (node.textContent !== message) node.textContent = message;
-  node.dataset.updateState = state.phase;
+  node.dataset.updateState = retrying ? "retrying" : state.phase;
 }

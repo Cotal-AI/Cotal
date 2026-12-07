@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
+import { renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -95,6 +95,7 @@ let appCheckRunning = false;
 let manualCheckRunning = false;
 let acknowledgedCheck = false;
 let appApplyRunning = false;
+let appRetryRunning = false;
 let downloadProgress: ReturnType<typeof beginActionProgress> | undefined;
 // Install again after setup stopped partway: it may check first, so the card stays on its progress.
 let reinstallRunning = false;
@@ -203,19 +204,23 @@ function renderConnectionTitle(title: string, surface: SurfaceState): void {
 async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   if (tick && Date.now() < nextAppApplyTick) return;
   if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || (!explicit && autoUpdates !== true) || !appUpdate?.version || appUpdate.moveRequired) return;
-  if (!explicit && !["available", "ready"].includes(appUpdate.phase)) return;
+  const previous = appUpdate;
+  const retry = !explicit && tick && windowHidden && previous.phase === "failed" && previous.reasonCode === "status-timeout";
+  if (!explicit && !retry && !["available", "ready"].includes(previous.phase)) return;
   const endProgress = explicit && hasPressedControl() ? beginActionProgress(progressCopy.applyUpdate) : undefined;
-  appApplyRunning = true;
+  appApplyRunning = true; appRetryRunning = retry;
   if (explicit) { appliedUpdate = undefined; text("settings-message", ""); }
   renderSettings();
   // A choice made from the main-screen banner (Settings closed) gets its refusal on the main screen too.
   const fromBanner = explicit && !settingsOpen;
   try {
     appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit });
-    if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `Desktop update failed: ${appUpdate.reason}. Choose Try again.` : appUpdate.reason, true);
-  }
-  catch (error) { const message = error instanceof Error ? error.message : String(error); text("settings-message", message); if (fromBanner) notice(message, true); }
-  finally { endProgress?.(); if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; showStage(stage); }
+    if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `${appUpdateFailure(appUpdate.reason)} Choose Try again.` : appUpdate.reason, true);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (previous.reasonCode === "status-timeout" && appUpdate === previous) appUpdate = { ...previous, reason: message, reasonCode: undefined };
+    text("settings-message", message); if (fromBanner) notice(message, true);
+  } finally { endProgress?.(); if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; appRetryRunning = false; showStage(stage); }
 }
 async function chooseAppUpdate(): Promise<void> {
   if (appUpdate?.phase !== "download-failed" && (appUpdate?.phase !== "available" || updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate))) {
@@ -460,7 +465,8 @@ function renderSettings(): void {
   if (checking) {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
-  } else if (appUpdaterConfigured()) {
+  } else if (appRetryRunning) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates, true);
+  else if (appUpdaterConfigured()) {
     // The updater started the new service and it never answered: Settings says what Home says, and the update view's own
     // message and raw setup line stay out of it. The raw line remains in Details.
     if (serviceNotConfirmed(appliedUpdate) && serviceStatus?.version !== appliedUpdate?.target) {
@@ -1674,8 +1680,7 @@ function startStatusWatch(): void {
     void applyStatus(frame.result, current).then(async () => {
       if (!current()) return;
       void refreshPresence(connected()).catch(error => notice(String(error), true));
-      void checkAppUpdates();
-      if (appUpdate?.version && ["available", "ready"].includes(appUpdate.phase)) void applyAppUpdate(false, true);
+      void checkAppUpdates(); void applyAppUpdate(false, true);
     }).catch(error => { if (current()) refusal(error, true); });
   };
   void invoke<Frame>("daemon_request", { request: { op: "status-watch" }, onEvent: events }).then((frame) => {
@@ -2418,8 +2423,7 @@ async function start(): Promise<void> {
       if (!busy && !appApplyRunning) {
         lastTickAt = Date.now();
         if (!watchActive) await refresh();
-        void checkAppUpdates();
-        if (appUpdate?.version && ["available", "ready"].includes(appUpdate.phase)) void applyAppUpdate(false, true);
+        void checkAppUpdates(); void applyAppUpdate(false, true);
       }
     } finally {
       tickRunning = false;
@@ -2464,7 +2468,7 @@ async function start(): Promise<void> {
       showStage(stage);
     });
     await listen<AppUpdate>("desktop-update", event => {
-      appUpdate = event.payload;
+      appUpdate = event.payload; appRetryRunning = false;
       if (appUpdate.phase === "downloading" && appUpdate.total) downloadProgress?.update(progressCopy.downloadUpdate(Math.min(100, Math.floor((appUpdate.downloaded ?? 0) / appUpdate.total * 100))));
       if (appUpdate.phase === "downloading" || appUpdate.phase === "installing") appliedUpdate = undefined;
       renderSettings();
