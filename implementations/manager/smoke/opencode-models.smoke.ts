@@ -145,8 +145,10 @@ async function runSmoke(): Promise<void> {
     const bin = writeOpenCode(root);
     const workspaceRoot = join(root, "workspace");
     mkdirSync(workspaceRoot);
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
     const manager = fork(import.meta.filename, ["manager", servers, workspaceRoot], {
-      env: { ...process.env, COTAL_HOME: join(root, "home"), COTAL_OPENCODE_BIN: bin, PATH: `${root}${delimiter}${process.env.PATH ?? ""}` },
+      env: { ...cleanEnv, COTAL_HOME: join(root, "home"), COTAL_OPENCODE_BIN: bin, PATH: `${root}${delimiter}${process.env.PATH ?? ""}` },
       stdio: ["ignore", "inherit", "pipe", "ipc"],
     });
     const managerExit = new Promise<number | null>((resolve) => manager.once("close", resolve));
