@@ -247,7 +247,7 @@ function readServiceLogTail(state: string): { text: string; truncated: boolean }
  *  background service. A daemon cannot know which installation reads it, so the app's bridge adds it. */
 function ownershipRecovery(paths: QueryOptions["paths"], home: string | undefined): { recovery?: { reason: "another-installation"; owner: ServiceOwner } } {
   try {
-    if (!preflightInstalledDaemon(paths, home)) return {};
+    if (process.platform === "win32" || !preflightInstalledDaemon(paths, home)) return {};
     const identity = installedDaemonIdentity(paths, home);
     return identity.same ? {} : { recovery: { reason: "another-installation", owner: installationOwner(identity.installedEntry) } };
   } catch { return {}; }
