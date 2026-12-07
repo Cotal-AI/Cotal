@@ -26,12 +26,13 @@ assert.ok(['manual', 'automatic', 'renewal-control'].includes(method));
 const seatBearerSeconds = verdict === 'live' && method !== 'renewal-control' ? 900 : undefined;
 const releasePath = process.env.PROOF_RELEASE_PATH && process.env.PROOF_RELEASE_PATH !== 'none' ? process.env.PROOF_RELEASE_PATH : undefined;
 assert.ok(!releasePath || ['update-self', 'automatic', 'reinstall'].includes(releasePath));
-assert.ok(!published || verdict === 'defer' && (['0.192.0', '0.193.1'].includes(published) || published === '0.198.0' && releasePath));
-assert.ok(!releasePath || published === '0.198.0', 'a release path run starts from published 0.198.0');
+const settingsState = process.env.PROOF_SETTINGS_STATE && process.env.PROOF_SETTINGS_STATE !== 'no-set' ? process.env.PROOF_SETTINGS_STATE : undefined;
+assert.ok(!settingsState || ['set-then-admin', 'legacy-set'].includes(settingsState) && releasePath, 'a settings state applies to a release path run');
+const legacySet = settingsState === 'legacy-set';
+assert.ok(!published || verdict === 'defer' && (['0.192.0', '0.193.1'].includes(published) || published === '0.198.0' && releasePath && !legacySet || published === '0.195.0' && legacySet));
+assert.ok(!releasePath || (legacySet ? published === '0.195.0' : published === '0.198.0'), 'a release path run starts from published 0.198.0, or from 0.195.0 for legacy-set');
 const meshRecord = process.env.PROOF_MESH_RECORD === 'none' ? 'none' : 'keep';
 assert.ok(meshRecord === 'keep' || releasePath, 'dropping the mesh record applies to a release path run');
-const settingsState = process.env.PROOF_SETTINGS_STATE && process.env.PROOF_SETTINGS_STATE !== 'no-set' ? process.env.PROOF_SETTINGS_STATE : undefined;
-assert.ok(!settingsState || settingsState === 'set-then-admin' && releasePath, 'set-then-admin applies to a release path run');
 const scratch = mkdtempSync(join(process.env.LOCALAPPDATA, 'cu-'));
 const machineHome = homeCotalDir();
 const taskReceipt = join(machineHome, 'daemon', 'service-unit.json');
@@ -109,6 +110,7 @@ const configFolderFacts = () => {
 // stdin, one JSON frame per line on stdout. The result frame is kept whole with drive paths and URLs hidden; the other frames
 // are only counted by event name, because a login prompt can carry a code. The proof's own environment is used, not the app's
 // cleared one, and the service this proof installs later is not running yet, so the frame is whatever the bridge gives.
+const inConfig = text => String(text).split(globalConfigDir()).join('<config>');
 const scrub = text => String(text).replace(/[A-Za-z]:\\[^\s"',;]+/g, '<path>').replace(/https?:\/\/[^\s"',;]+/g, '<url>');
 const desktopRequest = (request, timeoutMs) => new Promise(resolve => {
   const child = spawn(node, [cli, 'daemon', 'desktop'], { cwd: scratch, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -238,7 +240,7 @@ const releaseStep = async (name, args) => {
   const before = { version: installedRelease(), owners: roots() };
   const result = await run(args, fixture.participant);
   const first = String(result.stderr ?? '').split(/\r?\n/).find(line => line.trim());
-  const row = { step: name, exit: result.code, firstStderrLine: first ? scrub(first).slice(0, 300) : null, stdoutTail: scrub(String(result.stdout ?? '').trim().split(/\r?\n/).slice(-3).join(' | ')).slice(0, 300), versionBefore: before.version, versionAfter: installedRelease(), ownersBefore: before.owners, ownersAfter: roots() };
+  const row = { step: name, exit: result.code, firstStderrLine: first ? scrub(inConfig(first)).slice(0, 300) : null, stdoutTail: scrub(String(result.stdout ?? '').trim().split(/\r?\n/).slice(-3).join(' | ')).slice(0, 300), versionBefore: before.version, versionAfter: installedRelease(), ownersBefore: before.owners, ownersAfter: roots() };
   const fresh = await run(['--version'], fixture.participant);
   row.newProcessVersion = scrub(String(fresh.stdout ?? '').trim()).slice(0, 80);
   return row;
@@ -275,8 +277,43 @@ const constructSet = async () => {
   record.setsAfterAdministrators = setOwners();
   return record;
 };
+// The population a release that had Windows retention and no owner rule leaves behind: 0.195.0 run from this elevated session makes the
+// connector set and its selection file, and the token's default owner makes them Administrators-owned. The proof then installs
+// published 0.198.0 over it with the global install a person would run, and the route goes on from there. Nothing here changes an
+// owner. If the set, its selection file or the Administrators owner is missing, or 0.198.0 does not install, the run says so and
+// ends without an error before any route.
+const constructLegacySet = async () => {
+  const record = { start: { version: installedRelease(), owners: roots() } };
+  const seed = await run(['ext', 'seed'], fixture.participant);
+  const first = String(seed.stderr ?? '').split(/\r?\n/).find(line => line.trim());
+  record.seed = { exit: seed.code, firstStderrLine: first ? scrub(inConfig(first)).slice(0, 300) : null };
+  record.setsAfterSeed = setOwners();
+  const made = record.setsAfterSeed.sets.filter(row => row.selection !== null);
+  record.setExists = made.length > 0;
+  record.administratorsOwned = record.setExists && made.every(row => row.owner === 'S-1-5-32-544' && row.selection === 'S-1-5-32-544') && record.setsAfterSeed.config === 'S-1-5-32-544';
+  if (!record.administratorsOwned) return record;
+  const install = { step: 'npm install -g cotal-ai@0.198.0', versionBefore: installedRelease() };
+  try { await fixtureNpm(['install', '-g', 'cotal-ai@0.198.0'], { cwd: scratch, env: publishedEnv }); install.exit = 0; }
+  catch (error) { install.exit = error.code ?? null; install.error = scrub(String(error.stderr ?? error.message)).slice(0, 600); }
+  install.versionAfter = installedRelease();
+  record.install = install;
+  record.setsAfterInstall = setOwners();
+  record.ready = install.versionAfter === '0.198.0';
+  return record;
+};
+const attemptLog = () => {
+  try {
+    const lines = readFileSync(join(machineHome, 'update-attempt.log'), 'utf8').replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/).filter(line => line.trim());
+    const shown = line => scrub(inConfig(line)).slice(0, 300);
+    return { lines: lines.length, refusals: lines.filter(line => /✗|refus|owned by|not private|continuity|failed|error/i.test(line)).slice(0, 12).map(shown), tail: lines.slice(-2).map(shown) };
+  } catch (error) { return { unreadable: error.code ?? error.message }; }
+};
 const releasePathRun = async mode => {
-  if (settingsState) {
+  if (legacySet) {
+    const built = await constructLegacySet();
+    note('settingsStateSetup', { state: settingsState, ...built });
+    if (!built.ready) { note('releasePathResult', { mode, state: settingsState, outcome: 'P2 not constructed: ' + (!built.setExists ? 'the published 0.195.0 made no connector set with a selection file' : !built.administratorsOwned ? 'the set it made is not owned by Administrators' : '0.198.0 did not install') + ', so no route was run' }); throw pairComplete; }
+  } else if (settingsState) {
     const built = await constructSet();
     note('settingsStateSetup', { state: settingsState, ...built });
     if (!built.setExists) { note('releasePathResult', { mode, state: settingsState, outcome: 'P2 not constructed: ext seed made no connector set, so no route was run' }); throw pairComplete; }
@@ -325,6 +362,7 @@ const releasePathRun = async mode => {
       writeSecretFileAtomic(join(machineHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: false }));
       if (original) writeFileSync(config, original); else if (existsSync(config)) unlinkSync(config);
     }
+    automatic.attemptLog = attemptLog();
     automatic.versionAfter = installedRelease(); automatic.ownersAfter = roots();
     rows.push(automatic);
   }
