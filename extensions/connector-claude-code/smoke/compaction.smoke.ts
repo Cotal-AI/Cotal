@@ -107,7 +107,11 @@ async function seat() {
 }
 
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
-const readerEnv = { PATH: process.env.PATH, HOME: tmpdir(), TMPDIR: tmpdir(), LANG: "C.UTF-8" };
+// The feed's socket directory and the reader's helpers live under one scratch of this run's own, as
+// `command-socket.smoke.ts` does, so a suite running beside this one and the user's own temp folder are left alone.
+const scratch = mkdtempSync(join(tmpdir(), "cotal-compaction-cmd-"));
+process.env.TMPDIR = scratch;
+const readerEnv = { PATH: process.env.PATH, HOME: scratch, TMPDIR: scratch, LANG: "C.UTF-8" };
 
 /** A real `command-reader.cjs read` process, which says hello to the feed's socket; `next` is the request it relays. */
 async function helloReader(_route: string): Promise<{ next(): Promise<Record<string, unknown> | undefined>; kill(): void }> {
@@ -127,6 +131,8 @@ function answerFrame(route: string, frame: unknown): Promise<number | null> {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [READER, "answer", route], { env: readerEnv, stdio: ["pipe", "ignore", "ignore"] });
     child.on("close", (code) => resolve(code));
+    // A helper that refuses its route exits before it reads stdin.
+    child.stdin!.on("error", () => {});
     child.stdin!.end(JSON.stringify(frame));
   });
 }
@@ -145,6 +151,8 @@ function realHook(route: string, id: string) {
         const args = breaking ? [...argv.slice(1, 3), "/tmp/not-this-session.sock"] : argv.slice(1);
         const child = spawn(process.execPath, args, { env: readerEnv, stdio: ["pipe", "ignore", "ignore"] });
         child.on("close", (code) => { exits.push(code ?? -1); breaking = false; resolve({ exitCode: code ?? -1 }); });
+        // A helper that refuses its route exits before it reads stdin.
+        child.stdin!.on("error", () => {});
         child.stdin!.end(init.stdin);
       }),
     },
@@ -611,4 +619,5 @@ console.log("\nthe seat's frame check");
 
 const EXPECTED = 36;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
+rmSync(scratch, { recursive: true, force: true });
 finish();
