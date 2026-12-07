@@ -1,5 +1,5 @@
 /** The desktop shell's bounded stdio adapter. It holds no login session or broker credentials. */
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
@@ -9,8 +9,9 @@ import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readMe
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
-import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
-import { InvalidServiceReceipt } from "./install-receipt.js";
+import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, resumeInterruptedServiceChange, startInstalled, stopInstalled } from "./install.js";
+import { InvalidServiceReceipt, unitReceiptFile } from "./install-receipt.js";
+import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { holdServiceAgents, manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
@@ -33,7 +34,8 @@ export type DesktopRequest =
   | { readonly op: "update-settings"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly op: "update-latest" }
   | { readonly op: "update-release"; readonly version: string }
-  | { [K in "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "start"]: { readonly op: K } }["about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "start"]
+  | { readonly op: "about"; readonly ownership?: boolean }
+  | { [K in "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "start"]: { readonly op: K } }["command-line" | "status" | "status-watch" | "install" | "log" | "service" | "start"]
   | { readonly op: "stop"; readonly confirm?: boolean; readonly agents?: readonly string[] }
   | { readonly op: "restart"; readonly confirm?: boolean; readonly agents?: readonly string[] }
   | { readonly op: "remove-service"; readonly confirm?: boolean; readonly agents?: readonly string[] }
@@ -62,6 +64,10 @@ function parseHandover(value: unknown): { handover?: RepairHandover } {
 export function parseDesktopRequest(value: unknown): DesktopRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("request must be an object");
   const o = value as Record<string, unknown>;
+  if (o.op === "about") {
+    if (Object.keys(o).some(key => !["op", "ownership"].includes(key)) || (o.ownership !== undefined && typeof o.ownership !== "boolean")) throw new Error("invalid about request");
+    return { op: "about", ...(o.ownership === true ? { ownership: true } : {}) };
+  }
   if (o.op === "agent-stop" || o.op === "agent-terminal") {
     if (Object.keys(o).some(key => !["op", "space", "lifecycleUid"].includes(key)) || !isDaemonSpaceName(o.space) || !isAgentLifecycleUid(o.lifecycleUid)) throw new Error("invalid local agent selection");
     return { op: o.op, space: o.space, lifecycleUid: o.lifecycleUid };
@@ -81,7 +87,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (o.replace !== undefined && (o.replace !== true || o.name !== "codex")) throw new Error("invalid Codex replacement consent");
     return { op: o.op, name: o.name, ...(o.replace === true ? { replace: true } : {}) };
   }
-  const simple = ["about", "command-line", "status", "status-watch", "install", "log", "service", "update-latest", "start"].includes(String(o.op));
+  const simple = ["command-line", "status", "status-watch", "install", "log", "service", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status", "manager-start"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
   const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-sign-in" ? ["op", "name"] : [];
@@ -117,7 +123,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (o.confirm !== true || !Array.isArray(o.agents) || o.agents.some((id) => typeof id !== "string" || id.length === 0 || id.length > 512)) throw new Error("invalid service confirmation");
     return { op: o.op, confirm: true, agents: o.agents as string[] };
   }
-  if (simple) return { op: o.op as "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "update-latest" | "start" };
+  if (simple) return { op: o.op as "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "update-latest" | "start" };
   if (scoped) {
     if (!isDaemonSpaceName(o.space)) throw new Error("invalid space");
     return { op: o.op as "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" | "manager-start", space: o.space };
@@ -243,14 +249,13 @@ function readServiceLogTail(state: string): { text: string; truncated: boolean }
   return { text, truncated: previous.truncated || current.truncated };
 }
 
-/** The status field that offers Repair: present only when another Cotal installation runs the
- *  background service. A daemon cannot know which installation reads it, so the app's bridge adds it. */
-function ownershipRecovery(paths: QueryOptions["paths"], home: string | undefined): { recovery?: { reason: "another-installation"; owner: ServiceOwner } } {
-  try {
-    if (!preflightInstalledDaemon(paths, home)) return {};
-    const identity = installedDaemonIdentity(paths, home);
-    return identity.same ? {} : { recovery: { reason: "another-installation", owner: installationOwner(identity.installedEntry) } };
-  } catch { return {}; }
+/** An app-relative display observation. An interrupted Linux recovery must finish before it can answer. */
+function observeDesktopOwnership({ paths, home }: ReturnType<DesktopBridgeOptions["resolveTarget"]>):
+  { state: "not-recorded" | "same-installation" } | { state: "another-installation"; owner: ServiceOwner } {
+  if (!lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false }) &&
+      !(process.platform === "linux" && lstatSync(startupRecoveryParkedReceiptFile(paths), { throwIfNoEntry: false }))) return { state: "not-recorded" };
+  const identity = installedDaemonIdentity(paths, home, undefined, "observe");
+  return identity.same ? { state: "same-installation" } : { state: "another-installation", owner: installationOwner(identity.installedEntry) };
 }
 
 /**
@@ -618,8 +623,7 @@ async function readReleaseAssets(version: string): Promise<{ name: string; url: 
   return assets;
 }
 
-async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, home: string | undefined, version: string, emit: (frame: unknown) => void): Promise<void> {
-  const { paths } = client;
+async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, version: string, emit: (frame: unknown) => void): Promise<void> {
   const sock = await openVerified({ ...client, timeoutMs: 5000 });
   type WatchOutcome =
     | { readonly kind: "closed" }
@@ -684,7 +688,7 @@ async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid"
             finish(undefined, { kind: "version-mismatch", status: frame.result });
             return;
           }
-          emit({ v: 1, event: "status", ok: true, watchMode: "push", result: { ...frame.result, ...desktopActivation(frame.result, version), ...ownershipRecovery(paths, home) } });
+          emit({ v: 1, event: "status", ok: true, watchMode: "push", result: desktopStatus(frame.result, version) });
         }
       });
       sock.once("end", () => finish(seenFirst ? undefined : new Error("daemon closed the connection without a reply"), { kind: "closed" }));
@@ -774,7 +778,12 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: true, result: settings });
       return;
     }
-    if (req.op === "about") { emit({ v: 1, event: "result", ok: true, result: { version: opts.version, machine: defaultComputerName(), platform: platform(), arch: arch(), release: release(), memoryBytes: totalmem() } }); return; }
+    if (req.op === "about") {
+      const result = req.ownership ? { ownership: observeDesktopOwnership(opts.resolveTarget()) }
+        : { version: opts.version, machine: defaultComputerName(), platform: platform(), arch: arch(), release: release(), memoryBytes: totalmem() };
+      emit({ v: 1, event: "result", ok: true, result });
+      return;
+    }
     if (req.op === "command-line") { emit({ v: 1, event: "result", ok: true, result: await desktopCommandLine(opts) }); return; }
     // These reads work with the service stopped or absent.
     if (req.op === "update-latest") { emit({ v: 1, event: "result", ok: true, result: await readLatestRelease() }); return; }
@@ -850,11 +859,11 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
     });
-    if (req.op === "status-watch") { await watchDesktopStatus(client, home, opts.version, emit); return; }
+    if (req.op === "status-watch") { await watchDesktopStatus(client, opts.version, emit); return; }
     if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version, () => emit({ v: 1, event: "logout-cleanup" }))); return; }
     const status = await queryDaemon(client);
     if (!status.ok) { emit({ ...status, event: "result" }); return; }
-    if (req.op === "status") { emit({ ...status, event: "result", result: { ...status.result, ...desktopActivation(status.result, opts.version), ...ownershipRecovery(paths, home) } }); return; }
+    if (req.op === "status") { emit({ ...status, event: "result", result: desktopStatus(status.result, opts.version) }); return; }
     if (req.op === "spaces" && !req.refresh && status.result.protocol === DAEMON_PROTOCOL_VERSION) {
       emit(desktopReply(await exchangeDesktopRequest(client, req), opts.version)); return;
     }
