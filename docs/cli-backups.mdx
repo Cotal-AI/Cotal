@@ -298,7 +298,12 @@ the prior run journals on the same isolated copy of the store it sets aside, so 
 longer and needs disk space for that copy.
 When a restore retains the previous store, it also checks display label history on an isolated copy,
 which takes time and disk space. If the check cannot inspect that store, the restore usually continues, the
-receipt and cleanup preview say so, and deleting the previous store requires `--discard-history`.
+receipt and cleanup preview say so, and deleting the previous store requires `--discard-history`. They
+keep every other reason the restore left history out, name the store once, and say that it may hold the
+only copy. A previous label stream whose broker reports lost messages cannot be inspected. If the restore
+journal cannot be read, or does not hold the restore after it was activated, the receipt warns with
+`PREVIOUS_DISPLAY_LABEL_HISTORY_UNKNOWN` and leaves `previousStore` out of the JSON instead of
+reporting `null`. A registry restore still says that display label history starts empty.
 
 Restore refuses `USAGE_INVALID` (exit 1) before staging if `--store-dir` names a symbolic link or a regular file, or if a regular file blocks the path. The only store path allowed inside `.cotal` is the project's default store. For an alternate store, choose an unused path in an existing writable directory outside `.cotal`. The restore creates the store directory.
 
@@ -413,6 +418,9 @@ one of these three outcomes:
 - `Cotal restored display labels; read-only; cut <timestamp>` for a snapshot with a recorded cut.
 - `Cotal restored display labels; read-only; snapshot cut not recorded` for an undated snapshot.
 - `Cotal restored display labels; read-only; history started empty at restore` when no snapshot was restored.
+
+Backup refuses a display label stream whose broker reports lost messages, in a full and in a registry
+selection, because its history cannot be read in full.
 
 In a space that runs without authentication, the receipt adds: "This space runs without authentication: any client can replace the display label store."
 

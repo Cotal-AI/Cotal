@@ -41,7 +41,8 @@ export async function backupMaintenance(args: ParsedArgs): Promise<void> {
   // previous store holds their only copy: the preview warns, and the delete needs --discard-history.
   const leftOut = mode === "cleanup-fallback" ? restoreLeftOut(snapshot) : undefined;
   const onlyCopy = leftOut ? restore.previousSource?.identity.path : undefined;
-  const onlyCopyText = `${restoreLeftOutReason(snapshot)}, so the previous store at ${onlyCopy} holds the only copy of the ${leftOut} it left out`;
+  const uninspected = "launch" in snapshot && snapshot.launch?.previousLabelsUnreadable === true;
+  const onlyCopyText = `${restoreLeftOutReason(snapshot)}, so the previous store at ${onlyCopy} ${uninspected ? "may hold" : "holds"} the only copy of the ${leftOut} it left out`;
   // A restore over a newer cut also names each run it rolled back and the steps open again.
   const rolledBack = onlyCopy ? restoreRolledBackRuns(snapshot) : { runs: [], more: 0 };
   const otherAccounts = onlyCopy ? restoreOtherAccounts(snapshot) : [];

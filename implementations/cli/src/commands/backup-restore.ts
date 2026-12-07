@@ -41,7 +41,7 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
   const registryOnly = result.selection === "registry";
   const { onlyCopy, emptyNote, previousStore, warning: historyWarning } = restoreHistory(result.root, result.attemptId);
   const leftOutLines = leftOutNotes(result.attemptId, result.selection, onlyCopy);
-  const { displayLabels, warning: displayLabelWarning } = restoreDisplayLabelReceipt(result.root, result.attemptId);
+  const { displayLabels, warning: displayLabelWarning } = restoreDisplayLabelReceipt(result.root, result.attemptId, result.selection);
   const composition = restoreComposition(result.space, result.restoredStreams, result.mode, displayLabels !== undefined);
   // The native activation throws on a degraded control plane or auth service before this point, so
   // a returned result is a healthy one. A static or open mesh has no auth service to report.
@@ -68,7 +68,7 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
     // there is no per-seat outcome to report: a full restore hands retained seats to the manager's
     // resume, and a registry restore drops them from the inventory (restore.ts, staleConsent).
     seatResume: result.selection === "full" ? "requested" as const : "not-requested" as const,
-    previousStore: previousStore ?? null,
+    ...(historyWarning ? {} : { previousStore: previousStore ?? null }),
   };
   writeResult(presentationOf(values), {
     command: "backup restore",
