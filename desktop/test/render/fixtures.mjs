@@ -1844,6 +1844,21 @@ export const scenarios = [
     await row.getByRole("button", { name: "Repair", exact: true }).click();
     await page.waitForFunction(count => (window.__renderState.repairPlans ?? 0) > count, before);
   } })),
+  // The record shows AND an update is offered: the Updates row offers Repair only, the way Home shows only Repair and no banner. A Mac copy that must move
+  // before it can update is the same: its Move to Applications button gives way too.
+  ...[["windows", "win32", { appUpdate: { phase: "available", version: "0.170.0" }, appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }],
+    ["macos", "darwin", { appUpdate: { phase: "available", version: "0.170.0" }, appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true }, serviceRecord: { target: "0.156.0", outcome: "started-unconfirmed", code: 23 } }],
+    ["macos-must-move", "darwin", { appUpdate: { phase: "available", version: "0.170.0", moveRequired: true }, appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true }, serviceRecord: { target: "0.156.0", outcome: "started-unconfirmed", code: 23 } }]].map(([system, platform, extra]) => ({ name: `settings-service-not-confirmed-update-offered-${system}`, state: {
+    installed: true, signedIn: true, connected: true, platform, statusRefusal: { code: "NOT_RUNNING", message: "The service did not answer." }, ...extra,
+  }, act: async page => { await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Repair needed"); await page.click("#view-settings"); }, expect: async page => {
+    const row = page.locator(".settings-row", { has: page.locator("#settings-update-summary") });
+    assert.deepEqual(await row.getByRole("button").allTextContents(), ["Repair"], "the Updates row offers Repair only");
+    for (const id of ["restart-update", "move-update", "check-updates"]) assert.equal(await page.locator(`#${id}`).isVisible(), false, `${id} is not shown while the record shows`);
+    // The half that already holds: Home shows only Repair and no banner.
+    await page.click("#view-connection");
+    assert.equal(await page.locator("#update-banner").isVisible(), false, "no banner on Home");
+    assert.deepEqual(await page.locator("#recovery-panel").getByRole("button").allTextContents(), ["Repair"], "Home shows only Repair");
+  } })),
   ...[false, true].map(retained => ({ name: `windows-update-gap-${retained ? "retained" : "ordinary"}`, state: { installed: true, signedIn: true, connected: true, platform: "win32", statusRefusal: { code: "NOT_RUNNING", message: "The service did not answer." },
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, ...(retained ? { continuity: { state: "pending", before: {} } } : {}) } }, expect: async page => {
     assert.equal(await page.locator("#sidebar-status-word").textContent(), "Updating");
