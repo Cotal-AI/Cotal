@@ -1,4 +1,4 @@
-import { LockTimeoutError, registry, resolveAuthProvider, type AuthProvider, type AuthSpaceCatalogResult, type FlagSpec, type FlagValues, type ParsedArgs, type SpaceCatalogConsumer } from "@cotal-ai/core";
+import { LockReclaimError, LockTimeoutError, processStartToken, registry, resolveAuthProvider, type AuthProvider, type AuthSpaceCatalogResult, type FlagSpec, type FlagValues, type ParsedArgs, type SpaceCatalogConsumer } from "@cotal-ai/core";
 import {
   CommandFailure,
   checkIdpUrl,
@@ -71,26 +71,38 @@ export class CatalogPreparationError extends Error {
   }
 }
 
-/** A catalog sync that another process still held when the lock's wait ran out; the command did
- *  nothing. The lock does not fence the files it guards, so its file may be removed only once the
- *  process in the way has stopped. A process this system cannot confirm as the one that took the lock,
- *  because its record has no start token, as on Windows, is not named as one to stop. A live reclaimer
- *  holds the `.reclaim` sentinel, and the stale lock under it is reclaimed once that file is gone. */
+/** A catalog sync that another process still held when the lock's wait ran out, or a lock whose
+ *  interrupted reclaim left a `.reclaim` file no running process holds; the command did nothing. The
+ *  lock does not fence the files it guards, so its file may be removed only once the process in the
+ *  way has stopped. That process is named as one to stop only when its start token, read now, matches
+ *  the one in the lock record; otherwise, as always on Windows, the pid may belong to another process.
+ *  A live reclaimer holds the `.reclaim` sentinel, and the stale lock under it is reclaimed once that
+ *  file is gone. The core error stays the cause, so a caller can show the original text. */
 export class CatalogLockRefusal extends CatalogPreparationError {
-  constructor(timeout: LockTimeoutError) {
-    const { path, owner: { pid, start }, reclaiming, waitMs } = timeout;
-    const file = reclaiming ? `${path}.reclaim` : path;
+  constructor(error: LockTimeoutError | LockReclaimError) {
     const nothing = "this command did not refresh or apply any catalog";
-    const unconfirmed = start === undefined;
-    super(unconfirmed
-      ? `the space catalog sync lock was still in use after ${Math.round(waitMs / 1000)}s; its record names process ${pid}, which cannot be confirmed as the process that took it; ${nothing}`
-      : `process ${pid} ${reclaiming ? "is clearing a stale space catalog sync lock and did not finish" : "holds the space catalog sync and did not release it"} within ${Math.round(waitMs / 1000)}s; ${nothing}`,
-    "DEPENDENCY_UNAVAILABLE", unconfirmed
-      ? `retry once the other sync finishes; if process ${pid} is not a cotal process, the lock was left behind: remove ${file} only if the file remains`
-      : `retry once process ${pid} finishes; if it is wedged, stop it first, then remove ${file} only if the file remains`);
+    if (error instanceof LockReclaimError) {
+      super(`the space catalog sync lock has a .reclaim file that no running process holds, left by an interrupted reclaim; ${nothing}`,
+        "DEPENDENCY_UNAVAILABLE", `remove ${error.path}.reclaim only if the file remains, then retry the original command`);
+    } else {
+      const { path, owner: { pid, start }, reclaiming, waitMs } = error;
+      const file = reclaiming ? `${path}.reclaim` : path;
+      const confirmed = start !== undefined && processStartToken(pid) === start;
+      super(confirmed
+        ? `process ${pid} ${reclaiming ? "is clearing a stale space catalog sync lock and did not finish" : "holds the space catalog sync and did not release it"} within ${Math.round(waitMs / 1000)}s; ${nothing}`
+        : `the space catalog sync lock was still in use after ${Math.round(waitMs / 1000)}s; its record names process ${pid}, which cannot be confirmed as the process that took it; ${nothing}`,
+      "DEPENDENCY_UNAVAILABLE", confirmed
+        ? `retry once process ${pid} finishes; if it is wedged, stop it first, then remove ${file} only if the file remains`
+        : `retry once the other sync finishes; if process ${pid} is not a cotal process, the lock was left behind: remove ${file} only if the file remains`);
+    }
     this.name = "CatalogLockRefusal";
-    this.cause = timeout;
+    this.cause = error;
   }
+}
+
+/** Rethrow a catalog lock that stopped a refresh as the command's refusal; anything else unchanged. */
+function catalogLockFailure(e: unknown): never {
+  throw e instanceof LockTimeoutError || e instanceof LockReclaimError ? new CatalogLockRefusal(e) : e;
 }
 
 function syncCommand(idp: string | undefined, launcher = "cotal"): string {
@@ -153,7 +165,7 @@ export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = fals
     ...(force ? { force: true } : {}),
     validate: validateCatalogSnapshot,
     apply: (result) => void diffs.push(consumeCatalogResult(result, force)),
-  }).catch((e: unknown) => { throw e instanceof LockTimeoutError ? new CatalogLockRefusal(e) : e; });
+  }).catch(catalogLockFailure);
   catalogDiagnostics = results;
   if (results.every((r) => r.state === "no-catalog" && r.snapshot === undefined)) return;
   const vanished = diffs.map((d) => d.selectionInvalidated).filter((s): s is string => Boolean(s));
@@ -214,7 +226,7 @@ export async function sync(args: ParsedArgs): Promise<void> {
   validateSyncArguments(args);
   const values = args.values as SyncValues;
   const presentation = presentationOf(values);
-  const { results, diffs } = await prepareCatalogTargets({ idpUrl: values.idp, force: true });
+  const { results, diffs } = await prepareCatalogTargets({ idpUrl: values.idp, force: true }).catch(catalogLockFailure);
   const accounts: SyncedAccount[] = results.map((result, i) => {
     const d = diffs[i]!;
     return {

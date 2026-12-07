@@ -82,6 +82,18 @@ export class LockTimeoutError extends Error {
   }
 }
 
+/** Thrown when a lock's `.reclaim` sentinel is held by no running process: a reclaim was interrupted,
+ *  and taking the sentinel over could race another reclaimer, so a person removes it. `path` is the
+ *  lock the sentinel guards. Like {@link LockTimeoutError}, its name stays `Error` and its field is not
+ *  enumerable, so it prints and serializes as the plain error it replaces. */
+export class LockReclaimError extends Error {
+  declare readonly path: string;
+  constructor(message: string, path: string) {
+    super(message);
+    Object.defineProperties(this, { path: { value: path } });
+  }
+}
+
 /** Read one Linux process snapshot. The remainder starts at field 3 (state). */
 function processStatFields(pid: number): string[] | undefined {
   try {
@@ -229,8 +241,9 @@ function reclaimStale(path: string, inspectedIno: number | undefined): LockOwner
     // loop retry", never "proceed to unlink" (an EEXIST loser must not fall through to remove G1).
     const reclaimer = inspectLock(sentinel);
     if (reclaimer.state === "stale")
-      throw new Error(
+      throw new LockReclaimError(
         `a lock reclaim was interrupted and its sentinel remains (${sentinel}) - if no cotal process is running, remove it and retry`,
+        path,
       );
     return reclaimer.state === "active" ? reclaimer.owner : undefined; // active: wait; absent: retry now
   }
