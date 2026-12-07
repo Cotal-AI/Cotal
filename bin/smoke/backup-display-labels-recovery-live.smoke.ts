@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { displayLabelStreamConfig, isReachable } from "@cotal-ai/core";
 import { acquireMaintenanceLock, markRestoreDegraded, readMaintenanceJournal, releaseMaintenanceLock } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { jetstreamManager } from "@nats-io/jetstream";
+import { jetstreamManager, type StreamConfig } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
 import { startIsolatedBroker } from "../../implementations/cli/src/lib/isolated-broker.js";
 
@@ -69,10 +69,10 @@ function absentArtifact(): string {
   return path;
 }
 
-/** The label stream directory as an unsealed empty source store holds it. */
-async function unsealedStream(saved: string): Promise<void> {
+/** The label stream directory as an unsealed empty source store holds it, with `drift` set on its config. */
+async function unsealedStream(saved: string, drift: Partial<StreamConfig> = {}): Promise<void> {
   must("up", "--detach");
-  await broker((manager) => manager.streams.add(displayLabelStreamConfig(space)));
+  await broker((manager) => manager.streams.add({ ...displayLabelStreamConfig(space), ...drift } as StreamConfig));
   stop();
   const ready = readMaintenanceJournal(root);
   assert.ok(ready?.state === "ready");
@@ -265,8 +265,8 @@ async function activeRestarts(): Promise<void> {
  *  its store owes is made at the next cold start. */
 async function adoptedOwesSeal(): Promise<void> {
   const artifact = absentArtifact();
-  const unsealed = join(root, "label-stream-unsealed.saved");
-  await unsealedStream(unsealed);
+  const drifted = join(root, "label-stream-drifted.saved");
+  await unsealedStream(drifted, { max_msg_size: 200 });
   const first = invoke(["up", "--restore", artifact, "--detach"], { COTAL_SMOKE_EXIT_AFTER_RESTORE_LISTENER_BIND: "1" });
   assert.equal(first.status, 86, output(first));
   asEarlierRelease();
@@ -284,10 +284,10 @@ async function adoptedOwesSeal(): Promise<void> {
   const good = join(root, "label-stream-good.saved");
   cpSync(labelDir, good, { recursive: true });
   rmSync(labelDir, { recursive: true });
-  cpSync(unsealed, labelDir, { recursive: true });
+  cpSync(drifted, labelDir, { recursive: true });
   const refused = invoke(["up", "--detach"]);
   assert.notEqual(refused.status, 0, output(refused));
-  assert.match(output(refused), new RegExp(`${name}: the target holds a stream that is not exactly the sealed empty display label stream`));
+  assert.match(output(refused), new RegExp(`${name}: the target holds a stream that is not exactly the sealed empty display label stream.*max_msg_size`));
   assert.equal(await isReachable(server), false, "no listener opened");
   assert.deepEqual(readMaintenanceJournal(root), active, "the journal is unchanged");
   rmSync(labelDir, { recursive: true });

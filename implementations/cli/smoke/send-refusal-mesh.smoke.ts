@@ -504,6 +504,7 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
       const refusal = (JSON.parse(matched.stdout) as Envelope).error;
       check("capacity refusal on the recorded broker still names its store and cap", matched.status === 2 && refusal?.cause?.code === "10023" &&
         refusal.message?.includes(`${capStore} is full at its --max-file-store cap of 1 bytes`) === true);
+      await intake.waitForCommand();
       const event = intake.received.find(body => body.event === "command" && body.command === "send");
       check("the full-store refusal sends its stable code without any local path text or stack", event?.outcome === "refused" &&
         event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(intake.received).includes("private fixture"));

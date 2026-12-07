@@ -223,6 +223,8 @@ export {
   restoreReplacedNewerCut,
   restoreOtherAccounts,
   restoreLeftOut,
+  restoreLeftOutParts,
+  restoreOnlyCopyClause,
   type RolledBackRun,
   restoreRolledBackRuns,
   restoreLeftOutReason,
@@ -1182,13 +1184,16 @@ export function consumeRetiredMaintenance(lock: MaintenanceLock): OrdinaryResume
 }
 
 /** Record the empty, sealed display label stream that finished an interrupted restore of an earlier
- *  release, which journaled no label cut: the same launch fields a restore of a pre-label archive
- *  journals. */
-export function recordEarlierReleaseLabelSeal(lock: MaintenanceLock): CommitIntentRecord | RestoreManagerCommittedRecord {
+ *  release, which journaled no label cut, and that an earlier release began the attempt, so its previous
+ *  store was never inspected for labels and an earlier release left no label history to keep. The write
+ *  is refused unless the journal is still the attempt, revision and target the seal was made for. */
+export function recordEarlierReleaseLabelSeal(lock: MaintenanceLock, expected: { readonly attemptId: string; readonly revision: number; readonly targetPath: string }): CommitIntentRecord | RestoreManagerCommittedRecord {
   const record = currentJournal(lock);
   if ((record.state !== "commit-intent" && record.state !== "manager-committed") || record.launch.displayLabelCut !== undefined)
     maintenanceError("invalid-transition", "a label seal is recorded only for a commit-intent or manager-committed restore that recorded none", { root: lock.root });
-  return writeJournal(lock, record, { ...record, launch: { ...record.launch, displayLabelCut: null, displayLabelState: null } }) as CommitIntentRecord | RestoreManagerCommittedRecord;
+  if (record.restore.attemptId !== expected.attemptId || record.revision !== expected.revision || record.restore.target.path !== expected.targetPath)
+    maintenanceError("invalid-transition", "the maintenance journal no longer holds the restore attempt, revision and target that the display label seal was made for; nothing was recorded", { root: lock.root, attemptId: expected.attemptId });
+  return writeJournal(lock, record, { ...record, launch: { ...record.launch, displayLabelCut: null, displayLabelState: null, beganInEarlierRelease: true } }) as CommitIntentRecord | RestoreManagerCommittedRecord;
 }
 
 /** The same record for a degraded restore that never committed its listener: it too journaled no label cut,

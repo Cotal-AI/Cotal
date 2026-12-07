@@ -1,5 +1,5 @@
 /** Space discovery stays in the daemon, next to the sign-in that authorizes it. */
-import { prepareCatalogTargets } from "@cotal-ai/cli";
+import { prepareCatalogTargets } from "@cotal-ai/cli/space-catalog";
 import { readMeshRegistry, withProjectTrustMigration } from "@cotal-ai/workspace";
 import { listIdpAccounts } from "@cotal-ai/auth";
 import { isDaemonSpaceName, type DaemonSpaces } from "./protocol.js";

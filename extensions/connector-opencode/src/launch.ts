@@ -31,7 +31,7 @@ import { openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
 import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
 import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout } from "./opencode-line.js";
-import { FORK_FILE_ENV, FORK_REVISION_ENV } from "./fork-snapshot2.js";
+import { OPENCODE_FORK_FILE_ENV, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { freePort } from "./private-serve.js";
 import { mintTuiEndpoint, startTuiControl, TUI_SOCKET_ENV, TUI_TOKEN_ENV } from "./tui-control.js";
 
@@ -142,8 +142,8 @@ function isLiveOpencodeServe(pid: number): boolean {
 }
 
 function reserveForkDatabase(versionRaw: string, dbPath: string): void {
-  if (process.env[FORK_FILE_ENV] !== undefined || process.env[FORK_REVISION_ENV] !== undefined) {
-    if (!process.env[FORK_FILE_ENV] || !process.env[FORK_REVISION_ENV] || process.platform !== "linux" || !qualifiedOpenCode2Version(versionRaw))
+  if (process.env[OPENCODE_FORK_FILE_ENV] !== undefined || process.env[OPENCODE_FORK_REVISION_ENV] !== undefined) {
+    if (!process.env[OPENCODE_FORK_FILE_ENV] || !process.env[OPENCODE_FORK_REVISION_ENV] || process.platform !== "linux" || !qualifiedOpenCode2Version(versionRaw))
       throw new Error("approved OpenCode forks require a qualified OpenCode 2.x build and a local snapshot");
     // Reserve an empty destination database under this launch's existing name lock. `wx` also
     // refuses a symlink, hard link or previous database; stale SQLite sidecars cannot be reused.

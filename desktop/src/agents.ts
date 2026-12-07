@@ -22,7 +22,7 @@ export function agentInventory(status: Record<string, unknown>): AgentInventory 
 export type AgentAction = "agent-stop" | "agent-terminal";
 export function renderAgents(status: Record<string, unknown>, root: HTMLElement, controls?: { pending: ReadonlyMap<string, AgentAction>; act: (agent: LocalAgent, op: AgentAction) => void }): void {
   const account = status.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;
-  const removing = new Set((account?.accounts ?? (account ? [account] : [])).flatMap(item => item.spaces ?? []).filter(row => row.desired === false).map(row => row.space));
+  const removing = new Set((account?.accounts ?? (account ? [account] : [])).filter(item => item.mode === "account").flatMap(item => item.spaces ?? []).filter(row => row.desired === false).map(row => row.space));
   const inventory = agentInventory({ ...status, agents: Array.isArray(status.agents) ? status.agents.filter(row => !removing.has(row?.space)) : status.agents });
   root.dataset.available = String(inventory.available);
   root.closest(".connection-card")?.classList.toggle("has-running-agents", inventory.agents.length > 0);
@@ -82,7 +82,7 @@ export function renderAgents(status: Record<string, unknown>, root: HTMLElement,
       const terminal = button.dataset.op === "agent-terminal";
       button.hidden = pending !== button.dataset.op && (agent.state !== "running" || terminal && status.agentTerminal !== true);
       button.disabled = pending !== undefined;
-      button.textContent = terminal ? pending === "agent-terminal" ? "Opening terminal…" : "Open in Terminal" : pending === "agent-stop" ? "Stopping…" : "Stop";
+      button.textContent = terminal ? "Open in Terminal" : "Stop";
       button.setAttribute("aria-label", `${button.textContent} ${shown}`);
     }
     if (agent.lifecycleUid) row.setAttribute("aria-busy", String(pending !== undefined));

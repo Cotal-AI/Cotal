@@ -2,7 +2,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync, existsSync, closeSync, ftruncateSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
-import { openPrivateAppend, writeSecretFileAtomic } from "@cotal-ai/core";
+import { randomBytes } from "node:crypto";
+import { openPrivateAppend, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { homeCotalDir, isDiskFull, readUpdateFallback, type UpdateFallback, isWaitingRestore, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS, waitingRestore } from "@cotal-ai/workspace";
 import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
@@ -151,6 +152,21 @@ function readAttempt(file: string): Attempt {
   return value;
 }
 
+function recoverAttempt(file: string, state: Attempt, report: (line: string) => void): Attempt {
+  try {
+    const recorded = readAttempt(file);
+    if (recorded.result !== "automatic updates paused: unreadable attempt record" || recorded.next !== Number.MAX_SAFE_INTEGER) return recorded;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return state;
+  }
+  const backup = `${file}.corrupt.${randomBytes(8).toString("hex")}`;
+  writeSecretFileCreateOnly(backup, readFileSync(file));
+  const recovered = { failures: 0, result: `Damaged update attempt saved to ${backup}; automatic updates will retry.`, next: Date.now() + UPDATE_HOUR_MS };
+  writeSecretFileAtomic(file, `${JSON.stringify(recovered)}\n`);
+  report(recovered.result);
+  return recovered;
+}
+
 /** Schedule only the existing updater. Manager preparation holds its native empty-seat admission fence. */
 export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { status(): DaemonUpdateStatus; check(): Promise<DaemonUpdateStatus>; updating(): boolean; close(): Promise<void> } {
   const desktop = existsSync(fileURLToPath(new URL("../../desktop-runtime.json", import.meta.url)));
@@ -158,15 +174,12 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
   const file = join(home, "update-attempt.json");
   const check = () => observeAsyncWrite(observe, home, () => checkInstalledRegistry(error => observe?.(error, home)));
   let state: Attempt = { failures: 0, result: "not checked", next: Date.now() + Math.random() * UPDATE_HOUR_MS };
-  try { state = readAttempt(file); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") state = { ...state, result: "automatic updates paused: unreadable attempt record", next: Number.MAX_SAFE_INTEGER };
-  }
   let windowsPending = process.platform === "win32" && existsSync(join(homeCotalDir(), "update-windows.json"));
   let linuxPending = process.platform === "linux" && existsSync(linuxUpdateReceipt());
   let linuxUnresolved: string | undefined;
   let child: ChildProcess | undefined, busy: Promise<void> | undefined, closed = false, launchdPending = process.platform === "darwin" && (existsSync(join(homeCotalDir(), "update-launchd.json")) || existsSync(join(homeCotalDir(), "update-launchd-result.json")));
   const persist = () => observeWrite(observe, home, () => writeSecretFileAtomic(file, `${JSON.stringify(state)}\n`));
-  try { if (!linuxPending) persist(); } catch (error) { host.report(`automatic updates paused: ${String(error)}`); state.next = Number.MAX_SAFE_INTEGER; }
+  try { if (!linuxPending && !windowsPending && !launchdPending) { state = observeWrite(observe, home, () => recoverAttempt(file, state, host.report)); persist(); } } catch (error) { host.report(`automatic update record repair will retry: ${String(error)}`); }
   const status = (): DaemonUpdateStatus => {
     if (!busy || linuxUnresolved) try { state = readAttempt(file); } catch { /* Keep the last validated state. */ }
     return automaticUpdateStatus(host, state, desktop, linuxUnresolved);
@@ -190,9 +203,10 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     if (process.platform === "darwin") {
       try {
         launchdPending = true;
-        if (observeWrite(observe, home, cleanLaunchUpdate) === "pending") return false;
+        const custody = observeWrite(observe, home, cleanLaunchUpdate);
+        if (custody === "pending") return false;
         launchdPending = false;
-        state = JSON.parse(readFileSync(file, "utf8")) as Attempt;
+        if (custody !== "absent") state = readAttempt(file);
       } catch (error) {
         launchdPending = true;
         state = { ...state, result: `launchd automatic update custody unresolved: ${error instanceof Error ? error.message : String(error)}; retrying observation automatically`, next: Date.now() + UPDATE_HOUR_MS };
@@ -207,7 +221,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         if (custody === "pending") return false;
         windowsPending = false;
         if (custody === "paused") { state = { ...state, result: WINDOWS_INTERRUPTED_UPDATE, next: Number.MAX_SAFE_INTEGER }; persist(); return false; }
-        const recorded = JSON.parse(readFileSync(file, "utf8")) as Attempt;
+        const recorded = custody === "absent" ? observeWrite(observe, home, () => recoverAttempt(file, state, host.report)) : readAttempt(file);
         const cleared = recorded.next === Number.MAX_SAFE_INTEGER && recorded.result === WINDOWS_INTERRUPTED_UPDATE;
         state = cleared ? { ...recorded, next: 0, result: "Windows automatic update interruption cleared" } : recorded;
         if (cleared || custody !== "absent") persist();
@@ -221,7 +235,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
   const tick = async (): Promise<void> => {
     if (closed || !settleHandoffs()) return;
     const settings = readUpdateSettings();
-    try { state = readAttempt(file); } catch { /* Keep the last validated attempt state when unreadable. */ }
+    state = observeWrite(observe, home, () => recoverAttempt(file, state, host.report));
     const refreshed = await refreshWorkflowAttempt(state, file, host.workflowWait);
     if (refreshed !== state) { state = refreshed; persist(); }
     const recovery = readUpdateRecovery();

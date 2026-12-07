@@ -124,11 +124,19 @@ export async function waitForInstalledDaemonGeneration(version: string, probe: G
   await observeConvergence(paths, version, probe);
 }
 
+/** How the wait line starts. Smoke checks that look for the line match on this, so a rewording breaks them in one place. */
+export const daemonWaitLineStart = "machine daemon: waiting for Cotal ";
+
+/** The line printed while an update waits for the installed daemon and its hosted Managers. */
+export function daemonWaitLine(version: string, seconds: number, continuityCheck: boolean): string {
+  return `${daemonWaitLineStart}${version} and its hosted Managers${continuityCheck ? " before the continuity check" : ""} (${seconds}s without progress)`;
+}
+
 async function observeConvergence(paths: DaemonPaths, version: string, probe: GenerationWaitProbe, expectedSpaces?: readonly string[]): Promise<DaemonStatus | undefined> {
   const query = probe.query ?? queryDaemon;
   const bound = probe.timeoutMs ?? 120_000;
   const seconds = Math.round(bound / 1000);
-  const waitLine = `machine daemon: waiting for Cotal ${version} and its hosted Managers${expectedSpaces ? "" : " before the continuity check"} (${seconds}s without progress)`;
+  const waitLine = daemonWaitLine(version, seconds, !expectedSpaces);
   if (!probe.quiet) console.log(waitLine);
   const progress = convergenceProgress(version, bound);
   const remaining = progress.remaining;

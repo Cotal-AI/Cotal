@@ -32,7 +32,7 @@ try {
   & pnpm --dir desktop exec tauri build --debug --no-bundle 1> (Join-Path $out 'no-key.log') 2>&1
   if ($LASTEXITCODE -ne 0) { throw 'No-key updater branch did not compile. See no-key.log.' }
   Native-Tests 'updater::disabled_tests' @('no_key_commands_cannot_produce_a_candidate_or_download') 'no-key-tests.log' 'No-key updater commands did not pass native tests.'
-  Native-Tests 'app_activity::tests' @('admission_blocks_new_work_and_drains_existing_requests', 'remembered_quit_wins_but_download_has_no_admission') 'activity-tests.log' 'App update activity admission did not pass native tests.'
+  Native-Tests 'app_activity::tests' @('admission_blocks_new_work_and_drains_existing_requests', 'remembered_quit_wins_but_download_has_no_admission', 'contained_listing_does_not_hold_explicit_update_admission', 'ownership_observation_requires_containment_on_windows', 'automatic_update_drains_listing_without_cancelling_it', 'unconfirmed_read_exit_blocks_only_until_confirmed') 'activity-tests.log' 'App update activity admission did not pass native tests.'
   Native-Tests 'update_receipt::tests' @('result_is_consumed_once_and_bad_result_moved_aside', 'a_current_check_retires_failed_result_but_not_success', 'windows_setup_result_reconciles_installed_and_refused_receipts', 'active_agents_reason_blocks_automatic_handoff_when_agents_run_or_are_unreadable') 'receipt-tests.log' 'App update receipt lifecycle did not pass native tests.'
   @{ schema = 1; configured = 'compiled'; noKey = 'compiled'; platform = $env:RUNNER_OS; source = $env:GITHUB_SHA; installed = $false } | ConvertTo-Json | Set-Content (Join-Path $out 'result.json')
 } finally {

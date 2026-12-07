@@ -6,7 +6,7 @@ import {
   CommandFailure, acquireMaintenanceLock, assertSingleSpaceBroker, assessMaintenanceClaim, assessRestoreClaim, authDir,
   cleanupRestoreFallback, isCommandFailure, isMaintenanceError, oneLine, presentationOf,
   readMaintenanceJournal, recoverStaleMaintenanceClaim, releaseMaintenanceLock, writeResult, type Report,
-  restoreLeftOut, restoreLeftOutReason, restoreOtherAccounts, restoreRolledBackRuns,
+  restoreLeftOut, restoreLeftOutParts, restoreLeftOutReason, restoreOnlyCopyClause, restoreOtherAccounts, restoreRolledBackRuns,
 } from "@cotal-ai/workspace";
 import { rollbackRestoreWithBroker } from "../lib/controller-restore.js";
 import { heldClaim, restoreNextStep, rolledBackNotes } from "../lib/restore.js";
@@ -41,8 +41,8 @@ export async function backupMaintenance(args: ParsedArgs): Promise<void> {
   // previous store holds their only copy: the preview warns, and the delete needs --discard-history.
   const leftOut = mode === "cleanup-fallback" ? restoreLeftOut(snapshot) : undefined;
   const onlyCopy = leftOut ? restore.previousSource?.identity.path : undefined;
-  const uninspected = "launch" in snapshot && snapshot.launch?.previousLabelsUnreadable === true;
-  const onlyCopyText = `${restoreLeftOutReason(snapshot)}, so the previous store at ${onlyCopy} ${uninspected ? "may hold" : "holds"} the only copy of the ${leftOut} it left out`;
+  const parts = restoreLeftOutParts(snapshot);
+  const onlyCopyText = `${restoreLeftOutReason(snapshot)}, so the previous store at ${onlyCopy} ${restoreOnlyCopyClause(parts, "hold", { tail: " it left out" })}`;
   // A restore over a newer cut also names each run it rolled back and the steps open again.
   const rolledBack = onlyCopy ? restoreRolledBackRuns(snapshot) : { runs: [], more: 0 };
   const otherAccounts = onlyCopy ? restoreOtherAccounts(snapshot) : [];
@@ -61,7 +61,7 @@ export async function backupMaintenance(args: ParsedArgs): Promise<void> {
       { kind: "fields", rows: [["Operation", data.operation], ["Root", data.root], ["Space", data.space], ["Restore attempt", data.attemptId], ["Journal revision", String(data.revision)], ["Recorded state", data.state], ["Preserved source", data.preservedSource], ["Restore target", data.restoreTarget], ["Previous source", data.previousSource ?? (data.restoreMethod === "disaster" ? "none retained; the restore replaced a missing source" : "not recorded")], ["Claim observation", data.claimAssessment ?? "not a pre-commit claim"], ...(data.claimDeadline ? [["Claim deadline", data.claimDeadline], ["Restore process", String(data.claimHolderPid)]] as [string, string][] : [])] },
       ...(rolledBack.runs.length ? [{ kind: "lines" as const, lines: rolledBackNotes(rolledBack) }] : []),
       ...(foreign.length ? [{ kind: "lines" as const, lines: [{ text: `The previous store ${oldStore} also holds ${listEntries(foreign)}, which no Cotal store writes, so apply refuses and deletes nothing until ${foreign.length === 1 ? "it is" : "they are"} moved out.`, tone: "waiting" as const }] }] : []),
-      { kind: "lines", lines: [mode === "recover" ? "Apply requires the restore process and every recorded watchdog and broker proven dead, and either every broker this root started proven gone or the claim deadline passed. It uses native rollback; a live or ambiguous owner refuses. No coordinator override or process kill is supplied." : data.restoreMethod === "disaster" ? "Apply retires the completed restore journal after the native healthy-active and finalization checks. This restore retained no old store, so nothing is removed, and the active restored target is never deleted." : `Apply removes only the matching unchanged old-store identity after the native healthy-active and finalization checks${onlyCopy ? `, and only with --discard-history, because that store holds the only copy of the ${leftOut} this restore left out` : ""}. It never deletes the active restored target and retires the completed restore journal only after cleanup.`, "Preview took no maintenance lock and made no filesystem change. Store identity, liveness and journal revision must pass again at apply; this is not permission to delete a path by hand."] },
+      { kind: "lines", lines: [mode === "recover" ? "Apply requires the restore process and every recorded watchdog and broker proven dead, and either every broker this root started proven gone or the claim deadline passed. It uses native rollback; a live or ambiguous owner refuses. No coordinator override or process kill is supplied." : data.restoreMethod === "disaster" ? "Apply retires the completed restore journal after the native healthy-active and finalization checks. This restore retained no old store, so nothing is removed, and the active restored target is never deleted." : `Apply removes only the matching unchanged old-store identity after the native healthy-active and finalization checks${onlyCopy ? `, and only with --discard-history, because that store ${restoreOnlyCopyClause(parts, "hold", { tail: " this restore left out" })}` : ""}. It never deletes the active restored target and retires the completed restore journal only after cleanup.`, "Preview took no maintenance lock and made no filesystem change. Store identity, liveness and journal revision must pass again at apply; this is not permission to delete a path by hand."] },
     ] }] }));
     return;
   }
@@ -70,7 +70,7 @@ export async function backupMaintenance(args: ParsedArgs): Promise<void> {
     throw localDiagnostic(new MissingFlags(`${onlyCopyText}, and cleanup deletes it only with --discard-history; nothing was deleted`, `keep that store, or delete it and the ${leftOut} it holds with \`cotal backup cleanup-fallback ${attemptId} --yes --discard-history\``, target));
   if (!args.values.yes) {
     if (!canPrompt() || presentation === "json") throw new ConfirmationRequired("scripted maintenance recovery/cleanup requires --yes after reviewing the exact attempt and paths", { target, remedy: `review it with \`cotal backup ${mode} ${attemptId} --dry-run\`, then run \`${retry}\`` });
-    const confirmed = await prompts.confirm({ message: `${mode === "recover" ? "Recover the stale pre-commit attempt" : restore.method === "disaster" ? "Retire the completed restore journal for" : onlyCopy ? `Remove the unchanged retained old source, the only copy of the ${leftOut} the restore left out, for` : "Remove only the unchanged retained old source for"} ${oneLine(attemptId)} in ${oneLine(snapshot.space)}? Root ${oneLine(root)}; source ${oneLine(mode === "recover" ? snapshot.source.path : restore.previousSource?.identity.path ?? "not recorded")}. No live-owner, identity or journal guard is bypassed.`, initialValue: false });
+    const confirmed = await prompts.confirm({ message: `${mode === "recover" ? "Recover the stale pre-commit attempt" : restore.method === "disaster" ? "Retire the completed restore journal for" : onlyCopy ? `Remove the unchanged retained old source, which ${restoreOnlyCopyClause(parts, "hold", { tail: " the restore left out" })}, for` : "Remove only the unchanged retained old source for"} ${oneLine(attemptId)} in ${oneLine(snapshot.space)}? Root ${oneLine(root)}; source ${oneLine(mode === "recover" ? snapshot.source.path : restore.previousSource?.identity.path ?? "not recorded")}. No live-owner, identity or journal guard is bypassed.`, initialValue: false });
     if (prompts.isCancel(confirmed) || !confirmed) {
       writeResult(presentation, { command: `backup ${mode}`, target, result: { kind: "backup-maintenance-cancelled", operation: mode, changed: false }, noOp: true }, () => ({ sections: [{ title: "Maintenance state kept", blocks: [{ kind: "lines", lines: ["No recovery, cleanup or process signal was requested."] }] }] }));
       return;
@@ -78,7 +78,7 @@ export async function backupMaintenance(args: ParsedArgs): Promise<void> {
   }
   let lock: ReturnType<typeof acquireMaintenanceLock> | undefined;
   let invoked = false;
-  let result: { kind: string; operation: string; root: string; space: string; attemptId: string; state: string; preservedSource: string; activeTarget: string | null; restoreMethod: string; historyDiscarded: boolean; originalRevision: number; processSignals: false } | undefined;
+  let result: { kind: string; operation: string; root: string; space: string; attemptId: string; state: string; preservedSource: string; activeTarget: string | null; restoreMethod: string; historyDiscarded?: boolean; originalRevision: number; processSignals: false } | undefined;
   let failure: CommandFailure | undefined;
   let fatal: unknown;
   try {
@@ -97,7 +97,7 @@ export async function backupMaintenance(args: ParsedArgs): Promise<void> {
     } else {
       invoked = true;
       const active = cleanupRestoreFallback(lock, attemptId, { discardHistory });
-      result = { kind: "backup-fallback-cleaned", operation: mode, root, space: active.space, attemptId, state: "completed-restore-journal-retired", preservedSource: active.source.path, activeTarget: active.restore.target.path, restoreMethod: active.restore.method, historyDiscarded: Boolean(onlyCopy), originalRevision: snapshot.revision, processSignals: false };
+      result = { kind: "backup-fallback-cleaned", operation: mode, root, space: active.space, attemptId, state: "completed-restore-journal-retired", preservedSource: active.source.path, activeTarget: active.restore.target.path, restoreMethod: active.restore.method, ...(onlyCopy && parts.maybe && !parts.sure ? {} : { historyDiscarded: Boolean(onlyCopy) }), originalRevision: snapshot.revision, processSignals: false };
     }
   } catch (error) {
     // A file put into the old store after the check above is refused by the cleanup itself, which
@@ -114,9 +114,9 @@ export async function backupMaintenance(args: ParsedArgs): Promise<void> {
     }
   }
   if (fatal) throw fatal;
-  writeResult(presentation, { command: `backup ${mode}`, target, result: result!, failure }, (data): Report => ({ sections: [{ title: mode === "recover" ? "Stale restore attempt recovered" : data.restoreMethod === "disaster" ? "Completed restore journal retired" : "Retained old source cleaned", blocks: [
+  writeResult(presentation, { command: `backup ${mode}`, target, result: result!, failure, ...(mode === "cleanup-fallback" && parts.maybe && !parts.sure ? { warnings: [{ code: "DISPLAY_LABEL_HISTORY_DISCARDED_UNPROVED", target: { space: snapshot.space, previousStore: onlyCopy }, message: "The deleted previous store may have held display label history; no inspection proved that it did." }] } : {}) }, (data): Report => ({ sections: [{ title: mode === "recover" ? "Stale restore attempt recovered" : data.restoreMethod === "disaster" ? "Completed restore journal retired" : "Retained old source cleaned", blocks: [
     { kind: "fields", rows: [["Root", data.root], ["Space", data.space], ["Restore attempt", data.attemptId], ["State", data.state], ["Preserved source", data.preservedSource], ["Active target", data.activeTarget ?? "not activated by this operation"], ["Process signals", "none"]] },
-    { kind: "lines", lines: [{ text: mode === "recover" ? "The native stale-attempt rollback returned the source to its ready state. No live coordinator override, broker start or restore retry was performed. Resuming the space remains a separate guarded operation." : data.restoreMethod === "disaster" ? "This restore replaced a missing source and retained no old store, so nothing was removed. The completed restore journal was retired after the native finalization checks, so a later down --preserve-state can start a new backup cycle. The restored target was not deleted." : `Native cleanup completed for the recorded old-source identity and retired the completed restore journal.${data.historyDiscarded ? ` That store held the only copy of the ${leftOut} the restore left out, so they are gone.` : ""} The restored target was not deleted. No broad reset, identity rotation or live process signal was performed.`, tone: "hint" }] },
+    { kind: "lines", lines: [{ text: mode === "recover" ? "The native stale-attempt rollback returned the source to its ready state. No live coordinator override, broker start or restore retry was performed. Resuming the space remains a separate guarded operation." : data.restoreMethod === "disaster" ? "This restore replaced a missing source and retained no old store, so nothing was removed. The completed restore journal was retired after the native finalization checks, so a later down --preserve-state can start a new backup cycle. The restored target was not deleted." : `Native cleanup completed for the recorded old-source identity and retired the completed restore journal.${onlyCopy ? ` That store ${restoreOnlyCopyClause(parts, "hold", { tail: " the restore left out" }).replace("holds the only copy", "held the only copy").replace("may hold", "may have held")}. It was deleted.` : ""} The restored target was not deleted. No broad reset, identity rotation or live process signal was performed.`, tone: "hint" }] },
   ] }, ...(mode === "recover" ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [
     { command: "cotal up", description: "Resume the space from its preserved state" },
     { command: "cotal backup restore <directory>", description: "Try the restore again from its artifact" },

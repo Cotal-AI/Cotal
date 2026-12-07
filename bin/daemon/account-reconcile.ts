@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount } from "@cotal-ai/core";
-import { importAccountComputerSpace, type SpaceCatalogSnapshot } from "@cotal-ai/cli";
+import { importAccountComputerSpace, type SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import type { ServiceConnections } from "./service.js";
 import type { HostedManager } from "./protocol.js";
 import { cloudAliasOwnerKeys, cloudAliasRegistration, cloudSuccessorOwnerKey, findMesh, homeCotalDir, meshesDir, readMeshRegistry, recordMeshes, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";

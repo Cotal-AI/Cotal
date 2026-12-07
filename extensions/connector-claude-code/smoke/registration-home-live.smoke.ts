@@ -1,4 +1,5 @@
 /** Two Cotal homes must not replace one shared Claude profile's installed registrations. */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";

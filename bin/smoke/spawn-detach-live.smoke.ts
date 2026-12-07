@@ -688,6 +688,7 @@ try {
       const result = await fromOutside(["spawn", "poet", "--detach", "--no-events", "--harness", "e2e-exit", "--name", "telemetry-quitter", ...portFlags, "--on", pin, "--json"],
         { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url });
       const report = JSON.parse(result.stdout || "null");
+      await intake.waitForCommand();
       const event = intake.received.find(row => row.event === "command" && row.command === "spawn");
       ok("the built CLI keeps a failed launch and its terminal output in the local report", result.status === 5 && report?.error?.code === "OPERATION_FAILED" &&
         report.error.cause?.code === "failed" && typeof report.error.cause.detail?.request?.goalId === "string" && report.error.message.includes("e2e-exit quits"));
@@ -1069,6 +1070,7 @@ try {
       for (const selector of [shortId, title]) {
         const before = intake.received.length;
         const result = await childRun(["spawn", "--detach", "--harness", "claude", "--space", SPACE, "--resume", selector, "--json"], true);
+        await intake.waitForCommand(before);
         const events = intake.received.slice(before).filter(event => event.event === "command");
         ok("local transcript selection keeps its details in the refusal and out of the command event",
           result.status === 1 && result.stdout.includes(shortId) && events.length === 1 && events[0]?.command === "spawn" &&

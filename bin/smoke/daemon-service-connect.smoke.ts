@@ -123,7 +123,7 @@ import {
   deleteIdpSession, deriveOwnerForIdpSubject, ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, grantActor, loadIdpSession, loadOwnerSecret, saveIdpSession,
   saveServiceKeys, startAuthService, cotalAuthProvider, mintServiceCallerPayloadObserverCreds, openSessionAuthStore, type AuthServiceHandle,
 } from "@cotal-ai/auth";
-import { canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, SEEDED_EXTENSIONS, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
+import { isConnectRefusal, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, SEEDED_EXTENSIONS, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { startDeliveryService } from "@cotal-ai/delivery";
 import { freePort, killAndAwaitExit, skipSuite, smokeTelemetryOff, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
@@ -5753,8 +5753,65 @@ process.exit(result.status ?? 93);
               };
             }
           } finally { if (raceSeat) await stop("manual_install_race"); }
-          const empty = await status();
-          check("Manual admission cleanup leaves zero real seats", empty.ok && (empty.data as any)?.agentCount === 0, empty);
+          // Stopping the raced seat releases the activation the daemon already queued behind it, and the
+          // Manager refuses ordinary control work while that activation prepares and restarts it. Read the
+          // seat count only once the activation has finished: the daemon reports no pending generation and
+          // its Manager answers. A daemon that is mid-restart does not answer, which counts as not finished.
+          const activationState = async () => {
+            try {
+              const daemonStatus = resultOf(await ask(paths.socket, { op: "status" }, 5_000));
+              const hosted = resultOf(await ask(paths.socket, { op: "manager-status", space: ON }, 5_000));
+              return { version: daemonStatus.version, generation: daemonStatus.generation ?? null, prepared: daemonStatus.update?.restartEvidence?.prepared ?? null, managerState: hosted.state ?? null, managerInstance: hosted.instanceId ?? null, managerPid: hosted.pid ?? null };
+            } catch { return { version: null, generation: "daemon did not answer", prepared: null, managerState: null, managerInstance: null, managerPid: null }; }
+          };
+          const logWait = (when: string, state: Awaited<ReturnType<typeof activationState>>) =>
+            console.log("MANUAL_ADMISSION cleanup wait", JSON.stringify({ when, generation: state.generation, prepared: state.prepared, managerState: state.managerState, sameManager: state.managerInstance === manager.instanceId }));
+          let released = await activationState();
+          logWait("after the seat stop", released);
+          if (released.generation === null) console.log("MANUAL_ADMISSION cleanup wait", JSON.stringify({ when: "first poll", note: "no pending generation was reported at the first poll; the wait ended at once" }));
+          const activationBy = Date.now() + 20_000;
+          while ((released.generation !== null || released.managerState !== "answering") && Date.now() < activationBy) {
+            await sleep(200);
+            released = await activationState();
+            logWait("poll", released);
+          }
+          // The child that makes the fixture refuse the replacement Manager on purpose ends in "refused", and the
+          // recovery step after the count restores it. Every other child ends in "answering".
+          const refusedOnPurpose = process.argv.includes("--manual-admission-hosting-recovery");
+          const endState = refusedOnPurpose ? "refused" : "answering";
+          const activationDone = released.generation === null && released.managerState === endState;
+          check("The activation the seat stop released has finished before the seat count is read", activationDone, released);
+          assert.ok(activationDone, `the activation the seat stop released had not finished after 20 s; last generation ${JSON.stringify(released.generation)}, Manager ${JSON.stringify(released.managerState)}, expected ${endState}`);
+          // The claim is about the computer: no real seat is left, on whichever Manager is current now.
+          // The same instance answers the pinned read as before. When the update replaced the Manager, the old
+          // instance must no longer answer (so no seat can sit on it) and the count is read from the new one.
+          // The old count read the pinned Manager that the update was about to retire; it only returned there
+          // because the read landed before the retirement.
+          const replaced = released.managerInstance !== null && released.managerInstance !== manager.instanceId;
+          let empty: Awaited<ReturnType<typeof status>> | undefined;
+          if (refusedOnPurpose) {
+            console.log("MANUAL_ADMISSION cleanup count", JSON.stringify({ manager: "refused on purpose", note: "the count is left to the recovery step that follows" }));
+          } else if (!replaced) {
+            console.log("MANUAL_ADMISSION cleanup count", JSON.stringify({ manager: "same instance" }));
+            empty = await status();
+          } else {
+            console.log("MANUAL_ADMISSION cleanup count", JSON.stringify({ manager: "replaced", oldInstance: manager.instanceId, newInstance: released.managerInstance }));
+            // The broker refuses a connection pinned to an instance that is no longer registered. Only that
+            // refusal, which names this instance, counts as "no longer answers". Any other throw or any
+            // reply fails the cell. The thrown error is a ConnectRefusal for the connect stage with code
+            // PERMISSION_DENIED; the broker's own "is not registered" reason is only in its auth log, so the
+            // instance in the message is what ties the refusal to this instance.
+            let oldAnswers: unknown = "no reply";
+            try { oldAnswers = await askManager(caller, ON, target.server, "managerStatus", undefined, target.auth, "owner", 10_000, pin); }
+            catch (error) {
+              const refusal = isConnectRefusal(error) && error.native?.code === "connect-refused" && String(error.message).includes(`manager instance ${manager.instanceId}`);
+              oldAnswers = refusal ? "refused at connect" : error;
+            }
+            check("The replaced Manager instance no longer answers", oldAnswers === "refused at connect", oldAnswers);
+            const next = await resolveControlTarget({ space: ON }, "control-caller-privileged", released.managerInstance!, { onRefusal: "throw", readOnly: true });
+            empty = await askManager(caller, ON, next.server, "managerStatus", undefined, next.auth, "owner", 10_000, { instanceId: released.managerInstance! });
+          }
+          if (empty) check("Manual admission cleanup leaves zero real seats", empty.ok && (empty.data as any)?.agentCount === 0, empty);
           if (racedLifecycle) {
             const activation = await runUpdate();
             const daemon = resultOf(await ask(paths.socket, { op: "status" }, 25_000));
@@ -5768,7 +5825,14 @@ process.exit(result.status ?? 93);
               check("The suggested setup restores hosting after the authority returns", activation.text.includes(`cotal daemon setup --space ${ON}`) && recovery.code === 0 && restored.state === "answering", { code: recovery.code, state: restored.state });
             } else if (process.argv.includes("--replacement-manager-identity")) {
               const replacement = daemon.managers?.find((row: any) => row.space === ON);
-              check("Plain update checks the answering replacement under its own instance", replacement?.state === "answering" && replacement.pid !== manager.pid && replacement.instanceId !== manager.instanceId && activation.text.includes(`instance ${replacement.instanceId} answered; 0 seat(s)`), { previous: manager.instanceId, replacement: replacement?.instanceId, state: replacement?.state, code: activation.code, output: activation.text });
+              const alreadyActivated = replaced && released.version === "0.151.3";
+              const answeringReplacement = replacement?.state === "answering" && typeof replacement.pid === "number" && replacement.pid !== manager.pid && !!replacement.instanceId && replacement.instanceId !== manager.instanceId;
+              // If the watcher already finished, the plain update can just report its version.
+              // Tie the final status to the same replacement whose pinned count we read above.
+              const verified = answeringReplacement && (alreadyActivated
+                ? replacement.pid === released.managerPid && replacement.instanceId === released.managerInstance && !daemon.generation && empty?.ok === true && (empty.data as any)?.agentCount === 0
+                : activation.text.includes(`instance ${replacement.instanceId} answered; 0 seat(s)`));
+              check("Plain update checks the answering replacement under its own instance", verified, { alreadyActivated, beforeUpdate: released, previous: manager.instanceId, replacement: replacement?.instanceId, state: replacement?.state, code: activation.code, output: activation.text });
             }
             if (!process.argv.includes("--replacement-manager-identity")) {
               const foreign = join(root, "foreign-install");
@@ -7063,7 +7127,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
                assert.doesNotMatch(output, new RegExp(`kill -TERM ${manager.pid}(?:\\D|$)`));
                if (retainedIncompatibleWorker) {
                  assert.notEqual(code, 0, "an incompatible worker must fail the update");
-                 assert.match(output, /owner supports \[1\]; worker requires one of \[2\]/);
+                 assert.match(output, /owner supports \[1, 2\]; worker requires one of \[99\]/);
                  const current = await probeVerifiedClient(paths);
                  assert.equal(current.version, before.version);
                  assert.equal(current.pid, before.pid);

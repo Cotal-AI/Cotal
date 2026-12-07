@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { ensureDirNoSymlink, realDirNoSymlink } from "@cotal-ai/core";
 import { darwinLaunchdJob, type DarwinLaunchdLookup } from "@cotal-ai/seat";
 import { CommandFailure, logicalExecutionEntry } from "@cotal-ai/workspace";
-import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli";
+import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
 
 const LAUNCHCTL = "/bin/launchctl";

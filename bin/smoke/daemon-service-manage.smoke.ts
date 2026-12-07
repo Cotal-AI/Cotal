@@ -13,7 +13,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { acquireLock } from "@cotal-ai/core";
 import { lockExclusiveNb } from "@cotal-ai/seat";
 import { spaceSegment } from "@cotal-ai/workspace";
@@ -61,8 +61,7 @@ if (process.platform !== "linux") {
     Object.assign(env, {
       HOME: context.home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: cotal,
       XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, XDG_STATE_HOME: join(root, "state"),
-      PATH: `${join(root, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, DO_NOT_TRACK: "1", NO_COLOR: "1",
-      COTAL_TELEMETRY: "off",
+      PATH: `${join(root, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, NO_COLOR: "1", ...smokeTelemetryOff,
     });
     mkdtempReady(join(root, "state"));
     const operations = (): string[] => existsSync(calls)

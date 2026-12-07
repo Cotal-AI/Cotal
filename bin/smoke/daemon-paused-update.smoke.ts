@@ -7,12 +7,13 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, existsSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
+import { smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "dpu-"));
 const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
   HOME: join(root, "home"), XDG_CONFIG_HOME: join(root, "config"), COTAL_HOME: join(root, "cotal"), XDG_RUNTIME_DIR: join(root, "rt"),
-  DO_NOT_TRACK: "1", COTAL_NO_UPDATE_CHECK: "1" };
+  COTAL_NO_UPDATE_CHECK: "1", ...smokeTelemetryOff };
 for (const dir of [env.HOME, env.XDG_CONFIG_HOME, env.COTAL_HOME, env.XDG_RUNTIME_DIR]) mkdirSync(dir, { recursive: true, mode: 0o700 });
 const machineHome = join(root, "machine"); mkdirSync(machineHome, { mode: 0o700 });
 const journal = join(env.COTAL_HOME, "update-recovery.json");

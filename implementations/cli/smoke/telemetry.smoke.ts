@@ -16,15 +16,16 @@ import { createServer, type Server } from "node:http";
 import { createServer as createSocketServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { acquireLock, createSpaceAuth } from "@cotal-ai/core";
+import { acquireLock, createSpaceAuth, mintLifecycleUid } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
 import { acquireMaintenanceLock, authDir, canonicalLocalProcessPath, CommandFailure, ConnectRefusal, maintenancePaths, MANAGER_PIDFILE, MeshTargetError, recordEnvironmentOptOut, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
-import { telemetryErrorText } from "../src/telemetry.js";
+import { scrubErrorText, telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
 import { membershipConversionRefusal } from "../src/commands/up-stores.js";
 import { clean, cotalPty, wait } from "./_console-pty.js";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
+import { checkTelemetryExitLatency } from "./_telemetry-exit-latency.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -42,7 +43,7 @@ process.on("exit", () => {
 });
 
 type Body = Record<string, unknown>;
-const { server: intake, received, url } = await openTelemetryIntake();
+const { server: intake, received, url, waitForCommand } = await openTelemetryIntake();
 servers.push(intake);
 // A black hole: it accepts the connection and never answers, so the client's timeout is what ends the send.
 const blackHole = createServer(() => {});
@@ -61,7 +62,8 @@ function sandbox(projectName = "project") {
   const run = async (args: string[], extra: Record<string, string | undefined> = {}, entry = [BIN], input?: string, node = process.execPath) => {
     const before = received.length;
     const started = Date.now();
-    const options = { cwd: project, env: { ...env, ...extra } };
+    const childEnv: NodeJS.ProcessEnv = { ...env, ...extra };
+    const options = { cwd: project, env: childEnv };
     // This suite owns no stack. It inspects shutdown diagnostics but must never run a shutdown.
     assertSmokeSandboxDown(undefined, args, options);
     // Stdin ends at once unless the check gives it input, so a child reads end-of-file as from /dev/null.
@@ -71,9 +73,16 @@ function sandbox(projectName = "project") {
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
     const status = await new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+    const elapsed = Date.now() - started;
+    if (options.env.COTAL_TELEMETRY_URL === url && !["1", "true"].includes(options.env.DO_NOT_TRACK?.toLowerCase() ?? "") &&
+      options.env.COTAL_TELEMETRY_DISABLED !== "1" && options.env.COTAL_TELEMETRY !== "off" && args[0] !== "telemetry" && existsSync(settingsPath)) {
+      try {
+        if (options.env.COTAL_TELEMETRY || settings().level !== "off") await waitForCommand(before);
+      } catch { /* The malformed settings cases assert their refusal below. */ }
+    }
     let envelope: Body | undefined;
     try { envelope = JSON.parse(stdout) as Body; } catch { envelope = undefined; }
-    return { status, stdout, stderr, envelope, elapsed: Date.now() - started, sent: received.slice(before) };
+    return { status, stdout, stderr, envelope, elapsed, sent: received.slice(before) };
   };
   const settings = () => JSON.parse(readFileSync(settingsPath, "utf8")) as Body;
   return { home, project, env, settingsPath, run, settings };
@@ -423,6 +432,56 @@ for (const denied of [false, true]) {
     client.status === 1 && replies.length === 2 && hello?.id === 1 && hello.result?.authMethods?.[0]?.type === "terminal" &&
     hello.result.authMethods[0].args?.join(" ") === "--auth" && refused?.id === 2 && refused.error?.code === -32000 &&
     refused.error.message?.includes("cotal update --self") === true && !existsSync(marker), { ...shown(client), replies });
+
+  // A line that is JSON but not a request is ignored, as a line that is not JSON is: the agent keeps answering.
+  const withNull = await s.run(["acp"], {}, [BIN], [JSON.stringify(requests[0]), "null", JSON.stringify(requests[1])].map((line) => `${line}\n`).join(""));
+  let nullReplies: Body[] = [];
+  try { nullReplies = withNull.stdout.trim().split("\n").map((line) => JSON.parse(line) as Body); } catch { nullReplies = []; }
+  const [nullHello, nullRefused] = nullReplies as unknown as Array<{ id?: number; error?: { code?: number } }>;
+  check("a `null` line from the client is ignored and the next request is still answered",
+    withNull.status === 1 && nullReplies.length === 2 && nullHello?.id === 1 && nullRefused?.id === 2 && nullRefused.error?.code === -32000 &&
+    !withNull.stderr.includes("TypeError"), { ...shown(withNull), nullReplies });
+}
+
+{
+  // The same answer when `@cotal-ai/acp` is not installed at all, as on a clean install.
+  type Reply = { id?: number; result?: { authMethods?: Array<{ type?: string; description?: string; args?: string[] }> }; error?: { code?: number; message?: string } };
+  const reason = "Cotal's ACP extension is not installed on this computer.";
+  const s = sandbox();
+  const requests = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } },
+    { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: s.project, mcpServers: [] } },
+  ];
+  const client = await s.run(["acp", "--space", "demo"], {}, [BIN], requests.map((request) => `${JSON.stringify(request)}\n`).join(""));
+  let replies: Reply[] = [];
+  try { replies = client.stdout.trim().split("\n").map((line) => JSON.parse(line) as Reply); } catch { replies = []; }
+  const [hello, refused] = replies;
+  check("an ACP client meets a missing extension as a terminal sign-in that adds it, and every session refused with the reason",
+    client.status === 1 && replies.length === 2 && hello?.id === 1 && hello.result?.authMethods?.[0]?.type === "terminal" &&
+    hello.result.authMethods[0].args?.join(" ") === "--auth" &&
+    hello.result.authMethods[0].description === "Adds Cotal's ACP extension to this computer, then signs in." &&
+    refused?.id === 2 && refused.error?.code === -32000 && refused.error.message === `Authentication required: ${reason}`,
+    { ...shown(client), replies });
+
+  // The launcher decides whether `cotal acp` exists from `cotal acp --help` exiting 0, so a missing
+  // extension must still refuse there, with nothing on stdout and without waiting for a client.
+  const help = await sandbox().run(["acp", "--help"], {}, [BIN], "");
+  check("`acp --help` without the extension still refuses with nothing on stdout", help.status === 1 && help.stdout === "", shown(help));
+
+  // `--auth` adds the extension through `cotal ext add` and fails with that command's own error when it cannot.
+  const noNpm = sandbox("private-node-only"), node = join(noNpm.project, process.platform === "win32" ? "node.exe" : "node");
+  copyFileSync(process.execPath, node);
+  const auth = await noNpm.run(["acp", "--auth"], { PATH: noNpm.project }, [BIN], "", node);
+  check("`acp --auth` without the extension adds it with `cotal ext add` and stops with that command's error when npm is missing",
+    auth.status !== 0 && auth.stderr.includes("Adding @cotal-ai/acp with `cotal ext add @cotal-ai/acp`") && auth.stderr.includes("npm is not on PATH") && !auth.stdout.includes('"jsonrpc"'), shown(auth));
+
+  // A person at a terminal keeps the refusal they get today.
+  let shownOut = "";
+  const tty = cotalPty(["acp", "--space", "demo"], { cwd: s.project, env: { ...s.env, PATH: process.env.PATH ?? "", TERM: "xterm-256color" } as Record<string, string> });
+  tty.onData((d) => (shownOut += d));
+  const code = await new Promise<number>((resolve) => tty.onExit((e) => resolve(e.exitCode)));
+  check("with a terminal on stdin and no `--auth`, the refusal is printed and no agent answers",
+    code === 1 && clean(shownOut).includes('no installed extension provides command "acp"') && !shownOut.includes('"jsonrpc"'), { code, shownOut: shownOut.slice(0, 300) });
 }
 
 for (const [args, level] of [[[], "regular"], [["--json"], "regular"], [["--json"], "minimal"]] as const) {
@@ -493,6 +552,7 @@ for (const [args, level] of [[[], "regular"], [["--json"], "regular"], [["--json
     check("version claims the daily report while desktop is waiting", version.status === 0 && version.sent.some((body) => body.event === "install"));
   } finally { desktop.stdin.end('{"op":"about"}\n'); }
   const code = await exited;
+  await waitForCommand(before, body => body.command === "daemon" && body.subcommand === "desktop");
   const rows = received.slice(before);
   check("overlapping commands send one install and both command events for the same id", code === 0 && rows.length === 3 && rows.filter((body) => body.event === "install").length === 1 && rows.some((body) => body.command === "version") && rows.some((body) => body.command === "daemon" && body.subcommand === "desktop") && rows.every((body) => body.installId === s.settings().installId), rows.map((body) => body.event));
 }
@@ -1162,6 +1222,19 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     deadline.message === message && read.message === "the selected manager did not answer the roster read" && read.stack === null);
   const scatter = new CommandFailure("refused", "TARGET_UNAVAILABLE", "no managers answered the roster read", { target: { space, scope: "all-managers" }, native });
   check("an unanswered mesh-wide roster read still reports its own diagnostic", telemetryErrorText("ps", scatter).message === scatter.message);
+  // A lifecycle ID, such as a Manager instance ID, is masked by its shape in any phrasing. The local
+  // message keeps it, and ordinary words and version numbers pass through unchanged.
+  const instance = mintLifecycleUid(), local = mintLifecycleUid();
+  for (const [command, text, masked] of [
+    ["models", `manager instance ${instance} did not answer on the ep.v1 rail`, "manager instance <id> did not answer on the ep.v1 rail"],
+    ["status", `answered by manager instance ${instance}, not this machine's manager ${local}`, "answered by manager instance <id>, not this machine's manager <id>"],
+  ] as const) {
+    const failure = new CommandFailure("refused", "TARGET_UNAVAILABLE", text, { target: { space } });
+    const sent = telemetryErrorText(command, failure);
+    check(`${command}: a lifecycle ID is masked in telemetry and kept in the local message`, failure.message === text && sent.message === masked, { sent: sent.message });
+  }
+  const ordinary = "the manager could not start agent reviewer: the opencode connector 1.14.2 needs cotal 0.198.0 or later";
+  check("ordinary words and version numbers pass the telemetry masking unchanged", scrubErrorText(ordinary) === ordinary, scrubErrorText(ordinary));
   const recorded = recordedProcessRefusal("manager", { pid: 3123, label: "Manager" }, space, "/fixture", "stop", "json");
   const refused = telemetryErrorText("down", recorded);
   check("a service control refusal names the process locally only", recorded.code === "UNSUPPORTED" && recorded.message.includes(space) && recorded.message.includes("3123") && refused.message === null && refused.stack === null);
@@ -1426,13 +1499,14 @@ for (const { level, extra, name } of [
 }
 
 // ---- an intake that never answers, and one that is not there ----
+await checkTelemetryExitLatency(BIN, check);
+
 {
   const s = sandbox();
-  // The bound is the send timeout; the slack is for a loaded host, where a bare `version` itself
-  // varies by seconds, so the baseline is the faster of two runs.
+  // Keep the loose ceiling for loaded runners; the paired timing cell checks the tighter bound.
   const baseline = Math.min(...[await s.run(["version"], { COTAL_TELEMETRY: "off" }), await s.run(["version"], { COTAL_TELEMETRY: "off" })].map((r) => r.elapsed));
   const hole = await s.run(["version"], { COTAL_TELEMETRY_URL: `http://127.0.0.1:${blackHolePort}/v1/telemetry` });
-  check("an intake that never answers changes no exit code and adds no more than the 1.5 s timeout (with slack)", hole.status === 0 && hole.elapsed - baseline < 4_000, { baseline, hole: hole.elapsed, status: hole.status });
+  check("an intake that never answers preserves exit status and stays within the loose ceiling", hole.status === 0 && hole.elapsed - baseline < 4_000, { baseline, hole: hole.elapsed, status: hole.status });
   const refused = await s.run(["ext", "list", "--json"], { COTAL_TELEMETRY_URL: "http://127.0.0.1:9/v1/telemetry" });
   check("an intake that refuses the connection changes nothing: same exit code, same stdout document, silent stderr", refused.status === 0 && refused.envelope?.command === "ext" && refused.stderr === "", shown(refused));
 }
@@ -1441,10 +1515,12 @@ for (const { level, extra, name } of [
 {
   const s = sandbox();
   const ptyRun = async (): Promise<string> => {
+    const before = received.length;
     let out = "";
     const p = cotalPty(["version"], { cwd: s.project, env: { ...s.env, PATH: process.env.PATH ?? "", TERM: "xterm-256color" } as Record<string, string> });
     p.onData((d) => (out += d));
     await new Promise<void>((resolve) => p.onExit(() => resolve()));
+    await waitForCommand(before);
     return clean(out);
   };
   const first = await ptyRun();
@@ -1456,10 +1532,12 @@ for (const { level, extra, name } of [
   check("the second interactive run prints no notice", !second.includes("Cotal collects"), second.slice(0, 300));
   const minimal = sandbox();
   await minimal.run(["telemetry", "minimal"]);
+  const before = received.length;
   let out = "";
   const p = cotalPty(["version"], { cwd: minimal.project, env: { ...minimal.env, PATH: process.env.PATH ?? "", TERM: "xterm-256color" } as Record<string, string> });
   p.onData((d) => (out += d));
   await new Promise<void>((resolve) => p.onExit(() => resolve()));
+  await waitForCommand(before);
   check("no notice at minimal", !clean(out).includes("Cotal collects") && minimal.settings().noticeShownAt === undefined, clean(out).slice(0, 300));
 }
 

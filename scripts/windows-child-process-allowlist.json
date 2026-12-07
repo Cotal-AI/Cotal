@@ -1,6 +1,6 @@
 {
-  "bin/daemon/command.ts": {
-    "spawnSync(\"/usr/bin/systemd-notify\", [\"--ready\"])": "Linux systemd readiness."
+  "bin/cotal.ts": {
+    "execFileSync(\"/bin/ps\", [\"-o\", \"lstart=\", \"-p\", String(pid)])": "macOS native daemon start guard; Windows cannot enter nativeOwnerStart."
   },
   "bin/daemon/computer-name.ts": {
     "execFileSync(\"/usr/sbin/scutil\", [\"--get\", key])": "macOS computer name probe."
@@ -8,8 +8,22 @@
   "bin/daemon/install.ts": {
     "spawnSync(\"loginctl\", [...args, \"--no-ask-password\", \"--no-pager\"])": "Linux systemd user service install."
   },
+  "bin/daemon/manager-host-linux.ts": {
+    "execFile(\"journalctl\", [\"--user\", \"--boot\", \"--unit\", unit, \"--no-pager\", \"-n\", \"1\", \"-o\", \"json\", \"--output-fields=EXIT_CODE,EXIT_STATUS\", \"MESSAGE_ID=98e322203f7a4ed290d09fe03c09fe15\"])": "Linux systemd worker exit diagnosis."
+  },
+  "bin/daemon/manager-launchd-definition.ts": {
+    "spawn(\"/bin/launchctl\", args)": "macOS hosted Manager job control.",
+    "execFile(\"/bin/launchctl\", [\"print\", target])": "macOS hosted Manager job observation."
+  },
+  "bin/daemon/systemd-notify.ts": {
+    "spawnSync(\"/usr/bin/systemd-notify\", args)": "Linux native systemd readiness and startup notification."
+  },
   "bin/daemon/update-entry.ts": {
     "execFileSync(\"busctl\", [\"--user\", \"--no-pager\", \"--timeout=5s\", \"call\", \"org.freedesktop.DBus\", \"/org/freedesktop/DBus\", \"org.freedesktop.DBus\", \"GetConnectionUnixProcessID\", \"s\", \"org.freedesktop.systemd1\"])": "Linux systemd update recovery."
+  },
+  "bin/daemon/update-linux.ts": {
+    "execFileSync(tool, [\"--user\", tool === \"busctl\" ? \"--no-pager\" : \"--no-ask-password\", ...args])": "Linux systemd update job and bus control.",
+    "execFileSync(\"systemctl\", [\"--user\", \"--no-ask-password\", \"show-environment\"])": "Linux systemd user manager availability probe."
   },
   "bin/daemon/update-launchd-runner.ts": {
     "spawn(process.execPath, [process.argv[3] ?? fileURLToPath(new URL(\"../cotal.js\", import.meta.url)), \"update\", \"--self\"])": "macOS launchd update job."
@@ -48,8 +62,7 @@
     "execFileSync(\"/bin/ps\", [\"eww\", \"-p\", String(pid), \"-o\", \"command=\"])": "macOS process environment for the Unix-socket host."
   },
   "extensions/connector-opencode/src/launch.ts": {
-    "execFileSync(\"ps\", [\"-p\", String(pid), \"-o\", \"command=\"])": "Non-Windows arm of process inspection.",
-    "spawn(command, args)": "OpenCode TUI in the seat's terminal."
+    "execFileSync(\"ps\", [\"-p\", String(pid), \"-o\", \"command=\"])": "Non-Windows arm of process inspection."
   },
   "extensions/tmux/src/driver.ts": {
     "execFileSync(\"tmux\", [\"-u\", \"-V\"])": "POSIX tmux version probe.",
@@ -116,6 +129,9 @@
   "packages/seat/src/launcher.ts": {
     "spawn(process.execPath, [custodianEntry(), RUN_MARKER_FLAG, run])": "Linux-only seat custodian bootstrap.",
     "spawnSync(\"sleep\", [\"0.025\"])": "Linux-only seat custodian wait."
+  },
+  "packages/workspace/src/connector-holder-identity.ts": {
+    "execFileSync(\"/usr/sbin/sysctl\", [\"-n\", \"kern.bootsessionuuid\"])": "macOS boot identity probe; Windows returns through its native binding first."
   },
   "packages/workspace/src/pid.ts": {
     "spawnSync(\"ps\", [\"-U\", String(uid), \"-o\", \"pid=,command=\"])": "Non-Linux POSIX process enumeration after the Windows early return.",
