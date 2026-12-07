@@ -961,6 +961,7 @@ test("a watch update without an ownership observation leaves the Repair offer in
     assert.equal(a.node("connection-title").textContent, "Another copy of Cotal runs the background service");
     assert.equal(a.node("recover").textContent, "Repair");
     const calls = a.calls.length;
+    a.options.recovery = false;
     await a.push();
     assert.equal(a.calls.slice(calls).some(call => call.op === "about" || call.op === "status"), false);
     assert.equal(a.node("recovery-panel").hidden, false, "a status update does not replace the ownership observation");
