@@ -374,6 +374,7 @@
     "smoke:manager-launch-reads": "tsx implementations/manager/smoke/launch-reads.smoke.ts",
     "smoke:manager-harness-sessions": "tsx implementations/manager/smoke/harness-sessions.smoke.ts",
     "smoke:manager-spawn-catalog-choice": "tsx implementations/manager/smoke/spawn-catalog-choice.smoke.ts",
+    "smoke:manager-opencode-models": "tsx implementations/manager/smoke/opencode-models.smoke.ts",
     "smoke:manager-chat-session": "tsx implementations/manager/smoke/chat-session.smoke.ts",
     "smoke:static-chat-pure": "tsx packages/workspace/smoke/static-chat-pure.smoke.ts",
     "smoke:chat-compose": "tsx packages/workspace/smoke/chat-compose.smoke.ts",

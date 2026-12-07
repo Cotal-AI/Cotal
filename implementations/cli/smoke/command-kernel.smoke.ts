@@ -10,7 +10,7 @@ import { once } from "node:events";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { commandUsage, findCommand, parseCommandArgs, registry, type Command } from "@cotal-ai/core";
 import type { InstalledExtension } from "@cotal-ai/workspace";
 import "../src/index.js"; // self-register the CLI commands (for the completion check)
@@ -19,7 +19,7 @@ import { scaffoldCheckCommand } from "../src/commands/endpoint-authoring.js";
 import { displayCmd } from "../src/lib/self-exec.js";
 import { EXT_UPDATE_PARENT_ENV, ext } from "../src/commands/ext.js";
 import { hostPackageDir, isCommandFailure, MeshTargetError, seededCommandsMismatch, telemetrySettingsPath, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery } from "@cotal-ai/workspace";
-import { executeUpdate, installedUpdatePrefix, parseNpmVersion, printLegacyReport, reportRunningManagers, update, validateUpdateArguments, verifyCurrentExtension, verifyGlobalEntry, type UpdateRuntime } from "../src/commands/update.js";
+import { executeUpdate, recoverInterruptedUpdate, installedUpdatePrefix, parseNpmVersion, printLegacyReport, reportRunningManagers, update, validateUpdateArguments, verifyCurrentExtension, verifyGlobalEntry, type UpdateRuntime } from "../src/commands/update.js";
 import { runNpmAsync } from "../src/commands/update-process.js";
 import { supervisorMayServe } from "../src/lib/manager-proc.js";
 import { claimExtensionMutation, claimExtensionUpdatePass } from "../src/lib/ext-mutation.js";
@@ -1942,6 +1942,107 @@ for (const code of ["ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "EHOSTDOWN", "ECO
   const error = fixture.events.filter(event => event.startsWith("err:")).join("\n");
   assert.match(error, /update recovery journal is missing\. No recovery record was written/);
   assert.doesNotMatch(error, /Automatic updates are paused/);
+}
+
+// A timeout while restoring the previous release must retain the recovery journal and refuse.
+if (process.platform === "linux" || process.platform === "darwin") {
+  {
+    const fixture = updateRuntime({ npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }) });
+    const npm = fixture.rt.npmAsync;
+    let retained: string | undefined;
+    fixture.rt.npmAsync = async (args, cache, forward, stop) => {
+      if (args[1] !== "cotal-ai@0.13.2") return npm(args, cache, forward, stop);
+      retained = cache;
+      return { status: null, stdout: "", stderr: "", stopped: true, stopUnconfirmed: true };
+    };
+    const priorExitCode = process.exitCode;
+    process.exitCode = undefined;
+    try {
+      await update({ values: { self: true }, positionals: [], raw: ["--self"] }, fixture.rt);
+      assert.equal(process.exitCode, 1);
+      assert.ok(retained && existsSync(join(retained, ".owner")), "unconfirmed archive cache retains its owner record");
+      const scratch = dirname(retained);
+      assert.match(basename(scratch), /^cotal-update-/);
+      assert.deepEqual(readdirSync(scratch), [basename(retained)], "only the unconfirmed archive cache remains in update scratch");
+    } finally {
+      process.exitCode = priorExitCode;
+      if (retained) rmSync(dirname(retained), { recursive: true, force: true });
+    }
+  }
+  for (const unconfirmed of [false, true]) {
+    const fixture = updateRuntime({ npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }) });
+    let retainedCache: string | undefined;
+    fixture.rt.npmAsync = async (args, cache, _forward, stop) => {
+      if (args[1] === "cotal-ai@0.13.1") {
+        retainedCache = cache;
+        assert.ok(stop);
+        if (!stop.aborted) await new Promise<void>(resolve => stop.addEventListener("abort", () => resolve(), { once: true }));
+        return { status: null, stdout: "", stderr: "", stopped: true, ...(unconfirmed ? { stopUnconfirmed: true as const } : {}) };
+      }
+      return { status: 1, stdout: JSON.stringify({ error: { code: "ENETUNREACH" } }), stderr: "" };
+    };
+    try {
+      assert.equal(await executeUpdate(true, fixture.rt), unconfirmed ? 1 : 0);
+      assert.equal(fixture.events.some(event => event.includes("npm process group could not be confirmed stopped")), unconfirmed);
+      assert.ok(!fixture.events.some(event => event.startsWith("global:install:")));
+    } finally { if (retainedCache) rmSync(retainedCache, { recursive: true, force: true }); }
+  }
+  for (const unconfirmed of [false, true]) {
+    const fixture = updateRuntime({ npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }) });
+    const npm = fixture.rt.npmAsync;
+    let retained: string | undefined;
+    fixture.rt.archiveViewLimitMs = 1000;
+    fixture.rt.npmAsync = async (args, cache, forward, stop) => {
+      if (args[1] !== "cotal-ai@0.13.2") return npm(args, cache, forward, stop);
+      retained = cache;
+      assert.ok(stop);
+      if (!stop.aborted) await new Promise<void>(resolve => stop.addEventListener("abort", () => resolve(), { once: true }));
+      return { status: null, stdout: "", stderr: "", stopped: true, ...(unconfirmed ? { stopUnconfirmed: true as const } : {}) };
+    };
+    try {
+      assert.equal(await executeUpdate(true, fixture.rt), 1);
+      const sentence = unconfirmed ? "npm process group could not be confirmed stopped" : "npm was still reading metadata for cotal-ai@0.13.2 after 1 seconds, so the release check was stopped";
+      assert.ok(fixture.events.some(event => event.includes(`${sentence}. No installed packages were replaced. Run \`cotal update --self\` again.`)));
+      assert.ok(!fixture.events.some(event => event.startsWith("global:install:")));
+    } finally { if (retained) rmSync(retained, { recursive: true, force: true }); }
+  }
+  const fixture = updateRuntime({ npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }) });
+  const npm = fixture.rt.npmAsync;
+  let replacing = false;
+  let restoreChecks = 0;
+  fixture.rt.archiveViewLimitMs = 50;
+  fixture.rt.npmAsync = async (args, cache, forward, stop) => {
+    if (replacing && args[0] === "view" && args[1] === "cotal-ai@0.13.1") {
+      restoreChecks++;
+      assert.ok(stop);
+      if (!stop.aborted) await new Promise<void>(resolve => stop.addEventListener("abort", () => resolve(), { once: true }));
+      return { status: null, stdout: "", stderr: "", stopped: true };
+    }
+    return npm(args, cache, forward, stop);
+  };
+  const spawnGlobal = fixture.rt.spawnGlobal;
+  fixture.rt.spawnGlobal = async (...args) => {
+    if (args[1] === "install") replacing = true;
+    if (args[1] === "reconcile") return { status: 1, stdout: "", stderr: "fixture reconciliation failed" };
+    return spawnGlobal(...args);
+  };
+  try {
+    assert.equal(await executeUpdate(true, fixture.rt), 1);
+    assert.equal(restoreChecks, 1, "rollback checked the previous release and timed out");
+    const recovery = readUpdateRecovery();
+    assert.equal(recovery?.phase, "paused");
+    assert.match(recovery?.reason ?? "", /release check was stopped/);
+    assert.equal(fixture.events.filter(event => event.startsWith("global:install:")).length, 1);
+    fixture.rt.recoveryOwnerStart = () => undefined;
+    await assert.rejects(recoverInterruptedUpdate(fixture.rt), /release check was stopped/);
+    assert.equal(restoreChecks, 2, "interrupted recovery checked the previous release and timed out");
+    assert.equal(readUpdateRecovery()?.phase, "paused");
+    assert.equal(fixture.events.filter(event => event.startsWith("global:install:")).length, 1);
+  } finally {
+    const recovery = readUpdateRecovery();
+    if (recovery?.snapshot) rmSync(recovery.snapshot, { recursive: true, force: true });
+    clearUpdateRecovery();
+  }
 }
 
 // --- archive metadata overlaps only independent reads and preserves deterministic failure order ---
