@@ -85,6 +85,7 @@ manager pin, `spawn` also keeps the message and stack local. Session IDs, candid
 host names in those diagnostics are not sent. When a JSON watch stream reports a typed setup failure, its command
 event records the code without collecting the stream message or stack. If `up` refuses to convert a
 legacy membership store, the local error target names the space; the reported message omits its name.
+When `up` refuses a change to a running broker or manager, or finds the requested broker address in use, it still exits 1. Regular telemetry records the refusal's code with fixed text. A start that leaves the user-auth service or the control plane down records `OPERATION_PARTIAL` with fixed text. The space, roots, address and flag values stay local.
 When a startup mode conflicts with the space's existing user authentication, the CLI names the state directory locally. The command event reports `CONFLICT` without the message or stack.
 When `run validate`, `run plan` or `run simulate` rejects an invalid cotal-lang program, the command event reports `refused` and, at the regular level, `SCHEMA_INVALID`. The source path and validation findings stay in the local report.
 When `doctor auth` reports a credential finding with `OPERATION_FAILED`, regular telemetry records the code. The finding, renewal owner and local report stay on the machine.
