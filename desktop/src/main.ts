@@ -129,6 +129,7 @@ const busyCheckMessage = "Finish the current operation, then check for updates a
 const updatingCheckMessage = "An app update or move is already in progress.";
 let nextAppApplyTick = 0;
 let appliedUpdate: AppUpdateReceipt | undefined;
+let retriedOccupiedUpdate: AppUpdateReceipt | undefined;
 let serviceStatus: Record<string, unknown> | undefined;
 /** One status read has completed, answered or failed, which includes the app's own cut-off of a read that never returned. */
 let statusReadDone = false;
@@ -204,8 +205,19 @@ function renderConnectionTitle(title: string, surface: SurfaceState): void {
   mark.textContent = title.slice(start, start + phrase.length);
   node.replaceChildren(title.slice(0, start), mark, title.slice(start + phrase.length));
 }
+function occupiedUpdateReadyToRetry(): AppUpdateReceipt | undefined {
+  const receipt = appliedUpdate;
+  if (appPlatform !== "win32" || !windowHidden || receipt?.phase !== "failed" || receipt.code !== 20 ||
+      receipt === retriedOccupiedUpdate || receipt.target !== appUpdate?.version || deferredStatus !== undefined || serviceStatus?.state !== "ready") return;
+  // Keep the latest accepted inventory while the window is visible; a newer
+  // non-empty or unreadable frame supersedes the earlier empty observation.
+  const rows = serviceStatus.agents;
+  // Match native admission: every listed seat counts, and unreadable inventory is not empty.
+  if (Array.isArray(rows) && rows.every(row => row?.state === "read" && Array.isArray(row.agents) && row.agents.length === 0)) return receipt;
+}
 async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
-  if (tick && Date.now() < nextAppApplyTick) return;
+  const earlyRetry = explicit ? undefined : occupiedUpdateReadyToRetry();
+  if (tick && !earlyRetry && Date.now() < nextAppApplyTick) return;
   if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || (!explicit && autoUpdates !== true) || !appUpdate?.version || appUpdate.moveRequired) return;
   const previous = appUpdate;
   const retry = !explicit && tick && windowHidden && previous.phase === "failed" && previous.reasonCode === "status-timeout";
@@ -219,6 +231,7 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   // A choice made from the main-screen banner (Settings closed) gets its refusal on the main screen too.
   const fromBanner = explicit && !settingsOpen;
   try {
+    if (earlyRetry) retriedOccupiedUpdate = earlyRetry;
     appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit });
     if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `${appUpdateFailure(appUpdate.reason)} Choose Try again.` : appUpdate.reason, true);
   } catch (error) {
@@ -317,7 +330,7 @@ async function checkAppUpdates(manual = false): Promise<void> {
     if (!manual) acknowledgedCheck = false;
     renderSettings();
   }
-  if (!manual && appUpdate?.phase === "available") await applyAppUpdate(false, appliedUpdate?.phase === "failed");
+  if (!manual && (appUpdate?.phase === "available" || occupiedUpdateReadyToRetry())) await applyAppUpdate(false, appliedUpdate?.phase === "failed");
 }
 let daemonVersion = "Unavailable";
 let appPlatform = "";
@@ -1460,7 +1473,9 @@ async function actOnLocalAgent(agent: LocalAgent, op: AgentAction): Promise<void
 }
 async function applyStatus(status: Record<string, unknown>, current: () => boolean): Promise<void> {
   await showStatus(status, current);
-  if (current()) updateService();
+  if (!current()) return;
+  updateService();
+  if (occupiedUpdateReadyToRetry()) void applyAppUpdate(false, true);
 }
 /** Agents running on this computer, named as the agent list names them, or undefined when the
  *  service does not report them. */

@@ -216,6 +216,50 @@ async function checkInstalledClosure(version: string, releasePackages: ReadonlyS
   }
 }
 
+/** How long one npm call of the release archive check may run before it is stopped. These are a backstop against a process that never exits,
+ *  not a speed limit: a read of one package's metadata can fail slowly on its own for about 49 seconds under the check's fetch options, and
+ *  npm's fetch timeout does not bound a long download, so a download gets the length of the preflight's own wait. */
+export const ARCHIVE_VIEW_LIMIT_MS = 60_000;
+export const ARCHIVE_CACHE_LIMIT_MS = 10 * 60_000;
+
+/** Stops every npm call of one check. A check owns one. `stop()` is for a check nobody wants any more; the timer of a call uses the same
+ *  signal, so a call that ran out of time takes its siblings down with it and the check refuses once, after every call has settled. */
+interface ArchiveCancel { readonly signal: AbortSignal; stop(): void }
+
+function archiveCancel(): ArchiveCancel {
+  const controller = new AbortController();
+  return { signal: controller.signal, stop: () => controller.abort() };
+}
+
+/** What a stopped call was reading, in the words the refusal uses. */
+function readingDetail(kind: "view" | "cache", specs: readonly string[]): string {
+  return kind === "view" ? `metadata for ${specs[0]}` : `archives for ${specs.join(", ")}`;
+}
+
+function limitText(ms: number): string {
+  return ms >= 60_000 && ms % 60_000 === 0 ? `${ms / 60_000} minute${ms === 60_000 ? "" : "s"}` : `${Math.round(ms / 1000)} seconds`;
+}
+
+/** Run one npm call of the check with its limit. When the limit comes the call and every other call of the check are stopped, and the result
+ *  says which call ran out of time. A call that the check's own stop ended returns as stopped without a timeout of its own. */
+async function limitedNpm(rt: UpdateRuntime, args: string[], cache: string, cancel: ArchiveCancel, kind: "view" | "cache", specs: readonly string[], timeouts: { timedOut?: ReleaseCheckTimedOut }): Promise<CommandResult> {
+  // The limits apply on Linux and macOS only. On Windows npm runs as npm.cmd under cmd.exe, so ending the child ends nothing below it: the
+  // real npm keeps running and the call never closes, and a slow healthy call would be refused after it had finished anyway. Windows
+  // therefore behaves as before: no timer and no abort signal, so neither a limit nor the stop of an unwanted check reaches the call.
+  if (process.platform !== "linux" && process.platform !== "darwin") return rt.npmAsync(args, cache);
+  const limit = (kind === "view" ? rt.archiveViewLimitMs : rt.archiveCacheLimitMs) ?? (kind === "view" ? ARCHIVE_VIEW_LIMIT_MS : ARCHIVE_CACHE_LIMIT_MS);
+  const timer = setTimeout(() => {
+    timeouts.timedOut ??= new ReleaseCheckTimedOut(`npm was still reading ${readingDetail(kind, specs)} after ${limitText(limit)}, so the release check was stopped`);
+    cancel.stop();
+  }, limit);
+  try {
+    const result = await rt.npmAsync(args, cache, false, cancel.signal);
+    if (result.stopUnconfirmed) throw new ReleaseCheckStopUnconfirmed();
+    return cancel.signal.aborted ? { ...result, stopped: true } : result;
+  }
+  finally { clearTimeout(timer); }
+}
+
 /** npm processes running at once while release packages are read and downloaded, counting the target's check and the check of the
  *  release being left together. */
 const ARCHIVE_CHECK_CONCURRENCY = 4;
@@ -246,16 +290,21 @@ async function settleBounded<T, R>(items: readonly T[], work: (item: T) => Promi
 /** Read the metadata of the release's first-party packages, level by level from `cotal-ai`, with the reads of one level running at
  *  once. A level is validated in discovery order after every read of it has settled, so which failure is reported does not depend on
  *  which request finished first. `names` grows with each dependency found; `pending` is the set of names already queued. */
-async function readReleaseMetadata(version: string, rt: UpdateRuntime, cache: string, options: readonly string[], pending: Set<string>, names: string[]): Promise<void> {
+async function readReleaseMetadata(version: string, rt: UpdateRuntime, cache: string, options: readonly string[], pending: Set<string>, names: string[], cancel: ArchiveCancel, timeouts: { timedOut?: ReleaseCheckTimedOut }): Promise<void> {
   for (let offset = 0; offset < names.length;) {
     const level = names.slice(offset);
-    const manifests = await settleBounded(level, name => rt.npmAsync(["view", `${name}@${version}`, "--json", ...options], cache));
+    const manifests = await settleBounded(level, name => limitedNpm(rt, ["view", `${name}@${version}`, "--json", ...options], cache, cancel, "view", [`${name}@${version}`], timeouts));
+    // A call that was stopped is not an answer from npm. The check refuses with the limit's sentence, after every call of this level has settled.
+    if (manifests.some(result => result.status === "rejected" && result.reason instanceof ReleaseCheckStopUnconfirmed)) throw new ReleaseCheckStopUnconfirmed();
+    if (timeouts.timedOut) throw timeouts.timedOut;
     offset += level.length;
     for (const [index, name] of level.entries()) {
       const spec = `${name}@${version}`;
       const result = manifests[index]!;
       if (result.status === "rejected") throw new Error(`metadata for ${spec} is unavailable`);
       const manifest = result.value;
+      // A stopped call carries no answer from npm, so it can never read as a pass, whatever its status is.
+      if (manifest.stopped) throw new Error(`metadata for ${spec} was stopped before npm answered`);
       if (manifest.status !== 0) throw releaseReadError(manifest, `metadata for ${spec} is unavailable`, { metadataSpec: spec });
       const meta = releaseArchiveMetadata(manifest.stdout, name, version);
       for (const field of ["dependencies", "optionalDependencies", "peerDependencies"] as const) {
@@ -275,20 +324,25 @@ async function readReleaseMetadata(version: string, rt: UpdateRuntime, cache: st
 
 /** Download and verify every package's archive, in groups of six specs per npm process with the groups running at once. Every group
  *  settles before the first failure in group order is reported, so no download is left running against a cache that is about to be removed. */
-async function cacheReleaseArchives(version: string, rt: UpdateRuntime, cache: string, options: readonly string[], names: readonly string[]): Promise<void> {
+async function cacheReleaseArchives(version: string, rt: UpdateRuntime, cache: string, options: readonly string[], names: readonly string[], cancel: ArchiveCancel, timeouts: { timedOut?: ReleaseCheckTimedOut }): Promise<void> {
   const groups: string[][] = [];
   for (let offset = 0; offset < names.length; offset += 6) groups.push(names.slice(offset, offset + 6).map(name => `${name}@${version}`));
-  const archives = await settleBounded(groups, specs => rt.npmAsync(["cache", "add", ...specs, "--json", "--ignore-scripts", ...options], cache));
+  const archives = await settleBounded(groups, specs => limitedNpm(rt, ["cache", "add", ...specs, "--json", "--ignore-scripts", ...options], cache, cancel, "cache", specs, timeouts));
+  if (archives.some(result => result.status === "rejected" && result.reason instanceof ReleaseCheckStopUnconfirmed)) throw new ReleaseCheckStopUnconfirmed();
+  if (timeouts.timedOut) throw timeouts.timedOut;
   for (const [index, specs] of groups.entries()) {
     const result = archives[index]!;
     if (result.status === "rejected") throw new Error(`archives for ${specs.join(", ")} could not be downloaded and verified`);
+    if (result.value.stopped) throw new Error(`archives for ${specs.join(", ")} were stopped before npm answered`);
     if (result.value.status !== 0) throw releaseReadError(result.value, `archives for ${specs.join(", ")} could not be downloaded and verified`);
   }
 }
 
 /** Fetch the target's first-party install closure through npm, including integrity verification.
  *  A private cache forces a registry read without changing the installed packages or running scripts. */
-export async function checkReleaseArchives(version: string, rt: UpdateRuntime, timed = true): Promise<ReadonlySet<string>> {
+export async function checkReleaseArchives(version: string, rt: UpdateRuntime, timed = true, cancel: ArchiveCancel = archiveCancel()): Promise<ReadonlySet<string>> {
+  const timeouts: { timedOut?: ReleaseCheckTimedOut } = {};
+  let retainCache = false;
   const cache = mkdtempSync(join(tmpdir(), "cotal-release-check-"));
   const options = ["--cache", cache, "--logs-max=0", "--update-notifier=false", "--fetch-retries=2", "--fetch-retry-mintimeout=1000", "--fetch-retry-maxtimeout=2000", "--fetch-timeout=15000", "--prefer-online"];
   const pending = new Set(["cotal-ai"]);
@@ -300,13 +354,16 @@ export async function checkReleaseArchives(version: string, rt: UpdateRuntime, t
       writeFileSync(join(cache, ".owner"), `${process.pid}\n${start}\n`, { mode: 0o600, flag: "wx" });
     }
     const part = <T>(name: "archives-view" | "archives-cache", work: () => Promise<T>): Promise<T> => timed ? timeUpdatePart(name, work) : work();
-    await part("archives-view", () => readReleaseMetadata(version, rt, cache, options, pending, names));
+    await part("archives-view", () => readReleaseMetadata(version, rt, cache, options, pending, names, cancel, timeouts));
     // npm verifies each archive's integrity and applies registry, scoped auth and proxy/TLS policy.
     // Its cache add accepts multiple specs. Bound each group rather than starting npm per archive.
-    await part("archives-cache", () => cacheReleaseArchives(version, rt, cache, options, names));
+    await part("archives-cache", () => cacheReleaseArchives(version, rt, cache, options, names, cancel, timeouts));
     return pending;
+  } catch (error) {
+    retainCache = error instanceof ReleaseCheckStopUnconfirmed;
+    throw error;
   } finally {
-    rmSync(cache, { recursive: true, force: true, maxRetries: 3 });
+    if (!retainCache) rmSync(cache, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
@@ -315,13 +372,21 @@ export async function checkReleaseArchives(version: string, rt: UpdateRuntime, t
  *  many npm processes run. Only the target's check is timed into the update record: this one ends after the archives step has, and its
  *  time would put more in the parts than the step holds. `wait` reports
  *  this check's outcome, and is to be called only once the caller has accepted the target, so the target's refusal is still the one
- *  reported when both fail. `settle` waits for the check to finish and drops its outcome; call it on every path out, so no npm
- *  process outlives the caller's decision. */
+ *  reported when both fail. `settle` stops an unwanted check and waits for it to finish. It reports an unconfirmed stop even when
+ *  the caller has already decided without the check's answer. Call it on every path out. */
 export function startRecoveryArchiveCheck(version: string, rt: UpdateRuntime): { wait(): Promise<void>; settle(): Promise<void> } {
-  const outcome = checkReleaseArchives(version, rt, false).then(() => undefined, (error: unknown) => ({ error }));
+  const cancel = archiveCancel();
+  const outcome = checkReleaseArchives(version, rt, false, cancel).then(() => undefined, (error: unknown) => ({ error }));
+  let accepted = false;
   return {
-    async wait() { const failed = await outcome; if (failed) throw failed.error; },
-    async settle() { await outcome; },
+    async wait() { accepted = true; const failed = await outcome; if (failed) throw failed.error; },
+    // The caller has decided without this check's answer, so nobody wants it any more: stop its npm processes, then wait for the
+    // check to finish its own cleanup. After wait() the answer is wanted, and settle() only waits.
+    async settle() {
+      if (!accepted) cancel.stop();
+      const failed = await outcome;
+      if (!accepted && failed?.error instanceof ReleaseCheckStopUnconfirmed) throw failed.error;
+    },
   };
 }
 
@@ -330,6 +395,11 @@ export class ReleaseNotAvailable extends Error {
 }
 export class ReleaseDateExcluded extends Error {}
 export class DependencyCheckInterrupted extends Error {}
+/** An npm call of the release archive check was still running when its limit came, and was stopped. The check refused; it never passed. */
+export class ReleaseCheckTimedOut extends Error {}
+export class ReleaseCheckStopUnconfirmed extends Error {
+  constructor() { super("npm process group could not be confirmed stopped"); }
+}
 export class DependencyCheckNoSpace extends Error {}
 
 const UNREACHABLE_ERROR_CODE = /^(?:ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|ECONNREFUSED|EAI_AGAIN|ENOTFOUND)$/;

@@ -117,10 +117,26 @@ export class StatusAndModels {
   /** Return connector-provided model catalogs for selector UIs. Optional by connector: a host with no
    *  local model-list API reports `supported:false` rather than blocking the manager. A connector that
    *  fails to import shows an `error:` row (from manifest enumeration) and never blocks the others. */
-  async opModels(args: Record<string, unknown>): Promise<ControlReply> {
+  async opModels(args: Record<string, unknown>, deadlineMs = 10_000, receivedAt = performance.now()): Promise<ControlReply> {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
     const requested = String(args.agent ?? "").trim();
     const refresh = args.refresh === true;
+    // Reserve time for the response and for the caller to verify its responder.
+    const replyMarginMs = 1_000;
+    // A deadline at or below the reserve leaves no time to probe. Return error rows.
+    const probeBudgetMs = Math.max(0, Math.min(2_147_483_647, deadlineMs - replyMarginMs));
+    const probeEndsAt = receivedAt + probeBudgetMs;
+    const readWithinBudget = async <T>(name: string, read: () => Promise<T>): Promise<T> => {
+      const remaining = probeEndsAt - performance.now();
+      const expired = () => new Error(`${name} did not list its models within ${probeBudgetMs / 1000}s`);
+      if (remaining <= 0) throw expired();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([read(), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(expired()), remaining);
+        })]);
+      } finally { clearTimeout(timer); }
+    };
     // The spawn.env names a spawn would read now, so a catalog lists what a launch reaches. A config
     // that cannot be read fails the read, as it refuses a spawn.
     let envAllow: readonly string[] | undefined;
@@ -144,17 +160,21 @@ export class StatusAndModels {
 
     if (requested) {
       let connector: ExecutionConnector;
-      try {
-        connector = await this.resolveConnector(requested);
-      } catch (e) {
+      try { connector = await this.resolveConnector(requested); }
+      catch (e) {
         if (e instanceof ConnectorNotInstalled)
           return { ok: false, code: "not-found", error: `On the machine running Manager ${this.managerInstanceId}: ${rejectionText(e)}` };
         if (e instanceof ExtensionLoadError) return { ok: false, code: "internal", error: e.message };
         return { ok: false, error: rejectionText(e) };
       }
-      const result = await one(connector);
-      if ("readError" in result) return { ok: false, code: "internal", error: result.readError };
-      return result.error ? { ok: false, error: result.error } : { ok: true, data: result };
+      if (!connector.listModels) return { ok: true, data: { agent: connector.name, supported: false, models: [] } };
+      try {
+        const result = await readWithinBudget(requested, () => one(connector));
+        if ("readError" in result) return { ok: false, code: "internal", error: result.readError };
+        return result.error ? { ok: false, error: result.error } : { ok: true, data: result };
+      } catch (e) {
+        return { ok: false, code: "internal", error: rejectionText(e) };
+      }
     }
 
     // Enumerate from the manifest (published binary) so a connector that fails to import still gets
@@ -162,14 +182,15 @@ export class StatusAndModels {
     // failure becomes an `error:` catalog row and never blocks the healthy ones.
     const catalogs = await Promise.all(
       this.parts.seatLaunch.connectorNames().map(async (name): Promise<ConnectorModelCatalog> => {
+        // A probe timeout cannot determine whether an extension provides a model catalog.
         let connector: ExecutionConnector;
+        try { connector = await this.resolveConnector(name); }
+        catch (e) { return { agent: name, supported: false, models: [], error: rejectionText(e) }; }
+        if (!connector.listModels) return { agent: connector.name, supported: false, models: [] };
         try {
-          connector = await this.resolveConnector(name);
-        } catch (e) {
-          return { agent: name, supported: false, models: [], error: rejectionText(e) };
-        }
-        const result = await one(connector);
-        return "readError" in result ? { agent: connector.name, supported: true, models: [], error: result.readError } : result;
+          const result = await readWithinBudget(name, () => one(connector));
+          return "readError" in result ? { agent: connector.name, supported: true, models: [], error: result.readError } : result;
+        } catch (e) { return { agent: connector.name, supported: true, models: [], error: rejectionText(e) }; }
       }),
     );
     return { ok: true, data: catalogs };
