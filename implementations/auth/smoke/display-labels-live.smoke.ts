@@ -42,11 +42,12 @@ const channel = "labels.shared";
 const deadlineMs = 4000;
 const commands = ["label-add", "label-remove", "label-set", "label-list", "label-list-many"];
 const denial = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." };
+const backupCase = process.env.COTAL_SMOKE_DISPLAY_LABEL_BACKUP;
 
 async function cli(...args: string[]) {
   assertSmokeSandboxDown(sandbox, args, { cwd: root, env });
   try {
-    const result = await run(process.execPath, [bin, ...args], { cwd: root, env, timeout: 45_000 });
+    const result = await run(process.execPath, [bin, ...args], { cwd: root, env, timeout: backupCase ? 120_000 : 45_000 });
     return { code: 0, out: result.stdout + result.stderr };
   } catch (error) {
     const e = error as { code?: number; stdout?: string; stderr?: string };
@@ -353,7 +354,7 @@ try {
   suite.check("the built CLI names unsupported static mode", staticResult.code === 2 && /display labels/i.test(staticResult.out), staticResult);
   const down = await cli("down", "--yes");
   assert.ok(down.code === 0 || down.code === 4, down.out);
-  const up = await cli("up", "--user-auth", "--idp", base, "--detach", "--no-manager", "--server", server, "--space", space);
+  const up = await cli("up", "--user-auth", "--idp", base, "--detach", ...(backupCase ? [] : ["--no-manager"]), "--server", server, "--space", space);
   if (up.code !== 0) {
     for (const log of readdirSync(join(root, ".cotal")).filter(name => /^auth-service\..+\.log$/.test(name)))
       console.error(readFileSync(join(root, ".cotal", log), "utf8").split("\n").slice(-25).join("\n"));
@@ -367,6 +368,28 @@ try {
     const row = grantActor(dir, { owner, actor, scope, allowSubscribe, allowPublish: [], ...(lifecycleUid ? { lifecycleUid } : {}) });
     return { owner, actor, uid: row.lifecycleUid! };
   };
+  if (backupCase) {
+    grant(alpha, "cli", ["admin", "tags", "spawn", "role:default"], [">"]);
+    await checkBackupCase();
+  } else await checkOrdinaryLabels(alpha, beta, grant);
+} catch (error) {
+  suite.check("display labels live fixture completed", false, error);
+} finally {
+  await Promise.all(connections.map((nc) => nc.close()));
+  const stop = await cli("down", "--yes");
+  await new Promise<void>((done) => idp.close(() => done()));
+  if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
+  else suite.check("fixture shutdown confirmed", false, stop);
+}
+const expected = backupCase ? 4 : process.argv[2] ? 111 : 108;
+const count = suite.passed() + suite.failed();
+if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
+suite.finish();
+
+type Person = Awaited<ReturnType<typeof signUp>>;
+type Grant = (person: Person, actor: string, scope: string[], allowSubscribe: string[], lifecycleUid?: string) => EpCaller;
+
+async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   const a = grant(alpha, "cli", [], [">"]);
   const beforeTags = await connectAs(alpha, a);
   const upgrade = await cli("tags", "list", channel, "--json");
@@ -435,16 +458,14 @@ try {
   if (process.argv[2]) await checkOlderDisplayLabelService({ releasedBin: process.argv[2], root: join(temp, "released"),
     home, env, idpUrl: base, origin, sub: alpha.sub, cli, check: suite.check });
   else console.log("SKIP: older Auth service (release 0.198.0 binary path was not supplied)");
-} catch (error) {
-  suite.check("display labels live fixture completed", false, error);
-} finally {
-  await Promise.all(connections.map((nc) => nc.close()));
-  const stop = await cli("down", "--yes");
-  await new Promise<void>((done) => idp.close(() => done()));
-  if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
-  else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = process.argv[2] ? 111 : 108;
-const count = suite.passed() + suite.failed();
-if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
-suite.finish();
+
+async function checkBackupCase() {
+  const { checkDisplayLabelBackup } = await import("./_display-label-backup.js");
+  const seed = await cli("channel", "set", channel, "--desc", "Saved label channel", "--plain");
+  assert.equal(seed.code, 0, seed.out);
+  const keys = await loadServiceKeys(store, space);
+  assert.ok(keys);
+  assert.equal(backupCase, "first-write");
+  await checkDisplayLabelBackup({ server, space, dataAccount: keys.dataAccount, cli, channel, directory: temp, check: suite.check });
+}
