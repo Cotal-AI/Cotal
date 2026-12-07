@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { accountPickerLabels, conversationLogoutNotice } from "../src/model.ts";
-import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, unavailableLinkNotice, approvalUrl, connectionView, refusalView, silentManagerRefusal, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
+import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, unavailableLinkNotice, approvalUrl, connectionView, refusalView, silentManagerRefusal, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome, type Frame } from "../src/model.ts";
 
 test("the account picker distinguishes two unlabeled providers on one host", () => {
   const accounts = ["first", "second"].map(path => ({ provider: `https://provider.example/${path}`, host: "provider.example" }));
@@ -185,6 +185,26 @@ test("the version mismatch says what happened, what the button does and what it 
     action: "connect",
     label: "Restart background service",
   });
+});
+
+test("a Manager start that was never admitted is Cotal still starting, with Check again and no Repair", () => {
+  const expected = {
+    title: "The agent host can't start yet",
+    description: "Cotal was still starting up, so the agent host for this space was not started.",
+    action: "refresh",
+    label: "Check again",
+  };
+  assert.deepEqual(refusalView("MANAGER_START_NOT_ADMITTED"), expected);
+  assert.notEqual(refusalView("MANAGER_START_NOT_ADMITTED").action, "repair");
+  assert.notEqual(refusalView("MANAGER_START_NOT_ADMITTED").title, refusalView("SOME_UNKNOWN_CODE").title, "not the default screen");
+});
+
+test("the not-admitted code is read from the top-level code and from the native field", () => {
+  const frame = (error: { code: string; native?: { code: string } }): Frame => ({ v: 1, event: "result", ok: false, error: { message: "Cotal was still starting up, so the Manager was not started. Try again once Cotal has finished starting.", ...error } });
+  const top = (() => { try { requireResult(frame({ code: "MANAGER_START_NOT_ADMITTED" })); } catch (error) { return error as DaemonRefusal; } })();
+  const native = (() => { try { requireResult(frame({ code: "LIFECYCLE_BLOCKED", native: { code: "MANAGER_START_NOT_ADMITTED" } })); } catch (error) { return error as DaemonRefusal; } })();
+  assert.equal(top?.native ?? top?.code, "MANAGER_START_NOT_ADMITTED");
+  assert.equal(native?.native ?? native?.code, "MANAGER_START_NOT_ADMITTED");
 });
 
 test("a Manager that could not start because the service manager was silent offers Check again with a fixed sentence", () => {
