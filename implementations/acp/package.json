@@ -23,7 +23,7 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.smoke.json",
     "build": "tsc -p tsconfig.json",
-    "test": "tsx smoke/agent.smoke.ts && tsx smoke/frames.smoke.ts && tsx smoke/clients.smoke.ts",
+    "test": "tsx smoke/agent.smoke.ts && tsx smoke/frames.smoke.ts && tsx smoke/clients.smoke.ts && tsx smoke/thread-state-read.smoke.ts",
     "prepublishOnly": "pnpm run build"
   },
   "dependencies": {
