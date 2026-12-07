@@ -51,7 +51,10 @@ export type MembershipFeedWatch = {
   consumerName?: string;
   stopped: boolean;
   arm: Promise<void>;
+  streamCreated?: string;
+  retired?: { stream: string; name: string }[];
   reconnectRearm?: object;
+  retryAbort?: AbortController;
   stopPromise?: Promise<void>;
   resolveStop?: () => void;
   rejectStop?: (err: unknown) => void;
@@ -477,6 +480,7 @@ export class EndpointSubscriptions {
     return { stop: async () => {
       if (watch.stopPromise) return watch.stopPromise;
       watch.stopped = true;
+      watch.retryAbort?.abort();
       watch.stopPromise = new Promise<void>((resolve, reject) => {
         watch.resolveStop = resolve;
         watch.rejectStop = reject;
@@ -513,29 +517,31 @@ export class EndpointSubscriptions {
     if (permission) this.conn.watchDeletePermissions.set(consumer, permission);
     watch.consumerStream = info.stream_name;
     watch.consumerName = info.name;
+    watch.streamCreated = created;
     // The replay is the bucket's last value per key, bound at `info`; it ends with the entry that
     // leaves nothing pending (the same rule as nats.js `watch()`'s `initializedFn`).
     let replaying = info.num_pending > 0;
     let iter: Awaited<ReturnType<PushConsumer["consume"]>>;
-    try { iter = await consumer.consume({ callback: (jm: JsMsg) => {
-      if (watch.stopped || watch.consumer !== consumer) return;
-      const entry = kv.jmToWatchEntry(jm, !replaying);
-      watch.onChange(membershipChange(entry, !replaying));
-      if (replaying && jm.info.pending === 0) {
-        replaying = false;
-        watch.onChange({ type: "replayed", revision: entry.revision });
+    try {
+      iter = await consumer.consume({ callback: (jm: JsMsg) => {
+        if (watch.stopped || watch.consumer !== consumer) return;
+        const entry = kv.jmToWatchEntry(jm, !replaying);
+        watch.onChange(membershipChange(entry, !replaying));
+        if (replaying && jm.info.pending === 0) {
+          replaying = false;
+          watch.onChange({ type: "replayed", revision: entry.revision });
+        }
+      } });
+      watch.iter = iter;
+      if (watch.stopped) {
+        await this.disarmMembershipWatch(watch);
+        return;
       }
-    } }); }
-    catch (err) {
+      if (!replaying) watch.onChange({ type: "replayed", revision: 0 }); // an empty feed replays nothing
+    } catch (err) {
       await this.disarmMembershipWatch(watch);
       throw err;
     }
-    watch.iter = iter;
-    if (watch.stopped) {
-      await this.disarmMembershipWatch(watch);
-      return;
-    }
-    if (!replaying) watch.onChange({ type: "replayed", revision: 0 }); // an empty feed replays nothing
     iter.closed().then(() => {
       if (watch.stopped || watch.consumer !== consumer) return;
       const err = new Error("membership watch closed");
@@ -575,6 +581,7 @@ export class EndpointSubscriptions {
 
   /** Delete identity retained across a failed/closed-epoch consumer object using the CURRENT connection. */
   async deleteRetainedMembershipConsumer(watch: MembershipFeedWatch): Promise<void> {
+    await this.deleteRetiredMembershipConsumers(watch);
     if (!watch.consumerStream || !watch.consumerName) return;
     // A terminal close is not deletion success and not a public-stop failure. Keep the identity
     // endpoint-owned; rearmMembershipWatches retries it through the next live JetStream manager.
@@ -591,7 +598,7 @@ export class EndpointSubscriptions {
   }
 
   private finishMembershipWatchStop(watch: MembershipFeedWatch): void {
-    if (!watch.stopped || watch.consumer || watch.iter || watch.consumerStream || watch.consumerName) return;
+    if (!watch.stopped || watch.consumer || watch.iter || watch.consumerStream || watch.consumerName || watch.retired?.length) return;
     this.conn.membershipFeedWatches.delete(watch);
     watch.resolveStop?.();
     watch.resolveStop = undefined;
@@ -651,54 +658,110 @@ export class EndpointSubscriptions {
       try {
         await watch.arm;
         this.finishMembershipWatchStop(watch);
-      } catch (err) { this.emit("error", err as Error); }
+      } catch (err) {
+        this.emit("error", err as Error);
+        this.startMembershipWatchRetry(watch, 1);
+      }
     }));
   }
 
-  /** Bind every membership watch again after the transport reconnected on the same connection. A
-   *  broker that restarted took the membership bucket and the watches' consumers with it, and the
-   *  bucket is back only once the space boot has run. Each watch keeps its current consumer until a
-   *  replacement is armed, so a failed attempt leaves the client's own recovery in place. A failed
-   *  attempt repeats on the reconnection pause until it succeeds, the watch or endpoint stops, or the
-   *  connection is replaced (the rebuild re-arms the watches itself). One chain runs per watch and connection. */
+  /** Check every membership watch after the transport reconnected on the same connection. A watch whose
+   *  consumer is still on the broker, on the stream it was armed on, is left alone: the client library
+   *  resubscribed it and nothing was lost. Otherwise the broker restarted and took the membership bucket
+   *  and the consumer with it, and the bucket is back only once the space boot has run. The watch then
+   *  keeps its current consumer until a replacement is armed, so a failed attempt leaves the client's own
+   *  recovery in place. A failed attempt repeats on the reconnection pause until it succeeds, the watch
+   *  or endpoint stops, or the connection is replaced. One chain runs per watch and connection. */
   rearmMembershipWatchesAfterReconnect(): void {
-    const nc = this.conn.nc;
-    if (!nc) return;
-    for (const watch of this.conn.membershipFeedWatches) {
-      if (watch.reconnectRearm === nc) continue;
-      watch.reconnectRearm = nc;
-      void this.retryMembershipWatchRearm(watch, nc).finally(() => { if (watch.reconnectRearm === nc) watch.reconnectRearm = undefined; });
-    }
+    for (const watch of this.conn.membershipFeedWatches) this.startMembershipWatchRetry(watch, 0);
   }
 
-  private async retryMembershipWatchRearm(watch: MembershipFeedWatch, nc: ConnectionState["nc"]): Promise<void> {
+  /** Run the retry chain of one watch on the current connection unless one already runs on it. */
+  private startMembershipWatchRetry(watch: MembershipFeedWatch, firstAttempt: number): void {
+    const nc = this.conn.nc;
+    if (!nc || watch.stopped || watch.reconnectRearm === nc) return;
+    watch.reconnectRearm = nc;
+    watch.retryAbort = new AbortController();
+    void this.retryMembershipWatchRearm(watch, nc, firstAttempt)
+      .catch(() => {})
+      .finally(() => { if (watch.reconnectRearm === nc) watch.reconnectRearm = undefined; });
+  }
+
+  private async retryMembershipWatchRearm(watch: MembershipFeedWatch, nc: ConnectionState["nc"], firstAttempt: number): Promise<void> {
     const replaced = watch.consumer;
-    for (let attempt = 0; ; attempt++) {
-      if (attempt > 0) await this.parts.reconnection.membershipPause(attempt - 1);
+    for (let attempt = firstAttempt; ; attempt++) {
+      if (attempt > 0) await this.parts.reconnection.membershipPause(attempt - 1, watch.retryAbort?.signal);
       if (watch.stopped || this.lifecycle.stopped || this.conn.nc !== nc || watch.consumer !== replaced) return;
-      try { await this.replaceMembershipWatch(watch, replaced); return; }
+      try { await this.reviveMembershipWatch(watch, replaced); return; }
       catch (err) {
-        if (attempt === 0) this.emit("warning", new Error(`membership watch not re-armed after the reconnect, retrying: ${(err as Error).message}`, { cause: err }));
+        if (attempt === firstAttempt && !watch.stopped && this.conn.nc === nc) this.warn(new Error(`membership watch not re-armed after the reconnect, retrying: ${(err as Error).message}`, { cause: err }));
       }
     }
   }
 
-  private async replaceMembershipWatch(watch: MembershipFeedWatch, replaced: PushConsumer | undefined): Promise<void> {
+  private warn(err: Error): void {
+    try { this.emit("warning", err); } catch { /* a throwing listener must not end the retry */ }
+  }
+
+  private reviveMembershipWatch(watch: MembershipFeedWatch, replaced: PushConsumer | undefined): Promise<void> {
     watch.arm = watch.arm.catch(() => {}).then(async () => {
       if (watch.stopped || watch.consumer !== replaced) return;
-      const previous = { iter: watch.iter, consumer: watch.consumer, consumerStream: watch.consumerStream, consumerName: watch.consumerName };
-      watch.iter = watch.consumer = watch.consumerStream = watch.consumerName = undefined;
-      try { await this.armMembershipWatch(watch); }
-      catch (err) {
-        Object.assign(watch, previous);
-        throw err;
-      }
-      const retired: MembershipFeedWatch = { ...watch, ...previous };
-      await this.disarmMembershipWatch(retired)
-        .then(() => this.deleteRetainedMembershipConsumer(retired))
-        .catch((err) => { this.emit("warning", err as Error); });
+      if (await this.membershipWatchIntact(watch)) return;
+      await this.replaceMembershipWatch(watch);
     });
-    await watch.arm;
+    return watch.arm;
+  }
+
+  /** True when the watch's consumer is still on the broker and its stream is the one it was armed on. */
+  private async membershipWatchIntact(watch: MembershipFeedWatch): Promise<boolean> {
+    const { consumerStream, consumerName, streamCreated } = watch;
+    if (!watch.iter || !consumerStream || !consumerName || !this.conn.nc) return false;
+    const { streamInfo: { created } } = await (await this.membershipFeedRegistry()).status();
+    if (created !== streamCreated) return false;
+    try { await (await jetstreamManager(this.conn.nc)).consumers.info(consumerStream, consumerName); return true; }
+    catch (err) {
+      if (isJetStreamMissing(err, JetStreamApiCodes.ConsumerNotFound, JetStreamApiCodes.StreamNotFound)) return false;
+      throw err;
+    }
+  }
+
+  /** Arm a replacement, then retire the old consumer. A failed arm puts the old one back and keeps the
+   *  identity of any consumer it could not delete for a later pass. */
+  private async replaceMembershipWatch(watch: MembershipFeedWatch): Promise<void> {
+    const previous = { iter: watch.iter, consumer: watch.consumer, consumerStream: watch.consumerStream, consumerName: watch.consumerName };
+    watch.iter = watch.consumer = watch.consumerStream = watch.consumerName = undefined;
+    try { await this.armMembershipWatch(watch); }
+    catch (err) {
+      this.keepRetiredIdentity(watch, watch);
+      Object.assign(watch, previous);
+      throw err;
+    }
+    const gone: MembershipFeedWatch = { ...watch, ...previous };
+    try { await this.disarmMembershipWatch(gone); }
+    catch (err) { this.warn(err as Error); }
+    this.keepRetiredIdentity(watch, gone);
+  }
+
+  /** Remember a consumer whose delete did not settle, so a later pass deletes it. */
+  private keepRetiredIdentity(watch: MembershipFeedWatch, from: Pick<MembershipFeedWatch, "consumerStream" | "consumerName">): void {
+    if (!from.consumerStream || !from.consumerName) return;
+    (watch.retired ??= []).push({ stream: from.consumerStream, name: from.consumerName });
+    if (from === watch) watch.consumerStream = watch.consumerName = undefined;
+  }
+
+  private async deleteRetiredMembershipConsumers(watch: MembershipFeedWatch): Promise<void> {
+    const retired = watch.retired;
+    if (!retired?.length || !this.conn.nc || this.conn.nc.isClosed() || (this.lifecycle.stopped && !this.conn.nativeBound)) return;
+    const jsm = await jetstreamManager(this.conn.nc);
+    const kept: typeof retired = [];
+    let failure: unknown;
+    for (const one of retired) {
+      if (this.watchConsumerDeleteDenied(one.stream, one.name, this.conn.nc)) continue;
+      try { if (!(await this.deleteMembershipConsumer(jsm, one.stream, one.name))) kept.push(one); }
+      catch (err) { kept.push(one); failure ??= err; }
+    }
+    watch.retired = kept;
+    if (failure !== undefined) throw failure;
   }
 }
 

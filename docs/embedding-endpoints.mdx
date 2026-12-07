@@ -265,8 +265,8 @@ The watch reports state changes. The caller decides whether it still owns the sh
 ## Membership watch
 
 `watchMembership()` replays the latest entries when it starts or rearms, then follows live updates.
-When the transport reconnects, the endpoint rearms its watches at once, so a watch resumes within about a second of a broker restart.
-A watch keeps its current consumer until its replacement is armed. If the rearm fails because the membership store is missing, it is retried on the connection's membership pause until it succeeds, the watch is stopped or the endpoint stops.
+When the transport reconnects, the endpoint checks each watch. A watch whose consumer is still on the broker, on the same store, keeps it and replays nothing. Otherwise the broker restarted and the endpoint rearms the watch at once, so it resumes within about a second of a broker restart.
+A watch keeps its current consumer until its replacement is armed. If the rearm fails, for example because the membership store is missing until the space boot has created it again, it is retried on the connection's membership pause until it succeeds, the watch is stopped or the endpoint stops. A rearm after a connection rebuild retries the same way. A consumer that could not be deleted when it was retired is deleted by a later pass.
 If the membership store is replaced under the same name, the watch rearms on the replacement when the broker consumer recovers.
 The replacement replay carries `update: false` and ends with a `replayed` change. Revisions belong to one store and can go back when it is replaced.
 A replay is the complete current set. If you apply updates to a local copy, rebuild it from the replay instead of merging the replay into it.

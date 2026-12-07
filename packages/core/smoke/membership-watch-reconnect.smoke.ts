@@ -214,6 +214,39 @@ try {
     await handle.stop();
   }
 
+  // A watch stopped while its retry sleeps ends the retry at once, and a warning listener that throws
+  // neither ends the retry nor becomes an unhandled rejection.
+  {
+    const space = await newSpace("stopwake");
+    const { ep, transportUp } = await newEndpoint(space);
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => { rejections.push(reason); };
+    process.on("unhandledRejection", onRejection);
+    ep.removeAllListeners("warning");
+    ep.on("warning", () => { throw new Error("listener failed"); });
+    const sleeping = () => (ep as unknown as { lifecycle: { membershipPauses: Set<unknown> } }).lifecycle.membershipPauses.size;
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    const kept = await ep.watchMembership(() => {});
+    await until(() => replays(rows) > 0, 5_000);
+    await restartBroker();
+    await until(() => transportUp(), 10_000);
+    const slept = await until(() => sleeping() === 2, 10_000);
+    await handle.stop();
+    const woke = await until(() => sleeping() === 1, 2_000);
+    await setupSpaceStreams({ servers: SERVERS, space });
+    const key = memberKey();
+    await putMember(space, key);
+    const rowsAfterStop = rows.length;
+    await wait(1_500);
+    process.off("unhandledRejection", onRejection);
+    check("stopwake: both watches' retries sleep while the bucket is absent, whatever the warning listener throws", slept, sleeping());
+    check("stopwake: stopping one watch wakes its retry and leaves the other's asleep", woke, sleeping());
+    check("stopwake: the stopped watch receives nothing, and no rejection went unhandled", rows.length === rowsAfterStop && rejections.length === 0, { rejections });
+    check("stopwake: the watch left running resumes and holds the one consumer", (await consumersOf(space)).length === 1, await consumersOf(space));
+    await kept.stop();
+  }
+
   console.log(`\nMEMBERSHIP-WATCH-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {
   fail++;
