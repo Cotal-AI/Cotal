@@ -13,7 +13,7 @@ import { toNodeHandler } from "better-auth/node";
 import { bearer, deviceAuthorization, jwt } from "better-auth/plugins";
 import { decodeJwt } from "jose";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { chatSubject, createSpaceAuth, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
+import { chatSubject, createSpaceAuth, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, DISPLAY_LABEL_KIND, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
 import { authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
@@ -214,6 +214,26 @@ async function checkPurge() {
   suite.check("recreating a purged channel shows no pre-purge labels", after.code === 0 && after.out.includes('"labels":[]'), after);
 }
 
+async function checkPurgeAfterPlainRemoval() {
+  const name = "purge.metadata-only";
+  for (const command of [["channel", "set", name, "--desc", "Metadata only"],
+    ["tags", "add", name, "triage"], ["channel", "remove", name, "--yes"]]) {
+    const result = await cli(...command, "--plain");
+    assert.equal(result.code, 0, result.out);
+  }
+  const purge = await cli("channel", "remove", name, "--purge", "--yes", "--json");
+  const reply = JSON.parse(purge.out.trim());
+  suite.check("purge clears labels kept after metadata-only removal", purge.code === 0 &&
+    reply.result?.displayLabels === "checked" && reply.result?.purged === 0 && reply.result?.removed === false, purge);
+  const absent = await cli("tags", "list", name, "--json");
+  suite.check("cleanup alone does not surface a channel", absent.code === 2 && absent.out.includes("TARGET_NOT_FOUND"), absent);
+  const recreated = await cli("channel", "set", name, "--desc", "Recreated after cleanup", "--plain");
+  assert.equal(recreated.code, 0, recreated.out);
+  const list = await cli("tags", "list", name, "--json");
+  suite.check("recreated metadata-only channel has an empty versioned fence", list.code === 0 &&
+    /"labelVersion":2/.test(list.out) && /"labels":\[\]/.test(list.out), list);
+}
+
 async function checkPartialPurge(caller: EpCaller) {
   const keys = (await loadServiceKeys(store, space))!;
   const bucket = `cotal_display_labels_${space}`;
@@ -239,6 +259,18 @@ async function checkPartialPurge(caller: EpCaller) {
         suite.check("JSON purge identifies the confirmed history and unconfirmed label cleanup", partial.code === 4 && reply.outcome === "partial" &&
           reply.error?.code === "OPERATION_PARTIAL" && /display label cleanup was not confirmed/.test(reply.error?.message) &&
           reply.changed?.some((change: { kind: string; purged?: number }) => change.kind === "channel-history" && change.purged === 1), partial);
+        const subject = `$KV.${bucket}.channel.${name}`;
+        await writer.nc.request(subject, new TextEncoder().encode(JSON.stringify({ kind: DISPLAY_LABEL_KIND, v: 1, space,
+          channel: name, version: 1, labels: ["triage"], audit: { operation: "add", tag: "triage", principal: { kind: "person", ...caller } } })), { timeout: 3000 });
+        const retry = await cli("channel", "remove", name, "--purge", "--yes", "--json");
+        const recovered = JSON.parse(retry.out.trim());
+        suite.check("retry finishes label cleanup after history and metadata were removed", retry.code === 0 &&
+          recovered.result?.displayLabels === "checked" && recovered.result?.purged === 0 && recovered.result?.removed === false, retry);
+        const recreated = await cli("channel", "set", name, "--desc", "Recreated after retry", "--plain");
+        assert.equal(recreated.code, 0, recreated.out);
+        const list = await cli("tags", "list", name, "--json");
+        suite.check("retry stores an empty versioned fence", list.code === 0 &&
+          /"labelVersion":2/.test(list.out) && /"labels":\[\]/.test(list.out), list);
       }
     }
   } finally { await writer.close(); }
@@ -332,6 +364,7 @@ try {
   suite.check("plain removal preserves labels and version on name reuse", restored.code === 0 && /"labelVersion":4/.test(restored.out) &&
     /"labels":\["status:new"\]/.test(restored.out), restored);
   await checkPurge();
+  await checkPurgeAfterPlainRemoval();
   await checkPartialPurge(a);
   await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check, home, cli);
   if (process.argv[2]) await checkOlderDisplayLabelService({ releasedBin: process.argv[2], root: join(temp, "released"),
@@ -346,7 +379,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = process.argv[2] ? 93 : 90;
+const expected = process.argv[2] ? 98 : 95;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();

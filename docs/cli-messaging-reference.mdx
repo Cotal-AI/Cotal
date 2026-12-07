@@ -718,7 +718,8 @@ a refusal exits 2, and a failed request exits 5. If an edit's outcome is unknown
 exits 3. Run `cotal tags list` on the same channel and space to see the current labels.
 
 Open and static meshes do not serve display labels. `channel remove` keeps labels unless you pass
-`--purge`, which clears them.
+`--purge`, which clears them. On a user-auth mesh, you can use `--purge` on the same name to
+finish clearing labels after its history and metadata are gone.
 
 ## history [#history]
 

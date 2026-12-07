@@ -156,20 +156,21 @@ export async function channels(args: ParsedArgs): Promise<void> {
     writeResult(presentation, { command: "channel", target, result: { action, name, space: connection.space, registry, scope: "configured channel metadata" } }, (result) => registryView(result, connection.mode === "open", values));
     return;
   }
-  if (action === "remove") await refuseUnknownChannel(name!, values, target, "remove");
+  const absentFromDiscovery = action === "remove" && await refuseUnknownChannel(name!, values, target,
+    values.purge && user ? "purge" : "remove");
   if (action === "remove" && !await confirmRemoval(name!, connection.space, values, presentation)) {
     writeResult(presentation, { command: "channel", target, result: { action: "cancelled", channel: name }, noOp: true }, () => ({ sections: [{ blocks: [{ kind: "lines", lines: ["Channel removal cancelled. Nothing was deleted."] }] }] }));
     return;
   }
   let purged: number | undefined;
-  let displayLabels: "cleared" | "not-present" | "kept" = "kept";
+  let displayLabels: "cleared" | "not-present" | "checked" | "kept" = "kept";
   let removed = false;
   let wrote = false;
   try {
     if (action === "remove") {
       if (values.purge) {
         if (user) await requireLabelPurgeSupport(connection, target);
-        ({ purged, removed, displayLabels } = await clearChannel({ ...options, channel: name! }));
+        ({ purged, removed, displayLabels } = await clearChannel({ ...options, channel: name!, absentFromDiscovery }));
       }
       else removed = (await deleteChannels({ ...options, channels: [name!] })).length > 0;
     } else {
@@ -210,12 +211,12 @@ export async function channels(args: ParsedArgs): Promise<void> {
   }
   seedReapplies(connection.space, action, name, action === "remove" ? [] : Object.keys(patch(values)));
   // A confirmed purge can advance the label fence even if no card or message was removed.
-  const unchanged = action === "remove" ? !removed && !purged && displayLabels !== "cleared" : !wrote;
+  const unchanged = action === "remove" ? !removed && !purged && displayLabels !== "cleared" && displayLabels !== "checked" : !wrote;
   const result = { action, name, space: connection.space, patch: action === "remove" ? null : patch(values), purged: purged ?? null,
     removed: action === "remove" ? removed : null, ...(action === "remove" ? { displayLabels } : {}) };
   const scope = targetWords({ ...values, space: result.space });
   writeResult(presentation, { command: "channel", target, result, noOp: unchanged }, (r) => ({ sections: [
-    { title: action !== "remove" ? action === "defaults" ? unchanged ? "Channel defaults unchanged" : "Channel defaults saved" : unchanged ? `Channel unchanged · #${name}` : `Channel saved · #${name}` : removed ? `Channel removed · #${name}` : unchanged ? `Nothing removed · #${name}` : `Channel history purged · #${name}`, blocks: [
+    { title: action !== "remove" ? action === "defaults" ? unchanged ? "Channel defaults unchanged" : "Channel defaults saved" : unchanged ? `Channel unchanged · #${name}` : `Channel saved · #${name}` : removed ? `Channel removed · #${name}` : unchanged ? `Nothing removed · #${name}` : displayLabels === "checked" ? `Display label cleanup confirmed · #${name}` : `Channel history purged · #${name}`, blocks: [
       { kind: "fields", rows: [["Space", r.space], ...(action === "remove" ? [["Metadata", removed ? "removed" : "no saved entry"], ["History", r.purged === null ? "kept" : `${r.purged} retained messages purged`]] as [string, string][] : Object.entries(r.patch!).map(savedRow))] },
       ...(r.displayLabels ? [{ kind: "lines" as const, lines: [`Display labels: ${r.displayLabels === "not-present" ? "none to clear" : r.displayLabels}.`] }] : []),
       { kind: "lines", lines: [{ text: action !== "remove" ? unchanged ? `${action === "defaults" ? "The space defaults already hold" : `#${name} already holds`} every value given, so nothing was written.` : "Metadata does not grant read or post access. Replay controls backfill, not confidentiality." : unchanged ? `${connection.space} has no saved entry for #${name}, so nothing changed.` : "This does not stop members or revoke access. Future posts can create new retained history.", tone: "hint" }] },
@@ -268,18 +269,19 @@ function seedReapplies(space: string, action: string, name: string | undefined, 
  *  is read on the operator credential, as `cotal channel` reads it, because the writer and purger may
  *  not read it. When the registry or the history cannot be read with this credential, such as an
  *  explicit `--creds` without that grant, the command goes ahead and reports what it found. */
-export async function refuseUnknownChannel(name: string, values: Values, target: object, action: "members" | "remove"): Promise<void> {
+export async function refuseUnknownChannel(name: string, values: Values, target: object, action: "members" | "remove" | "purge"): Promise<boolean> {
   const reader = await connectOrThrow(values, "operator");
   const auth = reader.bearer ? { bearer: reader.bearer, sentinelCreds: reader.sentinelCreds } : { creds: reader.creds };
   let registry: ChannelRegistryRead;
   try { registry = await readChannelRegistry({ servers: reader.server, space: reader.space, tls: reader.tls, ...auth, directGet: batchedRead(reader, channelBucket(reader.space)) }); }
   catch (error) {
-    if (isPublishPermissionDenied(error)) return;
+    if (isPublishPermissionDenied(error)) return false;
     throw error;
   }
   const registered = Object.keys(registry.channels ?? {}).sort();
   const saved = new Set([...registered, ...(registry.undecodable ?? []).map((entry) => entry.key)]);
-  if (saved.has(name) || (await earlierMessages(values, name)) !== false) return;
+  if (saved.has(name) || (await earlierMessages(values, name)) !== false) return false;
+  if (action === "purge") return true;
   const spelled = registered.find((channel) => channel.toLowerCase() === name.toLowerCase());
   const known = registered.length ? `registered channels: ${registered.map((channel) => `#${channel}`).join(", ")}` : "this space registers no channels";
   const word = spelled === undefined ? undefined : shellWord(spelled.startsWith("-") ? `#${spelled}` : spelled);

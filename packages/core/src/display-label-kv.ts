@@ -88,10 +88,11 @@ export async function prepareDisplayLabelPurge(nc: NatsConnection, space: string
 }
 
 /** Record an empty generation even if a known channel has never carried labels. */
-export async function clearDisplayLabels(store: Store, space: string, channel: string): Promise<void> {
+export async function clearDisplayLabels(store: Store, space: string, channel: string, existingOnly: boolean): Promise<void> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const before = await readDisplayLabels(store, space, channel);
     if (typeof before === "string") throw new Error(`display label purge: ${before}`);
+    if (existingOnly && before.revision === 0) return;
     if (before.version === Number.MAX_SAFE_INTEGER) throw new Error("display label purge: label-version-limit");
     const version = before.version + 1;
     const outcome = await writeDisplayLabels(store, {

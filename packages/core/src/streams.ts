@@ -1113,7 +1113,9 @@ export async function clearChannel(opts: {
   /** User mode: a `channel-purger`-view bearer + the space's sentinel creds (instead of a creds file). */
   bearer?: string;
   sentinelCreds?: string;
-}): Promise<{ channel: string; purged: number; removed: boolean; displayLabels: "cleared" | "not-present" }> {
+  /** Discovery found no card or history. Avoid creating a fence if all three stores are empty. */
+  absentFromDiscovery?: boolean;
+}): Promise<{ channel: string; purged: number; removed: boolean; displayLabels: "cleared" | "not-present" | "checked" }> {
   if (!isConcreteChannel(assertValidChannel(opts.channel)))
     throw new Error(`"${opts.channel}" is a wildcard, not a deletable channel`);
   const route = opts.pluginChannels ? channelRoute(opts.space, "*", "*", opts.channel, "isolated") : undefined;
@@ -1151,11 +1153,12 @@ export async function clearChannel(opts: {
       // channel listed, so it must not read as a removal that found nothing to remove.
       if (!isStreamNotFound(e)) throw new ChannelRegistryRemovalFailed(opts.channel, purged, e);
     }
+    const existingOnly = opts.absentFromDiscovery === true && purged === 0 && !removed;
     const displayLabels = await (async () => {
       const store = labels ?? await prepareDisplayLabelPurge(nc, opts.space, false);
       if (!store) return "not-present" as const;
-      await clearDisplayLabels(store, opts.space, opts.channel);
-      return "cleared" as const;
+      await clearDisplayLabels(store, opts.space, opts.channel, existingOnly);
+      return existingOnly ? "checked" as const : "cleared" as const;
     })().catch(error => { throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error); });
     return { channel: opts.channel, purged, removed, displayLabels };
   } finally {
