@@ -1,0 +1,3 @@
+# On Windows the Manager the machine service hosts runs a launcher the daemon wrote, and a custodian task starts it: the custody
+# check says which installation each belongs to from the launcher's own identity, and counts a custodian that has no Manager yet.
+smoke:update-remote-custody-win32-hosted
