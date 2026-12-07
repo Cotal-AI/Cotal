@@ -54,6 +54,7 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { AGUI_EVENT_TYPE, AGUI_FRAME_KIND } from "@cotal-ai/core";
 // THE NODE HALF COMES FROM THE BUILD, AND THE BUILD IS FRESH. This package does not depend on
 // connector-core, so its renderer is reached through the built file rather than the package name.
@@ -481,5 +482,15 @@ console.log(`
   · Parity is agreement between two implementations, NOT correctness of either.
     Both could be wrong in the same way and every cell above would stay green.
 ────────────────────────────────────────────────────────────────────────────────`);
+
+// a run the app ended, with the usage block, as a seat's emitter writes it (connector-core's run-usage suite keeps the file equal to that)
+{
+  const usageFrames = JSON.parse(readFileSync(new URL("../../../extensions/connector-core/smoke/fixtures/usage-run-frames.json", import.meta.url), "utf8")) as { events: unknown[] }[];
+  const msgs = usageFrames.map((part, i) => ({ id: `u${i}`, ts: 0, space: "s", from: { id: "x", name: "x" }, parts: [part], channel: "events.local.x" }) as unknown as CotalMessage);
+  const work = foldWork(msgs.flatMap((m) => framesOf(m, false)), []);
+  const turn = work.items.find((it) => it.kind === "turn") as { outcome?: string } | undefined;
+  ok("a frame carrying a run's usage block folds into a finished turn, and renders as the same two lines a frame without it does",
+    turn?.outcome === "finished" && renderAguiFrame(usageFrames.at(-1)).includes("finished"), { outcome: turn?.outcome });
+}
 
 console.log(`\n${cells} cells green`);

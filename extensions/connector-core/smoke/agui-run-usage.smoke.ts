@@ -238,7 +238,8 @@ const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, o
   check("model: a frozen frame carrying a clean model, or none, replays clean", verdict({ usage: { inputTokens: 1, model: "claude-sonnet-5-5" } }) === "clean" && verdict({ usage: { inputTokens: 1 } }) === "clean" && verdict(undefined) === "clean");
 }
 
-// the published 0.198.0 reader, vendored byte for byte (fixtures/published-0.198.0/README.md), run on the frames this tree emits
+// the published 0.198.0 reader, vendored byte for byte (fixtures/published-0.198.0/README.md), run on frames built here by the shipped
+// egress policy around hand-made events; the frames the real emitter wrote are read by it in the wire cells further down
 {
   const dir0 = new URL("./fixtures/published-0.198.0/", import.meta.url);
   const sha = createHash("sha256").update(readFileSync(new URL("agui.js", dir0))).digest("hex");
@@ -373,6 +374,32 @@ try {
   check("wire: the epoch goes on after it: the next run opens and closes", unfit.frames.some((f) => f.runId === "run-b" && f.events.some((e) => e.type === AGUI_EVENT_TYPE.RUN_FINISHED)), unfit.frames.map((f) => f.runId));
   const only = await closeWith("unfit only");
   check("wire: a block whose only member was an unfit model is no block, and the emitter does not halt", !("cotal" in only.event) && only.errors.length === 0, [only.event, only.errors]);
+  const written = done.frames.filter((f) => f.runId === "run-a").map((f) => ({ ...f, epoch: "e" }));
+  const kept = JSON.parse(readFileSync(new URL("fixtures/usage-run-frames.json", import.meta.url), "utf8"));
+  check("fixture: usage-run-frames.json is the two frames the real emitter wrote for an app-ended run with the block, epoch aside, so the session readers' suites read what is published", same(written, kept), written);
+  // the frames the real holder, emitter, WAL and fence wrote above, read by the vendored 0.198.0 reader
+  type OldReader = {
+    AguiBrackets: new () => { accept(e: unknown): void; readonly runId?: string };
+    parseAguiFrame(part: unknown): { events: unknown[] };
+    extraPropertyPath(part: Record<string, unknown>): string | undefined;
+    frozenBodyEgressVerdict(body: readonly unknown[]): string;
+  };
+  const oldReader = (await import(new URL("fixtures/published-0.198.0/agui.js", import.meta.url).href)) as unknown as OldReader;
+  for (const [what, run] of [["an app-ended finish with the block", done], ["a close the connector made", connector], ["an error close", failed]] as const) {
+    const frames = run.frames.filter((f) => f.runId === "run-a");
+    const brackets = new oldReader.AguiBrackets();
+    let problem = "";
+    try {
+      for (const frame of frames) {
+        const part = frame as unknown as Record<string, unknown>;
+        if (oldReader.parseAguiFrame(part).events.length !== frame.events.length) problem = "events lost";
+        if (oldReader.extraPropertyPath(part) !== undefined) problem = `extra ${oldReader.extraPropertyPath(part)}`;
+        if (oldReader.frozenBodyEgressVerdict([part]) !== "clean") problem = `verdict ${oldReader.frozenBodyEgressVerdict([part])}`;
+        for (const e of frame.events) brackets.accept(e);
+      }
+    } catch (e) { problem = (e as Error).message; }
+    check(`published reader, on the real emitter's frames: ${what} parses whole, passes its fence and egress verdict, and closes the run`, problem === "" && frames.length === 2 && brackets.runId === undefined, { problem, frames: frames.length });
+  }
   const why = {
     mark: await haltFor({ appEnded: true }),
     model: await haltFor({ usage: { inputTokens: 1, model: "acme-private-deploy" } }),

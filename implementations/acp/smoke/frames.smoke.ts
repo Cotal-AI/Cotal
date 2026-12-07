@@ -37,6 +37,7 @@
  * Run: pnpm --filter @cotal-ai/acp test   (needs `pnpm build` of core and workspace first)
  */
 import type { CotalMessage, Presence } from "@cotal-ai/core";
+import { readFileSync } from "node:fs";
 import type { SessionUpdate } from "@agentclientprotocol/sdk";
 import { FrameMapper } from "../src/frames.js";
 import { patchDiffs } from "../src/tools.js";
@@ -538,6 +539,16 @@ const HERE = "1".repeat(64), THERE = "2".repeat(64);
   check("an unanswered start does not, since the manager may have accepted it", !namesDeregister("start", "lapa", own, silence));
   check("the space's own manager does not, since it is not the person's registration", !namesDeregister("ps", "space", own, silence));
   check("a refusal does not, since the manager answered", !namesDeregister("ps", "lapa", own, { ok: false }));
+}
+
+// a run the app ended, with the usage block, as a seat's emitter writes it (connector-core's run-usage suite keeps the file equal to that)
+{
+  const usageFrames = JSON.parse(readFileSync(new URL("../../../extensions/connector-core/smoke/fixtures/usage-run-frames.json", import.meta.url), "utf8")) as { threadId: string; runId: string; epoch: string; seq: number; events: AguiEventLike[] }[];
+  const um = new FrameMapper();
+  const out = usageFrames.map((f) => um.map({ plane: "events", owner: "local", actor: "a1", ...f, ts: 7 } as SeatFrame));
+  const signals = out.flatMap((o) => o.runs.map((r) => r.kind + ":" + (r as { outcome?: string }).outcome));
+  check("a run's usage block rides a RUN_FINISHED the bridge still ends as finished, and shows nothing as a session update",
+    JSON.stringify(signals) === '["start:undefined","end:finished"]' && out.every((o) => o.updates.length === 0), { signals, updates: out.flatMap((o) => o.updates) });
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
