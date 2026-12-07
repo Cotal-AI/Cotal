@@ -462,6 +462,11 @@ console.log("C2) advertised space catalog cache");
     }
     res.writeHead(404).end();
   });
+  // The forced 100-space refresh below can block this process's event loop for longer than the
+  // default 5 s keep-alive timeout on a loaded machine. The next request then reuses a pooled socket
+  // just as the server's overdue timer closes it (ECONNRESET). This fixture keeps idle sockets open;
+  // `close()` still closes them.
+  catalog.keepAliveTimeout = 0;
   await new Promise<void>((r) => catalog.listen(0, "127.0.0.1", r));
   catalogBase = `http://127.0.0.1:${(catalog.address() as AddressInfo).port}`;
   const catalogIdp = `${catalogBase}/api/auth`;
