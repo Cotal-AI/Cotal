@@ -40,6 +40,7 @@ export function nativeStub(scenario) {
         return state.appUpdate ?? { phase: "unconfigured" };
       }
       if (command === "app_update_receipt") return state.appReceipt;
+      if (command === "app_update_service_record") return state.serviceRecord ?? null;
       if (command === "app_platform") return state.platform ?? "darwin";
       if (command === "linux_package_format") return state.linuxPackage ?? null;
       if (command === "app_update_apply") {
@@ -1808,6 +1809,20 @@ export const scenarios = [
       assert.equal(await page.locator("#applied-update-retry").isVisible(), false);
       assert.equal(await page.locator("#recovery-panel").isVisible(), false);
     } },
+  // The updater started the new service and it never answered. Settings says it in the one sentence Home shows, never in the raw setup
+  // line: no "Setup code" and no command outside Details. Windows gets that setup line as the update view's reason, beside the receipt.
+  ...[["windows", "win32", { appUpdate: { phase: "current", reason: "Setup code 23: Cotal 0.156.0 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status." }, appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed" } }],
+    ["macos", "darwin", { appUpdate: { phase: "current" }, appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true }, serviceRecord: { target: "0.156.0", outcome: "started-unconfirmed", code: 23 } }]].map(([system, platform, extra]) => ({ name: `settings-service-not-confirmed-${system}`, state: {
+    installed: true, signedIn: true, connected: true, platform, statusRefusal: { code: "NOT_RUNNING", message: "The service did not answer." }, ...extra,
+  }, act: async page => { await page.click("#view-settings"); }, expect: async page => {
+    const sentence = "Cotal 0.156.0 is installed, but its background service has not answered. Repair starts it.";
+    assert.equal(await page.locator("#settings-update-summary").textContent(), sentence, "Settings says what Home says");
+    const settings = await page.locator("#settings-panel").innerText();
+    assert.doesNotMatch(settings, /Setup code/, "no raw setup line in Settings");
+    assert.doesNotMatch(settings, /cotal daemon status/, "no command in Settings");
+    assert.doesNotMatch(await page.locator("#settings-update-summary").textContent(), /You are up to date/, "the update view's own message does not stand beside it");
+    if (system === "windows") assert.match(await page.locator("#refusal-detail").textContent(), /Setup code 23: .*cotal daemon status/, "the raw line stays available in Details");
+  } })),
   ...[false, true].map(retained => ({ name: `windows-update-gap-${retained ? "retained" : "ordinary"}`, state: { installed: true, signedIn: true, connected: true, platform: "win32", statusRefusal: { code: "NOT_RUNNING", message: "The service did not answer." },
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, ...(retained ? { continuity: { state: "pending", before: {} } } : {}) } }, expect: async page => {
     assert.equal(await page.locator("#sidebar-status-word").textContent(), "Updating");
