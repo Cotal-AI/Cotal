@@ -297,27 +297,31 @@ async function proveResumeService() {
 }
 const idleManagerProof = process.env.WIN_UPDATER_IDLE_MANAGER === '1';
 async function managerTaskProcesses() {
-  const script = "@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine -like '*manager-custodian*' } | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine) | ConvertTo-Json -Compress";
-  const rows = JSON.parse(await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script]));
-  return Array.isArray(rows) ? rows : [rows];
+  const prefix = `${installDir}\\daemon\\mr\\`.replaceAll("'", "''");
+  const script = `$rows=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${prefix}',[StringComparison]::OrdinalIgnoreCase) } | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine); ConvertTo-Json -InputObject $rows -Compress`;
+  const raw = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script]);
+  return raw.trim() ? JSON.parse(raw) : [];
 }
 async function proveIdleManagerUpdate(previous, processBirth) {
-  await until('idle Manager and no agents before update', () => call('daemon', 'status'), reply => reply.ok && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.pid === previous.pid) && reply.result.agents?.length > 0 && reply.result.agents.every(row => row.state === 'read' && row.agents.length === 0));
+  const before = await until('idle Manager and no agents before update', () => call('daemon', 'status'), reply => reply.ok && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.pid === previous.pid) && reply.result.agents?.length > 0 && reply.result.agents.every(row => row.state === 'read' && row.agents.length === 0));
   const birth = await processBirth(previous.pid);
   assert.ok(birth);
-  const tasks = (await managerTaskProcesses()).filter(row => row.ExecutablePath?.toLowerCase().startsWith(`${installDir.toLowerCase()}\\daemon\\mr\\`));
-  assert.ok(tasks.length, 'Expected a real retained Manager custodian under the default installation root');
+  const tasks = await managerTaskProcesses();
+  assert.ok(tasks.some(row => row.CommandLine?.includes('manager-custodian')), 'Expected a real retained Manager custodian under the default installation root');
   const taskLifetimes = await Promise.all(tasks.map(async row => ({ ...row, birth: await processBirth(row.ProcessId) })));
   for (const row of taskLifetimes) assert.ok(row.birth);
-  record('idle Manager before update', { manager: previous, birth, taskLifetimes });
+  record('idle Manager before update', { manager: previous, birth, taskLifetimes, service: before });
   await ui('click', 'restart-update');
   await until('idle Manager update downloaded and verified', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
   await ui('click', 'restart-update');
   const setup = await until('idle Manager update setup returned', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && typeof value.code === 'number');
-  record('idle Manager setup result and lifetime', { setup, managerBirth: await processBirth(previous.pid), tasks: await managerTaskProcesses() });
+  const after = await call('daemon', 'status');
+  const afterTasks = await Promise.all((await managerTaskProcesses()).map(async row => ({ ...row, birth: await processBirth(row.ProcessId) })));
+  const afterManager = after.result?.managers?.find(row => row.space === fixture.space);
+  record('idle Manager setup result and lifetime', { setup, managerBirth: await processBirth(previous.pid), manager: afterManager, tasks: afterTasks, service: after });
   assert.equal(setup.code, 0, `Update with idle Manager must succeed: ${JSON.stringify(setup)}`);
   assert.equal(installed(), '0.164.9');
-  await until('updated service sees same idle Manager', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.state === 'ready' && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.instanceId === previous.instanceId && item.pid === previous.pid));
+  await until('updated service sees same idle Manager', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.state === 'ready' && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.instanceId === previous.instanceId && item.pid === previous.pid && item.restarts === 0));
   assert.equal(await processBirth(previous.pid), birth);
   for (const row of taskLifetimes) assert.equal(await processBirth(row.ProcessId), row.birth);
   writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, idleManager: previous, setup }, null, 2));
