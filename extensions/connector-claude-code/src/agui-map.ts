@@ -497,6 +497,15 @@ function rolledOver(state: RunState): string | null {
   return state.open;
 }
 
+/** The close of a run the user interrupted: no hook reports it, so no usage rides it and the ledger forgets the run. */
+function interrupted(opts: ClaudeMapperOptions, state: RunState, runId: string, why: { id: string; reason: string }, ts: number, arrivalMeta: { tsSource: "arrival" } | undefined): { runId: string; events: AguiEvent[] } {
+  state.ledger.forget(runId);
+  return {
+    runId,
+    events: [runFinished({ threadId: opts.threadId, runId, timestamp: ts, outcome: { type: "interrupt", interrupts: [why] }, ...(arrivalMeta ? { cotal: arrivalMeta } : {}) })],
+  };
+}
+
 /** A compaction summary: it begins no turn, and the open run holds a model call no transcript entry gives tokens for,
  *  so that run reports no block. MEASURED on 619 compactions in three transcripts: none has an assistant entry
  *  between its `compact_boundary` and its summary. Whether the app bills the call elsewhere is not determinable. */
@@ -554,19 +563,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
         const runId = state.open;
         state.open = null;
         opener = undefined;
-        const reason = interrupt.slice(1, -1);
-        return {
-          runId,
-          events: [
-            runFinished({
-              threadId: opts.threadId,
-              runId,
-              timestamp: ts,
-              outcome: { type: "interrupt", interrupts: [{ id: uuid || runId, reason }] },
-              ...(arrivalMeta ? { cotal: arrivalMeta } : {}),
-            }),
-          ],
-        };
+        return interrupted(opts, state, runId, { id: uuid || runId, reason: interrupt.slice(1, -1) }, ts, arrivalMeta);
       }
 
       const content = entry.message?.content;

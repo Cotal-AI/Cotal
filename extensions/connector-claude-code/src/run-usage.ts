@@ -46,7 +46,7 @@ export function noteResponse(ledger: RunUsageLedger, runId: string, entry: Respo
   if (entry.isApiErrorMessage === true || message?.model === "<synthetic>") return;
   const blocks = (Array.isArray(message?.content) ? message.content : []) as { type?: string; name?: string }[];
   if (blocks.some((b) => b.type === "tool_use" && (b.name === "Task" || b.name === "Agent"))) ledger.begin(runId, `${runId}:delegated`);
-  const wrote = blocks.some((b) => b.type === "text" || b.type === "thinking" || b.type === "tool_use");
+  const wrote = blocks.some((b) => b.type === "text" || b.type === "thinking" || b.type === "redacted_thinking" || b.type === "tool_use" || b.type === "server_tool_use");
   ledger.attach(runId, message?.id ?? entry.uuid ?? "", { final: true, usage: claudeStep(message?.usage, message?.model, wrote) });
   ledger.attach(runId, `${runId}:tail`, { final: !CONTINUES.has(message?.stop_reason ?? null), guard: true });
 }
