@@ -41,12 +41,20 @@ mod tests {
     }
     #[test]
     fn installer_cache_reason_does_not_survive_restart() {
-        for reason in ["Setup result is invalid JSON: expected value", "The installer did not report a result for 0.161.0", "2 agents are running from this installation.", "Setup code 21: Close programs using this installation: node.exe (5724).", "Setup code 24: Programs still running: node.exe (5724).", "Setup code 25: Setup could not replace a file and stopped partway.", WAITING] {
-            let expected = (reason == WAITING).then(|| reason.to_string());
-            let cache = Cache { v: 2, checked_at: 1, phase: "available".into(), reason: Some(reason.into()), release: None };
-            let restored: Cache = serde_json::from_str(&serde_json::to_string(&cache).unwrap()).unwrap();
-            assert_eq!(restored.restored_reason(), expected, "restored: {reason}");
-            assert_eq!(Cache::saved_reason(cache.reason), expected, "saved: {reason}");
+        for code in [20, 21, 24, 25] {
+            let result = serde_json::json!({"schema":1,"toVersion":"0.161.0","code":code,"message":"installer diagnostic","activeAgents":2});
+            let (receipt, reason) = reconcile_setup(receipt(), "0.156.0", Ok(Some(&result)));
+            assert_eq!(roundtrip(setup_view_reason(&receipt, reason.unwrap())), None);
         }
+        for result in [Err("Setup result is invalid JSON: expected value"), Ok(None)] {
+            let (receipt, reason) = reconcile_setup(receipt(), "0.156.0", result);
+            assert_eq!(roundtrip(setup_view_reason(&receipt, reason.unwrap())), None);
+        }
+        assert_eq!(roundtrip(Some(WAITING.into())), Some(WAITING.into()));
+    }
+    fn roundtrip(reason: Option<String>) -> Option<String> {
+        let cache = Cache { v: 2, checked_at: 1, phase: "available".into(), reason: Cache::saved_reason(reason), release: None };
+        let restored: Cache = serde_json::from_str(&serde_json::to_string(&cache).unwrap()).unwrap();
+        restored.restored_reason()
     }
 }
