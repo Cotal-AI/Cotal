@@ -3,7 +3,7 @@
  * Needs nats-server on PATH. Run: pnpm smoke:channel-purge-static-creds (after pnpm build). */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +13,8 @@ import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { chatStream, chatSubject, createSpaceAuth, dialerFor, displayLabelBucket, displayLabelStream, isPublishPermissionDenied, isReachable,
   mintCreds, mintLifecycleUid, newIdentity, openDisplayLabelBucket, permissionsFor, readChannelRegistry, seedChannelRegistry, serverConfig, setupSpaceStreams,
-  standaloneConnectOpts, DEV_OWNER, type SpaceAuth } from "@cotal-ai/core";
+  standaloneConnectOpts, writeDisplayLabels, DEV_OWNER, type SpaceAuth } from "@cotal-ai/core";
+import { putSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { awaitBrokerReady, createSuite, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const run = promisify(execFile);
@@ -118,8 +119,85 @@ try {
     suite.check("the channel-purger credential can read stream info of the label stream and nothing else on it", JSON.stringify(answers) ===
       JSON.stringify({ info: "answered", get: "denied", purge: "denied", publish: "denied" }) && JSON.stringify(await state()) === JSON.stringify(before), { answers });
   } finally { await nc.close(); }
+
+  const labelKey = `$KV.${displayLabelBucket(space)}.channel.${channel}`;
+  type Row = { labels: string[]; version: number; generation: number };
+  const row = async () => (await jsm.streams.getMessage(labelStream, { last_by_subj: labelKey }).catch(() => null))?.json<Row>();
+  const label = async () => {
+    const store = await openDisplayLabelBucket(inspector, space, false);
+    const current = await row();
+    const stored = current && await jsm.streams.getMessage(labelStream, { last_by_subj: labelKey });
+    await writeDisplayLabels(store, { kind: "channel-display-labels", v: 1, space, channel, version: (current?.version ?? 0) + 1, ...(current ? { generation: current.generation } : {}),
+      labels: ["team:ops"], audit: { operation: "add", tag: "team:ops", principal: { kind: "person", owner, actor: "cli", uid: mintLifecycleUid() } } }, stored?.seq ?? 0);
+    return row();
+  };
+  const cleared = (before: Row | undefined, after: Row | undefined) => !!before && before.labels.length === 1 && !!after && after.labels.length === 0 &&
+    after.version === before.version + 1 && after.generation === after.version;
+  await putSpaceAuth(workspaceSecretStore(project), auth);
+
+  await seed();
+  const labelled = await label();
+  const withMaterial = await purge(await purger(auth, true));
+  const afterMaterial = await state();
+  suite.check("an explicit file with the space's signing material here clears the labels, then the history and the metadata", withMaterial.code === 0 &&
+    withMaterial.out.includes("Display labels: cleared.") && /History:\s+1 retained messages purged/.test(withMaterial.out) && /Metadata:\s+removed/.test(withMaterial.out) &&
+    cleared(labelled, await row()) && afterMaterial.retained === 0 && !afterMaterial.saved, { withMaterial, labelled, row: await row(), afterMaterial });
+
+  await seed();
+  const labelledOld = await label();
+  const oldFile = await purge(await purger(auth, false));
+  const afterOldFile = await state();
+  suite.check("a file minted before the label stream row purges too when the signing material is here", oldFile.code === 0 &&
+    oldFile.out.includes("Display labels: cleared.") && cleared(labelledOld, await row()) && afterOldFile.retained === 0 && !afterOldFile.saved, { oldFile, labelledOld, row: await row(), afterOldFile });
+
+  let webCount = 0;
+  const webDelete = async (cwd: string, creds: string) => {
+    const file = join(temp, `web-${webCount++}.creds`);
+    writeFileSync(file, creds, { mode: 0o600 });
+    const port = await freePort();
+    let output = "";
+    const child: ChildProcess = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "../../web/smoke/run-web.mts"),
+      "--server", server, "--space", space, "--creds", file, "--port", String(port), "--no-open"], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    child.stdout?.on("data", d => { output += d; });
+    child.stderr?.on("data", d => { output += d; });
+    try {
+      let launch: string | undefined;
+      for (let i = 0; i < 600 && !launch; i++) {
+        launch = output.match(/http:\/\/127\.0\.0\.1:\d+\/\?k=[A-Za-z0-9_-]+/)?.[0];
+        if (!launch) await new Promise(done => setTimeout(done, 100));
+      }
+      if (!launch) throw new Error(`the dashboard did not serve: ${output}`);
+      const cookie = /(?:^|,\s*)cotal_web_session=([^;]+)/.exec((await fetch(launch, { redirect: "manual" })).headers.get("set-cookie") ?? "")?.[1];
+      const response = await fetch(`http://127.0.0.1:${port}/api/channel/delete`, { method: "POST",
+        headers: { cookie: `cotal_web_session=${cookie}`, "content-type": "application/json" }, body: JSON.stringify({ channel }) });
+      return { status: response.status, body: await response.json() as { ok?: boolean; error?: string; purged?: number; removed?: boolean; displayLabels?: string } };
+    } finally { await killAndAwaitExit(child, "SIGTERM"); }
+  };
+  const bare = join(temp, "bare");
+  mkdirSync(bare, { recursive: true, mode: 0o700 });
+  const openPurger = (deny: boolean) => handCreds(auth, { pub: { allow: [">"], ...(deny ? { deny: [`$JS.API.STREAM.INFO.${labelStream}`] } : {}) }, sub: { allow: [">"] } });
+
+  await seed();
+  const labelledWeb = await label();
+  const webPurged = await webDelete(project, await openPurger(false));
+  const afterWeb = await state();
+  suite.check("cotal web --creds with the signing material here clears the labels and deletes the channel", webPurged.status === 200 && webPurged.body.ok === true &&
+    webPurged.body.displayLabels === "cleared" && webPurged.body.purged === 1 && webPurged.body.removed === true && cleared(labelledWeb, await row()) &&
+    afterWeb.retained === 0 && !afterWeb.saved, { webPurged, labelledWeb, row: await row(), afterWeb });
+
+  await seed();
+  const beforeStore = await state();
+  const webStore = await webDelete(bare, await openPurger(false));
+  const afterWebStore = await state();
+  suite.check("cotal web --creds without the signing material refuses a space with a label store by name and removes nothing", webStore.status === 400 &&
+    webStore.body.error === storeExists && JSON.stringify(afterWebStore) === JSON.stringify(beforeStore) && afterWebStore.saved && beforeStore.store !== undefined, { webStore, beforeStore, afterWebStore });
+
+  const webCannot = await webDelete(bare, await openPurger(true));
+  const afterWebCannot = await state();
+  suite.check("cotal web --creds with a file that cannot look, and no signing material, refuses by name and removes nothing", webCannot.status === 400 &&
+    webCannot.body.error === cannotCheck && JSON.stringify(afterWebCannot) === JSON.stringify(beforeStore), { webCannot, afterWebCannot });
   await inspector.close();
-  assert.equal(suite.passed() + suite.failed(), 4);
+  assert.equal(suite.passed() + suite.failed(), 9);
 } finally {
   await killAndAwaitExit(broker); release();
   rmSync(temp, { recursive: true, force: true });
