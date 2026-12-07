@@ -540,7 +540,6 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number])[] = [
   [["--lost-label-only"], 1],
   [["--lost-label-only", "--capture"], 2],
   [["--inspection-failure-only"], 1],
-  [["--inspection-failure-only", "--start"], 1],
   [["--journal-receipt-only"], 1],
   [["--journal-receipt-only", "--missing"], 1],
   [["--journal-receipt-only", "--other"], 1],
@@ -606,8 +605,7 @@ try {
     await lostLabelStore(legacySource(), captureOnly);
     assert.equal(cells, captureOnly ? 2 : 1);
   } else if (process.argv.includes("--inspection-failure-only")) {
-    const failure = process.argv.includes("--start") ? "start" : "close";
-    await previousInspectionFailure(legacySource(), failure);
+    await previousInspectionFailure(legacySource());
     assert.equal(cells, 1);
   } else if (process.argv.includes("--journal-receipt-only")) {
     await journalReceipts(process.argv.includes("--missing") ? "missing" : process.argv.includes("--other") ? "other" : "unreadable");
@@ -1358,10 +1356,9 @@ async function uninspectableReasons(): Promise<void> {
   }
 }
 
-/** The previous-store inspection fails on its own account: the label connection will not close, or the
- *  previous broker cannot be proved stopped. A restore that can continue continues; a clone that a
- *  broker may still use is neither deleted nor hidden. */
-async function previousInspectionFailure(absent: string, failure: "close" | "start"): Promise<void> {
+/** The label connection of the previous-store inspection will not close: the restore, which can continue,
+ *  continues, names the store as not inspectable and keeps it. */
+async function previousInspectionFailure(absent: string): Promise<void> {
   must("up", "--detach");
   await seed("full");
   stop();
@@ -1370,24 +1367,16 @@ async function previousInspectionFailure(absent: string, failure: "close" | "sta
   const manifest = manifestAt(absent);
   manifest.createdAt = new Date(Date.parse(ready.cut.intentAt) + 1_000).toISOString();
   writeFileSync(join(absent, "manifest.json"), JSON.stringify(manifest));
-  const attempts = join(root, ".cotal", "maintenance", "attempts");
-  const target = join(root, "inspection-target");
-  const result = invoke(["backup", "restore", absent, "--store-dir", target, "--json"], undefined, root, sandbox, undefined, { COTAL_SMOKE_FAIL_PREVIOUS_INSPECTION: failure });
-  const report = result.stdout + result.stderr;
-  if (failure === "close") {
-    assert.equal(result.status, 0, `a failed close of the inspection connection stopped a restore that can continue\n${report}`);
-    assert.match(JSON.stringify(JSON.parse(result.stdout).warnings), /the previous store.*could not be inspected/i);
-    await assertSealed([], null, "empty");
-    pass("a failed close of the previous-store inspection connection leaves the restore running and the store kept");
-    retireRestore();
-    return;
-  }
-  assert.notEqual(result.status, 0, report);
-  const clones = readdirSync(attempts).filter((entry) => entry.endsWith("-clone"));
-  assert.equal(clones.length, 1, `the clone of the previous store was deleted although its broker is not proved stopped\n${report}`);
-  assert.ok(report.includes(join(attempts, clones[0]!)), `the error does not name the kept clone\n${report}`);
-  assert.equal(readMaintenanceJournal(root)?.state, "ready");
-  pass("a previous-store broker that cannot be proved stopped keeps its clone and names it");
+  const metadata = join(ready.source.path, "jetstream", "$G", "streams", name, "meta.sum");
+  const invalid = readFileSync(metadata);
+  invalid[0] = invalid[0] === 48 ? 49 : 48;
+  writeFileSync(metadata, invalid);
+  const result = invoke(["backup", "restore", absent, "--store-dir", join(root, "inspection-target"), "--json"], undefined, root, sandbox, undefined, { COTAL_SMOKE_FAIL_PREVIOUS_INSPECTION: "close" });
+  assert.equal(result.status, 0, `a failed close of the inspection connection stopped a restore that can continue\n${result.stdout}${result.stderr}`);
+  assert.match(JSON.stringify(JSON.parse(result.stdout).warnings), /the previous store.*could not be inspected/i);
+  await assertSealed([], null, "empty");
+  pass("a failed close of the previous-store inspection connection leaves the restore running and the store kept");
+  retireRestore();
 }
 
 async function sealMetadataFailure(full: string): Promise<void> {

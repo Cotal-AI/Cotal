@@ -170,7 +170,13 @@ async function previousLabelsEmpty(broker: IsolatedBroker, space: string, labelF
     await assertNoLostLabels(nc, space, 10_000);
     return observed.last_seq === 0 && !observed.consumer_count;
   } catch (error) { return !labelFiles && isStreamNotFound(error) ? true : undefined; }
-  finally { await nc?.close(); }
+  finally {
+    // A connection that will not close does not change what the stream said, so it does not change the answer.
+    try {
+      await nc?.close();
+      if (process.env.COTAL_SMOKE_FAIL_PREVIOUS_INSPECTION === "close") throw new Error("smoke-injected failure to close the previous store inspection");
+    } catch { /* The caller stops the broker, which ends this connection. */ }
+  }
 }
 
 function hasOnlyManagerRegistration(state: ReturnType<typeof validateBackupStreamState>, space: string): boolean {
