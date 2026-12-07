@@ -55,6 +55,35 @@ function events(messages: StoredMsg[]) { return messages.map(message => message.
 function recovered(ref: string) { return { status: "terminal", ref, outcome: { kind: "abort", revision }, cleanupOwed: false }; }
 function stored(ref: string) { return { status: "terminal", ref, outcome: success, cleanupOwed: false }; }
 
+// nats-server rebuilds a recovered stream's last message id only from messages inside the duplicate window, and the port answers before that is done.
+// Until then a publish that expects the last id is refused as "wrong last msg ID" with an empty id. The probe expects an id that never matches, so it
+// can never be stored, and the refusal names the id the broker holds.
+async function servedAfterRestart(f: Fixture, written: StoredMsg[]): Promise<"present" | "missing"> {
+  const tipId = written.at(-1)!.header!.get(PubHeaders.MsgIdHdr);
+  let last = "";
+  for (let attempt = 0; attempt < 150; attempt++) {
+    const info = await f.observer.streams.info(stream).then(found => found, () => undefined);
+    if (info?.state.last_seq === written.length - 1) {
+      const kept = await f.observer.streams.getMessage(stream, { seq: info.state.last_seq });
+      assert.equal(kept?.header?.get(PubHeaders.MsgIdHdr), written.at(-2)!.header!.get(PubHeaders.MsgIdHdr));
+      assert.deepEqual(Buffer.from(kept!.data), Buffer.from(written.at(-2)!.data));
+      return "missing";
+    }
+    if (info?.state.last_seq === written.length) {
+      const probe = headers();
+      probe.set(PubHeaders.ExpectedStreamHdr, stream);
+      probe.set(PubHeaders.ExpectedLastSubjectSequenceHdr, String(written.length));
+      probe.set(PubHeaders.ExpectedLastMsgIdHdr, "never-stored");
+      const answer = await f.nc.request(subject, new Uint8Array(), { headers: probe, timeout: 2000 }).then(reply => reply.json<{ error?: { err_code?: number; description?: string } }>(), () => undefined);
+      last = JSON.stringify(answer);
+      assert.notEqual(answer?.error, undefined, "a probe that expects another id is never stored");
+      if (answer?.error?.err_code === 10070 && answer.error.description?.endsWith(`: ${tipId}`)) return "present";
+    }
+    await delay(100);
+  }
+  throw new Error(`the restarted broker never served the stored tip (${tipId}): ${last}`);
+}
+
 async function crashAfterPublish(f: Fixture, store: JoinStore) {
   const creator = await admit(store);
   const reached = latch(), allow = latch();
@@ -73,7 +102,15 @@ async function crashAfterPublish(f: Fixture, store: JoinStore) {
   finally { allow.release(); }
   assert.deepEqual(await decision, pending);
   assert.equal(sends, 1);
+  const written = await read(f);
+  assert.deepEqual(events(written), ["genesis", "registration", "prepared", "terminal"]);
   await restart(f);
+  if (await servedAfterRestart(f, written) === "missing") {
+    // The broker lost the acknowledged terminal in the stop: the witness still holds it as possible history, so the only correct result is the named refusal.
+    await assert.rejects(() => reopen(f), /join-checkpoint/);
+    assert.equal((await f.observer.streams.info(stream)).state.last_seq, written.length - 1, "the refused open wrote nothing");
+    return;
+  }
   const fresh = await reopen(f);
   assert.deepEqual(await fresh.inspect(creator.ref, 1), stored(creator.ref));
   const before = await read(f);
@@ -364,7 +401,7 @@ async function nativeLimit(f: Fixture, store: JoinStore) {
 }
 
 const cells: readonly [string, () => Promise<void>][] = [
-  ["J11: lost Save ack survives restart; original successor is still exact after later Reg", () => using(crashAfterPublish)],
+  ["J11: lost Save ack survives restart; original successor is still exact after later Reg", () => using(crashAfterPublish, { duplicateWindow: 120_000_000_000 })],
   ["J11: uncertain marker acknowledgement cannot authorize any terminal send", () => using(lostMarker)],
   ["J11: revoke authority between the landed marker and actual terminal acceptance", () => using((f, s) => loseAuthority(f, s, false))],
   ["J11: expire authority between the landed marker and actual terminal acceptance", () => using((f, s) => loseAuthority(f, s, true))],
