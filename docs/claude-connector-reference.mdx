@@ -1213,7 +1213,10 @@ the final response has not reached the transcript within the hook's wait, has no
 out when only some of a run's responses report it, so a run in which only some responses used extended
 thinking has no `reasoningTokens`. The usage of a response written as several entries is the same on
 every entry (measured on 32,072 of 32,072 such responses), and the last entry is the one read. The `model`
-names the model only: anything before its last `/` is dropped.
+is cut at its last `/` and published only when it is a name of a public model family that the
+connector's closed list knows, so a deployment name, a gateway alias or an inference profile id is
+left out and the counts stay. The rule recognises names and does not prove the provider, and a new
+model whose family or word is not on the list is reported without a model until a release adds it.
 
 **A tool call shows while it runs.** Claude Code writes its transcript on a 100 ms timer, so its
 `PreToolUse` hook runs before the call it announces is on disk, and no hook follows until the tool

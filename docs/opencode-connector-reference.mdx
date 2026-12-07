@@ -497,8 +497,11 @@ Four things are specific to OpenCode and worth knowing before you read a stream:
   for it, when a step that had begun had not reported (a step begins at its first streamed text or its
   first record, and its counts are read from the message list once the step is marked completed), when
   its last step ended in a tool call, and for a run that was already open when the seat restarted. The
-  `model` is `<provider>/<model>` cut at its last `/`, so it names the model only. OpenCode 1.x reports
-  no usage.
+  `model` is `<provider>/<model>` cut at its last `/` and published only when it is a name of a public
+  model family that the connector's closed list knows, so a deployment name or a gateway alias is left
+  out and the counts stay. The rule recognises names and does not prove the provider, and a new model
+  whose family or word is not on the list is reported without a model until a release adds it.
+  OpenCode 1.x reports no usage.
 - **`/new` starts a new thread on the same channel.** OpenCode can hold several sessions in one
   process, and `/new` is a context reset that keeps the mesh identity. Each session publishes under
   its own thread id on the one `events.<owner>.<actor>` channel. Before the switch, the session you
