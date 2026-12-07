@@ -225,6 +225,10 @@ steps `stage-install`, `stage-verify`, `stage-retain`, `stage-preinstall` and `s
 `replacement-prep`, `snapshot`, `install`, `reconcile`, `activation`, `cleanup` and `rollback`. A step the
 update did not reach is 0. It is written after the update saves its own result, on success and on failure, and
 a failure to write it never fails the update.
+The record also holds `partsMs`, the milliseconds spent in named pieces of two steps: `archives-view` and `archives-cache` inside
+`archives` (the target release's check; the check of the release being left is not timed), and `reconcile-seed`, `reconcile-verify`, `reconcile-refresh` and `reconcile-replay` inside `reconcile`. A piece can lie
+inside another, so they are not summed. `reconcile-verify` runs inside `reconcile-seed`. `reconcile-replay` is the operator extension update on every platform: on Windows it runs before the connector refresh, and elsewhere after it.
+`snapshotEntries` counts the paths the snapshot copy visited, when the update took a snapshot.
 `cotal update --notify off` silences notices independently, and `--notify on` enables them.
 Both preferences can be read or changed even if the extension manifest is corrupt.
 Both `--auto` and `--notify` refuse `--on`, even with an empty value, without changing preferences.

@@ -16,7 +16,7 @@ import { readUpdatePending } from "../lib/update-pending.js";
 import { offlineRemovalNeedsCache } from "../lib/extension-remove-cache.js";
 import { assertSeedRemovalIdle, runSeed } from "../seed/reconcile.js";
 import { assertStageVerifier, createExtensionScratch, stageExtensions } from "../lib/extension-stage.js";
-import { connectorConfigDir, connectorInventoryOrigin, copyConnectorTree, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, withConnectorWrite } from "@cotal-ai/workspace";
+import { connectorConfigDir, connectorInventoryOrigin, copyConnectorTree, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, startUpdatePart, withConnectorWrite } from "@cotal-ai/workspace";
 import { extensionInventoryNote } from "../lib/version.js";
 import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, ExtensionLoadError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
 import { displayCmd, displayRemedy, selfArgv } from "../lib/self-exec.js";
@@ -444,6 +444,7 @@ async function installExtensionSetOnCopy(
   const stage = stageExtensions();
   const manifestBefore = loadExtensionsManifest();
   const closing: string[] = [];
+  let endVerify = (): void => {};
   const originalConfig = process.env.XDG_CONFIG_HOME;
   let interrupted = false;
   const interrupt = (): void => { interrupted = true; };
@@ -534,6 +535,7 @@ async function installExtensionSetOnCopy(
       }
     }
     const invocation = requests.length > 1 || opts?.isolate ? selfArgv() : undefined;
+    endVerify = startUpdatePart("reconcile-verify");
     for (const request of requests) {
       if (!invocation) {
         closing.push(...await verifyCandidate(request.pkg, request.spec, stage.prefix, loadExtensionsManifest().extensions, request.source === "seeded", false, console.error));
@@ -547,6 +549,7 @@ async function installExtensionSetOnCopy(
       if (child.status !== 0) throw new Error(`extension set verification failed for ${request.pkg}: ${child.stderr || child.error?.message || child.status}`);
       if (child.stdout) closing.push(child.stdout.trimEnd());
     }
+    endVerify();
     // The verifiers wrote one complete inventory inside the stage. Rebind every retained package,
     // including packages not changed by this pass, just as each former individual add did.
     linkExtensionPeers(loadExtensionsManifest().extensions, requests[0]!.pkg, console.error);
@@ -571,6 +574,7 @@ async function installExtensionSetOnCopy(
     stage.promote();
     for (const line of closing) announce(line);
   } finally {
+    endVerify();
     process.off("SIGINT", interrupt); process.off("SIGTERM", interrupt);
     if (originalConfig === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = originalConfig;
