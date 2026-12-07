@@ -533,6 +533,29 @@ for (const [name, outcome, type, terminal] of [["failed", "failed", "session.com
   s.close();
 }
 
+// ---- Point 2 across a restart: the interrupt closed run 1, the seat restarts, and the held record is still
+// in the journal with its stamp. It must not be published in run 2 either.
+{
+  const s = await seat();
+  s.list.push(user(s, 1), step(s, 2, "before"));
+  await s.pump();
+  const c = s.feed("session.compaction.started", { reason: "auto" }, undefined, false);
+  await s.quiet();
+  await s.interrupt();
+  await s.restart();
+  s.list_compaction(c);
+  s.list.push(user(s, 20), step(s, 21, "the next turn"), idle(s));
+  await s.pump();
+  const runs: string[][] = [];
+  for (const e of flat(s.frames)) {
+    if (e.type === "RUN_STARTED") runs.push([]);
+    if (e.type === "CUSTOM") runs.at(-1)?.push(label(e));
+  }
+  check("a held compaction record, the seat restarted after the run closed: the record is not published in the next run",
+    !runs.slice(1).some((r) => r.length > 0), runs);
+  s.close();
+}
+
 // ---- Across a restart nothing about compaction is stored, so the guarantee is the narrow one.
 {
   const s = await inTurn();
@@ -560,6 +583,6 @@ for (const [name, outcome, type, terminal] of [["failed", "failed", "session.com
   s.close();
 }
 
-const EXPECTED = 31;
+const EXPECTED = 32;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
