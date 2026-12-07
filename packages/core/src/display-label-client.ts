@@ -1,11 +1,12 @@
 import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { bearerExpiryMs, decodeBearerPrincipal } from "./endpoint-dial.js";
-import { DISPLAY_LABEL_PURGE, DISPLAY_LABEL_SERVICE_UPDATE } from "./display-label-commands.js";
+import { DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, DISPLAY_LABEL_SERVICE_UPDATE } from "./display-label-commands.js";
 import { DISPLAY_LABEL_CONTRACTS, type DisplayLabelEditData, type DisplayLabelListData } from "./display-label-contract.js";
 import type { EpAttributedReply } from "./endpoint-call.js";
 import { EpEnvelopeError } from "./endpoint-error.js";
 import { DISPLAY_LABEL_COMMANDS, TAGS_CAPABILITY } from "./endpoint-grants.js";
-import { describeEndpoint, invokeCommand, resolveService } from "./endpoint-invoke.js";
+import { invokeCommand, resolveService } from "./endpoint-invoke.js";
+import type { ResolvedCommand } from "./endpoint-caller.js";
 import { assertLifecycleToken, AUTH_ENDPOINT, type EpCaller } from "./endpoint-subjects.js";
 import { registryListingCaller } from "./registry-client.js";
 import { connectOperation } from "./standalone-connect.js";
@@ -24,6 +25,13 @@ function purgeCaller(bearer: string): EpCaller {
   return { owner, actor, uid: assertLifecycleToken(act?.lifecycleUid ?? "", "display label purge lifecycle") };
 }
 
+function assertSupportedContract(declared: ResolvedCommand, command: keyof typeof DISPLAY_LABEL_CONTRACTS, capability: string) {
+  const expected = DISPLAY_LABEL_CONTRACTS[command];
+  if (declared.targeted || declared.class !== "ephemeral" || declared.capability !== capability ||
+    declared.contract.input.closureDigest !== expected.input.closureDigest || declared.contract.output.closureDigest !== expected.output.closureDigest)
+    throw new EpEnvelopeError("failed-precondition", "The auth service offers an unsupported display label contract.", undefined, "not-executed");
+}
+
 export async function purgeDisplayLabelsOnAuth(nc: NatsConnection, opts: {
   servers: string; space: string; tls?: boolean; channel: string; bearer: string; sentinelCreds?: string;
   labelDiscoveryBearer?: string;
@@ -37,22 +45,21 @@ export async function purgeDisplayLabelsOnAuth(nc: NatsConnection, opts: {
       discovery = await connectOperation(opts.servers, { ...opts, bearer: opts.labelDiscoveryBearer }, { reconnect: false });
     }
     let issued;
-    let described;
+    let service;
     try {
       issued = await registryListingCaller(nc, space, caller, { connId, exp: bearerExpiryMs(bearer) / 1000 });
       if (discovery === nc && !issued)
         throw new EpEnvelopeError("unimplemented", "The auth service does not offer display labels.");
-      described = await describeEndpoint(discovery, space, AUTH_ENDPOINT, discovery === nc ? issued! : caller);
+      service = await resolveService(discovery, space, AUTH_ENDPOINT, discovery === nc ? issued! : caller,
+        { commands: [DISPLAY_LABEL_PURGE], optionalCommands: [DISPLAY_LABEL_PURGE] });
     } finally { if (discovery !== nc) await discovery.close(); }
-    const { answer, responder } = described;
-    if (!answer.descriptor.clusters.some(cluster => cluster.commands.includes(DISPLAY_LABEL_PURGE)))
+    const declared = service.commands.get(DISPLAY_LABEL_PURGE);
+    if (!declared)
       throw new EpEnvelopeError("unimplemented", "The auth service does not offer display labels.");
+    assertSupportedContract(declared, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE);
     if (!issued) throw new EpEnvelopeError("permission-denied", "You are not authorized to purge that channel.");
-    const command = DISPLAY_LABEL_PURGE;
-    const service = { endpoint: AUTH_ENDPOINT, owner: answer.descriptor.owner, caller, responder,
-      commands: new Map([[command, { command, contract: DISPLAY_LABEL_CONTRACTS[command], class: "ephemeral", capability: "admin", targeted: false, modes: [] }]]) };
     invoked = true;
-    const { reply } = await invokeCommand(nc, space, service, command, { channel }, { caller: issued, noInstanceRepair: true });
+    const { reply } = await invokeCommand(nc, space, service, DISPLAY_LABEL_PURGE, { channel }, { caller: issued, noInstanceRepair: true });
     if (!reply.ok) {
       const outcome = reply.error.outcome ?? "unknown";
       throw new ChannelLabelPurgeError(outcome, reply.error.code, outcome === "unknown"
@@ -86,10 +93,7 @@ export async function resolveDisplayLabelCall<Action extends keyof typeof DISPLA
   const declared = service.commands.get(command);
   if (!declared)
     throw new EpEnvelopeError("unimplemented", DISPLAY_LABEL_SERVICE_UPDATE, undefined, "not-executed");
-  const expected = DISPLAY_LABEL_CONTRACTS[command];
-  if (declared.targeted || declared.class !== "ephemeral" || declared.capability !== TAGS_CAPABILITY ||
-    declared.contract.input.closureDigest !== expected.input.closureDigest || declared.contract.output.closureDigest !== expected.output.closureDigest)
-    throw new EpEnvelopeError("failed-precondition", "The auth service offers an unsupported display label contract.", undefined, "not-executed");
+  assertSupportedContract(declared, command, TAGS_CAPABILITY);
   const exp = bearerExpiryMs(credential.bearer) / 1000;
   const caller = await registryListingCaller(nc, space, credential.caller, { connId: credential.connId, exp }, Math.min(3000, remaining()))
     .catch((error: unknown) => {

@@ -23,6 +23,7 @@ import { openAuthorityClient } from "../src/authority-client.js";
 import { loadAuthServiceInfo, loadCalloutAuth, loadServiceKeys } from "../src/store.js";
 import { approveDevice } from "./_device-approval.js";
 import { checkDisplayLabelBrokerFaults } from "./_display-label-broker-faults.js";
+import { checkDisplayLabelClientRefusals } from "./_display-label-client-checks.js";
 import { checkOlderDisplayLabelService } from "./_display-label-older-service.js";
 import { brokerDenied, callLabelPurge, checkLabelPurgeCommand } from "./_display-label-purge.js";
 
@@ -418,7 +419,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase === "paired" ? 26 : backupCase ? 4 : 172;
+const expected = backupCase === "paired" ? 26 : backupCase ? 4 : 175;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -501,6 +502,7 @@ async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check, home, cli, cliWith);
   await checkOlderDisplayLabelService({ releasedBin: await installRelease(), root: join(temp, "released"),
     home, env, idpUrl: base, origin, sub: alpha.sub, cli, check: suite.check });
+  await checkDisplayLabelClientRefusals(suite.check);
 }
 
 /** The published package that predates display labels, installed as scripts/aged-upgrade-fixture.mjs installs one. */
