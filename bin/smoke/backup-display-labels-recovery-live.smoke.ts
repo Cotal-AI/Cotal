@@ -555,6 +555,57 @@ async function activeRunning(): Promise<void> {
   pass("an earlier release's owed seal is made at the next cold start, not by a second up while its mesh runs");
 }
 
+const members = (journal: Journal | undefined) => {
+  const launch = launchOf(journal);
+  return `${journal?.state}: ${JSON.stringify({ displayLabelCut: launch?.displayLabelCut, displayLabelState: launch?.displayLabelState, displayLabelSealOwed: launch?.displayLabelSealOwed, beganInEarlierRelease: launch?.beganInEarlierRelease })}`;
+};
+
+/** An earlier release's attempt whose adopted listener dies before the attempt reaches active. */
+async function owedThenRecovered(): Promise<void> {
+  const first = invoke(["up", "--restore", absentArtifact(), "--detach"], { COTAL_SMOKE_EXIT_AFTER_RESTORE_LISTENER_BIND: "1" });
+  assert.equal(first.status, 86, output(first));
+  asEarlierRelease();
+  console.log(`  · bound listener, earlier release: ${members(readMaintenanceJournal(root))}`);
+  const preload = join(root, "stop-after-owed.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (to === ${JSON.stringify(journalPath)} && JSON.parse(fs.readFileSync(to, 'utf8')).launch.displayLabelSealOwed === true) process.kill(process.pid, 'SIGTERM');
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const adopting = invoke(["up"], {}, preload);
+  assert.ok(adopting.status === 143 || adopting.signal === "SIGTERM", `status ${adopting.status} signal ${adopting.signal}\n${output(adopting)}`);
+  const owing = readMaintenanceJournal(root);
+  assert.ok(owing?.state === "commit-intent" && owing.listenerProof && owing.launch.displayLabelSealOwed === true);
+  console.log(`  · adopted, then the attempt was stopped before active: ${members(owing)}`);
+  process.kill(owing.listenerProof.processOwner.pid, "SIGKILL");
+  for (let waited = 0; (await isReachable(server)) && waited < 100; waited++) await new Promise((done) => setTimeout(done, 100));
+  assert.equal(await isReachable(server), false, "the adopted listener is gone");
+  const replaced = invoke(["up", "--detach"]);
+  assert.equal(replaced.status, 0, output(replaced));
+  console.log(`  · up replaced the dead listener: ${members(readMaintenanceJournal(root))}`);
+  assert.equal(readMaintenanceJournal(root)?.state, "active");
+  must("down", "--yes");
+  const results = [1, 2].map((time) => {
+    const result = invoke(["up", "--detach"]);
+    console.log(`  · restart ${time}: exit ${result.status}: ${output(result).trim().split("\n").slice(-2).join(" | ")}`);
+    console.log(`  · journal after restart ${time}: ${members(readMaintenanceJournal(root))}`);
+    return result;
+  });
+  for (const result of results) assert.equal(result.status, 0, output(result));
+  await assertSealedEmptyAndRecorded();
+  const done = readMaintenanceJournal(root);
+  assert.equal(launchOf(done)!.displayLabelSealOwed, undefined, "no owed mark beside a recorded cut");
+  must("down", "--yes");
+  must("up", "--detach");
+  await assertSealedEmptyAndRecorded();
+  assert.equal(launchOf(readMaintenanceJournal(root))!.displayLabelSealOwed, undefined);
+  pass("an owed mark does not outlive the earlier-release seal recorded beside it, and later starts succeed");
+}
+
 const MODES: Record<string, [() => Promise<void>, number]> = {
   "--order-no-mark-only": [orderNoSpawnMark, 1],
   "--order-watchdog-only": [orderWatchdogAlive, 1],
@@ -568,6 +619,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--degraded-replaced-only": [degradedReplaced, 1],
   "--owed-replaced-only": [owedReplaced, 1],
   "--active-running-only": [activeRunning, 2],
+  "--owed-then-recovered-only": [owedThenRecovered, 1],
 };
 
 try {
