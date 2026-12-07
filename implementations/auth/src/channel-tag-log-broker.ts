@@ -248,6 +248,7 @@ export async function provisionRequestLog(options: RequestLogConnection, head: R
       { kind: "genesis", epoch: connection.epoch }, 1, connection.placement.incarnation, undefined, "")) {
     throw new ChannelTagStoreUnavailable("invalid first-use genesis");
   }
+  if (!decodeRegistrationHead(Buffer.from(JSON.stringify(head)), head.space, 1)?.indexProved) throw new ChannelTagStoreUnavailable("invalid first-use genesis");
   boundEnvelope(connection, limits);
   if (!options.proofs.witness.claim(connection.placement)) throw new ChannelTagStoreUnavailable("independent first-use claim unproved");
   try {

@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { ChannelTagDecisionEvidence } from "./channel-tag-gates.js";
 import { isChannelTagName, isChannelTagValue } from "./channel-tag-input.js";
-import { isAgentId, isPersonId, nonempty, type AbandonedAppend, type ChannelTagEntryStore, type PersonId, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
+import { isAgentId, isPersonId, nonempty, type AbandonedAppend, type ChannelTagEntryStore, type PersonId, type Registration, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
 import { isRuleId, tagPolicyRevision, type StoredTagTerminal } from "./channel-tag-terminal.js";
 import { appendRequestLog, ChannelTagStoreUnavailable, inspectRequestLog, logTime, openRequestLog, provisionRequestLog, readRequestLog,
   type RequestLogConnection, type RequestLogHistory } from "./channel-tag-log-broker.js";
@@ -29,7 +29,8 @@ type PolicyStoreOptions = SpaceStoreIdentity & RequestLogConnection & {
 
 type PrivateBinding = Pick<PolicyStoreOptions, "withExclusiveSelection" | "decisionEvidence"> & {
   identity: Readonly<SpaceStoreIdentity>;
-  commitRegisteredTagMutation?(snapshot: RegistrationSnapshot, key: string, terminal: StoredTagTerminal): ReturnType<typeof publishPreparedTerminal>;
+  commitRegisteredTagMutation?(snapshot: RegistrationSnapshot, key: string, terminal: StoredTagTerminal,
+    creator: { store: ChannelTagEntryStore; row: Registration }, currentOwner: () => string | null): ReturnType<typeof publishPreparedTerminal>;
   inspectSaveAttempt?(ticket: AbandonedAppend): Promise<"stored" | "excluded" | "unresolved">;
 };
 const stores = new WeakMap<ChannelTagEntryStore, PrivateBinding>();
@@ -45,6 +46,20 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
   const { historyProved, withExclusiveSelection, decisionEvidence, created } = options;
   const identity = Object.freeze({ ...bound.placement, created });
   const snapshots = new WeakMap<RegistrationSnapshot, RequestLogHistory>();
+  const readHistory = async () => {
+    const history = await readRequestLog(bound);
+    const snapshot = history.snapshot!;
+    if ((snapshot.head as RegistrationHead & { policyVersion?: unknown }).policyVersion !== 1) {
+      throw new Error("ChannelTagStoreUnsupported: the head lacks the private policy schema");
+    }
+    const revision = history.points.at(-1)!.revision;
+    if (revision !== null && history.points.some(point => point.revision !== null && (revision.length < point.revision.length
+      || revision.length === point.revision.length && revision < point.revision))) {
+      throw new ChannelTagStoreUnavailable("space revision rolled back within the pinned store");
+    }
+    snapshots.set(freezeJson(snapshot), history);
+    return history;
+  };
   const store: ChannelTagEntryStore = {
     preparedTerminals: true,
     epochProved() {
@@ -54,20 +69,7 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
         throw error;
       }
     },
-    async read() {
-      const history = await readRequestLog(bound);
-      const snapshot = history.snapshot!;
-      if ((snapshot.head as RegistrationHead & { policyVersion?: unknown }).policyVersion !== 1) {
-        throw new Error("ChannelTagStoreUnsupported: the head lacks the private policy schema");
-      }
-      const revision = history.points.at(-1)!.revision;
-      if (revision !== null && history.points.some(point => point.revision !== null && (revision.length < point.revision.length
-        || revision.length === point.revision.length && revision < point.revision))) {
-        throw new ChannelTagStoreUnavailable("space revision rolled back within the pinned store");
-      }
-      snapshots.set(freezeJson(snapshot), history);
-      return snapshot;
-    },
+    async read() { return (await readHistory()).snapshot!; },
     historyProved(snapshot) {
       logTime(bound);
       return snapshots.has(snapshot) && historyProved(snapshot);
@@ -88,27 +90,44 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
           return appendRequestLog(bound, history, head, { kind: "registration", epoch: bound.epoch, ref: row.attempt }, undefined, row);
         }
         if (row.terminal && row.terminal.kind !== "stored") {
-          const result = await publishPreparedTerminal(bound, history, head, key, row, false);
+          const result = await publishPreparedTerminal(bound, history, head, key, row, false, historyProved);
           return result === "oversize" ? "unavailable" : result;
         }
       }
       throw new Error("ChannelTagTransitionUnproved: immutable registration or terminal");
     },
-    recover: abandoned => recoverRequestLog(bound, abandoned),
+    async recover(abandoned) {
+      try {
+        if (!store.historyProved((await readHistory()).snapshot!)) return "owed";
+      } catch (error) {
+        if (error instanceof ChannelTagStoreUnavailable) return "owed";
+        throw error;
+      }
+      return recoverRequestLog(bound, abandoned, historyProved);
+    },
   };
   await store.read();
   const binding: PrivateBinding = { identity, withExclusiveSelection, decisionEvidence };
   if (options.privateSave === true) {
-    binding.commitRegisteredTagMutation = async (snapshot, key, terminal) => {
+    const commit = async (snapshot: RegistrationSnapshot, key: string, terminal: StoredTagTerminal) => {
       const history = snapshots.get(snapshot);
       if (!history || !store.historyProved(snapshot)) return "unavailable";
       await inspectRequestLog(bound);
       const head = tagSaveHead(snapshot.head, key, terminal);
       if (!head) throw new Error("ChannelTagTransitionUnproved: cannot save this registration");
-      return publishPreparedTerminal(bound, history, head, key, head.registrations[key]!, false);
+      return publishPreparedTerminal(bound, history, head, key, head.registrations[key]!, false, historyProved);
+    };
+    binding.commitRegisteredTagMutation = async (snapshot, key, terminal, creator, currentOwner) => {
+      const original = snapshot.head.registrations[key];
+      if (original) {
+        const { stop: _stop, decision: _decision, terminal: _terminal, ...registration } = original;
+        if (creator.store === store && isDeepStrictEqual(registration, creator.row) && currentOwner() === original.owner) return commit(snapshot, key, terminal);
+      }
+      throw new Error("ChannelTagCreatorUnproved: the Save commit needs the first creator's proof and the current owner");
     };
     binding.inspectSaveAttempt = async ({ key, attempt }) => {
-      const { rows, snapshot, points } = await readRequestLog(bound);
+      const { rows, snapshot, points } = await readHistory();
+      if (!store.historyProved(snapshot!)) return "unresolved";
       const row = snapshot?.head.registrations[key], allocation = rows.get(attempt);
       const marker = allocation?.marker;
       if (row?.attempt !== attempt || allocation?.key !== key || marker?.kind !== "prepare-save") return "unresolved";

@@ -215,7 +215,7 @@ async function stageDecision(original: Registered, cut: GateCut, proof: CreatorP
     const work = buildTagSaveWork(ready.analysis, controls, assurance, guarantee);
     if (proposal && work && isDeepStrictEqual(proposal.audit.before, before)) {
       const chosen: StoredTagTerminal = { ...projected, kind: "stored", ...proposal, work };
-      const result = await commit(final.snapshot, original.key, chosen).catch((cause: unknown) => {
+      const result = await commit(final.snapshot, original.key, chosen, proof, currentOwner).catch((cause: unknown) => {
         if (cause instanceof ChannelTagStoreUnavailable) return "unknown" as const;
         throw cause;
       });

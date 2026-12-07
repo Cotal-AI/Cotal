@@ -1,8 +1,19 @@
 import assert from "node:assert/strict";
-import { decide, memberKey, person, pin } from "./_channel-tag-decision-fixture.js";
+import { randomUUID } from "node:crypto";
+import { firstCreatorProof } from "../src/channel-tag-entry.js";
+import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
+import { proposeTagSave } from "../src/channel-tag-save-records.js";
+import { recoverChannelTagEntries, type RegistrationSnapshot } from "../src/channel-tag-store.js";
+import type { StoredTagTerminal } from "../src/channel-tag-terminal.js";
+import { decide, fixture, memberKey, operationId, person, pin, policyModule, reply, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
+import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
 import { neutralSave } from "./_channel-tag-save-process.js";
+import { eventHeader, retained } from "./_channel-tag-saved-request.js";
+
+const previousRevision = "9007199254740992";
+const nextRevision = "9007199254740994";
 
 async function landedSaveStaysSilent(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const variant of ["visible", "hidden", "left"] as const) {
@@ -28,8 +39,155 @@ async function landedSaveStaysSilent(broker: HostedAuthFixture, account: HostedA
   }
 }
 
+async function recoveryNeedsHistory(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const f = await fixture(broker, account, { capacity: 1 });
+  try {
+    const original = await f.register();
+    const before = await f.read();
+    f.loseOwner();
+    assert.deepEqual(await decide(f, original, await pin(f)), { kind: "unresolved", application: reply(original.transportId, "U") });
+    f.withholdHistory();
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
+    assert.deepEqual(await f.read(), before, "recovery without proved history appends nothing");
+    f.restoreHistory();
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
+    assert.equal((await f.read()).position, before.position + 3);
+  } finally { await f.close(); }
+}
+
+async function recoveryNeedsOrder(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const variant of ["rollback", "policy-version"] as const) {
+    const g = await fixture(broker, account);
+    try {
+      await g.register();
+      g.loseOwner();
+      if (variant === "rollback") {
+        await g.editFixtureHead(head => ({ ...head, policy: { ...head.policy as object, revision: nextRevision } }));
+        await g.editFixtureHead(head => ({ ...head, policy: { ...head.policy as object, revision } }));
+      } else {
+        await g.editFixtureHead(head => ({ ...head, policyVersion: 2 }));
+      }
+      const edited = await g.read();
+      const recovery = recoverChannelTagEntries(g.authority.store, { owner: g.authority.owner });
+      if (variant === "rollback") assert.equal(await recovery, "owed");
+      else await assert.rejects(() => recovery, /ChannelTagStoreUnsupported/);
+      assert.deepEqual(await g.read(), edited, `${variant}: recovery appends nothing`);
+    } finally { await g.close(); }
+  }
+}
+
+async function terminalNeedsProof(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const f = await fixture(broker, account);
+  try {
+    const original = await f.register(person, previousRevision);
+    const before = await f.read(), basis = await pin(f);
+    const nc = f.writer.nc, request = nc.request;
+    let terminalSends = 0;
+    nc.request = async function(subject, data, options) {
+      const transition = options?.headers?.get(eventHeader)?.split(":", 1)[0];
+      if (subject === f.subject && transition === "terminal") terminalSends++;
+      const ack = await request.call(this, subject, data, options);
+      if (subject === f.subject && transition === "prepare") f.withholdHistory();
+      return ack;
+    };
+    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") }); }
+    finally { nc.request = request; }
+    assert.equal(terminalSends, 0, "history withdrawn after the marker: no terminal is sent");
+    assert.deepEqual(await f.read(), { ...before, position: before.position + 1 });
+    const [marker] = await retained(f, before.position + 1);
+    assert.equal(marker?.header?.get(eventHeader)?.split(":", 1)[0], "prepare");
+  } finally { await f.close(); }
+}
+
+async function seamNeedsCreator(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { f } = await effectFixture(broker, account, neutralSave);
+  try {
+    const first = await f.register(person, "7");
+    const second = await f.register(person, "7", "team:eng", operationId.replace(/1$/, "2"));
+    const basis = await pin(f);
+    const binding = pinnedChannelTagAuthority(basis!);
+    assert(binding?.commitRegisteredTagMutation && f.pinnedStore);
+    const snapshot = await f.pinnedStore.read();
+    assert(snapshot);
+    const row = snapshot.head.registrations[second.key]!;
+    const proposal = proposeTagSave(snapshot.head, row, 1000, undefined)!;
+    const terminal: StoredTagTerminal = { kind: "stored", phase: "projected", at: 1000, predecessor: snapshot.revision, revision: "7", ceiling: "cap-2", ...proposal,
+      work: { gains: [], losses: [], controls: [], native: [], charges: { member: null, outside: null } } };
+    const before = await f.read();
+    const own = firstCreatorProof(second), foreign = firstCreatorProof(first);
+    assert(own && foreign);
+    const owner = () => f.authority.owner;
+    await assert.rejects(() => binding.commitRegisteredTagMutation!(snapshot, second.key, terminal, foreign, owner), /ChannelTagCreatorUnproved/);
+    await assert.rejects(() => binding.commitRegisteredTagMutation!(snapshot, second.key, terminal, own, () => null), /ChannelTagCreatorUnproved/);
+    assert.deepEqual(await f.read(), before, "another registration's proof or a lost owner appends nothing");
+    assert.equal(await binding.commitRegisteredTagMutation(snapshot, second.key, terminal, own, owner), "landed");
+    assert.equal((await f.read()).position, before.position + 2);
+  } finally { await f.close(); }
+}
+
+async function inspectNeedsProof(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { f } = await effectFixture(broker, account, neutralSave);
+  try {
+    assert(policyModule);
+    const original = await f.register(person, "7");
+    const basis = await pin(f);
+    const binding = pinnedChannelTagAuthority(basis!);
+    assert(binding?.inspectSaveAttempt);
+    const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
+    const nc = f.writer.nc, request = nc.request;
+    let marker: RegistrationSnapshot | undefined;
+    f.placementAuthority.beforeAccept = async cut => { if (cut.kind === "save") marker = await other.read(); };
+    nc.request = async function(subject, data, options) {
+      if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("save:")) {
+        assert(marker);
+        assert.equal(await other.append(marker, { ...marker.head, fence: marker.head.fence + 1 }), "landed");
+      }
+      return request.call(this, subject, data, options);
+    };
+    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") }); }
+    finally { nc.request = request; }
+    const ticket = f.abandoned[0]!;
+    const after = await f.read();
+    assert.equal(await binding.inspectSaveAttempt(ticket), "excluded");
+    f.withholdHistory();
+    assert.equal(await binding.inspectSaveAttempt(ticket), "unresolved");
+    assert.equal(await binding.inspectSaveAttempt({ ...ticket, basis: after.position + 5 }), "unresolved");
+    assert.deepEqual(await f.read(), after);
+    f.restoreHistory();
+    assert.equal(await binding.inspectSaveAttempt(ticket), "excluded");
+  } finally { await f.close(); }
+}
+
+async function genesisPreflight(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const f: Fixture = await fixture(broker, account);
+  try {
+    assert(policyModule);
+    const before = await f.read();
+    const limits = { maxMessages: 64, maxBytes: 48 * 1024 * 1024, maxMessageSize: 512 * 1024 };
+    const placement = new RequestFixtureAuthority(limits);
+    const incarnation = randomUUID(), space = `${f.openOptions.space}-genesis`;
+    const init = { ...f.openOptions, space, incarnation, proofs: { authority: placement, witness: placement.witness }, ...f.writer };
+    const seed = { ...before.head, space, incarnation };
+    const stream = `KV_cotal_tag_operations_${space}`, subject = `$KV.cotal_tag_operations_${space}.entry.v1`;
+    for (const unreadable of [{ ...seed, v: 2 }, { ...seed, members: [] }, { ...seed, agents: [] }]) {
+      await assert.rejects(() => policyModule!.provisionChannelTagPolicyStore(init, unreadable as unknown as typeof seed, limits), /invalid first-use genesis/);
+      await assert.rejects(() => f.manager.streams.info(stream), /stream not found/i);
+    }
+    await policyModule.provisionChannelTagPolicyStore(init, seed, limits);
+    const genesis = await f.manager.streams.getMessage(stream, { last_by_subj: subject });
+    assert.deepEqual({ position: genesis?.seq, head: genesis?.json() }, { position: 1, head: seed });
+    await f.manager.streams.delete(stream);
+  } finally { await f.close(); }
+}
+
 export function joinedDefectCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
   return [
     ["P1 a landed Save is returned as stored only with a replied application", () => landedSaveStaysSilent(broker, account)],
+    ["P1 recovery needs proved history", () => recoveryNeedsHistory(broker, account)],
+    ["P1 recovery needs the pinned revision order and the policy version", () => recoveryNeedsOrder(broker, account)],
+    ["P1 a prepared terminal is not sent once history is no longer proved", () => terminalNeedsProof(broker, account)],
+    ["P1 the Save commit seam refuses another registration's creator proof", () => seamNeedsCreator(broker, account)],
+    ["P1 inspecting a Save attempt needs proved history", () => inspectNeedsProof(broker, account)],
+    ["P1 an unreadable genesis is refused before the first-use claim", () => genesisPreflight(broker, account)],
   ] as const;
 }
