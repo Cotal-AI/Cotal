@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
+import { renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, hasReadableEmptyInventory, occupiedUpdateReceipt, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -127,6 +127,7 @@ const updatingCheckMessage = "An app update or move is already in progress.";
 let nextAppApplyTick = 0;
 let appliedUpdate: AppUpdateReceipt | undefined;
 let retriedOccupiedUpdate: AppUpdateReceipt | undefined;
+let automaticAgentWait: { version: string; retried: boolean } | undefined;
 let serviceStatus: Record<string, unknown> | undefined;
 /** One status read has completed, answered or failed, which includes the app's own cut-off of a read that never returned. */
 let statusReadDone = false;
@@ -202,19 +203,14 @@ function renderConnectionTitle(title: string, surface: SurfaceState): void {
   mark.textContent = title.slice(start, start + phrase.length);
   node.replaceChildren(title.slice(0, start), mark, title.slice(start + phrase.length));
 }
-function occupiedUpdateReadyToRetry(): AppUpdateReceipt | undefined {
-  const receipt = appliedUpdate;
-  if (appPlatform !== "win32" || !windowHidden || receipt?.phase !== "failed" || receipt.code !== 20 ||
-      receipt === retriedOccupiedUpdate || receipt.target !== appUpdate?.version || deferredStatus !== undefined || serviceStatus?.state !== "ready") return;
-  // Keep the latest accepted inventory while the window is visible; a newer
-  // non-empty or unreadable frame supersedes the earlier empty observation.
-  const rows = serviceStatus.agents;
-  // Match native admission: every listed seat counts, and unreadable inventory is not empty.
-  if (Array.isArray(rows) && rows.every(row => row?.state === "read" && Array.isArray(row.agents) && row.agents.length === 0)) return receipt;
+function occupiedUpdateReadyToRetry(): AppUpdateReceipt | string | undefined {
+  if (appPlatform !== "win32" || !windowHidden || deferredStatus !== undefined || !hasReadableEmptyInventory(serviceStatus)) return;
+  if (automaticAgentWait && !automaticAgentWait.retried && automaticAgentWait.version === appUpdate?.version) return automaticAgentWait.version;
+  return occupiedUpdateReceipt(appliedUpdate, retriedOccupiedUpdate, appUpdate?.version);
 }
 async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   const earlyRetry = explicit ? undefined : occupiedUpdateReadyToRetry();
-  if (tick && !earlyRetry && Date.now() < nextAppApplyTick) return;
+  if ((tick || !explicit && automaticAgentWait && automaticAgentWait.version === appUpdate?.version) && !earlyRetry && Date.now() < nextAppApplyTick) return;
   if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || (!explicit && autoUpdates !== true) || !appUpdate?.version || appUpdate.moveRequired) return;
   const previous = appUpdate;
   const retry = !explicit && tick && windowHidden && previous.phase === "failed" && previous.reasonCode === "status-timeout";
@@ -226,14 +222,18 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   // A choice made from the main-screen banner (Settings closed) gets its refusal on the main screen too.
   const fromBanner = explicit && !settingsOpen;
   try {
-    if (earlyRetry) retriedOccupiedUpdate = earlyRetry;
+    if (earlyRetry && typeof earlyRetry !== "string") retriedOccupiedUpdate = earlyRetry;
+    automaticAgentWait = typeof earlyRetry === "string" ? { version: earlyRetry, retried: true } : undefined;
     appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit });
+    if (!explicit && !earlyRetry && appPlatform === "win32" && appUpdate.reasonCode === "agents-running" && appUpdate.version) automaticAgentWait = { version: appUpdate.version, retried: false };
     if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `${appUpdateFailure(appUpdate.reason)} Choose Try again.` : appUpdate.reason, true);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (previous.reasonCode === "status-timeout" && appUpdate === previous) appUpdate = { ...previous, reason: message, reasonCode: undefined };
     text("settings-message", message); if (fromBanner) notice(message, true);
-  } finally { endProgress?.(); if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; appRetryRunning = false; showStage(stage); }
+  } finally { endProgress?.(); if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; appRetryRunning = false; showStage(stage);
+    if (automaticAgentWait && !automaticAgentWait.retried && !busy && !rowOperation && !selectionPending) applyPendingStatus(false);
+  }
 }
 async function chooseAppUpdate(): Promise<void> {
   if (appUpdate?.phase !== "download-failed" && (appUpdate?.phase !== "available" || updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate))) {
