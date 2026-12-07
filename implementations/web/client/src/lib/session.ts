@@ -24,6 +24,7 @@ import type { StoredMessage } from "../state/types.js";
 import { partsToText } from "./parts.js";
 import type { Status } from "./roster.js";
 import { hhmm } from "./time.js";
+import { compactionLineOf, compactionOf } from "./compaction.js";
 import { toolResultOf } from "./toolResult.js";
 
 export type TurnSource = "prompt" | "mesh" | "continuation" | "notification";
@@ -215,6 +216,9 @@ function flatten(frames: readonly SessionFrame[]): { flat: Flat[]; marked: boole
   const calls = new Map<string, ToolCall>();
   const pendingPayloads = new Map<string, { input?: string; result?: string; live: boolean }>();
   let marked = false;
+  /** The step each compaction attempt's end is drawn as, across frames: the reader rule of SPEC 13.19 lets a
+   *  completed or failed take over a skipped in place, and a second end draws nothing. */
+  const compactionEnds = new Map<string, { phase: string; label: { label: string } }>();
 
   const touch = (map: Map<string, Stream>, id: string, key: string, at: number | undefined, live: boolean): Stream => {
     const s = map.get(id);
@@ -355,6 +359,22 @@ function flatten(frames: readonly SessionFrame[]): { flat: Flat[]; marked: boole
               latest.failed = marker.isError === true;
               latest.live = latest.live && live;
             }
+            break;
+          }
+          const line = compactionLineOf(e);
+          if (line !== undefined) {
+            const m = compactionOf(e)!;
+            const had = m.phase === "started" ? undefined : compactionEnds.get(m.attemptId);
+            if (had !== undefined) {
+              if (had.phase === "skipped" && m.phase !== "skipped") {
+                had.label.label = line;
+                had.phase = m.phase;
+              }
+              break;
+            }
+            const item = { kind: "unknown" as const, key, label: line, ts: at };
+            if (m.phase !== "started") compactionEnds.set(m.attemptId, { phase: m.phase, label: item });
+            flat.push({ item, at, live });
             break;
           }
           flat.push({ item: { kind: "unknown", key, label: `Custom event ${str(e.name) === undefined ? "(unnamed)" : JSON.stringify(e.name)}`, ts: at }, at, live });

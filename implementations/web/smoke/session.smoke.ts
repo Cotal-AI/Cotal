@@ -715,8 +715,14 @@ ok("call state: idle and offline give no result", state(one(), { status: "idle" 
   const w = foldWork([frame("f1", [started(), marker("a", "started"), marker("a", "skipped")]), frame("f2", [marker("a", "completed"), finished()])], []);
   const labels = work(w.items);
   const unknown = w.items.flatMap((i) => (i.kind === "turn" ? i.steps : [i])).filter((x) => x.kind === "unknown").map((x) => (x as { label: string }).label);
-  ok("work: the markers of one compaction are drawn as one step across frames, which its completed has the last word on",
-    unknown.length === 1 && unknown[0] === "Context compaction: completed", { unknown, labels });
+  ok("work: a compaction is its start and one end across frames, and a completed takes over an earlier skipped in place",
+    unknown.join("|") === "context compaction started|context compacted", { unknown, labels });
+  const twice = foldWork([frame("f1", [started(), marker("b", "completed")]), frame("f2", [marker("b", "failed"), marker("b", "skipped"), finished()])], []);
+  const ends = twice.items.flatMap((i) => (i.kind === "turn" ? i.steps : [i])).filter((x) => x.kind === "unknown").map((x) => (x as { label: string }).label);
+  ok("work: a second end for one attempt draws nothing, and the first completed or failed stays", ends.join("|") === "context compacted", ends);
+  const malformed = foldWork([frame("f1", [started(), { type: "CUSTOM", name: "cotal.context.compaction", value: { attemptId: "c", phase: "completed" }, rawEvent: { x: 1 } }, finished()])], []);
+  ok("work: a marker that fails the closed shape stays the unknown custom event",
+    malformed.items.flatMap((i) => (i.kind === "turn" ? i.steps : [i])).filter((x) => x.kind === "unknown").map((x) => (x as { label: string }).label).join("|") === 'Custom event "cotal.context.compaction"');
 }
 
 console.log(`\nsession: ${cells - failed} of ${cells} cells green`);
