@@ -150,16 +150,30 @@ async function controllerAdmission(broker: HostedAuthFixture, account: HostedAut
   }
 }
 
-const privatePath = /(?:^|\/)channel-tag-[^/]+$/;
+const privatePath = /(?:^|\/)_?channel-tag-[^/]+$/;
 
-function nonLiteralLoad(text: string) {
+type Loads = { literals: string[]; computed: string[] };
+
+// Every call that loads a module by name: import(), require(), module.require(), createRequire(...)(), and a name bound to createRequire(...).
+function loads(text: string): Loads {
   const source = ts.createSourceFile("scan.ts", text, ts.ScriptTarget.Latest, true);
-  let found = false;
+  const found: Loads = { literals: [], computed: [] };
+  const requires = new Set<string>(["require"]);
+  const isCreateRequire = (node: ts.Node) => ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "createRequire";
+  const loader = (node: ts.CallExpression) => {
+    const callee = node.expression;
+    return callee.kind === ts.SyntaxKind.ImportKeyword || ts.isIdentifier(callee) && requires.has(callee.text)
+      || ts.isPropertyAccessExpression(callee) && callee.name.text === "require" || isCreateRequire(callee);
+  };
+  ts.forEachChild(source, function bind(node: ts.Node) {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && isCreateRequire(node.initializer)) requires.add(node.name.text);
+    ts.forEachChild(node, bind);
+  });
   const visit = (node: ts.Node) => {
-    if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword
-      || ts.isIdentifier(node.expression) && node.expression.text === "require")) {
+    if (ts.isCallExpression(node) && loader(node)) {
       const [target] = node.arguments;
-      if (!target || !ts.isStringLiteralLike(target)) found = true;
+      if (target && ts.isStringLiteralLike(target)) found.literals.push(target.text);
+      else found.computed.push(target?.getText(source) ?? "");
     }
     ts.forEachChild(node, visit);
   };
@@ -167,54 +181,105 @@ function nonLiteralLoad(text: string) {
   return found;
 }
 
+const resolved = ["main", "module", "browser", "types", "typings", "exports", "imports", "bin"];
+
 function manifestTargets(value: unknown): string[] {
   if (typeof value === "string") return [value];
   return value !== null && typeof value === "object" ? Object.values(value).flatMap(manifestTargets) : [];
 }
 
-export function privateReaches(files: readonly string[], read: (file: string) => string, manifest: { exports: unknown }) {
+const resolvedTargets = (manifest: unknown) => manifestTargets(Object.entries(manifest as Record<string, unknown>).filter(([field]) => resolved.includes(field)).map(([, value]) => value));
+
+// Static imports and re-exports, and every load by name; a computed load is flagged in the auth package, and elsewhere when its argument names a private file.
+export function privateReaches(files: readonly string[], read: (file: string) => string, manifests: Readonly<Record<string, unknown>>) {
   const reaches: string[] = [];
   let scanned = 0;
   for (const file of files) {
-    if (file.startsWith("implementations/auth/smoke/") || file.startsWith("implementations/auth/src/channel-tag-")) continue;
-    scanned++;
-    const text = read(file);
-    for (const { fileName } of ts.preProcessFile(text, true, true).importedFiles) if (privatePath.test(fileName)) reaches.push(`${file} -> ${fileName}`);
-    if (file.startsWith("implementations/auth/") && nonLiteralLoad(text)) reaches.push(`${file} -> non-literal load`);
+    if (file.startsWith("implementations/auth/smoke/")) continue;
+    const text = read(file), inAuth = file.startsWith("implementations/auth/"), own = file.startsWith("implementations/auth/src/channel-tag-");
+    const { literals, computed } = loads(text);
+    if (!own) {
+      scanned++;
+      const named = new Set([...ts.preProcessFile(text, true, true).importedFiles.map(({ fileName }) => fileName), ...literals]);
+      for (const fileName of named) if (privatePath.test(fileName)) reaches.push(`${file} -> ${fileName}`);
+    }
+    if (computed.some(argument => inAuth || /channel-tag-/.test(argument))) reaches.push(`${file} -> non-literal load`);
   }
-  for (const target of manifestTargets(manifest.exports)) if (privatePath.test(target)) reaches.push(`package.json -> ${target}`);
+  for (const [file, manifest] of Object.entries(manifests)) {
+    for (const target of resolvedTargets(manifest)) if (privatePath.test(target)) reaches.push(`${file} -> ${target}`);
+  }
   return { scanned, reaches };
 }
 
 function composition() {
-  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { exports: Record<string, unknown> };
-  assert.deepEqual(Object.keys(manifest.exports).sort(), [".", "./agent-bearer", "./provider"]);
   const root = fileURLToPath(new URL("../../../", import.meta.url));
-  const files = execFileSync("git", ["--no-pager", "ls-files", "-co", "--exclude-standard", "-z", "--", "*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs"],
+  const tracked = (...patterns: string[]) => execFileSync("git", ["--no-pager", "ls-files", "-co", "--exclude-standard", "-z", "--", ...patterns],
     { cwd: root, encoding: "utf8" }).split("\0").filter(Boolean);
+  const manifests = Object.fromEntries(tracked("package.json", "**/package.json").map(file => [file, JSON.parse(readFileSync(join(root, file), "utf8")) as unknown]));
+  const auth = manifests["implementations/auth/package.json"] as { exports: Record<string, unknown> };
+  assert.deepEqual(Object.keys(auth.exports).sort(), [".", "./agent-bearer", "./provider"]);
+  const files = tracked("*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs");
   assert(files.length > 1000, "the scan sees the repository");
-  const found = privateReaches(files, file => readFileSync(join(root, file), "utf8"), manifest);
+  const found = privateReaches(files, file => readFileSync(join(root, file), "utf8"), manifests);
   assert(found.scanned > 1000, "the scan reads the repository sources");
-  assert.deepEqual(found.reaches, [], "no service or package export reaches the private tag composition");
-  const samples: Record<string, string> = {
-    "implementations/auth/src/dynamic.ts": 'export const load = () => import("./x/channel-tag-policy.js");',
-    "implementations/auth/src/index.ts": 'export * from "./channel-tag-save-records.js";',
-    "implementations/manager/src/legacy.cjs": 'module.exports = require("./channel-tag-entry");',
-    "implementations/auth/src/computed.ts": "export const load = (name: string) => import(name);",
-    "implementations/auth/src/computed-require.ts": "export const load = (name: string) => require(name);",
-    "implementations/auth/src/clean.ts": 'import { x } from "./store.js"; export const y = x; export const z = import("./store.js");',
-    "implementations/auth/src/channel-tag-own.ts": 'export * from "./channel-tag-policy.js";',
-    "implementations/auth/smoke/own.smoke.ts": 'import "../src/channel-tag-policy.js";',
-  };
-  const manifestSample = { exports: { ".": { import: "./dist/index.js" }, "./provider": { types: "./dist/provider.d.ts", import: "./dist/channel-tag-policy.js" } } };
-  assert.deepEqual(privateReaches(Object.keys(samples), file => samples[file]!, manifestSample), { scanned: 6, reaches: [
+  assert(Object.keys(manifests).length > 30, "the scan reads every package manifest");
+  assert.deepEqual(found.reaches, [], "no service or package manifest reaches the private tag composition");
+  assertSamples();
+}
+
+const refused: Record<string, string> = {
+  "implementations/auth/src/dynamic.ts": 'export const load = () => import("./x/channel-tag-policy.js");',
+  "implementations/auth/src/index.ts": 'export * from "./channel-tag-save-records.js";',
+  "implementations/manager/src/legacy.cjs": 'module.exports = require("./channel-tag-entry");',
+  "implementations/auth/src/computed.ts": "export const load = (name: string) => import(name);",
+  "implementations/auth/src/computed-require.ts": "export const load = (name: string) => require(name);",
+  "implementations/auth/src/helper.ts": 'import { fixture } from "../smoke/_channel-tag-decision-fixture.js"; export const f = fixture;',
+  "implementations/auth/src/helper-export.ts": 'export { process } from "../smoke/_channel-tag-save-process.js";',
+  "implementations/manager/src/helper.ts": 'import "../../auth/smoke/_channel-tag-save-process.js";',
+  "implementations/auth/src/created.ts": 'import { createRequire } from "node:module"; export const x = createRequire(import.meta.url)("./channel-tag-policy.js");',
+  "implementations/auth/src/created-alias.ts": 'import { createRequire } from "node:module"; const load = createRequire(import.meta.url); export const x = load("./channel-tag-entry.js");',
+  "implementations/auth/src/created-computed.ts": 'import { createRequire } from "node:module"; export const x = (name: string) => createRequire(import.meta.url)(name);',
+  "implementations/auth/src/module-require.ts": 'export const x = module.require("../smoke/_channel-tag-join.js");',
+  "implementations/manager/src/computed-private.ts": "export const load = (name: string) => import(`../../auth/src/channel-tag-${name}.js`);",
+  "implementations/manager/src/created.ts": 'import { createRequire } from "node:module"; export const x = createRequire(import.meta.url)("../../auth/src/channel-tag-policy.js");',
+  "implementations/auth/src/channel-tag-loads.ts": "export const load = (name: string) => import(name);",
+};
+const passing: Record<string, string> = {
+  "implementations/auth/src/clean.ts": 'import { x } from "./store.js"; export const y = x; export const z = import("./store.js");',
+  "implementations/auth/src/created-clean.ts": 'import { createRequire } from "node:module"; export const x = createRequire(import.meta.url)("typescript");',
+  "implementations/manager/src/computed.ts": "export const load = (name: string) => import(name);",
+  "implementations/manager/src/created-computed.ts": 'import { createRequire } from "node:module"; export const x = (name: string) => createRequire(import.meta.url)(name);',
+  "implementations/auth/src/channel-tag-own.ts": 'export * from "./channel-tag-policy.js";',
+  "implementations/auth/src/channel-tag-own-load.ts": 'export const load = () => import("./channel-tag-policy.js");',
+  "implementations/auth/smoke/own.smoke.ts": 'import "../src/channel-tag-policy.js"; import "./_channel-tag-join.js";',
+};
+
+function assertSamples() {
+  const manifests = { "implementations/auth/package.json": { main: "./dist/index.js", exports: { ".": { import: "./dist/index.js" },
+    "./provider": { types: "./dist/provider.d.ts", import: "./dist/channel-tag-policy.js" } } },
+  "implementations/manager/package.json": { bin: { x: "../auth/dist/channel-tag-entry.js" } },
+  "implementations/web/package.json": { main: "./dist/index.js", scripts: { smoke: "tsx smoke/_channel-tag-join.ts" } } };
+  assert.deepEqual(privateReaches(Object.keys(refused), file => refused[file]!, manifests), { scanned: 14, reaches: [
     "implementations/auth/src/dynamic.ts -> ./x/channel-tag-policy.js",
     "implementations/auth/src/index.ts -> ./channel-tag-save-records.js",
     "implementations/manager/src/legacy.cjs -> ./channel-tag-entry",
     "implementations/auth/src/computed.ts -> non-literal load",
     "implementations/auth/src/computed-require.ts -> non-literal load",
-    "package.json -> ./dist/channel-tag-policy.js",
+    "implementations/auth/src/helper.ts -> ../smoke/_channel-tag-decision-fixture.js",
+    "implementations/auth/src/helper-export.ts -> ../smoke/_channel-tag-save-process.js",
+    "implementations/manager/src/helper.ts -> ../../auth/smoke/_channel-tag-save-process.js",
+    "implementations/auth/src/created.ts -> ./channel-tag-policy.js",
+    "implementations/auth/src/created-alias.ts -> ./channel-tag-entry.js",
+    "implementations/auth/src/created-computed.ts -> non-literal load",
+    "implementations/auth/src/module-require.ts -> ../smoke/_channel-tag-join.js",
+    "implementations/manager/src/computed-private.ts -> non-literal load",
+    "implementations/manager/src/created.ts -> ../../auth/src/channel-tag-policy.js",
+    "implementations/auth/src/channel-tag-loads.ts -> non-literal load",
+    "implementations/auth/package.json -> ./dist/channel-tag-policy.js",
+    "implementations/manager/package.json -> ../auth/dist/channel-tag-entry.js",
   ] });
+  assert.deepEqual(privateReaches(Object.keys(passing), file => passing[file]!, { "implementations/web/package.json": manifests["implementations/web/package.json"] }),
+    { scanned: 4, reaches: [] });
 }
 
 export const savedEffectCells = [
