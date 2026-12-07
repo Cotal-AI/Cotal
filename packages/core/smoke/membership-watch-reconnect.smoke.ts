@@ -12,8 +12,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
-import { CotalEndpoint, isReachable, membershipBucket, setupSpaceStreams, type MembershipChange } from "../src/index.js";
+import { connect, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
+import { Kvm } from "@nats-io/kv";
+import { CotalEndpoint, DEV_OWNER, isReachable, membershipBucket, newIdentity, principalKey, setupSpaceStreams, type MembershipChange } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -63,6 +64,16 @@ const newSpace = async (label: string): Promise<string> => {
   return space;
 };
 
+/** One member record under the key shape the real feed writes: `<owner>.<actor>`. */
+const putMember = async (space: string, key: string): Promise<void> => {
+  const nc = await connect({ servers: SERVERS });
+  try {
+    await (await new Kvm(nc).open(membershipBucket(space))).put(key, JSON.stringify({ live: ["ops"], durable: [], observedAt: Date.now() }));
+  } finally { await nc.drain(); }
+};
+const memberKey = (): string => principalKey(DEV_OWNER, newIdentity().id).key;
+const puts = (rows: MembershipChange[], key: string): number =>
+  rows.filter((c) => c.type === "member" && c.id === key && c.operation === "PUT" && c.update).length;
 const replays = (rows: MembershipChange[]): number => rows.filter((c) => c.type === "replayed").length;
 
 const endpoints: CotalEndpoint[] = [];
@@ -129,6 +140,14 @@ try {
     await until(() => !transportUp(), 5_000);
     await until(() => transportUp(), 10_000);
     await wait(3_000);
+    const replaysAfter = replays(rows);
+    const during = await consumersOf(space);
+    const key = memberKey();
+    await putMember(space, key);
+    await until(() => puts(rows, key) > 0, 5_000);
+    await wait(1_000);
+    check("retire: a reconnect on an intact broker keeps the watch's consumer and replays nothing", during.length === 1 && during[0] === before[0] && replaysAfter === 1, { before, during, replays: replaysAfter });
+    check("retire: a change after that reconnect is delivered once", puts(rows, key) === 1, puts(rows, key));
     refuse = false;
     await handle.stop().catch(() => {});
     await wait(500);
