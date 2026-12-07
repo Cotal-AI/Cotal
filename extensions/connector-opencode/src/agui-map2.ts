@@ -230,7 +230,9 @@ export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Ma
       if (open === runId) open = null;
       ledger.forget(runId);
     },
-    childSession: () => undefined,
+    childSession: () => {
+      if (open !== null) ledger.begin(open, `${open}:delegated`);
+    },
     refresh: (messages) => {
       for (const message of messages) if (message.type === "assistant") ledger.refresh(message.id, stepReading(message));
     },

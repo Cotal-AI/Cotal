@@ -280,7 +280,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
    * an interrupted execution's, which {@link completeTurn} closes out of band. The emitter starts on
    * the first adopt and the holder starts it again after a failure, from the same source.
    */
-  function eventHolder(): { holder: AguiEmitterHolder<Merged<OpenCode2Record>>; stream: OpenCode2DeltaStream } {
+  function eventHolder(): { holder: AguiEmitterHolder<Merged<OpenCode2Record>>; stream: OpenCode2DeltaStream; childSession(): void } {
     let harness: OpenCode2SessionSource | undefined;
     let merged: DeltaMergedSource<OpenCode2Record> | undefined;
     let bound: BoundStartSource<Merged<OpenCode2Record>> | undefined;
@@ -338,7 +338,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
         onRunClosed: (runId) => mapper?.forgetOpenRun(runId),
       },
     );
-    return { holder, stream };
+    return { holder, stream, childSession: () => mapper?.childSession() };
   }
   const plane = eventsArmed ? eventHolder() : undefined;
   const events = plane?.holder;
@@ -834,7 +834,7 @@ async function runOpencode2Events(ctx: OpenCode2Context, controller: AbortContro
   commands: { event(type: string): void };
   modes?: { event(type: string, data: Record<string, unknown>): void };
   native: { event(ev: OpenCode2Event): void };
-  plane?: { stream: { event(ev: OpenCode2Event): void } };
+  plane?: { stream: { event(ev: OpenCode2Event): void }; childSession(): void };
   asks: { event(type: string, data: Record<string, unknown>): void };
   events?: { path?: string; flush(id: string): void };
   safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
@@ -853,7 +853,7 @@ async function runOpencode2Events(ctx: OpenCode2Context, controller: AbortContro
       seat.native.event(ev);
       seat.plane?.stream.event(ev);
       seat.asks.event(ev.type, data);
-      await dispatchOpencode2Event(ev, data, seat, state);
+      await dispatchOpencode2Event(ev, data, { ...seat, childSession: () => seat.plane?.childSession() }, state);
     }
   } catch (e) {
     if (!controller.signal.aborted) log(`event loop ended: ${(e as Error).message}`);
@@ -867,10 +867,14 @@ async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<string, u
   completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
   ack(): void;
   abandon(): void;
+  childSession(): void;
 }, state: Opencode2LoopState): Promise<void> {
   switch (ev.type) {
     case "session.created": {
-      if (data.parentID) break;
+      if (data.parentID) {
+        if (data.parentID === state.sessionID) seat.childSession();
+        break;
+      }
       const id = data.sessionID as string | undefined;
       if (id && !state.sessionID) {
         state.sessionID = id;
