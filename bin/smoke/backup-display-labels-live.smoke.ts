@@ -547,6 +547,7 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number])[] = [
   [["--operator-output-only"], 3],
   [["--open-receipt-only"], 2],
   [["--space-name-only"], 1],
+  [["--human-receipt-only"], 1],
   [["--empty-fallback-only"], 1],
   [["--receipts-only"], 11],
 ];
@@ -635,6 +636,9 @@ try {
   } else if (process.argv.includes("--space-name-only")) {
     await dottedSpaceScenario();
     assert.equal(cells, 1);
+  } else if (process.argv.includes("--human-receipt-only")) {
+    await humanRestoreWithDamagedJournal(legacySource());
+    assert.equal(cells, 1);
   } else if (process.argv.includes("--empty-fallback-only")) {
     await emptyFallbackScenario(legacySource());
     assert.equal(cells, 1);
@@ -721,6 +725,35 @@ async function damagedReceipt(path: string, unreadable = false): Promise<void> {
   }
   assert.match(report.warnings.find(({ code }: { code: string }) => code === "DISPLAY_LABEL_RECEIPT_UNAVAILABLE")?.message ?? "", /display label receipt.*invalid display label cut/i);
   pass("a damaged post-activation label receipt warns without failing the completed restore");
+}
+
+async function humanRestoreWithDamagedJournal(path: string): Promise<void> {
+  const journal = join(root, ".cotal", "maintenance", "v1", "journal.json");
+  const copy = join(root, "active-journal.original");
+  const preload = join(root, "damaged-human-receipt.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (to !== ${JSON.stringify(journal)}) return;
+      if (JSON.parse(fs.readFileSync(to, 'utf8')).state !== 'active') return;
+      fs.copyFileSync(to, ${JSON.stringify(copy)});
+      fs.writeFileSync(to, '{');
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const result = invoke(["up", "--restore", path, "--detach"], undefined, root, sandbox, preload);
+  assert.ok(existsSync(copy), "the real activation must write its active journal before injecting damage");
+  const active = JSON.parse(readFileSync(copy, "utf8"));
+  assert.equal(active.state, "active");
+  renameSync(copy, journal);
+  await assertSealed([], null, "empty");
+  const output = result.stdout + result.stderr;
+  assert.equal(result.status, 0, output);
+  assert.match(output, new RegExp(`restored the backup .* as restore attempt ${active.restore.attemptId}`));
+  assert.match(output, /display label history of the previous store is unknown/i);
+  pass("a completed up --restore with an unreadable active journal prints its receipt and the warning instead of failing");
 }
 
 async function dottedSpaceScenario(): Promise<void> {
