@@ -2485,10 +2485,10 @@ require('node:module').syncBuiltinESMExports();
     must(["down", "--preserve-state"]);
     must(["backup", "create", artifact, "--plain"]);
     // The artifact omits labels, so the prior store is inspected before waiving discard consent.
-    const first = restore("same-cut", 1, 3);
+    const first = restore("same-cut", 1, 4);
     must(["backup", "cleanup-fallback", first, "--yes"]);
     must(["down", "--preserve-state"]);
-    restore("newer-cut", 1, 3);
+    restore("newer-cut", 1, 4);
   } finally {
     run(["down", "--yes"]);
     rmSync(root, { recursive: true, force: true });

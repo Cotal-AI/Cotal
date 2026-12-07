@@ -294,6 +294,8 @@ store it set aside. A reopened step accepts an answer again. `cotal status` and 
 `backup cleanup-fallback` preview name the same runs. Restore checks for additional state and reads
 the prior run journals on the same isolated copy of the store it sets aside, so such a restore takes
 longer and needs disk space for that copy.
+When a restore retains the previous store, it also checks display label history on an isolated copy,
+which takes time and disk space; if it cannot copy or open that store, it refuses before commit.
 
 Restore refuses `USAGE_INVALID` (exit 1) before staging if `--store-dir` names a symbolic link or a regular file, or if a regular file blocks the path. The only store path allowed inside `.cotal` is the project's default store. For an alternate store, choose an unused path in an existing writable directory outside `.cotal`. The restore creates the store directory.
 
