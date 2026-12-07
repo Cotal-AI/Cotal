@@ -16,7 +16,7 @@ pub fn attach(view: &WebView) -> TrialResult {
         });
     }
     if std::env::var_os("TRIAL_REFUSALS").is_some() {
-        if let Some(settings) = view.settings() {
+        if let Some(settings) = WebViewExt::settings(&view) {
             settings.set_enable_fullscreen(false);
             emit("refusal-hook", json!({"setting":"enable-fullscreen","value":false}));
         }
@@ -81,7 +81,7 @@ fn menu_items(menu: &webkit2gtk::ContextMenu) -> serde_json::Value {
 }
 
 pub fn fullscreen(view: &WebView, enabled: bool) -> TrialResult {
-    let settings = view.webview().settings().ok_or("WebKitGTK settings missing")?;
+    let settings = WebViewExt::settings(&view.webview()).ok_or("WebKitGTK settings missing")?;
     settings.set_enable_fullscreen(enabled);
     Ok(())
 }
@@ -98,7 +98,7 @@ pub fn trust_fixture(view: &WebView) -> TrialResult {
 }
 
 pub fn append_user_agent(view: &WebView) -> TrialResult {
-    let settings = view.webview().settings().ok_or("WebKitGTK settings missing")?;
+    let settings = WebViewExt::settings(&view.webview()).ok_or("WebKitGTK settings missing")?;
     let original = settings.user_agent().ok_or("WebKitGTK user agent missing")?;
     settings.set_user_agent(Some(&format!("{original} FixtureProbe/1")));
     emit("ua-ready", json!({"ok":true}));
