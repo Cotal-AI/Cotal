@@ -63,6 +63,7 @@ const server = createServer((req, res) => {
 await new Promise(resolve => server.listen(43189, '127.0.0.1', resolve));
 const records = [];
 const record = (name, value) => { records.push({ name, at: new Date().toISOString(), value }); writeFileSync(join(out, 'observations.json'), JSON.stringify(records, null, 2)); };
+const diagnostic = error => error.cmd || error.observation?.args ? 'Fixture process failed' : error.message;
 record('runner PATH filter', { droppedCount: droppedPath.length, dropped: droppedPath });
 const run = async (command, args, options = {}) => {
   const result = await execute(command, args, { env, timeout: 180_000, maxBuffer: 4 * 1024 * 1024, ...options });
@@ -88,7 +89,7 @@ async function until(name, observe, accept, timeout = 180_000) {
   let last;
   do {
     try { last = await observe(); if (accept(last)) { record(name, last); return last; } }
-    catch (error) { last = { error: error.message }; }
+    catch (error) { last = { error: diagnostic(error) }; }
     await delay(500);
   } while (Date.now() < deadline);
   throw new Error(`${name} did not complete: ${JSON.stringify(last)}`);
@@ -259,29 +260,85 @@ try {
   const seatBirth = lifetime.processBirth(started.pid);
   assert.ok(seatBirth, 'Actual PTY child birth must be readable');
   record('real joined PTY seat', { pid: started.pid, birth: seatBirth, name: started.name, manager: manager.instanceId });
-  const occupiedDaemon = (await call('daemon', 'status')).result;
+  const occupiedDaemon = await until('occupied service N inventory', async () => {
+    const reply = await call('daemon', 'status');
+    if (!reply.ok) return undefined;
+    const { pid, version, managers, agents } = reply.result;
+    return { pid, version, managers: managers?.filter(item => item.space === fixture.space).map(({ instanceId, pid, state }) => ({ instanceId, pid, state })),
+      agents: agents?.filter(row => row.space === fixture.space && row.state === 'read').map(row => ({ space: row.space, state: row.state, agents: row.agents.map(({ name, lifecycleUid, state, startedAt }) => ({ name, lifecycleUid, state, startedAt })) })) };
+  }, item => item?.version === '0.164.8' && item.managers?.some(host => host.instanceId === manager.instanceId && host.state === 'answering') && item.agents?.some(row => row.agents.some(agent => agent.name === started.name && agent.state === 'running' && agent.lifecycleUid)));
+  const occupiedManager = occupiedDaemon.managers.find(item => item.instanceId === manager.instanceId);
+  assert.equal(occupiedManager.instanceId, manager.instanceId);
+  const occupiedAgent = occupiedDaemon.agents.find(row => row.space === fixture.space && row.state === 'read')?.agents.find(item => item.name === started.name && item.state === 'running');
+  assert.ok(occupiedAgent?.lifecycleUid, 'The joined agent must have an inventory identity');
   const preApplyApp = await ax('describe');
   await ax('settings');
   await until('Download action', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
-  if (hiddenApply) await ax('close');
-  else {
+  if (!hiddenApply) {
     assert.ok((await run(node, [cli, 'update', '--auto', 'off'])).includes('Automatic updates: off'));
     await ax('click', 'check-updates');
     await until('manual update available with automatic updates off', () => ax('text', 'settings-update-summary'), text => text.includes('Automatic updates are off. Choose Download update.'));
     await ax('click', 'restart-update');
     await until('verified manual update', () => ax('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
-    await ax('click', 'restart-update');
   }
-  await until('target app bundle replaced', async () => installed(), version => version === '0.164.9');
-  const held = await until('real launchd watcher holds old occupied service', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.8' && reply.result.generation?.waiting?.includes('seat'));
-  assert.equal(held.result.pid, occupiedDaemon.pid);
-  assert.equal(lifetime.processBirth(started.pid), seatBirth);
-  record('seat survives bundle replacement', { pid: started.pid, birth: seatBirth, daemon: held.result.pid, generation: held.result.generation });
-  await until('target app restored visibility', () => ax('describe'), value => value.visible === !hiddenApply && value.pid !== firstApp.pid && value.pid !== preApplyApp.pid);
-  if (hiddenApply) { await run('/usr/bin/open', [app]); await until('target shown after requested reopen', () => ax('describe'), value => value.visible); }
+  const windowSamples = [];
+  let sampling = true;
+  const sampleWindow = (async () => {
+    while (sampling) {
+      const snapshot = await ax('dump').catch(() => undefined);
+      if (snapshot && snapshot.pid !== preApplyApp.pid) {
+        const sidebar = snapshot.nodes.find(item => item.id === 'sidebar-status-word')?.text;
+        const updated = snapshot.nodes.find(item => item.id === 'applied-update')?.text;
+        if (sidebar) windowSamples.push({ pid: snapshot.pid, sidebar, updated });
+      }
+      await delay(100);
+    }
+  })();
+  try {
+    if (hiddenApply) await ax('close');
+    else await ax('click', 'restart-update');
+    await until('target app bundle replaced', async () => installed(), version => version === '0.164.9');
+    const updated = await until('launchd service answers on target with a new process', async () => {
+      const reply = await call('daemon', 'status');
+      return reply.ok ? { version: reply.result.version, pid: reply.result.pid, state: reply.result.state } : undefined;
+    }, item => item?.version === '0.164.9' && item.pid !== occupiedDaemon.pid && item.state === 'ready');
+    const retained = await until('occupied agent host retained by target service', async () => {
+      const reply = await call('daemon', 'status');
+      const item = reply.ok && reply.result.version === '0.164.9' && reply.result.pid === updated.pid
+        ? reply.result.managers?.find(item => item.space === fixture.space) : undefined;
+      return item && { pid: item.pid, instanceId: item.instanceId, retained: item.retained, restarts: item.restarts, state: item.state, managerVersion: item.managerVersion };
+    }, item => item?.instanceId === occupiedManager.instanceId && item.retained === true && item.restarts === 0 && item.state === 'answering');
+    assert.equal(retained.pid, occupiedManager.pid);
+    assert.equal(lifetime.processBirth(started.pid), seatBirth);
+    const observedAgent = await until('retained agent still in inventory', async () => {
+      const reply = await call('daemon', 'status');
+      const item = reply.ok && reply.result.pid === updated.pid
+        ? reply.result.agents?.find(row => row.space === fixture.space && row.state === 'read')?.agents.find(item => item.lifecycleUid === occupiedAgent.lifecycleUid) : undefined;
+      return item && { name: item.name, lifecycleUid: item.lifecycleUid, state: item.state, startedAt: item.startedAt };
+    }, item => item?.name === started.name && item.state === 'running');
+    assert.equal(observedAgent.startedAt, occupiedAgent.startedAt);
+    assert.equal(lifetime.processBirth(started.pid), seatBirth);
+    record('seat survives service handover', { name: started.name, pid: started.pid, birth: seatBirth, daemon: updated.pid, manager: retained.instanceId });
+    const targetApp = await until('target app restored visibility', () => ax('describe'), value => value.visible === !hiddenApply && value.pid !== firstApp.pid && value.pid !== preApplyApp.pid);
+    if (hiddenApply) { await run('/usr/bin/open', [app]); await until('target shown after requested reopen', () => ax('describe'), value => value.visible && value.pid === targetApp.pid); }
+    await until('connected target window sampled repeatedly', async () => windowSamples.filter(item => item.pid === targetApp.pid), samples => samples.length >= 3 && samples.at(-1).sidebar === 'Connected' && samples.at(-1).updated === 'Updated to Cotal 0.164.9.');
+  } finally {
+    sampling = false;
+    await sampleWindow;
+    record('target window samples', windowSamples);
+  }
+  assert.ok(windowSamples.every(item => item.sidebar !== 'Repair needed'), 'The target window must never show Repair needed during handover');
   await seat.stop(manager.instanceId); seat = undefined;
-  await until('target service and ready Manager', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.managers?.every(item => item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')));
-  await until('app confirms updated target', () => ax('text', 'applied-update'), text => text === 'Updated to Cotal 0.164.9.');
+  manager = await until('target service and ready Manager', async () => {
+    const reply = await call('daemon', 'status');
+    const item = reply.ok && reply.result.version === '0.164.9' ? reply.result.managers?.find(item => item.space === fixture.space) : undefined;
+    return item && { instanceId: item.instanceId, pid: item.pid, state: item.state, managerVersion: item.managerVersion, available: item.connectors?.some(connector => connector.state === 'available') };
+  }, item => item?.managerVersion === '0.164.9' && item.state === 'answering' && item.available);
+  seat = await installFixtureSeat({ root: join(root, 'occupied'), runtime, node, env, cwd: fixture.participant, space: fixture.space });
+  const joined = await seat.spawn(manager.instanceId);
+  assert.ok(lifetime.processBirth(joined.pid), 'A new agent joins on the updated host');
+  record('agent joins target host', { name: joined.name, pid: joined.pid, manager: manager.instanceId });
+  await seat.stop(manager.instanceId); seat = undefined;
   if (!hiddenApply) {
     await ax('settings');
     await ax('click', 'check-updates');
@@ -310,16 +367,16 @@ try {
   record('target bundled graph', { version: installed(), connectorVersions, checkedRuntimeFiles: inventory.files.length });
   writeFileSync(join(out, 'result.json'), JSON.stringify({ schema: 1, source: build.source, passed: true, debug: true, realLaunchd: true, realFixturePty: true, publication: false, applyMode: hiddenApply ? 'hidden-automatic' : 'explicit', controls: ['visible-waits', 'off', 'open-during-download', 'quit-during-download', 'hidden-permission-refusal', 'second-start-result-retired', 'missing-signature', 'bad-signature', 'interrupted-download', 'install-error', 'explicit-restart', 'occupied-seat', 'target-service-ready'] }, null, 2));
 } catch (error) {
-  writeFileSync(join(out, 'failure.json'), JSON.stringify({ message: error.message, stack: error.stack, observation: error.observation }, null, 2));
-  try { writeFileSync(join(out, 'app-ax.json'), JSON.stringify(await ax('dump'), null, 2)); } catch (diagnostic) { writeFileSync(join(out, 'app-ax-error.txt'), diagnostic.message); }
+  writeFileSync(join(out, 'failure.json'), JSON.stringify({ message: diagnostic(error), code: error.code ?? error.observation?.code, signal: error.signal ?? error.observation?.signal }, null, 2));
+  try { writeFileSync(join(out, 'app-ax.json'), JSON.stringify(await ax('dump'), null, 2)); } catch (error) { writeFileSync(join(out, 'app-ax-error.txt'), diagnostic(error)); }
   throw error;
 } finally {
   try { if (seat && manager) await seat.stop(manager.instanceId); } catch (error) { cleanupError = error; }
-  try { await ax('quit'); } catch (error) { record('app quit observation', { reason: error.message }); }
+  try { await ax('quit'); } catch (error) { record('app quit observation', { reason: diagnostic(error) }); }
   try { if (serviceInstalled) { const removed = await call('daemon', 'uninstall', '--yes'); assert.equal(removed.ok, true, JSON.stringify(removed)); } } catch (error) { cleanupError ??= error; }
   try { await fixture?.close(); } catch (error) { cleanupError ??= error; }
   await new Promise(resolve => server.close(resolve));
   writeFileSync(join(out, 'requests.json'), JSON.stringify(requests, null, 2));
-  writeFileSync(join(out, 'cleanup.json'), JSON.stringify({ confirmed: !cleanupError, reason: cleanupError?.message }, null, 2));
+  writeFileSync(join(out, 'cleanup.json'), JSON.stringify({ confirmed: !cleanupError, reason: cleanupError && diagnostic(cleanupError) }, null, 2));
   if (cleanupError) throw cleanupError;
 }
