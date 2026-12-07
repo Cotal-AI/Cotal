@@ -335,6 +335,33 @@ try {
     await ep.stop();
   }
 
+  // A rebuild aborts the retry of the connection it replaces: its sleeping pause is released at once.
+  {
+    const space = await newSpace("rebuildwake");
+    const { ep, transportUp } = await newEndpoint(space);
+    const sleeping = () => (ep as unknown as { lifecycle: { membershipPauses: Set<unknown> } }).lifecycle.membershipPauses.size;
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    await restartBroker();
+    await until(() => transportUp(), 10_000);
+    const slept = await until(() => sleeping() === 1, 10_000);
+    await wait(3_500);
+    const stillAsleep = sleeping() === 1;
+    await setupSpaceStreams({ servers: SERVERS, space });
+    await ep.reconnect();
+    const released = await until(() => sleeping() === 0, 500);
+    const key = memberKey();
+    await putMember(space, key);
+    await until(() => puts(rows, key) > 0, 10_000);
+    await wait(500);
+    check("rebuildwake: the retry of the old connection sleeps through three pauses while the bucket is absent", slept && stillAsleep, { slept, stillAsleep });
+    check("rebuildwake: a rebuild releases that sleeping pause within 500 ms", released, sleeping());
+    check("rebuildwake: the rebuilt watch delivers a later change once and holds the one consumer", puts(rows, key) === 1 && (await consumersOf(space)).length === 1, { puts: puts(rows, key), consumers: await consumersOf(space) });
+    await handle.stop();
+    await ep.stop();
+  }
+
   console.log(`\nMEMBERSHIP-WATCH-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {
   fail++;
