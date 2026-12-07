@@ -11,6 +11,15 @@ extern "C" {
     fn trial_preview(webview: *const c_void);
     fn trial_configuration(store: *const u8) -> *mut WKWebViewConfiguration;
     fn trial_append_user_agent(webview: *const c_void);
+    fn trial_content_origin(window: *mut c_void, x: *mut f64, y: *mut f64) -> i32;
+}
+
+pub fn content_origin(window: &tauri::WebviewWindow, scale: f64) -> Option<tauri::PhysicalPosition<i32>> {
+    let mut x = 0.0;
+    let mut y = 0.0;
+    let handle = window.ns_window().ok()?;
+    (unsafe { trial_content_origin(handle, &mut x, &mut y) } != 0)
+        .then(|| tauri::PhysicalPosition::new((x * scale).round() as i32, (y * scale).round() as i32))
 }
 
 fn store_id() -> Option<[u8; 16]> {

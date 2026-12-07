@@ -45,6 +45,8 @@ fn geometry(window: &WebviewWindow) -> TrialResult {
     let size = window.inner_size()?;
     let scale = window.scale_factor()?;
     let logical = size.to_logical::<f64>(scale);
+    #[cfg(target_os = "macos")]
+    let position = native::content_origin(window, scale).unwrap_or(position);
     emit("geometry", json!({"x":position.x,"y":position.y,"width":size.width,"height":size.height,
         "logicalWidth":logical.width,"logicalHeight":logical.height,"scale":scale}));
     Ok(())

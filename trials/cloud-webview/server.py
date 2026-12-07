@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 from pathlib import Path
 from threading import Thread
 from time import time_ns
@@ -26,6 +27,13 @@ ASSETS = {
     '/close-only': ('site.html', 'text/html'),
     '/private.js': ('private.js', 'text/javascript'),
 }
+
+
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # The fixture does not need HTTPServer's reverse lookup of its bind address.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -126,7 +134,7 @@ def fixture_pdf():
 
 @contextmanager
 def serving(requests=None, tls=None, page_reports=None, fixture_marker=None, cookie_echoes=None):
-    with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
+    with LoopbackServer(('127.0.0.1', 0), Fixture) as server:
         server.requests = [] if requests is None else requests
         server.page_reports = [] if page_reports is None else page_reports
         server.fixture_marker = fixture_marker

@@ -18,6 +18,16 @@ static void failed(NSString *signal, NSError *error) {
 }
 static char observerKey;
 
+int trial_content_origin(NSWindow *window, double *x, double *y) {
+    NSView *view = window.contentView;
+    NSScreen *screen = NSScreen.screens.firstObject;
+    if (!view || !screen) return 0;
+    NSRect content = [window convertRectToScreen:[view convertRect:view.bounds toView:nil]];
+    *x = NSMinX(content);
+    *y = NSMaxY(screen.frame) - NSMaxY(content);
+    return 1;
+}
+
 static NSArray *menuEntries(NSMenu *menu) {
     NSMutableArray *entries = [NSMutableArray array];
     for (NSMenuItem *item in menu.itemArray) {

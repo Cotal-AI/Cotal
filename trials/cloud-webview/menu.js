@@ -15,4 +15,4 @@ window.selectFixture = () => {
   window.getSelection().removeAllRanges();
   window.getSelection().addRange(range);
 };
-window.addEventListener('load', () => report('menu-ready', { kind }));
+window.addEventListener('load', () => setTimeout(() => report('menu-ready', { kind }), 0));
