@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { delimiter, join } from "node:path";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { runNpmAsync, type CommandResult } from "../src/commands/update-process.js";
@@ -23,7 +24,9 @@ const check = (name: string, ok: boolean, detail?: unknown): void => {
 const sleep = (ms: number) => new Promise(done => setTimeout(done, ms));
 
 {
-  const source = readFileSync(new URL("../src/commands/update-process.ts", import.meta.url), "utf8");
+  // A Windows checkout may carry CRLF line endings, so the text is normalized once and every pattern below reads LF. The file is found from this
+  // file's own location, not the working directory.
+  const source = readFileSync(fileURLToPath(new URL("../src/commands/update-process.ts", import.meta.url)), "utf8").replace(/\r\n/g, "\n");
   /** The text of one top-level function, from its first line to the closing brace at the start of a line. */
   const bodyOf = (name: string): string => {
     const start = source.search(new RegExp(`^(?:export )?(?:async )?function ${name}\\(`, "m"));
