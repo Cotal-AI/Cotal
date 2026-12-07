@@ -154,6 +154,7 @@ export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Ma
         : cotal ? markAppEnded(finished) : finished);
       return { runId, events };
     }
+    if (message.type === "compaction" && open !== null) ledger.begin(open, `${open}:compaction`); // a model call with no counts: the run reports none
     if (message.type !== "assistant") return null;
     if (open !== null) ledger.attach(open, message.id, stepReading(message));
     if (element === undefined) return null;
