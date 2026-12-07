@@ -33,11 +33,13 @@ function configFor(placement: RequestLogPlacement, limits: RequestLogLimits) {
   return { name: stream, subjects: [subject], storage: StorageType.File, retention: RetentionPolicy.Limits, discard: DiscardPolicy.New,
     max_msgs: limits.maxMessages, max_bytes: limits.maxBytes, max_msg_size: limits.maxMessageSize, max_msgs_per_subject: -1,
     max_age: 0, deny_delete: true, deny_purge: true, allow_rollup_hdrs: false, allow_direct: false, num_replicas: 1,
+    ...(limits.duplicateWindow === undefined ? {} : { duplicate_window: limits.duplicateWindow }),
     metadata: { cotal_tag_incarnation: placement.incarnation } };
 }
 
 function streamLimits(info: StreamInfo): RequestLogLimits {
-  return { maxMessages: info.config.max_msgs, maxBytes: info.config.max_bytes, maxMessageSize: info.config.max_msg_size };
+  return { maxMessages: info.config.max_msgs, maxBytes: info.config.max_bytes, maxMessageSize: info.config.max_msg_size,
+    duplicateWindow: info.config.duplicate_window };
 }
 
 const configDigest = (placement: RequestLogPlacement, limits: RequestLogLimits, info: StreamInfo) =>
@@ -91,6 +93,7 @@ function boundEnvelope(connection: LogConnection, limits: RequestLogLimits) {
   if (!finite(limits.maxMessages, 128) || !finite(limits.maxBytes) || !finite(limits.maxMessageSize) || !connection.proofs.authority.budget(limits)) {
     throw new ChannelTagStoreUnavailable("protected retained capacity unproved");
   }
+  if (limits.duplicateWindow !== undefined && !finite(limits.duplicateWindow)) throw new ChannelTagStoreUnavailable("invalid duplicate window");
   const overhead = Buffer.byteLength(connection.subject) + 34;
   const envelope = { subject: connection.subject, maxMessageSize: limits.maxMessageSize, maxPayload: connection.maxPayload };
   if (!Number.isSafeInteger((limits.maxMessageSize + overhead) * limits.maxMessages)) {
@@ -175,7 +178,7 @@ function decodeMessage(bound: LogBinding, history: RequestLogHistory, message: S
   const point = pointFor(bound, head, id, message.data, header.toString(), previous);
   if (event.kind === "external" && !bound.proofs.witness.external(point, message.data)) throw new Error("unproved external fixture transition");
   if (!applyLogEvent(history.rows, history.snapshot?.head, head, event, message.seq, id, previous?.id, logDigest(message.data))
-    || (event.kind === "registration" || event.kind === "control" || event.kind === "external") && !requestRegFits(bound, head)
+    || (event.kind === "registration" || event.kind === "control" || event.kind === "external" || event.kind === "save") && !requestRegFits(bound, head)
     || !fits(bound, history, point, message.data, header.toString(), event.kind === "registration" || event.kind === "genesis")) {
     throw new Error("invalid typed transition or reservation");
   }

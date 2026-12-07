@@ -1,15 +1,22 @@
 import assert from "node:assert/strict";
+import { fork } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { cpSync, renameSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import { cpSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { continueOriginalChannelTagEntry, enterChannelTagWrite } from "../src/channel-tag-entry.js";
+import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
+import type { RegistrationSnapshot } from "../src/channel-tag-store.js";
 import { decide, fixture, memberKey, openConnection, operationId, person, pin, policyModule, reply, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
-import { assignment, effectFixture, rule } from "./channel-tag-decision-effects.js";
+import { assignment, effectFixture } from "./channel-tag-decision-effects.js";
 import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { recoverChannelTagEntries } from "../src/channel-tag-store.js";
 import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
+import { neutralSave, runSaveProcess, type SaveProcessInput } from "./_channel-tag-save-process.js";
 
 const previousRevision = "9007199254740992";
 const nextRevision = "9007199254740994";
@@ -506,18 +513,7 @@ async function firstUse(broker: HostedAuthFixture, account: HostedAuthAccount) {
 }
 
 async function atomicSave(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const { f } = await effectFixture(broker, account, {
-    privateSave: true,
-    rules: [rule("01", { tags: ["team:eng", "missing"] })],
-    guarantee: cut => ({ position: cut.snapshot.revision, native: [], service: null, window: null }),
-    // STAND-IN: unchanged external authority generations and a neutral cut with no owned controls.
-    extraEvidence: { gate6: {
-      generations: () => ({ authority: "a1", sources: "s1", effect: "e1" }), register: async () => true,
-      acquire: async () => assert.fail("neutral selection has no controls"), inspect: () => assert.fail("neutral selection has no controls"),
-      pathGeneration: () => assert.fail("neutral selection has no paths"), retire: async () => assert.fail("neutral selection has no controls"),
-      intents: async () => "absent" as const,
-    } },
-  });
+  const { f } = await effectFixture(broker, account, neutralSave);
   try {
     await f.editPolicy({ revision });
     const original = await f.register(person, revision);
@@ -557,41 +553,265 @@ async function atomicSave(broker: HostedAuthFixture, account: HostedAuthAccount)
   } finally { await f.close(); }
 }
 
-const suite = createSuite();
-const broker = await startHostedAuthFixture("tagrequestjoin", 1);
-const account = broker.accounts[0]!;
-try {
-  for (const [name, run] of [
-    ["J01 actual ingress creates only an immutable Reg", () => regOnly(broker, account)],
-    ["J02 actual unchanged freezes an original result", () => terminalSelection(broker, account, false)],
-    ["J03 actual stale Stop is immutable; pre-Reg refusal appends nothing", () => terminalSelection(broker, account, true)],
-    ["J04 bounded abort, expiry and lost or revoked preparation at actual acceptance", async () => {
-      await boundedAbort(broker, account);
-      await afterMarkerAuthority(broker, account);
-    }],
-    ["J06 native CAS collision is distinct from exact-decimal policy staleness", () => collisionAndRevision(broker, account)],
-    ["J07 same-R rebinding and an untyped copy are refused", () => typedReplay(broker, account)],
-    ["J08 a copied coordinate and a new interval cannot use an original bound result", async () => {
-      await exactBinding(broker, account);
-      await copiedHandoff(broker, account);
-    }],
-    ["J09 native contenders compete for one retained-count or retained-byte reservation", async () => {
-      for (const bytes of [false, true]) for (const sameKey of [false, true]) await collisionAndReserve(broker, account, sameKey, bytes);
-    }],
-    ["J10 full admission still owes bounded recovery, including lost cleanup acknowledgment", () => recoveryAck(broker, account)],
-    ["J14 missing proof, stale epoch and restored possible suffix fail closed", async () => {
-      await missingProof(broker, account);
-      await restoredCheckpoint();
-      await releaseAtEpochChange(broker, account);
-    }],
-    ["J15 two independent connections cannot provision an already claimed space", () => firstUse(broker, account)],
-    ["J05 atomic Save lands assignment, exact decimal revision, audit and zero-charge receipt together", () => atomicSave(broker, account)],
-  ] as const) {
-    try { await run(); suite.check(name, true); }
-    catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
+async function withSaveProcess(input: SaveProcessInput, inspect: (message: unknown) => Promise<void>) {
+  const child = fork(fileURLToPath(import.meta.url), ["--save-process"], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  const exited = once(child, "exit");
+  const message = once(child, "message", { signal: AbortSignal.timeout(15_000) });
+  child.send(input);
+  try {
+    const [seen] = await Promise.race([message, exited.then(([code, signal]) => { throw new Error(`Save worker exited ${code ?? signal}`); })]);
+    await inspect(seen);
+    if (input.mode === "recover") assert.deepEqual(await exited, [0, null]);
+    else {
+      assert.equal(child.kill("SIGKILL"), true);
+      assert.deepEqual(await exited, [null, "SIGKILL"]);
+    }
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
   }
-  suite.check("cell count: 12 behavior cells plus this count check", suite.passed() + suite.failed() === 12);
-} finally {
-  await broker.close();
-  suite.finish();
 }
+
+async function processLoss(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const mode of ["escaped", "before-send"] as const) {
+    const { f } = await effectFixture(broker, account, neutralSave);
+    const witnessFile = join(broker.dir, `save-witness-${mode}.json`);
+    try {
+      const genesis = await f.read();
+      writeFileSync(witnessFile, JSON.stringify(f.placementAuthority.witness.snapshot()), { mode: 0o600 });
+      const { created, space, incarnation } = f.openOptions;
+      const coordinates = { created, space, incarnation, servers: broker.servers, signingSeed: account.auth.account.signingSeed!,
+        account: account.accountPublicKey, witnessFile };
+      let end: Awaited<ReturnType<Fixture["read"]>> | undefined;
+      await withSaveProcess({ ...coordinates, mode }, async message => {
+        assert.deepEqual(message, { poised: mode });
+        const [reg, marker, save] = await retained(f, 2);
+        assert(reg && marker);
+        assert.equal(reg.header?.get(eventHeader)?.split(":")[0], "registration");
+        assert.equal(marker.header?.get(eventHeader)?.split(":")[0], "prepare-save");
+        assert.deepEqual(marker.json(), reg.json());
+        assert.deepEqual((marker.json() as { policy: unknown }).policy, genesis.head.policy);
+        if (mode === "before-send") assert.equal(save, undefined);
+        else {
+          assert(save);
+          assert.equal(save.header?.get(eventHeader)?.split(":")[0], "save");
+          assert.equal(marker.header?.get(eventHeader)?.split(":").at(-1), createHash("sha256").update(save.data).digest("hex"));
+          const { head } = await f.read();
+          const terminal = Object.values(head.registrations)[0]?.terminal;
+          assert(terminal?.kind === "stored");
+          assert.equal(terminal.audit.seq, 1);
+          assert.equal(head.auditSeq, 1);
+          assert.equal(terminal.savedRevision, "8");
+          assert.deepEqual(terminal.work.charges, { member: null, outside: null });
+        }
+        end = await f.read();
+      });
+      assert.deepEqual(await f.read(), end);
+      if (mode === "escaped") {
+        await withSaveProcess({ ...coordinates, mode: "recover", advanceAfterRecovery: true }, async message => {
+          assert.deepEqual(message, { advanced: true });
+          assert(end);
+          const next = { position: end.position + 1, head: { ...end.head, fence: end.head.fence + 1 } };
+          assert.deepEqual(await f.read(), next);
+          end = next;
+        });
+      }
+      await withSaveProcess({ ...coordinates, mode: "recover" }, async message => {
+        if (mode === "before-send") {
+          assert.match(String((message as { error?: string }).error), /checkpoint cannot prove current history/);
+        } else {
+          assert.deepEqual(message, { recovery: "reconciled", seen: { kind: "reply", reply: { v: 1, id: "recover", ok: true,
+            data: { mutation: "stored", enforcement: "not-required", replacement: "not-required" } } } });
+        }
+        assert.deepEqual(await f.read(), end, "recovery cannot append a second Save or guess absence");
+      });
+    } finally { await f.close(); }
+  }
+}
+
+async function saveAcceptance(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  for (const variant of ["grant", "expiry", "marker-ack", "capacity"] as const) {
+    const tag = `${"a".repeat(64)}:${"b".repeat(64)}`;
+    const { f } = await effectFixture(broker, account, variant === "capacity" ? {
+      ...neutralSave, rules: [{ id: "01", record: neutralSave.rules[0].record.replace("team:eng", tag) }],
+    } : neutralSave, variant === "capacity" ? { maxHeadBytes: 4800 } : undefined);
+    try {
+      const original = await f.register(person, "7", variant === "capacity" ? tag : undefined);
+      const before = await f.read();
+      const basis = await pin(f);
+      const nc = f.writer.nc, request = nc.request;
+      let sends = 0;
+      f.placementAuthority.beforeAccept = async cut => {
+        if (cut.kind !== "save") return;
+        if (variant === "grant") f.placementAuthority.terminalAllowed = false;
+        if (variant === "expiry") f.placementAuthority.setTime(1100);
+      };
+      nc.request = async function(subject, data, options) {
+        const transition = options?.headers?.get(eventHeader)?.split(":", 1)[0];
+        if (subject === f.subject && transition === "save") sends++;
+        const ack = await request.call(this, subject, data, options);
+        if (subject === f.subject && transition === "prepare-save" && variant === "marker-ack") throw new Error("withheld actual Save-marker acknowledgement");
+        return ack;
+      };
+      try {
+        if (variant === "capacity") {
+          const terminal = { kind: "stop", reason: "K", phase: "projected", revision: "7", ceiling: "cap-2", at: before.head.now,
+            predecessor: before.position + 1 };
+          assert.deepEqual(await decide(f, original, basis), { kind: "stopped", reason: "K", terminal, application: reply(original.transportId, "K") });
+          assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head, registrations: {
+            [original.key]: { ...before.head.registrations[original.key], terminal },
+          } } });
+        } else {
+          assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") });
+          assert.deepEqual(await f.read(), { ...before, position: before.position + 1 });
+        }
+        assert.equal(sends, 0);
+      } finally { nc.request = request; }
+    } finally { await f.close(); }
+  }
+}
+
+async function saveSuccessor(broker: HostedAuthFixture, account: HostedAuthAccount, gap: boolean) {
+  const { f } = await effectFixture(broker, account, neutralSave);
+  try {
+    assert(policyModule);
+    const original = await f.register(person, "7");
+    const before = await f.read(), basis = await pin(f);
+    assert(basis);
+    const privateBinding = pinnedChannelTagAuthority(basis);
+    assert(privateBinding?.inspectSaveAttempt);
+    const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
+    const nc = f.writer.nc, request = nc.request;
+    let marker: RegistrationSnapshot | undefined;
+    let nativeConflict: unknown;
+    f.placementAuthority.beforeAccept = async cut => { if (cut.kind === "save") marker = await other.read(); };
+    nc.request = async function(subject, data, options) {
+      if (subject !== f.subject || !options?.headers?.get(eventHeader)?.startsWith("save:")) return request.call(this, subject, data, options);
+      assert(marker);
+      assert.equal(marker.revision, before.position + 1);
+      assert.equal(await other.append(marker, { ...marker.head, fence: marker.head.fence + 1 }), "landed");
+      try {
+        const reply = await request.call(this, subject, data, options);
+        nativeConflict = reply.json();
+        return reply;
+      }
+      catch (error) { nativeConflict = error; throw error; }
+    };
+    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") }); }
+    finally { nc.request = request; }
+    assert.match(nativeConflict instanceof Error ? nativeConflict.message : JSON.stringify(nativeConflict ?? null),
+      /wrong last (sequence|msg)/i, "physical CAS lost on the broker");
+    const after = { position: before.position + 2, head: { ...before.head, fence: before.head.fence + 1 } };
+    assert.deepEqual(await f.read(), after);
+    const ticket = f.abandoned[0]!;
+    if (gap) {
+      let skipped = false;
+      nc.request = function(subject, data, options) {
+        if (subject !== `$JS.API.STREAM.MSG.GET.${f.stream}` || !(data instanceof Uint8Array)
+          || JSON.parse(Buffer.from(data).toString()).seq !== before.position + 1) return request.call(this, subject, data, options);
+        skipped = true;
+        return request.call(this, subject, Buffer.from(JSON.stringify({ seq: before.position + 2 })), options);
+      };
+      try { await assert.rejects(() => privateBinding.inspectSaveAttempt!(ticket), /invalid retained history transition/); }
+      finally { nc.request = request; }
+      assert.equal(skipped, true);
+    } else {
+      assert.equal(await privateBinding.inspectSaveAttempt(ticket), "excluded");
+      await assert.rejects(() => decide(f, original, basis), /ChannelTagDecisionRelinquished/);
+      assert.deepEqual(await f.call(person, "observe", "after-collision", operationId, "7"), reply("after-collision", "U"));
+    }
+    assert.deepEqual(await f.read(), after, "neither narrow evidence result selects a different terminal");
+  } finally { await f.close(); }
+}
+
+async function quietSave(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const duplicateWindow = 120_000_000;
+  const { f } = await effectFixture(broker, account, neutralSave, { duplicateWindow });
+  try {
+    assert(policyModule);
+    const original = await f.register(person, "7");
+    const before = await f.read(), basis = await pin(f);
+    const savedConfig = (await f.manager.streams.info(f.stream)).config;
+    assert.equal(savedConfig.duplicate_window, duplicateWindow);
+    const nc = f.writer.nc, request = nc.request;
+    let attempts = 0;
+    nc.request = function(subject, data, options) {
+      if (subject !== f.subject || !options?.headers?.get(eventHeader)?.startsWith("save:")) return request.call(this, subject, data, options);
+      attempts++;
+      throw new Error("transport could not prove dispatch");
+    };
+    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: { kind: "silent" } }); }
+    finally { nc.request = request; }
+    assert.equal(attempts, 1);
+    const prepared = { ...before, position: before.position + 1 };
+    assert.deepEqual(await f.read(), prepared);
+    const start = process.hrtime.bigint();
+    await delay(2 * duplicateWindow / 1_000_000);
+    assert(process.hrtime.bigint() - start > BigInt(duplicateWindow));
+    const replacement = await openConnection(broker, account);
+    try {
+      const options = { ...f.openOptions, ...replacement };
+      await assert.rejects(() => policyModule!.openChannelTagPolicyStore(options), /checkpoint cannot prove current history/);
+      assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
+      assert.deepEqual(await f.read(), prepared);
+      // STAND-IN: only the intact-prefix drain certificate makes this attempt eligible for fenced A.
+      f.placementAuthority.witness.certifyDrained(prepared.position + 1, f.placementAuthority.read().epoch);
+      const reopened = await policyModule.openChannelTagPolicyStore(options);
+      assert.equal(await recoverChannelTagEntries(reopened, f.abandoned[0]!), "reconciled");
+      const terminal = { kind: "stop", reason: "A", phase: "before-target", revision: "7",
+        at: before.head.now, predecessor: prepared.position + 1 };
+      assert.deepEqual(await f.read(), { position: prepared.position + 3, head: { ...before.head, fence: before.head.fence + 1,
+        registrations: { [original.key]: { ...before.head.registrations[original.key], terminal } },
+      } });
+    } finally { await replacement.nc.close(); }
+  } finally { await f.close(); }
+}
+
+async function main() {
+  const suite = createSuite();
+  const broker = await startHostedAuthFixture("tagrequestjoin", 1);
+  const account = broker.accounts[0]!;
+  try {
+    for (const [name, run] of [
+      ["J01 actual ingress creates only an immutable Reg", () => regOnly(broker, account)],
+      ["J02 actual unchanged freezes an original result", () => terminalSelection(broker, account, false)],
+      ["J03 actual stale Stop is immutable; pre-Reg refusal appends nothing", () => terminalSelection(broker, account, true)],
+      ["J04 bounded abort, expiry and lost or revoked preparation at actual acceptance", async () => {
+        await boundedAbort(broker, account);
+        await afterMarkerAuthority(broker, account);
+      }],
+      ["J06 native CAS collision is distinct from exact-decimal policy staleness", () => collisionAndRevision(broker, account)],
+      ["J07 same-R rebinding and an untyped copy are refused", () => typedReplay(broker, account)],
+      ["J08 a copied coordinate and a new interval cannot use an original bound result", async () => {
+        await exactBinding(broker, account);
+        await copiedHandoff(broker, account);
+      }],
+      ["J09 native contenders compete for one retained-count or retained-byte reservation", async () => {
+        for (const bytes of [false, true]) for (const sameKey of [false, true]) await collisionAndReserve(broker, account, sameKey, bytes);
+      }],
+      ["J10 full admission still owes bounded recovery, including lost cleanup acknowledgment", () => recoveryAck(broker, account)],
+      ["J14 missing proof, stale epoch and restored possible suffix fail closed", async () => {
+        await missingProof(broker, account);
+        await restoredCheckpoint();
+        await releaseAtEpochChange(broker, account);
+      }],
+      ["J15 two independent connections cannot provision an already claimed space", () => firstUse(broker, account)],
+      ["J05 atomic Save lands assignment, exact decimal revision, audit and zero-charge receipt together", () => atomicSave(broker, account)],
+      ["J11 process loss after native Save and before send", () => processLoss(broker, account)],
+      ["J05 fitted refusal and J11 revoked, expired or unacknowledged Save preparation", () => saveAcceptance(broker, account)],
+      ["J12 a real Save CAS collision is unresolved; verified competing successor excludes only that CAS", () => saveSuccessor(broker, account, false)],
+      ["J12 a gapped Save read refuses before establishing exclusion", () => saveSuccessor(broker, account, true)],
+      ["J13 a quiet Save remains unresolved beyond dedup until independent drain proof", () => quietSave(broker, account)],
+    ] as const) {
+      try { await run(); suite.check(name, true); }
+      catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
+    }
+    suite.check("cell count: 17 behavior cells plus this count check", suite.passed() + suite.failed() === 17);
+  } finally {
+    await broker.close();
+    suite.finish();
+  }
+}
+
+if (process.argv[2] === "--save-process") await runSaveProcess();
+else await main();

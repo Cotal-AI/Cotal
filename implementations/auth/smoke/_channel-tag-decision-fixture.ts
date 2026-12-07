@@ -63,7 +63,9 @@ function orderedFixtureAuthority() {
   };
 }
 
-export async function openConnection(broker: HostedAuthFixture, account: HostedAuthAccount) {
+export async function openConnection(broker: Pick<HostedAuthFixture, "servers">, account: Pick<HostedAuthAccount, "accountPublicKey"> & {
+  auth: { account: Pick<HostedAuthAccount["auth"]["account"], "signingSeed"> };
+}) {
   const identity = newIdentity();
   const jwt = await encodeUser("tag-decision-fixture", fromPublic(identity.id), fromPublic(account.accountPublicKey), {}, {
     signer: fromSeed(new TextEncoder().encode(account.auth.account.signingSeed)),
@@ -103,7 +105,7 @@ type PolicySeed = Partial<{ revision: string | null; assignments: unknown; rules
 const defaultBase: Base = { userAuthenticated: true, hidingOff: true, ordinaryChannel: true, ownerKeys: true, ruleSemantics: true,
   atomicDecisionAudit: true, recovery: true, boundReply: true, prohibited: "none" };
 // STAND-IN: per-cut policy, historical identity, delegation and C10 authority facts.
-const defaultEvidence: ChannelTagDecisionEvidence = {
+export const defaultEvidence: ChannelTagDecisionEvidence = {
   formTags: () => ({ persona: true, global: true, generation: "form-1" }),
   firstFormGeneration: () => null,
   projectTarget: () => ({ visibility: "visible", ceiling: "cap-2" }),
@@ -119,10 +121,10 @@ const defaultEvidence: ChannelTagDecisionEvidence = {
   baseSupport: () => defaultBase,
 };
 type Seed = { policy?: PolicySeed; capacity?: number; maxHeadBytes?: number; maxRetainedMessages?: number; maxRetainedBytes?: number;
-  evidence?: Partial<ChannelTagDecisionEvidence>; base?: Partial<Base>; privateSave?: true };
-function limitsFor(seed?: Seed) {
+  evidence?: Partial<ChannelTagDecisionEvidence>; base?: Partial<Base>; privateSave?: true; duplicateWindow?: number };
+export function limitsFor(seed?: Seed) {
   return { maxMessages: seed?.maxRetainedMessages ?? 64, maxBytes: seed?.maxRetainedBytes ?? 48 * 1024 * 1024,
-    maxMessageSize: seed?.maxHeadBytes ?? 512 * 1024 };
+    maxMessageSize: seed?.maxHeadBytes ?? 512 * 1024, duplicateWindow: seed?.duplicateWindow };
 }
 
 export async function fixture(broker: HostedAuthFixture, account: HostedAuthAccount, seed?: Seed) {

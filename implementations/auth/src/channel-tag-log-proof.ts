@@ -1,6 +1,6 @@
 import type { Registration } from "./channel-tag-store.js";
 
-export type RequestLogLimits = Readonly<{ maxMessages: number; maxBytes: number; maxMessageSize: number }>;
+export type RequestLogLimits = Readonly<{ maxMessages: number; maxBytes: number; maxMessageSize: number; duplicateWindow?: number }>;
 export type RequestLogPlacement = Readonly<{ account: string; space: string; incarnation: string }>;
 export type RequestLogPoint = Readonly<RequestLogPlacement & {
   stream: string; created: string; config: string; seq: number; id: string; digest: string; revision: string | null; floor: number;

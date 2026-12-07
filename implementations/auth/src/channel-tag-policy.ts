@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { ChannelTagDecisionEvidence } from "./channel-tag-gates.js";
 import { isChannelTagName, isChannelTagValue } from "./channel-tag-input.js";
-import { isAgentId, isPersonId, nonempty, type ChannelTagEntryStore, type PersonId, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
+import { isAgentId, isPersonId, nonempty, type AbandonedAppend, type ChannelTagEntryStore, type PersonId, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
 import { isRuleId, tagPolicyRevision, type StoredTagTerminal } from "./channel-tag-terminal.js";
 import { appendRequestLog, ChannelTagStoreUnavailable, inspectRequestLog, logTime, openRequestLog, provisionRequestLog, readRequestLog,
   type RequestLogConnection, type RequestLogHistory } from "./channel-tag-log-broker.js";
@@ -30,6 +30,7 @@ type PolicyStoreOptions = SpaceStoreIdentity & RequestLogConnection & {
 type PrivateBinding = Pick<PolicyStoreOptions, "withExclusiveSelection" | "decisionEvidence"> & {
   identity: Readonly<SpaceStoreIdentity>;
   commitRegisteredTagMutation?(snapshot: RegistrationSnapshot, key: string, terminal: StoredTagTerminal): ReturnType<typeof publishPreparedTerminal>;
+  inspectSaveAttempt?(ticket: AbandonedAppend): Promise<"stored" | "excluded" | "unresolved">;
 };
 const stores = new WeakMap<ChannelTagEntryStore, PrivateBinding>();
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -105,6 +106,16 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
       const head = tagSaveHead(snapshot.head, key, terminal);
       if (!head) throw new Error("ChannelTagTransitionUnproved: cannot save this registration");
       return publishPreparedTerminal(bound, history, head, key, head.registrations[key]!, false);
+    };
+    binding.inspectSaveAttempt = async ({ key, attempt }) => {
+      const { rows, snapshot, points } = await readRequestLog(bound);
+      const row = snapshot?.head.registrations[key], allocation = rows.get(attempt);
+      const marker = allocation?.marker;
+      if (row?.attempt !== attempt || allocation?.key !== key || marker?.kind !== "prepare-save") return "unresolved";
+      const successor = points[marker.position];
+      if (!successor) return "unresolved";
+      if (successor.id !== `${identity.incarnation}:${marker.terminalId}`) return "excluded";
+      return row.terminal?.kind === "stored" ? "stored" : "unresolved";
     };
   }
   stores.set(store, binding);

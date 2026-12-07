@@ -13,6 +13,18 @@ export class FixtureWitness implements RequestLogWitness {
   private drained = new Map<number, number>();
   refuseReads = false;
 
+  snapshot() {
+    return { claimed: this.claimed, tip: this.tip, pending: [...this.pending], external: [...this.externalRecords], drained: [...this.drained] };
+  }
+
+  restore(state: ReturnType<FixtureWitness["snapshot"]>) {
+    this.claimed = state.claimed;
+    this.tip = state.tip;
+    this.pending = new Map(state.pending);
+    this.externalRecords = new Map(state.external);
+    this.drained = new Map(state.drained);
+  }
+
   claim(placement: RequestLogPlacement) {
     if (this.claimed) return false;
     this.claimed = placement;
@@ -71,7 +83,11 @@ export class RequestFixtureAuthority implements RequestLogAuthority {
 
   read() { return { epoch: this.epoch, now: this.now ?? 1000 }; }
   setTime(now: number | null) { if (now !== this.now) { assert.equal(this.accepting, 0); this.now = now; } }
-  budget(limits: RequestLogLimits) { return isDeepStrictEqual(limits, this.capacity); }
+  budget(limits: RequestLogLimits) {
+    const { duplicateWindow, ...allocated } = limits;
+    const { duplicateWindow: expectedWindow, ...expected } = this.capacity;
+    return (expectedWindow === undefined || duplicateWindow === expectedWindow) && isDeepStrictEqual(allocated, expected);
+  }
   forgetOwner(owner: string) { this.abandoned.add(owner); }
   advanceEpoch() { assert.equal(this.accepting, 0); this.epoch++; }
   excludes(oldEpoch: number, epoch: number, owner: string) { return epoch === this.epoch && oldEpoch <= epoch && this.abandoned.has(owner); }
@@ -79,8 +95,9 @@ export class RequestFixtureAuthority implements RequestLogAuthority {
   async accept<T>(cut: RequestLogCut, append: () => Promise<T>): Promise<T | "authority"> {
     await this.beforeAccept?.(cut);
     if (cut.epoch !== this.epoch || cut.kind !== "cleanup" && (cut.at === null || cut.at !== this.now)) return "authority";
-    if (cut.kind === "terminal" && !this.terminalAllowed) return "authority";
-    if (cut.row && (cut.kind === "registration" || cut.kind === "prepare" || cut.kind === "terminal") && this.abandoned.has(cut.row.owner)) return "authority";
+    if ((cut.kind === "terminal" || cut.kind === "save") && !this.terminalAllowed) return "authority";
+    if (cut.row && (cut.kind === "registration" || cut.kind === "prepare" || cut.kind === "prepare-save" || cut.kind === "terminal" || cut.kind === "save")
+      && this.abandoned.has(cut.row.owner)) return "authority";
     this.accepting++;
     try { return await append(); }
     finally { this.accepting--; }

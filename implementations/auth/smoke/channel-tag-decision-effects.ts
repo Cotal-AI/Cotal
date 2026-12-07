@@ -39,7 +39,7 @@ export function assignment(object: typeof build | typeof worker, tag: string, ad
 type Scenario = {
   privateSave?: true;
   tag?: string;
-  rules: ReturnType<typeof rule>[];
+  rules: readonly ReturnType<typeof rule>[];
   assignments?: ReturnType<typeof assignment>[];
   grants?: string[];
   removable?: string[] | null;
@@ -73,7 +73,7 @@ type Scenario = {
 
 // STAND-IN: complete bounded policy domain, standing identities, ceilings, launch lineage and common
 // non-read removal inventory at the exact ordered cut. Broker-seeded rules and grants supply the inputs, not verdicts.
-export async function effectFixture(broker: HostedAuthFixture, account: HostedAuthAccount, scenario: Scenario) {
+export function effectFixtureEvidence(scenario: Scenario) {
   const { rules, grants = [], assignments = [] } = scenario;
   const principals = [{ actor: alice, owner: alice.id, live: true, parent: null }, { actor: bob, owner: bob.id, live: true, parent: null },
     { actor: worker, owner: scenario.workerOwner ?? alice.id, live: true, parent: null },
@@ -109,10 +109,17 @@ export async function effectFixture(broker: HostedAuthFixture, account: HostedAu
     checked.push(row.id);
     return { recordedSideAuthority: row.id !== scenario.refuseRule, entireReachAuthority: true, eligibleFutureReachAuthority: true };
   }, ...scenario.extraEvidence };
-  const f = await fixture(broker, account, { privateSave: scenario.privateSave, evidence, policy: { revision: "7", rules, directGrants: [...visibleGrants, ...grants], assignments,
+  const seed = { privateSave: scenario.privateSave, evidence, policy: { revision: "7", rules: [...rules], directGrants: [...visibleGrants, ...grants], assignments,
     ...(scenario.schedules ? { schedules: scenario.schedules } : {}) },
-    base: scenario.replacementOnly ? { prohibited: "replacement" } : {} });
-  return { f, withVisibility, checked, domainReads: () => domainReads };
+    base: scenario.replacementOnly ? { prohibited: "replacement" as const } : {} };
+  return { seed, withVisibility, checked, domainReads: () => domainReads };
+}
+
+export async function effectFixture(broker: HostedAuthFixture, account: HostedAuthAccount, scenario: Scenario,
+  limits?: Pick<NonNullable<Parameters<typeof fixture>[2]>, "maxHeadBytes" | "maxRetainedBytes" | "maxRetainedMessages" | "capacity" | "duplicateWindow">,
+) {
+  const { seed, ...evidence } = effectFixtureEvidence(scenario);
+  return { f: await fixture(broker, account, { ...seed, ...limits }), ...evidence };
 }
 
 export async function exercise(broker: HostedAuthFixture, account: HostedAuthAccount, scenario: Scenario) {
