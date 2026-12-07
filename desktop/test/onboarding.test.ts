@@ -626,11 +626,11 @@ test("relaunch after a refused Windows setup names running agents without immedi
   });
   try {
     assert.equal(a.applyArgs.length, 0, "post-refusal relaunch must not immediately re-invoke apply on startup");
-    assert.match(a.node("applied-update").textContent!, /wasn't installed because an agent still uses files it replaces/);
+    assert.match(a.node("applied-update").textContent!, /wasn't installed because an agent was using files it replaces/);
     for (let i = 0; i < 30; i++) { a.advance(1000); await a.tick(); }
     assert.equal(a.applyArgs.length, 0, "tick cooldown holds after a refused setup relaunch");
     await a.emit("desktop-open-settings");
-    assert.match(a.node("settings-update-summary").textContent!, /Cotal 0\.165\.0 wasn't installed because an agent still uses files it replaces/);
+    assert.match(a.node("settings-update-summary").textContent!, /Cotal 0\.165\.0 wasn't installed because an agent was using files it replaces/);
     assert.equal(a.node("restart-update").hidden, false);
     await a.click("restart-update");
     assert.equal(a.node("restart-update").textContent, "Restart to update");
