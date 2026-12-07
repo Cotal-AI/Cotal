@@ -1,4 +1,4 @@
-import { assertInboxConnId, channelBucket, chatStream, DEV_OWNER, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, EpEnvelopeError,
+import { assertInboxConnId, channelBucket, chatStream, DEV_OWNER, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, EpEnvelopeError,
   DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream, mintLifecycleUid, newIdentity, principalKey, recordsBucket, registerServingInstance,
   type EpServeContext, type SecretStore } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -10,6 +10,7 @@ import { AUTH_SERVICE_ENDPOINT, authClusterArtifacts, authContractArtifactValues
 import type { AuthServiceHandlers } from "./auth-service-contract.js";
 import { labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
 import { channelExists, labelChannelNotFound, labelListHandler, labelReadFailure } from "./display-label-list.js";
+import { labelPurgeHandler } from "./display-label-purge.js";
 import { openDisplayLabels, type DisplayLabelAuthority } from "./display-labels.js";
 import { registerSelfAuthorizedInstance } from "./service-registration.js";
 import { claimAuthInstanceIdentity } from "./store.js";
@@ -86,6 +87,7 @@ export async function openDisplayLabelService(wiring: Wiring, probe?: (nc: NatsC
       [DISPLAY_LABEL_COMMANDS.set]: labelHandler(deps, labels, "set"),
       [DISPLAY_LABEL_COMMANDS.list]: labelListHandler(deps, labels, false),
       [DISPLAY_LABEL_LIST_MANY]: labelListHandler(deps, labels, true),
+      [DISPLAY_LABEL_PURGE]: labelPurgeHandler(deps, client.nc),
     };
     return { handlers, close: client.close };
   } catch (error) { await client.close(); throw error; }

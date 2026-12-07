@@ -8,7 +8,7 @@ import { generationKey, recordParentAdmission } from "./managed-parent-admission
 import type { JetStreamManager } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
 import {
-  acceptedReadGrant, actorLedgerSource, assertDerivedOwnerToken, assertLifecycleToken, canonicalJson, connectionAcceptedToken, credRowKey, epAuthBucket, EpEnvelopeError, TAGS_CAPABILITY,
+  acceptedReadGrant, actorLedgerSource, assertDerivedOwnerToken, assertLifecycleToken, canonicalJson, connectionAcceptedToken, credRowKey, epAuthBucket, EpEnvelopeError, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY,
   importNativeSubjectPermissions, mintGeneration, parseServiceSpec, prepareListing, parseServiceStatus, readPluginChannelSpaceState, readSvcRecordLeader, recordSpecKey, recordStatusKey,
   RECORD_KINDS, remoteManagerServePrincipal, serveIssuanceGateKv, SERVICE_ACCESS_TTL_SECONDS, writeAcceptedRow,
   type EpGateState, type HeldIssuerSession, type IssuedAuthorityRef,
@@ -253,7 +253,9 @@ export function calloutAuthority(deps: CalloutAuthorityDeps): CalloutAuthority {
       const actor = t.act.actor;
       const uid = assertLifecycleToken(t.act.lifecycleUid ?? "", "lifecycleUid");
       const source = actorLedgerSource(space, owner, actor, uid);
-      const credid = !t.act.view && !chat.isChatPrincipal(owner, actor) && t.act.scope?.includes(TAGS_CAPABILITY) ? t.act.credentialId : undefined;
+      const labelCaller = (t.act.view === undefined && t.act.scope?.some(scope => scope === TAGS_CAPABILITY || scope === DISPLAY_LABEL_PURGE_SCOPE)) ||
+        t.act.view === "channel-purger";
+      const credid = labelCaller && !chat.isChatPrincipal(owner, actor) ? t.act.credentialId : undefined;
       const root = credid === undefined ? undefined : { space, bucket: epAuthBucket(space), key: credRowKey(uid, credid) };
       const beforeRelease = credid === undefined ? undefined : async () => {
         refuse();

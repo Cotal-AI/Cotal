@@ -3,7 +3,7 @@ import { eventPayloadReadSubjects, eventPayloadStream, eventPayloadSubject } fro
 import { EVENT_CHANNEL_PREFIX } from "./event-channel.js";
 import { spacePrefix, chatSubject, chatWildcard, assertValidChannel, principalKey, assertInboxConnId, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, chatStream, dmStream, taskStream, dlvStream, chatHistDurable, historyReaderConsumer, HISTORY_READERS, dmDurable, taskDurable, dlvDurable, presenceBucket, presenceKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, livenessSubject, takeSubject } from "./subjects.js";
 import { LIVENESS_PLANES } from "./liveness.js";
-import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow } from "./endpoint-grants.js";
+import { epCallerGrantRows, epBaselineGrantRows, spawnCallerCapabilities, runCallerCapabilities, artifactsCallerCapabilities, ARTIFACTS_CAPABILITY, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY, epRequestGrantRows, epPrincipalServeGrantRows, epPrincipalOwnerGrantRows, operatorInstrumentCapabilities, epDescribeAllGrantRow } from "./endpoint-grants.js";
 import { epcStreamName } from "./endpoint-binding.js";
 import { assertGeneration, epCallerReplyFilter, AUTH_ENDPOINT, EP_CMD_RETIRE_LIFECYCLE, type EpCaller } from "./endpoint-subjects.js";
 import { acceptedReadGrant } from "./issued-authority.js";
@@ -154,9 +154,10 @@ function addAgentListingRows(space: string, opts: MintOpts, caller: EpCaller, pu
   const rows = listingGrantRows(space, caller, opts.listing);
   pub.push(...rows.pub);
   sub.push(...rows.sub);
-  if (opts.displayLabels) {
+  if (opts.displayLabels || opts.displayLabelPurge) {
     const issued = { ...caller, generation: assertGeneration(opts.listing.generation) };
-    for (const command of [...Object.values(DISPLAY_LABEL_COMMANDS), DISPLAY_LABEL_LIST_MANY])
+    const commands = opts.displayLabels ? [...Object.values(DISPLAY_LABEL_COMMANDS), DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE] : [DISPLAY_LABEL_PURGE];
+    for (const command of commands)
       pub.push(...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command }, issued));
   }
 }
@@ -238,6 +239,8 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     throw new Error("permissionsFor: an issued credential lists under its own generation; a listing generation beside it is refused (SPEC 13.15)");
   if (opts.displayLabels && (profile !== "agent" || !opts.listing || !opts.ledgerKind || !opts.capabilities?.includes(TAGS_CAPABILITY)))
     throw new Error("permissionsFor: display labels require a ledger-backed user callout mint with tags and a listing generation");
+  if (opts.displayLabelPurge && (profile !== "agent" || !opts.listing || opts.ledgerKind !== "interactive" || !opts.capabilities?.includes(DISPLAY_LABEL_PURGE_SCOPE)))
+    throw new Error("permissionsFor: display label purge requires a ledger-backed user callout mint with admin and a listing generation");
   if (opts.ledgerKind !== undefined) {
     if (profile !== "agent" && profile !== "manager-caller")
       throw new Error(`permissionsFor: ledgerKind marks an agent or manager-caller mint of a ledger row, not "${profile}" (SPEC 13.21)`);

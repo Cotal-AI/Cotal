@@ -1,4 +1,4 @@
-import { DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, TAGS_CAPABILITY } from "./display-label-commands.js";
+import { DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_SCOPE, TAGS_CAPABILITY } from "./display-label-commands.js";
 import { serviceContractTable } from "./schema-profile.js";
 import { MAX_CHANNEL_LENGTH } from "./subject-grammar.js";
 
@@ -55,9 +55,12 @@ export const displayLabelRows = freezeSchema([...singleRows, {
   name: DISPLAY_LABEL_LIST_MANY, handler: DISPLAY_LABEL_LIST_MANY, capability: TAGS_CAPABILITY, targeted: false,
   input: closed({ channels: { type: "array", items: channel, minItems: 1, maxItems: DISPLAY_LABEL_BATCH_LIMIT, uniqueItems: true } }),
   output: closed({ channels: { type: "array", items: closed(labelList), maxItems: DISPLAY_LABEL_BATCH_LIMIT } }, restoreMember),
+} as const, {
+  name: DISPLAY_LABEL_PURGE, handler: DISPLAY_LABEL_PURGE, capability: DISPLAY_LABEL_PURGE_SCOPE, targeted: false,
+  input: closed({ channel }), output: closed({ channel }),
 } as const] as const);
 
-export type DisplayLabelCommand = typeof DISPLAY_LABEL_COMMANDS[keyof typeof DISPLAY_LABEL_COMMANDS] | typeof DISPLAY_LABEL_LIST_MANY;
+export type DisplayLabelCommand = typeof displayLabelRows[number]["name"];
 
 export const DISPLAY_LABEL_CONTRACTS = serviceContractTable(displayLabelRows).contracts;
 

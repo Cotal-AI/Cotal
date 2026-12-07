@@ -600,6 +600,8 @@ export interface MintOpts {
   listing?: ListingBinding;
   /** Adds display-label callers to a generation issued by the ordinary user-auth callout. */
   displayLabels?: true;
+  /** Adds only the purge command to an ordinary user-auth listing generation. */
+  displayLabelPurge?: true;
   /** The issuer handles a static `agent` mint decides its listing generation over. The horizon is
    *  the credential's own expiry, so a mint with no expiry gets no listing generation. */
   listingSeam?: ListingSeam;

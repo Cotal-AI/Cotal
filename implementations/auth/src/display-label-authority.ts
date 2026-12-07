@@ -26,21 +26,19 @@ export const labelPermissionDenied = "You are not authorized to use display labe
 
 const sameSource = (a: IssuedSourceRef, b: IssuedSourceRef) => a.space === b.space && a.bucket === b.bucket && a.key === b.key;
 
-export function labelRequestCaller(ctx: EpServeContext): IssuedCaller {
+export function labelRequestCaller(ctx: EpServeContext, message = labelPermissionDenied): IssuedCaller {
   const { caller, route, target } = ctx.subject;
   if (!ctx.request.replyExpected || route !== "one" || target !== null)
     throw new EpEnvelopeError("bad-request", "Display labels require a reply on the untargeted class rail.", undefined, "not-executed");
   if (!isIssuedCaller(caller))
-    throw new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, "not-executed");
+    throw new EpEnvelopeError("permission-denied", message, undefined, "not-executed");
   return caller;
 }
 
-export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, request?: { subject?: string; channel: string }): Promise<DisplayLabelAccess> {
+export async function resolveDisplayLabelCaller(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller) {
   const { space, dir } = deps;
   const { owner, actor, uid } = caller;
-  const denied = { authenticated: true, tags: false, read: null } as const;
   deps.refuse();
-  const { state: { enabled } } = await readPluginChannelSpaceState(deps.records, space);
   const actorSource = actorLedgerSource(space, owner, actor, uid);
   let sawActor = false, sawRoot = false;
   const { evidence } = await deps.issuer.run((session) => session.store.resolve({ space, ...caller }, async (source) => {
@@ -56,13 +54,23 @@ export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps,
     sawRoot = true;
     return true;
   }));
-  if (!sawActor || !sawRoot) return denied;
+  if (sawActor && sawRoot) return evidence.permissions;
+}
+
+export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, request?: { subject?: string; channel: string }): Promise<DisplayLabelAccess> {
+  const { space, dir } = deps;
+  const { uid } = caller;
+  const denied = { authenticated: true, tags: false, read: null } as const;
+  deps.refuse();
+  const { state: { enabled } } = await readPluginChannelSpaceState(deps.records, space);
+  const permissions = await resolveDisplayLabelCaller(deps, caller);
+  if (!permissions) return denied;
   if (request) {
-    if (!request.subject || !issuedPermitsSubject(evidence.permissions.publish, request.subject)) return denied;
+    if (!request.subject || !issuedPermitsSubject(permissions.publish, request.subject)) return denied;
   } else if (![...Object.values(DISPLAY_LABEL_COMMANDS), DISPLAY_LABEL_LIST_MANY].every(command =>
     epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command }, caller).every(pattern =>
-      issuedPermitsPattern(evidence.permissions.publish, pattern)))) return denied;
-  const canRead = (name: string) => issuedPermitsPattern(evidence.permissions.subscribe,
+      issuedPermitsPattern(permissions.publish, pattern)))) return denied;
+  const canRead = (name: string) => issuedPermitsPattern(permissions.subscribe,
     channelRoute(space, "*", "*", name, "legacy").subject);
   const eligible = currentDisplayLabelGrant(dir, caller, enabled, canRead, request?.channel);
   deps.refuse();

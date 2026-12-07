@@ -18,7 +18,7 @@ export type DisplayLabelRecord = {
   /** The version of the most recent purge. Older records omit this field. */
   generation?: number;
   labels: string[];
-  audit: { operation: DisplayLabelEdit["kind"]; tag: string; principal: AuditPrincipal } | { operation: "purge" };
+  audit: { operation: DisplayLabelEdit["kind"]; tag: string; principal: AuditPrincipal } | { operation: "purge"; principal?: AuditPrincipal };
 };
 
 export function displayLabelChannel(target: DisplayLabelTarget): string | undefined {
@@ -49,7 +49,8 @@ function object(value: unknown): Record<string, unknown> | undefined {
 
 function validAudit(value: unknown, labels: string[], version: number, labelGeneration: number): boolean {
   const audit = object(value);
-  if (audit?.operation === "purge") return Object.keys(audit).length === 1 && labels.length === 0 && labelGeneration === version;
+  if (audit?.operation === "purge") return labels.length === 0 && labelGeneration === version &&
+    (Object.keys(audit).length === 1 || (Object.keys(audit).length === 2 && validPrincipal(audit.principal)));
   if (labelGeneration === version) return false;
   if (!audit || Object.keys(audit).length !== 3 || !validDisplayLabel(audit.tag)) return false;
   const { operation, tag } = audit;
@@ -60,7 +61,11 @@ function validAudit(value: unknown, labels: string[], version: number, labelGene
   } else if (operation !== "add" || !labels.includes(tag)) {
     return false;
   }
-  const p = object(audit.principal);
+  return validPrincipal(audit.principal);
+}
+
+function validPrincipal(value: unknown): boolean {
+  const p = object(value);
   if (!p || (p.kind !== "endpoint-caller" && p.kind !== "person" && p.kind !== "agent") ||
     typeof p.owner !== "string" || typeof p.actor !== "string" || typeof p.uid !== "string") return false;
   const { owner, actor, uid, generation } = p;

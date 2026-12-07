@@ -8,6 +8,7 @@ import type { DisplayLabelRestore } from "./display-label-contract.js";
 import { token } from "./subject-grammar.js";
 import { DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream } from "./subjects.js";
 import { decodeDisplayLabelRecord, DISPLAY_LABEL_KIND, type DisplayLabelRecord } from "./display-label-record.js";
+import { EpEnvelopeError } from "./endpoint-error.js";
 
 const STREAM_MESSAGE_TOO_LARGE = 10054;
 const encoder = new TextEncoder();
@@ -114,16 +115,22 @@ export async function inspectDisplayLabelPurge(store: Store, space: string, chan
 }
 
 /** Record an empty generation even if a known channel has never carried labels. */
-export async function clearDisplayLabels(store: Store, space: string, channel: string, existingOnly: boolean): Promise<void> {
+export async function clearDisplayLabels(store: Store, space: string, channel: string, existingOnly: boolean,
+  principal?: Extract<DisplayLabelRecord["audit"], { operation: "purge" }>["principal"], beforeWrite?: () => Promise<void>): Promise<void> {
   for (let attempt = 0; attempt < 3; attempt++) {
-    const before = await inspectDisplayLabelPurge(store, space, channel);
+    const before = await inspectDisplayLabelPurge(store, space, channel).catch(error => {
+      throw new EpEnvelopeError("failed-precondition", (error as Error).message, undefined, "not-executed");
+    });
     if (existingOnly && before.revision === 0) return;
     const version = before.version + 1;
+    await beforeWrite?.();
     const outcome = await writeDisplayLabels(store, {
-      kind: DISPLAY_LABEL_KIND, v: 1, space, channel, version, generation: version, labels: [], audit: { operation: "purge" },
+      kind: DISPLAY_LABEL_KIND, v: 1, space, channel, version, generation: version, labels: [],
+      audit: { operation: "purge", ...(principal && { principal }) },
     }, before.revision);
     if (outcome === "stored") return;
-    if (outcome !== "conflict") throw new Error(`display label purge: ${outcome}`);
+    if (outcome === "unknown") throw new EpEnvelopeError("unavailable", "Display label clearing could not be confirmed.", undefined, "unknown");
+    if (outcome !== "conflict") throw new EpEnvelopeError("resource-exhausted", "The display label fence would exceed the broker limit.", undefined, "not-executed");
   }
-  throw new Error("display label purge: concurrent edits prevented cleanup");
+  throw new EpEnvelopeError("conflict", "Concurrent display label edits prevented clearing the labels.", undefined, "not-executed");
 }

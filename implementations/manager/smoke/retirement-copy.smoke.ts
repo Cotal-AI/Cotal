@@ -97,6 +97,7 @@ try {
   serving = serveEndpoint(nc, space, grant, authCommandDefs({
     "label-add": unusedLabel, "label-remove": unusedLabel, "label-set": unusedLabel, "label-list": unusedLabel,
     "label-list-many": unusedLabel,
+    "label-purge": unusedLabel,
     retireLifecycle: (ctx) => {
     const uid = ctx.request.target!.lifecycleUid;
     const args = ctx.request.args as { opId: string };

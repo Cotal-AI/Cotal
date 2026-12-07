@@ -24,6 +24,7 @@ import { loadAuthServiceInfo, loadCalloutAuth, loadServiceKeys } from "../src/st
 import { approveDevice } from "./_device-approval.js";
 import { checkDisplayLabelBrokerFaults } from "./_display-label-broker-faults.js";
 import { checkOlderDisplayLabelService } from "./_display-label-older-service.js";
+import { checkLabelPurgeCommand } from "./_display-label-purge.js";
 
 const suite = createSuite();
 const run = promisify(execFile);
@@ -399,7 +400,7 @@ try {
 }
 const restoredCase = process.env.COTAL_SMOKE_RESTORED_LABELS;
 const expected = backupCase === "paired" ? 17 : backupCase ? 4
-  : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 31 : restoredCase ? 13 : 0);
+  : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 31 : restoredCase ? 13 : 0) + 3;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -472,10 +473,26 @@ async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   await checkPurge();
   await checkPurgeAfterPlainRemoval();
   await checkPartialPurge(a);
+  await checkPurgeEndpoint(first, await connectAs(beta, grant(beta, "purge_reader", ["tags"], ["purge.endpoint"])),
+    await connectAs(beta, grant(beta, "purge_no_read", ["admin"], ["elsewhere"])));
   await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check, home, cli);
   if (process.argv[2]) await checkOlderDisplayLabelService({ releasedBin: process.argv[2], root: join(temp, "released"),
     home, env, idpUrl: base, origin, sub: alpha.sub, cli, check: suite.check });
   else console.log("SKIP: older Auth service (release 0.198.0 binary path was not supplied)");
+}
+
+async function checkPurgeEndpoint(first: Awaited<ReturnType<typeof connectAs>>, readerOnly: typeof first, admin: typeof first) {
+  const channel = "purge.endpoint";
+  const seed = await cli("channel", "set", channel, "--desc", "Purge endpoint fixture");
+  assert.equal(seed.code, 0, seed.out);
+  assert.deepEqual((await first.call("label-add", { channel, tag: "before-endpoint-purge" })).reply.data,
+    { channel, labelVersion: 1, status: "stored" });
+  const keys = (await loadServiceKeys(store, space))!;
+  const reader = await openAuthorityClient({ server, space, dataAccount: keys.dataAccount, log: console.error,
+    label: "smoke:label-purge-reader", grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.MSG.GET.KV_cotal_display_labels_${space}`],
+      subscribe: [`_INBOX_${id}.>`] }) });
+  try { await checkLabelPurgeCommand({ check: suite.check, space, channel, reader: reader.nc, admin, readerOnly }); }
+  finally { await reader.close(); }
 }
 
 async function checkBackupCase(caller: EpCaller, refused?: () => Promise<import("@cotal-ai/core").EndpointReply>) {

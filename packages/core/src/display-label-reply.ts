@@ -1,5 +1,5 @@
 import { EpEnvelopeError } from "./endpoint-error.js";
-import { DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY } from "./display-label-commands.js";
+import { DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE } from "./display-label-commands.js";
 import { AUTH_ENDPOINT } from "./endpoint-subjects.js";
 
 /** After shape and responder checks, bind a stock Auth label result to its serialized request. */
@@ -17,7 +17,7 @@ export function assertDisplayLabelReply(endpoint: string, command: string, args:
       return true;
     })) return;
   } else {
-    if (command !== list && command !== add && command !== remove && command !== set) return;
+    if (command !== list && command !== add && command !== remove && command !== set && command !== DISPLAY_LABEL_PURGE) return;
     if (typeof args?.channel === "string" && result?.channel === args.channel) return;
   }
   throw new EpEnvelopeError("internal", `Display label protocol error: ${command} reply does not match the request.`,
