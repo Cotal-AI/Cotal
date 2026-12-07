@@ -139,6 +139,7 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 #settings-download-copy:not([data-reason]), #settings-message:empty, #account-confirm-spaces:empty, #account-outcome:empty { display: none; }
 #settings-download-copy[data-reason] { flex: 1; color: var(--dim); font-size: 12px; }
 #settings-message { margin-top: 8px; }
+#settings-installer-details { min-height: 44px; margin-top: 0; padding: 6px 12px; }
 .account-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 .account-confirmation, #account-outcome-retry, #account-outcome-back { margin-top: 8px; }
 .account-confirmation ul { margin: 6px 0; padding-left: 20px; overflow-wrap: anywhere; }

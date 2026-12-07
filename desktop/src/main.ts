@@ -216,8 +216,9 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   catch (error) { const message = error instanceof Error ? error.message : String(error); text("settings-message", message); if (fromBanner) notice(message, true); }
   finally { endProgress?.(); if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; showStage(stage); }
 }
+function windowsFailedUpdate(): boolean { return appPlatform === "win32" && appliedUpdate?.phase === "failed"; }
 async function chooseAppUpdate(fromSettings = false): Promise<void> {
-  if (appUpdate?.phase !== "download-failed" && (appUpdate?.phase !== "available" || updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate) || fromSettings && appPlatform === "win32" && appliedUpdate?.phase === "failed")) {
+  if (appUpdate?.phase !== "download-failed" && (appUpdate?.phase !== "available" || updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate) || fromSettings && windowsFailedUpdate())) {
     await applyAppUpdate(true);
     return;
   }
@@ -436,7 +437,7 @@ function renderSettings(): void {
   el("restart-update").hidden = !canUpdate || repairInRow;
   // After setup found Cotal still closing, or stopped partway, running the same update again is the one fix (rule 0).
   const restartLabel = downloadFailed ? "Retry download" : updateStillClosing(appliedUpdate) || phase === "failed" ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : phase === "ready" ? "Restart to update" : "Download update";
-  text("restart-update", appPlatform === "win32" && retryUpdate && !updateStoppedPartway(appliedUpdate) && !downloadFailed ? "Try again" : restartLabel);
+  text("restart-update", windowsFailedUpdate() && !updateStoppedPartway(appliedUpdate) && !downloadFailed ? "Try again" : restartLabel);
   text("update-restart", restartLabel);
   // Settings and the banner offer the same move step: Move to Applications, then Open Cotal from Applications once
   // a copy is already there, Check again or Download installer when that is the step, and nothing when the refusal
@@ -456,7 +457,8 @@ function renderSettings(): void {
   el("update-download").hidden = bannerAction !== "download";
   const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
   for (const id of ["restart-update", "move-update", "update-restart", "update-move", "applied-update-retry"]) el<HTMLButtonElement>(id).disabled = updateActionBusy;
-  const installerDetail = appPlatform === "win32" && appliedUpdate?.phase === "failed" && !checking ? appliedUpdate.reason : undefined;
+  const agentsRunning = appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""));
+  const installerDetail = windowsFailedUpdate() && !agentsRunning && !checking ? appliedUpdate?.reason : undefined;
   text("settings-installer-detail", installerDetail ?? "");
   el("settings-installer-details").hidden = !installerDetail;
   if (!installerDetail) el<HTMLDetailsElement>("settings-installer-details").open = false;
@@ -471,10 +473,10 @@ function renderSettings(): void {
       el("settings-update-summary").dataset.updateState = "service-not-confirmed";
       // Windows puts setup's own line in the update view's reason. It stays readable in Details, closed, and only when Details is free.
       if (appUpdate?.reason && !el("refusal-detail").textContent) { text("refusal-detail", appUpdate.reason); el("details").hidden = false; }
-    } else if (updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate) || appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""))) {
+    } else if (updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate) || agentsRunning) {
       text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone) ?? "");
       el("settings-update-summary").dataset.updateState = appUpdate!.phase;
-    } else if (appPlatform === "win32" && appliedUpdate?.phase === "failed") {
+    } else if (windowsFailedUpdate()) {
       text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone) ?? "");
       el("settings-update-summary").dataset.updateState = appUpdate!.phase;
     } else renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);

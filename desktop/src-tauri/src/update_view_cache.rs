@@ -17,7 +17,11 @@ impl Cache {
 pub(crate) fn setup_view_reason(receipt: &Receipt, reason: String) -> Option<String> {
     (receipt.code == Some(23)).then_some(reason)
 }
-pub(crate) fn save_before_install(save: impl FnOnce() -> Result<(), String>) -> Result<(), String> { save() }
+pub(crate) fn save_before_install(save: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    // A cache write failure must not prevent installing a verified update.
+    if let Err(error) = save() { eprintln!("Could not save desktop update check: {error}"); }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
