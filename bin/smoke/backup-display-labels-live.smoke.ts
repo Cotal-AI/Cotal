@@ -406,6 +406,9 @@ try {
   } else if (process.argv.includes("--disaster-receipt-only")) {
     await disasterReceipts();
     assert.equal(cells, 2);
+  } else if (process.argv.includes("--damaged-receipt-only")) {
+    await damagedReceipt(legacySource());
+    assert.equal(cells, 1);
   } else if (process.argv.includes("--trust-receipt-only")) {
     await trustDrift();
     must("up", "--detach", "--open", "--server", server, "--space", space);
@@ -437,6 +440,40 @@ try {
   run("down", "--yes");
   rmSync(root, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
+}
+
+async function damagedReceipt(path: string): Promise<void> {
+  const journal = join(root, ".cotal", "maintenance", "v1", "journal.json");
+  const copy = join(root, "active-journal.original");
+  const preload = join(root, "damaged-receipt.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (to !== ${JSON.stringify(journal)}) return;
+      const state = JSON.parse(fs.readFileSync(to, 'utf8'));
+      if (state.state !== 'active') return;
+      fs.copyFileSync(to, ${JSON.stringify(copy)});
+      state.launch.displayLabelCut = 'not a recorded cut';
+      fs.writeFileSync(to, JSON.stringify(state));
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const result = invoke(["backup", "restore", path, "--json"], undefined, root, sandbox, preload);
+  assert.ok(existsSync(copy), "the real activation must write its active journal before injecting damage");
+  const active = JSON.parse(readFileSync(copy, "utf8"));
+  assert.equal(active.state, "active");
+  renameSync(copy, journal);
+  await assertSealed([], null, "empty");
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.outcome, "ok");
+  assert.equal(report.result.journalState, "active");
+  assert.equal(report.result.attemptId, active.restore.attemptId);
+  assert.equal(report.result.displayLabels, undefined);
+  assert.match(report.warnings.find(({ code }: { code: string }) => code === "DISPLAY_LABEL_RECEIPT_UNAVAILABLE")?.message ?? "", /display label receipt.*invalid display label cut/i);
+  pass("a damaged post-activation label receipt warns without failing the completed restore");
 }
 
 async function disasterReceipts(): Promise<void> {

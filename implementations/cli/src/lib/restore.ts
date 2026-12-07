@@ -541,7 +541,15 @@ export function restoreComposition(space: string, restored: readonly string[], m
   };
 }
 
-export function restoreDisplayLabelReceipt(root: string, attemptId: string): { restored: true; readOnly: true; history: "snapshot" | "empty"; cut: string | null; notes: string[] } | undefined {
+export function restoreDisplayLabelReceipt(root: string, attemptId: string): { displayLabels?: ReturnType<typeof readDisplayLabelReceipt>; warning?: { code: string; target: { attemptId: string }; message: string } } {
+  try {
+    return { displayLabels: readDisplayLabelReceipt(root, attemptId) };
+  } catch (error) {
+    return { warning: { code: "DISPLAY_LABEL_RECEIPT_UNAVAILABLE", target: { attemptId }, message: `The restore completed, but its display label receipt could not be read: ${error instanceof Error ? error.message : String(error)}` } };
+  }
+}
+
+function readDisplayLabelReceipt(root: string, attemptId: string): { restored: true; readOnly: true; history: "snapshot" | "empty"; cut: string | null; notes: string[] } | undefined {
   const journal = readMaintenanceJournal(root);
   if (!journal || !("restore" in journal) || journal.restore.attemptId !== attemptId || !("launch" in journal)) return undefined;
   const cut = journal.launch.displayLabelCut;
