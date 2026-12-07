@@ -23,6 +23,8 @@ export interface AppUpdateReceipt {
   outcome?: string;
   blocking?: readonly { kind: string; name: string; space: string }[];
   continuity?: { state: "pending" | "preserved" | "unconfirmed" | "lost"; before?: unknown; lost?: readonly { kind: "agent" | "manager"; name: string; space: string; now: "absent" | "restarted" }[]; serviceStoppedAt?: number; serviceReadyAt?: number };
+  /** Epoch ms until which an installed update may still be handing the service over; set by the native session, absent when its time was unusable. */
+  handoverUntil?: number;
 }
 
 export function continuityLoss(receipt: AppUpdateReceipt | undefined): string | undefined {
@@ -42,6 +44,12 @@ export function continuityLoss(receipt: AppUpdateReceipt | undefined): string | 
     const states = new Set(agents.map(item => item.now));
     return `${prefix}${agents.length} agents (${agents.map(item => item.name).join(", ")}) ${states.size > 1 ? "stopped or were restarted" : states.has("restarted") ? "were restarted" : "stopped"} while it was installing.`;
   }
+}
+
+/** What Repair is told while an installed update may still be handing the service over, or nothing. */
+export function handoverFact(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, now: number): { target: string; until: number } | undefined {
+  if (receipt?.phase !== "installed" || receipt.target !== appVersion || typeof receipt.handoverUntil !== "number" || !Number.isSafeInteger(receipt.handoverUntil) || receipt.handoverUntil <= now) return undefined;
+  return { target: receipt.target, until: receipt.handoverUntil };
 }
 
 /** Setup found a program from this installation still running that it neither started nor may end, such
