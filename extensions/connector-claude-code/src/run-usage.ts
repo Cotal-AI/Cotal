@@ -42,7 +42,8 @@ export function claudeStep(usage: unknown, model: unknown, wrote: boolean): RunS
  */
 export function noteResponse(ledger: RunUsageLedger, runId: string, entry: ResponseEntry): void {
   const message = entry.message;
-  if (entry.isSidechain === true || entry.isApiErrorMessage === true || message?.model === "<synthetic>") return;
+  if (entry.isSidechain === true) return ledger.begin(runId, `${runId}:delegated`);
+  if (entry.isApiErrorMessage === true || message?.model === "<synthetic>") return;
   const blocks = (Array.isArray(message?.content) ? message.content : []) as { type?: string; name?: string }[];
   if (blocks.some((b) => b.type === "tool_use" && (b.name === "Task" || b.name === "Agent"))) ledger.begin(runId, `${runId}:delegated`);
   const wrote = blocks.some((b) => b.type === "text" || b.type === "thinking" || b.type === "tool_use");
