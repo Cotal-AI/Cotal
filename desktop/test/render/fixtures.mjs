@@ -79,6 +79,7 @@ export function nativeStub(scenario) {
       if (command.startsWith("plugin:")) return null;
       if (command !== "daemon_request") throw new Error(`Unexpected native command: ${command}`);
       const request = args.request; let index = 0;
+      (state.daemonOps ??= []).push(request.op);
       // run_request refuses every request while setup is interrupted or running, before it starts a bridge (app.rs).
       if (["SETUP_INTERRUPTED", "SETUP_RUNNING"].includes(state.statusRefusal?.code)) return fail(state.statusRefusal.code, state.statusRefusal.message);
       if (request.op === "status" && state.powerRequests?.length) state.powerStatusReads = (state.powerStatusReads ?? 0) + 1;
@@ -161,6 +162,10 @@ export function nativeStub(scenario) {
         if (state.holdRepairPlan) await new Promise(resolve => { window.__finishRepairPlan = resolve; });
         if (state.repairPlanFails) return fail("OPERATION_FAILED", "The background service couldn't be checked.");
         return ok((state.repairPlanAgain && state.repairPlans > 1 ? state.repairPlanAgain : state.repairPlan) ?? { digest: "0".repeat(64), steps: [{ step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." }] });
+      }
+      if (request.op === "repair-apply" && state.repairApplyRefusal) {
+        (state.repairApplies ??= []).push(request);
+        return fail(state.repairApplyRefusal.code, state.repairApplyRefusal.message, state.repairApplyRefusal.native);
       }
       if (request.op === "repair-apply" && state.repairApply) {
         (state.repairApplies ??= []).push(request);
@@ -1051,6 +1056,44 @@ export const scenarios = [
       assert.equal(await page.locator("#repair-panel").isVisible(), false);
     } };
   }),
+  (() => {
+    // The plan was read just before an update handed the service over, and Repair was pressed during it: the apply is
+    // refused before any step ran. The person reads that the update is finishing and that Repair changed nothing, with
+    // one way on that reads the service again. The sidebar says Updating, not Repair needed.
+    const title = "Cotal is being updated";
+    const description = "Cotal is finishing an update and restarts the background service itself, so Repair changed nothing. Check again once the update is done.";
+    const waiting = "Cotal is finishing an update and restarts the background service itself. Repair leaves the service alone until the update is done.";
+    const fix = { step: "service-running", outcome: "fix", found: "The background service is not running.", change: "Start the background service." };
+    return { name: "repair-refused-during-update-handover", state: {
+      installed: true, connected: true, signedIn: true,
+      repairPlan: { digest: "e".repeat(64), steps: [{ step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." }, fix] },
+      repairApplyRefusal: { code: "LIFECYCLE_BLOCKED", message: `${waiting} Nothing was changed.`, native: "HANDOVER_PENDING" },
+    }, act: async page => {
+      await page.evaluate(() => window.__emitTauri("desktop-open-repair", null));
+      await page.locator("#repair-apply:visible").click();
+      await page.waitForFunction(() => (window.__renderState.repairApplies ?? []).length === 1);
+      await page.waitForFunction(() => document.querySelector("#repair-panel").hidden);
+    }, expect: async page => {
+      assert.equal(await page.locator("#connection-title").textContent(), title);
+      assert.equal(await page.locator("#connection-description").textContent(), description);
+      const recover = page.locator("#recovery-panel").getByRole("button");
+      assert.deepEqual(await recover.allTextContents(), ["Check again"], "one way on");
+      assert.equal(await page.locator("#recovery-panel").getByRole("button", { name: "Repair", exact: true }).count(), 0, "no Repair button in this view");
+      assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Repair needed", "with no installed update receipt in the fixture, the refusal alone does not turn the sidebar to Repair needed");
+      assert.doesNotMatch(await page.locator("#connection-title, #connection-description, #recovery-panel").evaluateAll(nodes => nodes.map(node => node.textContent).join("\n")), /LIFECYCLE_BLOCKED|HANDOVER_PENDING/, "no raw code outside Details");
+      const details = await page.locator("#refusal-detail").textContent();
+      assert.match(details, /HANDOVER_PENDING/, "Details keep the raw line");
+      assert.ok(details.includes(waiting), "Details keep the service's own text");
+      const before = await page.evaluate(() => ({ ops: [...window.__renderState.daemonOps], applies: window.__renderState.repairApplies.length, plans: window.__renderState.repairPlans }));
+      await recover.first().click();
+      await page.waitForFunction(count => window.__renderState.daemonOps.filter(op => op === "status").length > count, before.ops.filter(op => op === "status").length);
+      const after = await page.evaluate(() => ({ ops: [...window.__renderState.daemonOps], applies: window.__renderState.repairApplies.length, plans: window.__renderState.repairPlans }));
+      assert.ok(after.ops.slice(before.ops.length).includes("status"), "Check again sends a status read");
+      assert.equal(after.ops.slice(before.ops.length).filter(op => op === "repair-plan" || op === "repair-apply").length, 0, "Check again sends no repair request");
+      assert.equal(after.applies, before.applies);
+      assert.equal(after.plans, before.plans);
+    } };
+  })(),
   (() => {
     // Repair again after the computer changed: the fresh plan removes a registration in a space the
     // person never saw. The same kind of change was approved, but not this one, so it is shown first.

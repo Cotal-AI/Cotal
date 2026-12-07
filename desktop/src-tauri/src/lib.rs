@@ -147,6 +147,8 @@ pub enum DesktopRequest {
     RepairPlan {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         space: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover: Option<Handover>,
     },
     #[serde(rename = "repair-apply")]
     RepairApply {
@@ -154,7 +156,17 @@ pub enum DesktopRequest {
         consent: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         space: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover: Option<Handover>,
     },
+}
+
+/// The version an installed update hands the background service over to, and the deadline (epoch ms) the session set.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Handover {
+    pub target: String,
+    pub until: u64,
 }
 
 // Omission means no option was sent. An explicit null is not a boolean.
@@ -199,7 +211,7 @@ impl DesktopRequest {
                     return Err("A provider URL cannot contain a query or fragment.".into());
                 }
             }
-            Self::RepairPlan { space: Some(space) } | Self::RepairApply { space: Some(space), .. } => {
+            Self::RepairPlan { space: Some(space), .. } | Self::RepairApply { space: Some(space), .. } => {
                 Self::ConnectCheck { space: space.clone() }.validate()?;
             }
             Self::SpaceIntent { space, .. }
@@ -424,13 +436,16 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","path":"/foreign"}"#).is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","space":"team"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","space":"/foreign"}"#).unwrap().validate().is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","handover":{"target":"0.198.0","until":1800000000000}}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","handover":{"target":"0.198.0","until":1,"path":"/foreign"}}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","handover":{"target":"0.198.0","until":-1}}"#).is_err());
         let digest = "a".repeat(64);
         for (consent, valid) in [(vec![], true), (vec!["takeover"], true), (vec!["takeover", "start-stopped"], true), (vec!["remove-old-registration"], true), (vec!["replace-service-registration"], true), (vec!["uninstall"], false), (vec!["takeover"; 5], false)] {
-            let request = DesktopRequest::RepairApply { digest: digest.clone(), consent: consent.iter().map(|item| item.to_string()).collect(), space: None };
+            let request = DesktopRequest::RepairApply { digest: digest.clone(), consent: consent.iter().map(|item| item.to_string()).collect(), space: None, handover: None };
             assert_eq!(request.validate().is_ok(), valid, "{consent:?}");
         }
-        assert!(DesktopRequest::RepairApply { digest: "A".repeat(64), consent: vec![], space: None }.validate().is_err());
-        assert!(DesktopRequest::RepairApply { digest: "a".repeat(63), consent: vec![], space: None }.validate().is_err());
+        assert!(DesktopRequest::RepairApply { digest: "A".repeat(64), consent: vec![], space: None, handover: None }.validate().is_err());
+        assert!(DesktopRequest::RepairApply { digest: "a".repeat(63), consent: vec![], space: None, handover: None }.validate().is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-apps","refresh":true}"#).unwrap().validate().is_ok());
         let replace = serde_json::json!({"op": "agent-app-install", "name": "codex", "replace": true});
         let request: DesktopRequest = serde_json::from_value(replace.clone()).unwrap();

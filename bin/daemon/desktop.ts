@@ -17,7 +17,7 @@ import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErro
 import { nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, isAgentLifecycleUid, isDaemonSpaceName, type AgentRowRequest, type DaemonResponse } from "./protocol.js";
 import { runSetup } from "./setup.js";
-import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent } from "./repair.js";
+import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent, type RepairHandover } from "./repair.js";
 import type { ServiceOwner } from "./repair.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
@@ -45,9 +45,18 @@ export type DesktopRequest =
   | { readonly op: "logout"; readonly idp: string; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean }
   | { readonly op: "setup"; readonly space: string; readonly idp: string }
   | { readonly op: "connect-check" | "register" | "register-again" | "service-connect" | "service-disconnect" | "service-status" | "manager-start"; readonly space: string }
-  | { readonly op: "repair-plan"; readonly space?: string }
-  | { readonly op: "repair-apply"; readonly digest: string; readonly consent: readonly RepairConsent[]; readonly space?: string }
+  | { readonly op: "repair-plan"; readonly space?: string; readonly handover?: RepairHandover }
+  | { readonly op: "repair-apply"; readonly digest: string; readonly consent: readonly RepairConsent[]; readonly space?: string; readonly handover?: RepairHandover }
   | AgentAppRequest;
+
+/** The app's report of an update handing the service over: the version and the deadline (epoch ms) its native code set. */
+function parseHandover(value: unknown): { handover?: RepairHandover } {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid update hand-over");
+  const h = value as Record<string, unknown>;
+  if (Object.keys(h).some(key => !["until", "target"].includes(key)) || typeof h.until !== "number" || !Number.isSafeInteger(h.until) || h.until < 0 || typeof h.target !== "string" || !/^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]{1,40})?$/.test(h.target)) throw new Error("invalid update hand-over");
+  return { handover: { target: h.target, until: h.until } };
+}
 
 /** No renderer-supplied command, path, credentials or arbitrary arguments cross this boundary. */
 export function parseDesktopRequest(value: unknown): DesktopRequest {
@@ -58,13 +67,13 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     return { op: o.op, space: o.space, lifecycleUid: o.lifecycleUid };
   }
   if (o.op === "repair-plan") {
-    if (Object.keys(o).some(key => !["op", "space"].includes(key)) || (o.space !== undefined && !isDaemonSpaceName(o.space))) throw new Error("invalid repair scope");
-    return { op: "repair-plan", ...(o.space !== undefined ? { space: o.space } : {}) };
+    if (Object.keys(o).some(key => !["op", "space", "handover"].includes(key)) || (o.space !== undefined && !isDaemonSpaceName(o.space))) throw new Error("invalid repair scope");
+    return { op: "repair-plan", ...(o.space !== undefined ? { space: o.space } : {}), ...parseHandover(o.handover) };
   }
   if (o.op === "repair-apply") {
-    if (Object.keys(o).some(key => !["op", "digest", "consent", "space"].includes(key)) || (o.space !== undefined && !isDaemonSpaceName(o.space)) || typeof o.digest !== "string" || !/^[0-9a-f]{64}$/.test(o.digest)
+    if (Object.keys(o).some(key => !["op", "digest", "consent", "space", "handover"].includes(key)) || (o.space !== undefined && !isDaemonSpaceName(o.space)) || typeof o.digest !== "string" || !/^[0-9a-f]{64}$/.test(o.digest)
       || !Array.isArray(o.consent) || o.consent.length > REPAIR_CONSENTS.length || !o.consent.every(item => (REPAIR_CONSENTS as readonly unknown[]).includes(item))) throw new Error("invalid repair approval");
-    return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])], ...(o.space !== undefined ? { space: o.space } : {}) };
+    return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])], ...(o.space !== undefined ? { space: o.space } : {}), ...parseHandover(o.handover) };
   }
   if (o.op === "agent-app-install") {
     if (Object.keys(o).some(key => !["op", "name", "replace"].includes(key))) throw new Error("unknown operation or field");
@@ -783,7 +792,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     if (req.op === "service" || req.op === "restart" || req.op === "remove-service") { emit({ v: 1, event: "result", ok: true, result: await manageDesktopService(req, paths, home, opts) }); return; }
     if (req.op === "stop" || req.op === "start") { emit({ v: 1, event: "result", ok: true, result: await servicePower(req, paths, home, opts) }); return; }
     if (req.op === "repair-plan" || req.op === "repair-apply") {
-      const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, onlyHostedRegistrations: true, repairSpace: req.space, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
+      const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, onlyHostedRegistrations: true, repairSpace: req.space, handover: req.handover, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
       emit({ v: 1, event: "result", ok: true, result: req.op === "repair-plan" ? await planRepair(repair) : await applyRepair({ ...repair, digest: req.digest, consent: req.consent }) });
       return;
     }

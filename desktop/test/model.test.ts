@@ -213,6 +213,12 @@ test("expired credentials and pending approval refusals map to their recovery ac
     action: "login",
     label: "Sign in again",
   });
+  assert.deepEqual(refusalView("HANDOVER_PENDING"), {
+    title: "Cotal is being updated",
+    description: "Cotal is finishing an update and restarts the background service itself, so Repair changed nothing. Check again once the update is done.",
+    action: "refresh",
+    label: "Check again",
+  });
   assert.deepEqual(refusalView("NOT_RUNNING"), {
     title: "The background service is not running",
     description: "Start it again to continue.",
