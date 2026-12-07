@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
+import type { TagPrerequisiteGenerations } from "../src/channel-tag-staging.js";
 import { logDigest } from "../src/channel-tag-log-records.js";
 import type { RequestLogAuthority, RequestLogCut, RequestLogLimits, RequestLogPlacement, RequestLogPoint, RequestLogWitness } from "../src/channel-tag-log-proof.js";
 
@@ -35,6 +36,7 @@ export class FixtureWitness implements RequestLogWitness {
     if (previous && this.externalRecords.has(previous.id) && previous.seq > (this.tip?.seq ?? 0)) return false;
     if (!this.matchesPlacement(point) || !isDeepStrictEqual(previous, this.tip ?? null) || this.pending.has(point.id)) return false;
     this.pending.set(point.id, point);
+    this.drained.delete(point.seq);
     return true;
   }
 
@@ -61,6 +63,7 @@ export class FixtureWitness implements RequestLogWitness {
   check(prefix: readonly RequestLogPoint[], epoch: number) {
     const tip = prefix.at(-1), previous = this.tip;
     if (this.refuseReads || !tip || !this.matchesPlacement(tip) || previous && !isDeepStrictEqual(prefix[previous.seq - 1], previous)) return false;
+    if ([...this.externalRecords.values()].some(record => record.seq > tip.seq && !this.excludes(record.seq, epoch))) return false;
     if (prefix.slice(previous?.seq ?? 0).some(point => !this.externalRecords.has(point.id) && !isDeepStrictEqual(this.pending.get(point.id), point))) return false;
     if ([...this.pending.values()].some(point => point.seq > tip.seq && !this.excludes(point.seq, epoch))) return false;
     this.tip = tip;
@@ -78,10 +81,11 @@ export class RequestFixtureAuthority implements RequestLogAuthority {
   private now: number | null = 1000;
   terminalAllowed = true;
   beforeAccept?: (cut: RequestLogCut) => Promise<void>;
+  generations?: () => TagPrerequisiteGenerations;
 
   constructor(private readonly capacity: RequestLogLimits) {}
 
-  read() { return { epoch: this.epoch, now: this.now ?? 1000 }; }
+  read() { return this.now === null ? null : { epoch: this.epoch, now: this.now }; }
   setTime(now: number | null) { if (now !== this.now) { assert.equal(this.accepting, 0); this.now = now; } }
   budget(limits: RequestLogLimits) {
     const { duplicateWindow, ...allocated } = limits;
@@ -96,6 +100,7 @@ export class RequestFixtureAuthority implements RequestLogAuthority {
     await this.beforeAccept?.(cut);
     if (cut.epoch !== this.epoch || cut.kind !== "cleanup" && (cut.at === null || cut.at !== this.now)) return "authority";
     if ((cut.kind === "terminal" || cut.kind === "save") && !this.terminalAllowed) return "authority";
+    if ((cut.kind === "prepare-save" || cut.kind === "save") && !isDeepStrictEqual(cut.checked, this.generations?.())) return "authority";
     if (cut.row && (cut.kind === "registration" || cut.kind === "prepare" || cut.kind === "prepare-save" || cut.kind === "terminal" || cut.kind === "save")
       && this.abandoned.has(cut.row.owner)) return "authority";
     this.accepting++;

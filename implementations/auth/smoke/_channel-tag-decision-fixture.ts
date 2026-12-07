@@ -150,6 +150,9 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
   const evidence = {
     ...defaultEvidence, baseSupport: () => ({ ...defaultBase, ...seed?.base }), ...seed?.evidence,
   };
+  const gate6 = evidence.gate6;
+  // STAND-IN: the independent source of the prerequisite generations that native acceptance compares.
+  if (gate6) placementAuthority.generations = () => gate6.generations(undefined as never);
   // STAND-IN: non-rollback witness belongs to this fixture and is shared by separately opened connections.
   const historyProved = ({ revision }: RegistrationSnapshot) => history && revision >= minimum;
   const openOptions = { ...placement, created, historyProved,
@@ -180,7 +183,7 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
     const next = edit(head, position), encoded = JSON.stringify(next), id = `${incarnation}:${randomUUID()}`;
     const previous = await manager.streams.getMessage(stream, { seq: position });
     const headers = tagAppendHeaders(stream, id, position, previous?.header?.get("Nats-Msg-Id"));
-    headers.set(transitionHeader, `external:${placementAuthority.read().epoch}`);
+    headers.set(transitionHeader, `external:${placementAuthority.read()!.epoch}`);
     placementAuthority.witness.noteExternal(id, position + 1, encoded);
     minimum = (await js.publish(subject, encoded, { headers, retries: 1 })).seq;
     placementAuthority.setTime(next.now);

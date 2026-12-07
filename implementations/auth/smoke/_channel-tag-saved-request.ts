@@ -310,7 +310,7 @@ async function quietSave(broker: HostedAuthFixture, account: HostedAuthAccount) 
       assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
       assert.deepEqual(await f.read(), prepared);
       // STAND-IN: only the intact-prefix drain certificate makes this attempt eligible for fenced A.
-      f.placementAuthority.witness.certifyDrained(prepared.position + 1, f.placementAuthority.read().epoch);
+      f.placementAuthority.witness.certifyDrained(prepared.position + 1, f.placementAuthority.read()!.epoch);
       const reopened = await policyModule.openChannelTagPolicyStore(options);
       assert.equal(await recoverChannelTagEntries(reopened, f.abandoned[0]!), "reconciled");
       const terminal = { kind: "stop", reason: "A", phase: "before-target", revision: "7",

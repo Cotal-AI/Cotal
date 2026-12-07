@@ -66,6 +66,9 @@ async function run(input: SaveProcessInput) {
   try {
     const { seed } = effectFixtureEvidence(processSaveScenario(native));
     const owner = "fixture-owner";
+    const gate6 = seed.evidence.gate6;
+    assert(gate6);
+    authority.generations = () => gate6.generations(undefined as never);
     const store = await openChannelTagPolicyStore({ ...placement, ...connection, account, proofs: { authority, witness },
       historyProved: () => true, withExclusiveSelection: run => run(() => owner), privateSave: true,
       decisionEvidence: { ...defaultEvidence, ...seed.evidence },

@@ -1,3 +1,4 @@
+import type { TagPrerequisiteGenerations } from "./channel-tag-staging.js";
 import type { Registration } from "./channel-tag-store.js";
 
 export type RequestLogLimits = Readonly<{ maxMessages: number; maxBytes: number; maxMessageSize: number; duplicateWindow?: number }>;
@@ -19,7 +20,7 @@ export interface RequestLogWitness {
 
 export type RequestLogCut = Readonly<{
   kind: "genesis" | "registration" | "prepare" | "prepare-save" | "terminal" | "save" | "recovery" | "abort" | "cleanup" | "control";
-  epoch: number; at: number | null; floor: number; row?: Readonly<Registration>;
+  epoch: number; at: number | null; floor: number; row?: Readonly<Registration>; checked?: Readonly<TagPrerequisiteGenerations>;
 }>;
 
 /** STAND-IN: hold the promised space, timing, standing and epoch through native acceptance. */

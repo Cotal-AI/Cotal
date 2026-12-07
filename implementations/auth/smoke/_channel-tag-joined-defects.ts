@@ -114,13 +114,14 @@ async function seamNeedsCreator(broker: HostedAuthFixture, account: HostedAuthAc
     const terminal: StoredTagTerminal = { kind: "stored", phase: "projected", at: 1000, predecessor: snapshot.revision, revision: "7", ceiling: "cap-2", ...proposal,
       work: { gains: [], losses: [], controls: [], native: [], charges: { member: null, outside: null } } };
     const before = await f.read();
+    const checked = { authority: "a1", sources: "s1", effect: "e1" };
     const own = firstCreatorProof(second), foreign = firstCreatorProof(first);
     assert(own && foreign);
     const owner = () => f.authority.owner;
-    await assert.rejects(() => binding.commitRegisteredTagMutation!(snapshot, second.key, terminal, foreign, owner), /ChannelTagCreatorUnproved/);
-    await assert.rejects(() => binding.commitRegisteredTagMutation!(snapshot, second.key, terminal, own, () => null), /ChannelTagCreatorUnproved/);
+    await assert.rejects(() => binding.commitRegisteredTagMutation!(snapshot, second.key, terminal, foreign, owner, checked), /ChannelTagCreatorUnproved/);
+    await assert.rejects(() => binding.commitRegisteredTagMutation!(snapshot, second.key, terminal, own, () => null, checked), /ChannelTagCreatorUnproved/);
     assert.deepEqual(await f.read(), before, "another registration's proof or a lost owner appends nothing");
-    assert.equal(await binding.commitRegisteredTagMutation(snapshot, second.key, terminal, own, owner), "landed");
+    assert.equal(await binding.commitRegisteredTagMutation(snapshot, second.key, terminal, own, owner, checked), "landed");
     assert.equal((await f.read()).position, before.position + 2);
   } finally { await f.close(); }
 }

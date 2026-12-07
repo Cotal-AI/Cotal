@@ -13,6 +13,7 @@ import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
 import { runSaveProcess } from "./_channel-tag-save-process.js";
 import { eventHeader, retained, savedRequestCells } from "./_channel-tag-saved-request.js";
 import { joinedDefectCells } from "./_channel-tag-joined-defects.js";
+import { joinedProofCells } from "./_channel-tag-joined-proof.js";
 
 const previousRevision = "9007199254740992";
 const nextRevision = "9007199254740994";
@@ -158,7 +159,7 @@ async function afterMarkerAuthority(broker: HostedAuthFixture, account: HostedAu
       assert.deepEqual(await f.read(), prepared);
       if (kind === "grant") {
         // STAND-IN: the independent proof attests no publish escaped this sealed acceptance cut.
-        const { epoch } = f.placementAuthority.read();
+        const { epoch } = f.placementAuthority.read()!;
         f.placementAuthority.witness.certifyDrained(prepared.position + 1, epoch);
         assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
         const final = { position: prepared.position + 3, head: { ...before.head, fence: before.head.fence + 1, registrations: {
@@ -514,11 +515,12 @@ async function main() {
       ["J15 two independent connections cannot provision an already claimed space", () => firstUse(broker, account)],
       ...savedRequestCells(broker, account),
       ...joinedDefectCells(broker, account),
+      ...joinedProofCells(broker, account),
     ] as const) {
       try { await run(); suite.check(name, true); }
       catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
     }
-    suite.check("cell count: 35 behavior cells plus this count check", suite.passed() + suite.failed() === 35);
+    suite.check("cell count: 40 behavior cells plus this count check", suite.passed() + suite.failed() === 40);
   } finally {
     await broker.close();
     suite.finish();

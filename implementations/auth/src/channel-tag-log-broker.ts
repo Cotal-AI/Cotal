@@ -209,7 +209,7 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
 }
 
 export async function appendRequestLog(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead, event: Exclude<RequestLogEvent, { kind: "external" }>,
-  nonce = randomUUID(), row?: RequestLogCut["row"],
+  nonce = randomUUID(), row?: RequestLogCut["row"], checked?: RequestLogCut["checked"],
 ): Promise<ChannelTagAppendResult> {
   const previous = history.points.at(-1), id = `${bound.placement.incarnation}:${nonce}`;
   const body = Buffer.from(JSON.stringify(head)), header = headerFor(bound, id, event, previous), encodedHeader = header.toString();
@@ -223,7 +223,7 @@ export async function appendRequestLog(bound: LogBinding, history: RequestLogHis
   logTime(bound);
   const kind = event.kind === "terminal" && history.rows.get(event.ref)?.recovery ? "abort" : event.kind;
   const result = await bound.proofs.authority.accept({ kind, epoch: bound.epoch, at: head.now,
-    floor: liveFloor(head) ?? head.floor, row }, async (): Promise<ChannelTagAppendResult> => {
+    floor: liveFloor(head) ?? head.floor, row, checked }, async (): Promise<ChannelTagAppendResult> => {
     if (!bound.proofs.witness.begin(previous ?? null, point)) return "unknown";
     let ack;
     try { ack = await bound.manager.jetstream().publish(bound.subject, body, { headers: header, retries: 1 }); }

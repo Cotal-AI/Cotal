@@ -3,10 +3,11 @@ import { appendRequestLog, ChannelTagStoreUnavailable, readRequestLog, terminalF
 import { logDigest, rawTagPolicy, validateLogTerminal } from "./channel-tag-log-records.js";
 import { operationStamp } from "./channel-tag-input.js";
 import { liveFloor, recoveryRows, type ChannelTagAppendResult, type Recovery, type Registration, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
+import type { TagPrerequisiteGenerations } from "./channel-tag-staging.js";
 import { tagPolicyRevision, type ChannelTagTerminal } from "./channel-tag-terminal.js";
 
 export async function publishPreparedTerminal(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead,
-  key: string, row: Registration, recovery: boolean, proved: (snapshot: RegistrationSnapshot) => boolean,
+  key: string, row: Registration, recovery: boolean, proved: (snapshot: RegistrationSnapshot) => boolean, checked?: TagPrerequisiteGenerations,
 ): Promise<ChannelTagAppendResult | "oversize"> {
   const original = history.snapshot!;
   if (!recovery && (history.rows.get(row.attempt)?.marker || history.rows.get(row.attempt)?.recovery)) return "unknown";
@@ -25,12 +26,12 @@ export async function publishPreparedTerminal(bound: LogBinding, history: Reques
   const event = { kind: recovery ? "recovery" as const : saving ? "prepare-save" as const : "prepare" as const, epoch, ref,
     terminalId, digest: logDigest(JSON.stringify(terminalHead)) };
   const binding = original.head.registrations[key];
-  const prepared = await appendRequestLog(bound, history, markerHead, event, markerId, binding);
+  const prepared = await appendRequestLog(bound, history, markerHead, event, markerId, binding, checked);
   if (prepared !== "landed") return prepared === "moved" ? "unknown" : prepared;
   const current = await readRequestLog(bound);
   if (current.snapshot?.revision !== original.revision + 1 || current.points.at(-1)?.id !== `${bound.placement.incarnation}:${markerId}`
     || !proved(current.snapshot)) return "unknown";
-  return appendRequestLog(bound, current, terminalHead, { kind: terminalKind, epoch, ref }, terminalId, binding);
+  return appendRequestLog(bound, current, terminalHead, { kind: terminalKind, epoch, ref }, terminalId, binding, checked);
 }
 
 export async function recoverRequestLog(bound: LogBinding, abandoned: Recovery, proved: (snapshot: RegistrationSnapshot) => boolean): Promise<"reconciled" | "owed"> {

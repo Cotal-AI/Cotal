@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
-import { isAgentId, isLifecycle, isPersonId, liveFloor, nonempty, registrationKey, type Registration, type RegistrationHead } from "./channel-tag-store.js";
+import { isAgentId, isLifecycle, isPersonId, liveFloor, nonempty, registrationKey, terminalRefusal, type Registration, type RegistrationHead } from "./channel-tag-store.js";
 import { boundedTagReference, tagPolicyRevision, verifiedTagTerminal } from "./channel-tag-terminal.js";
 import { isTagAttemptId } from "./tag-store-broker.js";
 import { validTagSave } from "./channel-tag-save-records.js";
@@ -176,7 +176,8 @@ export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: Re
       const ref = rows.get(row.attempt);
       const original = previous.registrations[key];
       if (!ref || !original || original.terminal || original.stop || !sameLogBytes(binding, original) || !(terminal || stop && decision) || terminal?.kind === "stored"
-        || terminal && verifiedTagTerminal(row, { head: next, revision: position, indexProved: true }) === "unknown") return false;
+        || (terminal ? !validateLogTerminal(previous, next, key, position, false)
+          : terminalRefusal(row, { head: next, revision: position, indexProved: true }) === "unknown")) return false;
       rows.set(row.attempt, { ...ref, slots: 0 });
     }
     return true;

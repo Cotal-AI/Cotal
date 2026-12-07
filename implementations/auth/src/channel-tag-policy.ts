@@ -9,6 +9,7 @@ import { logChanges, rawTagPolicy } from "./channel-tag-log-records.js";
 import { publishPreparedTerminal, recoverRequestLog } from "./channel-tag-log-write.js";
 import { tagSaveHead } from "./channel-tag-save-records.js";
 import type { RequestLogLimits } from "./channel-tag-log-proof.js";
+import type { TagPrerequisiteGenerations } from "./channel-tag-staging.js";
 
 export { ChannelTagStoreUnavailable } from "./channel-tag-log-broker.js";
 
@@ -30,7 +31,8 @@ type PolicyStoreOptions = SpaceStoreIdentity & RequestLogConnection & {
 type PrivateBinding = Pick<PolicyStoreOptions, "withExclusiveSelection" | "decisionEvidence"> & {
   identity: Readonly<SpaceStoreIdentity>;
   commitRegisteredTagMutation?(snapshot: RegistrationSnapshot, key: string, terminal: StoredTagTerminal,
-    creator: { store: ChannelTagEntryStore; row: Registration }, currentOwner: () => string | null): ReturnType<typeof publishPreparedTerminal>;
+    creator: { store: ChannelTagEntryStore; row: Registration }, currentOwner: () => string | null,
+    checked: TagPrerequisiteGenerations): ReturnType<typeof publishPreparedTerminal>;
   inspectSaveAttempt?(ticket: AbandonedAppend): Promise<"stored" | "excluded" | "unresolved">;
 };
 const stores = new WeakMap<ChannelTagEntryStore, PrivateBinding>();
@@ -109,19 +111,19 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
   await store.read();
   const binding: PrivateBinding = { identity, withExclusiveSelection, decisionEvidence };
   if (options.privateSave === true) {
-    const commit = async (snapshot: RegistrationSnapshot, key: string, terminal: StoredTagTerminal) => {
+    const commit = async (snapshot: RegistrationSnapshot, key: string, terminal: StoredTagTerminal, checked: TagPrerequisiteGenerations) => {
       const history = snapshots.get(snapshot);
       if (!history || !store.historyProved(snapshot)) return "unavailable";
       await inspectRequestLog(bound);
       const head = tagSaveHead(snapshot.head, key, terminal);
       if (!head) throw new Error("ChannelTagTransitionUnproved: cannot save this registration");
-      return publishPreparedTerminal(bound, history, head, key, head.registrations[key]!, false, historyProved);
+      return publishPreparedTerminal(bound, history, head, key, head.registrations[key]!, false, historyProved, checked);
     };
-    binding.commitRegisteredTagMutation = async (snapshot, key, terminal, creator, currentOwner) => {
+    binding.commitRegisteredTagMutation = async (snapshot, key, terminal, creator, currentOwner, checked) => {
       const original = snapshot.head.registrations[key];
       if (original) {
         const { stop: _stop, decision: _decision, terminal: _terminal, ...registration } = original;
-        if (creator.store === store && isDeepStrictEqual(registration, creator.row) && currentOwner() === original.owner) return commit(snapshot, key, terminal);
+        if (creator.store === store && isDeepStrictEqual(registration, creator.row) && currentOwner() === original.owner) return commit(snapshot, key, terminal, checked);
       }
       throw new Error("ChannelTagCreatorUnproved: the Save commit needs the first creator's proof and the current owner");
     };
