@@ -1,9 +1,13 @@
 mod child;
+#[cfg_attr(windows, path = "native_windows.rs")]
+#[cfg_attr(target_os = "linux", path = "native_linux.rs")]
+#[cfg_attr(target_os = "macos", path = "native_mac.rs")]
+mod native;
 
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::webview::WebviewWindowBuilder;
 use tauri::{LogicalSize, Manager, WebviewUrl, WebviewWindow, Window};
 
@@ -14,8 +18,9 @@ const HEIGHT: f64 = 530.0;
 fn emit(kind: &str, data: Value) {
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0;
+    let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
     let mut stdout = io::stdout().lock();
-    let _ = writeln!(stdout, "{}", json!({"kind":kind,"data":data,"nativeMs":ms}));
+    let _ = writeln!(stdout, "{}", json!({"kind":kind,"data":data,"nativeMs":ms,"epochMs":epoch_ms}));
     let _ = stdout.flush();
 }
 
@@ -23,6 +28,16 @@ fn title(kind: &str, title: String) {
     if let Some(value) = title.strip_prefix("trial:").and_then(|text| serde_json::from_str(text).ok()) {
         emit(kind, value);
     }
+}
+
+fn source(data: Value) {
+    if let Some(url) = data["url"].as_str().and_then(|url| tauri::Url::parse(url).ok()) {
+        if url.path() == "/api/auth/handoff/ended" {
+            let next = url.query_pairs().find(|(key, _)| key == "next").map(|(_, value)| value.into_owned());
+            emit("ended-address", json!({"url":url.as_str(),"next":next}));
+        }
+    }
+    emit("source", data);
 }
 
 fn geometry(window: &Window) -> TrialResult {
@@ -76,6 +91,7 @@ fn commands(local: WebviewWindow, window: Window) {
             let local = local.clone();
             let _ = dispatcher.run_on_main_thread(move || {
                 let name = line.split(' ').next().unwrap_or_default();
+                emit("command-start", json!({"name":name}));
                 let error = command(&local, &window, &line).err().map(|e| e.to_string());
                 emit("command", json!({"name":name,"error":error}));
             });

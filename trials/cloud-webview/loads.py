@@ -1,0 +1,107 @@
+import json
+import socket
+import time
+
+
+def frame(target):
+    return f'Object.assign(document.body.appendChild(document.createElement("iframe")), {{src: {json.dumps(target)}}})'
+
+
+def location(target):
+    return 'location.href = ' + json.dumps(target)
+
+
+def cases(origin, other):
+    return {
+        'page': location('/landing'), 'frame': frame('/frame'), 'redirect': location('/redirect-a'),
+        'aboutBlank': frame('about:blank'),
+        'srcdoc': 'Object.assign(document.body.appendChild(document.createElement("iframe")), {srcdoc:"fixture"})',
+        'data': frame('data:text/html,fixture'),
+        'blob': 'const u = URL.createObjectURL(new Blob(["fixture"], {type:"text/html"})); ' + frame('BLOB').replace('"BLOB"', 'u'),
+        'mailto': location('mailto:'), 'custom': location('fixture-test://local/item'),
+        'history': 'history.pushState({}, "", "/history"); history.back(); setTimeout(() => history.forward(), 250)',
+        'historyDocuments': 'location.href = "/history-document"',
+        'reload': 'location.reload()',
+        'formPost': 'Object.assign(document.body.appendChild(document.createElement("form")), {method:"post",action:"/form"}).submit()',
+        'object': 'Object.assign(document.body.appendChild(document.createElement("object")), {data:"/object",type:"text/html"})',
+        'embed': 'Object.assign(document.body.appendChild(document.createElement("embed")), {src:"/embed",type:"text/html"})',
+        'sameSiteDownload': f'window.trialLink({json.dumps(origin + "/asset")}, "download")',
+        'crossSiteDownload': f'window.trialLink({json.dumps(other.replace("127.0.0.1", "localhost") + "/asset")}, "download")',
+    }
+
+
+def episode(app, requests, reset, script, click_button=None, extra=None):
+    app.page('site', 'globals', app.cmd('load ' + reset))
+    boundary = len(requests)
+    mark = app.drain()
+    if script is not None:
+        app.cmd('eval ' + script)
+    if click_button:
+        click_button(app)
+    if extra:
+        extra()
+    time.sleep(0.8)
+    app.drain()
+    return {'events': app.events[mark:], 'requests': requests[boundary:]}
+
+
+def addresses(app, requests, reset, paths):
+    results = {}
+    for label, script, target in paths:
+        observation = episode(app, requests, reset, script)
+        marks = [e['data']['pageEpochMs'] for e in observation['events'] if e['kind'] == 'site'
+                 and e['data'].get('event') == 'address-start']
+        for e in observation['events']:
+            url = e['data'].get('url') if isinstance(e['data'], dict) else None
+            if marks and e['kind'] == 'source' and url and url.endswith(target):
+                e['data']['msFromPageBeforeMutation'] = round(e['epochMs'] - marks[0], 3)
+        results[label] = observation
+    return results
+
+
+def handoff(app, requests, reset, record, steps):
+    path = '/api/auth/handoff/ended'
+    tests = {'page': location(path + '?next=%2Fwelcome'), 'pageWithoutNext': location(path),
+             'frame': frame(path + '?next=%2Fframe'), 'fetch': f'fetch("{path}?next=%2Fbackground")'}
+    for label, script in tests.items():
+        def observe():
+            obs = episode(app, requests, reset, script)
+            obs['topLevelMatches'] = [event['data'] for event in obs['events'] if event['kind'] == 'ended-address']
+            return obs
+        record(steps, label, 'Move or request the fixture address and match the native top-level address', observe, app)
+
+
+def run(app, origin, other, requests, items, record, click_button):
+    reset = origin + '/'
+    for item, done in [('5', 'Fixture navigation forms'), ('6', 'Cancel main and cross-origin frame requests'),
+                       ('7', 'Observe top-level URL notifications'), ('8', 'Compare unsuccessful loads'),
+                       ('9', 'Open and close requests'), ('18', 'Observe ended-address scope')]:
+        items[item] = {'done': done, 'observed': {}}
+    for label, script in cases(origin, other).items():
+        extra = None
+        if label == 'historyDocuments':
+            def extra():
+                time.sleep(0.4)
+                app.cmd('eval history.back()')
+                time.sleep(0.4)
+                app.cmd('eval history.forward()')
+        record(items['5']['observed'], label, script,
+               lambda: episode(app, requests, reset, script, extra=extra), app)
+    for label, script in {'page': location('/cancel-page'), 'frame': frame(other + '/cancel-frame')}.items():
+        record(items['6']['observed'], label, script, lambda: episode(app, requests, reset, script), app)
+    changes = [('pushState', 'window.trialAddress(() => history.pushState({}, "", "/push-state"))', '/push-state'),
+               ('fragment', 'window.trialAddress(() => { location.hash = "changed" })', '/#changed')]
+    for change in changes:
+        record(items['7']['observed'], change[0], change[1], lambda: addresses(app, requests, reset, [change]), app)
+    with socket.socket() as unreachable:
+        unreachable.bind(('127.0.0.1', 0))
+        port = unreachable.getsockname()[1]
+        for label, target in [('unreachable', f'http://127.0.0.1:{port}/unreachable'), ('500', '/status-500'), ('cancel', '/cancel-error')]:
+            record(items['8']['observed'], label, f'Navigate to {target}',
+                   lambda: episode(app, requests, reset, location(target)), app)
+    for label, script, button in [('scriptOpen', 'window.trialOpen()', None), ('clickedOpen', None, 'open'),
+                                  ('blankLink', None, 'blank'), ('close', 'window.trialClose()', None)]:
+        click = (lambda a: click_button(a, button)) if button else None
+        record(items['9']['observed'], label, 'Trigger ' + label,
+               lambda: episode(app, requests, reset, script, click), app)
+    handoff(app, requests, reset, record, items['18']['observed'])

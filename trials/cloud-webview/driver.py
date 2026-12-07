@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from server import serving
+import loads
 
 
 SYSTEM = platform.system()
@@ -147,13 +148,23 @@ def input_at(name, *args):
 
 
 def click(app, pane):
+    click_point(app, 100 if pane == 'local' else 420, 68)
+    return app.state(pane)
+
+
+def click_point(app, x, y):
     mark = app.cmd('geometry')
     g = app.wait('geometry', after=mark)
     # AppKit window geometry is physical; pyautogui's macOS coordinates are points.
     unit = g['scale'] if OS == 'macos' else 1
-    dx = (100 if pane == 'local' else 420) * g['scale']
-    input_at('click', round((g['x'] + dx) / unit), round((g['y'] + 68 * g['scale']) / unit))
-    return app.state(pane)
+    input_at('click', round((g['x'] + x * g['scale']) / unit), round((g['y'] + y * g['scale']) / unit))
+
+
+def click_button(app, element):
+    script = f"window.report('box', document.getElementById({json.dumps(element)}).getBoundingClientRect().toJSON())"
+    mark = app.cmd('eval ' + script)
+    box = app.page('site', 'box', mark)
+    click_point(app, 360 + box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
 
 
 def resize(app, width):
@@ -268,6 +279,13 @@ def run(root, result):
         record(items, 'shape', 'Run child shape probes', observe_shape)
         items['E'] = {'done': 'Report paint timing from cold, warm and offline trials'}
         record(items, 'timing', 'Run isolated paint probes', lambda: paint(root, mode, items['E']))
+        def observe_loads():
+            requests = items['serverRequests'] = []
+            with serving(requests) as (origin, _), serving(requests) as (other, _), App(root, root / f'loads-{mode}') as app:
+                app.start(mode, origin + '/')
+                loads.run(app, origin, other, requests, items, record, click_button)
+                return {'events': app.events, 'process': {'name': EXE.name, 'id': app.child.pid}}
+        record(items, 'loads', 'Run navigation and ended-address fixtures', observe_loads)
 
 
 if __name__ == '__main__':

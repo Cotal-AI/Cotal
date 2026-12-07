@@ -2,6 +2,30 @@ const propertyNames = value => value == null ? null : {
   own: Object.getOwnPropertyNames(value),
   prototype: Object.getOwnPropertyNames(Object.getPrototypeOf(value) ?? {}),
 };
+
+window.trialLink = (url, kind) => {
+  const link = document.createElement('a');
+  link.href = url;
+  if (kind === 'download') link.download = 'fixture.txt';
+  document.body.append(link);
+  link.click();
+};
+window.trialOpen = e => {
+  const popup = window.open('/popup', '_blank');
+  report('open-return', { returnedWindow: !!popup, trusted: e?.isTrusted ?? false,
+    activation: navigator.userActivation?.isActive });
+};
+window.trialClose = () => {
+  report('close-call');
+  close();
+  setTimeout(() => report('after-close'), 150);
+};
+window.trialAddress = mutate => {
+  report('address-start', { pageEpochMs: performance.timeOrigin + performance.now() });
+  mutate();
+};
+document.getElementById('open').onclick = window.trialOpen;
+document.getElementById('blank').onclick = e => report('blank-click', { trusted: e.isTrusted });
 report('globals', {
   __TAURI_INTERNALS__: typeof window.__TAURI_INTERNALS__,
   isTauri: typeof window.isTauri,

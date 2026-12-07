@@ -27,11 +27,21 @@ fn bounds(window: &Window, offset: f64) -> TrialResult<Rect> {
     })
 }
 
+pub(crate) fn allowed(url: &str) -> bool {
+    if matches!(url, "about:blank" | "about:srcdoc") || url.starts_with("data:text/html,") || url.starts_with("blob:http://127.0.0.1:") {
+        return true;
+    }
+    tauri::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost")) && !url.path().starts_with("/cancel-")
+    })
+}
+
 fn builder(context: &mut WebContext) -> WebViewBuilder<'_> {
+    let download_root = std::env::var_os("TRIAL_ROOT").map(PathBuf::from);
     let builder = WebViewBuilder::new_with_web_context(context)
         .with_document_title_changed_handler(|value| title("site", value))
         .with_navigation_handler(|url| {
-            let allowed = url.starts_with("http://127.0.0.1:") || url == "about:blank";
+            let allowed = allowed(&url);
             emit("navigation", json!({"url":url,"allowed":allowed}));
             allowed
         })
@@ -42,6 +52,12 @@ fn builder(context: &mut WebContext) -> WebViewBuilder<'_> {
         .with_new_window_req_handler(|url, _| {
             emit("popup", json!({"url":url,"action":"deny"}));
             wry::NewWindowResponse::Deny
+        })
+        .with_download_started_handler(move |url, path| {
+            let allowed = download_root.is_some();
+            if let Some(root) = &download_root { *path = root.join("fixture-download.txt"); }
+            emit("download", json!({"url":url,"allowed":allowed}));
+            allowed
         });
     #[cfg(target_os = "macos")]
     let builder = {
@@ -77,6 +93,8 @@ pub fn make(window: &Window, mode: &str) -> TrialResult {
     };
     #[cfg(target_os = "macos")]
     let view = builder.with_bounds(bounds(window, SPLIT)?).build_as_child(window)?;
+    let hooks = crate::native::attach(&view);
+    emit("native-hooks", json!(hooks.err().map(|error| error.to_string())));
     CHILD.with(|slot| slot.replace(Some(Child { view, _context: context, #[cfg(windows)] host })));
     emit("created", json!({"mode":mode}));
     Ok(())
