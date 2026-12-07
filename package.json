@@ -1115,6 +1115,7 @@
     "smoke:update-remote-custody": "tsx implementations/cli/smoke/update-remote-custody.smoke.ts",
     "smoke:update-refusal": "tsx implementations/cli/smoke/update-refusal.smoke.ts",
     "smoke:update-continuity-record": "tsx implementations/cli/smoke/update-continuity-record.smoke.ts",
+    "smoke:update-agents-refusal-record": "tsx implementations/cli/smoke/update-agents-refusal-record.smoke.ts",
     "smoke:update-detail-redaction": "tsx implementations/cli/smoke/update-detail-redaction.smoke.ts",
     "smoke:auto-update-refusal-record": "tsx bin/smoke/auto-update-refusal-record.smoke.ts",
     "smoke:update-custody": "tsx packages/workspace/smoke/update-custody.smoke.ts",
