@@ -64,6 +64,10 @@ export function nativeStub(scenario) {
         // A cell can hold the apply open, as the real one is while it downloads and installs.
         if (state.applyHold) await new Promise(resolve => { window.__releaseApply = resolve; });
         if (state.applyError) throw state.applyError;
+        if (state.automaticApplyWaiting && !args.explicit) {
+          state.appUpdate = state.automaticApplyWaiting;
+          window.__emitTauri("desktop-update", state.appUpdate);
+        }
         if (state.applyResult) return state.applyResult;
         return state.appUpdate ?? { phase: "unconfigured" };
       }
@@ -2077,6 +2081,55 @@ export const scenarios = [
       await agent.waitFor({ state: "detached" });
     }
     assert.deepEqual(await applies(), [{ explicit: false, version: "0.161.0" }]);
+  } })),
+  ...[
+    { name: "windows-automatic-update-retries-when-last-agent-ends" },
+    { name: "windows-automatic-update-defers-early-retry-while-visible", visible: true },
+    { name: "windows-automatic-update-does-not-retry-on-unreadable-inventory", unreadable: true },
+    { name: "windows-automatic-update-status-timeout-keeps-the-deadline", timeout: true },
+    { name: "windows-automatic-update-retries-only-once", flap: true },
+  ].map(({ name, visible, unreadable, timeout, flap }) => ({ name, state: {
+    installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates: true, startedHidden: true, fixedDateNow: true,
+    appUpdate: { phase: "available", version: "0.161.0" }, recordApplyVersion: true,
+    automaticApplyWaiting: { version: "0.161.0", phase: timeout ? "failed" : "available",
+      reasonCode: timeout ? "status-timeout" : "agents-running",
+      reason: timeout ? "The background service status did not answer within five seconds. No app files were changed." :
+        "writer-1 still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped." },
+    agents: [{ ...auditAgents[0], agents: auditAgents[0].agents.slice(0, 1) }],
+  }, expect: async page => {
+    const agent = page.locator("#agent-list .agent-row").filter({ hasText: "writer-1" });
+    const apply = { explicit: false, version: "0.161.0" };
+    const applies = () => page.evaluate(() => window.__renderState.appApplies);
+    const setInventory = (agents, unreadable = false) => page.evaluate(({ agents, unreadable }) => {
+      window.__renderState.agents[0].agents = agents;
+      if (unreadable) window.__renderState.agents.push({ space: "research", state: "unreadable" });
+      window.__pushStatus();
+    }, { agents, unreadable });
+    await agent.waitFor();
+    await page.waitForFunction(() => window.__pushStatus && window.__renderState.appApplies?.length && !document.querySelector(".app").classList.contains("loading"));
+    assert.deepEqual(await applies(), [apply], "one automatic attempt was turned away while the agent ran");
+    if (visible) await page.evaluate(() => window.__emitTauri("desktop-shown", null));
+    await setInventory([], unreadable);
+    await agent.waitFor({ state: "detached" });
+    if (visible || unreadable || timeout) {
+      if (unreadable) await page.locator("#agents-unavailable").waitFor();
+      assert.deepEqual(await applies(), [apply], "the empty frame must not bypass the deadline in this state");
+      if (timeout) {
+        await page.evaluate(() => { window.__renderState.fixedDateNow += 600_000; window.__pushStatus(); });
+        await page.waitForFunction(() => window.__renderState.appApplies.length === 2, null, { timeout: 5000 });
+      }
+      return;
+    }
+    await page.waitForFunction(() => window.__renderState.appApplies.length > 1, null, { timeout: 5000 }).catch(() => {
+      assert.fail("the first readable empty inventory frame should retry the automatic update before the deadline");
+    });
+    if (flap) {
+      await setInventory([auditAgents[0].agents[0]]);
+      await agent.waitFor();
+      await setInventory([]);
+      await agent.waitFor({ state: "detached" });
+    }
+    assert.deepEqual(await applies(), [apply, apply]);
   } })),
   ...[false, true].map(failed => ({ name: `update-starting-spaces${failed ? "-failed" : ""}`, state: {
     installed: true, signedIn: true, autoUpdates: true,
