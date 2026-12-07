@@ -308,6 +308,44 @@ const attemptLog = () => {
     return { lines: lines.length, refusals: lines.filter(line => /✗|refus|owned by|not private|continuity|failed|error/i.test(line)).slice(0, 12).map(shown), tail: lines.slice(-2).map(shown) };
   } catch (error) { return { unreadable: error.code ?? error.message }; }
 };
+// What an automatic attempt left behind, read right after the attempt is seen to end and before any retry can start over: the last
+// 40 lines of the updater's log, the attempt record's plain fields (its result carries the updater's exit code), the receipt's flags,
+// and the owner of every folder one level under the config folder plus installs/<key> and installs/<key>/sets. The account name, host
+// name and the account's SID are replaced by placeholders. A log line that looks like a command line is withheld and counted, and the
+// receipt's command and environment are never read into the record. The updater's own output goes to that log: the service does
+// not keep a separate stream.
+const placeholders = text => {
+  let out = inConfig(text).replace(/S-1-5-21-[\d-]+/g, '<account sid>');
+  for (const [value, label] of [[native.userSid(), '<account sid>'], [process.env.USERNAME, '<account>'], [process.env.USERDOMAIN, '<host>'], [process.env.COMPUTERNAME, '<host>']])
+    if (value && value.length >= 3) out = out.split(new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi')).join(label);
+  return scrub(out);
+};
+const commandLike = line => /\bcommand\b|\bargv\b|\bcmd\.exe\b|\bnode\.exe\b|\bnpm\.cmd\b|\/d \/s \/c/i.test(line);
+const afterAttempt = () => {
+  const record = {};
+  try {
+    const lines = readFileSync(join(machineHome, 'update-attempt.log'), 'utf8').replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/).filter(line => line.trim());
+    const last = lines.slice(-40);
+    record.log = { totalLines: lines.length, withheldAsCommandLines: last.filter(commandLike).length, last: last.map(line => commandLike(line) ? '<line withheld: command line>' : placeholders(line).slice(0, 300)) };
+  } catch (error) { record.log = { unreadable: error.code ?? error.message }; }
+  const plain = path => {
+    try {
+      const parsed = JSON.parse(readFileSync(path, 'utf8'));
+      return Object.fromEntries(Object.entries(parsed).filter(([key, value]) => !/argv|env|command/i.test(key) && ['string', 'number', 'boolean'].includes(typeof value)).map(([key, value]) => [key, typeof value === 'string' ? placeholders(value).slice(0, 300) : value]));
+    } catch (error) { return { unreadable: error.code ?? error.message }; }
+  };
+  record.attempt = plain(join(machineHome, 'update-attempt.json'));
+  record.updaterExit = /exited with (\S+?);/.exec(String(record.attempt.result ?? ''))?.[1] ?? null;
+  const receipt = plain(join(machineHome, 'update-windows.json'));
+  record.receipt = Object.fromEntries(Object.entries(receipt).filter(([key]) => ['failures', 'revoked', 'done', 'drained', 'unreadable'].includes(key)));
+  const ownerOf = path => { try { return placeholders(native.securityInfo(toNamespacedPath(path)).owner); } catch (error) { return `unreadable: ${String(error.message).slice(0, 80)}`; } };
+  const folders = path => { try { return readdirSync(path, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name); } catch { return []; } };
+  const config = globalConfigDir();
+  record.configFolders = { config: ownerOf(config), children: Object.fromEntries(folders(config).map(name => [name, ownerOf(join(config, name))])) };
+  const installs = join(config, 'installs');
+  record.installs = Object.fromEntries(folders(installs).map(key => [key, { owner: ownerOf(join(installs, key)), sets: existsSync(join(installs, key, 'sets')) ? { owner: ownerOf(join(installs, key, 'sets')), versions: Object.fromEntries(folders(join(installs, key, 'sets')).map(name => [name, ownerOf(join(installs, key, 'sets', name))])) } : null }]));
+  return record;
+};
 const releasePathRun = async mode => {
   if (legacySet) {
     const built = await constructLegacySet();
@@ -360,6 +398,7 @@ const releasePathRun = async mode => {
         if (seen.version === registry.after || /paused|refus|not private|owned by another/i.test(seen.lastResult ?? '')) break;
         await delay(3000);
       }
+      automatic.afterAttempt = afterAttempt();
     } catch (error) { automatic.error = scrub(error.message).slice(0, 400); }
     finally {
       writeSecretFileAtomic(join(machineHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: false }));
