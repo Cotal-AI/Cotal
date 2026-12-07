@@ -246,6 +246,82 @@ const tool = (id: string, status: "streaming" | "running" | "completed"): OpenCo
   check("fork:a session that holds only the notice reads nothing from the start and ends at the empty cursor", alone.records.length === 0 && alone.cursor === "" && (await src.end()) === "", alone);
 }
 
-const EXPECTED = 37;
+{
+  const P = "msg_2525fcdfe001IGFoExykWn47VA";
+  const Q = "msg_2525fcdff001IGFoExykWn47VA";
+  const ids = [`${P}_2`, `${P}_9`, `${P}_10`, `${P}_1234567890`, `${P}_1a`, `${P}_02`, `${P}_ZZ`, `${P}_`, P, `${Q}_5`, `${Q}_50`, "msg_1", "msg_10", "msg_2", "msg_fork_notice_ses_1", "msg_2525fd000001ZZZZZZZZZZZZZZ"];
+  const before = (a: string, b: string): number => Math.sign(compareCursors2(`${a}:0`, `${b}:0`));
+  const bad: string[] = [];
+  for (const a of ids) for (const b of ids) {
+    if (before(a, b) !== -before(b, a)) bad.push(`antisymmetry ${a.slice(-6)} ${b.slice(-6)}`);
+    for (const c of ids) if (before(a, b) < 0 && before(b, c) < 0 && before(a, c) >= 0) bad.push(`cycle ${a.slice(-6)} < ${b.slice(-6)} < ${c.slice(-6)}`);
+  }
+  check("order:the id order is a strict order over a mixed set of copies, look-alikes, unrelated ids and a notice: no pair disagrees with its reverse and no three form a cycle",
+    bad.length === 0, bad.slice(0, 4));
+  const sorted = (xs: string[]) => [...xs].sort((a, b) => before(a, b)).join(" ");
+  check("order:the same set sorts to the same order whichever way it comes in", sorted(ids) === sorted([...ids].reverse()) && sorted(ids) === sorted([...ids.slice(8), ...ids.slice(0, 8)]));
+}
+
+{
+  const P = "msg_2525fcdfe001IGFoExykWn47VA";
+  const s = writeOrderServer(4);
+  const asst = (n: number, marks: { streamed?: number; completed?: number }): OpenCode2Message => step(`${P}_${n}`, [text(`t${n}`)], marks);
+  const idle = (n: number): OpenCode2Message => ({ id: `${P}_${n}`, type: "idle", time: { created: 9 }, outcome: "succeeded" });
+  // Write order: 1 user, 2 step, 3 idle, 4 user, 5 step, 6 idle, 7 user, 8 step, 9 step that never recorded its end, 10 idle, 11 user, 12 step, 13 idle.
+  s.set([user(`${P}_1`), asst(2, { streamed: 3, completed: 4 }), idle(3), user(`${P}_4`), asst(5, { streamed: 3, completed: 4 }), idle(6), user(`${P}_7`), asst(8, { streamed: 3, completed: 4 }),
+    asst(9, {}), idle(10), user(`${P}_11`), asst(12, { streamed: 3, completed: 4 }), idle(13)]);
+  const src = new OpenCode2SessionSource({ page: s.page });
+  const read = await src.read(`${P}_7:-1`);
+  const got = keys(read.records).split(" ").map((k) => k.slice(P.length + 1)).join(" ");
+  check("copies:a read that resumes at the 7th copy keeps paging past a page whose last id sorts below it as a string, so the 8th and 9th copies on the next page are read",
+    got === "8:-2 8:0 9:-2 9:0 10:-1 11:-1 12:-2 12:0 13:-1", got);
+}
+
+{
+  const s = writeOrderServer(2);
+  const note: OpenCode2Message = { id: "msg_0_note", type: "synthetic", time: { created: 5 } };
+  s.set([user("msg_5"), step("msg_6", [text("a")], { streamed: 3, completed: 4 }), step("msg_7", [text("b")], { streamed: 6, completed: 7 }), note, step("msg_8", [text("c")], { streamed: 8, completed: 9 })]);
+  const src = new OpenCode2SessionSource({ page: s.page });
+  check("paging:a notice with an id at or below the resume point that ends a page does not stop the read: the older unread records are read",
+    keys((await src.read("msg_6:0")).records) === "msg_7:-2 msg_7:0 msg_8:-2 msg_8:0");
+  const only = writeOrderServer(1);
+  only.set([user("msg_1"), step("msg_2", [text("a")], { streamed: 3, completed: 4 }), note]);
+  check("paging:a first page that holds only the notice does not make the session end at the empty cursor: end() goes on to the newest real message",
+    (await new OpenCode2SessionSource({ page: only.page }).end()) === "msg_2:0", await new OpenCode2SessionSource({ page: only.page }).end());
+}
+
+{
+  const P = "msg_2525fcdfe001IGFoExykWn47VA";
+  const notice: OpenCode2Message = { id: "msg_fork_notice_ses_1", type: "synthetic", time: { created: 1_000 } };
+  const idle = (id: string): OpenCode2Message => ({ id, type: "idle", time: { created: 9 }, outcome: "succeeded" });
+  const copies = [user(`${P}_1`), step(`${P}_2`, [text("a")], { streamed: 3, completed: 4 }), idle(`${P}_3`)];
+  const live = [user("msg_2526000000aaaaaaaaaaaaaaaa", 2_000), step("msg_2526000001aaaaaaaaaaaaaaaa", [text("b")], { streamed: 2_002, completed: 2_003 }), idle("msg_2526000002aaaaaaaaaaaaaaaa")];
+  // Saved by a seat that ran before the notice was skipped: its cursor is the notice, which sorts above every record
+  // the fork wrote after it. In write order the list is the copies, the notice, then the fork's own turns.
+  const saved = "msg_fork_notice_ses_1:-1";
+  for (const size of [200, 2]) {
+    const s = writeOrderServer(size);
+    s.set([...copies, notice, ...live]);
+    const vanished: string[] = [];
+    const src = new OpenCode2SessionSource({ page: s.page, onVanished: (c) => vanished.push(c) });
+    const read = await src.read(saved);
+    const lastLive = live[2]!.id;
+    check(`saved:a seat saved at the notice (page size ${size}) reads the fork's own turns, replaces the saved cursor, and reports no revert`,
+      keys(read.records) === `${live[0]!.id}:-1 ${live[1]!.id}:-2 ${live[1]!.id}:0 ${lastLive}:-1` && read.cursor === `${lastLive}:-1` && vanished.length === 0, { keys: keys(read.records), cursor: read.cursor, vanished });
+    const again = await src.read(read.cursor);
+    check(`saved:the healed cursor reads on from there and republishes nothing (page size ${size})`, again.records.length === 0 && again.cursor === read.cursor && vanished.length === 0, again);
+  }
+  const quiet = writeOrderServer(200);
+  quiet.set([...copies, notice]);
+  const none = await new OpenCode2SessionSource({ page: quiet.page }).read(saved);
+  check("saved:when nothing newer than the notice is settled the cursor is still replaced, by the position of the last inherited record",
+    none.records.length === 0 && none.cursor === `${P}_3:-1`, none);
+  const reverted: string[] = [];
+  quiet.set([...copies]);
+  const gone = await new OpenCode2SessionSource({ page: quiet.page, onVanished: (c) => reverted.push(c) }).read(saved);
+  check("saved:a cursor whose message is gone and was no notice is still reported as a revert, and left where it was", reverted.join(" ") === saved && gone.cursor === saved && gone.records.length === 0, { reverted, cursor: gone.cursor });
+}
+
+const EXPECTED = 48;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
