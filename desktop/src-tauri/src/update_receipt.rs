@@ -219,13 +219,14 @@ mod tests {
         let root = std::env::temp_dir().join(format!("cotal-receipt-compat-{}", unique()));
         fs::create_dir(&root).unwrap();
         let path = root.join("desktop-apply.json");
-        let receipt = Receipt { schema: 1, from: "0.198.0".into(), target: "0.199.0".into(), phase: "failed".into(), reopen: true, relaunch_pending: true, reason: Some("refused".into()), code: Some(20), outcome: Some("refused".into()), blocking: Some(serde_json::json!([])), continuity: Some(serde_json::json!({"state":"pending"})), handover_until: Some(123) };
+        let receipt = Receipt { schema: 1, from: "0.198.0".into(), target: "0.199.0".into(), phase: "failed".into(), reopen: true, relaunch_pending: true, reason: Some("Setup code 25: Setup stopped partway.".into()), code: Some(25), outcome: Some("refused".into()), blocking: Some(serde_json::json!([])), continuity: Some(serde_json::json!({"state":"pending"})), handover_until: Some(123) };
         write(&path, &receipt).unwrap();
         let bytes = fs::read(&path).unwrap();
         let previous: PreviousReceipt = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(previous.reason, receipt.reason);
         assert_eq!(serde_json::to_value(previous).unwrap(), serde_json::from_slice::<serde_json::Value>(&bytes).unwrap());
         let session = serde_json::to_value(&receipt).unwrap();
-        assert_eq!(session["code"], 20);
+        assert_eq!(session["code"], 25);
         assert_eq!(session["outcome"], "refused");
         assert_eq!(session["continuity"]["state"], "pending");
         assert_eq!(session["handoverUntil"], 123);
@@ -238,7 +239,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let path = root.join("desktop-apply.json");
         let receipt = Receipt { schema: 1, from: "0.198.0".into(), target: "0.199.0".into(), phase: "installing".into(), reopen: true, relaunch_pending: true, reason: None, code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
-        let setup = serde_json::json!({"schema":1,"outcome":"refused","code":25,"message":"Setup could not replace a file and stopped partway.","toVersion":"0.199.0"});
+        let setup = serde_json::json!({"schema":1,"outcome":"refused","code":25,"message":"Setup could not replace a file and stopped partway.","toVersion":"0.199.0","blocking":[],"continuity":{"state":"pending"}});
         let (reconciled, _) = reconcile_setup(receipt, "0.198.0", Ok(Some(&setup)));
         assert!(stopped_partway(&reconciled));
         write(&path, &reconciled).unwrap();
@@ -247,6 +248,13 @@ mod tests {
         let restored = take_session(&path).unwrap().unwrap();
         assert!(stopped_partway(&restored), "the restored reason selects Install again");
         assert_eq!(restored.reason, reconciled.reason);
+        let (hydrated, _) = reconcile_setup(restored, "0.198.0", Ok(Some(&setup)));
+        assert!(stopped_partway(&hydrated));
+        assert_eq!(hydrated.code, Some(25));
+        assert_eq!(hydrated.outcome, reconciled.outcome);
+        assert_eq!(hydrated.blocking, reconciled.blocking);
+        assert_eq!(hydrated.continuity, reconciled.continuity);
+        assert_eq!(hydrated.reason, reconciled.reason);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
