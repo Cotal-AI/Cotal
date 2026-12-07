@@ -115,12 +115,35 @@ export async function checkRestoredLabelReads(opts: Options) {
         }
       } finally { writer.request = request; }
     }
+    await configure(true, `${DISPLAY_LABEL_RESTORE_PREFIX}${cut}`);
+    const complete = await labelState(jsm, stream, subject);
+    await checkIncompleteLabelInfo(opts, info, jsm, subject, () => call(second), complete);
     if (opts.edits) {
       opts.setFirst(true, true);
-      await configure(true, `${DISPLAY_LABEL_RESTORE_PREFIX}${cut}`);
       await checkRestoredEdits(opts, jsm, subject, record.labels[0]!);
     }
   } finally { opts.setFirst(true, true); await admin.close(); }
+}
+
+async function checkIncompleteLabelInfo({ writer, check, space }: Options, info: string, jsm: JetStreamManager, subject: string,
+  list: () => Promise<import("@cotal-ai/core").EndpointReply>, before: Awaited<ReturnType<typeof labelState>>) {
+  const original = writer.request;
+  let shortened = 0;
+  writer.request = async (target, data, options) => {
+    const msg = await original.call(writer, target, data, options);
+    if (target !== info) return msg;
+    const reply = msg.json<{ config: Record<string, unknown> }>();
+    assert.ok(Array.isArray(reply.config.subjects));
+    delete reply.config.subjects;
+    shortened++;
+    return { ...msg, data: Buffer.from(JSON.stringify(reply)), json: <T>() => reply as T };
+  };
+  try {
+    const reply = await list();
+    const after = await labelState(jsm, displayLabelStream(space), subject);
+    check("a truncated leader INFO cannot supply missing canonical config or expose restore history", shortened === 1 &&
+      !reply.ok && isDeepStrictEqual(reply.error, unavailable) && isDeepStrictEqual(after, before), reply);
+  } finally { writer.request = original; }
 }
 
 async function checkRestoredEdits({ check, space, first, channel, writer, setFirst }: Options, jsm: JetStreamManager, subject: string, present: string) {

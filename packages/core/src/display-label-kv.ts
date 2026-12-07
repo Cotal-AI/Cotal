@@ -11,11 +11,25 @@ import { decodeDisplayLabelRecord, DISPLAY_LABEL_KIND, type DisplayLabelRecord }
 
 const STREAM_MESSAGE_TOO_LARGE = 10054;
 const encoder = new TextEncoder();
+// These fields are present on a native first-party INFO. NATS omits false no_ack and
+// discard_new_per_subject, which the canonical validator checks when they are present.
+const requiredInfoFields = [
+  "name", "subjects", "retention", "storage", "max_consumers", "max_msgs", "max_bytes", "max_age",
+  "max_msgs_per_subject", "max_msg_size", "discard", "num_replicas", "duplicate_window", "compression",
+  "allow_direct", "mirror_direct", "allow_rollup_hdrs", "deny_delete", "deny_purge", "sealed", "consumer_limits",
+] as const;
 
 type Store = {
   kv: KV;
   maxWireBytes(): number;
 };
+
+function validateLabelInfo(space: string, name: string, config: StreamConfig, allowRestoredDisplayLabels: boolean) {
+  if (!config || config.name !== name || typeof config.sealed !== "boolean" ||
+    requiredInfoFields.some(field => config[field] === undefined))
+    throw new Error("display labels: invalid stream INFO");
+  validateCanonicalBackupStreamConfig(space, name, { ...config }, { allowRestoredDisplayLabels });
+}
 
 export async function inspectDisplayLabelStream(jsm: JetStreamManager, space: string): Promise<{ config: StreamConfig; restore?: DisplayLabelRestore } | undefined> {
   const name = displayLabelStream(space);
@@ -25,9 +39,7 @@ export async function inspectDisplayLabelStream(jsm: JetStreamManager, space: st
   });
   if (!info) return undefined;
   const { config } = info;
-  if (!config || config.name !== name || typeof config.sealed !== "boolean")
-    throw new Error("display labels: invalid stream INFO");
-  validateCanonicalBackupStreamConfig(space, name, { ...config }, { allowRestoredDisplayLabels: true });
+  validateLabelInfo(space, name, config, true);
   const cut = restoredDisplayLabelCut({ ...config });
   if (cut === undefined) return { config };
   const restore: DisplayLabelRestore = config.description === DISPLAY_LABEL_RESTORE_EMPTY
@@ -48,7 +60,7 @@ export async function openDisplayLabelBucket(nc: NatsConnection, space: string, 
     return undefined;
   });
   const { config } = existing ?? await jsm.streams.add(expected);
-  validateCanonicalBackupStreamConfig(space, name, { ...config });
+  validateLabelInfo(space, name, config, false);
   return {
     kv: await new Kvm(nc).open(bucket, { allow_direct: false }),
     maxWireBytes: () => {
