@@ -1,3 +1,4 @@
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { rmSync, writeFileSync } from "node:fs";

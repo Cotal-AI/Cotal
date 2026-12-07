@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+import { countedAssert, emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { createSpaceAuth, registry, type Command, type SecretStore } from "@cotal-ai/core";
 import { connectUserControlOrThrow, isCommandFailure, isConnectRefusal, recordMesh, recordPreparedSpace, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { cotalAuthProvider, ensureCalloutAuth, ensureOwnerSecret, ensurePinnedIdp, findInteractiveActor, grantActor, saveAuthServiceInfo, saveIdpSession } from "../dist/index.js";
@@ -47,7 +47,7 @@ const decodeFailure = (code: number, face: string) => (error: unknown) => error 
 async function bearer(local: boolean): Promise<{ code: number | null; out: string; err: string }> {
   const child = spawn(process.execPath, ["--import", join(repo, "node_modules/tsx/dist/loader.mjs"), join(repo, "bin/cotal.ts"), "agent-bearer",
     ...(local ? ["--dir", dir] : ["--exchange-url", origin]), "--space", space, "--owner", owner, "--actor", actor, "--token-file", tokenFile, "--health-file", healthFile],
-    { cwd: root, env: { PATH: process.env.PATH, HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, COTAL_HOME: process.env.COTAL_HOME, COTAL_NO_PROMPT: "1" }, stdio: ["ignore", "pipe", "pipe"], timeout: 20_000, killSignal: "SIGKILL" });
+    { cwd: root, env: { PATH: process.env.PATH, HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, COTAL_HOME: process.env.COTAL_HOME, COTAL_NO_PROMPT: "1", ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"], timeout: 20_000, killSignal: "SIGKILL" });
   let out = "", err = "";
   child.stdout.on("data", chunk => { out += chunk; }); child.stderr.on("data", chunk => { err += chunk; });
   const code = await new Promise<number | null>((done, reject) => { child.on("error", reject); child.on("close", done); });
