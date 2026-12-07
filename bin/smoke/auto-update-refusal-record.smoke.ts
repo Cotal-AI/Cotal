@@ -17,8 +17,8 @@ process.env.COTAL_HOME = home;
 delete process.env.COTAL_NO_UPDATE_CHECK;
 
 const attemptFile = join(home, "update-attempt.json");
-const REFUSAL = { step: "running-manager-continuity-check", detail: "status did not answer" };
-const TEXT = "running manager continuity check refused: status did not answer";
+const REFUSAL = { step: "running-manager-continuity-check", code: "PERMISSION_DENIED" };
+const TEXT = "running manager continuity check refused; see update-attempt.log for the detail";
 type Attempt = { version?: string; failures: number; result: string; next: number; deferred?: string; refusal?: typeof REFUSAL };
 const read = (): Attempt => JSON.parse(readFileSync(attemptFile, "utf8"));
 const refused = (extra: Partial<Attempt> = {}): Attempt => ({ version: "2.0.0", failures: 0, result: TEXT, deferred: TEXT, refusal: REFUSAL, next: Date.now() + 60_000, ...extra });
