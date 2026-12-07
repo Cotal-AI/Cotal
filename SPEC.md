@@ -8201,13 +8201,16 @@ Deleting a space removes its display label store, including its purge fences.
 
 The ordinary user-auth callout grants the five request subjects on the credential's issued
 listing generation (§13.15) when its signed scope includes `tags`. The handler checks that the
-broker-authenticated caller has a live user-auth grant and `tags`. It checks channel read against
+broker-authenticated caller is a proved interactive delegation root with a live user-auth grant and `tags`.
+A person may use these commands from their own signed-in web or terminal session. Started agents
+and connected chats cannot use these commands in this release, even if granted `tags`.
+It checks channel read against
 both the current grant and issued subscribe permissions. It checks all three before an admission
 and again before the reply. Revocation blocks new admissions; an edit already admitted may still commit afterward.
 If the final check refuses, a committed label and its audit entry remain.
 
 Each edit and its audit entry commit together. The audit identifies the credential's verified
-person or managed agent incarnation; callers cannot supply attribution. These commands have no
+person and issued generation; callers cannot supply attribution. These commands have no
 operation ID and no replay. Clients MUST NOT rerun a mutation whose outcome is unknown. They can
 request a fresh list under current authority.
 

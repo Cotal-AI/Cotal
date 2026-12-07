@@ -94,7 +94,7 @@ async function run(args: ParsedArgs) {
 }
 
 export const tagsCommand: Command = {
-  kind: "command", name: "tags", group: "Messaging", summary: "list and edit display labels on a channel",
+  kind: "command", name: "tags", group: "Messaging", summary: "list and edit channel display labels as a signed-in person",
   usage: "cotal tags list|add|remove|set <channel> [tag] [options]", positionals: "list|add|remove|set <channel> [tag]",
   flags, outputs: ["json", "plain"], subcommands, prepareMeshTarget: false,
   validate: (args) => { parse(args); }, run,

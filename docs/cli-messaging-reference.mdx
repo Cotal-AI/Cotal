@@ -704,7 +704,9 @@ cotal tags remove <channel> <tag> [--space <s>] [--server <url>] [--json | --pla
 cotal tags set <channel> <category:value> [--space <s>] [--server <url>] [--json | --plain]
 ```
 
-Display labels are shared on user-auth meshes. You need `tags` and permission to read the channel.
+Display labels are shared on user-auth meshes. You can list and edit them from your own signed-in
+web or terminal session with `tags` and permission to read the channel. Started agents and connected
+chats cannot use these commands in this release.
 Use a concrete channel name, with an optional leading `#`. A label is `name` or `name:value`.
 Each part starts with a lowercase ASCII letter or digit and holds up to 64 letters, digits,
 underscores, or hyphens. `set` replaces all values in one category and keeps any bare label
@@ -715,7 +717,6 @@ change or left the labels unchanged. A successful edit or list exits 0. A usage 
 a refusal exits 2, and a failed request exits 5. If an edit's outcome is unknown, the command
 exits 3. Run `cotal tags list` on the same channel and space to see the current labels.
 
-An older credential needs a fresh sign-in or managed agent start after its grant includes `tags`.
 Open and static meshes do not serve display labels. `channel remove` keeps labels unless you pass
 `--purge`, which clears them.
 

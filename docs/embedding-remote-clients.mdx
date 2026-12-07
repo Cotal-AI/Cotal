@@ -301,6 +301,9 @@ on its own; `reopen` acquires again and re-checks every pin.
 
 ### Channel display labels
 
+Only a person’s own signed-in web or terminal session can use these commands in this release.
+Started agents and connected chats follow in a later release.
+
 Use the signed-in person's own user-auth exchange bearer, the space's sentinel credential, and
 the registered broker and TLS settings. With that connection, use `resolveDisplayLabelCall` from
 `@cotal-ai/core` to discover `auth` and bind one call to the issued generation. The `tags` grant
