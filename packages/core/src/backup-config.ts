@@ -340,13 +340,17 @@ export const DISPLAY_LABEL_RESTORE_PREFIX = "Cotal restored display labels; read
 export const DISPLAY_LABEL_RESTORE_EMPTY = "Cotal restored display labels; read-only; history started empty at restore";
 export const DISPLAY_LABEL_RESTORE_UNKNOWN_CUT = "Cotal restored display labels; read-only; snapshot cut not recorded";
 
+export function isCanonicalBackupCut(value: unknown): value is string {
+  return typeof value === "string" && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+}
+
 /** Undefined means unsealed; null means sealed without a recorded snapshot cut. */
 export function restoredDisplayLabelCut(config: Readonly<Record<string, unknown>>): string | null | undefined {
   if (config.sealed !== true) return undefined;
   if (config.description === DISPLAY_LABEL_RESTORE_EMPTY || config.description === DISPLAY_LABEL_RESTORE_UNKNOWN_CUT) return null;
   const cut = typeof config.description === "string" && config.description.startsWith(DISPLAY_LABEL_RESTORE_PREFIX)
     ? config.description.slice(DISPLAY_LABEL_RESTORE_PREFIX.length) : "";
-  if (!Number.isFinite(Date.parse(cut)) || new Date(cut).toISOString() !== cut)
+  if (!isCanonicalBackupCut(cut))
     throw new Error("sealed display label stream has no valid restored cut");
   return cut;
 }

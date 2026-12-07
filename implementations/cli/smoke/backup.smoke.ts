@@ -66,6 +66,30 @@ async function checkLabelReadReceipt(root: string): Promise<void> {
   assert.deepEqual(readFileSync(join(path, "manifest.json")), original);
 }
 
+function checkNoncanonicalCuts(root: string): void {
+  const path = join(root, "label-artifact");
+  const file = join(path, "manifest.json");
+  const bytes = readFileSync(file);
+  const accepted: string[] = [];
+  let observed = 0;
+  try {
+    for (const field of ["sourceCutAt", "displayLabelCutAt"] as const) {
+      for (const cut of ["1", "2026", "March 3"]) {
+        const archive = JSON.stringify({ ...JSON.parse(bytes.toString()), [field]: cut });
+        writeFileSync(file, archive);
+        try { inspectBackupArtifact(path, false); accepted.push(`${field}=${cut}`); }
+        catch (error) {
+          assert.ok(error instanceof ArtifactFileFault && error.file === "manifest.json" && error.message.includes(`invalid ${field}`));
+        }
+        assert.equal(readFileSync(file, "utf8"), archive);
+        observed++;
+      }
+    }
+  } finally { writeFileSync(file, bytes); }
+  assert.equal(observed, 6);
+  assert.deepEqual(accepted, []);
+}
+
 function checkUnreadableArtifactFile(directory: string, file: string, stagingParent: string): void {
   const path = join(directory, file);
   const before = readFileSync(path);
@@ -211,6 +235,7 @@ for (const mode of ["open", "auth", "user"] as const) {
 const root = mkdtempSync(join(tmpdir(), "cotal-backup-cli-"));
 try {
   await checkLabelReadReceipt(root);
+  checkNoncanonicalCuts(root);
   const destination = join(root, "artifact");
   const writer = createArtifactWriter(destination);
   const snapshot = await writer.writeFile("stream-a.snap", "snapshot", new Uint8Array([1, 2, 3]), "CHAT_demo");

@@ -22,6 +22,7 @@ import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:p
 import {
   hardenPrivate,
   displayLabelStream,
+  isCanonicalBackupCut,
   eventPayloadStream,
   type BackupStreamState,
   type PersistentConsumerCheckpoint,
@@ -364,7 +365,7 @@ function validManifest(value: BackupManifest): BackupManifest {
       const timestamp = value[key];
       if (timestamp === undefined) continue;
       const labelCut = key === "displayLabelCutAt";
-      const valid = typeof timestamp === "string" && Number.isFinite(Date.parse(timestamp));
+      const valid = isCanonicalBackupCut(timestamp);
       if (labelCut ? value.displayLabels !== "snapshot" || (!valid && timestamp !== null) : !valid)
         throw new Error(`backup manifest has an invalid ${key}`);
       expectedKeys.push(key);
@@ -663,5 +664,5 @@ export function snapshotFileName(stream: string): string {
 export function artifactDisplayLabelCut(manifest: BackupManifest, onlyRegistry: boolean): string | null {
   if (onlyRegistry || manifest.displayLabels !== "snapshot") return null;
   const cut = manifest.displayLabelCutAt === undefined ? manifest.sourceCutAt : manifest.displayLabelCutAt;
-  return cut == null ? null : new Date(cut).toISOString();
+  return cut ?? null;
 }
