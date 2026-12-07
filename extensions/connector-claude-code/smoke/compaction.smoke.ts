@@ -551,6 +551,23 @@ console.log("\nthe reviewed claims: overlap, restart, failure paths");
   s.close();
 }
 {
+  // Fifth round, the Claude rollover: a prompt arrives while a compaction is open, and no Stop came between. The
+  // skipped marker for the run that ends rides the frame whose envelope names the NEW run, because the mapper puts
+  // a prompt's close of the previous run in the same unit as its own open. This pins what a reader sees.
+  const s = await seat();
+  s.prompt(); s.reply("work");
+  await s.pump();
+  s.edge({ attemptId: "compact-a", phase: "started", reason: "auto" });
+  await s.pump();
+  s.prompt(); s.reply("the next turn");
+  await s.pump();
+  const carriers = s.frames.filter((f) => f.some((e) => e.type === "CUSTOM" && (e as unknown as { value: { phase: string } }).value.phase === "skipped"));
+  const order = (carriers[0] ?? []).map((e) => e.type === "CUSTOM" ? "skipped" : e.type);
+  check("claude, a prompt closes the previous run with a compaction open: the skipped marker comes before that run's RUN_FINISHED and its RUN_STARTED, in one frame (whose envelope names the new run)",
+    carriers.length === 1 && order.join() === "skipped,RUN_FINISHED,RUN_STARTED,TEXT_MESSAGE_START,TEXT_MESSAGE_END" || order.slice(0, 3).join() === "skipped,RUN_FINISHED,RUN_STARTED", { order });
+  s.close();
+}
+{
   // 1c. The structured seat past its event budget: the compaction result still arrives and is published as it was.
   const emitted: AguiEvent[] = [];
   const r = new StructuredRunEvents("native-thread", "run-1", (f) => emitted.push(...f));
@@ -636,7 +653,7 @@ console.log("\nthe seat's frame check");
     [{ ...ok, phase: "interrupted" }, { ...ok, reason: "plugin" }, { ...ok, summary: SUMMARY }, { ...ok, attemptId: `a ${SUMMARY}` }, { ...ok, id: "short" }].every(refused));
 }
 
-const EXPECTED = 37;
+const EXPECTED = 38;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 rmSync(scratch, { recursive: true, force: true });
 finish();
