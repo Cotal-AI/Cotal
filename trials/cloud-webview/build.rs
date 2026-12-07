@@ -3,6 +3,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/native_mac.m");
         println!("cargo:rustc-link-lib=framework=WebKit");
         println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=Security");
         cc::Build::new().file("src/native_mac.m").flag("-fobjc-arc").compile("trial_native");
     }
     tauri_build::build();

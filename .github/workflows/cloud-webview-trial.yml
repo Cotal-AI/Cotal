@@ -46,7 +46,7 @@ jobs:
           else
             source .deps/venv/bin/activate
           fi
-          python -m pip install 'PyAutoGUI==0.9.54' 'Pillow==12.2.0'
+          python -m pip install 'PyAutoGUI==0.9.54' 'Pillow==12.2.0' 'cryptography==46.0.5'
           python -c "from PIL import Image; image = Image.new('RGBA', (32, 32), (32, 96, 188, 255)); image.save('icons/icon.png'); image.save('icons/icon.ico')"
       - name: Build trial app
         run: cargo build --release
@@ -59,7 +59,7 @@ jobs:
           cp Info.plist "$app/"
       - name: Drive webviews and capture results
         run: |
-          python -I -c 'import ast, sys, tokenize; [(ast.parse(tokenize.open(path).read(), filename=path)) for path in sys.argv[1:]]' driver.py server.py
+          python -I -c 'import ast, sys, tokenize; [(ast.parse(tokenize.open(path).read(), filename=path)) for path in sys.argv[1:]]' *.py
           if [[ "$RUNNER_OS" == Windows ]]; then
             source .deps/venv/Scripts/activate
           else

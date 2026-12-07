@@ -96,6 +96,37 @@ pub fn fullscreen(_: &WebView, _: bool) -> TrialResult {
 
 pub fn preview(_: &WebView) -> TrialResult { Err("macOS-only link preview probe".into()) }
 
+pub fn trust_fixture(view: &WebView) -> TrialResult {
+    let expected = std::fs::read_to_string(std::env::var("TRIAL_TLS_PEM")?)?;
+    let origin = std::env::var("TRIAL_TLS_ORIGIN")?;
+    let native = view.webview().cast::<ICoreWebView2_14>()?;
+    unsafe {
+        native.add_ServerCertificateErrorDetected(&ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let url = text(|out| args.RequestUri(out))?;
+                let cert = args.ServerCertificate()?;
+                let actual = text(|out| cert.ToPemEncoding(out))?;
+                let matched = tauri::Url::parse(&url).is_ok_and(|url| url.origin().ascii_serialization() == origin)
+                    && actual.split_whitespace().eq(expected.split_whitespace());
+                args.SetAction(if matched { COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_ALWAYS_ALLOW }
+                    else { COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL })?;
+                emit("tls-trust", json!({"matched":matched,"url":url}));
+            }
+            Ok(())
+        })), &mut 0)?;
+    }
+    Ok(())
+}
+
+pub fn append_user_agent(view: &WebView) -> TrialResult {
+    let settings = unsafe { view.webview().Settings()? }.cast::<ICoreWebView2Settings2>()?;
+    let original = text(|out| unsafe { settings.UserAgent(out) })?;
+    let agent = windows::core::HSTRING::from(format!("{original} FixtureProbe/1"));
+    unsafe { settings.SetUserAgent(&agent)?; }
+    emit("ua-ready", json!({"ok":true}));
+    Ok(())
+}
+
 fn starting(scope: &str, args: Option<ICoreWebView2NavigationStartingEventArgs>) -> windows::core::Result<()> {
     if let Some(args) = args {
         unsafe {

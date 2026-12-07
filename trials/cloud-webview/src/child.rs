@@ -32,7 +32,9 @@ pub(crate) fn allowed(url: &str) -> bool {
         return true;
     }
     tauri::Url::parse(url).is_ok_and(|url| {
-        url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost")) && !url.path().starts_with("/cancel-")
+        let loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost"));
+        let tls = std::env::var("TRIAL_TLS_ORIGIN").is_ok_and(|origin| url.origin().ascii_serialization() == origin);
+        loopback && (url.scheme() == "http" || tls) && !url.path().starts_with("/cancel-")
     })
 }
 
@@ -74,13 +76,7 @@ fn builder(context: &mut WebContext) -> WebViewBuilder<'_> {
         builder.with_browser_accelerator_keys(false).with_default_context_menus(false)
     } else { builder };
     #[cfg(target_os = "macos")]
-    let builder = {
-        use wry::WebViewBuilderExtDarwin;
-        match std::env::var("TRIAL_STORE").ok().and_then(|s| <[u8; 16]>::try_from(s.as_bytes()).ok()) {
-            Some(id) => builder.with_data_store_identifier(id),
-            None => builder.with_incognito(true),
-        }
-    };
+    let builder = crate::native::configure(builder);
     builder
 }
 
@@ -109,6 +105,14 @@ pub fn make(window: &Window, mode: &str) -> TrialResult {
     let view = builder.with_bounds(bounds(window, SPLIT)?).build_as_child(window)?;
     let hooks = crate::native::attach(&view);
     emit("native-hooks", json!(hooks.err().map(|error| error.to_string())));
+    if std::env::var_os("TRIAL_TLS_ORIGIN").is_some() {
+        let tls = crate::native::trust_fixture(&view);
+        emit("tls-hook", json!({"registered":tls.is_ok(),"error":tls.err().map(|e| e.to_string())}));
+    }
+    if std::env::var_os("TRIAL_USER_AGENT").is_some() {
+        let ua = crate::native::append_user_agent(&view);
+        emit("ua-setting", json!({"ok":ua.is_ok(),"error":ua.err().map(|e| e.to_string())}));
+    }
     CHILD.with(|slot| slot.replace(Some(Child { view, _context: context, #[cfg(windows)] host })));
     emit("created", json!({"mode":mode}));
     Ok(())

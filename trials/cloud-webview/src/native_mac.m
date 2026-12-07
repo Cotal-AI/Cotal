@@ -1,4 +1,5 @@
 #import <WebKit/WebKit.h>
+#import <Security/Security.h>
 #import <objc/runtime.h>
 
 extern void trial_emit(const char *kind, const char *data);
@@ -24,6 +25,10 @@ static char observerKey;
 
 @implementation TrialObserver
 - (BOOL)respondsToSelector:(SEL)selector {
+    if (selector == @selector(webView:didReceiveAuthenticationChallenge:completionHandler:) &&
+        !NSProcessInfo.processInfo.environment[@"TRIAL_TLS_ORIGIN"]) {
+        return [self.original respondsToSelector:selector];
+    }
     return [super respondsToSelector:selector] || [self.original respondsToSelector:selector] || [self.originalUI respondsToSelector:selector];
 }
 - (id)forwardingTargetForSelector:(SEL)selector {
@@ -77,6 +82,26 @@ static char observerKey;
 - (void)webView:(WKWebView *)view didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     failed(@"didFailNavigation", error);
 }
+- (void)webView:(WKWebView *)view didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))handler {
+    NSDictionary *env = NSProcessInfo.processInfo.environment;
+    NSURL *origin = [NSURL URLWithString:env[@"TRIAL_TLS_ORIGIN"] ?: @""];
+    NSURLProtectionSpace *space = challenge.protectionSpace;
+    if (origin.host && [space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
+        [space.host isEqualToString:origin.host] && space.port == origin.port.integerValue) {
+        SecTrustRef trust = space.serverTrust;
+        NSArray *chain = trust ? CFBridgingRelease(SecTrustCopyCertificateChain(trust)) : nil;
+        NSData *actual = chain.firstObject ? CFBridgingRelease(SecCertificateCopyData((__bridge SecCertificateRef)chain.firstObject)) : nil;
+        NSData *expected = [NSData dataWithContentsOfFile:env[@"TRIAL_TLS_DER"] ?: @""];
+        BOOL matched = actual && [actual isEqualToData:expected];
+        report("tls-trust", @{ @"matched": @(matched) });
+        handler(matched ? NSURLSessionAuthChallengeUseCredential : NSURLSessionAuthChallengeCancelAuthenticationChallenge,
+                matched ? [NSURLCredential credentialForTrust:trust] : nil);
+    } else if ([self.original respondsToSelector:_cmd]) {
+        [self.original webView:view didReceiveAuthenticationChallenge:challenge completionHandler:handler];
+    } else {
+        handler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+    }
+}
 @end
 
 void trial_attach(WKWebView *view) {
@@ -97,4 +122,23 @@ void trial_fullscreen(WKWebView *view, int enabled) {
 void trial_preview(WKWebView *view) {
     view.allowsLinkPreview = YES;
     report("link-preview-setting", @{ @"enabled": @(view.allowsLinkPreview) });
+}
+
+void *trial_configuration(const unsigned char *store) {
+    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+    if (@available(macOS 14.0, *)) {
+        NSUUID *identifier = [[NSUUID alloc] initWithUUIDBytes:store];
+        config.websiteDataStore = [WKWebsiteDataStore dataStoreForIdentifier:identifier];
+    } else {
+        config.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+    }
+    return (__bridge_retained void *)config;
+}
+
+void trial_append_user_agent(WKWebView *view) {
+    [view evaluateJavaScript:@"navigator.userAgent" completionHandler:^(id agent, NSError *error) {
+        BOOL ok = !error && [agent isKindOfClass:NSString.class];
+        if (ok) view.customUserAgent = [agent stringByAppendingString:@" FixtureProbe/1"];
+        report("ua-ready", @{ @"ok": @(ok) });
+    }];
 }

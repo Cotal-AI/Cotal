@@ -14,6 +14,8 @@ ASSETS = {
     '/worker.js': ('worker.js', 'text/javascript'),
     '/surface': ('surface.html', 'text/html'),
     '/surface.js': ('surface.js', 'text/javascript'),
+    '/store.js': ('store.js', 'text/javascript'),
+    '/ua-worker.js': ('ua-worker.js', 'text/javascript'),
 }
 
 
@@ -51,6 +53,13 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply(b'', status=307, Location='/landing')
         elif path == '/status-500':
             self.reply(b'<title>HTTP 500</title>HTTP 500', status=500)
+        elif path in ('/store-set', '/store-read', '/secure-set', '/user-agent'):
+            cookie = {'/store-set': 'fixture_persist=one; Path=/; Max-Age=86400',
+                      '/secure-set': '__Host-fixture=one; Secure; Path=/; SameSite=Lax; Max-Age=34560000'}.get(path)
+            headers = {'Set_Cookie': cookie} if cookie else {}
+            self.reply(b'<title>Data fixture</title><p>Data fixture</p><script src="/probe.js"></script><script src="/store.js"></script>', **headers)
+        elif path in ('/ua-subresource', '/ua-fetch', '/ua-worker-fetch'):
+            self.reply(b'Fixture', 'text/plain')
         elif path == '/challenge':
             self.reply(b'Authentication required', status=401, WWW_Authenticate='Basic realm="Fixture"')
         elif path == '/document.pdf':

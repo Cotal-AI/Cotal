@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from server import serving
 import loads
+import storage
 import surfaces
 
 
@@ -24,6 +25,8 @@ RESULTS = Path('results')
 
 
 class App:
+    process_name = EXE.name
+
     def __init__(self, root, profile, **env):
         self.started = time.monotonic()
         self.events = []
@@ -301,6 +304,8 @@ def run(root, result):
                 surfaces.run(root, mode, origin, items, App, record, capture, click_point, input_at, OS)
             return {'requests': requests}
         record(items, 'surfaces', 'Run permissions and native UI fixtures', observe_surfaces)
+        record(items, 'storage', 'Run persistence, secure-cookie and user-agent fixtures',
+               lambda: storage.run(root, mode, items, App, record, OS))
 
 
 if __name__ == '__main__':

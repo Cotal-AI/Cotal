@@ -43,7 +43,7 @@ def run(root, mode, origin, items, App, record, capture, click, input_at, os_nam
                 try:
                     result = trigger(app, origin, mode, label, action, scope, setting, direct,
                                      capture, click, input_at, os_name)
-                    return result | {'process': {'name': app.child.args[0].replace('\\', '/').rsplit('/', 1)[-1], 'id': app.child.pid}}
+                    return result | {'process': {'name': App.process_name, 'id': app.child.pid}}
                 finally:
                     app.drain()
                     steps[label]['events'] = app.events

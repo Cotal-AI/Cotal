@@ -1,6 +1,6 @@
 use crate::{emit, TrialResult};
 use serde_json::json;
-use webkit2gtk::prelude::*;
+use webkit2gtk::{SettingsExt, URIResponseExt, WebContextExt, WebResourceExt, WebViewExt};
 use wry::{WebView, WebViewExtUnix};
 
 pub fn attach(view: &WebView) -> TrialResult {
@@ -25,9 +25,24 @@ pub fn attach(view: &WebView) -> TrialResult {
 }
 
 pub fn fullscreen(view: &WebView, enabled: bool) -> TrialResult {
-    let settings = webkit2gtk::prelude::WebViewExt::settings(&view.webview()).ok_or("WebKitGTK settings missing")?;
+    let settings = view.webview().settings().ok_or("WebKitGTK settings missing")?;
     settings.set_enable_fullscreen(enabled);
     Ok(())
 }
 
 pub fn preview(_: &WebView) -> TrialResult { Err("macOS-only link preview probe".into()) }
+
+pub fn trust_fixture(view: &WebView) -> TrialResult {
+    let cert = webkit2gtk::gio::TlsCertificate::from_file(std::env::var("TRIAL_TLS_PEM")?)?;
+    let context = view.webview().context().ok_or("WebKitGTK web context missing")?;
+    context.allow_tls_certificate_for_host(&cert, "127.0.0.1");
+    Ok(())
+}
+
+pub fn append_user_agent(view: &WebView) -> TrialResult {
+    let settings = view.webview().settings().ok_or("WebKitGTK settings missing")?;
+    let original = settings.user_agent().ok_or("WebKitGTK user agent missing")?;
+    settings.set_user_agent(Some(&format!("{original} FixtureProbe/1")));
+    emit("ua-ready", json!({"ok":true}));
+    Ok(())
+}
