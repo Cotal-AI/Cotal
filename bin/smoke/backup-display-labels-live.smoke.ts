@@ -528,7 +528,12 @@ async function missingSourceJson(path: string): Promise<void> {
 
 /** The default run starts each of these modes in a process of its own, with its own root and broker,
  *  and asserts the cells they print; a flag only selects one of them. */
-const FOCUSED_MODES: readonly (readonly [readonly string[], number])[] = [
+const SEAL_CELLS = join(import.meta.dirname, "backup-display-labels-seal.smoke.ts");
+const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] = [
+  [["--crash-only"], 3, SEAL_CELLS],
+  [["--unlisted-only"], 1, SEAL_CELLS],
+  [["--lost-cold-only"], 1, SEAL_CELLS],
+  [["--unpersisted-seal-only"], 1, SEAL_CELLS],
   [["--earlier-release-only"], 3],
   [["--old-active-only"], 1],
   [["--resume-seal-only"], 1],
@@ -561,8 +566,8 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number])[] = [
 ];
 
 function runFocusedModes(): void {
-  for (const [flags, expected] of FOCUSED_MODES) {
-    const child = spawnSync(process.execPath, [...process.execArgv, process.argv[1]!, ...flags], { env: process.env, encoding: "utf8", timeout: 1_500_000, maxBuffer: 1 << 26 });
+  for (const [flags, expected, script] of FOCUSED_MODES) {
+    const child = spawnSync(process.execPath, [...process.execArgv, script ?? process.argv[1]!, ...flags], { env: process.env, encoding: "utf8", timeout: 1_500_000, maxBuffer: 1 << 26 });
     const output = `${child.stdout}${child.stderr}`;
     assert.equal(child.status, 0, `${flags.join(" ")}\n${output}`);
     const reported = /^COTAL_SMOKE_SENTINEL cells=(\d+) passed=(\d+) failed=0$/m.exec(child.stdout);
@@ -574,13 +579,7 @@ function runFocusedModes(): void {
 }
 
 try {
-  if (process.argv.includes("--seal-metadata-only")) {
-    must("up", "--detach", "--open", "--server", server, "--space", space);
-    await seed("full");
-    stop();
-    await sealMetadataFailure(backup("full"));
-    assert.equal(cells, 1);
-  } else if (process.argv.includes("--noncanonical-cut-only")) {
+  if (process.argv.includes("--noncanonical-cut-only")) {
     await noncanonicalCut();
     assert.equal(cells, 2);
   } else if (process.argv.includes("--label-consumer-only")) {
@@ -693,13 +692,13 @@ try {
     assert.equal(cells, 8);
   } else {
     await openSpaceScenarios();
-    assert.equal(cells, 57);
+    assert.equal(cells, 56);
     await trustDrift();
-    assert.equal(cells, 59);
+    assert.equal(cells, 58);
     runFocusedModes();
-    assert.equal(FOCUSED_MODES.length, 29);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 53);
-    assert.equal(counted(), 59 + 53);
+    assert.equal(FOCUSED_MODES.length, 33);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 59);
+    assert.equal(counted(), 58 + 59);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
@@ -1006,7 +1005,6 @@ async function openSpaceScenarios(): Promise<void> {
   const { full, registry, empty, absent } = await openSpaceArtifacts();
   must("up", "--detach");
   await postSealFailure();
-  await sealMetadataFailure(full);
   corruptions(full);
   await nativeInventoryFaults(full);
   const invalidPhase = { quarantine: empty, target: absent } as const;
@@ -1461,37 +1459,6 @@ async function previousInspectionFailure(absent: string): Promise<void> {
   await assertSealed([], null, "empty");
   pass("a failed close of the previous-store inspection connection leaves the restore running and the store kept");
   retireRestore();
-}
-
-async function sealMetadataFailure(full: string): Promise<void> {
-  const ready = readMaintenanceJournal(root);
-  assert.ok(ready?.state === "ready");
-  const target = join(root, "unwritable-seal-target");
-  const args = ["backup", "restore", full, "--store-dir", target, "--json"];
-  const result = invoke(args, `seal-metadata:${name}`);
-  if (result.status === 0) {
-    await broker(async (_, manager) => {
-      const { config, state } = await manager.streams.info(name);
-      assert.equal(state.messages, bodies.length);
-      await assertLabelRows(manager, bodies);
-      assert.equal(config.sealed, false, "expected the fault to leave the cold-opened stream unsealed");
-    });
-    assert.fail(`${name}: restore activated with the saved rows but without the seal after a metadata write failure`);
-  }
-  const report = result.stdout + result.stderr;
-  assert.match(report, new RegExp(`${name}: could not establish read-only restore storage: cold reopen failed`));
-  assert.equal(await isReachable(server), false);
-  assert.equal(existsSync(target), false);
-  const after = readMaintenanceJournal(root);
-  assert.ok(after?.state === "ready");
-  assert.deepEqual(after.source, ready.source);
-  must("up", "--detach");
-  await broker(async (_, manager) => {
-    assert.equal((await manager.streams.info(name)).state.messages, bodies.length);
-    await assertLabelRows(manager, bodies);
-  });
-  stop();
-  pass("a seal metadata write failure refuses restore before activation and preserves the source rows");
 }
 
 async function postSealFailure(): Promise<void> {

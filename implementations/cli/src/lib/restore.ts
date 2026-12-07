@@ -91,6 +91,7 @@ import { checkStorePath, foreignEntriesRefusal, missingRestoreStoreParent, oldSt
 import { admitAndRestoreSeatCheckpoints } from "./seat-resume.js";
 import { assertControllerRestorable, reconfigureControllerBroker, rollbackRestoreWithBroker } from "./controller-restore.js";
 import { assertControllerCoupling, newControllerAttemptLaunch } from "./controller-resume.js";
+import { hasDisplayLabelFiles } from "./display-label-store.js";
 import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, assertPersistedDisplayLabelSeal, assertPreactivationInventory, restoreAndValidate, restoredLabelState, restoredPluginState, sealOrAcceptEmptyDisplayLabels } from "./restore-streams.js";
 export interface RestoreFlags {
   restore: string;
@@ -200,8 +201,10 @@ async function coldLabelSealCheck(root: string, journal: RecoverableRestoreRecor
  *  listener opens, its label stream is sealed empty (or accepted when that is exactly what a crash left),
  *  reopened cold and recorded in the journal; main's recovery then continues. */
 async function recoverEarlierReleaseRestore(root: string, journal: RecoverableRestoreRecord, lock: MaintenanceLock): Promise<RecoverableRestoreRecord> {
+  const auth = journal.mode === "open" ? undefined : await getSpaceAuth(workspaceSecretStore(root), journal.space);
+  const labelFiles = hasDisplayLabelFiles(journal.restore.target.path, auth ? auth.account.pub : "$G", displayLabelStream(journal.space));
   const broker = await startTargetBroker(root, journal);
-  try { await sealOrAcceptEmptyDisplayLabels(broker, journal.space); }
+  try { await sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles); }
   finally { await broker.stop(); }
   await coldLabelSealCheck(root, journal, null, undefined);
   recordEarlierReleaseLabelSeal(lock);
@@ -1061,7 +1064,7 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     const startTarget = (operation: "initiate" | "validate", stream: string) =>
       openRestoreTarget({ ...brokerOptions, initialScope: { profile: "restore", scope: { operation, stream } } }, acceptBroker);
     broker = await startTarget("initiate", wanted[0]);
-    await restoreAndValidate(broker, journal.space, artifact, sanitized!.path, "target", onlyRegistry, checkpoints, true, false, targetPath);
+    await restoreAndValidate(broker, journal.space, artifact, sanitized!.path, "target", onlyRegistry, checkpoints, true, false);
     if (journal.mode === "auth" && !onlyRegistry) await restoredPluginState(broker, journal.space);
     // A newer cut can hold state the artifact lacks. Inspect the set-aside store on a private
     // clone before waiving consent, and use both brokers' journals to name rolled-back runs.
