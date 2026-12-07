@@ -9,7 +9,7 @@ import { delimiter, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { authBrowserContractSource, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, loadServiceKeys, startAuthService } from "@cotal-ai/auth";
-import { buildClusterArtifacts, dialerFor, DISPLAY_LABEL_CONTRACTS, EpEnvelopeError, mintCreds, mintLifecycleUid, newIdentity,
+import { buildClusterArtifacts, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, EpEnvelopeError, mintCreds, mintLifecycleUid, newIdentity,
   resolveDisplayLabelCall, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts } from "@cotal-ai/core";
 import { generateBrowserContracts } from "@cotal-ai/core/browser-validators-build";
 import { createSuite, killAndAwaitExit } from "@cotal-ai/smoke-kit";
@@ -30,10 +30,6 @@ const CHANNEL = "labels.shared";
 suite.check("the auth package exports its browser contract source", typeof authBrowserContractSource === "function");
 const source = authBrowserContractSource();
 const { document, closureDigest } = authClusterArtifacts();
-suite.check("the source matches the full registered revision 3 auth cluster", source.clusterDigest === closureDigest && document.revision === 3 &&
-  JSON.stringify(source.document) === JSON.stringify(document) &&
-  ["label-add", "label-list", "label-list-many", "label-remove", "label-set", "retire-lifecycle"].every(name =>
-    document.commands.some(row => row.name === name)));
 const generated = generateBrowserContracts([source]);
 const digests = new Set(document.commands.flatMap(row => [row.inputDigest, row.outputDigest]));
 suite.check("build-time generation includes each command's input and output closures", generated.clusters === 1 &&
@@ -273,6 +269,13 @@ async function checkNodeChannels(server: string, space: string, sentinelCreds: s
   const opts = standaloneConnectOpts({ bearer, sentinelCreds, tls: false });
   const nc = await dialerFor(server)({ servers: server, ...opts, reconnect: false });
   try {
+    const { answer } = await describeEndpoint(nc, space, "auth", caller);
+    const [registered] = answer.descriptor.clusters;
+    const commands = ["retire-lifecycle", "label-add", "label-remove", "label-set", "label-list", "label-list-many"];
+    suite.check("the browser source matches the digest and full surface served by Auth", answer.public && answer.descriptor.clusters.length === 1 &&
+      registered?.digest === source.clusterDigest && source.document.revision === 3 &&
+      JSON.stringify(registered.commands) === JSON.stringify(commands) &&
+      JSON.stringify(source.document.commands.map(row => row.name)) === JSON.stringify(commands), registered);
     const call = await resolveDisplayLabelCall(nc, space, { bearer, caller, connId: String(opts.name) }, "list");
     let published = 0;
     const publish = nc.publish.bind(nc);

@@ -327,7 +327,7 @@ try {
     });
     defaultGranted = true;
     check("full grant delegates the actual shipped default persona",
-      loadActorLedger(stateDir).some(row => row.actor === defaultIdentity.id && row.scope.includes("run")));
+      loadActorLedger(stateDir).some(row => row.actor === defaultIdentity.id && row.scope.includes("run") && row.scope.includes("tags")));
   } catch (error) {
     check("full grant delegates the actual shipped default persona", false, String(error));
   } finally {
