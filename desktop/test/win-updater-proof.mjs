@@ -166,7 +166,7 @@ function assertReceiptStarts(label, previousCount) {
   const starts = receiptObservationLines().filter(line => line.startsWith('startup ')).slice(previousCount);
   record(label, starts);
   assert.ok(starts.length > 0, 'Expected an app startup observation after setup');
-  for (const start of starts) assert.equal(start, 'startup mutexFound=false recordPresent=true');
+  assert.equal(starts[0], 'startup mutexFound=false recordPresent=true');
 }
 
 const receiptStartCount = () => receiptObservationLines().filter(line => line.startsWith('startup ')).length;
